@@ -15,6 +15,8 @@ import {
   isChromaticHexColor,
   parseBrandfetchMarkdown,
   rasterizeSvgToPng,
+  resolvePublisherBrandSummaryForCard,
+  resolvePublisherDarkSurfaceColor,
   validateSafeSvgMarkup,
 } from "../publisher-brand.ts";
 import {
@@ -1028,6 +1030,124 @@ RGB: 226, 18, 33
       { CONTENT_BUCKET: bucket }
     );
     assert.equal(missingResp.status, 404);
+  });
+
+  // 8. Domain-level Brandfetch color upgrades single-article first_party_html hint & exposes dual-logo/dark-surface card fields
+  it("upgrades single-article first_party_html color hint with authoritative Brandfetch domain color and populates dual-logo/dark-surface summary fields", async () => {
+    const bucket = createMemoryR2();
+    const originalFetch = globalThis.fetch;
+
+    const domainMarkdown = `# Aeon Brand Assets
+
+## Logos
+
+### Dark Logo
+![Aeon logo dark](https://cdn.brandfetch.io/idAEON123/theme/dark/logo.svg?c=bf_test)
+
+## Colors
+
+#9D1D20
+Crimson
+RGB: 157, 29, 32
+
+#00262F
+Deep Teal
+RGB: 0, 38, 47
+
+#FFFFFF
+White
+RGB: 255, 255, 255
+`;
+
+    globalThis.fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      const parsedUrl = new URL(url);
+      if (
+        parsedUrl.hostname === "api.firecrawl.dev" &&
+        (parsedUrl.pathname === "/v2/scrape" || parsedUrl.pathname === "/v1/scrape")
+      ) {
+        return Response.json({ data: { markdown: domainMarkdown } });
+      }
+      if (parsedUrl.pathname.endsWith("/logo.svg")) {
+        return new Response(VALID_CHROMATIC_SVG, {
+          status: 200,
+          headers: { "Content-Type": "image/svg+xml" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const env = {
+        CONTENT_BUCKET: bucket,
+        FIRECRAWL_API_KEY: "fc-test-key",
+        PUBLIC_API_ORIGIN: "https://api.readerpod.app",
+      };
+
+      // Simulate an article-level section theme-color hint (#940b52) arriving before Brandfetch runs
+      const record = await enrichPublisherBrand(env, {
+        domain: "aeon.co",
+        siteName: "Aeon",
+        themeColorHex: "#940b52",
+      });
+
+      assert.equal(
+        record.brand_color_hex,
+        "#9d1d20",
+        "Domain-level Brandfetch color must upgrade single-article first_party_html hint"
+      );
+      assert.equal(record.brand_color_source, "firecrawl_brandfetch");
+      assert.ok(record.logo_dark_r2_key?.endsWith(".png"));
+
+      const summary = resolvePublisherBrandSummaryForCard(record, "https://api.readerpod.app", env);
+      assert.equal(summary.publisher_brand_color, "#9d1d20");
+      assert.equal(summary.publisher_dark_surface_color, "#00262f");
+      assert.ok(
+        summary.publisher_logo_dark_url?.startsWith("https://api.readerpod.app/v1/publishers/asset/")
+      );
+      assert.equal(
+        resolvePublisherDarkSurfaceColor({
+          brand_color_hex: "#00262f",
+          brand_colors: [],
+        }),
+        "#00262f"
+      );
+      assert.equal(
+        resolvePublisherDarkSurfaceColor({
+          brand_color_hex: "#ff8600",
+          brand_colors: [],
+        }),
+        null,
+        "Bright orange must never be classified as a dark masthead surface"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  // 9. Cloudflare Durable Objects append-only migration guard (prevents code 10074 deploy failure)
+  it("wrangler.jsonc preserves append-only Durable Object migrations v1 -> v2", () => {
+    const wranglerPath = path.resolve(WORKERS_DIR, "..", "wrangler.jsonc");
+    const raw = fs.readFileSync(wranglerPath, "utf8");
+    const stripped = raw.replace(/^\s*\/\/.*$/gm, "");
+    const config = JSON.parse(stripped);
+    assert.ok(Array.isArray(config.migrations), "wrangler.jsonc must define migrations array");
+    const tags = config.migrations.map((m) => m.tag);
+    assert.ok(tags.includes("v1"), "v1 DjangoBackendContainer migration must remain append-only");
+    assert.ok(tags.includes("v2"), "v2 RssHubContainer migration must remain append-only (prevents CF code 10074)");
+    assert.ok(tags.indexOf("v1") < tags.indexOf("v2"), "v1 must precede v2");
+    const hasActiveRssHubBinding = (config.durable_objects?.bindings || []).some(
+      (b) => b.class_name === "RssHubContainer"
+    );
+    if (!hasActiveRssHubBinding) {
+      const deleteMigration = config.migrations.find(
+        (m) => Array.isArray(m.deleted_classes) && m.deleted_classes.includes("RssHubContainer")
+      );
+      assert.ok(
+        deleteMigration,
+        "When RssHubContainer is not bound, wrangler.jsonc must append a deleted_classes migration after v2"
+      );
+    }
   });
 
   // Static D9 guard: ZERO hardcoded publisher domain lists or color palettes in publisher-brand.ts

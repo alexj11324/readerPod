@@ -159,7 +159,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let isSaved: Bool
     public let publisherSiteName: String?
     public let publisherBrandColor: String?
+    public let publisherDarkSurfaceColor: String?
     public let publisherLogoURL: String?
+    public let publisherLogoDarkURL: String?
     public let publisherLogoSVGURL: String?
     public let publisherIconURL: String?
 
@@ -192,7 +194,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case isSaved = "is_saved"
         case publisherSiteName = "publisher_site_name"
         case publisherBrandColor = "publisher_brand_color"
+        case publisherDarkSurfaceColor = "publisher_dark_surface_color"
         case publisherLogoURL = "publisher_logo_url"
+        case publisherLogoDarkURL = "publisher_logo_dark_url"
         case publisherLogoSVGURL = "publisher_logo_svg_url"
         case publisherIconURL = "publisher_icon_url"
     }
@@ -226,7 +230,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         isSaved: Bool = false,
         publisherSiteName: String? = nil,
         publisherBrandColor: String? = nil,
+        publisherDarkSurfaceColor: String? = nil,
         publisherLogoURL: String? = nil,
+        publisherLogoDarkURL: String? = nil,
         publisherLogoSVGURL: String? = nil,
         publisherIconURL: String? = nil
     ) {
@@ -258,7 +264,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.isSaved = isSaved
         self.publisherSiteName = publisherSiteName
         self.publisherBrandColor = publisherBrandColor
+        self.publisherDarkSurfaceColor = publisherDarkSurfaceColor
         self.publisherLogoURL = publisherLogoURL
+        self.publisherLogoDarkURL = publisherLogoDarkURL
         self.publisherLogoSVGURL = publisherLogoSVGURL
         self.publisherIconURL = publisherIconURL
     }
@@ -294,7 +302,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.isSaved = try container.decode(Bool.self, forKey: .isSaved)
         self.publisherSiteName = try container.decodeIfPresent(String.self, forKey: .publisherSiteName)
         self.publisherBrandColor = try container.decodeIfPresent(String.self, forKey: .publisherBrandColor)
+        self.publisherDarkSurfaceColor = try container.decodeIfPresent(String.self, forKey: .publisherDarkSurfaceColor)
         self.publisherLogoURL = try container.decodeIfPresent(String.self, forKey: .publisherLogoURL)
+        self.publisherLogoDarkURL = try container.decodeIfPresent(String.self, forKey: .publisherLogoDarkURL)
         self.publisherLogoSVGURL = try container.decodeIfPresent(String.self, forKey: .publisherLogoSVGURL)
         self.publisherIconURL = try container.decodeIfPresent(String.self, forKey: .publisherIconURL)
     }

@@ -162,7 +162,9 @@ struct PublisherBrandModelsTests {
         let legacy = try ReaderPodAPIClient.makeDecoder().decode(DiscoverCard.self, from: Data(legacyJSON.utf8))
         #expect(legacy.publisherSiteName == nil)
         #expect(legacy.publisherBrandColor == nil)
+        #expect(legacy.publisherDarkSurfaceColor == nil)
         #expect(legacy.publisherLogoURL == nil)
+        #expect(legacy.publisherLogoDarkURL == nil)
         #expect(legacy.publisherLogoSVGURL == nil)
         #expect(legacy.publisherIconURL == nil)
 
@@ -185,7 +187,9 @@ struct PublisherBrandModelsTests {
           "is_saved": false,
           "publisher_site_name": "The Verge",
           "publisher_brand_color": "#3cffd0",
+          "publisher_dark_surface_color": "#131313",
           "publisher_logo_url": "https://api.readerpod.app/v1/publishers/asset/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png",
+          "publisher_logo_dark_url": "https://api.readerpod.app/v1/publishers/asset/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210.png",
           "publisher_logo_svg_url": "https://api.readerpod.app/v1/publishers/asset/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.svg",
           "publisher_icon_url": "https://api.readerpod.app/v1/publishers/asset/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.png"
         }
@@ -194,7 +198,9 @@ struct PublisherBrandModelsTests {
         let hydrated = try ReaderPodAPIClient.makeDecoder().decode(DiscoverCard.self, from: Data(hydratedJSON.utf8))
         #expect(hydrated.publisherSiteName == "The Verge")
         #expect(hydrated.publisherBrandColor == "#3cffd0")
+        #expect(hydrated.publisherDarkSurfaceColor == "#131313")
         #expect(hydrated.publisherLogoURL?.hasSuffix(".png") == true)
+        #expect(hydrated.publisherLogoDarkURL?.hasSuffix(".png") == true)
         #expect(hydrated.publisherLogoSVGURL?.hasSuffix(".svg") == true)
         #expect(hydrated.publisherIconURL?.hasSuffix(".png") == true)
 
@@ -203,5 +209,116 @@ struct PublisherBrandModelsTests {
             from: ReaderPodAPIClient.makeEncoder().encode(hydrated)
         )
         #expect(roundTripped == hydrated)
+    }
+
+    @Test("Apple News masthead policy reproduces seamless light, tinted light, and true dark brand archetypes with zero color crushing")
+    func appleNewsMastheadArchetypesAndWCAGMath() {
+        // WCAG 2.1 luminance sanity checks
+        let deepTealLum = EditorialMastheadPolicy.relativeLuminance(ofHex: "#00262f") ?? 1.0
+        let crimsonLum = EditorialMastheadPolicy.relativeLuminance(ofHex: "#9d1d20") ?? 1.0
+        let brightOrangeLum = EditorialMastheadPolicy.relativeLuminance(ofHex: "#ff8600") ?? 0.0
+        #expect(deepTealLum <= EditorialMastheadPolicy.deepDarkBannerMaxLuminance)
+        #expect(crimsonLum > EditorialMastheadPolicy.deepDarkBannerMaxLuminance)
+        #expect(brightOrangeLum > 0.25)
+
+        // 1. Chromatic crimson wordmark on Light theme (Apple News Aeon style) -> seamless light paper, un-tinted logo
+        let crimsonLogo = EditorialWordmarkVisualMetrics(meanLuminance: 0.082, isChromaticInk: true)
+        let aeonLight = EditorialMastheadPolicy.decide(
+            isXSource: false,
+            isDarkReaderTheme: false,
+            brandColorHex: "#9d1d20",
+            darkSurfaceColorHex: nil,
+            darkInkWordmarkMetrics: crimsonLogo,
+            lightInkWordmarkMetrics: nil
+        )
+        #expect(aeonLight.surfaceStyle == .seamlessLight)
+        #expect(aeonLight.isDarkSurface == false)
+        #expect(aeonLight.preferDarkInkWordmark == true)
+        #expect(aeonLight.darkBannerHex == nil)
+        #expect(aeonLight.lightAccentInkHex == "#9d1d20")
+
+        // 2. Monochrome black editorial wordmark on Light theme (Apple News WSJ style) -> subtle #F3F4F6 band
+        let blackSerifLogo = EditorialWordmarkVisualMetrics(meanLuminance: 0.01, isChromaticInk: false)
+        let wsjLight = EditorialMastheadPolicy.decide(
+            isXSource: false,
+            isDarkReaderTheme: false,
+            brandColorHex: nil,
+            darkSurfaceColorHex: "#000000",
+            darkInkWordmarkMetrics: blackSerifLogo,
+            lightInkWordmarkMetrics: nil
+        )
+        #expect(wsjLight.surfaceStyle == .tintedLight)
+        #expect(wsjLight.isDarkSurface == false)
+        #expect(wsjLight.preferDarkInkWordmark == true)
+        #expect(wsjLight.darkBannerHex == nil)
+
+        // 3. Genuine deep-dark chromatic brand color (#00262F) + light wordmark (Apple News TopGear style) -> exact unmodified hex
+        let whiteLogo = EditorialWordmarkVisualMetrics(meanLuminance: 0.96, isChromaticInk: false)
+        let topGearLight = EditorialMastheadPolicy.decide(
+            isXSource: false,
+            isDarkReaderTheme: false,
+            brandColorHex: "#00262f",
+            darkSurfaceColorHex: "#00262f",
+            darkInkWordmarkMetrics: blackSerifLogo,
+            lightInkWordmarkMetrics: whiteLogo
+        )
+        #expect(topGearLight.surfaceStyle == .darkBrand)
+        #expect(topGearLight.isDarkSurface == true)
+        #expect(topGearLight.preferDarkInkWordmark == false)
+        #expect(topGearLight.darkBannerHex == "#00262f")
+
+        // 4. Light-only high-contrast wordmark (Apple News WIRED style) -> jet black #000000 banner
+        let wiredLight = EditorialMastheadPolicy.decide(
+            isXSource: false,
+            isDarkReaderTheme: false,
+            brandColorHex: nil,
+            darkSurfaceColorHex: "#000000",
+            darkInkWordmarkMetrics: nil,
+            lightInkWordmarkMetrics: whiteLogo
+        )
+        #expect(wiredLight.surfaceStyle == .darkBrand)
+        #expect(wiredLight.isDarkSurface == true)
+        #expect(wiredLight.preferDarkInkWordmark == false)
+        #expect(wiredLight.darkBannerHex == "#000000")
+
+        // 5. Vibrant bright orange (#FF8600, Quanta style) without wordmark yet -> clean tinted light, NEVER muddy dark brown
+        let quantaFallback = EditorialMastheadPolicy.decide(
+            isXSource: false,
+            isDarkReaderTheme: false,
+            brandColorHex: "#ff8600",
+            darkSurfaceColorHex: nil,
+            darkInkWordmarkMetrics: nil,
+            lightInkWordmarkMetrics: nil
+        )
+        #expect(quantaFallback.surfaceStyle == .tintedLight)
+        #expect(quantaFallback.isDarkSurface == false)
+        #expect(quantaFallback.darkBannerHex == nil)
+        #expect(quantaFallback.lightAccentInkHex == nil)
+
+        // 6. Dark Reader theme ALWAYS uses dark masthead surface (never flashes blinding white)
+        let aeonDarkMode = EditorialMastheadPolicy.decide(
+            isXSource: false,
+            isDarkReaderTheme: true,
+            brandColorHex: "#9d1d20",
+            darkSurfaceColorHex: nil,
+            darkInkWordmarkMetrics: crimsonLogo,
+            lightInkWordmarkMetrics: nil
+        )
+        #expect(aeonDarkMode.surfaceStyle == .darkBrand)
+        #expect(aeonDarkMode.isDarkSurface == true)
+        #expect(aeonDarkMode.preferDarkInkWordmark == false)
+        #expect(crimsonLogo.needsWhiteTintOnDark == true)
+
+        // 7. X source always renders pure #000000 dark brand
+        let xDecision = EditorialMastheadPolicy.decide(
+            isXSource: true,
+            isDarkReaderTheme: false,
+            brandColorHex: nil,
+            darkSurfaceColorHex: nil,
+            darkInkWordmarkMetrics: nil,
+            lightInkWordmarkMetrics: nil
+        )
+        #expect(xDecision.surfaceStyle == .darkBrand)
+        #expect(xDecision.darkBannerHex == "#000000")
     }
 }

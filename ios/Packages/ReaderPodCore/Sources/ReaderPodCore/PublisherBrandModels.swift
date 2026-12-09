@@ -157,4 +157,313 @@ public struct PublisherBrandProfile: Codable, Equatable, Sendable {
         self.firecrawlUsed = try container.decodeIfPresent(Bool.self, forKey: .firecrawlUsed) ?? false
         self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
     }
+
+    /// Resolves the publisher's official deep-dark surface color (WCAG relative luminance <= 0.055)
+    /// from `brandColorHex` or `brandColors` without mutating or darkening bright brand hues.
+    public var resolvedDarkSurfaceColorHex: String? {
+        EditorialMastheadPolicy.resolveDarkSurfaceHex(
+            brandColorHex: brandColorHex,
+            brandColors: brandColors
+        )
+    }
+}
+
+// MARK: - Apple News–Aligned Signal-Driven Editorial Masthead Policy
+
+/// Visual surface archetype for the Reader publication masthead band.
+public enum EditorialMastheadSurfaceStyle: String, Sendable, Equatable {
+    /// Clean seamless paper surface matching the article page (Apple News chromatic-wordmark style,
+    /// e.g. a crimson wordmark rendered un-tinted on crisp white paper with no heavy dark banner).
+    case seamlessLight
+    /// Subtle elevated light editorial band (`#F3F4F6` in Light) with delicate bottom hairline
+    /// (Apple News classic monochrome-wordmark style and clean light-theme fallback).
+    case tintedLight
+    /// Authentic deep-dark brand banner (`#000000` or genuine deep-dark brand hex with `L <= 0.055`)
+    /// paired with a light/white wordmark (Apple News dark-canvas brands & Dark Reader themes).
+    case darkBrand
+}
+
+/// Measured pixel metrics of a decoded transparent PNG wordmark.
+public struct EditorialWordmarkVisualMetrics: Sendable, Equatable {
+    public let meanLuminance: Double
+    public let isChromaticInk: Bool
+
+    public init(meanLuminance: Double, isChromaticInk: Bool) {
+        self.meanLuminance = meanLuminance
+        self.isChromaticInk = isChromaticInk
+    }
+
+    /// Legible against a light editorial canvas (`#F3F4F6` / `#FFFFFF`).
+    public var isLegibleOnLightSurface: Bool {
+        meanLuminance <= 0.56
+    }
+
+    /// Legible against a dark canvas without needing artificial white tinting.
+    public var isLegibleOnDarkSurface: Bool {
+        meanLuminance >= 0.30
+    }
+
+    /// Dark ink that must be tinted pure white when rendered on a dark masthead surface.
+    public var needsWhiteTintOnDark: Bool {
+        !isLegibleOnDarkSurface
+    }
+
+    /// Near-white monochrome ink that must be tinted dark charcoal if rendered on a light surface.
+    public var needsDarkTintOnLight: Bool {
+        meanLuminance >= 0.72 && !isChromaticInk
+    }
+}
+
+/// Deterministic masthead presentation decision derived purely from WCAG luminance & logo signals.
+public struct EditorialMastheadDecision: Sendable, Equatable {
+    public let surfaceStyle: EditorialMastheadSurfaceStyle
+    /// True when the masthead canvas is dark (drives `.toolbarColorScheme(.dark)` and white chrome).
+    public let isDarkSurface: Bool
+    /// True when the masthead should select `logo_dark` (light-canvas wordmark) over `logo_light`.
+    public let preferDarkInkWordmark: Bool
+    /// Exact unmodified deep-dark hex for `.darkBrand` (`L <= 0.055`), or `nil` for theme dark fallback.
+    public let darkBannerHex: String?
+    /// True unmodified chromatic hex usable as fallback editorial serif ink on light mastheads
+    /// (only when WCAG contrast against `#F3F4F6` is >= 4.5:1).
+    public let lightAccentInkHex: String?
+
+    public init(
+        surfaceStyle: EditorialMastheadSurfaceStyle,
+        isDarkSurface: Bool,
+        preferDarkInkWordmark: Bool,
+        darkBannerHex: String?,
+        lightAccentInkHex: String?
+    ) {
+        self.surfaceStyle = surfaceStyle
+        self.isDarkSurface = isDarkSurface
+        self.preferDarkInkWordmark = preferDarkInkWordmark
+        self.darkBannerHex = darkBannerHex
+        self.lightAccentInkHex = lightAccentInkHex
+    }
+}
+
+/// Signal-driven, zero-whitelist Apple News masthead color & surface policy.
+///
+/// Enforces true WCAG 2.1 sRGB luminance math so vibrant brand colors are NEVER crushed into
+/// muddy brown/plum rectangles, while genuine dark-canvas publishers retain their authentic
+/// dark brand surfaces.
+public enum EditorialMastheadPolicy {
+    /// Maximum WCAG relative luminance for a genuine deep-dark brand banner (contrast vs white >= 10:1).
+    public static let deepDarkBannerMaxLuminance: Double = 0.055
+    /// Minimum WCAG AA normal-text contrast ratio for chromatic serif ink on a `#F3F4F6` light band.
+    public static let lightInkMinContrastRatio: Double = 4.5
+    /// Relative luminance of `#F3F4F6` (`#f3f4f6`), the Apple News light editorial masthead tint.
+    public static let tintedLightBandLuminance: Double = 0.904
+
+    /// Normalizes `#RGB` or `#RRGGBB` into lowercase `#rrggbb`, returning `nil` if malformed.
+    public static func normalizedHex(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("#") else { return nil }
+        let body = String(trimmed.dropFirst()).lowercased()
+        let expanded: String
+        if body.count == 3 {
+            expanded = body.map { "\($0)\($0)" }.joined()
+        } else if body.count == 6 {
+            expanded = body
+        } else {
+            return nil
+        }
+        guard UInt32(expanded, radix: 16) != nil else { return nil }
+        return "#\(expanded)"
+    }
+
+    /// Parses `#rrggbb` into normalized sRGB channels `[0.0, 1.0]`.
+    public static func srgbComponents(ofHex raw: String?) -> (r: Double, g: Double, b: Double)? {
+        guard let hex = normalizedHex(raw),
+              let rgb = UInt32(hex.dropFirst(), radix: 16) else {
+            return nil
+        }
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        return (r, g, b)
+    }
+
+    /// Exact WCAG 2.1 sRGB relative luminance (`0.0` pure black ... `1.0` pure white).
+    public static func relativeLuminance(r: Double, g: Double, b: Double) -> Double {
+        @inline(__always)
+        func linear(_ c: Double) -> Double {
+            let clamped = min(max(c, 0), 1)
+            return clamped <= 0.03928 ? (clamped / 12.92) : pow((clamped + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    /// Exact WCAG 2.1 relative luminance for `#RGB` / `#RRGGBB`.
+    public static func relativeLuminance(ofHex raw: String?) -> Double? {
+        guard let rgb = srgbComponents(ofHex: raw) else { return nil }
+        return relativeLuminance(r: rgb.r, g: rgb.g, b: rgb.b)
+    }
+
+    /// Exact WCAG 2.1 contrast ratio (`1.0 ... 21.0`).
+    public static func contrastRatio(luminanceA: Double, luminanceB: Double) -> Double {
+        let hi = max(luminanceA, luminanceB)
+        let lo = min(luminanceA, luminanceB)
+        return (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Exact WCAG 2.1 contrast ratio between two hex colors.
+    public static func contrastRatio(hexA: String?, hexB: String?) -> Double? {
+        guard let lumA = relativeLuminance(ofHex: hexA),
+              let lumB = relativeLuminance(ofHex: hexB) else {
+            return nil
+        }
+        return contrastRatio(luminanceA: lumA, luminanceB: lumB)
+    }
+
+    /// True when the hex is genuinely chromatic (not white, black, or neutral UI gray).
+    public static func isChromaticHex(_ raw: String?) -> Bool {
+        guard let rgb = srgbComponents(ofHex: raw) else { return false }
+        let maxC = max(rgb.r, rgb.g, rgb.b)
+        let minC = min(rgb.r, rgb.g, rgb.b)
+        let delta = maxC - minC
+        let saturation = maxC > 0 ? (delta / maxC) : 0
+        return maxC >= 0.12 && saturation >= 0.18 && !(maxC > 0.92 && saturation < 0.16)
+    }
+
+    /// Extracts an unmodified deep-dark surface hex (`L <= 0.055`) from brand palette signals.
+    public static func resolveDarkSurfaceHex(
+        brandColorHex: String?,
+        brandColors: [PublisherBrandColorSwatch] = []
+    ) -> String? {
+        if let primary = normalizedHex(brandColorHex),
+           let lum = relativeLuminance(ofHex: primary),
+           lum <= deepDarkBannerMaxLuminance {
+            return primary
+        }
+        var neutralDarkFallback: String?
+        for swatch in brandColors {
+            guard let hex = normalizedHex(swatch.hex),
+                  let lum = relativeLuminance(ofHex: hex),
+                  lum <= deepDarkBannerMaxLuminance else {
+                continue
+            }
+            if swatch.isChromatic {
+                return hex
+            }
+            if neutralDarkFallback == nil && swatch.role?.lowercased() == "dark" {
+                neutralDarkFallback = hex
+            }
+        }
+        return neutralDarkFallback
+    }
+
+    /// Computes the Apple News–aligned masthead surface, ink polarity, and brand color decision.
+    public static func decide(
+        isXSource: Bool,
+        isDarkReaderTheme: Bool,
+        brandColorHex: String?,
+        darkSurfaceColorHex: String?,
+        darkInkWordmarkMetrics: EditorialWordmarkVisualMetrics?,
+        lightInkWordmarkMetrics: EditorialWordmarkVisualMetrics?
+    ) -> EditorialMastheadDecision {
+        // 1. X Posts & X Articles always render official BrandX on pure black.
+        if isXSource {
+            return EditorialMastheadDecision(
+                surfaceStyle: .darkBrand,
+                isDarkSurface: true,
+                preferDarkInkWordmark: false,
+                darkBannerHex: "#000000",
+                lightAccentInkHex: nil
+            )
+        }
+
+        let normalizedBrand = normalizedHex(brandColorHex)
+        let normalizedDarkSurface = normalizedHex(darkSurfaceColorHex)
+        let primaryBrandLuminance = relativeLuminance(ofHex: normalizedBrand)
+        let isPrimaryDeepDarkBrand: Bool = {
+            guard let primaryBrandLuminance, isChromaticHex(normalizedBrand) else { return false }
+            return primaryBrandLuminance <= deepDarkBannerMaxLuminance
+        }()
+        let verifiedDarkSurfaceHex: String? = {
+            if isPrimaryDeepDarkBrand {
+                return normalizedBrand
+            }
+            if let normalizedDarkSurface,
+               let lum = relativeLuminance(ofHex: normalizedDarkSurface),
+               lum <= deepDarkBannerMaxLuminance {
+                return normalizedDarkSurface
+            }
+            return nil
+        }()
+
+        // 2. Dark Reader themes never flash a bright white masthead strip.
+        if isDarkReaderTheme {
+            return EditorialMastheadDecision(
+                surfaceStyle: .darkBrand,
+                isDarkSurface: true,
+                preferDarkInkWordmark: false,
+                darkBannerHex: verifiedDarkSurfaceHex,
+                lightAccentInkHex: nil
+            )
+        }
+
+        // 3. Light / Paper / Sepia Reader themes — Apple News 3-archetype model:
+        let hasUsableLightCanvasLogo = darkInkWordmarkMetrics?.isLegibleOnLightSurface == true
+        let hasUsableDarkCanvasLogo = lightInkWordmarkMetrics?.isLegibleOnDarkSurface == true
+
+        // 3a. True deep-dark chromatic brand color (e.g. deep editorial teal `#00262f`)
+        //     keeps its authentic unmodified dark canvas + light wordmark.
+        if isPrimaryDeepDarkBrand, let deepBrandHex = normalizedBrand {
+            return EditorialMastheadDecision(
+                surfaceStyle: .darkBrand,
+                isDarkSurface: true,
+                preferDarkInkWordmark: false,
+                darkBannerHex: deepBrandHex,
+                lightAccentInkHex: nil
+            )
+        }
+
+        // 3b. Dark-canvas-only publisher (has crisp light-on-dark wordmark, no usable light-canvas wordmark)
+        //     renders on its official dark surface or jet black `#000000` (Apple News WIRED style).
+        if !hasUsableLightCanvasLogo && hasUsableDarkCanvasLogo {
+            return EditorialMastheadDecision(
+                surfaceStyle: .darkBrand,
+                isDarkSurface: true,
+                preferDarkInkWordmark: false,
+                darkBannerHex: verifiedDarkSurfaceHex ?? "#000000",
+                lightAccentInkHex: nil
+            )
+        }
+
+        // 3c. Chromatic brand-ink wordmark on light paper (Apple News Aeon style):
+        //     seamless paper canvas lets the authentic colored wordmark breathe un-tinted.
+        if let darkLogo = darkInkWordmarkMetrics,
+           darkLogo.isLegibleOnLightSurface,
+           darkLogo.isChromaticInk {
+            return EditorialMastheadDecision(
+                surfaceStyle: .seamlessLight,
+                isDarkSurface: false,
+                preferDarkInkWordmark: true,
+                darkBannerHex: nil,
+                lightAccentInkHex: lightEligibleAccentInk(normalizedBrand)
+            )
+        }
+
+        // 3d. Monochrome black editorial wordmark (Apple News WSJ style) or clean fallback:
+        //     refined `#F3F4F6` light editorial band + crisp dark ink / optional WCAG-AA chromatic serif ink.
+        return EditorialMastheadDecision(
+            surfaceStyle: .tintedLight,
+            isDarkSurface: false,
+            preferDarkInkWordmark: true,
+            darkBannerHex: nil,
+            lightAccentInkHex: lightEligibleAccentInk(normalizedBrand)
+        )
+    }
+
+    private static func lightEligibleAccentInk(_ hex: String?) -> String? {
+        guard let hex,
+              isChromaticHex(hex),
+              let lum = relativeLuminance(ofHex: hex),
+              contrastRatio(luminanceA: lum, luminanceB: tintedLightBandLuminance) >= lightInkMinContrastRatio else {
+            return nil
+        }
+        return hex
+    }
 }
