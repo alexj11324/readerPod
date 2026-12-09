@@ -1491,4 +1491,93 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("handleLiveBlockTranslationStream sends cf-aig-skip-cache and rescues a stalled gemini-3.8-flash replica via hedged attempt", async () => {
+    const originalFetch = globalThis.fetch;
+    let attemptCount = 0;
+    let attempt1Aborted = false;
+    const seenSkipCacheHeaders = [];
+    const seenUrls = [];
+
+    globalThis.fetch = async (input, init) => {
+      attemptCount += 1;
+      const myAttempt = attemptCount;
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(target);
+      const headers = new Headers(init?.headers || {});
+      seenSkipCacheHeaders.push(headers.get("cf-aig-skip-cache"));
+
+      if (myAttempt === 1) {
+        // Simulates a congested Vertex locations/global replica: HTTP 200 arrives fast,
+        // then stalls silently with 0 bytes until aborted by the hedged winner.
+        const stalledStream = new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () => {
+              attempt1Aborted = true;
+              try {
+                controller.error(new DOMException("Aborted", "AbortError"));
+              } catch {
+                // Ignore if already closed
+              }
+            });
+          },
+        });
+        return new Response(stalledStream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
+
+      // Hedged Attempt 2 on the exact same gemini-3.8-flash model answers promptly.
+      return makeVertexSseResponse([
+        makeVertexSseFrame([{ text: "对冲请求成功规避了慢副本阻塞。" }]),
+      ]);
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          article_title: "Tail Latency Hedging",
+          blocks: [
+            {
+              locator_id: "h1",
+              text: "Hedged requests rescue stalled replicas without changing the underlying model.",
+            },
+          ],
+        }),
+      });
+      const resp = await handleLiveBlockTranslationStream(req, {
+        CF_AIG_TOKEN: "test-token",
+        TRANSLATION_HEDGE_DELAY_MS: "25",
+      });
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      assert.equal(attemptCount, 2);
+      assert.equal(attempt1Aborted, true, "Stalled Attempt 1 must be aborted immediately once Attempt 2 wins");
+      assert.deepEqual(seenSkipCacheHeaders, ["true", "true"]);
+      assert.ok(seenUrls.every((u) => u.includes("gemini-3.8-flash:streamGenerateContent?alt=sse")));
+
+      const blockEvent = events.find((e) => e.type === "block");
+      assert.deepEqual(blockEvent, {
+        type: "block",
+        locator_id: "h1",
+        translated_text: "对冲请求成功规避了慢副本阻塞。",
+        cached: false,
+      });
+      assert.deepEqual(events[events.length - 1], {
+        type: "done",
+        validated_count: 1,
+        cache_hits: 0,
+        cache_misses: 1,
+        hedged: true,
+        attempts: 2,
+        winner_attempt: 2,
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

@@ -80,6 +80,7 @@ export interface Env extends IngestionEnv, Omit<IntegrationsEnv, "CONTENT_BUCKET
   CF_AIG_BYOK_ALIAS?: string;
   CF_VERTEX_PROJECT_ID?: string;
   CF_VERTEX_REGION?: string;
+  TRANSLATION_HEDGE_DELAY_MS?: string;
   AI_GATEWAY_MODEL?: string;
   APIFY_API_TOKEN?: string;
   EXA_API_KEY?: string;
@@ -560,6 +561,7 @@ async function callVertexGeminiStreamResponse(
       "Content-Type": "application/json",
       Accept: "text/event-stream",
       "cf-aig-authorization": `Bearer ${token}`,
+      "cf-aig-skip-cache": "true",
     },
     body: JSON.stringify(requestBody),
     signal: options.signal,
@@ -570,6 +572,192 @@ async function callVertexGeminiStreamResponse(
     throw new Error(`Vertex AI stream HTTP ${resp.status}: ${errText.slice(0, 300)}`);
   }
   return resp;
+}
+
+const DEFAULT_STREAM_HEDGE_DELAY_MS = 4_500;
+const STREAM_HEDGE_MAX_ATTEMPTS = 3;
+
+interface HedgedVertexStreamWinner {
+  reader: ReadableStreamDefaultReader<Uint8Array>;
+  firstChunk: Uint8Array;
+  attemptsLaunched: number;
+  winnerAttempt: number;
+  abortWinner: () => void;
+}
+
+/**
+ * Same-model hedged SSE opener for Vertex AI (`gemini-3.8-flash` on `locations/global`).
+ *
+ * When a healthy replica answers in <4.5s, only 1 upstream request is ever sent (0% overhead).
+ * When a request lands on a congested `locations/global` replica that stalls before emitting
+ * its first chunk, a parallel hedged request on the exact same `gemini-3.8-flash` model launches
+ * at T=4.5s (and T=10.0s if needed). The first attempt to deliver a real non-empty SSE chunk
+ * wins immediately and all slower duplicate attempts are aborted & cancelled cleanly.
+ */
+async function openHedgedVertexGeminiStream(
+  env: Env,
+  systemInstruction: string,
+  userPrompt: string,
+  options: {
+    temperature?: number;
+    thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
+    signal?: AbortSignal;
+  } = {}
+): Promise<HedgedVertexStreamWinner> {
+  const configuredDelay = Number(env.TRANSLATION_HEDGE_DELAY_MS);
+  const firstHedgeMs =
+    Number.isFinite(configuredDelay) && configuredDelay >= 10 && configuredDelay <= 15_000
+      ? Math.round(configuredDelay)
+      : DEFAULT_STREAM_HEDGE_DELAY_MS;
+  const hedgeScheduleMs = [firstHedgeMs, Math.round(firstHedgeMs * 2.2)];
+
+  return new Promise<HedgedVertexStreamWinner>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new Error("Client aborted before stream start"));
+      return;
+    }
+
+    let settled = false;
+    let nextLaunchIdx = 0;
+    let attemptsLaunched = 0;
+    let failedAttempts = 0;
+    let lastError: unknown = new Error("Vertex AI stream failed");
+
+    const controllers: Array<AbortController | undefined> = [];
+    const readers: Array<ReadableStreamDefaultReader<Uint8Array> | undefined> = [];
+    const timers: Array<ReturnType<typeof setTimeout> | undefined> = [];
+
+    const clearAllTimers = () => {
+      for (let i = 0; i < timers.length; i += 1) {
+        if (timers[i] !== undefined) {
+          clearTimeout(timers[i]);
+          timers[i] = undefined;
+        }
+      }
+    };
+
+    const abortAllExcept = (winnerIdx: number) => {
+      for (let i = 0; i < controllers.length; i += 1) {
+        if (i === winnerIdx) continue;
+        try {
+          controllers[i]?.abort();
+        } catch {
+          // Ignore abort errors
+        }
+        const loserReader = readers[i];
+        if (loserReader) {
+          readers[i] = undefined;
+          loserReader.cancel().catch(() => {});
+        }
+      }
+    };
+
+    const onClientAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearAllTimers();
+      abortAllExcept(-1);
+      reject(new Error("Client aborted"));
+    };
+    options.signal?.addEventListener("abort", onClientAbort, { once: true });
+
+    const launchNext = () => {
+      if (settled || options.signal?.aborted || nextLaunchIdx >= STREAM_HEDGE_MAX_ATTEMPTS) {
+        return;
+      }
+      const attemptIdx = nextLaunchIdx;
+      nextLaunchIdx += 1;
+      attemptsLaunched += 1;
+
+      if (attemptIdx > 0 && timers[attemptIdx - 1] !== undefined) {
+        clearTimeout(timers[attemptIdx - 1]);
+        timers[attemptIdx - 1] = undefined;
+      }
+
+      const ctrl = new AbortController();
+      controllers[attemptIdx] = ctrl;
+
+      void (async () => {
+        let localReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+        try {
+          const resp = await callVertexGeminiStreamResponse(env, systemInstruction, userPrompt, {
+            temperature: options.temperature,
+            thinkingLevel: options.thinkingLevel,
+            signal: ctrl.signal,
+          });
+          localReader = resp.body?.getReader();
+          if (!localReader) {
+            throw new Error("Vertex AI stream missing response body");
+          }
+          readers[attemptIdx] = localReader;
+
+          let firstChunk: Uint8Array | null = null;
+          while (!settled && !ctrl.signal.aborted) {
+            const { done, value } = await localReader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              firstChunk = value;
+              break;
+            }
+          }
+
+          if (!firstChunk) {
+            throw new Error("Vertex AI stream closed before emitting first chunk");
+          }
+
+          if (settled || options.signal?.aborted) {
+            ctrl.abort();
+            localReader.cancel().catch(() => {});
+            return;
+          }
+
+          settled = true;
+          clearAllTimers();
+          options.signal?.removeEventListener("abort", onClientAbort);
+          abortAllExcept(attemptIdx);
+          resolve({
+            reader: localReader,
+            firstChunk,
+            attemptsLaunched,
+            winnerAttempt: attemptIdx + 1,
+            abortWinner: () => {
+              try {
+                ctrl.abort();
+              } catch {
+                // Ignore abort errors
+              }
+            },
+          });
+        } catch (err) {
+          if (localReader && readers[attemptIdx] === localReader) {
+            readers[attemptIdx] = undefined;
+            localReader.cancel().catch(() => {});
+          }
+          if (settled) return;
+          failedAttempts += 1;
+          lastError = err;
+          if (nextLaunchIdx < STREAM_HEDGE_MAX_ATTEMPTS) {
+            // Do not wait for the hedge timer when an attempt fails fast (e.g. HTTP 429/503)
+            launchNext();
+          } else if (failedAttempts >= attemptsLaunched) {
+            settled = true;
+            clearAllTimers();
+            options.signal?.removeEventListener("abort", onClientAbort);
+            reject(lastError);
+          }
+        }
+      })();
+    };
+
+    // Attempt 1 starts immediately; hedges fire only if no first chunk arrives within the schedule.
+    launchNext();
+    for (let h = 0; h < hedgeScheduleMs.length && h + 1 < STREAM_HEDGE_MAX_ATTEMPTS; h += 1) {
+      timers[h] = setTimeout(() => {
+        timers[h] = undefined;
+        launchNext();
+      }, hedgeScheduleMs[h]);
+    }
+  });
 }
 
 async function callVertexGemini(
@@ -782,6 +970,8 @@ export async function handleLiveBlockTranslationStream(
 
         const cacheMisses = missBlocks.length;
         const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
+        let streamAttemptsLaunched = 0;
+        let streamWinnerAttempt = 0;
 
         if (missBlocks.length > 0 && !closed) {
           const systemInstruction = buildStreamTranslationSystemInstruction({
@@ -816,14 +1006,18 @@ export async function handleLiveBlockTranslationStream(
           };
 
           try {
-            const upstreamResp = await callVertexGeminiStreamResponse(
+            const winningStream = await openHedgedVertexGeminiStream(
               env,
               systemInstruction,
               userPrompt,
               { thinkingLevel: "LOW", signal: upstreamAbort.signal }
             );
+            streamAttemptsLaunched = winningStream.attemptsLaunched;
+            streamWinnerAttempt = winningStream.winnerAttempt;
+            const onMidStreamAbort = () => winningStream.abortWinner();
+            upstreamAbort.signal.addEventListener("abort", onMidStreamAbort, { once: true });
 
-            const reader = upstreamResp.body?.getReader();
+            const reader = winningStream.reader;
             if (reader) {
               const decoder = new TextDecoder("utf-8");
               let sseBuf = "";
@@ -930,16 +1124,23 @@ export async function handleLiveBlockTranslationStream(
                 }
               };
 
+              const consumeChunk = (chunk: Uint8Array) => {
+                sseBuf += decoder.decode(chunk, { stream: true });
+                let frameMatch: RegExpExecArray | null;
+                while ((frameMatch = /\r?\n\r?\n/.exec(sseBuf)) !== null) {
+                  const frame = sseBuf.slice(0, frameMatch.index);
+                  sseBuf = sseBuf.slice(frameMatch.index + frameMatch[0].length);
+                  processSseFrame(frame);
+                }
+              };
+
               try {
+                consumeChunk(winningStream.firstChunk);
                 while (!closed) {
                   const { done, value } = await reader.read();
                   if (done) break;
-                  sseBuf += decoder.decode(value, { stream: true });
-                  let frameMatch: RegExpExecArray | null;
-                  while ((frameMatch = /\r?\n\r?\n/.exec(sseBuf)) !== null) {
-                    const frame = sseBuf.slice(0, frameMatch.index);
-                    sseBuf = sseBuf.slice(frameMatch.index + frameMatch[0].length);
-                    processSseFrame(frame);
+                  if (value && value.byteLength > 0) {
+                    consumeChunk(value);
                   }
                 }
                 sseBuf += decoder.decode();
@@ -958,7 +1159,9 @@ export async function handleLiveBlockTranslationStream(
                   }
                 }
               } finally {
+                upstreamAbort.signal.removeEventListener("abort", onMidStreamAbort);
                 if (closed) {
+                  winningStream.abortWinner();
                   await reader.cancel().catch(() => {});
                 } else {
                   reader.releaseLock();
@@ -1031,6 +1234,9 @@ export async function handleLiveBlockTranslationStream(
             validated_count: verified.size,
             cache_hits: cacheHits,
             cache_misses: cacheMisses,
+            ...(streamAttemptsLaunched > 1
+              ? { hedged: true, attempts: streamAttemptsLaunched, winner_attempt: streamWinnerAttempt }
+              : {}),
           })
         );
         safeClose();
