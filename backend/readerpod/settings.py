@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import dj_database_url
 
@@ -64,16 +65,25 @@ TEMPLATES = [
 WSGI_APPLICATION = "readerpod.wsgi.application"
 ASGI_APPLICATION = "readerpod.asgi.application"
 
+def parse_database_url(database_url: str) -> dict:
+    """Parse DATABASE_URL while preserving any explicit sslmode (e.g. PlanetScale verify-full)."""
+    is_sqlite = database_url.startswith("sqlite:")
+    has_explicit_sslmode = (
+        not is_sqlite
+        and "sslmode" in {k.lower() for k in parse_qs(urlsplit(database_url).query)}
+    )
+    return dj_database_url.parse(
+        database_url,
+        conn_max_age=0 if is_sqlite else 60,
+        ssl_require=not is_sqlite and not has_explicit_sslmode,
+    )
+
+
 # PlanetScale for Postgres via DATABASE_URL (ADR 0004); local SQLite fallback for offline tests
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 if DATABASE_URL:
-    is_sqlite = DATABASE_URL.startswith("sqlite:")
     DATABASES = {
-        "default": dj_database_url.parse(
-            DATABASE_URL,
-            conn_max_age=0 if is_sqlite else 60,
-            ssl_require=not is_sqlite,
-        ),
+        "default": parse_database_url(DATABASE_URL),
     }
 else:
     DATABASES = {

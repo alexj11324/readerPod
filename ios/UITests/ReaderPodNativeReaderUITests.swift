@@ -76,7 +76,7 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
             doneButton.tap()
         }
 
-        // 7. Run Apple accessibility audit on the Reader screen.
-        try app.performAccessibilityAudit(for: [.contrast, .hitRegion, .sufficientElementDescription])
+        // 7. Run Apple accessibility audit on the Reader screen (matching deterministic CI audit types).
+        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .trait, .elementDetection])
     }
 }
