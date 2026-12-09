@@ -438,4 +438,440 @@ struct AuthorRegistryV2Tests {
         #expect(decodedCard.authors.first?.authorID == "auth_9b1deb4d")
         #expect(decodedCard.authors.first?.avatarURL == "https://api.readerpod.app/v1/authors/avatar/ob123.webp")
     }
+
+    @Test("Decodes cross-platform AuthorResolveResponseDTO pagination/kind fields and stays backward compatible")
+    func decodesCrossPlatformResolveAndBackwardCompatibility() throws {
+        let enrichedJSON = """
+        {
+          "author_id": "auth_cross_01",
+          "domain": "theguardian.com",
+          "display_name": "Oliver Bullough",
+          "is_personal_site": false,
+          "avatar_url": "https://api.readerpod.app/v1/authors/avatar/ob.webp",
+          "bio": "Author of Moneyland and Butler to the World.",
+          "same_as": ["https://x.com/oliverbullough"],
+          "articles": [
+            {
+              "title": "How dirty money reshaped London",
+              "url": "https://www.theguardian.com/world/2026/nov/10/dirty-money-london",
+              "published_at": "2026-11-10T09:00:00Z",
+              "summary": "Following shell companies through Westminster.",
+              "source_domain": "theguardian.com",
+              "source_name": "The Guardian",
+              "reading_time_minutes": 12,
+              "content_kind": "article",
+              "audio_url": null
+            },
+            {
+              "title": "Kleptocracy Unpacked (Podcast)",
+              "url": "https://podcasts.apple.com/us/podcast/kleptocracy-unpacked/id999?i=1001",
+              "published_at": "2026-11-04T15:30:00Z",
+              "summary": "Deep-dive conversation on global finance.",
+              "source_domain": "podcasts.apple.com",
+              "source_name": "The Long Read Podcast",
+              "cover_image_url": "https://cdn.example.com/podcast-art.jpg",
+              "reading_time_minutes": 44,
+              "content_kind": "podcast",
+              "audio_url": "https://cdn.example.com/episodes/kleptocracy.mp3"
+            }
+          ],
+          "article_count": 38,
+          "has_more": true,
+          "next_cursor": "20",
+          "content_kinds": ["article", "podcast"],
+          "source_domains": ["theguardian.com", "nytimes.com", "podcasts.apple.com"],
+          "enrichment_status": "completed",
+          "enrichment_layer": "rsshub"
+        }
+        """
+
+        let dto = try JSONDecoder().decode(AuthorResolveResponseDTO.self, from: Data(enrichedJSON.utf8))
+        let profile = dto.toEntityProfile(
+            fallbackDomain: "theguardian.com",
+            fallbackAuthorName: "Oliver Bullough",
+            isXHost: false
+        )
+
+        #expect(profile.hasMore == true)
+        #expect(profile.nextCursor == "20")
+        #expect(profile.contentKinds == ["article", "podcast"])
+        #expect(profile.sourceDomains == ["theguardian.com", "nytimes.com", "podcasts.apple.com"])
+        #expect(profile.resolvedArticleCount == 38)
+        #expect(profile.articles.count == 2)
+        #expect(profile.articles[0].resolvedSourceDomain == "theguardian.com")
+        #expect(profile.articles[0].normalizedContentKind == "article")
+        #expect(profile.articles[0].isPodcast == false)
+        #expect(profile.articles[1].resolvedSourceDomain == "podcasts.apple.com")
+        #expect(profile.articles[1].sourceName == "The Long Read Podcast")
+        #expect(profile.articles[1].normalizedContentKind == "podcast")
+        #expect(profile.articles[1].isPodcast == true)
+        #expect(profile.articles[1].audioURL == "https://cdn.example.com/episodes/kleptocracy.mp3")
+
+        // Legacy payload missing all v2 pagination/kind fields still decodes cleanly
+        let legacyJSON = """
+        {
+          "domain": "paulgraham.com",
+          "display_name": "Paul Graham",
+          "is_personal_site": true,
+          "articles": [
+            {
+              "title": "Do Things that Don't Scale",
+              "url": "https://paulgraham.com/ds.html"
+            }
+          ]
+        }
+        """
+        let legacyDTO = try JSONDecoder().decode(AuthorResolveResponseDTO.self, from: Data(legacyJSON.utf8))
+        let legacyProfile = legacyDTO.toEntityProfile(
+            fallbackDomain: "paulgraham.com",
+            fallbackAuthorName: "Paul Graham",
+            isXHost: false
+        )
+        #expect(legacyProfile.hasMore == nil)
+        #expect(legacyProfile.nextCursor == nil)
+        #expect(legacyProfile.contentKinds == nil)
+        #expect(legacyProfile.sourceDomains == nil)
+        #expect(legacyProfile.articles.first?.resolvedSourceDomain == "paulgraham.com")
+        #expect(legacyProfile.articles.first?.normalizedContentKind == "article")
+        #expect(legacyProfile.articles.first?.audioURL == nil)
+    }
+
+    @Test("Decodes GET /v1/authors/{author_id}/articles paginated response DTO")
+    func decodesAuthorArticlesPageResponseDTO() throws {
+        let pageJSON = """
+        {
+          "author_id": "auth_9b1deb4d",
+          "articles": [
+            {
+              "title": "Offshore Empire Revisited",
+              "url": "https://www.nytimes.com/2026/10/12/opinion/offshore-empire.html",
+              "published_at": "2026-10-12T12:00:00Z",
+              "summary": "Why secrecy jurisdictions endure.",
+              "source_domain": "nytimes.com",
+              "source_name": "The New York Times",
+              "cover_image_url": "https://static01.nyt.com/images/offshore.jpg",
+              "reading_time_minutes": 9,
+              "content_kind": "article",
+              "audio_url": null
+            },
+            {
+              "title": "Inside Moneyland",
+              "url": "https://podcasts.apple.com/us/podcast/inside-moneyland/id123?i=456",
+              "published_at": "2026-10-02T08:00:00Z",
+              "summary": "Audio interview on cross-border kleptocracy.",
+              "source_domain": "podcasts.apple.com",
+              "source_name": "Ezra Klein Show",
+              "reading_time_minutes": 52,
+              "content_kind": "podcast",
+              "audio_url": "https://cdn.example.com/audio/moneyland.mp3"
+            }
+          ],
+          "article_count": 42,
+          "returned_count": 2,
+          "cursor": "20",
+          "next_cursor": "22",
+          "has_more": true,
+          "fetched_new_count": 2,
+          "served_from_cache": false,
+          "content_kinds": ["article", "podcast"],
+          "source_domains": ["theguardian.com", "nytimes.com", "podcasts.apple.com"]
+        }
+        """
+
+        let page = try JSONDecoder().decode(AuthorArticlesPageResponseDTO.self, from: Data(pageJSON.utf8))
+        #expect(page.authorID == "auth_9b1deb4d")
+        #expect(page.articles.count == 2)
+        #expect(page.articleCount == 42)
+        #expect(page.returnedCount == 2)
+        #expect(page.cursor == "20")
+        #expect(page.nextCursor == "22")
+        #expect(page.hasMore == true)
+        #expect(page.fetchedNewCount == 2)
+        #expect(page.servedFromCache == false)
+        #expect(page.contentKinds == ["article", "podcast"])
+        #expect(page.sourceDomains == ["theguardian.com", "nytimes.com", "podcasts.apple.com"])
+        #expect(page.articles[0].sourceDomain == "nytimes.com")
+        #expect(page.articles[0].sourceName == "The New York Times")
+        #expect(page.articles[1].isPodcast == true)
+        #expect(page.articles[1].audioURL == "https://cdn.example.com/audio/moneyland.mp3")
+    }
+
+    @Test("appendPaginatedArticles deduplicates by canonical URL, advances cursor, preserves isolation, and persists to v3 cache")
+    func appendPaginatedArticlesDeduplicatesPersistsAndAdvancesCursor() throws {
+        let dir = try makeTempCacheDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let now = Date()
+        let store = AuthorRegistryCacheStore(cacheDirectory: dir)
+
+        let page1Articles = [
+            AuthorResolvedArticle(
+                title: "Article One",
+                url: "https://www.theguardian.com/world/2026/dec/01/article-one",
+                publishedAt: "2026-12-01T10:00:00Z",
+                sourceName: "The Guardian",
+                readingTimeMinutes: 10,
+                sourceDomain: "theguardian.com",
+                contentKind: "article"
+            ),
+            AuthorResolvedArticle(
+                title: "Article Two",
+                url: "https://www.theguardian.com/world/2026/nov/28/article-two",
+                publishedAt: "2026-11-28T10:00:00Z",
+                sourceName: "The Guardian",
+                readingTimeMinutes: 8,
+                sourceDomain: "theguardian.com",
+                contentKind: "article"
+            )
+        ]
+
+        store.recordWriterProfile(
+            domain: "theguardian.com",
+            authorName: "Oliver Bullough",
+            authorID: "auth_ob_paginated",
+            profile: AuthorEntityProfile(
+                authorID: "auth_ob_paginated",
+                domain: "theguardian.com",
+                displayName: "Oliver Bullough",
+                isPersonalSite: false,
+                avatarURL: "https://api.readerpod.app/v1/authors/avatar/ob.webp",
+                bio: "Investigative journalist and author.",
+                articles: page1Articles,
+                articleCount: 6,
+                enrichmentStatus: "completed",
+                enrichmentLayer: "rsshub",
+                hasMore: true,
+                nextCursor: "2",
+                contentKinds: ["article"],
+                sourceDomains: ["theguardian.com"]
+            ),
+            now: now
+        )
+
+        // Page 2 includes 1 canonical-URL duplicate (with tracking query + trailing slash), 1 NYT essay, and 1 podcast
+        let page2 = AuthorArticlesPageResponseDTO(
+            authorID: "auth_ob_paginated",
+            articles: [
+                AuthorResolvedArticle(
+                    title: "Article Two",
+                    url: "https://theguardian.com/world/2026/nov/28/article-two/?utm_source=x&ref=home",
+                    summary: "Backfilled summary on duplicate URL.",
+                    sourceName: "The Guardian",
+                    sourceDomain: "theguardian.com",
+                    contentKind: "article"
+                ),
+                AuthorResolvedArticle(
+                    title: "Cross-Platform Essay",
+                    url: "https://www.nytimes.com/2026/11/15/opinion/cross-platform.html",
+                    publishedAt: "2026-11-15T09:00:00Z",
+                    sourceName: "The New York Times",
+                    readingTimeMinutes: 7,
+                    sourceDomain: "nytimes.com",
+                    contentKind: "article"
+                ),
+                AuthorResolvedArticle(
+                    title: "Podcast Guest Episode",
+                    url: "https://podcasts.apple.com/us/podcast/episode-1/id777?i=101",
+                    publishedAt: "2026-11-10T08:00:00Z",
+                    sourceName: "The Ezra Klein Show",
+                    readingTimeMinutes: 48,
+                    sourceDomain: "podcasts.apple.com",
+                    contentKind: "podcast",
+                    audioURL: "https://cdn.example.com/ep1.mp3"
+                )
+            ],
+            articleCount: 6,
+            returnedCount: 3,
+            cursor: "2",
+            nextCursor: "4",
+            hasMore: true,
+            fetchedNewCount: 2,
+            servedFromCache: false,
+            contentKinds: ["article", "podcast"],
+            sourceDomains: ["theguardian.com", "nytimes.com", "podcasts.apple.com"]
+        )
+
+        let afterPage2 = try #require(
+            store.appendPaginatedArticles(
+                authorID: "auth_ob_paginated",
+                domain: "theguardian.com",
+                authorName: "Oliver Bullough",
+                page: page2,
+                updatePaginationCursor: true,
+                now: now
+            )
+        )
+
+        #expect(afterPage2.articles.count == 4)
+        #expect(afterPage2.articles[0].title == "Article One")
+        #expect(afterPage2.articles[1].summary == "Backfilled summary on duplicate URL.")
+        #expect(afterPage2.articles[2].sourceDomain == "nytimes.com")
+        #expect(afterPage2.articles[3].isPodcast == true)
+        #expect(afterPage2.articles[3].audioURL == "https://cdn.example.com/ep1.mp3")
+        #expect(afterPage2.hasMore == true)
+        #expect(afterPage2.nextCursor == "4")
+        #expect(afterPage2.resolvedArticleCount == 6)
+        #expect(Set(afterPage2.contentKinds ?? []) == Set(["article", "podcast"]))
+        #expect(Set(afterPage2.sourceDomains ?? []) == Set(["theguardian.com", "nytimes.com", "podcasts.apple.com"]))
+        // Multi-author isolation MUST remain unbroken
+        #expect(store.profile(forDomain: "theguardian.com", now: now) == nil)
+
+        // Filtered kind=podcast fetch with updatePaginationCursor: false appends podcast WITHOUT clobbering the "all" cursor
+        let podcastFilteredPage = AuthorArticlesPageResponseDTO(
+            authorID: "auth_ob_paginated",
+            articles: [
+                AuthorResolvedArticle(
+                    title: "Second Podcast Appearance",
+                    url: "https://podcasts.apple.com/us/podcast/episode-2/id888?i=202",
+                    sourceName: "Longform Podcast",
+                    readingTimeMinutes: 55,
+                    sourceDomain: "podcasts.apple.com",
+                    contentKind: "podcast",
+                    audioURL: "https://cdn.example.com/ep2.mp3"
+                )
+            ],
+            articleCount: 6,
+            returnedCount: 1,
+            cursor: "0",
+            nextCursor: nil,
+            hasMore: false,
+            contentKinds: ["article", "podcast"],
+            sourceDomains: ["podcasts.apple.com"]
+        )
+        let afterFiltered = try #require(
+            store.appendPaginatedArticles(
+                authorID: "auth_ob_paginated",
+                domain: "theguardian.com",
+                authorName: "Oliver Bullough",
+                page: podcastFilteredPage,
+                updatePaginationCursor: false,
+                now: now
+            )
+        )
+        #expect(afterFiltered.articles.count == 5)
+        #expect(afterFiltered.hasMore == true)
+        #expect(afterFiltered.nextCursor == "4")
+
+        // Final "all" page exhausts pagination
+        let finalPage = AuthorArticlesPageResponseDTO(
+            authorID: "auth_ob_paginated",
+            articles: [
+                AuthorResolvedArticle(
+                    title: "Final Archive Essay",
+                    url: "https://www.theatlantic.com/ideas/archive/2026/09/final-essay/",
+                    sourceName: "The Atlantic",
+                    readingTimeMinutes: 14,
+                    sourceDomain: "theatlantic.com",
+                    contentKind: "article"
+                )
+            ],
+            articleCount: 6,
+            returnedCount: 1,
+            cursor: "4",
+            nextCursor: nil,
+            hasMore: false,
+            contentKinds: ["article", "podcast"],
+            sourceDomains: ["theguardian.com", "nytimes.com", "podcasts.apple.com", "theatlantic.com"]
+        )
+        let afterFinal = try #require(
+            store.appendPaginatedArticles(
+                authorID: "auth_ob_paginated",
+                domain: "theguardian.com",
+                authorName: "Oliver Bullough",
+                page: finalPage,
+                updatePaginationCursor: true,
+                now: now
+            )
+        )
+        #expect(afterFinal.articles.count == 6)
+        #expect(afterFinal.hasMore == false)
+        #expect(afterFinal.nextCursor == nil)
+
+        // Cold reload from v3 disk file renders all 6 persisted works + metadata instantly
+        let reloaded = AuthorRegistryCacheStore(cacheDirectory: dir)
+        let cachedProfile = try #require(
+            reloaded.profile(
+                forAuthorID: "auth_ob_paginated",
+                authorName: "Oliver Bullough",
+                domain: "theguardian.com",
+                now: now
+            )
+        )
+        #expect(cachedProfile.articles.count == 6)
+        #expect(cachedProfile.hasMore == false)
+        #expect(cachedProfile.nextCursor == nil)
+        #expect(cachedProfile.bio == "Investigative journalist and author.")
+        #expect(cachedProfile.articles.filter(\.isPodcast).count == 2)
+        #expect(cachedProfile.articles.first(where: { $0.isPodcast })?.audioURL == "https://cdn.example.com/ep1.mp3")
+        #expect(cachedProfile.resolvedSourceDomains.contains("theatlantic.com"))
+        #expect(reloaded.profile(forDomain: "theguardian.com", now: now) == nil)
+    }
+
+    @Test("appendPaginatedArticles updates verified personal sites across bare-domain and authorID keys safely under TSan")
+    func appendPaginatedArticlesPersonalSiteAndConcurrency() async throws {
+        let dir = try makeTempCacheDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = AuthorRegistryCacheStore(cacheDirectory: dir)
+        store.recordDiscovered(
+            domain: "paulgraham.com",
+            displayName: "Paul Graham",
+            avatarURL: "https://unavatar.io/x/paulg",
+            feedURL: "https://www.aaronsw.com/2002/feeds/pgessays.rss",
+            isPersonalSite: true,
+            articles: [
+                AuthorResolvedArticle(
+                    title: "Founder Mode",
+                    url: "https://paulgraham.com/foundermode.html",
+                    sourceName: "Paul Graham",
+                    sourceDomain: "paulgraham.com",
+                    contentKind: "article"
+                )
+            ],
+            authorID: "auth_pg_personal",
+            articleCount: 25,
+            hasMore: true,
+            nextCursor: "1",
+            contentKinds: ["article"],
+            sourceDomains: ["paulgraham.com"]
+        )
+
+        await withTaskGroup(of: Void.self) { group in
+            for pageIdx in 1...6 {
+                group.addTask {
+                    let page = AuthorArticlesPageResponseDTO(
+                        authorID: "auth_pg_personal",
+                        articles: [
+                            AuthorResolvedArticle(
+                                title: "Essay \(pageIdx)",
+                                url: "https://paulgraham.com/essay-\(pageIdx).html",
+                                sourceName: "Paul Graham",
+                                sourceDomain: "paulgraham.com",
+                                contentKind: "article"
+                            )
+                        ],
+                        articleCount: 25,
+                        returnedCount: 1,
+                        cursor: "\(pageIdx)",
+                        nextCursor: "\(pageIdx + 1)",
+                        hasMore: true,
+                        contentKinds: ["article"],
+                        sourceDomains: ["paulgraham.com"]
+                    )
+                    store.appendPaginatedArticles(
+                        authorID: "auth_pg_personal",
+                        domain: "paulgraham.com",
+                        authorName: "Paul Graham",
+                        page: page
+                    )
+                }
+            }
+        }
+
+        let byDomain = try #require(store.profile(forDomain: "paulgraham.com"))
+        let byID = try #require(store.profile(forAuthorID: "auth_pg_personal", authorName: "Paul Graham", domain: "paulgraham.com"))
+        #expect(byDomain.articles.count == 7)
+        #expect(byID.articles.count == 7)
+        #expect(byDomain.hasMore == true)
+    }
 }

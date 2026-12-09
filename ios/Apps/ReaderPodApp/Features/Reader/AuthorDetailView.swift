@@ -1,17 +1,13 @@
-import os
 import ReaderPodCore
 import SwiftUI
 import UserNotifications
 #if canImport(UIKit)
-import SafariServices
 import UIKit
 #endif
 
 // MARK: - Author Detail View (Figma `03C_author_detail`)
 
 public struct AuthorDetailView: View {
-    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "AuthorDetailView")
-
     public let authorName: String
     public let sourceDomainHint: String?
     public let sourceArticleURLHint: String?
@@ -19,7 +15,6 @@ public struct AuthorDetailView: View {
     public let authorAvatarURLHint: String?
     @Bindable var store: ReaderPodAppStore
 
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
     @State private var notificationsEnabled: Bool = false
@@ -38,10 +33,21 @@ public struct AuthorDetailView: View {
         case mailUnavailable = "Mail Unavailable"
         var id: String { rawValue }
     }
+
     @State private var isLoadingFeed: Bool = false
     @State private var isRefreshingInBackground: Bool = false
     @State private var feedErrorMessage: String? = nil
     @State private var resolvedProfile: AuthorEntityProfile? = nil
+    @State private var selectedFilter: AuthorWorkFilter = .all
+    @State private var isBioExpanded: Bool = false
+    @State private var hasMoreArticles: Bool = false
+    @State private var nextArticlesCursor: String? = nil
+    @State private var isLoadingMoreArticles: Bool = false
+    @State private var paginationErrorMessage: String? = nil
+    @State private var knownServerArticleCount: Int = 0
+    @State private var filterHasMore: [AuthorWorkFilter: Bool] = [:]
+    @State private var filterNextCursor: [AuthorWorkFilter: String?] = [:]
+    @State private var paginationTask: Task<Void, Never>? = nil
 
     public init(
         authorName: String,
@@ -98,38 +104,17 @@ public struct AuthorDetailView: View {
     }
 
     private var targetXHandle: String? {
-        if let hintURL = sourceArticleURLHint,
-           let handle = AuthorIdentityMatcher.extractXHandle(from: hintURL) {
-            return handle
-        }
-        if let inline = AuthorIdentityMatcher.extractInlineXHandle(from: authorName)
-            ?? AuthorIdentityMatcher.extractInlineXHandle(from: displayAuthorName) {
-            return inline
-        }
-        for item in store.items {
-            guard AuthorIdentityMatcher.isXHost(item.sourceDomain) || AuthorIdentityMatcher.isXHost(item.canonicalURL),
-                  let handle = AuthorIdentityMatcher.extractXHandle(from: item.canonicalURL) else {
-                continue
-            }
-            if AuthorIdentityMatcher.matchesArticle(
-                targetAuthorNames: targetAuthorNames,
-                targetDomain: "x.com",
-                targetXHandle: nil,
-                isMultiAuthorHost: true,
-                itemAuthors: item.authors,
-                itemAuthorsDisplay: item.authorsDisplay,
-                itemDomain: item.sourceDomain,
-                itemCanonicalURL: item.canonicalURL
-            ) {
-                return handle
-            }
-        }
-        return nil
+        AuthorDirectory.resolveTargetXHandle(
+            authorName: authorName,
+            displayAuthorName: displayAuthorName,
+            sourceArticleURLHint: sourceArticleURLHint,
+            targetAuthorNames: targetAuthorNames,
+            store: store
+        )
     }
 
     private var matchingStaticEssays: [DiscoverCardItem] {
-        let candidates = ArticleEditorialMetadata.authorEssays(for: displayAuthorName)
-        return candidates.filter { card in
+        ArticleEditorialMetadata.authorEssays(for: displayAuthorName).filter { card in
             AuthorIdentityMatcher.matchesArticle(
                 targetAuthorNames: targetAuthorNames,
                 targetDomain: normalizedDomain,
@@ -144,241 +129,121 @@ public struct AuthorDetailView: View {
     }
 
     private var localAuthorEssays: [DiscoverCardItem] {
-        let libraryMatches: [DiscoverCardItem] = store.items.compactMap { item in
-            guard AuthorIdentityMatcher.matchesArticle(
-                targetAuthorNames: targetAuthorNames,
-                targetDomain: normalizedDomain,
-                targetXHandle: targetXHandle,
-                isMultiAuthorHost: isMultiAuthorHost,
-                itemAuthors: item.authors,
-                itemAuthorsDisplay: item.authorsDisplay,
-                itemDomain: item.sourceDomain,
-                itemCanonicalURL: item.canonicalURL
-            ) else {
-                return nil
-            }
-
-            let rowArtworkURL = ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString
-                ?? item.authorAvatarURL
-                ?? AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.authorsDisplay, domain: item.sourceDomain)?.absoluteString
-
-            return DiscoverCardItem(
-                id: "local-\(item.id)",
-                articleID: item.articleID,
-                canonicalURL: item.canonicalURL,
-                sourceName: item.authorsDisplay.isEmpty ? displayAuthorName : item.authorsDisplay,
-                sourceDomain: item.sourceDomain,
-                authors: item.authors.isEmpty ? [displayAuthorName] : item.authors,
-                primaryAuthorID: item.authorID ?? effectiveAuthorID,
-                authorAvatarURL: item.authorAvatarURL ?? resolvedAvatarURL?.absoluteString,
-                title: item.title,
-                summary: item.summary,
-                detectedLanguage: "en",
-                translatedTitle: nil,
-                translatedSummary: nil,
-                readingTimeMinutes: max(1, item.estimatedMinutes),
-                coverImageURL: rowArtworkURL,
-                editorialTone: .slate,
-                topics: item.tags,
-                reasonKind: .favoriteAuthor,
-                reasonLabel: "From \(displayAuthorName)",
-                publishedAt: item.publishedAt ?? item.savedAt,
-                blocks: item.blocks
-            )
-        }
-        let discoverPool = store.liveDiscoverSections.flatMap(\.items) + store.discoverCatalog.flatMap(\.items)
-        let discoverMatches = discoverPool.filter { card in
-            AuthorIdentityMatcher.matchesArticle(
-                targetAuthorNames: targetAuthorNames,
-                targetDomain: normalizedDomain,
-                targetXHandle: targetXHandle,
-                isMultiAuthorHost: isMultiAuthorHost,
-                itemAuthors: card.authors,
-                itemAuthorsDisplay: card.primaryAuthor,
-                itemDomain: card.sourceDomain,
-                itemCanonicalURL: card.canonicalURL
-            )
-        }
-        return libraryMatches + discoverMatches
-    }
-
-    private var combinedEssays: [DiscoverCardItem] {
-        var seenURLs: Set<String> = []
-        var seenTitles: Set<String> = []
-        var merged: [DiscoverCardItem] = []
-
-        for essay in liveEssays + localAuthorEssays + matchingStaticEssays {
-            let urlKey = ReaderPodAppStore.normalizedCanonicalURLKey(essay.canonicalURL)
-            let titleKey = essay.title
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-
-            if !urlKey.isEmpty && seenURLs.contains(urlKey) {
-                continue
-            }
-            if !titleKey.isEmpty && seenTitles.contains(titleKey) {
-                continue
-            }
-            if !urlKey.isEmpty {
-                seenURLs.insert(urlKey)
-            }
-            if !titleKey.isEmpty {
-                seenTitles.insert(titleKey)
-            }
-            merged.append(essay)
-        }
-        return merged
-    }
-
-    private var primaryDomain: String {
-        if let profileDomain = compatibleResolvedProfile?.domain, !profileDomain.isEmpty {
-            return profileDomain
-        }
-        if let hint = sourceDomainHint?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !hint.isEmpty,
-           !AuthorDirectory.isSharedHostingDomain(hint) {
-            return hint
-        }
-        if let localProfile = AuthorDirectory.profile(forAuthorID: authorID, authorName: authorName, domain: sourceDomainHint),
-           !localProfile.domain.isEmpty {
-            return localProfile.domain
-        }
-        if let libraryDomain = store.items.first(where: {
-            $0.authorsDisplay.caseInsensitiveCompare(authorName) == .orderedSame
-                || $0.authors.contains(where: { $0.caseInsensitiveCompare(authorName) == .orderedSame })
-        })?.sourceDomain, !libraryDomain.isEmpty {
-            return libraryDomain
-        }
-        let curated = ArticleEditorialMetadata.authorEssays(for: authorName)
-        if let essayDomain = curated.first(where: { card in
-            card.authors.contains(where: { $0.localizedCaseInsensitiveContains(authorName) })
-        })?.sourceDomain, !essayDomain.isEmpty {
-            return essayDomain
-        }
-        let trimmedAuthor = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedAuthor.contains(".") && !trimmedAuthor.contains(" ") {
-            return trimmedAuthor
-        }
-        if let subDomain = store.subscriptions.first(where: {
-            $0.title.caseInsensitiveCompare(authorName) == .orderedSame
-        })?.siteDomain, !subDomain.isEmpty {
-            return subDomain
-        }
-        return ""
-    }
-
-    private var normalizedDomain: String {
-        Self.cleanDomain(primaryDomain)
-    }
-
-    private var resolvedAvatarURL: URL? {
-        if let raw = compatibleResolvedProfile?.avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let url = Self.validHTTPURL(raw) {
-            return url
-        }
-        if let hint = authorAvatarURLHint?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let url = Self.validHTTPURL(hint) {
-            return url
-        }
-        return AuthorAvatarCache.url(
-            authorID: effectiveAuthorID,
-            itemID: "",
-            authorName: displayAuthorName,
-            domain: normalizedDomain.isEmpty ? sourceDomainHint : normalizedDomain
+        AuthorDirectory.matchingLocalEssays(
+            store: store,
+            targetAuthorNames: targetAuthorNames,
+            normalizedDomain: normalizedDomain,
+            targetXHandle: targetXHandle,
+            isMultiAuthorHost: isMultiAuthorHost,
+            displayAuthorName: displayAuthorName,
+            effectiveAuthorID: effectiveAuthorID,
+            resolvedAvatarURL: resolvedAvatarURL
         )
     }
 
-    private var displayedArticleCount: Int {
-        max(compatibleResolvedProfile?.articleCount ?? 0, combinedEssays.count)
+    private var combinedEssays: [DiscoverCardItem] {
+        AuthorDirectory.deduplicatedEssays([liveEssays, localAuthorEssays, matchingStaticEssays])
     }
 
-    private static func validHTTPURL(_ raw: String) -> URL? {
-        guard !raw.isEmpty,
-              let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
-            return nil
+    private var primaryDomain: String {
+        AuthorDirectory.resolvePrimaryDomain(
+            profile: compatibleResolvedProfile,
+            sourceDomainHint: sourceDomainHint,
+            authorID: authorID,
+            authorName: authorName,
+            store: store
+        )
+    }
+
+    private var normalizedDomain: String {
+        AuthorDirectory.normalizedDomain(from: primaryDomain)
+    }
+
+    private var resolvedAvatarURL: URL? {
+        AuthorDirectory.resolvedAvatarURL(
+            profile: compatibleResolvedProfile,
+            avatarHint: authorAvatarURLHint,
+            authorID: effectiveAuthorID,
+            displayAuthorName: displayAuthorName,
+            normalizedDomain: normalizedDomain,
+            sourceDomainHint: sourceDomainHint
+        )
+    }
+
+    private var resolvedBio: String? {
+        guard let raw = compatibleResolvedProfile?.bio?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private var distinctSourceDomains: [String] {
+        AuthorDirectory.distinctSourceDomains(primaryDomain: normalizedDomain, profileDomains: compatibleResolvedProfile?.sourceDomains, essays: combinedEssays)
+    }
+
+    private var availableContentKinds: Set<String> {
+        AuthorDirectory.availableContentKinds(profileKinds: compatibleResolvedProfile?.contentKinds, essays: combinedEssays)
+    }
+
+    private var hasPodcastWorks: Bool { availableContentKinds.contains("podcast") }
+
+    private var hasWrittenWorks: Bool {
+        availableContentKinds.contains { $0 != "podcast" && $0 != "video" } || combinedEssays.contains { !$0.isPodcast }
+    }
+
+    private var shouldShowContentFilter: Bool { hasPodcastWorks && hasWrittenWorks }
+
+    private var displayedEssays: [DiscoverCardItem] {
+        switch selectedFilter {
+        case .all: return combinedEssays
+        case .article: return combinedEssays.filter { !$0.isPodcast }
+        case .podcast: return combinedEssays.filter(\.isPodcast)
         }
-        return url
+    }
+
+    private var displayedArticleCount: Int {
+        max(compatibleResolvedProfile?.articleCount ?? 0, knownServerArticleCount, combinedEssays.count)
+    }
+
+    private var headerSubtitleText: String {
+        AuthorDirectory.headerSubtitle(distinctDomains: distinctSourceDomains, displayedCount: displayedArticleCount, hasMore: hasMoreArticles)
+    }
+
+    private var activeHasMore: Bool {
+        selectedFilter == .all ? hasMoreArticles : (filterHasMore[selectedFilter] ?? hasMoreArticles)
+    }
+
+    private var activeNextCursor: String? {
+        if selectedFilter == .all { return nextArticlesCursor }
+        return filterNextCursor[selectedFilter] ?? String(displayedEssays.count)
     }
 
     private var notificationDefaultsKey: String {
         let domainKey = AuthorDirectory.normalizedDomain(from: existingSubscription?.siteDomain ?? primaryDomain)
-        let key = domainKey.isEmpty
-            ? displayAuthorName.lowercased().replacingOccurrences(of: " ", with: "-")
-            : domainKey
+        let key = domainKey.isEmpty ? displayAuthorName.lowercased().replacingOccurrences(of: " ", with: "-") : domainKey
         return "readerpod.notifications.feed.\(key)"
-    }
-
-    private static func normalizeFeedURL(_ raw: String) -> String {
-        var normalized = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        while normalized.hasSuffix("/") {
-            normalized.removeLast()
-        }
-        return normalized
-    }
-
-    private static func isMultiAuthorFeedURL(_ feedURL: String) -> Bool {
-        let lower = feedURL.lowercased()
-        return lower.contains("/author/") || lower.contains("/authors/") || lower.contains("/profile/") || lower.contains("/column/")
     }
 
     private var resolvedFeedURL: String? {
         if let discoveredFeedURL, !discoveredFeedURL.isEmpty { return discoveredFeedURL }
-        if let profileFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !profileFeed.isEmpty {
-            return profileFeed
-        }
-        // Fail-closed: NEVER fabricate a guessed `https://<domain>/feed` URL on the client.
-        // Verified personal/author feeds come exclusively from Edge `/v1/authors/resolve` or RSS discovery.
+        if let profileFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !profileFeed.isEmpty { return profileFeed }
         return nil
     }
 
     private var isMultiAuthorHost: Bool {
-        if AuthorIdentityMatcher.isSharedHostingDomain(normalizedDomain) {
-            return true
-        }
-        if let profile = compatibleResolvedProfile {
-            if !profile.isPersonalSite {
-                return true
-            }
-            if let profileFeed = profile.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !profileFeed.isEmpty,
-               Self.isMultiAuthorFeedURL(profileFeed) {
-                return true
-            }
-            return false
-        }
-        // Fail-closed while profile is unresolved: if the author's name does not match the domain brand,
-        // assume the domain may be a multi-author publication until server verification confirms otherwise.
-        return !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: normalizedDomain)
+        AuthorDirectory.isMultiAuthorHost(normalizedDomain: normalizedDomain, displayAuthorName: displayAuthorName, profile: compatibleResolvedProfile)
     }
 
     private var existingSubscription: FeedSubscriptionItem? {
-        if let feedURL = resolvedFeedURL {
-            let normalizedTargetFeed = Self.normalizeFeedURL(feedURL)
-            if !normalizedTargetFeed.isEmpty,
-               let byFeed = store.subscriptions.first(where: { Self.normalizeFeedURL($0.feedURL) == normalizedTargetFeed }) {
-                return byFeed
-            }
-        }
-
-        return store.subscriptions.first { sub in
-            if !isMultiAuthorHost,
-               !normalizedDomain.isEmpty,
-               !Self.isMultiAuthorFeedURL(sub.feedURL),
-               Self.cleanDomain(sub.siteDomain) == normalizedDomain {
-                return true
-            }
-            return sub.title.caseInsensitiveCompare(displayAuthorName) == .orderedSame
-                || sub.title.caseInsensitiveCompare(authorName) == .orderedSame
-        }
+        AuthorDirectory.findExistingSubscription(
+            in: store.subscriptions,
+            resolvedFeedURL: resolvedFeedURL,
+            isMultiAuthorHost: isMultiAuthorHost,
+            normalizedDomain: normalizedDomain,
+            displayAuthorName: displayAuthorName,
+            authorName: authorName
+        )
     }
 
-    private var isFollowing: Bool {
-        existingSubscription != nil
-    }
+    private var isFollowing: Bool { existingSubscription != nil }
 
     public var body: some View {
         ZStack(alignment: .bottom) {
@@ -387,14 +252,19 @@ public struct AuthorDetailView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     authorHeaderView
-                        .padding(.top, 12)
+                        .padding(.top, DesignTokens.Spacing.md)
 
                     splitFollowPillView
-                        .padding(.top, 4)
-                        .padding(.bottom, 14)
+                        .padding(.top, DesignTokens.Spacing.xs)
+                        .padding(.bottom, shouldShowContentFilter ? DesignTokens.Spacing.xs : 14)
+
+                    if shouldShowContentFilter {
+                        contentKindFilterView
+                            .padding(.bottom, DesignTokens.Spacing.sm)
+                    }
 
                     essaysSectionView
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, DesignTokens.Spacing.xl)
                         .padding(.bottom, 40)
                 }
             }
@@ -434,6 +304,10 @@ public struct AuthorDetailView: View {
         .onAppear {
             notificationsEnabled = UserDefaults.standard.bool(forKey: notificationDefaultsKey)
         }
+        .onDisappear {
+            paginationTask?.cancel()
+            paginationTask = nil
+        }
         .task(id: "\(authorID ?? "")|\(authorName)|\(sourceDomainHint ?? "")") {
             await loadAuthorProfileAndFeed()
         }
@@ -468,31 +342,17 @@ public struct AuthorDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    if isFollowing {
-                        Button(role: .destructive) {
-                            toggleFollow()
-                        } label: {
-                            Label("Unfollow", systemImage: "person.badge.minus")
-                        }
-                    } else {
-                        Button {
-                            toggleFollow()
-                        } label: {
-                            Label("Follow", systemImage: "person.badge.plus")
-                        }
+                    Button(role: isFollowing ? .destructive : nil) {
+                        toggleFollow()
+                    } label: {
+                        Label(isFollowing ? "Unfollow" : "Follow", systemImage: isFollowing ? "person.badge.minus" : "person.badge.plus")
                     }
-
                     Button {
                         toggleNotifications()
                     } label: {
-                        Label(
-                            notificationsEnabled ? "Turn off Notifications" : "Get Notifications",
-                            systemImage: notificationsEnabled ? "bell.slash" : "bell"
-                        )
+                        Label(notificationsEnabled ? "Turn off Notifications" : "Get Notifications", systemImage: notificationsEnabled ? "bell.slash" : "bell")
                     }
-
                     Divider()
-
                     Button {
                         reportAuthorIssue()
                     } label: {
@@ -516,32 +376,93 @@ public struct AuthorDetailView: View {
                 avatarURL: resolvedAvatarURL,
                 isPersonalSite: !isMultiAuthorHost,
                 size: 82,
-                cornerRadius: 22
+                cornerRadius: DesignTokens.Radius.xl
             )
 
-            VStack(spacing: 4) {
+            VStack(spacing: DesignTokens.Spacing.xs) {
                 Text(displayAuthorName)
                     .font(.title2.weight(.bold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .multilineTextAlignment(.center)
 
-                let subtitleText: String = {
-                    var parts: [String] = []
-                    if !normalizedDomain.isEmpty { parts.append(normalizedDomain) }
-                    if displayedArticleCount > 0 {
-                        parts.append(displayedArticleCount == 1 ? "1 article" : "\(displayedArticleCount) articles")
+                if !headerSubtitleText.isEmpty {
+                    Text(headerSubtitleText)
+                        .font(DesignTokens.Typography.subheadline)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("author.header.subtitle")
+                }
+
+                if let bio = resolvedBio {
+                    Button {
+                        withAnimation(.snappy) {
+                            isBioExpanded.toggle()
+                        }
+                    } label: {
+                        Text(bio)
+                            .font(DesignTokens.Typography.subheadline)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(isBioExpanded ? nil : 3)
+                            .frame(maxWidth: 340)
+                            .padding(.top, DesignTokens.Spacing.xs)
+                            .contentShape(Rectangle())
                     }
-                    return parts.joined(separator: " · ")
-                }()
-                if !subtitleText.isEmpty {
-                    Text(subtitleText)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("author.header.bio")
+                    .accessibilityHint(isBioExpanded ? "Double tap to collapse bio" : "Double tap to expand bio")
                 }
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, DesignTokens.Spacing.xxl)
         }
+    }
+
+    private var contentKindFilterView: some View {
+        ViewThatFits(in: .horizontal) {
+            contentKindFilterRow
+            ScrollView(.horizontal, showsIndicators: false) {
+                contentKindFilterRow
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private var contentKindFilterRow: some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+            ForEach(AuthorWorkFilter.allCases) { filter in
+                let isSelected = selectedFilter == filter
+                let foreground = isSelected ? DesignTokens.Colors.systemBackground : DesignTokens.Colors.textPrimary
+                let background = isSelected ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.groupedSurface
+                Button {
+                    selectWorkFilter(filter)
+                } label: {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        if let icon = filter.systemImage {
+                            Image(systemName: icon)
+                                .font(DesignTokens.Typography.captionSemibold)
+                        }
+                        Text(filter.label)
+                            .font(DesignTokens.Typography.subheadlineMedium)
+                    }
+                    .foregroundStyle(foreground)
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
+                    .frame(minHeight: 44)
+                    .background(background, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(
+                            isSelected ? Color.clear : DesignTokens.Colors.hairlineBorder(for: colorScheme),
+                            lineWidth: DesignTokens.Border.hairline
+                        )
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(filter.accessibilityIdentifier)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, DesignTokens.Spacing.xl)
     }
 
     @ViewBuilder
@@ -672,132 +593,248 @@ public struct AuthorDetailView: View {
                     .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
-                ForEach(combinedEssays) { essay in
-                    let isSaved = store.isDiscoverCardSaved(essay)
-                    let rowArtworkURL: URL? = {
-                        if let cover = essay.coverImageURL, let coverURL = URL(string: cover) {
-                            return coverURL
-                        }
-                        // For multi-author publications without a cover thumbnail, show the publication mark (Figma 03C).
-                        if isMultiAuthorHost
-                            || AuthorIdentityMatcher.isSharedHostingDomain(essay.sourceDomain)
-                            || !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: essay.sourceDomain) {
-                            return nil
-                        }
-                        if let cachedRowAvatar = AuthorAvatarCache.url(
-                            authorID: essay.primaryAuthorID ?? effectiveAuthorID,
-                            itemID: essay.articleID,
-                            authorName: essay.primaryAuthor,
-                            domain: essay.sourceDomain
-                        ) {
-                            return cachedRowAvatar
-                        }
-                        let isVerifiedAuthorArticle = AuthorIdentityMatcher.matchesArticle(
-                            targetAuthorNames: targetAuthorNames,
-                            targetDomain: normalizedDomain,
-                            targetXHandle: targetXHandle,
-                            isMultiAuthorHost: isMultiAuthorHost,
-                            itemAuthors: essay.authors,
-                            itemAuthorsDisplay: essay.primaryAuthor,
-                            itemDomain: essay.sourceDomain,
-                            itemCanonicalURL: essay.canonicalURL
+                let visibleEssays = displayedEssays
+                if visibleEssays.isEmpty {
+                    if isLoadingMoreArticles {
+                        paginationLoadingFooterView
+                    } else {
+                        ContentUnavailableView(
+                            selectedFilter == .podcast ? "No Podcasts Yet" : "No Articles Yet",
+                            systemImage: selectedFilter == .podcast ? "headphones" : "doc.text",
+                            description: Text("No matching \(selectedFilter.label.lowercased()) loaded yet for \(displayAuthorName).")
                         )
-                        return isVerifiedAuthorArticle ? resolvedAvatarURL : nil
-                    }()
-                    HStack(alignment: .top, spacing: 8) {
-                        Button {
-                            pushedArticle = store.makePreviewItem(from: essay)
-                        } label: {
-                            HStack(alignment: .top, spacing: 14) {
-                                SourceFaviconView(
-                                    domain: essay.sourceDomain,
-                                    fallbackTitle: essay.sourceName,
-                                    artworkURL: rowArtworkURL,
-                                    size: 44,
-                                    cornerRadius: 10
-                                )
-
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(essay.title)
-                                        .font(.headline.weight(.bold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-
-                                    if !essay.summary.isEmpty {
-                                        Text(essay.summary)
-                                            .font(.system(.subheadline, design: .serif))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                    }
-
-                                    Text(essayMetadataLine(for: essay))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .padding(.top, 2)
-                                }
-
-                                Spacer(minLength: 0)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            let saved = store.toggleDiscoverCardInQueue(essay, suppressBanner: true)
-                            showToast(saved ? "Saved to your Queue" : "Removed from Queue")
-                        } label: {
-                            Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(isSaved ? .primary : .secondary)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isSaved ? "Remove \(essay.title) from Queue" : "Save \(essay.title) to Queue")
+                        .padding(.vertical, DesignTokens.Spacing.lg)
                     }
-                    .contextMenu {
-                        Button {
-                            let saved = store.toggleDiscoverCardInQueue(essay, suppressBanner: true)
-                            showToast(saved ? "Saved to your Queue" : "Removed from Queue")
-                        } label: {
-                            Label(
-                                isSaved ? "Remove from Queue" : "Save to Queue",
-                                systemImage: isSaved ? "bookmark.slash" : "bookmark"
-                            )
-                        }
+                } else {
+                    let triggerThreshold = max(0, visibleEssays.count - 5)
+                    let paginationTriggerIDs = Set(visibleEssays.dropFirst(triggerThreshold).map(\.id))
+
+                    ForEach(visibleEssays) { essay in
+                        essayRowView(for: essay)
+                            .onAppear {
+                                if paginationTriggerIDs.contains(essay.id) {
+                                    triggerLoadMoreIfNeeded()
+                                }
+                            }
+                    }
+
+                    if isLoadingMoreArticles {
+                        paginationLoadingFooterView
+                    } else if let paginationErrorMessage {
+                        paginationRetryFooterView(message: paginationErrorMessage)
+                    } else if activeHasMore, effectiveAuthorID != nil {
+                        paginationLoadMoreButtonView
                     }
                 }
             }
         }
     }
 
+    private func essayRowView(for essay: DiscoverCardItem) -> some View {
+        let isSaved = store.isDiscoverCardSaved(essay)
+        let rowDomain = AuthorDirectory.normalizedDomain(
+            from: essay.sourceDomain.isEmpty ? essay.canonicalURL : essay.sourceDomain
+        )
+        let rowSource = AuthorDirectory.rowSourceLabel(
+            sourceName: essay.sourceName,
+            sourceDomain: rowDomain,
+            displayAuthorName: displayAuthorName
+        )
+        let rowArtworkURL = AuthorDirectory.resolveRowArtworkURL(
+            for: essay,
+            rowDomain: rowDomain,
+            displayAuthorName: displayAuthorName,
+            normalizedDomain: normalizedDomain,
+            targetAuthorNames: targetAuthorNames,
+            targetXHandle: targetXHandle,
+            isMultiAuthorHost: isMultiAuthorHost,
+            effectiveAuthorID: effectiveAuthorID,
+            resolvedAvatarURL: resolvedAvatarURL
+        )
+
+        return HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
+            Button {
+                pushedArticle = store.makePreviewItem(from: essay)
+            } label: {
+                HStack(alignment: .top, spacing: 14) {
+                    SourceFaviconView(
+                        domain: rowDomain,
+                        fallbackTitle: rowSource,
+                        artworkURL: rowArtworkURL,
+                        size: 44,
+                        cornerRadius: 10
+                    )
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(essay.title)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        if !essay.summary.isEmpty {
+                            Text(essay.summary)
+                                .font(.system(.subheadline, design: .serif))
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            if !rowDomain.isEmpty {
+                                SourceFaviconView(
+                                    domain: rowDomain,
+                                    fallbackTitle: rowSource,
+                                    artworkURL: nil,
+                                    size: 14,
+                                    cornerRadius: 3,
+                                    preferSiteIconOnly: true
+                                )
+                            }
+
+                            if essay.isPodcast {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "headphones")
+                                        .font(.caption2.weight(.semibold))
+                                    Text("Podcast")
+                                        .font(DesignTokens.Typography.captionSemibold)
+                                }
+                                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(DesignTokens.Colors.groupedSurface, in: Capsule())
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        DesignTokens.Colors.hairlineBorder(for: colorScheme),
+                                        lineWidth: DesignTokens.Border.hairline
+                                    )
+                                )
+                                .fixedSize()
+                            }
+
+                            Text(AuthorDirectory.essayMetadataLine(for: essay, sourceLabel: rowSource))
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.top, 2)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                let saved = store.toggleDiscoverCardInQueue(essay, suppressBanner: true)
+                showToast(saved ? "Saved to your Queue" : "Removed from Queue")
+            } label: {
+                Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .foregroundStyle(isSaved ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.textSecondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isSaved ? "Remove \(essay.title) from Queue" : "Save \(essay.title) to Queue")
+        }
+        .contextMenu {
+            Button {
+                let saved = store.toggleDiscoverCardInQueue(essay, suppressBanner: true)
+                showToast(saved ? "Saved to your Queue" : "Removed from Queue")
+            } label: {
+                Label(
+                    isSaved ? "Remove from Queue" : "Save to Queue",
+                    systemImage: isSaved ? "bookmark.slash" : "bookmark"
+                )
+            }
+        }
+    }
+
+    private var paginationLoadingFooterView: some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Loading more works…")
+                .font(DesignTokens.Typography.footnote)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, DesignTokens.Spacing.md)
+        .accessibilityIdentifier("author.pagination.loading")
+    }
+
+    private func paginationRetryFooterView(message: String) -> some View {
+        VStack(spacing: DesignTokens.Spacing.sm) {
+            Text(message)
+                .font(DesignTokens.Typography.footnote)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+            paginationLoadMoreButtonView
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, DesignTokens.Spacing.sm)
+    }
+
+    private var paginationLoadMoreButtonView: some View {
+        HStack {
+            Spacer(minLength: 0)
+            Button {
+                triggerLoadMoreIfNeeded()
+            } label: {
+                Text("Load more")
+                    .font(DesignTokens.Typography.subheadlineMedium)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .padding(.horizontal, DesignTokens.Spacing.xl)
+                    .frame(minHeight: 44)
+                    .background(DesignTokens.Colors.groupedSurface, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(
+                            DesignTokens.Colors.hairlineBorder(for: colorScheme),
+                            lineWidth: DesignTokens.Border.hairline
+                        )
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("author.pagination.loadMore")
+            Spacer(minLength: 0)
+        }
+        .padding(.top, DesignTokens.Spacing.xs)
+    }
+
     // MARK: - Profile & Live RSS Resolution
+
+    private var remoteAuthorHint: String? {
+        let trimmed = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed.contains(".") && !trimmed.contains(" ")) ? nil : trimmed
+    }
 
     @MainActor
     private func loadAuthorProfileAndFeed(forceRefresh: Bool = false) async {
         feedErrorMessage = nil
+        paginationErrorMessage = nil
+        if forceRefresh {
+            paginationTask?.cancel()
+            paginationTask = nil
+            isLoadingMoreArticles = false
+            filterHasMore = [:]
+            filterNextCursor = [:]
+            knownServerArticleCount = 0
+        }
         defer {
             isLoadingFeed = false
             isRefreshingInBackground = false
         }
 
-        let hintDomain = sourceDomainHint.map(Self.cleanDomain) ?? ""
-        var profile = AuthorDirectory.profile(
-            forAuthorID: authorID,
-            authorName: authorName,
-            domain: hintDomain.isEmpty ? nil : hintDomain
-        )
-        if let local = profile,
-           AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: local.displayName) {
+        let hintDomain = sourceDomainHint.map(AuthorDirectory.normalizedDomain(from:)) ?? ""
+        var profile = AuthorDirectory.profile(forAuthorID: authorID, authorName: authorName, domain: hintDomain.isEmpty ? nil : hintDomain)
+        if let local = profile, AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: local.displayName) {
             resolvedProfile = local
+            applyPaginationMetadata(from: local)
             if !local.articles.isEmpty {
-                let cachedDomain = Self.cleanDomain(local.domain.isEmpty ? primaryDomain : local.domain)
-                liveEssays = local.articles.enumerated().map { idx, article in
-                    Self.makeDiscoverCard(from: article, index: idx, fallbackAuthor: local.displayName, fallbackDomain: cachedDomain, authorID: local.authorID ?? authorID, avatarURL: local.avatarURL ?? authorAvatarURLHint)
-                }
+                let cachedDomain = AuthorDirectory.normalizedDomain(from: local.domain.isEmpty ? primaryDomain : local.domain)
+                liveEssays = AuthorDirectory.makeDiscoverCards(from: local.articles, fallbackAuthor: local.displayName, fallbackDomain: cachedDomain, authorID: local.authorID ?? authorID, avatarURL: local.avatarURL ?? authorAvatarURLHint)
             }
         } else {
             profile = nil
@@ -805,14 +842,10 @@ public struct AuthorDetailView: View {
         }
 
         let hasVisibleArticles = !combinedEssays.isEmpty
-        if hasVisibleArticles {
-            isLoadingFeed = false
-        } else {
-            isLoadingFeed = true
-        }
+        isLoadingFeed = !hasVisibleArticles
 
         let initialDomain: String = {
-            let candidate = Self.cleanDomain(profile?.domain ?? primaryDomain)
+            let candidate = AuthorDirectory.normalizedDomain(from: profile?.domain ?? primaryDomain)
             return candidate.isEmpty ? hintDomain : candidate
         }()
         let needsRemoteResolve = forceRefresh
@@ -823,236 +856,207 @@ public struct AuthorDetailView: View {
             || profile?.enrichmentStatus == "pending"
             || profile?.enrichmentStatus == "stale_refreshing"
 
-        let lookupID = effectiveAuthorID
-        if needsRemoteResolve && (lookupID != nil || !initialDomain.isEmpty) {
+        if needsRemoteResolve && (effectiveAuthorID != nil || !initialDomain.isEmpty) {
             if hasVisibleArticles { isRefreshingInBackground = true }
-            let trimmedAuthor = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let authorHint = (trimmedAuthor.contains(".") && !trimmedAuthor.contains(" ")) ? nil : trimmedAuthor
-            let remote = await AuthorDirectory.resolveRemote(
-                domain: initialDomain,
-                sampleTitle: authorHint,
-                authorID: lookupID,
-                xHandle: targetXHandle,
-                articleURL: sourceArticleURLHint,
-                refresh: forceRefresh
-            )
-            if let remote,
+            if let remote = await AuthorDirectory.resolveRemote(domain: initialDomain, sampleTitle: remoteAuthorHint, authorID: effectiveAuthorID, xHandle: targetXHandle, articleURL: sourceArticleURLHint, refresh: forceRefresh),
                AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: remote.displayName) {
                 profile = remote
                 resolvedProfile = remote
+                applyPaginationMetadata(from: remote)
             }
         }
 
         notificationsEnabled = UserDefaults.standard.bool(forKey: notificationDefaultsKey)
 
         let targetAuthor = compatibleResolvedProfile?.displayName ?? authorName
-        let fallbackDomain = Self.cleanDomain(compatibleResolvedProfile?.domain ?? primaryDomain)
+        let fallbackDomain = AuthorDirectory.normalizedDomain(from: compatibleResolvedProfile?.domain ?? primaryDomain)
 
-        // Immediately hydrate articles resolved by Author Registry V2
         if let resolvedArticles = compatibleResolvedProfile?.articles, !resolvedArticles.isEmpty {
-            liveEssays = resolvedArticles.enumerated().map { idx, article in
-                Self.makeDiscoverCard(
-                    from: article,
-                    index: idx,
-                    fallbackAuthor: targetAuthor,
-                    fallbackDomain: fallbackDomain,
-                    authorID: effectiveAuthorID,
-                    avatarURL: resolvedAvatarURL?.absoluteString
-                )
-            }
+            liveEssays = AuthorDirectory.makeDiscoverCards(from: resolvedArticles, fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain, authorID: effectiveAuthorID, avatarURL: resolvedAvatarURL?.absoluteString)
             feedErrorMessage = nil
         }
 
         let isStaleRefreshing = compatibleResolvedProfile?.staleWhileRevalidate == true
             || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing"
 
-        // Fast <100ms Registry Read: skip slow client-side RSS discovery whenever Registry already returned fresh articles.
         if !(compatibleResolvedProfile?.articles.isEmpty ?? true) && !isStaleRefreshing {
             feedErrorMessage = nil
             return
         }
 
-        // Stale-While-Revalidate: cached profile & articles are already visible; perform one gentle non-blocking
-        // Registry follow-up read instead of blocking on slow client-side RSS scraping.
         if isStaleRefreshing && !liveEssays.isEmpty {
             isLoadingFeed = false
             isRefreshingInBackground = true
             try? await Task.sleep(for: .milliseconds(2500))
             guard !Task.isCancelled else { return }
-            let trimmedAuthor = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let authorHint = (trimmedAuthor.contains(".") && !trimmedAuthor.contains(" ")) ? nil : trimmedAuthor
-            if let refreshed = await AuthorDirectory.resolveRemote(
-                domain: initialDomain,
-                sampleTitle: authorHint,
-                authorID: effectiveAuthorID,
-                xHandle: targetXHandle,
-                articleURL: sourceArticleURLHint,
-                refresh: false
-            ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: refreshed.displayName) {
+            if let refreshed = await AuthorDirectory.resolveRemote(domain: initialDomain, sampleTitle: remoteAuthorHint, authorID: effectiveAuthorID, xHandle: targetXHandle, articleURL: sourceArticleURLHint, refresh: false),
+               AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: refreshed.displayName) {
                 resolvedProfile = refreshed
+                applyPaginationMetadata(from: refreshed)
                 if !refreshed.articles.isEmpty {
-                    let refreshedDomain = Self.cleanDomain(refreshed.domain.isEmpty ? fallbackDomain : refreshed.domain)
-                    liveEssays = refreshed.articles.enumerated().map { idx, article in
-                        Self.makeDiscoverCard(from: article, index: idx, fallbackAuthor: refreshed.displayName, fallbackDomain: refreshedDomain, authorID: refreshed.authorID ?? effectiveAuthorID, avatarURL: refreshed.avatarURL ?? resolvedAvatarURL?.absoluteString)
-                    }
+                    let refreshedDomain = AuthorDirectory.normalizedDomain(from: refreshed.domain.isEmpty ? fallbackDomain : refreshed.domain)
+                    liveEssays = AuthorDirectory.makeDiscoverCards(from: refreshed.articles, fallbackAuthor: refreshed.displayName, fallbackDomain: refreshedDomain, authorID: refreshed.authorID ?? effectiveAuthorID, avatarURL: refreshed.avatarURL ?? resolvedAvatarURL?.absoluteString)
                 }
             }
             return
         }
 
         // Cold fallback only when Registry had zero articles
-        var candidateStrings: [String] = []
-        if let profileFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !profileFeed.isEmpty {
-            candidateStrings.append(profileFeed)
-        } else if liveEssays.isEmpty,
-                  let fallbackFeed = resolvedFeedURL,
-                  !fallbackFeed.isEmpty {
-            candidateStrings.append(fallbackFeed)
-        }
-
-        let feedURLs = candidateStrings.compactMap(URL.init(string:))
-        guard !feedURLs.isEmpty else {
+        let candidateFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? (liveEssays.isEmpty ? resolvedFeedURL : nil)
+        guard let rawFeed = candidateFeed, !rawFeed.isEmpty, let feedURL = URL(string: rawFeed) else {
             feedErrorMessage = nil
             return
         }
 
-        var lastError: Error? = nil
-
-        for feedURL in feedURLs {
-            if Task.isCancelled { return }
-            if feedURL.pathExtension.lowercased() == "html" {
-                do {
-                    let htmlCards = try await AuthorDirectory.fetchHTMLEssayIndex(
-                        url: feedURL,
-                        fallbackAuthor: targetAuthor,
-                        fallbackDomain: fallbackDomain
-                    )
-                    if !htmlCards.isEmpty {
-                        liveEssays = htmlCards
-                        feedErrorMessage = nil
-                        return
-                    }
-                } catch {
-                    lastError = error
-                    Self.logger.debug("HTML essay index fetch failed for \(feedURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                }
-                continue
-            }
-            do {
-                let (parsed, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(from: feedURL.absoluteString, maxEntries: 20)
-                discoveredFeedURL = resolvedURL.absoluteString
-                if !parsed.entries.isEmpty {
-                    liveEssays = parsed.entries.enumerated().map { idx, entry in
-                        AuthorDirectory.makeDiscoverCard(from: entry, index: idx, fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain, authorID: effectiveAuthorID, avatarURL: resolvedAvatarURL?.absoluteString)
-                    }
-                    feedErrorMessage = nil
-                    return
-                }
-            } catch {
-                lastError = error
-                Self.logger.debug("Live RSS fetch failed for \(feedURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            }
+        let fallbackResult = await AuthorDirectory.fetchColdFallbackEssays(feedURLs: [feedURL], fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain, authorID: effectiveAuthorID, avatarURL: resolvedAvatarURL?.absoluteString)
+        if let resolvedFeed = fallbackResult.discoveredFeedURL { discoveredFeedURL = resolvedFeed }
+        if !fallbackResult.cards.isEmpty {
+            liveEssays = fallbackResult.cards
+            feedErrorMessage = nil
+            return
         }
 
-        if liveEssays.isEmpty && lastError != nil {
-            let httpStatus: Int? = {
-                if let rssErr = lastError as? RSSFeedFetcherError, case .httpError(let code) = rssErr {
-                    return code
-                }
-                return nil
-            }()
-            LiveServicesManager.trackAuthorFeedLoadFailed(
-                domain: fallbackDomain,
-                author: displayAuthorName,
-                reason: lastError?.localizedDescription ?? "feed_fetch_failed",
-                httpStatus: httpStatus
-            )
-            // Never get stuck on an error state if the user already has saved articles or curated essays for this author
-            if combinedEssays.isEmpty {
-                feedErrorMessage = "Couldn't load articles for \(displayAuthorName). Pull down or tap Try Again."
-            } else {
-                feedErrorMessage = nil
+        if liveEssays.isEmpty, let lastError = fallbackResult.lastError {
+            let httpStatus: Int? = if let rssErr = lastError as? RSSFeedFetcherError, case .httpError(let code) = rssErr { code } else { nil }
+            LiveServicesManager.trackAuthorFeedLoadFailed(domain: fallbackDomain, author: displayAuthorName, reason: lastError.localizedDescription, httpStatus: httpStatus)
+            feedErrorMessage = combinedEssays.isEmpty ? "Couldn't load articles for \(displayAuthorName). Pull down or tap Try Again." : nil
+        }
+    }
+
+    // MARK: - Incremental Pagination Helpers
+
+    private func applyPaginationMetadata(from profile: AuthorEntityProfile) {
+        let serverHasMore = profile.hasMore ?? false
+        let rawCursor = profile.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCursor = (rawCursor?.isEmpty == false) ? rawCursor : nil
+        hasMoreArticles = serverHasMore
+        nextArticlesCursor = cleanCursor ?? (serverHasMore ? String(profile.articles.count) : nil)
+        filterHasMore[.all] = hasMoreArticles
+        filterNextCursor[.all] = nextArticlesCursor
+        knownServerArticleCount = max(knownServerArticleCount, profile.resolvedArticleCount)
+    }
+
+    private func selectWorkFilter(_ filter: AuthorWorkFilter) {
+        guard selectedFilter != filter else { return }
+        withAnimation(.snappy) {
+            selectedFilter = filter
+            paginationErrorMessage = nil
+        }
+        if filter != .all,
+           displayedEssays.isEmpty,
+           let resolvedAuthorID = effectiveAuthorID,
+           !resolvedAuthorID.isEmpty,
+           !isLoadingMoreArticles,
+           !isLoadingFeed {
+            isLoadingMoreArticles = true
+            paginationTask?.cancel()
+            paginationTask = Task { @MainActor in
+                await loadMoreArticlesIfNeeded(authorID: resolvedAuthorID, cursor: "0", filter: filter)
             }
         }
     }
 
-    private static func makeDiscoverCard(
-        from article: AuthorResolvedArticle,
-        index: Int,
-        fallbackAuthor: String,
-        fallbackDomain: String,
-        authorID: String? = nil,
-        avatarURL: String? = nil
-    ) -> DiscoverCardItem {
-        let entryDomain: String = {
-            if let url = URL(string: article.url), let host = url.host, !host.isEmpty { return cleanDomain(host) }
-            return fallbackDomain
-        }()
-        let entrySource: String = {
-            if let raw = article.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty { return raw }
-            return fallbackAuthor
-        }()
-        let parsedDate: Date = {
-            guard let raw = article.publishedAt?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return .distantPast }
-            return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
-                ?? (try? Date.ISO8601FormatStyle().parse(raw))
-                ?? .distantPast
-        }()
-        let stableID = article.url.isEmpty ? "resolved-\(fallbackDomain)-\(index)" : "resolved-\(article.url)"
-        return DiscoverCardItem(
-            id: stableID, articleID: stableID, canonicalURL: article.url,
-            sourceName: entrySource, sourceDomain: entryDomain, authors: [fallbackAuthor],
-            primaryAuthorID: authorID, authorAvatarURL: avatarURL,
-            title: article.title, summary: article.summary ?? "", detectedLanguage: "en",
-            translatedTitle: nil, translatedSummary: nil, readingTimeMinutes: max(1, article.readingTimeMinutes ?? 8),
-            coverImageURL: article.coverImageURL, editorialTone: .slate, topics: [],
-            reasonKind: .favoriteAuthor, reasonLabel: "From \(fallbackAuthor)", publishedAt: parsedDate, blocks: []
+    private func triggerLoadMoreIfNeeded() {
+        guard activeHasMore,
+              !isLoadingMoreArticles,
+              !isLoadingFeed,
+              let resolvedAuthorID = effectiveAuthorID,
+              !resolvedAuthorID.isEmpty else {
+            return
+        }
+        let filter = selectedFilter
+        let requestCursor = activeNextCursor ?? String(displayedEssays.count)
+        isLoadingMoreArticles = true
+        paginationErrorMessage = nil
+        paginationTask?.cancel()
+        paginationTask = Task { @MainActor in
+            await loadMoreArticlesIfNeeded(authorID: resolvedAuthorID, cursor: requestCursor, filter: filter)
+        }
+    }
+
+    @MainActor
+    private func loadMoreArticlesIfNeeded(
+        authorID resolvedAuthorID: String,
+        cursor: String,
+        filter: AuthorWorkFilter
+    ) async {
+        defer { isLoadingMoreArticles = false }
+
+        let targetAuthor = compatibleResolvedProfile?.displayName ?? displayAuthorName
+        let fallbackDomain = AuthorDirectory.normalizedDomain(from: compatibleResolvedProfile?.domain ?? primaryDomain)
+
+        guard let page = await AuthorDirectory.fetchArticlesPage(
+            authorID: resolvedAuthorID,
+            cursor: cursor,
+            limit: 20,
+            kind: filter.rawValue,
+            fallbackDomain: fallbackDomain.isEmpty ? nil : fallbackDomain,
+            fallbackAuthorName: targetAuthor
+        ) else {
+            guard !Task.isCancelled else { return }
+            paginationErrorMessage = "Couldn't load more works."
+            return
+        }
+        guard !Task.isCancelled else { return }
+
+        knownServerArticleCount = max(knownServerArticleCount, page.articleCount)
+
+        if let updatedProfile = AuthorDirectory.profile(
+            forAuthorID: resolvedAuthorID,
+            authorName: targetAuthor,
+            domain: fallbackDomain.isEmpty ? nil : fallbackDomain
+        ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: updatedProfile.displayName) {
+            resolvedProfile = updatedProfile
+        }
+
+        let appendedCount = AuthorDirectory.appendUniqueResolvedArticles(
+            page.articles,
+            into: &liveEssays,
+            fallbackAuthor: targetAuthor,
+            fallbackDomain: fallbackDomain,
+            authorID: resolvedAuthorID,
+            avatarURL: resolvedAvatarURL?.absoluteString
         )
-    }
 
-    private func essayMetadataLine(for essay: DiscoverCardItem) -> String {
-        let entryDomain = Self.cleanDomain(essay.sourceDomain)
-        var parts: [String] = []
-        if !entryDomain.isEmpty && entryDomain != normalizedDomain {
-            let sourceLabel = essay.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-            parts.append(sourceLabel.isEmpty ? entryDomain : sourceLabel)
+        let rawNext = page.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextCursorValue = (rawNext?.isEmpty == false) ? rawNext : nil
+        let advancedCursor = (nextCursorValue != nil && nextCursorValue != cursor)
+        let effectiveHasMore = page.hasMore && (appendedCount > 0 || advancedCursor)
+
+        if filter == .all {
+            hasMoreArticles = effectiveHasMore
+            nextArticlesCursor = effectiveHasMore ? nextCursorValue : nil
+            filterHasMore[.all] = hasMoreArticles
+            filterNextCursor[.all] = nextArticlesCursor
         } else {
-            parts.append(essay.primaryAuthor)
+            filterHasMore[filter] = effectiveHasMore
+            filterNextCursor[filter] = effectiveHasMore ? nextCursorValue : nil
+            if !page.hasMore && filter == .article && !hasPodcastWorks {
+                hasMoreArticles = false
+                nextArticlesCursor = nil
+            }
         }
-        if essay.publishedAt != .distantPast {
-            parts.append(essay.publishedAt.formatted(.dateTime.month(.abbreviated).day().year()))
-        }
-        parts.append("\(essay.readingTimeMinutes) min")
-        return parts.joined(separator: " · ")
-    }
-
-    private static func cleanDomain(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return "" }
-        if (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")),
-           let host = URL(string: trimmed)?.host?.lowercased() {
-            return host.replacingOccurrences(of: "www.", with: "")
-        }
-        return trimmed
-            .replacingOccurrences(of: "www.", with: "")
-            .components(separatedBy: "/").first ?? trimmed
+        paginationErrorMessage = nil
     }
 
     // MARK: - Actions
+
+    private func setNotificationsPreference(_ enabled: Bool) {
+        notificationsEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: notificationDefaultsKey)
+    }
 
     private func toggleFollow() {
         if let existing = existingSubscription {
             let priorNotifications = notificationsEnabled
             withAnimation(.snappy) {
                 store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-                notificationsEnabled = false
-                UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+                setNotificationsPreference(false)
             }
             showToast("Unfollowed \(displayAuthorName)", undoAction: {
                 store.restoreSubscription(existing)
-                notificationsEnabled = priorNotifications
-                UserDefaults.standard.set(priorNotifications, forKey: notificationDefaultsKey)
+                setNotificationsPreference(priorNotifications)
             })
         } else {
             Task { @MainActor in
@@ -1088,8 +1092,7 @@ public struct AuthorDetailView: View {
 
     private func toggleNotifications() {
         if notificationsEnabled {
-            notificationsEnabled = false
-            UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+            setNotificationsPreference(false)
             showToast("Notifications turned off")
             return
         }
@@ -1101,37 +1104,29 @@ public struct AuthorDetailView: View {
             do {
                 let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
                 guard granted else {
-                    notificationsEnabled = false
-                    UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+                    setNotificationsPreference(false)
                     activeAlert = .notificationsDisabled
                     return
                 }
                 let didAutoFollow = isFollowing ? false : await followAuthorWithDiscovery()
                 guard isFollowing || didAutoFollow else {
-                    notificationsEnabled = false
-                    UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+                    setNotificationsPreference(false)
                     return
                 }
-                notificationsEnabled = true
-                UserDefaults.standard.set(true, forKey: notificationDefaultsKey)
+                setNotificationsPreference(true)
                 showToast(didAutoFollow ? "Following & notifications turned on" : "Notifications turned on")
             } catch {
-                notificationsEnabled = false
-                UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+                setNotificationsPreference(false)
                 activeAlert = .notificationsDisabled
             }
         }
     }
 
     private func reportAuthorIssue() {
-        var components = URLComponents()
-        components.scheme = "mailto"
-        components.path = "support@getreaderpod.app"
-        components.queryItems = [
-            URLQueryItem(name: "subject", value: "ReaderPod Author Issue: \(displayAuthorName)"),
-            URLQueryItem(name: "body", value: "Author: \(displayAuthorName)\nDomain: \(normalizedDomain)\n\nDescribe the issue:\n")
-        ]
-        guard let mailURL = components.url else { activeAlert = .mailUnavailable; return }
+        guard let mailURL = AuthorDirectory.reportIssueMailURL(authorName: displayAuthorName, domain: normalizedDomain) else {
+            activeAlert = .mailUnavailable
+            return
+        }
         openURL(mailURL) { if !$0 { activeAlert = .mailUnavailable } }
     }
 
