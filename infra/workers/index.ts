@@ -84,8 +84,10 @@ export interface Env extends IngestionEnv, Omit<IntegrationsEnv, "CONTENT_BUCKET
   CF_VERTEX_REGION?: string;
   CF_VERTEX_HEDGE_REGION?: string;
   TRANSLATION_HEDGE_DELAY_MS?: string;
+  FOLIO_HEDGE_DELAY_MS?: string;
   AI_GATEWAY_MODEL?: string;
   FISH_TTS_MODEL?: string;
+  FISH_TTS_HEDGE_DELAY_MS?: string;
   MIMO_TTS_MODEL?: string;
   APIFY_API_TOKEN?: string;
   EXA_API_KEY?: string;
@@ -1648,6 +1650,15 @@ export function extractInlineLocatorCitations(
   const citations: Array<{ locator_id: string; quoted_text: string }> = [];
   const seen = new Set<string>();
   const cleanedMarkdown = markdown
+    .replace(/[ \t]*\[\[([A-Za-z0-9_:-]+)\]\](?=[，。！？；：、.,!?;:])/g, (_match, rawId: string) => {
+      const id = rawId.trim();
+      const text = blockTextById.get(id);
+      if (text && !seen.has(id) && citations.length < 3) {
+        seen.add(id);
+        citations.push({ locator_id: id, quoted_text: text.slice(0, 140) });
+      }
+      return "";
+    })
     .replace(/\[\[([A-Za-z0-9_:-]+)\]\]/g, (_match, rawId: string) => {
       const id = rawId.trim();
       const text = blockTextById.get(id);
@@ -2275,7 +2286,9 @@ function decodeBase64ToUint8Array(base64Input: string): Uint8Array {
   return bytes;
 }
 
-const FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS = 4_500;
+const FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS = 25_000;
+const FISH_FREE_HEDGE_DELAY_MS = 1_200;
+const FISH_PAID_HEDGE_DELAY_MS = 2_500;
 const VERCEL_FISH_TIMEOUT_MS = 45_000;
 const MIMO_STREAM_FIRST_BYTE_TIMEOUT_MS = 10_000;
 
@@ -2292,11 +2305,27 @@ interface OpenedAudioStream {
 async function openAudioStreamWithFirstByteTimeout(
   url: string,
   init: RequestInit,
-  firstByteTimeoutMs: number
+  firstByteTimeoutMs: number,
+  externalSignal?: AbortSignal
 ): Promise<OpenedAudioStream | null> {
+  if (externalSignal?.aborted) {
+    return null;
+  }
   const controller = new AbortController();
   let firstByteTimer: ReturnType<typeof setTimeout> | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+  const onExternalAbort = () => {
+    try {
+      controller.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    if (reader) {
+      reader.cancel().catch(() => {});
+    }
+  };
+  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
 
   try {
     const firstBytePromise = (async (): Promise<{
@@ -2393,6 +2422,7 @@ async function openAudioStreamWithFirstByteTimeout(
     }
     return null;
   } finally {
+    externalSignal?.removeEventListener("abort", onExternalAbort);
     if (firstByteTimer !== undefined) {
       clearTimeout(firstByteTimer);
     }
@@ -2401,15 +2431,16 @@ async function openAudioStreamWithFirstByteTimeout(
 
 /**
  * Official Fish Audio HTTP chunked streaming (`POST /v1/tts`, `Transfer-Encoding: chunked`).
- * Sends the entire paragraph intact with `condition_on_previous_chunks: true` and `latency: "balanced"`
- * per https://docs.fish.audio/features/text-to-speech/realtime so `s3-pro` manages chunking and
- * preserves timbre/prosody consistency internally.
+ * Sends the entire paragraph intact with `condition_on_previous_chunks: true`, `latency: "balanced"`,
+ * and `cf-aig-skip-cache: true` (so Cloudflare AI Gateway does not buffer the audio stream; our Worker
+ * caches full MP3s in R2 on EOF via `ReadableStream.tee()`).
  */
 async function openFishAudioNativeStream(
   env: Env,
   text: string,
   voice: string,
-  language: string
+  language: string,
+  externalSignal?: AbortSignal
 ): Promise<OpenedAudioStream | null> {
   const token = (env.CF_AIG_TOKEN || "").trim();
   if (!token) return null;
@@ -2422,6 +2453,7 @@ async function openFishAudioNativeStream(
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
+    "cf-aig-skip-cache": "true",
     model,
   };
   if (env.CF_AIG_BYOK_ALIAS) {
@@ -2451,7 +2483,8 @@ async function openFishAudioNativeStream(
       headers,
       body: JSON.stringify(payload),
     },
-    FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS
+    FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS,
+    externalSignal
   );
 }
 
@@ -2459,14 +2492,15 @@ async function openFishAudioNativeStream(
  * Same-voice Fish Audio `s3-pro` synthesis via Vercel AI Gateway (`POST /v4/ai/speech-model`).
  * Sends the entire unsplit paragraph with `conditionOnPreviousChunks: true` and generous 45s timeout.
  * Note: Vercel AI Gateway currently only exposes non-streaming JSON for `fish-audio/s3-pro`,
- * so this serves as our same-voice secondary route when native Fish HTTP streaming is congested.
+ * so this serves as our same-voice hedged route when native Fish HTTP streaming queues up.
  */
 async function synthesizeViaVercelFishS3Pro(
   env: Env,
   text: string,
   voice: string,
   language: string,
-  maxAttempts = 2
+  maxAttempts = 2,
+  externalSignal?: AbortSignal
 ): Promise<{ bytes: ArrayBuffer; contentType: string } | null> {
   const token = (env.CF_AIG_TOKEN || "").trim();
   if (!token) return null;
@@ -2506,15 +2540,18 @@ async function synthesizeViaVercelFishS3Pro(
   const serializedPayload = JSON.stringify(payload);
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (externalSignal?.aborted) return null;
     try {
+      const timeoutSignal = AbortSignal.timeout(VERCEL_FISH_TIMEOUT_MS);
+      const signal = externalSignal ? AbortSignal.any([externalSignal, timeoutSignal]) : timeoutSignal;
       const resp = await fetch(endpoint, {
         method: "POST",
         headers,
         body: serializedPayload,
-        signal: AbortSignal.timeout(VERCEL_FISH_TIMEOUT_MS),
+        signal,
       });
       if (!resp.ok) {
-        if ((resp.status === 429 || resp.status >= 500) && attempt + 1 < maxAttempts) {
+        if ((resp.status === 429 || resp.status >= 500) && attempt + 1 < maxAttempts && !externalSignal?.aborted) {
           await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
           continue;
         }
@@ -2588,6 +2625,7 @@ async function synthesizeViaVercelFishS3Pro(
         : "audio/mpeg";
       return { bytes: rawBytes, contentType };
     } catch {
+      if (externalSignal?.aborted) return null;
       if (attempt + 1 < maxAttempts) {
         await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
         continue;
@@ -2596,6 +2634,137 @@ async function synthesizeViaVercelFishS3Pro(
     }
   }
   return null;
+}
+
+type HedgedFishTtsResult =
+  | { kind: "stream"; stream: ReadableStream<Uint8Array>; contentType: string; ttsProvider: "fish_audio_stream" }
+  | { kind: "bytes"; bytes: ArrayBuffer; contentType: string; ttsProvider: "vercel_fish_s3_pro" };
+
+/**
+ * Same-voice parallel hedge across Fish Audio's two exact-same `s3-pro` endpoints:
+ *   1. T=0ms: Official Fish Audio HTTP chunked streaming (`custom-fish-audio/v1/tts`).
+ *      If byte 1 arrives within `hedgeDelayMs`, ZERO secondary request is sent (0% overhead).
+ *   2. T=hedgeDelayMs (or immediately if native fails fast): Same-voice `fish-audio/s3-pro` via
+ *      Vercel AI Gateway launches in parallel while keeping native streaming alive.
+ *   3. Whichever exact-same-voice route produces playable audio FIRST wins and aborts the loser.
+ * NEVER falls back to `edge_tts` or any different voice.
+ */
+async function openHedgedFishAudioTts(
+  env: Env,
+  text: string,
+  voice: string,
+  language: string
+): Promise<HedgedFishTtsResult | null> {
+  const model = (env.FISH_TTS_MODEL || "s3-pro-free").trim() || "s3-pro-free";
+  const defaultDelay = model.endsWith("-free") ? FISH_FREE_HEDGE_DELAY_MS : FISH_PAID_HEDGE_DELAY_MS;
+  const configured = Number(env.FISH_TTS_HEDGE_DELAY_MS);
+  const hedgeDelayMs =
+    Number.isFinite(configured) && configured >= 10 && configured <= 15_000
+      ? Math.round(configured)
+      : defaultDelay;
+
+  return new Promise<HedgedFishTtsResult | null>((resolve) => {
+    let settled = false;
+    let nativeDone = false;
+    let vercelStarted = false;
+    let vercelDone = false;
+    let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const nativeAbort = new AbortController();
+    const vercelAbort = new AbortController();
+
+    const clearTimer = () => {
+      if (hedgeTimer !== undefined) {
+        clearTimeout(hedgeTimer);
+        hedgeTimer = undefined;
+      }
+    };
+
+    const finish = (result: HedgedFishTtsResult | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      resolve(result);
+    };
+
+    const maybeFinishNull = () => {
+      if (nativeDone && vercelStarted && vercelDone) {
+        finish(null);
+      }
+    };
+
+    const startVercel = () => {
+      if (settled || vercelStarted) return;
+      vercelStarted = true;
+      clearTimer();
+      void synthesizeViaVercelFishS3Pro(env, text, voice, language, 2, vercelAbort.signal)
+        .then((vercelResult) => {
+          vercelDone = true;
+          if (settled) return;
+          if (vercelResult && vercelResult.bytes.byteLength > 0) {
+            try {
+              nativeAbort.abort();
+            } catch {
+              // Ignore abort errors
+            }
+            finish({
+              kind: "bytes",
+              bytes: vercelResult.bytes,
+              contentType: vercelResult.contentType,
+              ttsProvider: "vercel_fish_s3_pro",
+            });
+            return;
+          }
+          maybeFinishNull();
+        })
+        .catch(() => {
+          vercelDone = true;
+          maybeFinishNull();
+        });
+    };
+
+    hedgeTimer = setTimeout(startVercel, hedgeDelayMs);
+
+    void openFishAudioNativeStream(env, text, voice, language, nativeAbort.signal)
+      .then((fishStream) => {
+        nativeDone = true;
+        if (settled) {
+          if (fishStream) {
+            fishStream.stream.cancel().catch(() => {});
+          }
+          return;
+        }
+        if (fishStream) {
+          try {
+            vercelAbort.abort();
+          } catch {
+            // Ignore abort errors
+          }
+          finish({
+            kind: "stream",
+            stream: fishStream.stream,
+            contentType: fishStream.contentType,
+            ttsProvider: "fish_audio_stream",
+          });
+          return;
+        }
+        // Native stream failed fast — launch same-voice Vercel immediately without waiting for hedgeTimer
+        if (!vercelStarted) {
+          startVercel();
+        } else {
+          maybeFinishNull();
+        }
+      })
+      .catch(() => {
+        nativeDone = true;
+        if (settled) return;
+        if (!vercelStarted) {
+          startVercel();
+        } else {
+          maybeFinishNull();
+        }
+      });
+  });
 }
 
 /**
@@ -2617,6 +2786,7 @@ async function openXiaomiMimoStream(
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
+    "cf-aig-skip-cache": "true",
   };
   if (env.CF_AIG_BYOK_ALIAS) {
     headers["cf-aig-byok-alias"] = env.CF_AIG_BYOK_ALIAS;
@@ -2799,19 +2969,18 @@ export async function handleCachedTtsSynthesize(
 
   // STRICT SAME-VOICE POLICY (Zero silent cross-voice fallback):
   //   `fish_audio`:
-  //     1. Official Fish Audio HTTP chunked stream (`POST custom-fish-audio/v1/tts`, `condition_on_previous_chunks: true`)
+  //     Parallel same-voice hedge between:
+  //     1. Official Fish Audio HTTP chunked stream (`POST custom-fish-audio/v1/tts`, `condition_on_previous_chunks: true`, `cf-aig-skip-cache: true`)
   //     2. Same-voice Fish Audio `s3-pro` via Vercel AI Gateway (`POST custom-vercel-ai-gateway/v4/ai/speech-model`, unsplit)
   //     NEVER falls back to `edge_tts` or any other voice. Returns explicit 503 JSON on failure.
   if (requestedProvider === "fish_audio" && rawText) {
     if (env.CF_AIG_TOKEN) {
-      const fishStream = await openFishAudioNativeStream(env, rawText, requestedVoice, lang);
-      if (fishStream) {
-        return streamAndCacheResponse(fishStream.stream, fishStream.contentType, "fish_audio_stream");
-      }
-
-      const vercelResult = await synthesizeViaVercelFishS3Pro(env, rawText, requestedVoice, lang);
-      if (vercelResult && vercelResult.bytes.byteLength > 0) {
-        return persistBytesAndReturn(vercelResult.bytes, vercelResult.contentType, "vercel_fish_s3_pro");
+      const winner = await openHedgedFishAudioTts(env, rawText, requestedVoice, lang);
+      if (winner) {
+        if (winner.kind === "stream") {
+          return streamAndCacheResponse(winner.stream, winner.contentType, winner.ttsProvider);
+        }
+        return persistBytesAndReturn(winner.bytes, winner.contentType, winner.ttsProvider);
       }
     } else if (upstreamFetcher) {
       const sameVoiceReq = new Request(request.url, {

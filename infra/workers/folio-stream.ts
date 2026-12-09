@@ -5,6 +5,9 @@ export interface FolioStreamEnv {
   CF_AIG_GATEWAY_ID?: string;
   CF_VERTEX_PROJECT_ID?: string;
   CF_VERTEX_REGION?: string;
+  CF_VERTEX_HEDGE_REGION?: string;
+  TRANSLATION_HEDGE_DELAY_MS?: string;
+  FOLIO_HEDGE_DELAY_MS?: string;
   CF_AIG_TOKEN?: string;
   CONTENT_BUCKET?: R2Bucket;
 }
@@ -141,6 +144,7 @@ export function computeStreamableMarkdown(rawText: string): {
   }
 
   const safeMarkdown = visibleRaw
+    .replace(/[ \t]*\[\[[A-Za-z0-9_:-]+\]\](?=[，。！？；：、.,!?;:])/g, "")
     .replace(/\[\[[A-Za-z0-9_:-]+\]\]/g, "")
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{3,}/g, "\n\n")
@@ -149,10 +153,29 @@ export function computeStreamableMarkdown(rawText: string): {
   return { safeMarkdown, inFollowUps };
 }
 
+const DEFAULT_FOLIO_HEDGE_DELAY_MS = 2_500;
+const FOLIO_HEDGE_MAX_ATTEMPTS = 3;
+const FOLIO_ATTEMPT_FIRST_CHUNK_TIMEOUT_MS = 22_000;
+
+function sanitizeVertexRegion(region?: string): string {
+  const cleaned = (region || "").trim().toLowerCase();
+  return /^[a-z0-9-]+$/.test(cleaned) ? cleaned : "";
+}
+
+interface HedgedFolioStreamWinner {
+  reader: ReadableStreamDefaultReader<Uint8Array>;
+  firstChunk: Uint8Array;
+  attemptsLaunched: number;
+  winnerAttempt: number;
+  winnerRegion: string;
+  abortWinner: () => void;
+}
+
 async function openVertexFolioStream(
   env: FolioStreamEnv,
   params: {
     vertexModel: string;
+    region: string;
     systemInstruction: string;
     userPrompt: string;
     temperature: number;
@@ -163,7 +186,7 @@ async function openVertexFolioStream(
   const accountId = env.CF_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
   const gatewayId = env.CF_AIG_GATEWAY_ID || "readerpod-ai-gateway";
   const projectId = env.CF_VERTEX_PROJECT_ID || "crucial-robot-487704-q4";
-  const region = env.CF_VERTEX_REGION || "global";
+  const region = params.region || sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
   const token = env.CF_AIG_TOKEN || "";
   if (!token) {
     throw new Error("CF_AIG_TOKEN is not configured");
@@ -197,12 +220,219 @@ async function openVertexFolioStream(
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => "");
-    throw new Error(`Vertex AI stream HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+    throw new Error(`Vertex AI stream (${region}) HTTP ${resp.status}: ${errText.slice(0, 300)}`);
   }
   if (!resp.body) {
-    throw new Error("Vertex AI stream returned empty response body");
+    throw new Error(`Vertex AI stream (${region}) returned empty response body`);
   }
   return resp;
+}
+
+/**
+ * Same-model cross-pool hedged SSE opener for Folio Q&A & Summary (`global -> us -> global`).
+ * Rescues stalled Vertex `locations/global` replicas that return HTTP 200 and sit silent with
+ * 0 bytes, with zero overhead when Attempt 1 delivers its first chunk within `firstHedgeMs`.
+ */
+async function openHedgedVertexFolioStream(
+  env: FolioStreamEnv,
+  params: {
+    vertexModel: string;
+    systemInstruction: string;
+    userPrompt: string;
+    temperature: number;
+    enableGoogleSearch: boolean;
+    signal?: AbortSignal;
+  }
+): Promise<HedgedFolioStreamWinner> {
+  const primaryRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
+  const defaultHedgeRegion = primaryRegion === "global" ? "us" : "global";
+  const hedgeRegion = sanitizeVertexRegion(env.CF_VERTEX_HEDGE_REGION) || defaultHedgeRegion;
+  const attemptRegions = [primaryRegion, hedgeRegion, primaryRegion];
+  const maxAttempts = Math.min(FOLIO_HEDGE_MAX_ATTEMPTS, attemptRegions.length);
+
+  const configuredDelay = Number(env.FOLIO_HEDGE_DELAY_MS ?? env.TRANSLATION_HEDGE_DELAY_MS);
+  const firstHedgeMs =
+    Number.isFinite(configuredDelay) && configuredDelay >= 10 && configuredDelay <= 15_000
+      ? Math.round(configuredDelay)
+      : DEFAULT_FOLIO_HEDGE_DELAY_MS;
+  const hedgeScheduleMs = [firstHedgeMs, Math.round(firstHedgeMs * 2.2)];
+
+  return new Promise<HedgedFolioStreamWinner>((resolve, reject) => {
+    if (params.signal?.aborted) {
+      reject(new Error("Client aborted before stream start"));
+      return;
+    }
+
+    let settled = false;
+    let nextLaunchIdx = 0;
+    let attemptsLaunched = 0;
+    let failedAttempts = 0;
+    let lastError: unknown = new Error("Vertex AI stream failed");
+
+    const controllers: Array<AbortController | undefined> = [];
+    const readers: Array<ReadableStreamDefaultReader<Uint8Array> | undefined> = [];
+    const hedgeTimers: Array<ReturnType<typeof setTimeout> | undefined> = [];
+    const attemptTimeoutTimers: Array<ReturnType<typeof setTimeout> | undefined> = [];
+
+    const clearAllTimers = () => {
+      for (let i = 0; i < hedgeTimers.length; i += 1) {
+        if (hedgeTimers[i] !== undefined) {
+          clearTimeout(hedgeTimers[i]);
+          hedgeTimers[i] = undefined;
+        }
+      }
+      for (let i = 0; i < attemptTimeoutTimers.length; i += 1) {
+        if (attemptTimeoutTimers[i] !== undefined) {
+          clearTimeout(attemptTimeoutTimers[i]);
+          attemptTimeoutTimers[i] = undefined;
+        }
+      }
+    };
+
+    const abortAllExcept = (winnerIdx: number) => {
+      for (let i = 0; i < controllers.length; i += 1) {
+        if (i === winnerIdx) continue;
+        if (attemptTimeoutTimers[i] !== undefined) {
+          clearTimeout(attemptTimeoutTimers[i]);
+          attemptTimeoutTimers[i] = undefined;
+        }
+        try {
+          controllers[i]?.abort();
+        } catch {
+          // Ignore abort errors
+        }
+        const loserReader = readers[i];
+        if (loserReader) {
+          readers[i] = undefined;
+          loserReader.cancel().catch(() => {});
+        }
+      }
+    };
+
+    const onClientAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearAllTimers();
+      abortAllExcept(-1);
+      reject(new Error("Client aborted"));
+    };
+    params.signal?.addEventListener("abort", onClientAbort, { once: true });
+
+    const launchNext = () => {
+      if (settled || params.signal?.aborted || nextLaunchIdx >= maxAttempts) {
+        return;
+      }
+      const attemptIdx = nextLaunchIdx;
+      const attemptRegion = attemptRegions[attemptIdx] || primaryRegion;
+      nextLaunchIdx += 1;
+      attemptsLaunched += 1;
+
+      if (attemptIdx > 0 && hedgeTimers[attemptIdx - 1] !== undefined) {
+        clearTimeout(hedgeTimers[attemptIdx - 1]);
+        hedgeTimers[attemptIdx - 1] = undefined;
+      }
+
+      const ctrl = new AbortController();
+      controllers[attemptIdx] = ctrl;
+      attemptTimeoutTimers[attemptIdx] = setTimeout(() => {
+        attemptTimeoutTimers[attemptIdx] = undefined;
+        try {
+          ctrl.abort();
+        } catch {
+          // Ignore abort errors
+        }
+      }, FOLIO_ATTEMPT_FIRST_CHUNK_TIMEOUT_MS);
+
+      void (async () => {
+        let localReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+        try {
+          const resp = await openVertexFolioStream(env, {
+            vertexModel: params.vertexModel,
+            region: attemptRegion,
+            systemInstruction: params.systemInstruction,
+            userPrompt: params.userPrompt,
+            temperature: params.temperature,
+            enableGoogleSearch: params.enableGoogleSearch,
+            signal: ctrl.signal,
+          });
+          localReader = resp.body!.getReader();
+          readers[attemptIdx] = localReader;
+
+          let firstChunk: Uint8Array | null = null;
+          while (!settled && !ctrl.signal.aborted) {
+            const { done, value } = await localReader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              firstChunk = value;
+              break;
+            }
+          }
+
+          if (attemptTimeoutTimers[attemptIdx] !== undefined) {
+            clearTimeout(attemptTimeoutTimers[attemptIdx]);
+            attemptTimeoutTimers[attemptIdx] = undefined;
+          }
+
+          if (!firstChunk) {
+            throw new Error(`Vertex AI stream (${attemptRegion}) closed before emitting first chunk`);
+          }
+
+          if (settled || params.signal?.aborted) {
+            ctrl.abort();
+            localReader.cancel().catch(() => {});
+            return;
+          }
+
+          settled = true;
+          clearAllTimers();
+          params.signal?.removeEventListener("abort", onClientAbort);
+          abortAllExcept(attemptIdx);
+          resolve({
+            reader: localReader,
+            firstChunk,
+            attemptsLaunched,
+            winnerAttempt: attemptIdx + 1,
+            winnerRegion: attemptRegion,
+            abortWinner: () => {
+              try {
+                ctrl.abort();
+              } catch {
+                // Ignore abort errors
+              }
+            },
+          });
+        } catch (err) {
+          if (attemptTimeoutTimers[attemptIdx] !== undefined) {
+            clearTimeout(attemptTimeoutTimers[attemptIdx]);
+            attemptTimeoutTimers[attemptIdx] = undefined;
+          }
+          if (localReader && readers[attemptIdx] === localReader) {
+            readers[attemptIdx] = undefined;
+            localReader.cancel().catch(() => {});
+          }
+          if (settled) return;
+          failedAttempts += 1;
+          lastError = err;
+          if (nextLaunchIdx < maxAttempts) {
+            launchNext();
+          } else if (failedAttempts >= attemptsLaunched) {
+            settled = true;
+            clearAllTimers();
+            params.signal?.removeEventListener("abort", onClientAbort);
+            reject(lastError);
+          }
+        }
+      })();
+    };
+
+    launchNext();
+    for (let h = 0; h < hedgeScheduleMs.length && h + 1 < maxAttempts; h += 1) {
+      hedgeTimers[h] = setTimeout(() => {
+        hedgeTimers[h] = undefined;
+        launchNext();
+      }, hedgeScheduleMs[h]);
+    }
+  });
 }
 
 export function handleFolioSseStream(params: FolioSseStreamParams): Response {
@@ -287,6 +517,9 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
       let emittedMarkdown = "";
       let lastDeltaAt = 0;
       let stoppedDeltasForFollowUps = false;
+      let streamAttemptsLaunched = 1;
+      let streamWinnerAttempt = 1;
+      let streamWinnerRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
       const groundingQueries: string[] = [];
       const seenQueries = new Set<string>();
       const groundingSources: FolioStreamGroundingSource[] = [];
@@ -331,7 +564,7 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
       };
 
       const runUpstreamAttempt = async (useSearch: boolean, instruction: string): Promise<void> => {
-        const resp = await openVertexFolioStream(env, {
+        const winner = await openHedgedVertexFolioStream(env, {
           vertexModel,
           systemInstruction: instruction,
           userPrompt,
@@ -339,8 +572,14 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
           enableGoogleSearch: useSearch,
           signal: upstreamAbort.signal,
         });
+        streamAttemptsLaunched = winner.attemptsLaunched;
+        streamWinnerAttempt = winner.winnerAttempt;
+        streamWinnerRegion = winner.winnerRegion;
 
-        const reader = resp.body!.getReader();
+        const onWinnerAbort = () => winner.abortWinner();
+        upstreamAbort.signal.addEventListener("abort", onWinnerAbort, { once: true });
+
+        const reader = winner.reader;
         const decoder = new TextDecoder();
         let sseBuf = "";
 
@@ -403,25 +642,34 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
           }
         };
 
+        const consumeChunk = (chunk: Uint8Array) => {
+          sseBuf += decoder.decode(chunk, { stream: true });
+          let frameMatch: RegExpExecArray | null;
+          while ((frameMatch = /\r?\n\r?\n/.exec(sseBuf)) !== null) {
+            const frame = sseBuf.slice(0, frameMatch.index);
+            sseBuf = sseBuf.slice(frameMatch.index + frameMatch[0].length);
+            processFrame(frame);
+          }
+        };
+
         try {
+          if (!closed && winner.firstChunk.byteLength > 0) {
+            consumeChunk(winner.firstChunk);
+          }
           while (!closed) {
             const { done, value } = await reader.read();
             if (done) break;
             if (!value || value.byteLength === 0) continue;
-            sseBuf += decoder.decode(value, { stream: true });
-            let frameMatch: RegExpExecArray | null;
-            while ((frameMatch = /\r?\n\r?\n/.exec(sseBuf)) !== null) {
-              const frame = sseBuf.slice(0, frameMatch.index);
-              sseBuf = sseBuf.slice(frameMatch.index + frameMatch[0].length);
-              processFrame(frame);
-            }
+            consumeChunk(value);
           }
           sseBuf += decoder.decode();
           if (!closed && sseBuf.trim()) {
             processFrame(sseBuf);
           }
         } finally {
+          upstreamAbort.signal.removeEventListener("abort", onWinnerAbort);
           if (closed) {
+            winner.abortWinner();
             await reader.cancel().catch(() => undefined);
           } else {
             reader.releaseLock();
@@ -520,6 +768,14 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
             grounding_sources: groundingSources,
             suggested_follow_ups: followUps,
             cached: false,
+            ...(streamAttemptsLaunched > 1
+              ? {
+                  hedged: true,
+                  attempts: streamAttemptsLaunched,
+                  winner_attempt: streamWinnerAttempt,
+                  winner_region: streamWinnerRegion,
+                }
+              : {}),
           })
         );
       } catch (err) {
