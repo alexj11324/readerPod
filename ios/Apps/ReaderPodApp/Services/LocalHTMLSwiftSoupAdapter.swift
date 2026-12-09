@@ -23,7 +23,7 @@ public enum LocalHTMLSwiftSoupAdapter: Sendable {
         return LocalHTMLDOMNode.document(children: children)
     }
 
-    public static func convertHTMLToMarkdown(
+    public static func projectHTMLToMarkdown(
         _ html: String,
         fallbackHeadingTitle: String? = nil,
         maxDepth: Int = LocalHTMLMarkdownConverter.defaultMaxNestingDepth

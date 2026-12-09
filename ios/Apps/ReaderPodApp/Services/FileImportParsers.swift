@@ -1820,7 +1820,7 @@ public enum LocalDocumentParser {
     /// Zero custom regex HTML stripping and zero remote Edge upload of private Zone C files.
     public static func parseHTML(_ html: String, fallbackTitle: String) -> ImportedLibraryEntry {
         let cleanedHTML = stripBOM(html)
-        let conversion = (try? LocalHTMLSwiftSoupAdapter.convertHTMLToMarkdown(cleanedHTML))
+        let conversion = (try? LocalHTMLSwiftSoupAdapter.projectHTMLToMarkdown(cleanedHTML))
             ?? LocalHTMLConversionResult(title: nil, author: nil, markdown: "")
 
         let projected = MarkdownBlockProjector.project(markdown: conversion.markdown)
@@ -1881,7 +1881,13 @@ public enum LocalDocumentParser {
             }
         }
 
-        guard let archiveData = try? Data(contentsOf: url, options: .mappedIfSafe), !archiveData.isEmpty else {
+        let archiveData: Data
+        do {
+            archiveData = try Data(contentsOf: url, options: .mappedIfSafe)
+        } catch {
+            throw FileImportError.unreadableFile(url.lastPathComponent)
+        }
+        guard !archiveData.isEmpty else {
             throw FileImportError.emptyFile(url.lastPathComponent)
         }
 
@@ -1943,6 +1949,14 @@ public enum LocalDocumentParser {
                 }
             }
 
+            // Audit ZIP Central Directory GPBF encryption bit 0 & entry count completeness so
+            // `ZIPFoundation.Archive.makeIterator()` can never silently truncate on encrypted entries.
+            try EPUBImportSecurityPolicy.assertNoZIPEncryptedOrTruncatedEntries(
+                in: archiveData,
+                enumeratedEntryCount: descriptors.count,
+                limits: limits
+            )
+
             let inventory = try EPUBImportSecurityPolicy.validateArchiveInventory(
                 archiveBytes: Int64(archiveData.count),
                 entries: descriptors,
@@ -1996,27 +2010,28 @@ public enum LocalDocumentParser {
             )
             let package = try EPUBImportSecurityPolicy.parseOPFPackage(opfData, opfPath: opfPath, limits: limits)
 
-            // 3. Parse EPUB 3 Nav TOC (preferred) or EPUB 2 NCX TOC for chapter headings.
+            // 3. Parse EPUB 3 Nav TOC (preferred) or EPUB 2 NCX TOC — fail closed on any EPUBSecurityError
+            // (never swallow streaming zip-bomb or size-cap violations via try?).
             var tocEntries: [EPUBTOCEntry] = []
             if let navPath = package.tocNavPath,
-               let navEntry = zipEntriesByLowerPath[navPath.lowercased()],
-               let navData = try? extractValidatedEntryData(
-                   from: archive,
-                   entry: navEntry,
-                   normalizedPath: navPath,
-                   inflationGuard: &inflationGuard
-               ) {
+               let navEntry = zipEntriesByLowerPath[navPath.lowercased()] {
+                let navData = try extractValidatedEntryData(
+                    from: archive,
+                    entry: navEntry,
+                    normalizedPath: navPath,
+                    inflationGuard: &inflationGuard
+                )
                 tocEntries = EPUBImportSecurityPolicy.parseEPUB3NavTOC(navData, navPath: navPath, limits: limits)
             }
             if tocEntries.isEmpty,
                let ncxPath = package.tocNCXPath,
-               let ncxEntry = zipEntriesByLowerPath[ncxPath.lowercased()],
-               let ncxData = try? extractValidatedEntryData(
-                   from: archive,
-                   entry: ncxEntry,
-                   normalizedPath: ncxPath,
-                   inflationGuard: &inflationGuard
-               ) {
+               let ncxEntry = zipEntriesByLowerPath[ncxPath.lowercased()] {
+                let ncxData = try extractValidatedEntryData(
+                    from: archive,
+                    entry: ncxEntry,
+                    normalizedPath: ncxPath,
+                    inflationGuard: &inflationGuard
+                )
                 tocEntries = EPUBImportSecurityPolicy.parseEPUB2NCXTOC(ncxData, ncxPath: ncxPath, limits: limits)
             }
 
@@ -2055,7 +2070,7 @@ public enum LocalDocumentParser {
                         )
                     )
                 } else if let htmlString = decodeUTF8OrLatin1(chapterData),
-                          let lenientConversion = try? LocalHTMLSwiftSoupAdapter.convertHTMLToMarkdown(
+                          let lenientConversion = try? LocalHTMLSwiftSoupAdapter.projectHTMLToMarkdown(
                               htmlString,
                               fallbackHeadingTitle: tocTitle
                           ),

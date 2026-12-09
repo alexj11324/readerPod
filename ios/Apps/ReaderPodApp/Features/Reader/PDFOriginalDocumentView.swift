@@ -8,10 +8,41 @@ import UIKit
 
 // MARK: - Async Off-Main PDF Binary Loader (Zero Sync I/O in SwiftUI Body/Init)
 
+private struct PDFDocumentBinaryPayload: Sendable {
+    let data: Data
+    let digest: SHA256Digest
+}
+
 private enum PDFOriginalDocumentLoader {
-    nonisolated static func loadDocumentData(from url: URL) async -> Data? {
+    nonisolated static func loadDocumentPayload(from url: URL) async -> PDFDocumentBinaryPayload? {
         guard !Task.isCancelled else { return nil }
-        return try? Data(contentsOf: url, options: .mappedIfSafe)
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty else {
+            return nil
+        }
+        guard !Task.isCancelled else { return nil }
+        let digest = SHA256.hash(data: data)
+        return PDFDocumentBinaryPayload(data: data, digest: digest)
+    }
+
+    /// O(1) bounded fingerprint (<= 192 sampled bytes + byte count) for synchronous `preloadedPDFData`
+    /// so `updateUIView` never hashes multi-megabyte PDFs on `@MainActor`.
+    static func fastFingerprint(for data: Data) -> SHA256Digest {
+        var hasher = SHA256()
+        var count = UInt64(data.count).littleEndian
+        withUnsafeBytes(of: &count) { hasher.update(bufferPointer: $0) }
+        if data.count <= 192 {
+            hasher.update(data: data)
+        } else {
+            let head = data.prefix(64)
+            let midStart = max(0, (data.count / 2) - 32)
+            let midEnd = min(data.count, midStart + 64)
+            let mid = data.subdata(in: midStart..<midEnd)
+            let tail = data.suffix(64)
+            hasher.update(data: head)
+            hasher.update(data: mid)
+            hasher.update(data: tail)
+        }
+        return hasher.finalize()
     }
 }
 
@@ -128,12 +159,14 @@ public struct PDFOriginalDocumentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    @State private var loadedData: Data?
+    @State private var loadedPayload: PDFDocumentBinaryPayload?
     @State private var isLoading = false
     @State private var loadErrorMessage: String?
     @State private var currentPageNumber = 1
     @State private var totalPageCount = 0
     @State private var activeSelection: PDFOriginalSelectionPayload?
+
+    private let preloadedPayload: PDFDocumentBinaryPayload?
 
     public init(
         pdfURL: URL? = nil,
@@ -146,6 +179,12 @@ public struct PDFOriginalDocumentView: View {
     ) {
         self.pdfURL = pdfURL
         self.preloadedPDFData = preloadedPDFData
+        self.preloadedPayload = preloadedPDFData.map {
+            PDFDocumentBinaryPayload(
+                data: $0,
+                digest: PDFOriginalDocumentLoader.fastFingerprint(for: $0)
+            )
+        }
         self.libraryItemID = libraryItemID
         self.articleID = articleID
         self.originalAnnotations = originalAnnotations
@@ -153,8 +192,8 @@ public struct PDFOriginalDocumentView: View {
         self.onCreateOriginalAnnotation = onCreateOriginalAnnotation
     }
 
-    private var effectivePDFData: Data? {
-        preloadedPDFData ?? loadedData
+    private var effectivePayload: PDFDocumentBinaryPayload? {
+        preloadedPayload ?? loadedPayload
     }
 
     public var body: some View {
@@ -165,11 +204,11 @@ public struct PDFOriginalDocumentView: View {
                     .padding(.vertical, DesignTokens.Spacing.sm)
             }
 
-            if let data = effectivePDFData {
+            if let payload = effectivePayload {
                 ZStack(alignment: .bottom) {
                     #if canImport(UIKit)
                     PDFKitOriginalCanvasRepresentable(
-                        pdfData: data,
+                        payload: payload,
                         originalAnnotations: originalAnnotations,
                         onPageMetricsChanged: { current, total in
                             currentPageNumber = current
@@ -205,13 +244,13 @@ public struct PDFOriginalDocumentView: View {
             }
         }
         .task(id: pdfURL) {
-            guard preloadedPDFData == nil, let pdfURL else { return }
+            guard preloadedPayload == nil, let pdfURL else { return }
             isLoading = true
             loadErrorMessage = nil
-            let data = await PDFOriginalDocumentLoader.loadDocumentData(from: pdfURL)
+            let payload = await PDFOriginalDocumentLoader.loadDocumentPayload(from: pdfURL)
             if !Task.isCancelled {
-                loadedData = data
-                if data == nil {
+                loadedPayload = payload
+                if payload == nil {
                     loadErrorMessage = "Could not open the saved local PDF file."
                 }
                 isLoading = false
@@ -308,7 +347,7 @@ public struct PDFOriginalSelectionPayload: Equatable, Hashable, Sendable {
 
 #if canImport(UIKit)
 private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
-    let pdfData: Data
+    let payload: PDFDocumentBinaryPayload
     let originalAnnotations: [PDFOriginalAnnotationRecord]
     let onPageMetricsChanged: (Int, Int) -> Void
     let onSelectionChanged: (PDFOriginalSelectionPayload?) -> Void
@@ -343,7 +382,7 @@ private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
             object: pdfView
         )
 
-        context.coordinator.loadDocumentIfNeeded(data: pdfData, into: pdfView)
+        context.coordinator.loadDocumentIfNeeded(payload: payload, into: pdfView)
         context.coordinator.syncOriginalAnnotations(originalAnnotations, onto: pdfView)
         return pdfView
     }
@@ -351,7 +390,7 @@ private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: PDFView, context: Context) {
         context.coordinator.onPageMetricsChanged = onPageMetricsChanged
         context.coordinator.onSelectionChanged = onSelectionChanged
-        context.coordinator.loadDocumentIfNeeded(data: pdfData, into: uiView)
+        context.coordinator.loadDocumentIfNeeded(payload: payload, into: uiView)
         context.coordinator.syncOriginalAnnotations(originalAnnotations, onto: uiView)
     }
 
@@ -390,14 +429,13 @@ private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
             self.onSelectionChanged = onSelectionChanged
         }
 
-        func loadDocumentIfNeeded(data: Data, into pdfView: PDFView) {
-            let digest = SHA256.hash(data: data)
-            guard loadedDataDigest != digest || pdfView.document == nil else { return }
-            loadedDataDigest = digest
+        func loadDocumentIfNeeded(payload: PDFDocumentBinaryPayload, into pdfView: PDFView) {
+            guard loadedDataDigest != payload.digest || pdfView.document == nil else { return }
+            loadedDataDigest = payload.digest
             appliedAnnotationSignature = []
             managedPDFAnnotations.removeAll()
 
-            let document = PDFDocument(data: data)
+            let document = PDFDocument(data: payload.data)
             pdfView.document = document
             let pageCount = document?.pageCount ?? 0
             let currentPage = pageCount > 0 ? 1 : 0

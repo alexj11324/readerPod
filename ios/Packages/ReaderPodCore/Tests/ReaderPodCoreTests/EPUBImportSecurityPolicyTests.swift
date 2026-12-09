@@ -509,4 +509,74 @@ struct EPUBImportSecurityPolicyTests {
             #expect(!converted.markdown.contains("localhost"))
         }
     }
+
+    @Test("Rejects double-encoded traversal in resolveRelativePath and detects ZIP GPBF bit 0 encryption / iterator truncation")
+    func rejectsDoubleEncodedRelativePathAndZIPEncryptionFlags() throws {
+        // Double-encoded `..` inside OPF/TOC relative href MUST fail closed even with non-empty baseDirectory
+        #expect(throws: EPUBSecurityError.pathTraversalDetected(rawPath: "%252e%252e%252fsecret.xhtml")) {
+            _ = try EPUBImportSecurityPolicy.resolveRelativePath(
+                "%252e%252e%252fsecret.xhtml",
+                relativeToBaseDirectory: "OEBPS/OPF"
+            )
+        }
+
+        // Helper building a minimal valid ZIP Central Directory + EOCD buffer with controllable GPBF flags
+        func makeMinimalZIPBuffer(entries: [(name: String, gpbf: UInt16, method: UInt16)]) -> Data {
+            var data = Data()
+            var cd = Data()
+            for entry in entries {
+                let nameBytes = Data(entry.name.utf8)
+                var header = Data([0x50, 0x4B, 0x01, 0x02]) // Central directory file header signature
+                header.append(contentsOf: [20, 0, 20, 0]) // version made by, version needed
+                header.append(contentsOf: [UInt8(entry.gpbf & 0xFF), UInt8((entry.gpbf >> 8) & 0xFF)])
+                header.append(contentsOf: [UInt8(entry.method & 0xFF), UInt8((entry.method >> 8) & 0xFF)])
+                header.append(Data(repeating: 0, count: 16)) // mod time/date, crc32, comp size, uncomp size
+                let nameLen = UInt16(nameBytes.count)
+                header.append(contentsOf: [UInt8(nameLen & 0xFF), UInt8((nameLen >> 8) & 0xFF)])
+                header.append(Data(repeating: 0, count: 16)) // extra/comment/disk/attrs/offset
+                header.append(nameBytes)
+                cd.append(header)
+            }
+            let cdOffset = UInt32(data.count)
+            let cdSize = UInt32(cd.count)
+            data.append(cd)
+            var eocd = Data([0x50, 0x4B, 0x05, 0x06])
+            eocd.append(contentsOf: [0, 0, 0, 0]) // disk numbers
+            let count = UInt16(entries.count)
+            eocd.append(contentsOf: [UInt8(count & 0xFF), UInt8((count >> 8) & 0xFF)])
+            eocd.append(contentsOf: [UInt8(count & 0xFF), UInt8((count >> 8) & 0xFF)])
+            eocd.append(contentsOf: [
+                UInt8(cdSize & 0xFF), UInt8((cdSize >> 8) & 0xFF),
+                UInt8((cdSize >> 16) & 0xFF), UInt8((cdSize >> 24) & 0xFF)
+            ])
+            eocd.append(contentsOf: [
+                UInt8(cdOffset & 0xFF), UInt8((cdOffset >> 8) & 0xFF),
+                UInt8((cdOffset >> 16) & 0xFF), UInt8((cdOffset >> 24) & 0xFF)
+            ])
+            eocd.append(contentsOf: [0, 0]) // comment len
+            data.append(eocd)
+            return data
+        }
+
+        // Unencrypted 2-entry archive passes when enumeratedEntryCount == 2
+        let cleanZIP = makeMinimalZIPBuffer(entries: [
+            (name: "META-INF/container.xml", gpbf: 0x0000, method: 8),
+            (name: "OEBPS/ch1.xhtml", gpbf: 0x0800, method: 8)
+        ])
+        try EPUBImportSecurityPolicy.assertNoZIPEncryptedOrTruncatedEntries(in: cleanZIP, enumeratedEntryCount: 2)
+
+        // Truncated iterator count (1 of 2) fails closed
+        #expect(throws: EPUBSecurityError.self) {
+            try EPUBImportSecurityPolicy.assertNoZIPEncryptedOrTruncatedEntries(in: cleanZIP, enumeratedEntryCount: 1)
+        }
+
+        // Trailing ZIP-encrypted entry (GPBF bit 0) fails closed even if earlier entries were clean
+        let encryptedZIP = makeMinimalZIPBuffer(entries: [
+            (name: "META-INF/container.xml", gpbf: 0x0000, method: 8),
+            (name: "META-INF/encryption.xml", gpbf: 0x0001, method: 8)
+        ])
+        #expect(throws: EPUBSecurityError.encryptedEntryForbidden(path: "META-INF/encryption.xml")) {
+            try EPUBImportSecurityPolicy.assertNoZIPEncryptedOrTruncatedEntries(in: encryptedZIP, enumeratedEntryCount: 1)
+        }
+    }
 }

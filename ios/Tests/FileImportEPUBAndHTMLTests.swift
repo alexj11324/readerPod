@@ -466,4 +466,43 @@ final class FileImportEPUBAndHTMLTests: XCTestCase {
         XCTAssertNil(legacyEntry.epubLocatorBridge)
         XCTAssertNil(legacyEntry.pdfOCRReport)
     }
+
+    func testZIPEncryptedTrailingEntryAndMissingVsZeroByteEPUBErrors() throws {
+        // Flip Central Directory GPBF bit 0 (0x0001) on the final entry of a real ZIPFoundation archive
+        // to simulate a ZIP-encrypted trailing entry where ZIPFoundation's makeIterator() silently stops.
+        var zipData = try buildZIPData(files: makeStandardValidEPUBFiles())
+        var lastCDHeaderOffset: Int?
+        var scan = 0
+        while scan + 46 <= zipData.count {
+            if zipData[scan] == 0x50 && zipData[scan + 1] == 0x4B && zipData[scan + 2] == 0x01 && zipData[scan + 3] == 0x02 {
+                lastCDHeaderOffset = scan
+            }
+            scan += 1
+        }
+        let targetCD = try XCTUnwrap(lastCDHeaderOffset)
+        zipData[targetCD + 8] |= 0x01 // Set GPBF encryption bit 0
+
+        XCTAssertThrowsError(
+            try LocalDocumentParser.parseEPUB(data: zipData, filename: "zip-encrypted-tail.epub")
+        ) { error in
+            XCTAssertEqual(error as? FileImportError, .drmProtectedEPUB("zip-encrypted-tail.epub"))
+        }
+
+        // Missing EPUB reports unreadableFile; 0-byte EPUB reports emptyFile
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-epub-err-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let missingEPUB = tempDir.appendingPathComponent("missing.epub")
+        XCTAssertThrowsError(try LocalDocumentParser.parseEPUB(at: missingEPUB)) { error in
+            XCTAssertEqual(error as? FileImportError, .unreadableFile("missing.epub"))
+        }
+
+        let zeroEPUB = tempDir.appendingPathComponent("zero.epub")
+        try Data().write(to: zeroEPUB)
+        XCTAssertThrowsError(try LocalDocumentParser.parseEPUB(at: zeroEPUB)) { error in
+            XCTAssertEqual(error as? FileImportError, .emptyFile("zero.epub"))
+        }
+    }
 }
