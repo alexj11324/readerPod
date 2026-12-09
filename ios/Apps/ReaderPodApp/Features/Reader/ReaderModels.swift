@@ -1,4 +1,3 @@
-import AVFoundation
 import Foundation
 import MediaPlayer
 import Observation
@@ -234,7 +233,7 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     }
 
     public func toLibraryItemViewModel() -> LibraryItemViewModel {
-        let resolvedSourceType: SourceType = switch normalizedContentKind {
+        let resolvedSourceType: ReaderPodCore.SourceType = switch normalizedContentKind {
         case "podcast": .podcast
         case "x_article": .xArticle
         case "video": .youtube
