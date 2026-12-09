@@ -824,4 +824,25 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         // ONLY pub-keep may remain; neither deleted item nor private newsletter may resurrect!
         XCTAssertEqual(client.activeIDs(), ["article:pub-keep"])
     }
+
+    func testBoundedSpotlightXPCTimeoutPreventsIndefiniteStallAndDoubleResume() async throws {
+        // 1. Hung XPC callback times out cleanly and late callback firing afterwards is safely ignored.
+        let lateCallback = Mutex<(@Sendable ((any Error)?) -> Void)?>(nil)
+        do {
+            try await SystemSpotlightIndexClient.runWithBoundedTimeout(.milliseconds(25)) { finish in
+                lateCallback.withLock { $0 = finish }
+            }
+            XCTFail("Expected hung Spotlight XPC operation to throw SpotlightClientError.timedOut")
+        } catch let error as SpotlightClientError {
+            XCTAssertEqual(error, .timedOut)
+        }
+        // Invoking the late callback after timeout must be a safe no-op (no double-resume crash).
+        let finishAfterTimeout = lateCallback.withLock { $0 }
+        finishAfterTimeout?(nil)
+
+        // 2. Normal fast XPC completion succeeds without throwing.
+        try await SystemSpotlightIndexClient.runWithBoundedTimeout(.seconds(2)) { finish in
+            finish(nil)
+        }
+    }
 }

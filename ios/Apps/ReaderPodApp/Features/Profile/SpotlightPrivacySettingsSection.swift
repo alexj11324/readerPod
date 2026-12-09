@@ -50,7 +50,6 @@ struct SpotlightPrivacySettingsSection: View {
                     title: "Index Library in Spotlight"
                 )
             }
-            .disabled(store.isUpdatingSpotlightIndex)
             .accessibilityIdentifier("settings.spotlight.enabled")
 
             if store.isSpotlightIndexingEnabled {
@@ -61,7 +60,6 @@ struct SpotlightPrivacySettingsSection: View {
                         subtitle: "Titles and short excerpts only — never full bodies"
                     )
                 }
-                .disabled(store.isUpdatingSpotlightIndex)
                 .accessibilityIdentifier("settings.spotlight.includePrivate")
             }
 

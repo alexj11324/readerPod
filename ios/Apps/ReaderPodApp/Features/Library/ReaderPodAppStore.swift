@@ -219,6 +219,7 @@ public final class ReaderPodAppStore {
     internal let spotlightIndexService: CoreSpotlightIndexService
     @ObservationIgnored internal let spotlightAccountIDProvider: @MainActor () -> String?
     @ObservationIgnored internal var lastReconciledSpotlightAccountID: String? = nil
+    @ObservationIgnored internal var activeSpotlightOperationCount: Int = 0
     private var autoTagAttemptedItemIDs: Set<String> = []
     private var isBackfillingAutoTags: Bool = false
     private var isHealingIncompleteQueueItems: Bool = false

@@ -37,8 +37,12 @@ public extension ReaderPodAppStore {
         let resolvedIncludePrivate = enabled ? includePrivateContent : false
         isSpotlightIndexingEnabled = enabled
         includePrivateSpotlightContent = resolvedIncludePrivate
+        activeSpotlightOperationCount += 1
         isUpdatingSpotlightIndex = true
-        defer { isUpdatingSpotlightIndex = false }
+        defer {
+            activeSpotlightOperationCount = max(0, activeSpotlightOperationCount - 1)
+            isUpdatingSpotlightIndex = activeSpotlightOperationCount > 0
+        }
 
         let newSettings = SpotlightPrivacySettings(
             isSpotlightIndexingEnabled: enabled,
@@ -73,8 +77,12 @@ public extension ReaderPodAppStore {
     /// Clears all Core Spotlight entries immediately without affecting local GRDB FTS5 search or saved items.
     @discardableResult
     func clearSpotlightIndex() async -> SpotlightExecutionReport {
+        activeSpotlightOperationCount += 1
         isUpdatingSpotlightIndex = true
-        defer { isUpdatingSpotlightIndex = false }
+        defer {
+            activeSpotlightOperationCount = max(0, activeSpotlightOperationCount - 1)
+            isUpdatingSpotlightIndex = activeSpotlightOperationCount > 0
+        }
 
         let report = await spotlightIndexService.handleCacheCleared(
             activeAccountID: activeSpotlightAccountID,

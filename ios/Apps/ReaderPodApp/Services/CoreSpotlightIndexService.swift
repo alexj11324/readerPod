@@ -22,11 +22,21 @@ public protocol SpotlightIndexClient: Sendable {
     func deleteAllItems() async throws
 }
 
+/// Error surfaced when an on-device Core Spotlight XPC call stalls past its bounded budget.
+public enum SpotlightClientError: Error, Equatable, Sendable {
+    case timedOut
+}
+
 /// Production client backed by Apple's on-device `CSSearchableIndex.default()`.
 /// Always guards every call with `CSSearchableIndex.isIndexingAvailable()` for graceful no-op
-/// when Spotlight indexing is restricted or unavailable.
+/// when Spotlight indexing is restricted or unavailable, and enforces a bounded XPC timeout
+/// so a stalled `corespotlightd` daemon can never lock UI or actor tasks indefinitely.
 public struct SystemSpotlightIndexClient: SpotlightIndexClient {
-    public init() {}
+    public let xpcTimeout: Duration
+
+    public init(xpcTimeout: Duration = .seconds(5)) {
+        self.xpcTimeout = xpcTimeout
+    }
 
     public var isIndexingAvailable: Bool {
         #if canImport(CoreSpotlight)
@@ -39,14 +49,10 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
     public func indexDocuments(_ documents: [SpotlightIndexDocument]) async throws {
         #if canImport(CoreSpotlight) && canImport(UniformTypeIdentifiers)
         guard isIndexingAvailable, !documents.isEmpty else { return }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+        try await Self.runWithBoundedTimeout(xpcTimeout) { finish in
             let searchableItems = documents.map(Self.makeSearchableItem(from:))
             CSSearchableIndex.default().indexSearchableItems(searchableItems) { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
+                finish(error)
             }
         }
         #endif
@@ -55,13 +61,9 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
     public func deleteItems(withIdentifiers identifiers: [String]) async throws {
         #if canImport(CoreSpotlight)
         guard isIndexingAvailable, !identifiers.isEmpty else { return }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+        try await Self.runWithBoundedTimeout(xpcTimeout) { finish in
             CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: identifiers) { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
+                finish(error)
             }
         }
         #endif
@@ -70,13 +72,9 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
     public func deleteItems(withDomainIdentifiers domainIdentifiers: [String]) async throws {
         #if canImport(CoreSpotlight)
         guard isIndexingAvailable, !domainIdentifiers.isEmpty else { return }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+        try await Self.runWithBoundedTimeout(xpcTimeout) { finish in
             CSSearchableIndex.default().deleteSearchableItems(withDomainIdentifiers: domainIdentifiers) { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
+                finish(error)
             }
         }
         #endif
@@ -85,8 +83,43 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
     public func deleteAllItems() async throws {
         #if canImport(CoreSpotlight)
         guard isIndexingAvailable else { return }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+        try await Self.runWithBoundedTimeout(xpcTimeout) { finish in
             CSSearchableIndex.default().deleteAllSearchableItems { error in
+                finish(error)
+            }
+        }
+        #endif
+    }
+
+    /// Executes an Objective-C completion-handler XPC call with a single-resume `Mutex<Bool>` guard
+    /// and a bounded timeout so hung daemon callbacks never stall indefinitely or double-resume.
+    internal static func runWithBoundedTimeout(
+        _ timeout: Duration,
+        operation: (@escaping @Sendable ((any Error)?) -> Void) -> Void
+    ) async throws {
+        let resumed = Mutex(false)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            let timeoutTask = Task {
+                if timeout > .zero {
+                    try? await Task.sleep(for: timeout)
+                }
+                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                    if alreadyResumed { return false }
+                    alreadyResumed = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume(throwing: SpotlightClientError.timedOut)
+                }
+            }
+            operation { error in
+                timeoutTask.cancel()
+                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                    if alreadyResumed { return false }
+                    alreadyResumed = true
+                    return true
+                }
+                guard shouldResume else { return }
                 if let error {
                     continuation.resume(throwing: error)
                 } else {
@@ -94,7 +127,6 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
                 }
             }
         }
-        #endif
     }
 
     #if canImport(CoreSpotlight) && canImport(UniformTypeIdentifiers)
