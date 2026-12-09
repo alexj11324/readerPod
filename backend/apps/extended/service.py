@@ -31,7 +31,6 @@ from apps.extended.models import (
     GmailConnection,
     NewsletterAlias,
 )
-from apps.extraction.locators import build_content_blocks
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import build_r2_content_key, content_store
@@ -210,35 +209,26 @@ def _is_sender_blocked(sender_email: str, blocked_senders: list[str]) -> bool:
 
 
 def _extract_newsletter_blocks(html_body: str | None, text_body: str | None) -> list[dict[str, Any]]:
-    raw_blocks: list[dict[str, Any]] = []
+    from apps.extraction.markdown_content import (
+        html_to_canonical_markdown,
+        parse_markdown_to_canonical_document,
+    )
+
     if html_body:
-        soup = BeautifulSoup(html_body, "html.parser")
-        for tag in soup(["script", "style", "noscript"]):
-            tag.decompose()
-        for el in soup.find_all(["h1", "h2", "h3", "p", "blockquote", "li"]):
-            text = _normalize_text(el.get_text(" ", strip=True))
-            if not text:
-                continue
-            if el.name in {"h1", "h2", "h3"}:
-                raw_blocks.append(
-                    {"block_type": "heading", "level": int(el.name[1]), "plain_text": text}
-                )
-            elif el.name == "blockquote":
-                raw_blocks.append({"block_type": "blockquote", "plain_text": text})
-            elif el.name == "li":
-                raw_blocks.append({"block_type": "list_item", "plain_text": text})
-            else:
-                raw_blocks.append({"block_type": "paragraph", "plain_text": text})
-    if not raw_blocks and text_body:
-        for para in re.split(r"\n\s*\n", text_body):
-            text = _normalize_text(para)
-            if text:
-                raw_blocks.append({"block_type": "paragraph", "plain_text": text})
-    return [blk.to_dict() for blk in build_content_blocks(raw_blocks)]
+        doc = html_to_canonical_markdown(html_body)
+        if doc["blocks"]:
+            return list(doc["blocks"])
+    if text_body:
+        doc = parse_markdown_to_canonical_document(text_body)
+        if doc["blocks"]:
+            return list(doc["blocks"])
+    return []
 
 
 def ingest_inbound_newsletter(payload: dict[str, Any]) -> dict[str, Any]:
     """Parse Cloudflare Email Routing inbound webhook into a Zone C private newsletter item."""
+    from apps.library.storage import article_content_repo
+
     local_part = str(payload["recipient_local_part"]).strip().lower()
     sender_email = str(payload["sender_email"]).strip().lower()
     message_id = str(payload["message_id"]).strip()
@@ -287,23 +277,11 @@ def ingest_inbound_newsletter(payload: dict[str, Any]) -> dict[str, Any]:
             access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
             word_count=word_count,
         )
-        r2_key = build_r2_content_key(
-            article_id=article.id,
-            content_version=1,
-            visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
-            owner_user_id=user.id,
-        )
-        article.r2_content_key = r2_key
-        article.save(update_fields=["r2_content_key"])
-
-        content_store.put_json(
-            r2_key,
-            {
-                "schema_version": 1,
-                "content_version": 1,
-                "detected_language": "en",
-                "blocks": blocks,
-            },
+        article_content_repo.write_article_content(
+            article,
+            blocks=blocks,
+            detected_language="en",
+            save_article=True,
         )
         LibraryItem.objects.create(
             user=user,
@@ -452,24 +430,27 @@ def import_from_browser_extension(
                 },
             )
             if dom_html:
+                from apps.library.storage import article_content_repo
+
                 blocks = _extract_newsletter_blocks(dom_html, None)
-                r2_key = build_r2_content_key(
-                    article_id=article.id,
-                    content_version=1,
-                    visibility_zone=visibility,
-                    owner_user_id=user.id,
-                )
-                article.r2_content_key = r2_key
                 article.word_count = sum(len(b["plain_text"].split()) for b in blocks)
-                article.save(update_fields=["r2_content_key", "word_count"])
-                content_store.put_json(
-                    r2_key,
-                    {
-                        "schema_version": 1,
-                        "content_version": 1,
-                        "detected_language": article.detected_language,
-                        "blocks": blocks,
-                    },
+                article_content_repo.write_article_content(
+                    article,
+                    blocks=blocks,
+                    detected_language=article.detected_language,
+                    save_article=False,
+                )
+                article.save(
+                    update_fields=[
+                        "r2_content_key",
+                        "content_json",
+                        "content_format",
+                        "r2_markdown_key",
+                        "r2_sidecar_key",
+                        "content_sha256",
+                        "word_count",
+                        "updated_at",
+                    ]
                 )
         else:
             article, _ = CanonicalArticle.objects.get_or_create(

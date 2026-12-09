@@ -73,9 +73,15 @@ import {
   type CostGuardEnv,
 } from "./cost-budget-guard";
 import {
+  parseMarkdownToCanonicalDocument,
+  verifyMarkdownMarkerIntegrity,
+  type MarkdownSidecar,
+} from "./markdown-content";
+import {
   BLOCK_TRANSLATION_SCHEMA,
   FOLIO_QA_PROMPT_VERSION,
   FOLIO_SUMMARY_PROMPT_VERSION,
+  NO_TRANSLATION_NEEDED_SENTINEL,
   STREAM_BATCH_SEPARATOR,
   TRANSLATION_PROMPT_VERSION,
   buildBlockTranslationSystemInstruction,
@@ -84,6 +90,7 @@ import {
   buildStreamTranslationSystemInstruction,
   buildStreamTranslationUserPrompt,
   buildSummarySystemInstruction,
+  type TranslationContentFormat,
 } from "./prompts";
 
 export interface Env
@@ -481,6 +488,19 @@ export async function handleLibraryImportWithEdgeSSOT(
             level: b.level ?? null,
             plain_text: typeof b.plain_text === "string" ? b.plain_text : "",
             media_ref: b.media_ref ?? b.image_url ?? b.poster ?? null,
+            ...(Array.isArray(b.rich_spans) && b.rich_spans.length > 0 ? { rich_spans: b.rich_spans } : {}),
+            ...(b.media_meta ? { media_meta: b.media_meta } : {}),
+            ...(b.block_type === "video"
+              ? {
+                  type: b.type ?? ("video" as const),
+                  video_url: b.video_url ?? null,
+                  embed_url: b.embed_url ?? null,
+                  poster: b.poster ?? b.media_ref ?? b.image_url ?? null,
+                  image_url: b.image_url ?? b.poster ?? b.media_ref ?? null,
+                  duration_seconds: b.duration_seconds ?? null,
+                  provider: b.provider ?? null,
+                }
+              : {}),
           }));
 
         const accessState =
@@ -511,6 +531,14 @@ export async function handleLibraryImportWithEdgeSSOT(
             word_count: extracted.quality_signals?.word_count ?? null,
             hero_image_url: extracted.hero_image_url || null,
             extractor_provider: extracted.extractor_provider || "dom_defuddle",
+            ...(extracted.content_format ? { content_format: extracted.content_format } : {}),
+            ...(typeof extracted.markdown_body === "string"
+              ? { markdown_body: extracted.markdown_body }
+              : {}),
+            ...(typeof extracted.content_sha256 === "string"
+              ? { content_sha256: extracted.content_sha256 }
+              : {}),
+            ...(extracted.sidecar ? { sidecar: extracted.sidecar } : {}),
             blocks: normalizedBlocks,
           };
           attachWorkerSecret = true;
@@ -1122,18 +1150,139 @@ export function isTranslationQualityValid(
   return true;
 }
 
+export async function computeTranslationCacheKeys(params: {
+  targetLang: string;
+  text: string;
+  contentFormat?: TranslationContentFormat;
+  articleTitle?: string;
+  articleContext?: string;
+  promptVersion?: string;
+  model?: string;
+}): Promise<{ v2Key: string; v1Key: string; contextDigest: string }> {
+  const contentFormat: TranslationContentFormat =
+    params.contentFormat === "markdown_v1" ? "markdown_v1" : "plain";
+  const promptVersion = params.promptVersion || TRANSLATION_PROMPT_VERSION;
+  const model = params.model || VERTEX_MODEL;
+  const normalizedText = normalizeCacheText(params.text);
+  const titleNorm = normalizeCacheText(params.articleTitle || "");
+  const contextNorm = normalizeCacheText((params.articleContext || "").slice(0, 2000));
+  const contextDigest =
+    titleNorm || contextNorm
+      ? (await sha256Hex(`${titleNorm}\n${contextNorm}`)).slice(0, 16)
+      : "none";
+
+  const v2Hash = await sha256Hex(
+    `${contentFormat}|${promptVersion}|${model}|${params.targetLang}|${contextDigest}|${normalizedText}`
+  );
+  const v1Hash = await sha256Hex(`${params.targetLang}\n${normalizedText}`);
+
+  return {
+    v2Key: `cache/translations/v2/${params.targetLang}/${v2Hash}.json`,
+    v1Key: `cache/translations/v1/${params.targetLang}/${v1Hash}.json`,
+    contextDigest,
+  };
+}
+
+function resolveValidatedTranslation(
+  sourceText: string,
+  rawCandidate: string,
+  targetLang: string,
+  contentFormat: TranslationContentFormat
+): { ok: boolean; text: string; reason?: string } {
+  const candidate = rawCandidate.trim();
+  if (!candidate) {
+    return { ok: false, text: "", reason: "empty_translation" };
+  }
+
+  // Handle NO_TRANSLATION_NEEDED sentinel gracefully when source is already valid in targetLang
+  const effectiveText =
+    candidate === NO_TRANSLATION_NEEDED_SENTINEL ? sourceText.trim() : candidate;
+
+  if (!isTranslationQualityValid(sourceText, effectiveText, targetLang)) {
+    return { ok: false, text: "", reason: "quality_check_failed" };
+  }
+
+  const markerCheck = verifyMarkdownMarkerIntegrity(sourceText, effectiveText);
+  if (!markerCheck.ok) {
+    return { ok: false, text: "", reason: markerCheck.reason || "marker_integrity_failed" };
+  }
+
+  // In plain mode, verifyMarkdownMarkerIntegrity already protects against broken Markdown markers
+  // without false positives on plain prose; in markdown_v1 mode it enforces full link/code/math/emphasis parity.
+  void contentFormat;
+  return { ok: true, text: effectiveText };
+}
+
+async function lookupTranslationCacheWithFallback(params: {
+  bucket: R2Bucket;
+  ctx?: Pick<ExecutionContext, "waitUntil">;
+  block: { locator_id: string; text: string };
+  targetLang: string;
+  contentFormat: TranslationContentFormat;
+  v2Key: string;
+  v1Key: string;
+}): Promise<string | null> {
+  const { bucket, ctx, block, targetLang, contentFormat, v2Key, v1Key } = params;
+
+  // 1. Primary v2 key lookup
+  try {
+    const cachedV2 = await bucket.get(v2Key);
+    if (cachedV2) {
+      const parsed = (await cachedV2.json()) as { translated_text?: string };
+      const candidate = (parsed.translated_text || "").trim();
+      const validated = resolveValidatedTranslation(block.text, candidate, targetLang, contentFormat);
+      if (validated.ok) {
+        return validated.text;
+      }
+      // Poisoned v2 cache hit: evict and bypass cleanly
+      await scheduleR2Write(ctx, bucket.delete(v2Key));
+    }
+  } catch {
+    // Fall through cleanly on transient R2 read error
+  }
+
+  // 2. Read-only v1 fallback (preserves existing historical entries with zero re-translation)
+  try {
+    const cachedV1 = await bucket.get(v1Key);
+    if (cachedV1) {
+      const parsed = (await cachedV1.json()) as { translated_text?: string };
+      const candidate = (parsed.translated_text || "").trim();
+      if (!isTranslationQualityValid(block.text, candidate, targetLang)) {
+        // Poisoned v1 entry: evict and bypass cleanly
+        await scheduleR2Write(ctx, bucket.delete(v1Key));
+        return null;
+      }
+      const markerCheck = verifyMarkdownMarkerIntegrity(block.text, candidate);
+      if (markerCheck.ok) {
+        return candidate;
+      }
+      // Valid plain v1 entry lacking Markdown markers for a markdown_v1 request:
+      // bypass without deleting v1 so legacy plain callers keep hitting v1.
+      if (contentFormat !== "markdown_v1") {
+        await scheduleR2Write(ctx, bucket.delete(v1Key));
+      }
+    }
+  } catch {
+    // Fall through cleanly to live translation
+  }
+
+  return null;
+}
+
 async function translateBlocksOnce(
   env: Env,
   targetLang: string,
   blocks: Array<{ locator_id: string; text: string }>,
   articleTitle: string,
   articleContext: string,
-  strictSingleRetry: boolean = false
+  strictSingleRetry: boolean = false,
+  contentFormat: TranslationContentFormat = "plain"
 ): Promise<Map<string, string>> {
   const systemInstruction = buildBlockTranslationSystemInstruction({
     targetLang,
     articleTitle,
     articleContext,
+    contentFormat,
     strictSingleRetry,
   });
   const userPrompt = buildBlockTranslationUserPrompt(blocks);
@@ -1169,6 +1318,7 @@ export async function handleLiveBlockTranslationStream(
     target_lang?: string;
     article_title?: string;
     article_context?: string;
+    content_format?: TranslationContentFormat;
     blocks?: Array<{ locator_id: string; text: string }>;
   };
   try {
@@ -1182,7 +1332,9 @@ export async function handleLiveBlockTranslationStream(
 
   const targetLang = body.target_lang || "zh-Hans";
   const articleTitle = (body.article_title || "").trim();
-  const articleContext = (body.article_context || "").trim();
+  const articleContext = (body.article_context || "").trim().slice(0, 2000);
+  const contentFormat: TranslationContentFormat =
+    body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
   const blocks = (body.blocks || []).slice(0, 12).filter((b) => b.locator_id && b.text?.trim());
 
   const encoder = new TextEncoder();
@@ -1228,7 +1380,7 @@ export async function handleLiveBlockTranslationStream(
         }
 
         const bucket = env.CONTENT_BUCKET;
-        const blockKeys = new Map<string, string>();
+        const blockWriteKeys = new Map<string, string>();
         const verified = new Map<string, string>();
         const missBlocks: Array<{ locator_id: string; text: string }> = [];
         let cacheHits = 0;
@@ -1236,23 +1388,24 @@ export async function handleLiveBlockTranslationStream(
         if (bucket) {
           const lookups = await Promise.all(
             blocks.map(async (block) => {
-              const normalizedText = normalizeCacheText(block.text);
-              const hash = await sha256Hex(`${targetLang}\n${normalizedText}`);
-              const r2Key = `cache/translations/v1/${targetLang}/${hash}.json`;
-              blockKeys.set(block.locator_id, r2Key);
-              try {
-                const cachedObj = await bucket.get(r2Key);
-                if (cachedObj) {
-                  const parsed = (await cachedObj.json()) as { translated_text?: string };
-                  const candidate = (parsed.translated_text || "").trim();
-                  if (candidate && isTranslationQualityValid(block.text, candidate, targetLang)) {
-                    return { block, cachedText: candidate };
-                  }
-                }
-              } catch {
-                // Fall through to live streaming
-              }
-              return { block, cachedText: null as string | null };
+              const keys = await computeTranslationCacheKeys({
+                targetLang,
+                text: block.text,
+                contentFormat,
+                articleTitle,
+                articleContext,
+              });
+              blockWriteKeys.set(block.locator_id, keys.v2Key);
+              const cachedText = await lookupTranslationCacheWithFallback({
+                bucket,
+                ctx,
+                block,
+                targetLang,
+                contentFormat,
+                v2Key: keys.v2Key,
+                v1Key: keys.v1Key,
+              });
+              return { block, cachedText };
             })
           );
 
@@ -1287,6 +1440,7 @@ export async function handleLiveBlockTranslationStream(
             targetLang,
             articleTitle,
             articleContext,
+            contentFormat,
           });
           const userPrompt = buildStreamTranslationUserPrompt(missBlocks);
 
@@ -1300,14 +1454,20 @@ export async function handleLiveBlockTranslationStream(
               .replace(/^<\/?source_paragraphs>\s*/i, "")
               .replace(/\s*<\/?source_paragraphs>$/i, "")
               .trim();
-            if (cleaned && isTranslationQualityValid(block.text, cleaned, targetLang)) {
-              verified.set(block.locator_id, cleaned);
-              newlyVerified.push({ locator_id: block.locator_id, translated_text: cleaned });
+            const validated = resolveValidatedTranslation(
+              block.text,
+              cleaned,
+              targetLang,
+              contentFormat
+            );
+            if (validated.ok) {
+              verified.set(block.locator_id, validated.text);
+              newlyVerified.push({ locator_id: block.locator_id, translated_text: validated.text });
               safeEnqueue(
                 sseLine({
                   type: "block",
                   locator_id: block.locator_id,
-                  translated_text: cleaned,
+                  translated_text: validated.text,
                   cached: false,
                 })
               );
@@ -1375,7 +1535,7 @@ export async function handleLiveBlockTranslationStream(
                 // Emit throttled live token delta for the active streaming paragraph
                 if (segIdx < missBlocks.length) {
                   const now = Date.now();
-                  // Hold back any trailing partial separator ("%", "%%", "\n%", "\n%%\r") so it never flashes in delta events
+                  // Hold back any trailing partial separator ("%", "%%", "\n%", "\n%%\r") or sentinel prefix
                   const cleanPartial = textBuf
                     .trimStart()
                     .replace(/^```[a-z]*\s*/i, "")
@@ -1385,7 +1545,11 @@ export async function handleLiveBlockTranslationStream(
                     .replace(/(?:\r?\n)?[ \t]*%{1,2}[ \t]*\r?$/, "")
                     .replace(/(?:\r?\n[ \t]*)+$/, "")
                     .trimStart();
+                  const looksLikeSentinelPrefix =
+                    cleanPartial.length > 0 &&
+                    NO_TRANSLATION_NEEDED_SENTINEL.startsWith(cleanPartial.toUpperCase());
                   if (
+                    !looksLikeSentinelPrefix &&
                     cleanPartial.length >= 4 &&
                     cleanPartial !== lastDeltaText &&
                     now - lastDeltaAt >= 75
@@ -1485,7 +1649,7 @@ export async function handleLiveBlockTranslationStream(
             // Fall through to individual retry for any unverified missBlocks when client is still connected
           }
 
-          // Bounded individual fallback for any blocks missed or failing quality validation
+          // Bounded individual fallback for any blocks missed or failing quality/marker validation
           const failedBlocks = missBlocks.filter((b) => !verified.has(b.locator_id));
           if (!closed && failedBlocks.length > 0) {
             const retryTargets = failedBlocks.slice(0, 4);
@@ -1499,17 +1663,24 @@ export async function handleLiveBlockTranslationStream(
                     [block],
                     articleTitle,
                     articleContext,
-                    true
+                    true,
+                    contentFormat
                   );
-                  const candidate = singleMap.get(block.locator_id) || "";
-                  if (isTranslationQualityValid(block.text, candidate, targetLang)) {
-                    verified.set(block.locator_id, candidate);
-                    newlyVerified.push({ locator_id: block.locator_id, translated_text: candidate });
+                  const rawCandidate = singleMap.get(block.locator_id) || "";
+                  const validated = resolveValidatedTranslation(
+                    block.text,
+                    rawCandidate,
+                    targetLang,
+                    contentFormat
+                  );
+                  if (validated.ok) {
+                    verified.set(block.locator_id, validated.text);
+                    newlyVerified.push({ locator_id: block.locator_id, translated_text: validated.text });
                     safeEnqueue(
                       sseLine({
                         type: "block",
                         locator_id: block.locator_id,
-                        translated_text: candidate,
+                        translated_text: validated.text,
                         cached: false,
                       })
                     );
@@ -1524,13 +1695,15 @@ export async function handleLiveBlockTranslationStream(
           if (bucket && newlyVerified.length > 0) {
             const cachedAt = new Date().toISOString();
             const writes = newlyVerified.map((item) => {
-              const r2Key = blockKeys.get(item.locator_id);
+              const r2Key = blockWriteKeys.get(item.locator_id);
               if (!r2Key) return Promise.resolve();
               return bucket.put(
                 r2Key,
                 JSON.stringify({
                   translated_text: item.translated_text,
                   target_lang: targetLang,
+                  content_format: contentFormat,
+                  prompt_version: TRANSLATION_PROMPT_VERSION,
                   provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
                   cached_at: cachedAt,
                 }),
@@ -1594,11 +1767,14 @@ export async function handleLiveBlockTranslation(
       target_lang?: string;
       article_title?: string;
       article_context?: string;
+      content_format?: TranslationContentFormat;
       blocks?: Array<{ locator_id: string; text: string }>;
     };
     const targetLang = body.target_lang || "zh-Hans";
     const articleTitle = (body.article_title || "").trim();
-    const articleContext = (body.article_context || "").trim();
+    const articleContext = (body.article_context || "").trim().slice(0, 2000);
+    const contentFormat: TranslationContentFormat =
+      body.content_format === "markdown_v1" ? "markdown_v1" : "plain";
     const blocks = (body.blocks || []).slice(0, 12).filter((b) => b.locator_id && b.text?.trim());
     if (blocks.length === 0) {
       return Response.json({
@@ -1613,7 +1789,7 @@ export async function handleLiveBlockTranslation(
     }
 
     const bucket = env.CONTENT_BUCKET;
-    const blockKeys = new Map<string, string>();
+    const blockWriteKeys = new Map<string, string>();
     const verified = new Map<string, string>();
     const missBlocks: Array<{ locator_id: string; text: string }> = [];
     let cacheHits = 0;
@@ -1621,23 +1797,24 @@ export async function handleLiveBlockTranslation(
     if (bucket) {
       const lookups = await Promise.all(
         blocks.map(async (block) => {
-          const normalizedText = normalizeCacheText(block.text);
-          const hash = await sha256Hex(`${targetLang}\n${normalizedText}`);
-          const r2Key = `cache/translations/v1/${targetLang}/${hash}.json`;
-          blockKeys.set(block.locator_id, r2Key);
-          try {
-            const cachedObj = await bucket.get(r2Key);
-            if (cachedObj) {
-              const parsed = (await cachedObj.json()) as { translated_text?: string };
-              const candidate = (parsed.translated_text || "").trim();
-              if (candidate && isTranslationQualityValid(block.text, candidate, targetLang)) {
-                return { block, cachedText: candidate };
-              }
-            }
-          } catch {
-            // Fall through to live Vertex AI on transient R2 read failure
-          }
-          return { block, cachedText: null as string | null };
+          const keys = await computeTranslationCacheKeys({
+            targetLang,
+            text: block.text,
+            contentFormat,
+            articleTitle,
+            articleContext,
+          });
+          blockWriteKeys.set(block.locator_id, keys.v2Key);
+          const cachedText = await lookupTranslationCacheWithFallback({
+            bucket,
+            ctx,
+            block,
+            targetLang,
+            contentFormat,
+            v2Key: keys.v2Key,
+            v1Key: keys.v1Key,
+          });
+          return { block, cachedText };
         })
       );
 
@@ -1663,16 +1840,18 @@ export async function handleLiveBlockTranslation(
         missBlocks,
         articleTitle,
         articleContext,
-        false
+        false,
+        contentFormat
       );
       const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
       const failedBlocks: Array<{ locator_id: string; text: string }> = [];
 
       for (const b of missBlocks) {
-        const candidate = batchMap.get(b.locator_id) || "";
-        if (isTranslationQualityValid(b.text, candidate, targetLang)) {
-          verified.set(b.locator_id, candidate);
-          newlyVerified.push({ locator_id: b.locator_id, translated_text: candidate });
+        const rawCandidate = batchMap.get(b.locator_id) || "";
+        const validated = resolveValidatedTranslation(b.text, rawCandidate, targetLang, contentFormat);
+        if (validated.ok) {
+          verified.set(b.locator_id, validated.text);
+          newlyVerified.push({ locator_id: b.locator_id, translated_text: validated.text });
         } else {
           failedBlocks.push(b);
         }
@@ -1691,11 +1870,18 @@ export async function handleLiveBlockTranslation(
                 [block],
                 articleTitle,
                 articleContext,
-                true
+                true,
+                contentFormat
               );
-              const candidate = singleMap.get(block.locator_id) || "";
-              if (isTranslationQualityValid(block.text, candidate, targetLang)) {
-                return { locator_id: block.locator_id, translated_text: candidate };
+              const rawCandidate = singleMap.get(block.locator_id) || "";
+              const validated = resolveValidatedTranslation(
+                block.text,
+                rawCandidate,
+                targetLang,
+                contentFormat
+              );
+              if (validated.ok) {
+                return { locator_id: block.locator_id, translated_text: validated.text };
               }
             } catch {
               // Leave out invalid translation rather than returning garbage
@@ -1714,13 +1900,15 @@ export async function handleLiveBlockTranslation(
       if (bucket && newlyVerified.length > 0) {
         const cachedAt = new Date().toISOString();
         const writes = newlyVerified.map((item) => {
-          const r2Key = blockKeys.get(item.locator_id);
+          const r2Key = blockWriteKeys.get(item.locator_id);
           if (!r2Key) return Promise.resolve();
           return bucket.put(
             r2Key,
             JSON.stringify({
               translated_text: item.translated_text,
               target_lang: targetLang,
+              content_format: contentFormat,
+              prompt_version: TRANSLATION_PROMPT_VERSION,
               provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
               cached_at: cachedAt,
             }),
@@ -1770,34 +1958,62 @@ export async function handleLiveBlockTranslation(
 
 export function extractInlineLocatorCitations(
   markdown: string,
-  blockTextById: Map<string, string>
+  blockTextById: Map<string, string>,
+  locatorAliases?: ReadonlyMap<string, string>
 ): { cleanedMarkdown: string; citations: Array<{ locator_id: string; quoted_text: string }> } {
   const citations: Array<{ locator_id: string; quoted_text: string }> = [];
   const seen = new Set<string>();
+  const recordCitation = (rawId: string): string => {
+    const trimmed = rawId.trim();
+    const canonicalId = locatorAliases?.get(trimmed) ?? trimmed;
+    const text = blockTextById.get(canonicalId);
+    if (text && !seen.has(canonicalId) && citations.length < 3) {
+      seen.add(canonicalId);
+      citations.push({ locator_id: canonicalId, quoted_text: text.slice(0, 140) });
+    }
+    return "";
+  };
+
   const cleanedMarkdown = markdown
-    .replace(/[ \t]*\[\[([A-Za-z0-9_:-]+)\]\](?=[，。！？；：、.,!?;:])/g, (_match, rawId: string) => {
-      const id = rawId.trim();
-      const text = blockTextById.get(id);
-      if (text && !seen.has(id) && citations.length < 3) {
-        seen.add(id);
-        citations.push({ locator_id: id, quoted_text: text.slice(0, 140) });
-      }
-      return "";
-    })
-    .replace(/\[\[([A-Za-z0-9_:-]+)\]\]/g, (_match, rawId: string) => {
-      const id = rawId.trim();
-      const text = blockTextById.get(id);
-      if (text && !seen.has(id) && citations.length < 3) {
-        seen.add(id);
-        citations.push({ locator_id: id, quoted_text: text.slice(0, 140) });
-      }
-      return "";
-    })
+    .replace(/[ \t]*\[\[([A-Za-z0-9_:-]+)\]\](?=[，。！？；：、.,!?;:])/g, (_match, rawId: string) =>
+      recordCitation(rawId)
+    )
+    .replace(/\[\[([A-Za-z0-9_:-]+)\]\]/g, (_match, rawId: string) => recordCitation(rawId))
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
   return { cleanedMarkdown, citations };
+}
+
+export interface FolioContextBlockInput {
+  locator_id: string;
+  plain_text?: string;
+  text?: string;
+  block_type?: string;
+  level?: number | null;
+  md_fragment?: string;
+}
+
+export function buildFolioMarkdownContext(blocks: ReadonlyArray<FolioContextBlockInput>): string {
+  const lines: string[] = [];
+  for (const b of blocks) {
+    const body = (b.md_fragment || b.plain_text || b.text || "").trim().slice(0, 700);
+    if (!body) continue;
+    let formatted = body;
+    if (!b.md_fragment) {
+      if (b.block_type === "heading") {
+        const level = Math.max(1, Math.min(6, b.level ?? 2));
+        formatted = `${"#".repeat(level)} ${body}`;
+      } else if (b.block_type === "blockquote") {
+        formatted = `> ${body}`;
+      } else if (b.block_type === "list_item") {
+        formatted = `- ${body}`;
+      }
+    }
+    lines.push(`[${b.locator_id}] ${formatted}`);
+  }
+  return lines.join("\n");
 }
 
 function cleanFollowUpItem(raw: string): string {
@@ -1871,16 +2087,52 @@ export async function handleLiveCoReaderAsk(
       allow_external_context?: boolean;
       response_language?: string;
       history?: Array<{ role?: string; content?: string; text?: string }>;
-      blocks?: Array<{ locator_id: string; plain_text?: string; text?: string }>;
+      markdown_body?: string;
+      sidecar?: MarkdownSidecar | null;
+      blocks?: Array<FolioContextBlockInput>;
     };
     const isSummaryMode = forceSummaryMode || body.mode === "summary";
     const question =
       (body.question || "").trim() ||
       (isSummaryMode ? "Summarize this article into an executive brief with key takeaways and follow-up questions." : "");
     const responseLanguage = (body.response_language || "").trim();
-    const blocks = (body.blocks || [])
-      .filter((b) => (b.plain_text || b.text || "").trim().length > 0)
-      .slice(0, 30);
+
+    const locatorAliases = new Map<string, string>();
+    let resolvedBlocks: FolioContextBlockInput[] = [];
+
+    if (typeof body.markdown_body === "string" && body.markdown_body.trim().length > 0) {
+      const parsedDoc = parseMarkdownToCanonicalDocument(body.markdown_body, body.sidecar ?? null);
+      if (parsedDoc.sidecar.locator_aliases) {
+        for (const [alias, target] of Object.entries(parsedDoc.sidecar.locator_aliases)) {
+          locatorAliases.set(alias, target);
+        }
+      }
+      resolvedBlocks = parsedDoc.blocks
+        .filter((b) => b.block_type !== "divider" && b.plain_text.trim().length > 0)
+        .slice(0, 30)
+        .map((b) => ({
+          locator_id: b.locator_id,
+          plain_text: b.plain_text,
+          block_type: b.block_type,
+          level: b.level,
+          md_fragment: b.md_fragment,
+        }));
+    }
+
+    if (resolvedBlocks.length === 0) {
+      resolvedBlocks = (body.blocks || [])
+        .filter((b) => (b.plain_text || b.text || "").trim().length > 0)
+        .slice(0, 30);
+    }
+
+    if (body.sidecar?.locator_aliases) {
+      for (const [alias, target] of Object.entries(body.sidecar.locator_aliases)) {
+        if (!locatorAliases.has(alias)) {
+          locatorAliases.set(alias, target);
+        }
+      }
+    }
+
     const history = (body.history || [])
       .slice(-12)
       .map((turn) => ({
@@ -1892,10 +2144,11 @@ export async function handleLiveCoReaderAsk(
       return Response.json({ code: "INVALID_REQUEST", message: "question is required" }, { status: 400 });
     }
 
-    const validIds = new Set(blocks.map((b) => b.locator_id));
+    const validIds = new Set(resolvedBlocks.map((b) => b.locator_id));
     const blockTextById = new Map<string, string>(
-      blocks.map((b) => [b.locator_id, (b.plain_text || b.text || "").trim()])
+      resolvedBlocks.map((b) => [b.locator_id, (b.plain_text || b.text || "").trim()])
     );
+    const resolveCanonicalCitation = (id: string): string => locatorAliases.get(id) ?? id;
     const languageDirective = responseLanguage
       ? `Always respond in ${responseLanguage}. `
       : "Always respond in the exact language of the reader's question. ";
@@ -1904,14 +2157,11 @@ export async function handleLiveCoReaderAsk(
         ? "Use conversation_history to maintain natural multi-turn follow-up context. "
         : "";
 
-    const serializedBlocks = blocks.map((b) => ({
-      locator_id: b.locator_id,
-      text: (b.plain_text || b.text || "").slice(0, 700),
-    }));
+    const compactArticleBlocks = buildFolioMarkdownContext(resolvedBlocks);
     const userPrompt =
       `Article Title: ${body.article_title || "(Untitled)"}\n` +
       (history.length > 0 ? `<conversation_history>\n${JSON.stringify(history)}\n</conversation_history>\n` : "") +
-      `<article_blocks>\n${JSON.stringify(serializedBlocks)}\n</article_blocks>\n` +
+      `<article_blocks>\n${compactArticleBlocks}\n</article_blocks>\n` +
       `Reader Question: ${question}`;
 
     const wantsSseStream = (request.headers.get("Accept") || "").toLowerCase().includes("text/event-stream");
@@ -1925,7 +2175,7 @@ export async function handleLiveCoReaderAsk(
 
       if (canUseSummaryCache) {
         const first1500Chars = normalizeCacheText(
-          blocks.map((b) => (b.plain_text || b.text || "").trim()).join(" ")
+          resolvedBlocks.map((b) => (b.plain_text || b.text || "").trim()).join(" ")
         ).slice(0, 1500);
         const articleTitleNorm = normalizeCacheText(body.article_title || "");
         const hash = await sha256Hex(
@@ -1954,6 +2204,7 @@ export async function handleLiveCoReaderAsk(
                     vertexModel: VERTEX_MODEL,
                     blockTextById,
                     validIds,
+                    locatorAliases,
                     summaryCacheHit: {
                       provider_model: cached.provider_model || `google-vertex-ai/${VERTEX_MODEL}`,
                       answer_markdown: cached.answer_markdown,
@@ -1969,7 +2220,9 @@ export async function handleLiveCoReaderAsk(
                     provider_model: cached.provider_model || `google-vertex-ai/${VERTEX_MODEL}`,
                     mode: "summary",
                     answer_markdown: cached.answer_markdown,
-                    citations: (cached.citations || []).filter((c) => validIds.has(c.locator_id)),
+                    citations: (cached.citations || [])
+                      .map((c) => ({ ...c, locator_id: resolveCanonicalCitation(c.locator_id) }))
+                      .filter((c) => validIds.has(c.locator_id)),
                     grounding_used: false,
                     grounding_sources: [],
                     cached: true,
@@ -1995,6 +2248,7 @@ export async function handleLiveCoReaderAsk(
           vertexModel: VERTEX_MODEL,
           blockTextById,
           validIds,
+          locatorAliases,
           summaryCacheHit: null,
           summaryCacheKey,
           extractInlineLocatorCitations,
@@ -2008,7 +2262,9 @@ export async function handleLiveCoReaderAsk(
         answer_markdown?: string;
         citations?: Array<{ locator_id: string; quoted_text?: string }>;
       };
-      const groundedCitations = (parsed.citations || []).filter((c) => validIds.has(c.locator_id));
+      const groundedCitations = (parsed.citations || [])
+        .map((c) => ({ ...c, locator_id: resolveCanonicalCitation(c.locator_id) }))
+        .filter((c) => validIds.has(c.locator_id));
       const answerMarkdown = parsed.answer_markdown || "";
 
       if (bucket && summaryCacheKey && answerMarkdown.trim()) {
@@ -2056,6 +2312,7 @@ export async function handleLiveCoReaderAsk(
         vertexModel: VERTEX_MODEL,
         blockTextById,
         validIds,
+        locatorAliases,
         summaryCacheHit: null,
         summaryCacheKey: null,
         extractInlineLocatorCitations,
@@ -2072,7 +2329,11 @@ export async function handleLiveCoReaderAsk(
           enableGoogleSearch: true,
         });
         const { cleanedMarkdown: withoutFollowUps, followUps } = extractSuggestedFollowUps(grounded.text);
-        const { cleanedMarkdown, citations } = extractInlineLocatorCitations(withoutFollowUps, blockTextById);
+        const { cleanedMarkdown, citations } = extractInlineLocatorCitations(
+          withoutFollowUps,
+          blockTextById,
+          locatorAliases
+        );
         return Response.json({
           provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
           mode: "qa",
@@ -2098,7 +2359,9 @@ export async function handleLiveCoReaderAsk(
       citations?: Array<{ locator_id: string; quoted_text?: string }>;
       suggested_follow_ups?: unknown;
     };
-    const groundedCitations = (parsed.citations || []).filter((c) => validIds.has(c.locator_id));
+    const groundedCitations = (parsed.citations || [])
+      .map((c) => ({ ...c, locator_id: resolveCanonicalCitation(c.locator_id) }))
+      .filter((c) => validIds.has(c.locator_id));
     const { cleanedMarkdown, followUps: markerFollowUps } = extractSuggestedFollowUps(parsed.answer_markdown || "");
     const structuredFollowUps = normalizeSuggestedFollowUps(parsed.suggested_follow_ups);
     const suggestedFollowUps = structuredFollowUps.length > 0 ? structuredFollowUps : markerFollowUps;

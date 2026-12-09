@@ -128,9 +128,18 @@ function assertKeys(obj, keys, label) {
       "paywall_policy",
       "is_paywall_allowlisted",
       "quality_signals",
+      "content_format",
+      "markdown_body",
+      "content_sha256",
+      "sidecar",
     ],
     "POST /v1/extract"
   );
+  assert.equal(data.content_format, "markdown_v1", "POST /v1/extract: content_format must be markdown_v1");
+  assert.ok(typeof data.markdown_body === "string" && data.markdown_body.length > 0, "POST /v1/extract: markdown_body must be non-empty string");
+  assert.match(String(data.content_sha256), /^[a-f0-9]{64}$/, "POST /v1/extract: content_sha256 must be 64-char sha256 hex");
+  assertKeys(data.sidecar, ["schema_version", "content_format", "dialect", "offset_encoding", "content_sha256", "blocks"], "POST /v1/extract sidecar");
+  assert.equal(data.sidecar.offset_encoding, "utf16", "POST /v1/extract sidecar: offset_encoding must be utf16");
   assert.ok(Array.isArray(data.authors), "POST /v1/extract: authors must be array");
   assert.ok(Array.isArray(data.blocks) && data.blocks.length > 0, "POST /v1/extract: blocks must be non-empty array");
   assertKeys(data.blocks[0], ["locator_id", "block_type", "plain_text"], "POST /v1/extract blocks[0]");
@@ -139,7 +148,7 @@ function assertKeys(obj, keys, label) {
     ["raw_img_count", "extracted_image_count", "has_cover_image", "word_count", "image_retention_ratio"],
     "POST /v1/extract quality_signals"
   );
-  console.log("  ✔ POST /v1/extract contract verified");
+  console.log("  ✔ POST /v1/extract (markdown_v1 + sidecar + backward-compatible blocks) contract verified");
 }
 
 // 2. GET /v1/authors/resolve contract

@@ -71,8 +71,14 @@ struct ReaderPodApp: App {
         MetricKitDiagnosticsMonitor.shared.start()
         let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("reader_bilingual") {
+        let launchArguments = ProcessInfo.processInfo.arguments
+        if launchArguments.contains("reader_bilingual") {
             initialStore.languagePreferences.preferredReadLanguage = .zhHans
+        }
+        if let screenIdx = launchArguments.firstIndex(of: "--acceptance-screen"),
+           screenIdx + 1 < launchArguments.count,
+           launchArguments[screenIdx + 1] == "queue" {
+            initialStore.ensureDeterministicAcceptanceQueueItemIfNeeded()
         }
         #endif
         _store = State(initialValue: initialStore)
@@ -899,6 +905,9 @@ private struct AdaptiveRootView: View {
         default:
             store.selectedPrimaryTab = .queue
             store.selectedSidebarDestination = .primary(.queue)
+            if screen == "queue" {
+                store.ensureDeterministicAcceptanceQueueItemIfNeeded()
+            }
         }
     }
 

@@ -116,3 +116,11 @@ AI_PROVIDER_API_KEY = os.environ.get("AI_PROVIDER_API_KEY", "")
 # Content Acquisition (ADR 0005 & ADR 0020)
 FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
 RSSHUB_BASE_URL = os.environ.get("RSSHUB_BASE_URL", "")
+
+# Markdown-First Content Architecture (Expand-Contract rollout & instant rollback flags)
+CONTENT_READ_PREFER_MARKDOWN = (
+    os.environ.get("CONTENT_READ_PREFER_MARKDOWN", "true").strip().lower() == "true"
+)
+CONTENT_WRITE_MARKDOWN = (
+    os.environ.get("CONTENT_WRITE_MARKDOWN", "true").strip().lower() == "true"
+)

@@ -24,6 +24,11 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let fallbackReason: String?
     public let canonicalURL: URL?
     public let suggestedTags: [String]
+    public let markdownBody: String?
+    public let contentSha256: String?
+    public let sidecar: MarkdownSidecar?
+    public let projectedTables: [String: MarkdownTableData]
+    public let projectedCodeLanguages: [String: String]
 
     public init(
         title: String,
@@ -43,7 +48,12 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         paywallPolicy: String? = nil,
         fallbackReason: String? = nil,
         canonicalURL: URL? = nil,
-        suggestedTags: [String] = []
+        suggestedTags: [String] = [],
+        markdownBody: String? = nil,
+        contentSha256: String? = nil,
+        sidecar: MarkdownSidecar? = nil,
+        projectedTables: [String: MarkdownTableData] = [:],
+        projectedCodeLanguages: [String: String] = [:]
     ) {
         self.title = title
         self.authors = authors
@@ -63,6 +73,11 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.fallbackReason = fallbackReason
         self.canonicalURL = canonicalURL
         self.suggestedTags = suggestedTags
+        self.markdownBody = markdownBody
+        self.contentSha256 = contentSha256
+        self.sidecar = sidecar
+        self.projectedTables = projectedTables
+        self.projectedCodeLanguages = projectedCodeLanguages
     }
 }
 
@@ -352,6 +367,7 @@ public enum LiveWebArticleExtractor {
             let level: Int?
             let plain_text: String?
             let media_ref: String?
+            let rich_spans: [RichSpan]?
             let video_url: String?
             let embed_url: String?
             let poster_url: String?
@@ -379,6 +395,10 @@ public enum LiveWebArticleExtractor {
             let published_at: String?
             let estimated_reading_minutes: Int?
             let blocks: [EdgeExtractBlock]?
+            let content_format: String?
+            let markdown_body: String?
+            let content_sha256: String?
+            let sidecar: MarkdownSidecar?
             let access_state: String?
             let fallback_reason: String?
             let paywall_policy: String?
@@ -424,6 +444,22 @@ public enum LiveWebArticleExtractor {
             let heroVideoDuration = decoded.hero_video_duration_seconds.map { max(0, Int($0.rounded())) }
             let heroVideoProvider = trimmedNonEmpty(decoded.hero_video_provider)
 
+            let markdownBody = trimmedNonEmpty(decoded.markdown_body)
+            let projectedFromMarkdown: ProjectedArticleDocument? = {
+                guard decoded.content_format == MarkdownBlockProjector.canonicalContentFormat,
+                      let markdownBody else {
+                    return nil
+                }
+                return MarkdownBlockProjector.project(markdown: markdownBody, sidecar: decoded.sidecar)
+            }()
+            let projectedSpansByLocator: [String: [RichSpan]] = Dictionary(
+                (projectedFromMarkdown?.blocks ?? []).compactMap { block -> (String, [RichSpan])? in
+                    guard let spans = block.richSpans, !spans.isEmpty else { return nil }
+                    return (block.locatorID, spans)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+
             var rawBlocks: [ContentBlock] = (decoded.blocks ?? []).enumerated().map { idx, block in
                 let resolvedType = trimmedNonEmpty(block.block_type) ?? trimmedNonEmpty(block.type) ?? "paragraph"
                 let pos = block.position ?? idx
@@ -461,14 +497,22 @@ public enum LiveWebArticleExtractor {
                 let plainText = block.plain_text ?? ""
                 let locator = trimmedNonEmpty(block.locator_id)
                     ?? LocatorBuilder.blockLocator(position: pos, plainText: plainText)
+                let resolvedSpans = (block.rich_spans?.isEmpty == false)
+                    ? block.rich_spans
+                    : projectedSpansByLocator[locator]
                 return ContentBlock(
                     locatorID: locator,
                     position: pos,
                     blockType: resolvedType,
                     level: block.level,
                     plainText: plainText,
-                    mediaRef: block.media_ref
+                    mediaRef: block.media_ref,
+                    richSpans: resolvedSpans
                 )
+            }
+
+            if rawBlocks.isEmpty, !isFetchFailed, let projectedBlocks = projectedFromMarkdown?.blocks, !projectedBlocks.isEmpty {
+                rawBlocks = projectedBlocks
             }
 
             if !isPaywallHandoff && !isFetchFailed {
@@ -590,7 +634,12 @@ public enum LiveWebArticleExtractor {
                 paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy,
                 fallbackReason: fallbackReason,
                 canonicalURL: resolvedCanonicalURL,
-                suggestedTags: suggestedTags
+                suggestedTags: suggestedTags,
+                markdownBody: markdownBody,
+                contentSha256: trimmedNonEmpty(decoded.content_sha256),
+                sidecar: decoded.sidecar,
+                projectedTables: projectedFromMarkdown?.tablesByLocator ?? [:],
+                projectedCodeLanguages: projectedFromMarkdown?.codeLanguageByLocator ?? [:]
             )
         } catch {
             logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -870,7 +919,13 @@ public enum LiveWebArticleExtractor {
             }
 
             var blocks: [ContentBlock] = []
-            func appendBlock(type: String, level: Int? = nil, text: String, mediaRef: String? = nil) {
+            func appendBlock(
+                type: String,
+                level: Int? = nil,
+                text: String,
+                mediaRef: String? = nil,
+                richSpans: [RichSpan]? = nil
+            ) {
                 let pos = blocks.count
                 let locatorSeed = !text.isEmpty ? text : (mediaRef ?? "\(type)-\(pos)")
                 blocks.append(
@@ -880,7 +935,8 @@ public enum LiveWebArticleExtractor {
                         blockType: type,
                         level: level,
                         plainText: text,
-                        mediaRef: mediaRef
+                        mediaRef: mediaRef,
+                        richSpans: richSpans
                     )
                 )
             }
@@ -935,7 +991,16 @@ public enum LiveWebArticleExtractor {
                         } else if entityType == "MARKDOWN",
                                   let md = entity.data?.markdown?.trimmingCharacters(in: .whitespacesAndNewlines),
                                   !md.isEmpty {
-                            appendBlock(type: "code", text: md)
+                            let projected = MarkdownBlockProjector.project(markdown: md)
+                            for projectedBlock in projected.blocks {
+                                appendBlock(
+                                    type: projectedBlock.blockType,
+                                    level: projectedBlock.level,
+                                    text: projectedBlock.plainText,
+                                    mediaRef: projectedBlock.mediaRef,
+                                    richSpans: projectedBlock.richSpans
+                                )
+                            }
                         }
                     }
                     continue

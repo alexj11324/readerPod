@@ -311,6 +311,35 @@ public final class ReaderPodAppStore {
         )
     }
 
+    #if DEBUG
+    /// Ensures `--acceptance-screen queue` UI & performance tests always start with a ready,
+    /// unread Queue article row (without persisting legacy stubs to SQLite) even on a fresh
+    /// simulator or if prior acceptance/fuzz tests mutated Queue state or failed live network extraction.
+    public func ensureDeterministicAcceptanceQueueItemIfNeeded() {
+        queueFilter.reset()
+        queueSort = .manual
+        let hasReadyUnreadQueueItem = items.contains { item in
+            item.state == .queue
+                && item.progressRatio < 0.95
+                && !item.isTranscriptItem
+                && item.importStatus == "ready"
+                && item.blocks.count >= 4
+        }
+        guard !hasReadyUnreadQueueItem,
+              var fallback = Self.sampleItems.first(where: {
+                  $0.state == .queue && $0.progressRatio < 0.95 && !$0.isTranscriptItem
+              }) else {
+            return
+        }
+        let topOrder = items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0
+        fallback.queueOrder = topOrder - 100.0
+        fallback.savedAt = Date()
+        fallback.isPinned = false
+        items.removeAll { $0.id == fallback.id }
+        items.insert(fallback, at: 0)
+    }
+    #endif
+
     public static func openPersistentDatabase() -> ReaderPodDatabase? {
         if let sharedDB = try? ReaderPodDatabase.appGroup(identifier: appGroupIdentifier) {
             return sharedDB
@@ -556,11 +585,17 @@ public final class ReaderPodAppStore {
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
             guard !page.items.isEmpty else { return }
+            let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var hydrated: [LibraryItemViewModel] = []
             for dto in page.items {
                 var blocks: [ContentBlock] = []
-                if let content = try? await apiClient.getArticleContent(itemID: dto.id) {
-                    blocks = content.blocks
+                if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
+                    let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                        payload: content,
+                        preferMarkdown: preferMarkdown
+                    )
+                    blocks = projected.blocks
+                    persistArticleDocumentIfMarkdown(content)
                 }
                 let vm = makeViewModel(from: dto, blocks: blocks)
                 hydrated.append(vm)
@@ -1089,8 +1124,19 @@ public final class ReaderPodAppStore {
                         idempotencyKey: "ios-save-\(UUID().uuidString)"
                     )
                     let dto = response.libraryItem
-                    let content = try? await apiClient.getArticleContent(itemID: dto.id)
-                    let backendBlocks = content?.blocks ?? []
+                    let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+                    let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
+                    let backendBlocks: [ContentBlock]
+                    if let content {
+                        let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                            payload: content,
+                            preferMarkdown: preferMarkdown
+                        )
+                        backendBlocks = projected.blocks
+                        self.persistArticleDocumentIfMarkdown(content)
+                    } else {
+                        backendBlocks = []
+                    }
                     let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
                     let existingIdx = self.items.firstIndex(where: { $0.id == localID || $0.id == dto.id })
                     let existingItem = existingIdx.map { self.items[$0] }
@@ -2009,6 +2055,16 @@ public final class ReaderPodAppStore {
         } else {
             if !extracted.blocks.isEmpty {
                 updated.blocks = extracted.blocks
+                ArticleDocumentProjectionCache.shared.cacheExtracted(
+                    articleID: updated.articleID,
+                    blocks: extracted.blocks,
+                    markdownBody: extracted.markdownBody,
+                    contentSha256: extracted.contentSha256,
+                    tables: extracted.projectedTables,
+                    codeLanguages: extracted.projectedCodeLanguages,
+                    locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
+                )
+                persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
                 if previousTextCount <= 2 && updated.progressRatio >= 0.95 {
                     updated.progressRatio = 0
                     updated.progressLocatorID = nil
@@ -2772,7 +2828,7 @@ public final class ReaderPodAppStore {
                 try? store.deleteItem(id: record.id)
             }
             let hydratedUserSaved = userSaved.map { record in
-                let blocks = (try? store.fetchContentBlocks(articleID: record.articleID)) ?? []
+                let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
                 let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
                 return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
             }
@@ -2783,7 +2839,7 @@ public final class ReaderPodAppStore {
             UserDefaults.standard.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
         } else {
             self.items = persisted.map { record in
-                let blocks = (try? store.fetchContentBlocks(articleID: record.articleID)) ?? []
+                let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
                 let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
                 return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
             }
@@ -2794,11 +2850,68 @@ public final class ReaderPodAppStore {
         guard let store = libraryStore,
               let persisted = try? store.fetchItems(sort: .manual) else { return }
         self.items = persisted.map { record in
-            let blocks = (try? store.fetchContentBlocks(articleID: record.articleID)) ?? []
+            let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
             let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
             return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
         }
         normalizePersistedAuthors()
+    }
+
+    private func hydrateBlocksFromLocalStore(store: LibraryStore, articleID: String) -> [ContentBlock] {
+        let storedBlocks = (try? store.fetchContentBlocks(articleID: articleID)) ?? []
+        if LiveServicesManager.isFeatureEnabled(.markdownFirstReader),
+           let doc = try? store.fetchArticleDocument(articleID: articleID),
+           doc.contentFormat == MarkdownBlockProjector.canonicalContentFormat,
+           let mdBody = doc.markdownBody,
+           !mdBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                articleID: articleID,
+                contentVersion: doc.contentVersion,
+                markdown: mdBody,
+                contentSha256: doc.contentSha256,
+                sidecar: doc.decodedSidecar()
+            )
+            if !projected.blocks.isEmpty {
+                return projected.blocks
+            }
+        }
+        return storedBlocks
+    }
+
+    private func persistArticleDocumentIfMarkdown(_ content: ArticleContentPayload) {
+        guard let store = libraryStore,
+              content.contentFormat == MarkdownBlockProjector.canonicalContentFormat,
+              let mdBody = content.markdownBody,
+              !mdBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        try? store.saveArticleDocument(
+            articleID: content.articleID,
+            contentVersion: content.contentVersion,
+            contentFormat: MarkdownBlockProjector.canonicalContentFormat,
+            markdownBody: mdBody,
+            contentSha256: content.contentSha256,
+            sidecar: content.sidecar
+        )
+    }
+
+    internal func persistExtractedMarkdownDocument(
+        articleID: String,
+        extracted: ExtractedWebArticle
+    ) {
+        guard let mdBody = extracted.markdownBody,
+              !mdBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let store = libraryStore else {
+            return
+        }
+        try? store.saveArticleDocument(
+            articleID: articleID,
+            contentVersion: 1,
+            contentFormat: MarkdownBlockProjector.canonicalContentFormat,
+            markdownBody: mdBody,
+            contentSha256: extracted.contentSha256,
+            sidecar: extracted.sidecar
+        )
     }
 
     private func normalizeAuthors(for item: LibraryItemViewModel) -> LibraryItemViewModel {

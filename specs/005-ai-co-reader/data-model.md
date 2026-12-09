@@ -89,21 +89,21 @@ Stored in the shared App Group container for offline read-only history:
 ## 4. Citation Grounding Gate Pipeline
 
 ```text
-  CanonicalArticle Blocks (valid_locator_set)
+  CanonicalArticle Markdown + Sidecar (`ArticleContentRepository` -> `valid_locator_set` + `locator_aliases`)
                │
                ▼
-  Cloudflare AI Gateway (/compat + openai SDK) -> Raw structured LLM output
+  Compact Locator-Tagged Markdown AI Context (`[blk_v1_...] ...`) -> Cloudflare AI Gateway (/compat)
                │
                ▼
-  Server Citation Grounding Gate (`grounding.py`):
-    1. Parse candidate citations -> verify `locator_id` in `valid_locator_set`
-    2. Verify `quoted_snippet` fuzzy/substring overlap against target block text
+  Server Citation Grounding Gate (`grounding.py` / Edge `folio-stream.ts`):
+    1. Parse candidate citations -> resolve `locator_aliases` & verify `locator_id` in `valid_locator_set`
+    2. Verify `quoted_snippet` fuzzy/substring overlap against target AST-projected plain text
     3. Strip invalid/hallucinated citation markers from `content_markdown`
     4. Set `verification_status` (`all_verified` | `stripped_invalid` | `no_citations`)
     5. Tag every answer section with `evidence_kind` (`in_article` | `external_retrieval` | `general_context`)
                │
                ▼
-  Client Defensive Validator (`DefensiveCitationValidator.swift`):
+  Client Defensive Validator (`FolioGroundingGate` / `CitationGroundingValidator`):
     - Re-checks every `citation.locator_id` against local `ContentBlock` / `TranscriptSegment` set
     - Drops any stale/unresolvable chip before SwiftUI render (0 broken taps possible)
 ```

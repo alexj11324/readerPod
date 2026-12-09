@@ -17,7 +17,17 @@ from pydantic import Field
 
 from apps.accounts.auth import _extract_header, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
-from apps.extraction.locators import ALLOWED_BLOCK_TYPES, LOCATOR_BLOCK_RE, build_content_blocks
+from apps.extraction.locators import (
+    ALLOWED_BLOCK_TYPES,
+    LOCATOR_ANY_RE,
+    LOCATOR_BLOCK_RE,
+    build_content_blocks,
+)
+from apps.extraction.markdown_content import (
+    CONTENT_FORMAT_JSON_V1,
+    CONTENT_FORMAT_MARKDOWN_V1,
+    sha256_text,
+)
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.extraction.security import (
     UnsafeURLError,
@@ -29,8 +39,8 @@ from apps.extraction.service import ContentExtractionService
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import (
     TenantIsolationError,
+    article_content_repo,
     assert_can_read_article,
-    build_r2_content_key,
     content_store,
 )
 
@@ -119,6 +129,13 @@ class LibraryItemSchema(Schema):
     article: ArticleSummarySchema
 
 
+class RichSpanSchema(Schema):
+    start: int
+    end: int
+    kind: Literal["bold", "italic", "code", "strike", "link"]
+    href: str | None = None
+
+
 class PreextractedBlockSchema(Schema):
     locator_id: str | None = None
     position: int | None = None
@@ -126,6 +143,12 @@ class PreextractedBlockSchema(Schema):
     level: int | None = None
     plain_text: str = ""
     media_ref: str | None = None
+    rich_spans: list[RichSpanSchema] = Field(default_factory=list)
+    video_url: str | None = None
+    embed_url: str | None = None
+    duration_seconds: int | None = None
+    provider: str | None = None
+    type: str | None = None
 
 
 class PreextractedContentSchema(Schema):
@@ -138,6 +161,10 @@ class PreextractedContentSchema(Schema):
     word_count: int | None = None
     hero_image_url: str | None = None
     extractor_provider: str | None = None
+    content_format: str | None = None
+    markdown_body: str | None = None
+    content_sha256: str | None = None
+    sidecar: dict[str, Any] | None = None
     blocks: list[PreextractedBlockSchema] = Field(default_factory=list)
 
 
@@ -200,6 +227,7 @@ class ContentBlockSchema(Schema):
     level: int | None = None
     plain_text: str
     media_ref: str | None = None
+    rich_spans: list[RichSpanSchema] = Field(default_factory=list)
 
 
 class TranscriptSegmentSchema(Schema):
@@ -225,6 +253,10 @@ class ArticleContentPayloadSchema(Schema):
     detected_language: str
     blocks: list[ContentBlockSchema]
     transcript: TranscriptPayloadSchema | None = None
+    content_format: str | None = None
+    markdown_body: str | None = None
+    content_sha256: str | None = None
+    sidecar: dict[str, Any] | None = None
 
 
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -261,39 +293,140 @@ def _compute_word_count_from_blocks(blocks: list[dict[str, Any]]) -> int:
     return total
 
 
+_VALID_SPAN_KINDS = frozenset({"bold", "italic", "code", "strike", "link"})
+
+
+def _article_has_stored_content(article: CanonicalArticle) -> bool:
+    return bool(article.r2_markdown_key or article.r2_content_key or article.content_json)
+
+
+def _serialize_rich_spans(raw_spans: Any) -> list[RichSpanSchema]:
+    if not isinstance(raw_spans, list):
+        return []
+    result: list[RichSpanSchema] = []
+    for sp in raw_spans:
+        if not isinstance(sp, dict):
+            continue
+        start = sp.get("start")
+        end = sp.get("end")
+        kind = sp.get("kind")
+        if (
+            isinstance(start, int)
+            and isinstance(end, int)
+            and not isinstance(start, bool)
+            and not isinstance(end, bool)
+            and isinstance(kind, str)
+            and kind in _VALID_SPAN_KINDS
+            and end >= start >= 0
+        ):
+            result.append(
+                RichSpanSchema(
+                    start=start,
+                    end=end,
+                    kind=kind,  # type: ignore[arg-type]
+                    href=sp.get("href"),
+                )
+            )
+    return result
+
+
 def _apply_preextracted_content(
     article: CanonicalArticle,
     item: LibraryItem,
     job: ImportJob,
     preextracted: PreextractedContentSchema,
 ) -> bool:
-    """Persist canonical Edge-extracted content directly into DB & R2 (ADR-0019 SSOT)."""
-    raw_blocks = [
-        {
-            "block_type": blk.block_type,
-            "plain_text": blk.plain_text,
-            "level": blk.level,
-            "media_ref": blk.media_ref,
-        }
-        for blk in preextracted.blocks
-        if blk.block_type in ALLOWED_BLOCK_TYPES
-    ]
-    if not raw_blocks and preextracted.access_state not in (
+    """Persist canonical Edge-extracted Markdown/blocks directly into DB & R2 (ADR-0019 SSOT)."""
+    terminal_empty_block_states = (
         CanonicalArticle.AccessState.PAYWALL_PREVIEW,
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
         CanonicalArticle.AccessState.FETCH_FAILED,
-    ):
-        return False
+    )
+    use_markdown = (
+        preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
+        and preextracted.markdown_body is not None
+        and bool(preextracted.markdown_body.strip())
+    )
+    if use_markdown and preextracted.content_sha256:
+        normalized_md = preextracted.markdown_body.replace("\r\n", "\n").replace("\r", "\n")  # type: ignore[union-attr]
+        if sha256_text(normalized_md) != preextracted.content_sha256.strip().lower():
+            # Fail closed on checksum mismatch if no blocks fallback is available
+            use_markdown = False
 
-    built_blocks = build_content_blocks(raw_blocks)
-    serialized_blocks: list[dict[str, Any]] = []
-    for idx, built in enumerate(built_blocks):
-        block_dict = built.to_dict()
-        # Preserve Edge-computed locator_id if it already conforms to canonical locator format
-        incoming_locator = preextracted.blocks[idx].locator_id if idx < len(preextracted.blocks) else None
-        if incoming_locator and LOCATOR_BLOCK_RE.match(incoming_locator):
-            block_dict["locator_id"] = incoming_locator
-        serialized_blocks.append(block_dict)
+    if use_markdown:
+        from apps.extraction.markdown_content import parse_markdown_to_canonical_document
+
+        parsed_doc = parse_markdown_to_canonical_document(
+            preextracted.markdown_body or "",
+            sidecar=preextracted.sidecar,
+        )
+        if not parsed_doc["blocks"] and preextracted.access_state not in terminal_empty_block_states:
+            return False
+        detected_lang_pre = (
+            preextracted.detected_language.strip()
+            if preextracted.detected_language and preextracted.detected_language.strip()
+            else _infer_language_from_blocks(
+                parsed_doc["blocks"], preextracted.title or article.title
+            )
+        )
+        written = article_content_repo.write_article_content(
+            article,
+            markdown_body=preextracted.markdown_body,
+            sidecar=preextracted.sidecar,
+            detected_language=detected_lang_pre,
+            save_article=False,
+        )
+        serialized_blocks = written["blocks"]
+    else:
+        raw_blocks = []
+        for blk in preextracted.blocks:
+            if blk.block_type not in ALLOWED_BLOCK_TYPES:
+                continue
+            raw_entry: dict[str, Any] = {
+                "block_type": blk.block_type,
+                "plain_text": blk.plain_text,
+                "level": blk.level,
+                "media_ref": blk.media_ref,
+                "rich_spans": [sp.model_dump() for sp in blk.rich_spans] if blk.rich_spans else [],
+            }
+            for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+                val = getattr(blk, meta_key, None)
+                if val is not None:
+                    raw_entry[meta_key] = val
+            raw_blocks.append(raw_entry)
+
+        if not raw_blocks and preextracted.access_state not in terminal_empty_block_states:
+            return False
+
+        built_blocks = build_content_blocks(raw_blocks)
+        serialized_blocks = []
+        for idx, built in enumerate(built_blocks):
+            block_dict = built.to_dict()
+            # Preserve Edge-computed locator_id if it already conforms to canonical locator format
+            incoming_locator = (
+                preextracted.blocks[idx].locator_id if idx < len(preextracted.blocks) else None
+            )
+            if incoming_locator and (
+                LOCATOR_BLOCK_RE.match(incoming_locator) or LOCATOR_ANY_RE.match(incoming_locator)
+            ):
+                block_dict["locator_id"] = incoming_locator
+            for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+                if meta_key in raw_blocks[idx]:
+                    block_dict[meta_key] = raw_blocks[idx][meta_key]
+            serialized_blocks.append(block_dict)
+
+        detected_lang_pre = (
+            preextracted.detected_language.strip()
+            if preextracted.detected_language and preextracted.detected_language.strip()
+            else _infer_language_from_blocks(serialized_blocks, preextracted.title or article.title)
+        )
+        written = article_content_repo.write_article_content(
+            article,
+            blocks=serialized_blocks,
+            detected_language=detected_lang_pre,
+            save_article=False,
+        )
+        serialized_blocks = written["blocks"]
 
     detected_language = (
         preextracted.detected_language.strip()
@@ -305,21 +438,6 @@ def _apply_preextracted_content(
         if preextracted.word_count is not None and preextracted.word_count >= 0
         else _compute_word_count_from_blocks(serialized_blocks)
     )
-    content_payload: dict[str, Any] = {
-        "schema_version": 1,
-        "article_id": str(article.id),
-        "content_version": article.content_version,
-        "detected_language": detected_language,
-        "blocks": serialized_blocks,
-        "transcript": None,
-    }
-    r2_key = build_r2_content_key(
-        article_id=article.id,
-        content_version=article.content_version,
-        visibility_zone=article.visibility_zone,
-        owner_user_id=article.owner_user_id,
-    )
-    content_store.put_json(r2_key, content_payload)
 
     article.title = (preextracted.title or "").strip() or article.title
     article.authors = _normalize_authors(preextracted.authors)
@@ -329,8 +447,8 @@ def _apply_preextracted_content(
     article.detected_language = detected_language
     article.access_state = preextracted.access_state
     article.fallback_reason = preextracted.fallback_reason
-    article.r2_content_key = r2_key
-    article.content_json = content_payload
+    if isinstance(article.content_json, dict):
+        article.content_json["detected_language"] = detected_language
     article.save(
         update_fields=[
             "title",
@@ -342,6 +460,10 @@ def _apply_preextracted_content(
             "fallback_reason",
             "r2_content_key",
             "content_json",
+            "content_format",
+            "r2_markdown_key",
+            "r2_sidecar_key",
+            "content_sha256",
             "updated_at",
         ]
     )
@@ -513,15 +635,10 @@ def _delete_item_and_orphan_private_article(item: LibraryItem, user: UserProfile
         article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE
         and article.owner_user_id == user.id
     )
-    r2_key = article.r2_content_key
     item.delete()
 
     if is_owned_private and not LibraryItem.objects.filter(article=article).exists():
-        if r2_key:
-            content_store.delete_object(r2_key)
-        for transcript in article.transcripts.all():
-            if transcript.r2_transcript_key:
-                content_store.delete_object(transcript.r2_transcript_key)
+        article_content_repo.delete_article_objects(article)
         article.delete()
 
 
@@ -662,7 +779,7 @@ def import_content_url(
     if (
         payload.preextracted_content is not None
         and payload.saved_via != LibraryItem.SavedVia.AUTHORIZED_WEB
-        and not article.content_json
+        and not _article_has_stored_content(article)
         and _can_trust_preextracted_content(request)
     ):
         try:
@@ -677,27 +794,28 @@ def import_content_url(
 
     # Fallback: in live runtime (outside pytest unit tests), extract directly if Edge SSOT
     # payload was not provided (e.g. direct backend call or Edge timeout).
-    if not persisted_from_edge and not os.environ.get("PYTEST_CURRENT_TEST") and not article.content_json:
+    if (
+        not persisted_from_edge
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+        and not _article_has_stored_content(article)
+    ):
         try:
             extracted = ContentExtractionService().extract(canonical_url)
             content_payload = extracted.to_content_payload(
                 str(article.id), content_version=article.content_version
             )
-            r2_key = build_r2_content_key(
-                article_id=article.id,
-                content_version=article.content_version,
-                visibility_zone=article.visibility_zone,
-                owner_user_id=article.owner_user_id,
+            article_content_repo.write_article_content(
+                article,
+                blocks=list(content_payload.get("blocks") or []),
+                detected_language=extracted.detected_language or "en",
+                save_article=False,
             )
-            content_store.put_json(r2_key, content_payload)
             article.title = extracted.title or article.title
             article.authors = extracted.authors or []
             article.word_count = extracted.word_count
             article.detected_language = extracted.detected_language or "en"
             article.access_state = extracted.access_state
             article.fallback_reason = extracted.fallback_reason
-            article.r2_content_key = r2_key
-            article.content_json = content_payload
             article.save(
                 update_fields=[
                     "title",
@@ -708,6 +826,10 @@ def import_content_url(
                     "fallback_reason",
                     "r2_content_key",
                     "content_json",
+                    "content_format",
+                    "r2_markdown_key",
+                    "r2_sidecar_key",
+                    "content_sha256",
                     "updated_at",
                 ]
             )
@@ -954,7 +1076,11 @@ def delete_library_item(request: Any, item_id: UUID):
     response={200: ArticleContentPayloadSchema, 404: ErrorResponseSchema},
     operation_id="getArticleContent",
 )
-def get_article_content(request: Any, item_id: UUID):
+def get_article_content(
+    request: Any,
+    item_id: UUID,
+    format: str | None = Query(default=None),
+):
     user = _get_current_user(request)
     item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
     if item is None:
@@ -962,19 +1088,14 @@ def get_article_content(request: Any, item_id: UUID):
 
     article = item.article
     try:
-        assert_can_read_article(
-            visibility_zone=article.visibility_zone,
-            owner_user_id=article.owner_user_id,
-            requesting_user_id=user.id,
+        raw_payload = article_content_repo.read_article_content(
+            article, requesting_user_id=user.id
         )
     except TenantIsolationError:
         return Status(
             404, ErrorResponseSchema(code="not_found", message="Article content not found.")
         )
 
-    raw_payload = content_store.get_json(article.r2_content_key) if article.r2_content_key else None
-    if raw_payload is None and article.content_json:
-        raw_payload = article.content_json
     if raw_payload is None:
         return Status(
             404,
@@ -982,6 +1103,18 @@ def get_article_content(request: Any, item_id: UUID):
                 code="content_not_ready", message="Article content has not been extracted yet."
             ),
         )
+
+    header_fmt = _extract_header(
+        request, "X-ReaderPod-Content-Format", "HTTP_X_READERPOD_CONTENT_FORMAT"
+    )
+    requested_fmt = (format or header_fmt or "").strip().lower() or None
+    if requested_fmt is None or requested_fmt in {"markdown", CONTENT_FORMAT_MARKDOWN_V1}:
+        include_markdown = raw_payload.get("content_format") == CONTENT_FORMAT_MARKDOWN_V1
+    elif requested_fmt in {"json", CONTENT_FORMAT_JSON_V1}:
+        include_markdown = False
+    else:
+        # Unknown future/unsupported format string: fail-safe fallback to canonical v1 blocks[]
+        include_markdown = False
 
     blocks = [
         ContentBlockSchema(
@@ -991,6 +1124,7 @@ def get_article_content(request: Any, item_id: UUID):
             level=blk.get("level"),
             plain_text=blk.get("plain_text", ""),
             media_ref=blk.get("media_ref"),
+            rich_spans=_serialize_rich_spans(blk.get("rich_spans")),
         )
         for blk in raw_payload.get("blocks", [])
     ]
@@ -1039,5 +1173,11 @@ def get_article_content(request: Any, item_id: UUID):
             detected_language=str(raw_payload.get("detected_language", article.detected_language)),
             blocks=blocks,
             transcript=transcript_payload,
+            content_format=(
+                CONTENT_FORMAT_MARKDOWN_V1 if include_markdown else CONTENT_FORMAT_JSON_V1
+            ),
+            markdown_body=raw_payload.get("markdown_body") if include_markdown else None,
+            content_sha256=raw_payload.get("content_sha256") if include_markdown else None,
+            sidecar=raw_payload.get("sidecar") if include_markdown else None,
         ),
     )

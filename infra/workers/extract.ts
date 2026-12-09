@@ -1,5 +1,6 @@
+import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
-import Defuddle from "defuddle";
+import Defuddle from "defuddle/full";
 import { parseHTML } from "linkedom/worker";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import {
@@ -10,11 +11,29 @@ import {
   resolvePublicAvatarUrl,
 } from "./author-registry";
 import {
-  formatMarkdownToContentBlocks,
   runApifyWebsiteCrawler,
   type ApifyEnv,
 } from "./apify";
 import { classifyArticleTopics, type ClassifyEnv } from "./classify";
+import {
+  convertLegacyBlocksToMarkdown,
+  extractFigureCaptionsFromDom,
+  htmlToCanonicalMarkdown,
+  isDirectMarkdownResponse,
+  joinMarkdownFragments,
+  MARKDOWN_V1_CONTENT_FORMAT,
+  MARKDOWN_V1_DIALECT,
+  MARKDOWN_V1_OFFSET_ENCODING,
+  MARKDOWN_V1_SCHEMA_VERSION,
+  parseMarkdownToCanonicalDocument,
+  sha256HexSync,
+  stripHtmlCommentsSafely,
+  type FigureCaptionEntry,
+  type MarkdownBlockType,
+  type MarkdownRichSpan,
+  type MarkdownSidecar,
+  type MarkdownSidecarBlock,
+} from "./markdown-content";
 import {
   normalizePublisherDomain,
   seedOrEnqueuePublisherBrandFromExtract,
@@ -44,6 +63,7 @@ function canonicalizeUrlForExtractCache(rawUrl: string): string {
 export type ExtractorProvider =
   | "dom_defuddle"
   | "dom_readability"
+  | "direct_markdown"
   | "fxtwitter"
   | "firecrawl_local"
   | "cf_browser_run"
@@ -271,20 +291,12 @@ export function evaluatePaywallPolicy(
 export interface ExtractedBlock {
   locator_id: string;
   position: number;
-  block_type:
-    | "cover"
-    | "video"
-    | "heading"
-    | "paragraph"
-    | "blockquote"
-    | "list_item"
-    | "code"
-    | "image"
-    | "tweet"
-    | "divider";
+  block_type: MarkdownBlockType;
   level: number | null;
   plain_text: string;
   media_ref: string | null;
+  rich_spans?: MarkdownRichSpan[];
+  media_meta?: Record<string, unknown> | null;
   type?: "video";
   text?: string;
   image_url?: string | null;
@@ -321,6 +333,10 @@ export interface WebExtractResponse {
   content_type?: "article" | "video";
   published_at: string | null;
   estimated_reading_minutes: number;
+  content_format?: "markdown_v1";
+  markdown_body?: string;
+  content_sha256?: string;
+  sidecar?: MarkdownSidecar;
   blocks: ExtractedBlock[];
   quality_signals?: ExtractionQualitySignals;
   extractor_provider?: ExtractorProvider;
@@ -356,6 +372,10 @@ interface RawBlock {
   level: number | null;
   plain_text: string;
   media_ref: string | null;
+  rich_spans?: MarkdownRichSpan[];
+  media_meta?: Record<string, unknown> | null;
+  md_fragment?: string;
+  alt?: string | null;
   video_url?: string | null;
   embed_url?: string | null;
   duration_seconds?: number | null;
@@ -1423,348 +1443,228 @@ function isNoiseParagraph(text: string): boolean {
   return false;
 }
 
-function appendTextSegment(buffer: string, piece: string): string {
-  if (!piece) return buffer;
-  if (!buffer) return piece;
-  const lastChar = buffer[buffer.length - 1];
-  const firstChar = piece[0];
-  // Never insert artificial space between adjacent CJK characters (e.g. WeChat <span> splits)
-  if (CJK_CHAR_RE.test(lastChar) && CJK_CHAR_RE.test(firstChar)) {
-    return buffer + piece;
-  }
-  if (/\s/.test(lastChar) || /\s/.test(firstChar)) {
-    return buffer + piece;
-  }
-  // Keep tight punctuation attachment
-  if (/[.,;:!?)\]】」』”’、。，；：！？]/.test(firstChar)) {
-    return buffer + piece;
-  }
-  if (/[(\[【「『“‘]/.test(lastChar)) {
-    return buffer + piece;
-  }
-  return `${buffer} ${piece}`;
+function escapeMarkdownImageAlt(raw: string): string {
+  return raw.replace(/\r?\n/g, " ").replace(/([[\]\\])/g, "\\$1").trim();
 }
 
-function collectInlineText(node: Node): string {
-  if (node.nodeType === 3) {
-    return node.nodeValue || "";
-  }
-  if (node.nodeType !== 1) return "";
-  const el = node as Element;
-  const tag = el.tagName.toLowerCase();
-  if (tag === "br") return "\n";
-  if (tag === "img" || tag === "svg" || tag === "script" || tag === "style") return "";
+function convertArticleHtmlToFilteredBlocks(
+  articleHtml: string,
+  baseUrl: string,
+  figureCaptions: Map<string, FigureCaptionEntry>,
+  tightenCjk: boolean
+): RawBlock[] {
+  const doc = htmlToCanonicalMarkdown(articleHtml, baseUrl, {
+    figureCaptions,
+    tightenCjkSpacing: tightenCjk,
+  });
 
-  let acc = "";
-  for (const child of Array.from(el.childNodes)) {
-    const part = collectInlineText(child);
-    if (!part) continue;
-    if (part === "\n") {
-      acc += "\n";
-    } else {
-      acc = appendTextSegment(acc, part);
-    }
-  }
-  return acc;
-}
-
-function walkDomToBlocks(root: Element, baseUrl: string): RawBlock[] {
   const blocks: RawBlock[] = [];
   const seenImageKeys = new Set<string>();
 
-  const emitTextParagraphs = (rawText: string, blockType: "paragraph" | "blockquote" | "list_item"): void => {
-    // Split on double newlines (from <br><br> in classic HTML essays)
-    const chunks = rawText.split(/\n{2,}/);
-    for (const chunk of chunks) {
-      const cleaned = cleanTextWhitespace(chunk.replace(/\n+/g, " "));
-      if (!cleaned || isNoiseParagraph(cleaned)) continue;
+  for (let idx = 0; idx < doc.blocks.length; idx += 1) {
+    const b = doc.blocks[idx];
+    const sb = doc.sidecar.blocks[idx];
+
+    if (b.block_type === "image" || b.block_type === "cover") {
+      if (!b.media_ref || NOISE_IMAGE_URL_RE.test(b.media_ref)) continue;
+      const key = normalizedImageDedupKey(b.media_ref);
+      if (seenImageKeys.has(key)) continue;
+      seenImageKeys.add(key);
+
+      const cleanedCaption = cleanTextWhitespace(b.plain_text || "");
+      const safeCaption =
+        cleanedCaption && !NOISE_IMAGE_ATTR_RE.test(cleanedCaption) && cleanedCaption.length <= 240
+          ? cleanedCaption
+          : "";
       blocks.push({
-        block_type: blockType,
+        block_type: b.block_type,
         level: null,
-        plain_text: cleaned,
-        media_ref: null,
+        plain_text: safeCaption,
+        media_ref: b.media_ref,
+        rich_spans: [],
+        alt: sb?.alt ?? null,
+        md_fragment: `![${escapeMarkdownImageAlt(safeCaption)}](${b.media_ref})`,
       });
-    }
-  };
-
-  const emitImage = (img: Element, caption: string = ""): void => {
-    const resolved = resolveImgElementSrc(img, baseUrl);
-    if (!resolved || isNoiseImage(img, resolved)) return;
-    const key = normalizedImageDedupKey(resolved);
-    if (seenImageKeys.has(key)) return;
-    seenImageKeys.add(key);
-    const cleanedCaption = cleanTextWhitespace(caption || img.getAttribute("alt") || "");
-    const safeCaption =
-      cleanedCaption && !NOISE_IMAGE_ATTR_RE.test(cleanedCaption) && cleanedCaption.length <= 240
-        ? cleanedCaption
-        : "";
-    blocks.push({
-      block_type: "image",
-      level: null,
-      plain_text: safeCaption,
-      media_ref: resolved,
-    });
-  };
-
-  const BLOCK_TAGS = new Set([
-    "p",
-    "div",
-    "section",
-    "article",
-    "main",
-    "blockquote",
-    "pre",
-    "ul",
-    "ol",
-    "li",
-    "figure",
-    "table",
-    "tr",
-    "td",
-    "th",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "dl",
-    "dt",
-    "dd",
-  ]);
-
-  const hasBlockDescendants = (el: Element): boolean => {
-    for (const child of Array.from(el.children)) {
-      const t = child.tagName.toLowerCase();
-      if (BLOCK_TAGS.has(t)) return true;
-      if (hasBlockDescendants(child)) return true;
-    }
-    return false;
-  };
-
-  const walkMixedInlineContainer = (el: Element, textType: "paragraph" | "blockquote" | "list_item"): void => {
-    let textBuf = "";
-    const flush = (): void => {
-      if (textBuf.trim()) {
-        emitTextParagraphs(textBuf, textType);
-      }
-      textBuf = "";
-    };
-
-    const visitInline = (node: Node): void => {
-      if (node.nodeType === 3) {
-        const v = node.nodeValue || "";
-        if (v) textBuf = appendTextSegment(textBuf, v);
-        return;
-      }
-      if (node.nodeType !== 1) return;
-      const childEl = node as Element;
-      const tag = childEl.tagName.toLowerCase();
-      if (tag === "br") {
-        textBuf += "\n";
-        return;
-      }
-      if (tag === "img") {
-        flush();
-        emitImage(childEl);
-        return;
-      }
-      if (tag === "hr") {
-        flush();
-        blocks.push({ block_type: "divider", level: null, plain_text: "", media_ref: null });
-        return;
-      }
-      if (tag === "svg" || tag === "script" || tag === "style") return;
-      for (const grandChild of Array.from(childEl.childNodes)) {
-        visitInline(grandChild);
-      }
-    };
-
-    for (const child of Array.from(el.childNodes)) {
-      visitInline(child);
-    }
-    flush();
-  };
-
-  const walkNode = (node: Node): void => {
-    if (node.nodeType === 3) {
-      const txt = cleanTextWhitespace(node.nodeValue || "");
-      if (txt && txt.length >= 2 && !isNoiseParagraph(txt)) {
-        blocks.push({
-          block_type: "paragraph",
-          level: null,
-          plain_text: txt,
-          media_ref: null,
-        });
-      }
-      return;
-    }
-    if (node.nodeType !== 1) return;
-    const el = node as Element;
-    const tag = el.tagName.toLowerCase();
-
-    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "svg") {
-      return;
+      continue;
     }
 
-    // Headings
-    if (/^h[1-6]$/.test(tag)) {
-      const level = Number.parseInt(tag[1], 10);
-      const text = cleanTextWhitespace(collectInlineText(el).replace(/\n+/g, " "));
-      if (text && !isNoiseParagraph(text)) {
-        blocks.push({
-          block_type: "heading",
-          level,
-          plain_text: text,
-          media_ref: null,
-        });
-      }
-      return;
-    }
-
-    // Horizontal rule -> divider
-    if (tag === "hr") {
+    if (b.block_type === "divider") {
       if (blocks.length > 0 && blocks[blocks.length - 1].block_type !== "divider") {
         blocks.push({
           block_type: "divider",
           level: null,
           plain_text: "",
           media_ref: null,
+          rich_spans: [],
+          md_fragment: "---",
         });
       }
-      return;
+      continue;
     }
 
-    // Code block
-    if (tag === "pre") {
-      const codeEl = el.querySelector("code") || el;
-      const codeText = (codeEl.textContent || "").replace(/\r\n/g, "\n").trim();
-      if (codeText) {
-        blocks.push({
-          block_type: "code",
-          level: null,
-          plain_text: codeText,
-          media_ref: null,
-        });
-      }
-      return;
+    if (b.block_type === "code" || b.block_type === "formula" || b.block_type === "table") {
+      if (!b.plain_text.trim()) continue;
+      blocks.push({
+        block_type: b.block_type,
+        level: b.level,
+        plain_text: b.plain_text,
+        media_ref: null,
+        rich_spans: b.rich_spans,
+        media_meta: b.media_meta ?? null,
+        md_fragment: b.md_fragment,
+      });
+      continue;
     }
 
-    // Image
-    if (tag === "img") {
-      emitImage(el);
-      return;
-    }
+    const cleanedText = cleanTextWhitespace(b.plain_text);
+    if (!cleanedText || isNoiseParagraph(cleanedText)) continue;
 
-    // Figure (image + optional figcaption)
-    if (tag === "figure") {
-      const imgs = Array.from(el.querySelectorAll("img"));
-      const figcaption = el.querySelector("figcaption");
-      const caption = figcaption ? cleanTextWhitespace(collectInlineText(figcaption)) : "";
-      if (imgs.length > 0) {
-        imgs.forEach((img, idx) => emitImage(img, idx === imgs.length - 1 ? caption : ""));
-        return;
-      }
-      // Fall through for non-image figures (e.g. code/table figures)
-      for (const child of Array.from(el.childNodes)) {
-        walkNode(child);
-      }
-      return;
-    }
-
-    // Blockquote
-    if (tag === "blockquote") {
-      if (!hasBlockDescendants(el)) {
-        walkMixedInlineContainer(el, "blockquote");
-        return;
-      }
-      // Collect nested paragraphs as blockquote blocks, preserving any images
-      const beforeCount = blocks.length;
-      for (const child of Array.from(el.childNodes)) {
-        walkNode(child);
-      }
-      for (let i = beforeCount; i < blocks.length; i++) {
-        if (blocks[i].block_type === "paragraph") {
-          blocks[i].block_type = "blockquote";
-        }
-      }
-      return;
-    }
-
-    // Lists
-    if (tag === "ul" || tag === "ol") {
-      for (const child of Array.from(el.children)) {
-        if (child.tagName.toLowerCase() === "li") {
-          if (!hasBlockDescendants(child)) {
-            walkMixedInlineContainer(child, "list_item");
-          } else {
-            const beforeCount = blocks.length;
-            for (const grandChild of Array.from(child.childNodes)) {
-              walkNode(grandChild);
-            }
-            for (let i = beforeCount; i < blocks.length; i++) {
-              if (blocks[i].block_type === "paragraph") {
-                blocks[i].block_type = "list_item";
-              }
-            }
-          }
-        }
-      }
-      return;
-    }
-
-    // Paragraphs & leaf block containers
-    if (tag === "p" || !hasBlockDescendants(el)) {
-      walkMixedInlineContainer(el, "paragraph");
-      return;
-    }
-
-    // Structural container: walk children in exact document order, grouping adjacent inline runs
-    let inlineBuf = "";
-    const flushInlineBuf = (): void => {
-      if (inlineBuf.trim()) {
-        emitTextParagraphs(inlineBuf, "paragraph");
-      }
-      inlineBuf = "";
-    };
-
-    for (const child of Array.from(el.childNodes)) {
-      if (child.nodeType === 3) {
-        const val = child.nodeValue || "";
-        if (val.trim()) {
-          inlineBuf = appendTextSegment(inlineBuf, val);
-        }
-      } else if (child.nodeType === 1) {
-        const childTag = (child as Element).tagName.toLowerCase();
-        if (childTag === "br") {
-          inlineBuf += "\n";
-        } else if (BLOCK_TAGS.has(childTag) || childTag === "img") {
-          flushInlineBuf();
-          walkNode(child);
-        } else {
-          // Inline element (span, a, strong, em, etc.) that might contain an <img>
-          const childEl = child as Element;
-          if (childEl.querySelector("img")) {
-            flushInlineBuf();
-            walkMixedInlineContainer(childEl, "paragraph");
-          } else {
-            const txt = collectInlineText(childEl);
-            if (txt.trim()) {
-              inlineBuf = appendTextSegment(inlineBuf, txt);
-            }
-          }
-        }
-      }
-    }
-    flushInlineBuf();
-  };
-
-  for (const child of Array.from(root.childNodes)) {
-    walkNode(child);
+    blocks.push({
+      block_type: b.block_type,
+      level: b.level,
+      plain_text: b.plain_text.trim(),
+      media_ref: b.media_ref,
+      rich_spans: b.rich_spans,
+      media_meta: b.media_meta ?? null,
+      md_fragment: b.md_fragment,
+    });
   }
 
   return blocks;
+}
+
+function finalizeCanonicalMarkdownBlocks(
+  finalRawBlocks: RawBlock[],
+  effectiveUrl: string,
+  tightenCjk: boolean
+): {
+  markdownBody: string;
+  contentSha256: string;
+  sidecar: MarkdownSidecar;
+  blocks: ExtractedBlock[];
+} {
+  if (finalRawBlocks.length === 0) {
+    const emptySha = sha256HexSync("");
+    return {
+      markdownBody: "",
+      contentSha256: emptySha,
+      sidecar: {
+        schema_version: MARKDOWN_V1_SCHEMA_VERSION,
+        content_format: MARKDOWN_V1_CONTENT_FORMAT,
+        dialect: MARKDOWN_V1_DIALECT,
+        offset_encoding: MARKDOWN_V1_OFFSET_ENCODING,
+        content_sha256: emptySha,
+        blocks: [],
+      },
+      blocks: [],
+    };
+  }
+
+  const fragments: Array<{ block_type: MarkdownBlockType; md_fragment: string }> = [];
+  const draftSidecarBlocks: MarkdownSidecarBlock[] = [];
+
+  for (let idx = 0; idx < finalRawBlocks.length; idx += 1) {
+    const raw = finalRawBlocks[idx];
+    let mdFragment = "";
+    let mediaMeta: Record<string, unknown> | null = raw.media_meta ? { ...raw.media_meta } : null;
+
+    if ((raw.block_type === "cover" || raw.block_type === "image") && raw.media_ref) {
+      mdFragment = `![${escapeMarkdownImageAlt(raw.plain_text || "")}](${raw.media_ref})`;
+    } else if (raw.block_type === "video") {
+      mediaMeta = {
+        ...(mediaMeta || {}),
+        ...(raw.video_url ? { video_url: raw.video_url } : {}),
+        ...(raw.embed_url ? { embed_url: raw.embed_url } : {}),
+        ...(raw.media_ref ? { poster: raw.media_ref, image_url: raw.media_ref } : {}),
+        ...(raw.duration_seconds !== undefined && raw.duration_seconds !== null
+          ? { duration_seconds: raw.duration_seconds }
+          : {}),
+        ...(raw.provider ? { provider: raw.provider } : {}),
+      };
+      if (raw.media_ref) {
+        mdFragment = `![${escapeMarkdownImageAlt(raw.plain_text || "Video")}](${raw.media_ref})`;
+      } else if (raw.embed_url || raw.video_url) {
+        const label = (raw.plain_text || "Video").replace(/\\/g, "\\\\").replace(/([[\]])/g, "\\$1");
+        mdFragment = `[${label}](${raw.embed_url || raw.video_url})`;
+      } else {
+        mdFragment = `> ${(raw.plain_text || "Video").replace(/\r?\n+/g, " ")}`;
+      }
+    } else if (raw.block_type === "divider") {
+      mdFragment = "---";
+    } else if (raw.md_fragment && raw.md_fragment.trim().length > 0) {
+      mdFragment = raw.md_fragment.trim();
+    } else {
+      mdFragment = raw.plain_text.replace(/\r?\n+/g, " ").trim();
+    }
+
+    if (!mdFragment) continue;
+
+    const position = fragments.length;
+    fragments.push({ block_type: raw.block_type, md_fragment: mdFragment });
+
+    const sidecarEntry: MarkdownSidecarBlock = {
+      locator_id: "",
+      position,
+      block_type: raw.block_type,
+    };
+    if (raw.level !== null) sidecarEntry.level = raw.level;
+    if (raw.media_ref) sidecarEntry.media_ref = raw.media_ref;
+    if (raw.block_type === "cover" || raw.block_type === "image" || raw.block_type === "video") {
+      sidecarEntry.caption = raw.plain_text;
+    }
+    if (raw.alt) sidecarEntry.alt = raw.alt;
+    if (mediaMeta && Object.keys(mediaMeta).length > 0) {
+      sidecarEntry.media_meta = mediaMeta;
+    }
+    draftSidecarBlocks.push(sidecarEntry);
+  }
+
+  const markdownBody = joinMarkdownFragments(fragments);
+  const contentSha256 = sha256HexSync(markdownBody);
+  const draftSidecar: MarkdownSidecar = {
+    schema_version: MARKDOWN_V1_SCHEMA_VERSION,
+    content_format: MARKDOWN_V1_CONTENT_FORMAT,
+    dialect: MARKDOWN_V1_DIALECT,
+    offset_encoding: MARKDOWN_V1_OFFSET_ENCODING,
+    content_sha256: contentSha256,
+    blocks: draftSidecarBlocks,
+  };
+
+  const canonical = parseMarkdownToCanonicalDocument(markdownBody, draftSidecar, {
+    baseUrl: effectiveUrl,
+    tightenCjkSpacing: tightenCjk,
+  });
+
+  const blocks: ExtractedBlock[] = canonical.blocks.map((b) => {
+    const out: ExtractedBlock = {
+      locator_id: b.locator_id,
+      position: b.position,
+      block_type: b.block_type,
+      level: b.level,
+      plain_text: b.plain_text,
+      media_ref: b.media_ref,
+      ...(b.rich_spans.length > 0 ? { rich_spans: b.rich_spans } : {}),
+      ...(b.media_meta ? { media_meta: b.media_meta } : {}),
+    };
+    if (b.block_type === "video") {
+      out.type = "video";
+      out.text = b.plain_text;
+      out.image_url = b.image_url ?? b.media_ref;
+      out.poster = b.poster ?? b.media_ref;
+      out.video_url = b.video_url ?? null;
+      out.embed_url = b.embed_url ?? null;
+      out.duration_seconds = b.duration_seconds ?? null;
+      out.provider = b.provider ?? null;
+    }
+    return out;
+  });
+
+  return {
+    markdownBody: canonical.markdown_body,
+    contentSha256: canonical.content_sha256,
+    sidecar: canonical.sidecar,
+    blocks,
+  };
 }
 
 async function computeBlockLocator(position: number, plainText: string): Promise<string> {
@@ -1844,7 +1744,9 @@ function hasSufficientExtractedProse(blocks: RawBlock[]): boolean {
       b.block_type === "paragraph" ||
       b.block_type === "blockquote" ||
       b.block_type === "list_item" ||
-      b.block_type === "code"
+      b.block_type === "code" ||
+      b.block_type === "table" ||
+      b.block_type === "formula"
   );
   const words = countEffectiveWords(blocks);
   return (proseBlocks.length >= 2 && words >= 25) || (proseBlocks.length >= 1 && words >= 35);
@@ -1857,11 +1759,12 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
 
   const { document: origDoc } = parseHTML(rawHtml);
 
-  // 1. Metadata extraction from untouched DOM
+  // 1. Metadata & untouched-DOM media extraction (pre-Defuddle)
   const jsonLd = extractJsonLdMetadata(origDoc, effectiveUrl);
   const wechatMeta = isWeChat
     ? extractWeChatMetadata(rawHtml, origDoc, effectiveUrl)
     : { nickname: null, author: null, avatarUrl: null, publishedAt: null, title: null };
+  const origFigureCaptions = extractFigureCaptionsFromDom(origDoc, effectiveUrl);
 
   const ogTitle = getMetaContent(origDoc, ["og:title", "twitter:title"]);
   const docTitle = origDoc.title ? cleanTextWhitespace(origDoc.title) : null;
@@ -1873,7 +1776,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const heroImageUrl = resolveHttpUrl(rawHero, effectiveUrl);
   const rawImgCount = countRawEditorialImages(rawHtml, effectiveUrl);
 
-  // Check structural editorial hero image & primary hero video BEFORE Readability strips lead slots/<iframe>
+  // Check structural editorial hero image & primary hero video BEFORE Defuddle/Readability strips lead slots/<iframe>
   const domHero = heroImageUrl ? findEditorialHeroInDom(origDoc, heroImageUrl, effectiveUrl) : null;
   const effectiveHeroImageUrl =
     domHero && heroImageUrl && hasSocialOverlayWatermark(heroImageUrl)
@@ -1898,8 +1801,8 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     ) ||
     parseIsoDate(timeEl?.getAttribute("datetime"));
 
-  // 2. Isolate primary article DOM (ADR-0019: Defuddle primary + Readability Tier-2 safety fallback)
-  let articleRoot: Element | null = null;
+  // 2. Isolate primary article HTML and convert via Defuddle official Markdown + markdown-it
+  let articleHtml: string | null = null;
   let prewalkedBlocks: RawBlock[] | null = null;
   let usedProvider: ExtractorProvider = "dom_readability";
   let readabilityTitle: string | null = null;
@@ -1910,27 +1813,40 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     const wechatContent = origDoc.querySelector("#js_content");
     if (wechatContent) {
       normalizeLazyImagesAndStripNoise(wechatContent, effectiveUrl);
-      articleRoot = wechatContent;
+      articleHtml = wechatContent.innerHTML;
+      prewalkedBlocks = convertArticleHtmlToFilteredBlocks(
+        articleHtml,
+        effectiveUrl,
+        origFigureCaptions,
+        true
+      );
       usedProvider = "dom_readability";
     }
   }
 
-  if (!articleRoot) {
-    // Tier 1: Defuddle (MIT) on a fresh pre-normalized DOM copy
+  if (!articleHtml) {
+    // Tier 1: Defuddle (`defuddle/full`, `useAsync: false`) on a fresh pre-normalized DOM copy
     const { document: defuddleDoc } = parseHTML(rawHtml);
     normalizeLazyImagesAndStripNoise(defuddleDoc, effectiveUrl);
     try {
       const defParsed = new Defuddle(defuddleDoc, {
         url: effectiveUrl,
+        useAsync: false,
       }).parse();
       if (defParsed?.content) {
         const { document: defContentDoc } = parseHTML(
           `<!doctype html><html><body>${defParsed.content}</body></html>`
         );
         normalizeLazyImagesAndStripNoise(defContentDoc, effectiveUrl);
-        const defBlocks = walkDomToBlocks(defContentDoc.body, effectiveUrl);
+        const defHtml = defContentDoc.body ? defContentDoc.body.innerHTML : defParsed.content;
+        const defBlocks = convertArticleHtmlToFilteredBlocks(
+          defHtml,
+          effectiveUrl,
+          origFigureCaptions,
+          isWeChat
+        );
         if (hasSufficientExtractedProse(defBlocks)) {
-          articleRoot = defContentDoc.body;
+          articleHtml = defHtml;
           prewalkedBlocks = defBlocks;
           usedProvider = "dom_defuddle";
           readabilityTitle = defParsed.title ? cleanTextWhitespace(defParsed.title) : null;
@@ -1943,8 +1859,8 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     }
   }
 
-  if (!articleRoot) {
-    // Tier 2: @mozilla/readability safety fallback (mutates DOM in place)
+  if (!articleHtml) {
+    // Tier 2: @mozilla/readability safety fallback -> Defuddle createMarkdownContent
     const { document: readDoc } = parseHTML(rawHtml);
     normalizeLazyImagesAndStripNoise(readDoc, effectiveUrl);
 
@@ -1960,20 +1876,21 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
         readabilityExcerpt = parsed.excerpt ? cleanTextWhitespace(parsed.excerpt) : null;
         const { document: contentDoc } = parseHTML(`<!doctype html><html><body>${parsed.content}</body></html>`);
         normalizeLazyImagesAndStripNoise(contentDoc, effectiveUrl);
-        articleRoot = contentDoc.body;
+        articleHtml = contentDoc.body ? contentDoc.body.innerHTML : parsed.content;
         usedProvider = "dom_readability";
       }
     } catch {
       // Fall back to semantic container below
     }
 
-    if (!articleRoot) {
+    if (!articleHtml) {
       normalizeLazyImagesAndStripNoise(origDoc, effectiveUrl);
-      articleRoot =
+      const fallbackRoot =
         origDoc.querySelector("article") ||
         origDoc.querySelector("main") ||
         origDoc.querySelector('[role="main"]') ||
         origDoc.body;
+      articleHtml = fallbackRoot ? fallbackRoot.innerHTML : "";
       usedProvider = "dom_readability";
     }
   }
@@ -2034,12 +1951,12 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
 
   const authorAvatarUrl = wechatMeta.avatarUrl || jsonLd.authorAvatarUrl || null;
 
-  // 5. Walk cleaned DOM tree in exact document order
+  // 5. Convert cleaned HTML to canonical Markdown blocks if not already pre-converted in Tier-1
   let parsedBlocks: RawBlock[] =
     prewalkedBlocks !== null
       ? [...prewalkedBlocks]
-      : articleRoot
-        ? walkDomToBlocks(articleRoot, effectiveUrl)
+      : articleHtml
+        ? convertArticleHtmlToFilteredBlocks(articleHtml, effectiveUrl, origFigureCaptions, isWeChat)
         : [];
 
   // Drop duplicate leading heading matching the article title
@@ -2088,6 +2005,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
         level: null,
         plain_text: coverCaption,
         media_ref: lead.media_ref,
+        alt: lead.alt ?? null,
       });
       if (
         domHero?.caption &&
@@ -2140,6 +2058,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
         level: null,
         plain_text: lead.plain_text || "",
         media_ref: lead.media_ref,
+        alt: lead.alt ?? null,
       });
     }
   } else if (
@@ -2155,6 +2074,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
       level: null,
       plain_text: lead.plain_text || "",
       media_ref: lead.media_ref,
+      alt: lead.alt ?? null,
     });
   }
 
@@ -2187,32 +2107,11 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     finalRawBlocks.pop();
   }
 
-  // 7. Compute locators
-  const blocks: ExtractedBlock[] = await Promise.all(
-    finalRawBlocks.map(async (raw, idx) => {
-      const baseBlock: ExtractedBlock = {
-        locator_id: await computeBlockLocator(
-          idx,
-          raw.plain_text || raw.embed_url || raw.video_url || raw.media_ref || raw.block_type
-        ),
-        position: idx,
-        block_type: raw.block_type,
-        level: raw.level,
-        plain_text: raw.plain_text,
-        media_ref: raw.media_ref,
-      };
-      if (raw.block_type === "video") {
-        baseBlock.type = "video";
-        baseBlock.text = raw.plain_text;
-        baseBlock.image_url = raw.media_ref;
-        baseBlock.poster = raw.media_ref;
-        baseBlock.video_url = raw.video_url ?? null;
-        baseBlock.embed_url = raw.embed_url ?? null;
-        baseBlock.duration_seconds = raw.duration_seconds ?? null;
-        baseBlock.provider = raw.provider ?? null;
-      }
-      return baseBlock;
-    })
+  // 7. Build canonical markdown_v1 envelope (markdown_body + minimal sidecar + deterministic blocks[])
+  const { markdownBody, contentSha256, sidecar, blocks } = finalizeCanonicalMarkdownBlocks(
+    finalRawBlocks,
+    effectiveUrl,
+    isWeChat
   );
 
   const firstPara = blocks.find((b) => b.block_type === "paragraph" && b.plain_text.length > 0)?.plain_text;
@@ -2270,6 +2169,14 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     published_at: publishedAt,
     estimated_reading_minutes:
       accessAssessment.accessState === "fetch_failed" ? 0 : estimateReadingMinutes(finalRawBlocks),
+    ...(accessAssessment.accessState !== "fetch_failed"
+      ? {
+          content_format: MARKDOWN_V1_CONTENT_FORMAT,
+          markdown_body: markdownBody,
+          content_sha256: contentSha256,
+          sidecar,
+        }
+      : {}),
     blocks: finalBlocks,
     quality_signals: qualitySignals,
     extractor_provider: usedProvider,
@@ -2433,7 +2340,9 @@ export function classifyExtractedAccessState(params: {
   };
 }
 
-async function fetchHtmlWithTimeout(targetUrl: string): Promise<{ html: string; effectiveUrl: string }> {
+async function fetchHtmlWithTimeout(
+  targetUrl: string
+): Promise<{ html: string; effectiveUrl: string; contentType: string }> {
   const parsed = new URL(targetUrl);
   const isWeChat = parsed.hostname.toLowerCase().includes("weixin.qq.com");
   const controller = new AbortController();
@@ -2446,7 +2355,7 @@ async function fetchHtmlWithTimeout(targetUrl: string): Promise<{ html: string; 
       signal: controller.signal,
       headers: {
         "User-Agent": isWeChat ? MOBILE_USER_AGENT : DESKTOP_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,text/markdown;q=0.8,*/*;q=0.7",
         "Accept-Language": isWeChat ? "zh-CN,zh;q=0.9,en;q=0.8" : "en-US,en;q=0.9,zh-CN;q=0.8",
         "Cache-Control": "no-cache",
       },
@@ -2493,6 +2402,7 @@ async function fetchHtmlWithTimeout(targetUrl: string): Promise<{ html: string; 
     return {
       html,
       effectiveUrl: resp.url || targetUrl,
+      contentType,
     };
   } finally {
     clearTimeout(timer);
@@ -2568,6 +2478,47 @@ function pickRicherExtraction(
   return current;
 }
 
+function extractMarkdownFrontmatter(rawMarkdown: string): {
+  body: string;
+  title?: string;
+  authors?: string[];
+  description?: string;
+  publishedAt?: string;
+} {
+  const normalized = rawMarkdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const fmMatch = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(normalized);
+  if (!fmMatch) {
+    return { body: normalized };
+  }
+  const fmBlock = fmMatch[1];
+  const body = fmMatch[2];
+  let title: string | undefined;
+  let authors: string[] | undefined;
+  let description: string | undefined;
+  let publishedAt: string | undefined;
+
+  for (const line of fmBlock.split("\n")) {
+    const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/.exec(line.trim());
+    if (!kv) continue;
+    const key = kv[1].toLowerCase();
+    const val = kv[2].trim().replace(/^["']|["']$/g, "").trim();
+    if (!val) continue;
+    if (key === "title" && !title) title = val;
+    else if ((key === "author" || key === "authors") && !authors) {
+      authors = val
+        .split(",")
+        .map((a) => cleanTextWhitespace(a))
+        .filter(Boolean);
+    } else if ((key === "description" || key === "summary") && !description) {
+      description = val;
+    } else if ((key === "date" || key === "published" || key === "published_at") && !publishedAt) {
+      publishedAt = val;
+    }
+  }
+
+  return { body, title, authors, description, publishedAt };
+}
+
 async function buildExtractResponseFromMarkdown(params: {
   markdown: string;
   effectiveUrl: string;
@@ -2578,24 +2529,108 @@ async function buildExtractResponseFromMarkdown(params: {
   heroImageUrl?: string | null;
   publishedAt?: string | null;
 }): Promise<WebExtractResponse | null> {
-  const formatted = formatMarkdownToContentBlocks(params.markdown, params.effectiveUrl);
-  if (formatted.length === 0) return null;
+  if (!params.markdown || !params.markdown.trim()) return null;
+
+  const frontmatter = extractMarkdownFrontmatter(params.markdown);
+  const cleanedSource = stripHtmlCommentsSafely(frontmatter.body).trim();
+  if (!cleanedSource) return null;
+
+  const parsedDoc = parseMarkdownToCanonicalDocument(cleanedSource, null, {
+    baseUrl: params.effectiveUrl,
+    splitInlineImages: true,
+    tightenCjkSpacing: true,
+  });
+  if (parsedDoc.blocks.length === 0) return null;
+
+  // AST-based image count (replaces brittle regex image counter)
+  const rawImgCount = parsedDoc.blocks.filter(
+    (b) => b.block_type === "image" || b.block_type === "cover"
+  ).length;
+
+  const seenImages = new Set<string>();
+  const rawBlocks: RawBlock[] = [];
+
+  for (const b of parsedDoc.blocks) {
+    if (b.block_type === "image" || b.block_type === "cover") {
+      if (!b.media_ref || NOISE_IMAGE_URL_RE.test(b.media_ref)) continue;
+      const key = normalizedImageDedupKey(b.media_ref);
+      if (seenImages.has(key)) continue;
+      seenImages.add(key);
+
+      const cleanedCaption = cleanTextWhitespace(b.plain_text || "");
+      const safeCaption =
+        cleanedCaption && !NOISE_IMAGE_ATTR_RE.test(cleanedCaption) && cleanedCaption.length <= 240
+          ? cleanedCaption
+          : "";
+      rawBlocks.push({
+        block_type: b.block_type,
+        level: null,
+        plain_text: safeCaption,
+        media_ref: b.media_ref,
+        rich_spans: [],
+        md_fragment: `![${escapeMarkdownImageAlt(safeCaption)}](${b.media_ref})`,
+      });
+      continue;
+    }
+
+    if (b.block_type === "divider") {
+      if (rawBlocks.length > 0 && rawBlocks[rawBlocks.length - 1].block_type !== "divider") {
+        rawBlocks.push({
+          block_type: "divider",
+          level: null,
+          plain_text: "",
+          media_ref: null,
+          rich_spans: [],
+          md_fragment: "---",
+        });
+      }
+      continue;
+    }
+
+    if (b.block_type === "code" || b.block_type === "formula" || b.block_type === "table") {
+      if (!b.plain_text.trim()) continue;
+      rawBlocks.push({
+        block_type: b.block_type,
+        level: b.level,
+        plain_text: b.plain_text,
+        media_ref: null,
+        rich_spans: b.rich_spans,
+        media_meta: b.media_meta ?? null,
+        md_fragment: b.md_fragment,
+      });
+      continue;
+    }
+
+    const cleanedText = cleanTextWhitespace(b.plain_text);
+    if (!cleanedText || isNoiseParagraph(cleanedText)) continue;
+    rawBlocks.push({
+      block_type: b.block_type,
+      level: b.level,
+      plain_text: b.plain_text.trim(),
+      media_ref: b.media_ref,
+      rich_spans: b.rich_spans,
+      media_meta: b.media_meta ?? null,
+      md_fragment: b.md_fragment,
+    });
+  }
+
+  while (rawBlocks.length > 0 && rawBlocks[0].block_type === "divider") {
+    rawBlocks.shift();
+  }
+  while (rawBlocks.length > 0 && rawBlocks[rawBlocks.length - 1].block_type === "divider") {
+    rawBlocks.pop();
+  }
+  if (rawBlocks.length === 0) return null;
 
   const parsedUrl = new URL(params.effectiveUrl);
   const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
 
-  const firstHeading = formatted.find((b) => b.block_type === "heading")?.plain_text || null;
+  const firstHeading = rawBlocks.find((b) => b.block_type === "heading")?.plain_text || null;
   const resolvedTitle =
     (params.title ? cleanTextWhitespace(params.title) : null) ||
+    (frontmatter.title ? cleanTextWhitespace(frontmatter.title) : null) ||
     firstHeading ||
     cleanFallbackTitle(params.effectiveUrl);
-
-  const rawBlocks: RawBlock[] = formatted.map((b) => ({
-    block_type: b.block_type,
-    level: b.level,
-    plain_text: b.plain_text,
-    media_ref: b.media_ref,
-  }));
 
   // Drop duplicate leading heading matching the article title
   if (
@@ -2607,8 +2642,6 @@ async function buildExtractResponseFromMarkdown(params: {
   }
 
   const resolvedHero = resolveHttpUrl(params.heroImageUrl, params.effectiveUrl);
-  const markdownImgMatches = params.markdown.match(/!\[[^\]]*\]\([^)]+\)/g) || [];
-  const rawImgCount = markdownImgMatches.length;
 
   // Promote editorial hero image to a top `cover` block (signal-based social-card filter, zero domain list)
   if (resolvedHero && !isLikelySocialShareCardUrl(resolvedHero)) {
@@ -2630,29 +2663,30 @@ async function buildExtractResponseFromMarkdown(params: {
         level: null,
         plain_text: "",
         media_ref: resolvedHero,
+        md_fragment: `![](${resolvedHero})`,
       });
       for (const b of filtered) rawBlocks.push(b);
     }
   }
 
-  const blocks: ExtractedBlock[] = await Promise.all(
-    rawBlocks.map(async (raw, idx) => ({
-      locator_id: await computeBlockLocator(idx, raw.plain_text || raw.media_ref || raw.block_type),
-      position: idx,
-      block_type: raw.block_type,
-      level: raw.level,
-      plain_text: raw.plain_text,
-      media_ref: raw.media_ref,
-    }))
+  const { markdownBody, contentSha256, sidecar, blocks } = finalizeCanonicalMarkdownBlocks(
+    rawBlocks,
+    params.effectiveUrl,
+    true
   );
 
   const firstPara = blocks.find((b) => b.block_type === "paragraph" && b.plain_text.length > 0)?.plain_text;
-  const rawSummary = firstPara || (params.description ? cleanTextWhitespace(params.description) : "") || resolvedTitle;
+  const desc = params.description || frontmatter.description || "";
+  const rawSummary = firstPara || (desc ? cleanTextWhitespace(desc) : "") || resolvedTitle;
   const summary = rawSummary.length > 280 ? `${rawSummary.slice(0, 277).trimEnd()}...` : rawSummary;
 
-  const authors = (params.authors || [])
-    .map((a) => cleanTextWhitespace(a))
-    .filter(Boolean);
+  const rawAuthors =
+    params.authors && params.authors.length > 0
+      ? params.authors
+      : frontmatter.authors && frontmatter.authors.length > 0
+        ? frontmatter.authors
+        : [];
+  const authors = rawAuthors.map((a) => cleanTextWhitespace(a)).filter(Boolean);
 
   const qualitySignals = computeQualitySignals(rawImgCount, blocks, resolvedHero);
 
@@ -2662,8 +2696,12 @@ async function buildExtractResponseFromMarkdown(params: {
     author_avatar_url: null,
     summary,
     hero_image_url: resolvedHero,
-    published_at: parseIsoDate(params.publishedAt),
+    published_at: parseIsoDate(params.publishedAt || frontmatter.publishedAt),
     estimated_reading_minutes: estimateReadingMinutes(rawBlocks),
+    content_format: MARKDOWN_V1_CONTENT_FORMAT,
+    markdown_body: markdownBody,
+    content_sha256: contentSha256,
+    sidecar,
     blocks,
     quality_signals: qualitySignals,
     extractor_provider: params.provider,
@@ -2998,6 +3036,7 @@ export async function extractXPostOrArticleViaFxTwitter(
       const xIdentity = article.id
         ? `article:${article.id}`
         : `status:${tweet.id || parsedRef.statusId}`;
+      const fxArticleMd = convertLegacyBlocksToMarkdown(blocks);
 
       return {
         title,
@@ -3007,6 +3046,10 @@ export async function extractXPostOrArticleViaFxTwitter(
         hero_image_url: coverUrl,
         published_at: publishedAt,
         estimated_reading_minutes: Math.max(1, Math.ceil(Math.max(qualitySignals.word_count, 80) / 225)),
+        content_format: MARKDOWN_V1_CONTENT_FORMAT,
+        markdown_body: fxArticleMd.markdown_body,
+        content_sha256: fxArticleMd.content_sha256,
+        sidecar: fxArticleMd.sidecar,
         blocks,
         quality_signals: qualitySignals,
         extractor_provider: "fxtwitter",
@@ -3098,6 +3141,7 @@ export async function extractXPostOrArticleViaFxTwitter(
       typeof tweet.created_timestamp === "number"
         ? new Date(tweet.created_timestamp * 1000).toISOString()
         : null;
+    const fxPostMd = convertLegacyBlocksToMarkdown(blocks);
 
     return {
       title,
@@ -3107,6 +3151,10 @@ export async function extractXPostOrArticleViaFxTwitter(
       hero_image_url: heroUrl,
       published_at: publishedAt,
       estimated_reading_minutes: Math.max(1, Math.ceil(Math.max(qualitySignals.word_count, 50) / 225)),
+      content_format: MARKDOWN_V1_CONTENT_FORMAT,
+      markdown_body: fxPostMd.markdown_body,
+      content_sha256: fxPostMd.content_sha256,
+      sidecar: fxPostMd.sidecar,
       blocks,
       quality_signals: qualitySignals,
       extractor_provider: "fxtwitter",
@@ -3994,13 +4042,13 @@ export async function handleWebExtract(
       }
     }
 
-    // Zone A Shared R2 Extraction Cache (skips live fetch/parse on HIT; bypassed on force_refresh or supplied html)
+    // Zone A Shared R2 Extraction Cache v6 (markdown_v1 single envelope; bypassed on force_refresh or supplied html)
     const bucket = env?.CONTENT_BUCKET;
     let extractCacheKey: string | null = null;
     if (bucket && !suppliedHtml.trim()) {
       const normalizedKeyUrl = canonicalizeUrlForExtractCache(effectiveUrl);
       const urlHash = await sha256Hex(normalizedKeyUrl);
-      extractCacheKey = `cache/extract/v5/${urlHash}.json`;
+      extractCacheKey = `cache/extract/v6/${urlHash}.json`;
       if (body.force_refresh !== true) {
         try {
           const cachedObj = await bucket.get(extractCacheKey);
@@ -4096,13 +4144,14 @@ export async function handleWebExtract(
       });
     }
 
-    // Stage 1b: Existing linkedom/worker + @mozilla/readability DOM extractor
+    // Stage 1b: Single-fetch direct Markdown (`text/markdown`) or Defuddle/Readability DOM -> Markdown extractor
     let stage1Result: WebExtractResponse | null = null;
     let stage1Error: unknown = null;
     const alreadyUsedFirecrawlInResolver = Boolean(urlResolution?.firecrawlScrapeData);
 
     try {
       let html = suppliedHtml;
+      let fetchedContentType = "";
       if (!html.trim() && urlResolution?.firecrawlScrapeData) {
         // Reuse Firecrawl scrape data already fetched during URL resolution to avoid double-billing!
         const fcData = urlResolution.firecrawlScrapeData;
@@ -4132,17 +4181,19 @@ export async function handleWebExtract(
 
       if (!stage1Result) {
         if (!html.trim()) {
-          // Reuse HTML prefetched by the URL resolver when it was not truncated at the 512KB resolver cap
+          // Reuse HTML or direct text/markdown prefetched by the URL resolver when not truncated at the 512KB cap
           if (
             urlResolution?.prefetchedHtml &&
             urlResolution.prefetchedHtml.length > 0 &&
             urlResolution.prefetchedHtml.length < URL_RESOLVER_MAX_HTML_BYTES - 1024
           ) {
             html = urlResolution.prefetchedHtml;
+            fetchedContentType = urlResolution.prefetchedContentType || "";
           } else {
             const fetched = await fetchHtmlWithTimeout(effectiveUrl);
             html = fetched.html;
             effectiveUrl = fetched.effectiveUrl;
+            fetchedContentType = fetched.contentType;
 
             // Re-evaluate policy if a redirect landed on a blocklisted or non-allowlisted paywalled domain
             const redirectedHost = extractNormalizedHostname(effectiveUrl);
@@ -4160,6 +4211,19 @@ export async function handleWebExtract(
           }
         }
 
+        if (!suppliedHtml.trim() && isDirectMarkdownResponse(fetchedContentType, html)) {
+          const directMd = await buildExtractResponseFromMarkdown({
+            markdown: html,
+            effectiveUrl,
+            provider: "direct_markdown",
+          });
+          if (directMd) {
+            stage1Result = directMd;
+          }
+        }
+      }
+
+      if (!stage1Result) {
         // Reject RSS/Atom XML payloads so clients fall back to feed parser
         const headSnippet = html.slice(0, 600).trim().toLowerCase();
         if (

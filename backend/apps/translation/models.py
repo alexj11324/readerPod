@@ -101,6 +101,10 @@ class TranslationArtifact(models.Model):
     failed_segment_indices = models.JSONField(default=list)
     glossary_json = models.JSONField(default=dict)
     r2_translation_key = models.TextField()
+    content_format = models.CharField(max_length=24, default="json_v1", db_index=True)
+    r2_markdown_key = models.CharField(max_length=512, blank=True, default="")
+    r2_sidecar_key = models.CharField(max_length=512, blank=True, default="")
+    translation_sha256 = models.CharField(max_length=64, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

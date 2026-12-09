@@ -28,9 +28,15 @@ from apps.core.provider_governance import (
     is_cloudflare_gateway_url,
     microusd_to_usd_decimal,
 )
+from apps.extraction.locators import resolve_locator_alias
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
+from apps.library.storage import (
+    TenantIsolationError,
+    article_content_repo,
+    assert_can_read_article,
+    content_store,
+)
 
 FREE_CO_READER_MESSAGE_LIMIT = 20
 PRO_CO_READER_MESSAGE_LIMIT = 500
@@ -583,27 +589,23 @@ def check_co_reader_quota(user: UserProfile) -> dict[str, Any]:
     return snapshot
 
 
-def load_valid_article_blocks(
+def load_article_blocks_and_aliases(
     article: CanonicalArticle, user: UserProfile
-) -> list[tuple[str, str]]:
-    """Load canonical ContentBlock and TranscriptSegment locators for grounding validation."""
-    assert_can_read_article(
-        visibility_zone=article.visibility_zone,
-        owner_user_id=article.owner_user_id,
-        requesting_user_id=user.id,
-    )
+) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """Load canonical ContentBlock and TranscriptSegment locators plus sidecar aliases for grounding."""
+    raw = article_content_repo.read_article_content(article, requesting_user_id=user.id)
     ordered: list[tuple[str, str]] = []
     seen: set[str] = set()
+    locator_aliases: dict[str, str] = {}
 
-    if article.r2_content_key:
-        raw = content_store.get_json(article.r2_content_key)
-        if raw and raw.get("blocks"):
-            for blk in raw["blocks"]:
-                loc = blk.get("locator_id")
-                text = str(blk.get("plain_text") or "").strip()
-                if loc and loc not in seen:
-                    seen.add(loc)
-                    ordered.append((loc, text))
+    if raw:
+        locator_aliases.update(dict(raw.get("locator_aliases") or {}))
+        for blk in raw.get("blocks") or []:
+            loc = blk.get("locator_id")
+            text = str(blk.get("plain_text") or "").strip()
+            if loc and loc not in seen:
+                seen.add(loc)
+                ordered.append((loc, text))
 
     transcript_doc = (
         TranscriptDocument.objects.filter(article=article).order_by("-created_at").first()
@@ -626,6 +628,14 @@ def load_valid_article_blocks(
         except TenantIsolationError:
             pass
 
+    return ordered, locator_aliases
+
+
+def load_valid_article_blocks(
+    article: CanonicalArticle, user: UserProfile
+) -> list[tuple[str, str]]:
+    """Load canonical ContentBlock and TranscriptSegment locators for grounding validation."""
+    ordered, _ = load_article_blocks_and_aliases(article, user)
     return ordered
 
 
@@ -776,14 +786,17 @@ def send_co_reader_message(
     )
 
     try:
-        all_blocks = load_valid_article_blocks(thread.article, user)
+        all_blocks, locator_aliases = load_article_blocks_and_aliases(thread.article, user)
     except TenantIsolationError as exc:
         raise CoReaderNotFoundError("Article not accessible.") from exc
 
+    resolved_selected_locators = [
+        resolve_locator_alias(loc, locator_aliases) for loc in selected_locator_ids
+    ]
     valid_blocks_map = dict(all_blocks)
     context_blocks = select_context_blocks(
         all_blocks,
-        selected_locator_ids=selected_locator_ids,
+        selected_locator_ids=resolved_selected_locators,
         prompt=prompt,
     )
 
@@ -803,7 +816,7 @@ def send_co_reader_message(
             role=CoReaderMessage.Role.USER,
             action_kind=action_kind,
             response_language=response_language,
-            selected_locator_ids=list(selected_locator_ids),
+            selected_locator_ids=list(resolved_selected_locators),
             selected_quote=selected_quote,
             content_markdown=prompt,
             status=CoReaderMessage.Status.COMPLETED,
@@ -824,7 +837,7 @@ def send_co_reader_message(
         is_private_article=(
             thread.article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE
         ),
-        selected_locator_ids=list(selected_locator_ids),
+        selected_locator_ids=list(resolved_selected_locators),
         selected_quote=selected_quote,
         context_blocks=context_blocks,
         history=history,
@@ -854,6 +867,7 @@ def send_co_reader_message(
         raw_external_sources=gen.external_sources,
         allow_external_context=effective_allow_external,
         response_language=response_language,
+        locator_aliases=locator_aliases,
     )
 
     period, _ = _current_billing_period()

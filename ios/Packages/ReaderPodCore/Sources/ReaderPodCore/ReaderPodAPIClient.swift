@@ -330,11 +330,18 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         )
     }
 
-    public func getArticleContent(itemID: String) async throws -> ArticleContentPayload {
+    public func getArticleContent(
+        itemID: String,
+        preferMarkdown: Bool = true
+    ) async throws -> ArticleContentPayload {
         let escaped = Self.escapePathComponent(itemID)
+        let extraHeaders: [String: String] = preferMarkdown
+            ? ["X-ReaderPod-Content-Format": "markdown_v1"]
+            : [:]
         return try await sendJSON(
             method: "GET",
             path: "/library/items/\(escaped)/content",
+            extraHeaders: extraHeaders,
             expectedStatuses: [200]
         )
     }

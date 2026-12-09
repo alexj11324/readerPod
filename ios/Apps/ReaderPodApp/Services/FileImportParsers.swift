@@ -274,7 +274,7 @@ public enum KindleClippingsParser {
                     ContentBlock(
                         locatorID: quoteLocator,
                         position: position,
-                        blockType: "quote",
+                        blockType: "blockquote",
                         plainText: item.quote
                     )
                 )
@@ -739,7 +739,7 @@ public enum BookmarkCSVParser {
                 ContentBlock(
                     locatorID: quoteLocator,
                     position: position,
-                    blockType: "quote",
+                    blockType: "blockquote",
                     plainText: highlight.quotedText
                 )
             )
@@ -1715,140 +1715,34 @@ public enum LocalDocumentParser {
         )
     }
 
-    /// Parses Markdown into headings, quotes, code blocks, dividers, and paragraphs.
+    /// Parses Markdown into structured blocks, GFM tables, formulas, lists, images, and inline rich spans
+    /// using the canonical `MarkdownBlockProjector` (`swift-markdown` AST).
     public static func parseMarkdown(_ text: String, fallbackTitle: String) -> ImportedLibraryEntry {
         let normalized = normalizeNewlines(stripBOM(text))
-        let lines = normalized.components(separatedBy: "\n")
+        let projected = MarkdownBlockProjector.project(markdown: normalized)
+        var blocks = projected.blocks
+        var detectedTitle: String?
 
-        var detectedTitle: String? = nil
-        var blocks: [ContentBlock] = []
-        var paragraphBuffer: [String] = []
-        var codeBuffer: [String] = []
-        var inCodeFence = false
-        var position = 0
-
-        func flushParagraph() {
-            let joined = paragraphBuffer.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            paragraphBuffer.removeAll()
-            guard !joined.isEmpty else { return }
-            blocks.append(
-                ContentBlock(
-                    locatorID: LocatorBuilder.blockLocator(position: position, plainText: joined),
-                    position: position,
-                    blockType: "paragraph",
-                    plainText: joined
+        if let first = blocks.first,
+           first.blockType == "heading",
+           first.level == 1,
+           !first.plainText.isEmpty {
+            detectedTitle = first.plainText
+            blocks.removeFirst()
+            blocks = blocks.enumerated().map { index, block in
+                let seed = !block.plainText.isEmpty
+                    ? block.plainText
+                    : (block.mediaRef ?? block.blockType)
+                return ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: index, plainText: seed),
+                    position: index,
+                    blockType: block.blockType,
+                    level: block.level,
+                    plainText: block.plainText,
+                    mediaRef: block.mediaRef,
+                    richSpans: block.richSpans
                 )
-            )
-            position += 1
-        }
-
-        for rawLine in lines {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-
-            if trimmed.hasPrefix("```") {
-                if inCodeFence {
-                    let codeText = codeBuffer.joined(separator: "\n")
-                    codeBuffer.removeAll()
-                    inCodeFence = false
-                    if !codeText.isEmpty {
-                        blocks.append(
-                            ContentBlock(
-                                locatorID: LocatorBuilder.blockLocator(position: position, plainText: codeText),
-                                position: position,
-                                blockType: "code",
-                                plainText: codeText
-                            )
-                        )
-                        position += 1
-                    }
-                } else {
-                    flushParagraph()
-                    inCodeFence = true
-                }
-                continue
             }
-
-            if inCodeFence {
-                codeBuffer.append(rawLine)
-                continue
-            }
-
-            if trimmed.isEmpty {
-                flushParagraph()
-                continue
-            }
-
-            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                flushParagraph()
-                blocks.append(
-                    ContentBlock(
-                        locatorID: LocatorBuilder.blockLocator(position: position, plainText: "---"),
-                        position: position,
-                        blockType: "divider",
-                        plainText: "---"
-                    )
-                )
-                position += 1
-                continue
-            }
-
-            if trimmed.hasPrefix("#") {
-                let hashes = trimmed.prefix(while: { $0 == "#" })
-                let level = min(6, hashes.count)
-                let afterHashes = trimmed.dropFirst(hashes.count)
-                if afterHashes.first == " " {
-                    flushParagraph()
-                    let headingText = afterHashes.trimmingCharacters(in: .whitespaces)
-                    if level == 1 && detectedTitle == nil {
-                        detectedTitle = headingText
-                    } else if !headingText.isEmpty {
-                        blocks.append(
-                            ContentBlock(
-                                locatorID: LocatorBuilder.blockLocator(position: position, plainText: headingText),
-                                position: position,
-                                blockType: "heading",
-                                level: level,
-                                plainText: headingText
-                            )
-                        )
-                        position += 1
-                    }
-                    continue
-                }
-            }
-
-            if trimmed.hasPrefix("> ") {
-                flushParagraph()
-                let quoteText = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-                if !quoteText.isEmpty {
-                    blocks.append(
-                        ContentBlock(
-                            locatorID: LocatorBuilder.blockLocator(position: position, plainText: quoteText),
-                            position: position,
-                            blockType: "quote",
-                            plainText: quoteText
-                        )
-                    )
-                    position += 1
-                }
-                continue
-            }
-
-            paragraphBuffer.append(trimmed)
-        }
-
-        if inCodeFence && !codeBuffer.isEmpty {
-            let codeText = codeBuffer.joined(separator: "\n")
-            blocks.append(
-                ContentBlock(
-                    locatorID: LocatorBuilder.blockLocator(position: position, plainText: codeText),
-                    position: position,
-                    blockType: "code",
-                    plainText: codeText
-                )
-            )
-        } else {
-            flushParagraph()
         }
 
         let title = detectedTitle ?? cleanFilenameTitle(fallbackTitle)
@@ -2484,7 +2378,7 @@ private enum EPUBPackageParser {
                 level = Int(hMatch.output.1) ?? 2
                 text = String(hMatch.output.2).trimmingCharacters(in: .whitespacesAndNewlines)
             } else if collapsed.hasPrefix("@@EPUB_QUOTE@@") {
-                blockType = "quote"
+                blockType = "blockquote"
                 level = nil
                 text = String(collapsed.dropFirst("@@EPUB_QUOTE@@".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             } else if collapsed.hasPrefix("@@EPUB_LIST@@") {

@@ -9,6 +9,7 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
     case bilingualTranslationEnabled = "bilingual_translation_enabled"
     case extractionApifyFallback = "extraction_apify_fallback"
     case liquidGlassChrome = "liquid_glass_chrome"
+    case markdownFirstReader = "reader_markdown_first_enabled"
 
     /// Fail-safe local default used when PostHog is unconfigured, offline,
     /// or has not defined a remote value for this flag.
@@ -22,6 +23,8 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
             // Paid extraction fallback stays fail-closed unless explicitly enabled remotely.
             return false
         case .liquidGlassChrome:
+            return true
+        case .markdownFirstReader:
             return true
         }
     }

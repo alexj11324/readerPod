@@ -2,7 +2,6 @@ import base64
 import hashlib
 import hmac
 import json
-import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -26,11 +25,17 @@ from apps.audio.models import (
     AudioTrack,
     Highlight,
 )
+from apps.extraction.locators import LOCATOR_ANY_RE as LOCATOR_ID_RE
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
+from apps.library.storage import (
+    TenantIsolationError,
+    article_content_repo,
+    assert_can_read_article,
+    content_store,
+)
 
-LOCATOR_ID_RE = re.compile(r"^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$")
+NON_SPOKEN_BLOCK_TYPES = frozenset({"cover", "video", "image", "divider"})
 
 FREE_TTS_CHAR_LIMIT = 50_000
 PRO_TTS_CHAR_LIMIT = 500_000
@@ -380,7 +385,7 @@ def load_article_blocks(
     audio_mode: str = "original",
     language: str | None = None,
 ) -> tuple[list[TTSSynthesisBlock], int | None]:
-    """Load canonical blocks (or translated blocks if available) for an article."""
+    """Load canonical spoken blocks (or translated blocks via TranslationArtifact) for an article."""
     assert_can_read_article(
         visibility_zone=article.visibility_zone,
         owner_user_id=article.owner_user_id,
@@ -389,36 +394,85 @@ def load_article_blocks(
 
     translation_version: int | None = None
     if audio_mode == AudioTrack.AudioMode.TRANSLATED and language:
-        # Check optional 003 translation cache key in content_store
-        translation_key = (
+        # 1) Canonical path (fixes historical R2 key mismatch bug): query permission-scoped
+        #    TranslationArtifact and read via ArticleContentRepository (Markdown-first + v1 fallback).
+        from apps.translation.models import TranslationArtifact
+        from apps.translation.service import resolve_effective_visibility_zone
+
+        effective_zone = resolve_effective_visibility_zone(article)
+        owner = user if effective_zone == CanonicalArticle.VisibilityZone.PRIVATE else None
+        artifact = (
+            TranslationArtifact.objects.filter(
+                article=article,
+                content_version=article.content_version,
+                target_lang=language,
+                visibility_zone=effective_zone,
+                owner_user=owner,
+            )
+            .exclude(
+                status__in=[
+                    TranslationArtifact.Status.FAILED,
+                    TranslationArtifact.Status.CANCELLED,
+                ]
+            )
+            .order_by("-updated_at")
+            .first()
+        )
+        if artifact is not None:
+            tr_payload = article_content_repo.read_translation_content(
+                artifact, requesting_user_id=user.id
+            )
+            if tr_payload and tr_payload.get("blocks"):
+                translation_version = int(tr_payload.get("translation_version", 1))
+                translated_blocks = [
+                    TTSSynthesisBlock(
+                        locator_id=str(blk["locator_id"]),
+                        text=str(blk.get("translated_text") or "").strip(),
+                    )
+                    for blk in tr_payload["blocks"]
+                    if blk.get("locator_id")
+                    and blk.get("block_type") not in NON_SPOKEN_BLOCK_TYPES
+                    and str(blk.get("translated_text") or "").strip()
+                ]
+                if translated_blocks:
+                    return translated_blocks, translation_version
+
+        # 2) Backward-compatible legacy R2 lookup (`translations/.../{lang}.json` with `segments`)
+        legacy_translation_key = (
             f"translations/{article.id}/v{article.content_version}/{language}.json"
             if article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
             else f"private/{user.id}/translations/{article.id}/v{article.content_version}/{language}.json"
         )
-        translated_payload = content_store.get_json(translation_key)
-        if translated_payload and translated_payload.get("segments"):
-            translation_version = int(translated_payload.get("translation_version", 1))
-            blocks = [
-                TTSSynthesisBlock(
-                    locator_id=seg["locator_id"],
-                    text=str(seg.get("translated_text") or seg.get("text") or ""),
-                )
-                for seg in translated_payload["segments"]
-                if seg.get("locator_id") and (seg.get("translated_text") or seg.get("text"))
-            ]
-            if blocks:
-                return blocks, translation_version
+        translated_payload = content_store.get_json(legacy_translation_key)
+        if translated_payload:
+            raw_entries = translated_payload.get("blocks") or translated_payload.get("segments") or []
+            if raw_entries:
+                translation_version = int(translated_payload.get("translation_version", 1))
+                blocks = [
+                    TTSSynthesisBlock(
+                        locator_id=str(entry["locator_id"]),
+                        text=str(entry.get("translated_text") or entry.get("text") or "").strip(),
+                    )
+                    for entry in raw_entries
+                    if entry.get("locator_id")
+                    and str(entry.get("translated_text") or entry.get("text") or "").strip()
+                ]
+                if blocks:
+                    return blocks, translation_version
         translation_version = 1
 
     blocks: list[TTSSynthesisBlock] = []
-    if article.r2_content_key:
-        raw = content_store.get_json(article.r2_content_key)
-        if raw and raw.get("blocks"):
-            for blk in raw["blocks"]:
-                loc = blk.get("locator_id")
-                text = str(blk.get("plain_text") or "").strip()
-                if loc and text:
-                    blocks.append(TTSSynthesisBlock(locator_id=loc, text=text))
+    article_payload = article_content_repo.read_article_content(
+        article, requesting_user_id=user.id
+    )
+    if article_payload and article_payload.get("blocks"):
+        for blk in article_payload["blocks"]:
+            if blk.get("block_type") in NON_SPOKEN_BLOCK_TYPES:
+                continue
+            loc = blk.get("locator_id")
+            text = str(blk.get("plain_text") or "").strip()
+            if loc and text:
+                blocks.append(TTSSynthesisBlock(locator_id=str(loc), text=text))
 
     if not blocks:
         transcript_doc = (
@@ -436,14 +490,44 @@ def load_article_blocks(
                     loc = seg.get("locator_id")
                     text = str(seg.get("text") or "").strip()
                     if loc and text:
-                        blocks.append(TTSSynthesisBlock(locator_id=loc, text=text))
+                        blocks.append(TTSSynthesisBlock(locator_id=str(loc), text=text))
 
     return blocks, translation_version
 
 
 def get_valid_article_locators(article: CanonicalArticle, user: UserProfile) -> set[str]:
-    blocks, _ = load_article_blocks(article, user=user, audio_mode="original")
-    return {b.locator_id for b in blocks}
+    valid: set[str] = set()
+    payload = article_content_repo.read_article_content(article, requesting_user_id=user.id)
+    if payload:
+        for blk in payload.get("blocks") or []:
+            loc = blk.get("locator_id")
+            if loc:
+                valid.add(str(loc))
+        for alias_key, alias_target in (payload.get("locator_aliases") or {}).items():
+            if alias_key:
+                valid.add(str(alias_key))
+            if alias_target:
+                valid.add(str(alias_target))
+
+    transcript_doc = (
+        TranscriptDocument.objects.filter(article=article).order_by("-created_at").first()
+    )
+    if transcript_doc is not None:
+        try:
+            assert_can_read_article(
+                visibility_zone=transcript_doc.visibility_zone,
+                owner_user_id=transcript_doc.owner_user_id,
+                requesting_user_id=user.id,
+            )
+            raw_transcript = content_store.get_json(transcript_doc.r2_transcript_key)
+            if raw_transcript and raw_transcript.get("segments"):
+                for seg in raw_transcript["segments"]:
+                    loc = seg.get("locator_id")
+                    if loc:
+                        valid.add(str(loc))
+        except TenantIsolationError:
+            pass
+    return valid
 
 
 def chunk_blocks_for_tts(
