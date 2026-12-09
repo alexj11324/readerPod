@@ -1,0 +1,99 @@
+name: Security & Supply-Chain Scan (CodeQL & Dependency Audit)
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  push:
+    branches: ["main"]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "specs/**"
+      - "LICENSE*"
+      - ".github/**/*.md"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "infra/package.json"
+      - "infra/package-lock.json"
+      - "backend/pyproject.toml"
+      - ".github/workflows/security-ci.yml"
+      - ".gitleaks.toml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  codeql:
+    name: CodeQL SAST (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ["python", "javascript-typescript"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  dependency-audit:
+    name: Dependency Vulnerability Audit (npm & Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "infra/package-lock.json"
+
+      - name: Audit Cloudflare Edge npm production dependencies (High/Critical gate)
+        working-directory: infra
+        run: |
+          set -euo pipefail
+          npm audit --omit=dev --audit-level=high
+          echo "- **infra npm audit (prod, >=high)**: PASS" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "backend/pyproject.toml"
+
+      - name: Audit Django backend Python dependencies (advisory report)
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -e . pip-audit
+          if pip-audit --desc on; then
+            echo "- **backend pip-audit**: PASS (0 known vulnerabilities)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::pip-audit reported advisory vulnerabilities — review Dependabot / upgrade schedule."
+            echo "- **backend pip-audit**: WARNING (advisory findings; see job log)" >> "$GITHUB_STEP_SUMMARY"
+          fi
