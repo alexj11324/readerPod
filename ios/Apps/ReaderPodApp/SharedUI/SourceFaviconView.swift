@@ -548,7 +548,7 @@ public enum EditorialBrandColorExtractor {
     private static let cacheLock = OSAllocatedUnfairLock<[String: CacheEntry]>(initialState: [:])
 
     public nonisolated static func invalidateColorCache(for rawDomain: String) {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return }
         _ = cacheLock.withLock { $0.removeValue(forKey: domain) }
     }
@@ -571,7 +571,7 @@ public enum EditorialBrandColorExtractor {
 
     /// Synchronous Frame-0 lookup of the publication's true unmodified chromatic hex (`#rrggbb`).
     public static func cachedTrueBrandHex(for rawDomain: String) -> String? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
 
         if let metadataHex = EditorialBrandMetadataCache.themeColorHex(for: domain),
@@ -606,7 +606,7 @@ public enum EditorialBrandColorExtractor {
 
     /// Asynchronous extraction of the publication's true unmodified chromatic hex (`#rrggbb`).
     public static func resolveTrueBrandHex(for rawDomain: String) async -> String? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
 
         if let metadataHex = EditorialBrandMetadataCache.themeColorHex(for: domain),

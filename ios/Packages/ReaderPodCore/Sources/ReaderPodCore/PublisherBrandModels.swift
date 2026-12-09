@@ -255,6 +255,89 @@ public enum EditorialMastheadPolicy {
     /// Relative luminance of `#F3F4F6` (`#f3f4f6`), the Apple News light editorial masthead tint.
     public static let tintedLightBandLuminance: Double = 0.904
 
+    /// Multi-tenant user-subdomain roots where Brandfetch's parent-domain rollup would stamp the
+    /// hosting platform's brand onto an independent blog/newsletter.
+    private static let rollupUnsafeSubdomainRoots: [String] = [
+        "substack.com",
+        "github.io",
+        "medium.com",
+        "wordpress.com",
+        "blogspot.com",
+        "notion.site",
+        "ghost.io",
+        "beehiiv.com",
+        "pages.dev",
+        "vercel.app",
+        "netlify.app"
+    ]
+
+    /// Maps sanctioned protocol/platform hosts (`mp.weixin.qq.com`, `youtu.be`, `twitter.com`)
+    /// to their canonical brand lookup domain so subdomains never roll up to unrelated parent
+    /// brands (e.g. `mp.weixin.qq.com` -> `wechat.com`, NEVER `qq.com` / Tencent QQ).
+    public static func canonicalBrandDomain(
+        for rawDomain: String,
+        sourceType: SourceType? = nil
+    ) -> String {
+        if let sourceType {
+            switch sourceType {
+            case .wechat:
+                return "wechat.com"
+            case .xPost, .xArticle:
+                return "x.com"
+            case .youtube:
+                return "youtube.com"
+            case .podcast, .web:
+                break
+            }
+        }
+        let normalized = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        guard !normalized.isEmpty else { return "" }
+        if normalized == "mp.weixin.qq.com"
+            || normalized == "weixin.qq.com"
+            || normalized.hasSuffix(".weixin.qq.com") {
+            return "wechat.com"
+        }
+        if normalized == "youtu.be" || normalized == "m.youtube.com" {
+            return "youtube.com"
+        }
+        if normalized == "twitter.com" || normalized.hasSuffix(".twitter.com") {
+            return "x.com"
+        }
+        return normalized
+    }
+
+    /// Returns `true` when the masthead should skip remote Brandfetch lookup and rely on either
+    /// bundled platform marks (`BrandX`, `BrandPodcasts`) or the publication's own `og:site_name`
+    /// + favicon (preventing Brandfetch parent-domain rollups like `podcasts.apple.com` -> Apple
+    /// or `user.github.io` -> GitHub).
+    public static func shouldSkipRemoteBrandRegistry(
+        for rawDomain: String,
+        sourceType: SourceType? = nil
+    ) -> Bool {
+        if let sourceType {
+            switch sourceType {
+            case .xPost, .xArticle:
+                return true
+            case .podcast:
+                let host = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+                if host == "podcasts.apple.com" || host == "open.spotify.com" || host == "podcasts.beehiiv.com" {
+                    return true
+                }
+            case .wechat, .youtube, .web:
+                break
+            }
+        }
+        let host = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        guard !host.isEmpty else { return true }
+        if host == "podcasts.apple.com" || host == "open.spotify.com" || host == "podcasts.beehiiv.com" {
+            return true
+        }
+        for root in rollupUnsafeSubdomainRoots where host.hasSuffix(".\(root)") {
+            return true
+        }
+        return false
+    }
+
     /// Normalizes `#RGB` or `#RRGGBB` into lowercase `#rrggbb`, returning `nil` if malformed.
     public static func normalizedHex(_ raw: String?) -> String? {
         guard let raw else { return nil }

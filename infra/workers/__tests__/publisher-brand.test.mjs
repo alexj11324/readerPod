@@ -12,7 +12,9 @@ import {
   extractSingleChromaticColorFromSvg,
   handlePublisherAssetServe,
   handlePublisherBrandGet,
+  isBrandfetchParentRollupUnsafeHost,
   isChromaticHexColor,
+  normalizePublisherDomain,
   parseBrandfetchMarkdown,
   rasterizeSvgToPng,
   resolvePublisherBrandSummaryForCard,
@@ -1147,6 +1149,51 @@ RGB: 255, 255, 255
         deleteMigration,
         "When RssHubContainer is not bound, wrangler.jsonc must append a deleted_classes migration after v2"
       );
+    }
+  });
+
+  // 10. Protocol-adapter canonical brand aliasing (WeChat mp.weixin.qq.com -> wechat.com) & parent-rollup subdomain guard
+  it("aliases mp.weixin.qq.com to wechat.com (never qq.com Tencent QQ) and skips Firecrawl for rollup-unsafe user subdomains", async () => {
+    assert.equal(normalizePublisherDomain("mp.weixin.qq.com"), "wechat.com");
+    assert.equal(normalizePublisherDomain("https://mp.weixin.qq.com/s/abc123"), "wechat.com");
+    assert.equal(normalizePublisherDomain("weixin.qq.com"), "wechat.com");
+    assert.equal(normalizePublisherDomain("youtu.be"), "youtube.com");
+    assert.equal(normalizePublisherDomain("mobile.twitter.com"), "x.com");
+
+    assert.equal(isBrandfetchParentRollupUnsafeHost("podcasts.apple.com"), true);
+    assert.equal(isBrandfetchParentRollupUnsafeHost("astralcodexten.substack.com"), true);
+    assert.equal(isBrandfetchParentRollupUnsafeHost("karpathy.github.io"), true);
+    assert.equal(isBrandfetchParentRollupUnsafeHost("wechat.com"), false);
+    assert.equal(isBrandfetchParentRollupUnsafeHost("aeon.co"), false);
+
+    // Ensure Firecrawl is NEVER called for rollup-unsafe subdomains like *.github.io / podcasts.apple.com
+    const bucket = createMemoryR2();
+    const originalFetch = globalThis.fetch;
+    let firecrawlCalls = 0;
+    globalThis.fetch = async () => {
+      firecrawlCalls += 1;
+      return new Response("Should not be called", { status: 500 });
+    };
+    try {
+      const env = {
+        CONTENT_BUCKET: bucket,
+        FIRECRAWL_API_KEY: "fc-test-key",
+      };
+      const ghRecord = await enrichPublisherBrand(env, {
+        domain: "karpathy.github.io",
+        siteName: "Andrej Karpathy blog",
+      });
+      assert.equal(firecrawlCalls, 0, "Must never call Brandfetch Firecrawl on *.github.io user blogs");
+      assert.equal(ghRecord.site_name, "Andrej Karpathy blog");
+
+      const podcastRecord = await enrichPublisherBrand(env, {
+        domain: "podcasts.apple.com",
+        siteName: "Apple Podcasts",
+      });
+      assert.equal(firecrawlCalls, 0, "Must never roll podcasts.apple.com up to generic apple.com");
+      assert.equal(podcastRecord.site_name, "Apple Podcasts");
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 

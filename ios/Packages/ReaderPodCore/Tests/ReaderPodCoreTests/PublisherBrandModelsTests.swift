@@ -321,4 +321,19 @@ struct PublisherBrandModelsTests {
         #expect(xDecision.surfaceStyle == .darkBrand)
         #expect(xDecision.darkBannerHex == "#000000")
     }
+
+    @Test("Canonical brand domain maps WeChat mp.weixin.qq.com -> wechat.com and blocks parent-rollup unsafe subdomains")
+    func canonicalBrandDomainAndRollupGuard() {
+        #expect(EditorialMastheadPolicy.canonicalBrandDomain(for: "mp.weixin.qq.com", sourceType: .wechat) == "wechat.com")
+        #expect(EditorialMastheadPolicy.canonicalBrandDomain(for: "mp.weixin.qq.com") == "wechat.com")
+        #expect(EditorialMastheadPolicy.canonicalBrandDomain(for: "https://mp.weixin.qq.com/s/test123") == "wechat.com")
+        #expect(EditorialMastheadPolicy.canonicalBrandDomain(for: "youtu.be", sourceType: .youtube) == "youtube.com")
+        #expect(EditorialMastheadPolicy.canonicalBrandDomain(for: "mobile.twitter.com", sourceType: .xPost) == "x.com")
+
+        #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "mp.weixin.qq.com", sourceType: .wechat) == false)
+        #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "podcasts.apple.com", sourceType: .podcast) == true)
+        #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "karpathy.github.io", sourceType: .web) == true)
+        #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "astralcodexten.substack.com", sourceType: .web) == true)
+        #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "aeon.co", sourceType: .web) == false)
+    }
 }

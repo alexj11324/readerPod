@@ -127,9 +127,21 @@ public enum EditorialBrandMetadataCache {
         }
         guard let url = cacheFileURL,
               let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+              var decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
             state = [:]
             return [:]
+        }
+        // Self-heal any legacy cache entries saved under subdomain aliases before canonicalization
+        // (e.g. `mp.weixin.qq.com` previously rolled up to `qq.com` Tencent QQ by Brandfetch).
+        let legacyPoisonedKeys = decoded.keys.filter { key in
+            EditorialMastheadPolicy.canonicalBrandDomain(for: key) != key
+                || EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: key)
+        }
+        if !legacyPoisonedKeys.isEmpty {
+            for key in legacyPoisonedKeys {
+                decoded.removeValue(forKey: key)
+            }
+            persistAsync(decoded)
         }
         state = decoded
         return decoded
@@ -262,8 +274,12 @@ public enum EditorialBrandMetadataCache {
         logoLightSVGURL rawLogoLightSVGURL: String? = nil,
         iconURL rawIconURL: String? = nil
     ) {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty, domain.contains(".") else { return }
+        if EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain)
+            && isAuthoritativeCloudColorSource(rawBrandColorSource) {
+            return
+        }
 
         let cleanSiteName = normalizedSiteName(rawSiteName, domain: domain)
         let cleanHex = normalizedChromaticHex(rawBrandColorHex)
@@ -380,7 +396,7 @@ public enum EditorialBrandMetadataCache {
     }
 
     public nonisolated static func siteName(for rawDomain: String) -> String? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         return lock.withLock { state in
             loadLocked(&state)[domain]?.siteName
@@ -388,7 +404,7 @@ public enum EditorialBrandMetadataCache {
     }
 
     public nonisolated static func themeColorHex(for rawDomain: String) -> String? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         return lock.withLock { state in
             loadLocked(&state)[domain]?.themeColorHex
@@ -396,7 +412,7 @@ public enum EditorialBrandMetadataCache {
     }
 
     public nonisolated static func darkSurfaceColorHex(for rawDomain: String) -> String? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         return lock.withLock { state in
             loadLocked(&state)[domain]?.darkSurfaceColorHex
@@ -405,7 +421,7 @@ public enum EditorialBrandMetadataCache {
 
     /// Permanent Cloudflare R2 raster wordmark URL (`logo_light_url`) safe for `UIImage` rendering.
     public nonisolated static func logoLightURL(for rawDomain: String) -> URL? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         let raw = lock.withLock { state in
             loadLocked(&state)[domain]?.logoLightURL
@@ -415,7 +431,7 @@ public enum EditorialBrandMetadataCache {
 
     /// Permanent Cloudflare R2 dark-variant raster wordmark URL (`logo_dark_url`).
     public nonisolated static func logoDarkURL(for rawDomain: String) -> URL? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         let raw = lock.withLock { state in
             loadLocked(&state)[domain]?.logoDarkURL
@@ -425,7 +441,7 @@ public enum EditorialBrandMetadataCache {
 
     /// Permanent Cloudflare R2 lossless vector wordmark URL metadata (`logo_light_svg_url`).
     public nonisolated static func logoLightSVGURL(for rawDomain: String) -> URL? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         let raw = lock.withLock { state in
             loadLocked(&state)[domain]?.logoLightSVGURL
@@ -436,7 +452,7 @@ public enum EditorialBrandMetadataCache {
 
     /// Permanent Cloudflare R2 raster square icon URL (`icon_url`) safe for `UIImage` rendering.
     public nonisolated static func iconURL(for rawDomain: String) -> URL? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         let raw = lock.withLock { state in
             loadLocked(&state)[domain]?.iconURL
@@ -445,7 +461,7 @@ public enum EditorialBrandMetadataCache {
     }
 
     public nonisolated static func brandColorSource(for rawDomain: String) -> String? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         return lock.withLock { state in
             loadLocked(&state)[domain]?.brandColorSource
@@ -457,7 +473,7 @@ public enum EditorialBrandMetadataCache {
     /// Single-article `first_party_html` hints alone do NOT mark a domain permanent so cloud logos
     /// and canonical domain colors are always fetched once.
     public nonisolated static func hasPermanentBrandMetadata(for rawDomain: String) -> Bool {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return false }
         return lock.withLock { state in
             guard let entry = loadLocked(&state)[domain] else { return false }
@@ -517,8 +533,12 @@ public actor PublisherBrandRegistryClient {
         siteNameHint: String? = nil,
         forceRefresh: Bool = false
     ) async -> PublisherBrandProfile? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
-        guard !domain.isEmpty, domain.contains(".") else { return nil }
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
+        guard !domain.isEmpty,
+              domain.contains("."),
+              !EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain) else {
+            return nil
+        }
 
         if !forceRefresh, let cached = sessionCache[domain] {
             switch cached {
@@ -670,8 +690,12 @@ public enum PublisherWordmarkService {
     }
 
     private nonisolated static func cleanLookupDomain(from rawDomain: String) -> String? {
-        let normalized = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
-        guard !normalized.isEmpty, normalized.contains(".") else { return nil }
+        let normalized = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
+        guard !normalized.isEmpty,
+              normalized.contains("."),
+              !EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: normalized) else {
+            return nil
+        }
         return normalized
     }
 
