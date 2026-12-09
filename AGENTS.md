@@ -140,7 +140,7 @@ Run every command applicable to the domains you touched (all non-interactive) an
 # Enterprise CI workflow, Ruleset & Mergify governance guard
 bash scripts/ci-governance-guard.sh
 
-# iOS static architecture, Swift AST, HIG, Native-First & Anti-AI-Slop guard (68 rules)
+# iOS static architecture, Swift AST, HIG, Native-First & Anti-AI-Slop guard (69 rules)
 bash scripts/ios-architecture-guard.sh
 
 # Supply-chain, lockfile, copyleft license, xcconfig & PrivacyInfo guard

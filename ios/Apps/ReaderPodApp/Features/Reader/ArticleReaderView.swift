@@ -273,7 +273,7 @@ public struct ArticleReaderView: View {
                 let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isDirectPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: currentItem)
                 let heroBannerURL: URL? = (isAwaitingExtraction || isDirectPaywallHandoff || heroVideo != nil) ? nil : ArticleEditorialMetadata.heroBannerURL(for: currentItem)
                 let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
-                let showBrandMasthead = !isAwaitingExtraction && !isDirectPaywallHandoff && !mastheadTitle.isEmpty
+                let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
                 let annotationsByLocator = Dictionary(grouping: store.annotations(for: currentItem.id), by: \.locatorID)
                 ScrollView {
                     VStack(spacing: 0) {
@@ -678,31 +678,24 @@ public struct ArticleReaderView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("readerpod.audio.highlightActivePassage"))) { handleHeadphoneHighlightNotification($0) }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        activeSheet = .folio(selectedBlock: nil, selectedQuote: nil, initialPrompt: nil)
-                    } label: {
-                        Text("Ask")
-                            .font(.subheadline.weight(.semibold))
+                if canRunProseFeature {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            activeSheet = .folio(selectedBlock: nil, selectedQuote: nil, initialPrompt: nil)
+                        } label: {
+                            Text("Ask").font(.subheadline.weight(.semibold))
+                        }
+                        .accessibilityLabel("Ask Folio about this article")
+                        .accessibilityIdentifier("reader.toolbar.folio")
                     }
-                    .accessibilityLabel("Ask Folio about this article")
-                    .accessibilityIdentifier("reader.toolbar.folio")
+                    if #available(iOS 26.0, *) { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
                 }
-
-                if #available(iOS 26.0, *) {
-                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                }
-
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
+                    if canRunProseFeature, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
                         readerTranslateButton
                     }
-
-                    if !isBookmarked {
-                        readerBookmarkButton
-                    }
-
-                    readerPlayButton
+                    if !isBookmarked { readerBookmarkButton }
+                    if canRunProseFeature { readerPlayButton }
                     readerMoreMenuButton
                 }
             }

@@ -12,6 +12,20 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         }
     }
 
+    override func tearDownWithError() throws {
+        MainActor.assumeIsolated {
+            if let runningApp = app, runningApp.state != .notRunning {
+                XCUIDevice.shared.press(.home)
+                runningApp.terminate()
+                let notRunning = NSPredicate(format: "state == %d", XCUIApplication.State.notRunning.rawValue)
+                let expectation = XCTNSPredicateExpectation(predicate: notRunning, object: runningApp)
+                _ = XCTWaiter.wait(for: [expectation], timeout: 5)
+            }
+            app = nil
+        }
+        try super.tearDownWithError()
+    }
+
     @MainActor
     private func waitForForeground(timeout: TimeInterval = 8) {
         let predicate = NSPredicate(format: "state == %d", XCUIApplication.State.runningForeground.rawValue)

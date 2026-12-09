@@ -14,6 +14,20 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         }
     }
 
+    override func tearDownWithError() throws {
+        MainActor.assumeIsolated {
+            if let runningApp = app, runningApp.state != .notRunning {
+                XCUIDevice.shared.press(.home)
+                runningApp.terminate()
+                let notRunning = NSPredicate(format: "state == %d", XCUIApplication.State.notRunning.rawValue)
+                let expectation = XCTNSPredicateExpectation(predicate: notRunning, object: runningApp)
+                _ = XCTWaiter.wait(for: [expectation], timeout: 5)
+            }
+            app = nil
+        }
+        try super.tearDownWithError()
+    }
+
     @MainActor
     private func snap(_ name: String) {
         let screenshot = XCUIScreen.main.screenshot()

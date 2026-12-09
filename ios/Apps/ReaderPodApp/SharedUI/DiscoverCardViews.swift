@@ -231,7 +231,7 @@ public struct DiscoverEditorialCardView: View {
         let host = AuthorIdentityMatcher.normalizedDomain(from: card.sourceDomain)
 
         if AuthorIdentityMatcher.isXHost(host) {
-            return ("sparkles", "Trending on X", .indigo)
+            return ("flame", "Trending on X", .indigo)
         }
         if host == "podcasts.apple.com" || host == "open.spotify.com" {
             return ("headphones", "Podcast Episode", .purple)

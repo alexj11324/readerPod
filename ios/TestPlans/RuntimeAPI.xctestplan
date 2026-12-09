@@ -18,10 +18,6 @@
       {
         "key" : "MTC_CRASH_ON_REPORT",
         "value" : "1"
-      },
-      {
-        "key" : "OS_ACTIVITY_DT_MODE",
-        "value" : "YES"
       }
     ],
     "mainThreadCheckerDetectionPolicy" : {

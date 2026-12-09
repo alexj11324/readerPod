@@ -36,19 +36,19 @@ When adding or rewriting text layout, annotations, selection, search, navigation
 - Extend `scripts/verify-apple-gates.sh` with `--require-clean-runtime-log` (fail-closed scanning for Main Thread Checker, Thread Performance Checker, ASan, TSan, UBSan, Zombies, `EXC_BAD_ACCESS`, and `SIGABRT`) and 14 isolated negative self-tests, enforced in both `.github/workflows/ios-ci.yml` and `.github/workflows/ios-diagnostics-nightly.yml`.
 - Preserve honest status reporting (`PASS`, `FAIL`, `BLOCKED` on Linux/no-device, `NOT_APPLICABLE` for post-MVP macOS App UI).
 
-### 3. Unified 68-Rule iOS Static/AST Guard & Dead Legacy Removal (`#31`)
+### 3. Unified 69-Rule iOS Static/AST Guard & Dead Legacy Removal (`#31`)
 
-- Extend the single existing `scripts/ios-architecture-guard.sh` (zero parallel lint system) from 65 to 68 rules and maintain 100% registry parity in `docs/governance/code-architecture-rule-registry.json`:
+- Extend the single existing `scripts/ios-architecture-guard.sh` (zero parallel lint system) from 66 to 69 rules (preserving PR `#57`'s Rule 66 `NO_SPARKLES_AI_SLOP`) and maintain 100% registry parity in `docs/governance/code-architecture-rule-registry.json`:
   - **Rule 60 (Expanded)**: Rejects synchronous `Data`/`NSData`/`String(contentsOf:)`, `.resourceValues(forKeys:)`, `FileManager.default.{contents,contentsOfDirectory,attributesOfItem,fileExists}`, and `DispatchSemaphore.wait` inside SwiftUI `View.body`, `@ViewBuilder`, `View.init`, and scroll callbacks (`onScrollGeometryChange`, `onScrollTargetVisibilityChange`, `onGeometryChange`, `onChanged`, `scrollViewDidScroll`).
-  - **Rule 66 (`NATIVE_FIRST_NO_DUPLICATE_PARSER`)**: Rejects new hand-rolled ZIP/EPUB archive parsers, duplicate Swift RSS/Atom XML feed parsers (while permitting Apple native `Foundation.XMLParser` for non-feed EPUB OPF/XHTML under `#50`), hand-rolled MIME parsers, and duplicate regex HTML-to-Markdown converters, with expiry-enforced temporary debt ONLY for tracked legacy files (`FileImportParsers.swift` `#50`, `RSSFeedFetcher.swift` `#49`, `LiveWebArticleExtractor.swift` `#38`, expiring `2027-02-28`).
-  - **Rule 67 (`NO_DIRECT_PAID_OR_AI_BYPASS`)**: Rejects direct iOS calls to paid third-party AI/extraction/media APIs bypassing the Cloudflare Edge Gateway (`LiveServicesManager.apiBaseURL`) and Gate D budget controls.
-  - **Rule 68 (`NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION`)**: Permanently blocks reintroduction of the removed `BorderlessTabBar` stack (`BorderlessTabBar.swift`, `readerPodTabPillGlass`, `readerPodHorizontalGlassLens`, `horizontalGlassLens`).
+  - **Rule 67 (`NATIVE_FIRST_NO_DUPLICATE_PARSER`)**: Rejects new hand-rolled ZIP/EPUB archive parsers, duplicate Swift RSS/Atom XML feed parsers (while permitting Apple native `Foundation.XMLParser` for non-feed EPUB OPF/XHTML under `#50`), hand-rolled MIME parsers, and duplicate regex HTML-to-Markdown converters, with expiry-enforced temporary debt ONLY for tracked legacy files (`FileImportParsers.swift` `#50`, `RSSFeedFetcher.swift` `#49`, `LiveWebArticleExtractor.swift` `#38`, expiring `2027-02-28`).
+  - **Rule 68 (`NO_DIRECT_PAID_OR_AI_BYPASS`)**: Rejects direct iOS calls to paid third-party AI/extraction/media APIs bypassing the Cloudflare Edge Gateway (`LiveServicesManager.apiBaseURL`) and Gate D budget controls.
+  - **Rule 69 (`NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION`)**: Permanently blocks reintroduction of the removed `BorderlessTabBar` stack (`BorderlessTabBar.swift`, `readerPodTabPillGlass`, `readerPodHorizontalGlassLens`, `horizontalGlassLens`).
 - Delete verified-unused `BorderlessTabBar.swift` and its dead companion modifiers/shader (`LiquidGlassModifiers.swift`, `ProceduralDitheringView.swift`, `Dithering.metal`, `project.pbxproj`) and record completion in `docs/governance/native-first-oss-inventory.md`.
 
 ## Verification
 
 - `bash scripts/ci-governance-guard.sh` (8 workflows, 4 required gates, 0 violations)
-- `bash scripts/ios-architecture-guard.sh` (68 rules, 0 violations)
+- `bash scripts/ios-architecture-guard.sh` (69 rules, 0 violations)
 - `bash scripts/supply-chain-and-release-guard.sh` (lockfiles, SPDX copyleft, xcconfig, privacy/entitlements, 0 violations)
 - `node scripts/test-gate-c-guards.mjs` (full positive, negative, debt-expiry, and 100% registry parity suite)
 - `bash scripts/verify-apple-gates.sh --validate-only && bash scripts/verify-apple-gates.sh --self-test` (14 fail-closed negative proofs)

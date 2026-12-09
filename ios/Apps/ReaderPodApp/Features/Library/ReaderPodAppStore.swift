@@ -2023,8 +2023,14 @@ public final class ReaderPodAppStore {
                 )
             }
         }
+        if let extractedOriginalURL = extracted.originalURL {
+            updated.originalURL = extractedOriginalURL.absoluteString
+        }
         if let resolvedCanonicalURL = extracted.canonicalURL,
            resolvedCanonicalURL.absoluteString != updated.canonicalURL {
+            if updated.originalURL == nil {
+                updated.originalURL = updated.canonicalURL
+            }
             updated.canonicalURL = resolvedCanonicalURL.absoluteString
             if let resolvedHost = resolvedCanonicalURL.host?.lowercased() {
                 updated.sourceDomain = resolvedHost.hasPrefix("www.")

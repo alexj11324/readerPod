@@ -147,12 +147,15 @@ jobs:
         working-directory: ios
         run: |
           set -euo pipefail
-          APP_SETTINGS=$(xcodebuild -project ReaderPod.xcodeproj -scheme ReaderPodApp -configuration Debug -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath .spm-cache -showBuildSettings)
-          echo "$APP_SETTINGS" | grep -Eq 'SWIFT_VERSION = 6\.0'
-          echo "$APP_SETTINGS" | grep -Eq 'SWIFT_STRICT_CONCURRENCY = complete'
-          echo "$APP_SETTINGS" | grep -Eq 'SWIFT_TREAT_WARNINGS_AS_ERRORS = YES'
-          EXT_SETTINGS=$(xcodebuild -project ReaderPod.xcodeproj -target ShareExtension -configuration Debug -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath .spm-cache -showBuildSettings)
-          echo "$EXT_SETTINGS" | grep -Eq 'APPLICATION_EXTENSION_API_ONLY = YES'
+          TMP_APP="$(mktemp)"
+          TMP_EXT="$(mktemp)"
+          trap 'rm -f "$TMP_APP" "$TMP_EXT"' EXIT
+          xcodebuild -project ReaderPod.xcodeproj -scheme ReaderPodApp -configuration Debug -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath .spm-cache -showBuildSettings > "$TMP_APP"
+          grep -Fq 'SWIFT_VERSION = 6.0' "$TMP_APP"
+          grep -Fq 'SWIFT_STRICT_CONCURRENCY = complete' "$TMP_APP"
+          grep -Fq 'SWIFT_TREAT_WARNINGS_AS_ERRORS = YES' "$TMP_APP"
+          xcodebuild -project ReaderPod.xcodeproj -target ShareExtension -configuration Debug -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath .spm-cache -showBuildSettings > "$TMP_EXT"
+          grep -Fq 'APPLICATION_EXTENSION_API_ONLY = YES' "$TMP_EXT"
           echo "PASS: Effective Xcode build settings verified (Swift 6 strict concurrency, Werror, ShareExtension API-only)."
       - name: Resolve Available iPhone Simulator
         id: sim
@@ -187,8 +190,11 @@ jobs:
           set -euo pipefail
           rm -rf "../build/Diagnostics-${{ matrix.plan }}.xcresult" "../build/Diagnostics-${{ matrix.plan }}.log"
           mkdir -p ../build
+          TMP_HELP="$(mktemp)"
+          trap 'rm -f "$TMP_HELP"' EXIT
+          xcodebuild -help > "$TMP_HELP" 2>&1 || true
           TPC_ARGS=()
-          if [ "${{ matrix.plan }}" = "RuntimeAPI" ] && xcodebuild -help 2>&1 | grep -q "enableThreadPerformanceChecker"; then
+          if [ "${{ matrix.plan }}" = "RuntimeAPI" ] && grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
           fi
           xcodebuild test \

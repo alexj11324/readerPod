@@ -87,7 +87,7 @@ All 7 Test Plans are committed in canonical Xcode 16/26 JSON (`"version": 1`) an
   4. `iOS Core & Build Gate`
 - **PR Path-Filter & Docs-Only Fast Skip**:
   - `.github/workflows/ios-ci.yml` keeps the Always-Reporting Path-Filter Gate (zero top-level `on.pull_request.paths`). Pure documentation PRs (`**/*.md`, `docs/**/*.md`) still fast-skip macOS runners.
-  - `architecture-guard` (Ubuntu) runs `scripts/ios-architecture-guard.sh` (68 rules), `node scripts/test-gate-c-guards.mjs`, `scripts/verify-apple-gates.sh --validate-only`, and `scripts/verify-apple-gates.sh --self-test` (14 fail-closed proofs) on every iOS/governance PR, directly gating `iOS Core & Build Gate`.
+  - `architecture-guard` (Ubuntu) runs `scripts/ios-architecture-guard.sh` (69 rules), `node scripts/test-gate-c-guards.mjs`, `scripts/verify-apple-gates.sh --validate-only`, and `scripts/verify-apple-gates.sh --self-test` (14 fail-closed proofs) on every iOS/governance PR, directly gating `iOS Core & Build Gate`.
   - `swift-package-tests` (`macos-26`) runs `swift test --sanitize=thread` on `ReaderPodCore`, directly gating `iOS Core & Build Gate`.
 - **Audit of `ios-ui-tests` (`Run RuntimeAPI Unit & Functional UI Tests (iOS Simulator)`)**:
   - Executes full `-testPlan RuntimeAPI` covering BOTH `ReaderPodAppTests` (including `AppleRuntimeAPIDiagnosticFixtureTests` positive controls + `ReaderPodSnapshotTests`) AND deterministic functional/accessibility/layout `ReaderPodUITests` while skipping noisy Simulator `ReaderPodPerformanceUITests` (`skippedTests` in `RuntimeAPI.xctestplan`).

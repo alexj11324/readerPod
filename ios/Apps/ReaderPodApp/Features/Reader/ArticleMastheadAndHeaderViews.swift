@@ -570,7 +570,7 @@ struct ArticleReaderHeaderView: View {
                         if let onTapSummary {
                             Button(action: onTapSummary) {
                                 HStack(spacing: 6) {
-                                    Image(systemName: "sparkles")
+                                    Image(systemName: "text.alignleft")
                                         .font(.footnote.weight(.semibold))
                                     Text("Summary")
                                         .font(.subheadline.weight(.medium))

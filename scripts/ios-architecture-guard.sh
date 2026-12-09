@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (68 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (69 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="${READERPOD_GUARD_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -1770,45 +1770,45 @@ import datetime as _dt
 _guard_date_env = os.environ.get("READERPOD_GUARD_DATE", "").strip()
 _guard_today = _dt.date.fromisoformat(_guard_date_env) if _guard_date_env else _dt.date.today()
 
-# Rule 66: Native First / OSS Second Duplicate Parser Guard (ADR-0031, Issue #31)
+# Rule 67: Native First / OSS Second Duplicate Parser Guard (ADR-0031, Issue #31)
 # Blocks introducing duplicate hand-rolled ZIP/EPUB binary archive parsers, duplicate Swift XML/RSS/Atom
 # feed parsers, hand-rolled MIME parsers, or regex HTML-to-Markdown converters in production Swift targets.
 # Dated temporary debt exceptions exist ONLY for tracked legacy files (fail closed automatically on expiry).
-r66_zip_debt = {
+r67_zip_debt = {
     "ios/Apps/ReaderPodApp/Services/FileImportParsers.swift": ("#50", "@task5-file-import", "2027-02-28"),
 }
-r66_xml_debt = {
+r67_xml_debt = {
     "ios/Apps/ReaderPodApp/Services/RSSFeedFetcher.swift": ("#49", "@task1-reliability", "2027-02-28"),
     "ios/Apps/ReaderPodApp/Services/FileImportParsers.swift": ("#50", "@task5-file-import", "2027-02-28"),
     "ios/Apps/ReaderPodApp/Services/LiveWebArticleExtractor.swift": ("#38", "@task1-reliability", "2027-02-28"),
 }
-r66_zip_re = re.compile(
+r67_zip_re = re.compile(
     r"\b(?:0x04034b50|0x06054b50|0x02014b50|MinimalZIPArchive|ZipArchiveParser|EPUBArchiveReader)\b",
     re.I,
 )
-r66_xml_delegate_re = re.compile(r"\bXMLParserDelegate\b")
-r66_strong_feed_tag_re = re.compile(r'"(?:channel|rss|pubDate|enclosure|content:encoded)"', re.I)
-r66_rss_item_re = re.compile(r'"item"', re.I)
-r66_rss_companion_re = re.compile(r'"(?:pubDate|channel|rss|enclosure|description|guid)"', re.I)
-r66_atom_entry_re = re.compile(r'"entry"', re.I)
-r66_atom_companion_re = re.compile(r'"(?:feed|published|updated|summary)"', re.I)
-r66_regex_feed_re = re.compile(r"<(?:item|entry|channel)\b[^>]*>.*?</(?:item|entry|channel)>", re.I)
-r66_mime_re = re.compile(
+r67_xml_delegate_re = re.compile(r"\bXMLParserDelegate\b")
+r67_strong_feed_tag_re = re.compile(r'"(?:channel|rss|pubDate|enclosure|content:encoded)"', re.I)
+r67_rss_item_re = re.compile(r'"item"', re.I)
+r67_rss_companion_re = re.compile(r'"(?:pubDate|channel|rss|enclosure|guid)"', re.I)
+r67_atom_entry_re = re.compile(r'"entry"', re.I)
+r67_atom_companion_re = re.compile(r'"(?:feed|published|updated|summary)"', re.I)
+r67_regex_feed_re = re.compile(r"<(?:item|entry|channel)\b[^>]*>.*?</(?:item|entry|channel)>", re.I)
+r67_mime_re = re.compile(
     r"\b(?:parseRawMime|parseMimeHeaders|decodeQuotedPrintable|QuotedPrintableDecoder|MultipartMimeParser)\b"
 )
-r66_html_md_re = re.compile(
+r67_html_md_re = re.compile(
     r"\b(?:func\s+(?:htmlToMarkdown|convertHTMLToMarkdown|convertHtmlToMarkdown)|(?:struct|enum|class)\s+HTMLToMarkdown\w*)\b"
 )
 
-# Rule 67: Direct Paid AI / Extraction / Media Host Bypass Guard (ADR-0031, Gate C/D)
-r67_paid_host_re = re.compile(
+# Rule 68: Direct Paid AI / Extraction / Media Host Bypass Guard (ADR-0031, Gate C/D)
+r68_paid_host_re = re.compile(
     r"https?://(?:api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|"
     r"api\.firecrawl\.dev|api\.elevenlabs\.io|api\.deepgram\.com|api\.groq\.com|api\.fish\.audio)\b",
     re.I,
 )
 
-# Rule 68: Dead Legacy Custom Tab Bar Reintroduction Guard (ADR-0031, Issue #31)
-r68_dead_tabbar_re = re.compile(
+# Rule 69: Dead Legacy Custom Tab Bar Reintroduction Guard (ADR-0031, Issue #31)
+r69_dead_tabbar_re = re.compile(
     r"\b(?:struct\s+BorderlessTabBar|readerPodTabPillGlass|readerPodHorizontalGlassLens|horizontalGlassLens)\b"
 )
 
@@ -1818,11 +1818,11 @@ for path in all_prod_swift_files:
     code_lines = _strip_swift_lines(raw_lines)
     comment_stripped = _strip_comments_keep_strings(raw_lines)
 
-    # 66a: Duplicate ZIP/EPUB binary archive parser
+    # 67a: Duplicate ZIP/EPUB binary archive parser
     for idx, code in enumerate(code_lines, 1):
-        m = r66_zip_re.search(code)
+        m = r67_zip_re.search(code)
         if m:
-            debt = r66_zip_debt.get(rel_path)
+            debt = r67_zip_debt.get(rel_path)
             if debt is None:
                 emit(
                     "NATIVE_FIRST_NO_DUPLICATE_PARSER",
@@ -1839,20 +1839,20 @@ for path in all_prod_swift_files:
                 )
             break
 
-    # 66b: Duplicate RSS/Atom feed XML parser (Apple Foundation.XMLParser for EPUB OPF <manifest><item/> / XHTML is allowed)
+    # 67b: Duplicate RSS/Atom feed XML parser (Apple Foundation.XMLParser for EPUB OPF <manifest><item/> / XHTML is allowed)
     xml_hit = None
     cs_blob = "\n".join(comment_stripped)
     has_feed_signals = bool(
-        r66_strong_feed_tag_re.search(cs_blob)
-        or (r66_rss_item_re.search(cs_blob) and r66_rss_companion_re.search(cs_blob))
-        or (r66_atom_entry_re.search(cs_blob) and r66_atom_companion_re.search(cs_blob))
+        r67_strong_feed_tag_re.search(cs_blob)
+        or (r67_rss_item_re.search(cs_blob) and r67_rss_companion_re.search(cs_blob))
+        or (r67_atom_entry_re.search(cs_blob) and r67_atom_companion_re.search(cs_blob))
     )
     for idx, (code, cs) in enumerate(zip(code_lines, comment_stripped), 1):
-        if r66_regex_feed_re.search(cs) or (has_feed_signals and r66_xml_delegate_re.search(code)):
+        if r67_regex_feed_re.search(cs) or (has_feed_signals and r67_xml_delegate_re.search(code)):
             xml_hit = idx
             break
     if xml_hit is not None:
-        debt = r66_xml_debt.get(rel_path)
+        debt = r67_xml_debt.get(rel_path)
         if debt is None:
             emit(
                 "NATIVE_FIRST_NO_DUPLICATE_PARSER",
@@ -1868,9 +1868,9 @@ for path in all_prod_swift_files:
                 f"Temporary RSS/Atom XML parser debt in {rel_path} ({debt[0]}, owner {debt[1]}) EXPIRED on {debt[2]}."
             )
 
-    # 66c & 66d: Hand-rolled MIME email parser or regex HTML-to-Markdown converter (zero debt)
+    # 67c & 67d: Hand-rolled MIME email parser or regex HTML-to-Markdown converter (zero debt)
     for idx, code in enumerate(code_lines, 1):
-        m_mime = r66_mime_re.search(code)
+        m_mime = r67_mime_re.search(code)
         if m_mime:
             emit(
                 "NATIVE_FIRST_NO_DUPLICATE_PARSER",
@@ -1878,7 +1878,7 @@ for path in all_prod_swift_files:
                 idx,
                 f"Native First / OSS Second (ADR-0038): Hand-rolled MIME parser `{m_mime.group(0)}` is forbidden on iOS; Edge postal-mime is SSOT."
             )
-        m_md = r66_html_md_re.search(code)
+        m_md = r67_html_md_re.search(code)
         if m_md:
             emit(
                 "NATIVE_FIRST_NO_DUPLICATE_PARSER",
@@ -1887,9 +1887,9 @@ for path in all_prod_swift_files:
                 f"Native First / OSS Second (ADR-0019 / ADR-0031): Duplicate HTML-to-Markdown converter `{m_md.group(0)}` is forbidden on iOS; Edge defuddle/full is SSOT."
             )
 
-    # 67: Direct paid AI/extraction/media API call bypassing Edge Gateway
+    # 68: Direct paid AI/extraction/media API call bypassing Edge Gateway
     for idx, cs in enumerate(comment_stripped, 1):
-        m_paid = r67_paid_host_re.search(cs)
+        m_paid = r68_paid_host_re.search(cs)
         if m_paid:
             emit(
                 "NO_DIRECT_PAID_OR_AI_BYPASS",
@@ -1898,9 +1898,9 @@ for path in all_prod_swift_files:
                 f"Direct paid third-party AI/extraction/media API call `{m_paid.group(0)}` is forbidden on iOS; route through Cloudflare Edge Gateway (`LiveServicesManager.apiBaseURL`) so quota/cost controls cannot be bypassed."
             )
 
-    # 68: Reintroduction of removed legacy custom tab bar shims
+    # 69: Reintroduction of removed legacy custom tab bar shims
     for idx, code in enumerate(code_lines, 1):
-        m_dead = r68_dead_tabbar_re.search(code)
+        m_dead = r69_dead_tabbar_re.search(code)
         if m_dead:
             emit(
                 "NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION",
@@ -1911,8 +1911,18 @@ for path in all_prod_swift_files:
 PYEOF
 )
 
+# Rule 66: NO_SPARKLES_AI_SLOP — permanently ban the generic four-pointed `sparkles` SF Symbol across iOS app UI.
+while IFS= read -r hit; do
+  [[ -z "$hit" ]] && continue
+  file_path="${hit%%:*}"
+  rest="${hit#*:}"
+  line_num="${rest%%:*}"
+  echo "::error file=${file_path},line=${line_num}::[NO_SPARKLES_AI_SLOP] Do not use the generic 'sparkles' SF Symbol; use domain-specific editorial icons (e.g. text.alignleft, bubble.left, flame)."
+  violations=$((violations + 1))
+done < <(grep -rnE '"sparkles"' "${ALL_IOS_DIRS[@]}" || true)
+
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (68 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (69 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1
