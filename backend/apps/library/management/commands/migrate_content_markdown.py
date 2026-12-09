@@ -207,6 +207,8 @@ def _build_inventory_report(article_id: UUID | None = None) -> dict[str, Any]:
 
     return {
         "mode": "inventory_only",
+        "storage_backend": content_store.backend_mode,
+        "r2_enabled": content_store.is_r2_enabled,
         "articles_total": article_qs.count(),
         "articles_with_r2_content_key": article_qs.exclude(r2_content_key__isnull=True)
         .exclude(r2_content_key="")
@@ -327,6 +329,14 @@ class Command(BaseCommand):
             default=0.0,
             help="Optional max items/sec rate limit (0 = unlimited).",
         )
+        parser.add_argument(
+            "--allow-local-r2",
+            action="store_true",
+            help=(
+                "Explicitly allow --apply against non-SQLite databases without Cloudflare R2 S3 "
+                "credentials (unsafe for production; writes to LOCAL_R2_DIR/memory only)."
+            ),
+        )
 
     def _pace(self, rate_limit_rps: float) -> None:
         if rate_limit_rps > 0:
@@ -375,6 +385,19 @@ class Command(BaseCommand):
                 return
 
             is_apply = bool(options["apply"])
+            if (
+                is_apply
+                and connection.vendor != "sqlite"
+                and not content_store.is_r2_enabled
+                and not options.get("allow_local_r2")
+            ):
+                raise CommandError(
+                    "Refusing --apply on non-SQLite database without Cloudflare R2 S3 credentials "
+                    f"(storage_backend={content_store.backend_mode}). Configure "
+                    "CLOUDFLARE_R2_ENDPOINT, CLOUDFLARE_R2_ACCESS_KEY_ID, and "
+                    "CLOUDFLARE_R2_SECRET_ACCESS_KEY (or pass --allow-local-r2 strictly for "
+                    "non-production testing)."
+                )
             effective_run_id = run_id or f"mdmig-{uuid4().hex[:12]}"
             report = self._run_migrate(
                 run_id=effective_run_id,
@@ -850,6 +873,8 @@ class Command(BaseCommand):
 
         return {
             "mode": "apply" if apply else "dry_run",
+            "storage_backend": content_store.backend_mode,
+            "r2_enabled": content_store.is_r2_enabled,
             "run_id": run_id,
             **counts,
             "failures": failures,

@@ -11,6 +11,7 @@ on:
       - "scripts/extraction-regression-gate.sh"
       - "scripts/ai-eval-gate.mjs"
       - "scripts/contract-check.sh"
+      - "scripts/django-migration-safety-guard.py"
       - ".github/workflows/backend-ci.yml"
 
 permissions:
@@ -40,7 +41,7 @@ jobs:
           fi
           git fetch --no-tags origin "${{ github.base_ref }}" || true
           CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
-          if echo "$CHANGED" | grep -qE '^(backend/|infra/|evals/|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|\.github/workflows/backend-ci\.yml)'; then
+          if echo "$CHANGED" | grep -qE '^(backend/|infra/|evals/|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|scripts/django-migration-safety-guard\.py|\.github/workflows/backend-ci\.yml)'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -142,6 +143,10 @@ jobs:
 
       - name: Ruff lint
         run: ruff check .
+
+      - name: Expand-and-Contract Django migration safety guard
+        working-directory: .
+        run: python scripts/django-migration-safety-guard.py backend
 
       - name: Django system check, migrations & pytest on PostgreSQL 16 (P0-7)
         env:

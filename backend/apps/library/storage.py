@@ -151,6 +151,20 @@ class ContentStore:
             and settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY
         )
 
+    @property
+    def is_r2_enabled(self) -> bool:
+        """True when real Cloudflare R2 S3 credentials are configured (not local/memory fallback)."""
+        return self._r2_enabled()
+
+    @property
+    def backend_mode(self) -> str:
+        """Active storage backend mode: 'r2', 'local_dir', or 'memory'."""
+        if self._r2_enabled():
+            return "r2"
+        if self._local_dir() is not None:
+            return "local_dir"
+        return "memory"
+
     def _client(self) -> Any:
         return boto3.client(
             "s3",

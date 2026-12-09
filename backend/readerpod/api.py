@@ -43,6 +43,59 @@ def health(request):
     return {"status": "ok", "service": "readerpod-backend", "version": "0.7.0"}
 
 
+@api.get("/health/deep", auth=None)
+def deep_health(request):
+    """Deep readiness probe checking PostgreSQL liveness, Django migration parity, and R2 config."""
+    from django.conf import settings as django_settings
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+
+    from apps.library.storage import content_store
+
+    db_ok = False
+    db_vendor = str(getattr(connection, "vendor", "unknown"))
+    db_error = ""
+    pending_migrations: list[str] = []
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+        db_ok = True
+        executor = MigrationExecutor(connection)
+        targets = executor.loader.graph.leaf_nodes()
+        plan = executor.migration_plan(targets)
+        pending_migrations = [f"{migration.app_label}.{migration.name}" for migration, _ in plan]
+    except Exception as exc:
+        db_error = type(exc).__name__
+
+    r2_enabled = content_store.is_r2_enabled
+    storage_backend = content_store.backend_mode
+    degraded_reasons: list[str] = []
+    if not db_ok:
+        degraded_reasons.append(f"db_unreachable:{db_error or 'unknown'}")
+    if db_ok and pending_migrations:
+        degraded_reasons.append("pending_migrations")
+    if db_vendor != "sqlite" and not r2_enabled:
+        degraded_reasons.append("r2_credentials_missing")
+
+    ready = len(degraded_reasons) == 0
+    payload = {
+        "status": "ok" if ready else "degraded",
+        "service": "readerpod-backend",
+        "version": "0.7.0",
+        "db_ok": db_ok,
+        "db_vendor": db_vendor,
+        "pending_migrations_count": len(pending_migrations),
+        "pending_migrations": pending_migrations,
+        "r2_enabled": r2_enabled,
+        "storage_backend": storage_backend,
+        "r2_bucket": django_settings.CLOUDFLARE_R2_BUCKET,
+        "degraded_reasons": degraded_reasons,
+    }
+    return api.create_response(request, payload, status=200 if ready else 503)
+
+
 @api.get("/reader-audio/audio/voices", auth=None, tags=["reader-audio"])
 def list_official_tts_voices(request):
     """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway status."""

@@ -105,6 +105,10 @@ export interface Env
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
   CLOUDFLARE_R2_BUCKET?: string;
+  CLOUDFLARE_R2_ENDPOINT?: string;
+  CLOUDFLARE_R2_ACCESS_KEY_ID?: string;
+  CLOUDFLARE_R2_SECRET_ACCESS_KEY?: string;
+  DJANGO_AUTO_MIGRATE?: string;
   DATABASE_URL?: string;
   POSTHOG_PROJECT_TOKEN?: string;
   POSTHOG_HOST?: string;
@@ -3390,10 +3394,23 @@ export class DjangoBackendContainer extends Container<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const workerSharedSecret = getConfiguredWorkerSecret(env);
+    const r2Endpoint =
+      (env.CLOUDFLARE_R2_ENDPOINT || "").trim() ||
+      ((env.CF_ACCOUNT_ID || "").trim()
+        ? `https://${(env.CF_ACCOUNT_ID || "").trim()}.r2.cloudflarestorage.com`
+        : "");
     this.envVars = {
       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
+      ...(r2Endpoint ? { CLOUDFLARE_R2_ENDPOINT: r2Endpoint } : {}),
+      ...(env.CLOUDFLARE_R2_ACCESS_KEY_ID
+        ? { CLOUDFLARE_R2_ACCESS_KEY_ID: env.CLOUDFLARE_R2_ACCESS_KEY_ID }
+        : {}),
+      ...(env.CLOUDFLARE_R2_SECRET_ACCESS_KEY
+        ? { CLOUDFLARE_R2_SECRET_ACCESS_KEY: env.CLOUDFLARE_R2_SECRET_ACCESS_KEY }
+        : {}),
+      ...(env.DJANGO_AUTO_MIGRATE ? { DJANGO_AUTO_MIGRATE: env.DJANGO_AUTO_MIGRATE } : {}),
       ...(workerSharedSecret
         ? {
             WORKER_SHARED_SECRET: workerSharedSecret,
