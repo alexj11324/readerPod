@@ -92,9 +92,6 @@ public final class RemoteImageCache: @unchecked Sendable {
         if let mem = memoryImage(for: url) {
             return mem
         }
-        if url.host?.lowercased() == "cdn.brandfetch.io" {
-            return nil
-        }
         let key = cacheKey(for: url)
         let fileURL = diskDirectory.appendingPathComponent(key)
         guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
@@ -142,11 +139,9 @@ public final class RemoteImageCache: @unchecked Sendable {
 
     private func loadFromDiskOrNetwork(url: URL, key: String) async -> UIImage? {
         let lowerHost = url.host?.lowercased() ?? ""
-        let isBrandfetchLogoCDN = lowerHost == "cdn.brandfetch.io"
 
         let fileURL = diskDirectory.appendingPathComponent(key)
-        if !isBrandfetchLogoCDN,
-           let data = try? Data(contentsOf: fileURL),
+        if let data = try? Data(contentsOf: fileURL),
            let image = UIImage(data: data) {
             storeInMemory(image, forKey: key)
             touchDiskFile(at: fileURL)
@@ -167,7 +162,7 @@ public final class RemoteImageCache: @unchecked Sendable {
 
         var request = URLRequest(
             url: fetchURL,
-            cachePolicy: isBrandfetchLogoCDN ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad,
+            cachePolicy: .returnCacheDataElseLoad,
             timeoutInterval: 15
         )
         request.setValue("image/*", forHTTPHeaderField: "Accept")
@@ -184,9 +179,6 @@ public final class RemoteImageCache: @unchecked Sendable {
         }
         if lowerHost.contains("mmbiz.qpic.cn") || lowerHost.contains("qpic.cn") {
             request.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
-        } else if isBrandfetchLogoCDN {
-            // Brandfetch Logo API hotlinking policy requires request origin Referer and no persistent disk storage.
-            request.setValue("https://getreaderpod.app/", forHTTPHeaderField: "Referer")
         }
 
         guard let (data, response) = try? await session.data(for: request),
@@ -196,11 +188,7 @@ public final class RemoteImageCache: @unchecked Sendable {
             return nil
         }
 
-        if isBrandfetchLogoCDN {
-            storeInMemory(image, forKey: key)
-        } else {
-            store(data, image: image, forKey: key)
-        }
+        store(data, image: image, forKey: key)
         return image
     }
 

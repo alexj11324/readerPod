@@ -73,6 +73,14 @@ registerHooks({
         shortCircuit: true,
       };
     }
+    if (url.endsWith(".wasm")) {
+      const filePath = JSON.stringify(fileURLToPath(url));
+      return {
+        format: "module",
+        source: `import fs from "node:fs";\nexport default new WebAssembly.Module(fs.readFileSync(${filePath}));\n`,
+        shortCircuit: true,
+      };
+    }
     if (url.endsWith(".ts")) {
       return {
         format: "module-typescript",

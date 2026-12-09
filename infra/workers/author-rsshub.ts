@@ -67,6 +67,7 @@ export interface ParsedFeedDocument {
   authorName: string | null;
   articles: Layer1Article[];
   distinctAuthors: string[];
+  nextPageUrl?: string | null;
 }
 
 export interface Layer1AuthorDiscoveryInput {
@@ -82,6 +83,8 @@ export interface Layer1AuthorDiscoveryInput {
   handle?: string | null;
   sameAs?: string[];
   maxArticles?: number;
+  /** Optional hook fired as soon as page 1 of a native feed identifies a profileUrl, allowing profile HTML fetch in parallel with RSS pagination. */
+  onProfileUrlDiscovered?: (profileUrl: string) => void;
 }
 
 export interface Layer1AuthorDiscoveryResult {
@@ -99,6 +102,8 @@ export interface Layer1AuthorDiscoveryResult {
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 const FEED_FETCH_TIMEOUT_MS = 4_000;
 const PROFILE_PROBE_TIMEOUT_MS = 2_500;
+const PAGINATION_FETCH_TIMEOUT_MS = 2_000;
+const DEFAULT_MAX_FEED_PAGES = 4;
 const RADAR_FETCH_TIMEOUT_MS = 3_000;
 const CONTAINER_FEED_FETCH_TIMEOUT_MS = 15_000;
 const CONTAINER_RADAR_FETCH_TIMEOUT_MS = 12_000;
@@ -120,8 +125,10 @@ export const COMMON_PERSONAL_FEED_PATHS: readonly string[] = [
 ];
 
 const AUTHOR_PROFILE_FEED_SUFFIXES: readonly string[] = [
+  "/feed/",
   "/rss",
   "/feed",
+  "/rss/",
   "/rss.xml",
   "/atom.xml",
   ".rss",
@@ -131,9 +138,16 @@ const AUTHOR_PROFILE_FEED_SUFFIXES: readonly string[] = [
 const TRACKING_IMAGE_RE =
   /(?:1x1|spacer|pixel|beacon|feedburner|doubleclick|googlesyndication|gravatar\.com\/avatar\/000|\/stat\?|\/track\?)/i;
 
+const FEED_ICON_OR_FAVICON_RE =
+  /(?:favicon|site-icon|apple-touch-icon|mstile|mask-icon|-(?:16|24|32|48)x(?:16|24|32|48)\.[a-z0-9]+(?:\?.*)?$|\.(?:ico|svg)(?:[?#].*)?$)/i;
+
+const NON_IMAGE_MEDIA_EXT_RE =
+  /\.(?:mp3|m4a|ogg|wav|mp4|webm|mov|m3u8|pdf|zip|xml|json|ico|svg)(?:[?#].*)?$/i;
+
+const IMAGE_EXT_RE = /\.(?:jpg|jpeg|png|webp|avif|gif)(?:[?#].*)?$/i;
+
 function decodeHtmlEntities(input: string): string {
   return input
-    .replace(/&amp;/gi, "&")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&lt;/gi, "<")
@@ -153,7 +167,8 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
       const code = Number.parseInt(hex, 16);
       return Number.isFinite(code) ? String.fromCodePoint(code) : "";
-    });
+    })
+    .replace(/&amp;/gi, "&");
 }
 
 function stripCdata(raw: string): string {
@@ -178,7 +193,7 @@ function cleanExcerpt(raw: string | null | undefined, maxLen = 320): string | nu
 function resolveHttpUrl(raw: string | null | undefined, baseUrl?: string): string | null {
   if (!raw) return null;
   const cleaned = decodeHtmlEntities(stripCdata(raw)).trim();
-  if (!cleaned || cleaned.startsWith("data:") || cleaned.startsWith("javascript:")) {
+  if (!cleaned || /^(?:data|javascript|vbscript):/i.test(cleaned)) {
     return null;
   }
   try {
@@ -230,17 +245,56 @@ function extractFirstTagBody(xml: string, tagNames: string[]): string | null {
   return null;
 }
 
+function pickUrlFromSrcset(rawSrcset: string | undefined, baseUrl?: string): string | null {
+  if (!rawSrcset) return null;
+  let bestUrl: string | null = null;
+  let bestWidth = -1;
+  for (const part of rawSrcset.split(",")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const candidate = resolveHttpUrl(tokens[0], baseUrl);
+    if (!candidate || TRACKING_IMAGE_RE.test(candidate) || FEED_ICON_OR_FAVICON_RE.test(candidate)) {
+      continue;
+    }
+    const widthMatch = /^(\d+)w$/i.exec(tokens[1] || "");
+    const width = widthMatch ? Number.parseInt(widthMatch[1], 10) : 0;
+    if (!bestUrl || (width > bestWidth && width <= 1600)) {
+      bestUrl = candidate;
+      bestWidth = width;
+    }
+  }
+  return bestUrl;
+}
+
 function extractFirstImageFromHtmlSnippet(rawHtml: string, baseUrl?: string): string | null {
   const imgRegex = /<img\b[^>]*>/gi;
   let match: RegExpExecArray | null;
   while ((match = imgRegex.exec(rawHtml)) !== null) {
     const attrs = parseAttributes(match[0]);
-    const src = attrs.src || attrs["data-src"] || "";
-    const resolved = resolveHttpUrl(src, baseUrl);
-    if (!resolved || TRACKING_IMAGE_RE.test(resolved)) continue;
+    const rawSrcCandidates = [
+      attrs.src,
+      attrs["data-src"],
+      attrs["data-lazy-src"],
+      attrs["data-original"],
+      attrs["data-image"],
+    ];
+    let resolved: string | null = null;
+    for (const rawSrc of rawSrcCandidates) {
+      const candidate = resolveHttpUrl(rawSrc, baseUrl);
+      if (candidate && !TRACKING_IMAGE_RE.test(candidate) && !FEED_ICON_OR_FAVICON_RE.test(candidate)) {
+        resolved = candidate;
+        break;
+      }
+    }
+    if (!resolved) {
+      resolved =
+        pickUrlFromSrcset(attrs.srcset, baseUrl) ||
+        pickUrlFromSrcset(attrs["data-srcset"], baseUrl);
+    }
+    if (!resolved) continue;
     const width = Number.parseInt(attrs.width || "", 10);
     const height = Number.parseInt(attrs.height || "", 10);
-    if ((Number.isFinite(width) && width <= 16) || (Number.isFinite(height) && height <= 16)) {
+    if ((Number.isFinite(width) && width <= 32) || (Number.isFinite(height) && height <= 32)) {
       continue;
     }
     return resolved;
@@ -248,8 +302,38 @@ function extractFirstImageFromHtmlSnippet(rawHtml: string, baseUrl?: string): st
   return null;
 }
 
-function extractMediaCoverFromXmlBlock(block: string, baseUrl: string): string | null {
-  // 1. <media:content url="..." medium="image|..."> or <media:thumbnail url="...">
+/**
+ * Extracts the best editorial cover image URL from an RSS `<item>` or Atom `<entry>` XML block.
+ * Handles `<media:content>` (both self-closing and paired tags, including nested inside `<media:group>`),
+ * `<media:thumbnail>`, `<itunes:image>`, `<enclosure type="image/...">`, `<link rel="enclosure">`,
+ * and embedded `<img>` tags across `<content:encoded>`, `<content>`, `<description>`, and `<summary>`.
+ */
+export function extractFeedItemCoverImage(block: string, baseUrl: string): string | null {
+  const candidates: Array<{ url: string; priority: number; width: number }> = [];
+  const seenUrls = new Set<string>();
+
+  const pushCandidate = (rawUrl: string, priority: number, rawWidth?: string, rawHeight?: string) => {
+    const resolved = resolveHttpUrl(rawUrl, baseUrl);
+    if (!resolved || TRACKING_IMAGE_RE.test(resolved) || FEED_ICON_OR_FAVICON_RE.test(resolved)) {
+      return;
+    }
+    const width = Number.parseInt(rawWidth || "", 10);
+    const height = Number.parseInt(rawHeight || "", 10);
+    if ((Number.isFinite(width) && width <= 32) || (Number.isFinite(height) && height <= 32)) {
+      return;
+    }
+    const key = resolved.toLowerCase();
+    if (seenUrls.has(key)) return;
+    seenUrls.add(key);
+    candidates.push({
+      url: resolved,
+      priority,
+      width: Number.isFinite(width) ? width : 0,
+    });
+  };
+
+  // 1. <media:content>, <media:thumbnail>, <itunes:image>, <enclosure>
+  // Matches self-closing, paired opening tags, and elements nested inside <media:group>.
   const mediaTagRegex = /<(?:media:content|media:thumbnail|itunes:image|enclosure)\b[^>]*>/gi;
   let m: RegExpExecArray | null;
   while ((m = mediaTagRegex.exec(block)) !== null) {
@@ -258,20 +342,28 @@ function extractMediaCoverFromXmlBlock(block: string, baseUrl: string): string |
     const tagLower = tag.toLowerCase();
     const candidate = attrs.url || attrs.href || "";
     if (!candidate) continue;
+
     if (tagLower.startsWith("<enclosure")) {
       const type = (attrs.type || "").toLowerCase();
-      if (type && !type.startsWith("image/")) continue;
+      if (type ? !type.startsWith("image/") : !IMAGE_EXT_RE.test(candidate)) continue;
+      pushCandidate(candidate, 2, attrs.width, attrs.height);
+      continue;
     }
+
     if (tagLower.startsWith("<media:content")) {
       const medium = (attrs.medium || "").toLowerCase();
       const type = (attrs.type || "").toLowerCase();
+      const explicitlyImage = medium === "image" || type.startsWith("image/");
       if (medium && medium !== "image" && !type.startsWith("image/")) continue;
       if (!medium && type && !type.startsWith("image/")) continue;
+      if (!explicitlyImage && NON_IMAGE_MEDIA_EXT_RE.test(candidate)) continue;
+      pushCandidate(candidate, 3, attrs.width, attrs.height);
+      continue;
     }
-    const resolved = resolveHttpUrl(candidate, baseUrl);
-    if (resolved && !TRACKING_IMAGE_RE.test(resolved)) {
-      return resolved;
-    }
+
+    // <media:thumbnail> or <itunes:image>
+    if (NON_IMAGE_MEDIA_EXT_RE.test(candidate)) continue;
+    pushCandidate(candidate, 1, attrs.width, attrs.height);
   }
 
   // 2. <link rel="enclosure" type="image/..." href="...">
@@ -281,39 +373,62 @@ function extractMediaCoverFromXmlBlock(block: string, baseUrl: string): string |
     const rel = (attrs.rel || "").toLowerCase();
     const type = (attrs.type || "").toLowerCase();
     if (rel === "enclosure" && type.startsWith("image/") && attrs.href) {
-      const resolved = resolveHttpUrl(attrs.href, baseUrl);
-      if (resolved && !TRACKING_IMAGE_RE.test(resolved)) return resolved;
+      pushCandidate(attrs.href, 2, attrs.width, attrs.height);
     }
   }
 
-  // 3. First non-tracking <img> embedded in <content:encoded>, <content>, or <description>
-  const htmlBody = extractFirstTagBody(block, ["content:encoded", "content", "description", "summary"]);
-  if (htmlBody) {
-    return extractFirstImageFromHtmlSnippet(decodeHtmlEntities(htmlBody), baseUrl);
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => {
+      const aSubstantial = a.width === 0 || a.width >= 200 ? 1 : 0;
+      const bSubstantial = b.width === 0 || b.width >= 200 ? 1 : 0;
+      if (aSubstantial !== bSubstantial) return bSubstantial - aSubstantial;
+      if (a.priority !== b.priority) return b.priority - a.priority;
+      return b.width - a.width;
+    });
+    return candidates[0].url;
+  }
+
+  // 3. First non-tracking <img> embedded in <content:encoded>, <content>, <description>, or <summary>
+  for (const tagName of ["content:encoded", "content", "description", "summary"]) {
+    const htmlBody = extractFirstTagBody(block, [tagName]);
+    if (!htmlBody) continue;
+    const imgUrl = extractFirstImageFromHtmlSnippet(decodeHtmlEntities(htmlBody), baseUrl);
+    if (imgUrl) return imgUrl;
   }
   return null;
 }
 
 function extractFeedChannelAvatar(channelHeaderXml: string, baseUrl: string): string | null {
   // Prefer <itunes:image href="...">, then <image><url>, then <logo>, then <icon>
+  // Reject tiny <=48px site favicons (e.g., WordPress default 32x32 cropped site icons).
   const itunesMatch = /<itunes:image\b[^>]*>/i.exec(channelHeaderXml);
   if (itunesMatch) {
     const attrs = parseAttributes(itunesMatch[0]);
     const url = resolveHttpUrl(attrs.href || attrs.url, baseUrl);
-    if (url && !TRACKING_IMAGE_RE.test(url)) return url;
+    if (url && !TRACKING_IMAGE_RE.test(url) && !FEED_ICON_OR_FAVICON_RE.test(url)) return url;
   }
 
   const imageBlock = /<image\b[^>]*>([\s\S]*?)<\/image>/i.exec(channelHeaderXml);
   if (imageBlock?.[1]) {
-    const urlBody = extractFirstTagBody(imageBlock[1], ["url"]);
-    const resolved = resolveHttpUrl(urlBody, baseUrl);
-    if (resolved && !TRACKING_IMAGE_RE.test(resolved)) return resolved;
+    const w = Number.parseInt(extractFirstTagBody(imageBlock[1], ["width"]) || "", 10);
+    const h = Number.parseInt(extractFirstTagBody(imageBlock[1], ["height"]) || "", 10);
+    const isTinySiteIcon =
+      (Number.isFinite(w) && w > 0 && w <= 48) || (Number.isFinite(h) && h > 0 && h <= 48);
+    if (!isTinySiteIcon) {
+      const urlBody = extractFirstTagBody(imageBlock[1], ["url"]);
+      const resolved = resolveHttpUrl(urlBody, baseUrl);
+      if (resolved && !TRACKING_IMAGE_RE.test(resolved) && !FEED_ICON_OR_FAVICON_RE.test(resolved)) {
+        return resolved;
+      }
+    }
   }
 
   const logoOrIcon = extractFirstTagBody(channelHeaderXml, ["logo", "icon"]);
   if (logoOrIcon) {
     const resolved = resolveHttpUrl(logoOrIcon, baseUrl);
-    if (resolved && !TRACKING_IMAGE_RE.test(resolved)) return resolved;
+    if (resolved && !TRACKING_IMAGE_RE.test(resolved) && !FEED_ICON_OR_FAVICON_RE.test(resolved)) {
+      return resolved;
+    }
   }
 
   return null;
@@ -334,13 +449,22 @@ function normalizeAuthorLabel(raw: string | null | undefined): string | null {
   return cleaned;
 }
 
-export function isAuthorScopedFeedUrl(feedUrl: string, authorName?: string | null): boolean {
-  const lower = feedUrl.toLowerCase();
-  const slug = (authorName || "")
+export function buildAuthorSlug(authorName?: string | null): string | null {
+  if (!authorName) return null;
+  const slug = authorName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/['\u2019]/g, "")
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
+  return slug.length >= 4 ? slug : null;
+}
+
+export function isAuthorScopedFeedUrl(feedUrl: string, authorName?: string | null): boolean {
+  const lower = feedUrl.toLowerCase();
+  const slug = buildAuthorSlug(authorName) || "";
   return (
     lower.includes("/profile/") ||
     lower.includes("/profiles/") ||
@@ -364,6 +488,115 @@ export function isAuthorScopedFeedUrl(feedUrl: string, authorName?: string | nul
 }
 
 /**
+ * Generates standard CMS author feed candidates for a publication domain + author name
+ * (WordPress `/authors/<slug>/feed/` & `/author/<slug>/feed/`, Ghost `/author/<slug>/rss/`,
+ * editorial `/profile/<slug>/rss`). Purely convention-based — ZERO hardcoded publisher domains.
+ */
+export function buildStandardCmsAuthorFeedCandidates(
+  domain: string,
+  authorName?: string | null
+): string[] {
+  const cleanDomain = domain.trim().toLowerCase().replace(/^www\./, "").replace(/\/+$/, "");
+  if (!cleanDomain || cleanDomain === "x.com" || cleanDomain === "twitter.com") return [];
+  const slug = buildAuthorSlug(authorName);
+  // Require a multi-word human slug (contains "-") to avoid probing generic single-word paths.
+  if (!slug || !slug.includes("-")) return [];
+
+  const urls: string[] = [
+    `https://${cleanDomain}/authors/${slug}/feed/`,
+    `https://${cleanDomain}/author/${slug}/feed/`,
+  ];
+
+  // Probe www.<domain> in parallel for standard 2-3 label publication domains in case apex doesn't redirect cleanly.
+  if (cleanDomain.split(".").length <= 3) {
+    urls.push(
+      `https://www.${cleanDomain}/authors/${slug}/feed/`,
+      `https://www.${cleanDomain}/author/${slug}/feed/`
+    );
+  }
+
+  urls.push(
+    `https://${cleanDomain}/author/${slug}/rss/`,
+    `https://${cleanDomain}/profile/${slug}/rss`
+  );
+
+  return Array.from(new Set(urls));
+}
+
+/**
+ * Derives the parent author profile HTML URL from an author-scoped feed URL
+ * (e.g., `https://www.example.org/authors/jane-doe/feed/` -> `https://www.example.org/authors/jane-doe/`).
+ */
+export function deriveProfileUrlFromAuthorFeedUrl(feedUrl: string): string | null {
+  try {
+    const parsed = new URL(feedUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    parsed.search = "";
+    parsed.hash = "";
+    let pathname = parsed.pathname;
+    if (/\/(?:feed|rss|rss\.xml|atom\.xml|feed\.xml|index\.xml)\/?$/i.test(pathname)) {
+      pathname = pathname.replace(/\/(?:feed|rss|rss\.xml|atom\.xml|feed\.xml|index\.xml)\/?$/i, "/");
+    } else if (/\.(?:rss|xml)$/i.test(pathname)) {
+      pathname = pathname.replace(/\.(?:rss|xml)$/i, "");
+    } else {
+      return null;
+    }
+    if (!pathname || pathname === "/") return null;
+    parsed.pathname = pathname;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function authorNameTokens(rawName: string): string[] {
+  return rawName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff\s]+/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+}
+
+function authorNamesMatchForFeed(targetAuthor: string, candidateAuthor: string): boolean {
+  const normTarget = targetAuthor.trim().toLowerCase();
+  const normCandidate = candidateAuthor.trim().toLowerCase();
+  if (!normTarget || !normCandidate) return false;
+  if (normTarget === normCandidate || normCandidate.includes(normTarget) || normTarget.includes(normCandidate)) {
+    return true;
+  }
+  const targetTokens = authorNameTokens(targetAuthor);
+  const candidateTokens = new Set(authorNameTokens(candidateAuthor));
+  if (targetTokens.length === 0 || candidateTokens.size === 0) return false;
+  // Match if all target tokens appear OR at least surname (last token) + one other token match.
+  if (targetTokens.every((t) => candidateTokens.has(t))) return true;
+  const surname = targetTokens[targetTokens.length - 1];
+  return surname.length >= 4 && candidateTokens.has(surname);
+}
+
+/**
+ * Verifies a parsed feed actually belongs to the requested author on a multi-author publication
+ * (guards against misconfigured CMSes serving a site-wide feed on an unknown author slug).
+ */
+export function isFeedAuthoredByTarget(
+  parsed: ParsedFeedDocument,
+  authorName?: string | null
+): boolean {
+  if (parsed.articles.length === 0) return false;
+  const target = (authorName || "").trim();
+  if (!target) return true;
+
+  const attributed = parsed.articles.filter((a) => Boolean(a.author_name && a.author_name.trim()));
+  if (attributed.length >= 2) {
+    const matchCount = attributed.filter((a) => authorNamesMatchForFeed(target, a.author_name!)).length;
+    if (matchCount === 0) return false;
+    if (parsed.distinctAuthors.length >= 3 && matchCount * 2 < attributed.length) return false;
+  }
+  return true;
+}
+
+/**
  * Parses RSS 2.0, Atom 1.0, or JSON Feed 1.0/1.1 cleanly and returns author avatar,
  * bio, distinct authors, and up to `maxArticles` (default 30) normalized articles.
  */
@@ -379,10 +612,7 @@ export function parseFeedDocument(
   const limit = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, maxArticles));
 
   // 1. JSON Feed 1.0 / 1.1
-  if (
-    trimmed.startsWith("{") &&
-    (contentType.toLowerCase().includes("json") || trimmed.includes("jsonfeed.org"))
-  ) {
+  if (trimmed.startsWith("{")) {
     try {
       const data = JSON.parse(trimmed) as {
         version?: string;
@@ -390,6 +620,7 @@ export function parseFeedDocument(
         description?: string;
         icon?: string;
         favicon?: string;
+        next_url?: string;
         author?: { name?: string; avatar?: string };
         authors?: Array<{ name?: string; avatar?: string }>;
         items?: Array<{
@@ -408,6 +639,18 @@ export function parseFeedDocument(
           authors?: Array<{ name?: string; avatar?: string }>;
         }>;
       };
+      const isJsonFeedVersion = (() => {
+        if (typeof data.version !== "string") return false;
+        try {
+          const parsedVer = new URL(data.version);
+          return parsedVer.hostname.toLowerCase() === "jsonfeed.org";
+        } catch {
+          return false;
+        }
+      })();
+      if (!contentType.toLowerCase().includes("json") && !isJsonFeedVersion) {
+        return null;
+      }
       if (!Array.isArray(data.items)) return null;
       const feedTitle = data.title ? stripTagsAndClean(data.title) : null;
       const bio = cleanExcerpt(data.description, 450);
@@ -417,6 +660,7 @@ export function parseFeedDocument(
         resolveHttpUrl(feedAuthorObj?.avatar, feedUrl) ||
         resolveHttpUrl(data.icon, feedUrl) ||
         null;
+      const nextPageUrl = resolveHttpUrl(data.next_url, feedUrl);
 
       const articles: Layer1Article[] = [];
       const seenUrls = new Set<string>();
@@ -458,6 +702,7 @@ export function parseFeedDocument(
         authorName: feedAuthorName,
         articles,
         distinctAuthors: Array.from(distinctAuthorSet),
+        nextPageUrl,
       };
     } catch {
       return null;
@@ -487,6 +732,20 @@ export function parseFeedDocument(
     const feedAuthorName = normalizeAuthorLabel(
       extractFirstTagBody(feedAuthorBlock, ["name"]) || feedAuthorBlock
     );
+
+    let atomNextPageUrl: string | null = null;
+    const headerLinkRegex = /<link\b[^>]*>/gi;
+    let headerLinkMatch: RegExpExecArray | null;
+    while ((headerLinkMatch = headerLinkRegex.exec(headerXml)) !== null) {
+      const attrs = parseAttributes(headerLinkMatch[0]);
+      if ((attrs.rel || "").toLowerCase() === "next" && attrs.href) {
+        const resolvedNext = resolveHttpUrl(attrs.href, feedUrl);
+        if (resolvedNext) {
+          atomNextPageUrl = resolvedNext;
+          break;
+        }
+      }
+    }
 
     const articles: Layer1Article[] = [];
     const seenUrls = new Set<string>();
@@ -535,7 +794,7 @@ export function parseFeedDocument(
         extractFirstTagBody(block, ["published", "updated", "dc:date"])
       );
       const summary = cleanExcerpt(extractFirstTagBody(block, ["summary", "content"]));
-      const cover = extractMediaCoverFromXmlBlock(block, articleUrl);
+      const cover = extractFeedItemCoverImage(block, articleUrl);
 
       articles.push({
         title,
@@ -557,6 +816,7 @@ export function parseFeedDocument(
       authorName: feedAuthorName,
       articles,
       distinctAuthors: Array.from(distinctAuthorSet),
+      nextPageUrl: atomNextPageUrl,
     };
   }
 
@@ -611,7 +871,7 @@ export function parseFeedDocument(
     const summary = cleanExcerpt(
       extractFirstTagBody(block, ["description", "content:encoded", "summary"])
     );
-    const cover = extractMediaCoverFromXmlBlock(block, articleUrl);
+    const cover = extractFeedItemCoverImage(block, articleUrl);
 
     articles.push({
       title,
@@ -1096,11 +1356,14 @@ async function fetchAndParseRssHubContainerFeed(
 
 export async function fetchAndParseFeed(
   feedUrl: string,
-  options: { timeoutMs?: number; maxArticles?: number } = {}
+  options: { timeoutMs?: number; maxArticles?: number; signal?: AbortSignal } = {}
 ): Promise<ParsedFeedDocument | null> {
+  if (options.signal?.aborted) return null;
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? FEED_FETCH_TIMEOUT_MS;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
   try {
     const resp = await fetch(feedUrl, {
       method: "GET",
@@ -1123,13 +1386,187 @@ export async function fetchAndParseFeed(
     return null;
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+async function raceFirstValidFeed(
+  urls: string[],
+  options: { timeoutMs: number; maxArticles: number },
+  validate: (doc: ParsedFeedDocument) => boolean
+): Promise<ParsedFeedDocument | null> {
+  if (urls.length === 0) return null;
+  const controllers = urls.map(() => new AbortController());
+  return new Promise((resolve) => {
+    let settled = 0;
+    let resolved = false;
+    const finish = (winner: ParsedFeedDocument | null) => {
+      if (resolved) return;
+      resolved = true;
+      for (const c of controllers) {
+        try {
+          c.abort();
+        } catch {
+          // Ignore abort errors
+        }
+      }
+      resolve(winner);
+    };
+    urls.forEach((url, idx) => {
+      fetchAndParseFeed(url, {
+        timeoutMs: options.timeoutMs,
+        maxArticles: options.maxArticles,
+        signal: controllers[idx].signal,
+      })
+        .then((doc) => {
+          if (!resolved && doc && validate(doc)) {
+            finish(doc);
+            return;
+          }
+          settled += 1;
+          if (settled === urls.length) finish(null);
+        })
+        .catch(() => {
+          settled += 1;
+          if (settled === urls.length) finish(null);
+        });
+    });
+  });
+}
+
+export function buildPaginatedFeedUrl(baseFeedUrl: string, pageNumber: number): string | null {
+  if (!Number.isInteger(pageNumber) || pageNumber < 2) return null;
+  try {
+    const parsed = new URL(baseFeedUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.searchParams.has("paged") || parsed.searchParams.has("page")) return null;
+    parsed.searchParams.set("paged", String(pageNumber));
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function paginateParsedFeed(
+  firstPage: ParsedFeedDocument,
+  options: {
+    maxArticles?: number;
+    maxPages?: number;
+    paginationTimeoutMs?: number;
+  } = {}
+): Promise<ParsedFeedDocument> {
+  const maxArticles = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, options.maxArticles ?? LAYER1_MAX_ARTICLES));
+  const maxPages = Math.max(1, Math.min(6, options.maxPages ?? DEFAULT_MAX_FEED_PAGES));
+  const paginationTimeoutMs = options.paginationTimeoutMs ?? PAGINATION_FETCH_TIMEOUT_MS;
+
+  if (
+    maxPages <= 1 ||
+    firstPage.articles.length === 0 ||
+    firstPage.articles.length >= maxArticles
+  ) {
+    return firstPage;
+  }
+
+  const mergedArticles: Layer1Article[] = [...firstPage.articles];
+  const seenArticleUrls = new Set<string>(
+    mergedArticles.map((a) => a.url.trim().toLowerCase().replace(/\/+$/, ""))
+  );
+  const distinctAuthorSet = new Set<string>(firstPage.distinctAuthors);
+  const visitedFeedUrls = new Set<string>([firstPage.feedUrl.trim().toLowerCase()]);
+  let currentNextUrl = firstPage.nextPageUrl || null;
+
+  for (let page = 2; page <= maxPages; page += 1) {
+    if (mergedArticles.length >= maxArticles) break;
+
+    let nextUrl: string | null = null;
+    if (currentNextUrl && !visitedFeedUrls.has(currentNextUrl.trim().toLowerCase())) {
+      nextUrl = currentNextUrl;
+    } else if (firstPage.format !== "json_feed") {
+      nextUrl = buildPaginatedFeedUrl(firstPage.feedUrl, page);
+    }
+    if (!nextUrl) break;
+
+    const nextKey = nextUrl.trim().toLowerCase();
+    if (visitedFeedUrls.has(nextKey)) break;
+    visitedFeedUrls.add(nextKey);
+
+    const remaining = maxArticles - mergedArticles.length;
+    const parsedPage = await fetchAndParseFeed(nextUrl, {
+      timeoutMs: paginationTimeoutMs,
+      maxArticles: Math.max(remaining, firstPage.articles.length),
+    });
+    if (!parsedPage || parsedPage.articles.length === 0) {
+      // Stop immediately on 404 / error / empty page
+      break;
+    }
+
+    let addedCount = 0;
+    for (const author of parsedPage.distinctAuthors) {
+      distinctAuthorSet.add(author);
+    }
+    for (const article of parsedPage.articles) {
+      if (mergedArticles.length >= maxArticles) break;
+      const urlKey = article.url.trim().toLowerCase().replace(/\/+$/, "");
+      if (!urlKey || seenArticleUrls.has(urlKey)) continue;
+      seenArticleUrls.add(urlKey);
+      mergedArticles.push(article);
+      addedCount += 1;
+    }
+
+    currentNextUrl = parsedPage.nextPageUrl || null;
+    if (addedCount === 0) {
+      // Server ignored `?paged=N` and returned duplicate items -> stop immediately
+      break;
+    }
+  }
+
+  return {
+    ...firstPage,
+    articles: mergedArticles.slice(0, maxArticles),
+    distinctAuthors: Array.from(distinctAuthorSet),
+  };
+}
+
+export async function fetchAndParseFeedWithPagination(
+  feedUrl: string,
+  options: {
+    timeoutMs?: number;
+    paginationTimeoutMs?: number;
+    maxArticles?: number;
+    maxPages?: number;
+  } = {}
+): Promise<ParsedFeedDocument | null> {
+  const firstPage = await fetchAndParseFeed(feedUrl, {
+    timeoutMs: options.timeoutMs,
+    maxArticles: options.maxArticles,
+  });
+  if (!firstPage) return null;
+  return paginateParsedFeed(firstPage, {
+    maxArticles: options.maxArticles,
+    maxPages: options.maxPages,
+    paginationTimeoutMs: options.paginationTimeoutMs,
+  });
 }
 
 function buildAuthorProfileFeedCandidates(profileUrl: string): string[] {
   const clean = profileUrl.trim().replace(/[?#].*$/, "").replace(/\/+$/, "");
   if (!clean) return [];
   return AUTHOR_PROFILE_FEED_SUFFIXES.map((suffix) => `${clean}${suffix}`);
+}
+
+function feedUrlMatchesProfilePrefix(feedUrl: string, profileUrl: string): boolean {
+  try {
+    const f = new URL(feedUrl);
+    const p = new URL(profileUrl);
+    const fHost = f.hostname.toLowerCase().replace(/^www\./, "");
+    const pHost = p.hostname.toLowerCase().replace(/^www\./, "");
+    if (fHost !== pHost) return false;
+    const pPath = p.pathname.toLowerCase().replace(/\/+$/, "");
+    const fPath = f.pathname.toLowerCase();
+    return pPath.length > 1 && fPath.startsWith(pPath);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1276,43 +1713,87 @@ export async function discoverAuthorViaLayer1(
   for (const feedCandidate of candidateFeeds) {
     const parsed = await fetchAndParseFeed(feedCandidate, { maxArticles });
     if (parsed) {
+      const resolvedProfileUrl = profileUrl || deriveProfileUrlFromAuthorFeedUrl(parsed.feedUrl);
+      if (resolvedProfileUrl) input.onProfileUrlDiscovered?.(resolvedProfileUrl);
+      const paginated = await paginateParsedFeed(parsed, { maxArticles });
       return {
         layer: "native_rss",
-        feedUrl: parsed.feedUrl,
+        feedUrl: paginated.feedUrl,
         rsshubRoute: null,
-        profileUrl,
-        avatarUrl: parsed.avatarUrl,
-        bio: parsed.bio,
-        authorName: parsed.authorName,
-        articles: parsed.articles.slice(0, maxArticles),
-        distinctAuthors: parsed.distinctAuthors,
+        profileUrl: resolvedProfileUrl,
+        avatarUrl: paginated.avatarUrl,
+        bio: paginated.bio,
+        authorName: paginated.authorName,
+        articles: paginated.articles.slice(0, maxArticles),
+        distinctAuthors: paginated.distinctAuthors,
       };
     }
   }
 
-  // 2d. Signal-driven standard author profile feed probing (<profileUrl>/rss, <profileUrl>/feed, ...)
+  // 2d. Signal-driven standard author profile feed probing (<profileUrl>/feed/, <profileUrl>/rss, ...)
   if (profileUrl) {
     const profileCandidates = buildAuthorProfileFeedCandidates(profileUrl).filter(
       (u) => !seenCandidates.has(u)
     );
     if (profileCandidates.length > 0) {
-      const probed = await Promise.all(
-        profileCandidates.map((u) =>
-          fetchAndParseFeed(u, { timeoutMs: PROFILE_PROBE_TIMEOUT_MS, maxArticles })
-        )
+      const winner = await raceFirstValidFeed(
+        profileCandidates,
+        { timeoutMs: PROFILE_PROBE_TIMEOUT_MS, maxArticles },
+        (p) => {
+          if (input.isPersonalSite) return true;
+          const stillScoped =
+            isAuthorScopedFeedUrl(p.feedUrl, input.authorName) ||
+            feedUrlMatchesProfilePrefix(p.feedUrl, profileUrl!);
+          return stillScoped && isFeedAuthoredByTarget(p, input.authorName);
+        }
       );
-      const winner = probed.find((p): p is ParsedFeedDocument => Boolean(p));
       if (winner) {
+        input.onProfileUrlDiscovered?.(profileUrl);
+        const paginated = await paginateParsedFeed(winner, { maxArticles });
         return {
           layer: "native_rss",
-          feedUrl: winner.feedUrl,
+          feedUrl: paginated.feedUrl,
           rsshubRoute: null,
           profileUrl,
-          avatarUrl: winner.avatarUrl,
-          bio: winner.bio,
-          authorName: winner.authorName,
-          articles: winner.articles.slice(0, maxArticles),
-          distinctAuthors: winner.distinctAuthors,
+          avatarUrl: paginated.avatarUrl,
+          bio: paginated.bio,
+          authorName: paginated.authorName,
+          articles: paginated.articles.slice(0, maxArticles),
+          distinctAuthors: paginated.distinctAuthors,
+        };
+      }
+    }
+  }
+
+  // 2d-bis. Standard CMS author slug feed probing when profileUrl isn't known yet on multi-author sites
+  //         (`/authors/<slug>/feed/`, `/author/<slug>/feed/`, `/author/<slug>/rss/`, `/profile/<slug>/rss`)
+  if (!input.isPersonalSite && !profileUrl && input.authorName) {
+    const cmsSlugCandidates = buildStandardCmsAuthorFeedCandidates(
+      input.domain,
+      input.authorName
+    ).filter((u) => !seenCandidates.has(u));
+    if (cmsSlugCandidates.length > 0) {
+      const winner = await raceFirstValidFeed(
+        cmsSlugCandidates,
+        { timeoutMs: PROFILE_PROBE_TIMEOUT_MS, maxArticles },
+        (p) =>
+          isAuthorScopedFeedUrl(p.feedUrl, input.authorName) &&
+          isFeedAuthoredByTarget(p, input.authorName)
+      );
+      if (winner) {
+        const derivedProfileUrl = deriveProfileUrlFromAuthorFeedUrl(winner.feedUrl);
+        if (derivedProfileUrl) input.onProfileUrlDiscovered?.(derivedProfileUrl);
+        const paginated = await paginateParsedFeed(winner, { maxArticles });
+        return {
+          layer: "native_rss",
+          feedUrl: paginated.feedUrl,
+          rsshubRoute: null,
+          profileUrl: derivedProfileUrl,
+          avatarUrl: paginated.avatarUrl,
+          bio: paginated.bio,
+          authorName: paginated.authorName,
+          articles: paginated.articles.slice(0, maxArticles),
+          distinctAuthors: paginated.distinctAuthors,
         };
       }
     }
@@ -1334,23 +1815,23 @@ export async function discoverAuthorViaLayer1(
       (u) => !seenCandidates.has(u)
     );
     if (rootCandidates.length > 0) {
-      const probed = await Promise.all(
-        rootCandidates.map((u) =>
-          fetchAndParseFeed(u, { timeoutMs: PROFILE_PROBE_TIMEOUT_MS, maxArticles })
-        )
+      const winner = await raceFirstValidFeed(
+        rootCandidates,
+        { timeoutMs: PROFILE_PROBE_TIMEOUT_MS, maxArticles },
+        () => true
       );
-      const winner = probed.find((p): p is ParsedFeedDocument => Boolean(p));
       if (winner) {
+        const paginated = await paginateParsedFeed(winner, { maxArticles });
         return {
           layer: "native_rss",
-          feedUrl: winner.feedUrl,
+          feedUrl: paginated.feedUrl,
           rsshubRoute: null,
           profileUrl,
-          avatarUrl: winner.avatarUrl,
-          bio: winner.bio,
-          authorName: winner.authorName,
-          articles: winner.articles.slice(0, maxArticles),
-          distinctAuthors: winner.distinctAuthors,
+          avatarUrl: paginated.avatarUrl,
+          bio: paginated.bio,
+          authorName: paginated.authorName,
+          articles: paginated.articles.slice(0, maxArticles),
+          distinctAuthors: paginated.distinctAuthors,
         };
       }
     }

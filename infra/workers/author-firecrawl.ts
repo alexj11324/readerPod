@@ -759,7 +759,7 @@ export function shouldTriggerFirecrawlFallback(input: {
 function sanitizeHttpUrl(raw: unknown, baseUrl?: string): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("javascript:")) return null;
+  if (!trimmed || /^(?:data|javascript|vbscript):/i.test(trimmed)) return null;
   try {
     const parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
@@ -831,6 +831,24 @@ function extractDomainFromUrl(rawUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+const TRACKING_OR_ICON_URL_RE =
+  /(?:1x1|spacer|pixel|beacon|feedburner|doubleclick|googlesyndication|gravatar\.com\/avatar\/000|favicon|apple-touch-icon|site-icon|mstile|mask-icon|-(?:16|24|32|48)x(?:16|24|32|48)\.[a-z0-9]+(?:\?.*)?$|\.(?:ico|svg)(?:[?#].*)?$)/i;
+
+const AVATAR_LOGO_URL_RE =
+  /(?:\/(?:logos?|favicons?|icons?|brand-assets?|sprites?)\/|(?:^|\/)(?:[a-z0-9_-]*[-_.])?(?:logo|wordmark|favicon|site-icon|brand-mark|default-avatar|placeholder)(?:[-_.][a-z0-9@]+)*\.[a-z0-9]{2,5}(?:[?#].*)?$)/i;
+
+function sanitizeEditorialImageUrl(
+  raw: unknown,
+  baseUrl?: string,
+  strictAvatar = false
+): string | null {
+  const url = sanitizeHttpUrl(raw, baseUrl);
+  if (!url) return null;
+  if (TRACKING_OR_ICON_URL_RE.test(url)) return null;
+  if (strictAvatar && AVATAR_LOGO_URL_RE.test(url)) return null;
+  return url;
 }
 
 /**
@@ -2021,7 +2039,7 @@ export function parseArchivePageMarkdownAndLinks(input: {
 
   // 4. Metadata fallback for avatarUrl (rejecting site-wide logos/brand SVGs)
   if (!avatarUrl) {
-    const ogImg = sanitizeHttpUrl(metadata.ogImage ?? metadata["og:image"], pageUrl);
+    const ogImg = sanitizeEditorialImageUrl(metadata.ogImage ?? metadata["og:image"], pageUrl, true);
     if (ogImg && !LOGO_OR_ICON_URL_RE.test(ogImg)) {
       avatarUrl = ogImg;
     }
@@ -2102,7 +2120,11 @@ function normalizeFirecrawlArticleList(
       summary,
       source_name: sanitizeText(obj.source_name, 100) || sourceDomain,
       source_domain: sourceDomain,
-      cover_image_url: sanitizeHttpUrl(obj.cover_image_url ?? obj.image ?? obj.imageUrl, url),
+      cover_image_url: sanitizeEditorialImageUrl(
+        obj.cover_image_url ?? obj.image ?? obj.imageUrl,
+        url,
+        false
+      ),
       author_name: sanitizeText(obj.author_name ?? obj.author, 100),
       content_kind: contentKind,
       audio_url: audioUrl,
@@ -2151,8 +2173,8 @@ function parseScrapeDataObject(
     parsedMd?.bio ||
     sanitizeText(metadata.description, 500);
   const avatarUrl =
-    sanitizeHttpUrl(jsonBlock.avatar_url ?? jsonBlock.avatarUrl, resolvedUrl) ||
-    parsedMd?.avatar_url ||
+    sanitizeEditorialImageUrl(jsonBlock.avatar_url ?? jsonBlock.avatarUrl, resolvedUrl, true) ||
+    sanitizeEditorialImageUrl(parsedMd?.avatar_url, resolvedUrl, true) ||
     null;
   const feedUrl =
     sanitizeHttpUrl(jsonBlock.feed_url ?? jsonBlock.feedUrl, resolvedUrl) ||
@@ -2361,9 +2383,23 @@ export async function firecrawlSearch(
       url,
       description: sanitizeText(obj.description ?? obj.snippet ?? meta.description, 320),
       publishedAt: normalizeIsoDate(
-        obj.date ?? obj.publishedDate ?? obj.published_at ?? meta.publishedTime
+        obj.date ??
+          obj.publishedDate ??
+          obj.published_at ??
+          meta.publishedTime ??
+          meta["article:published_time"] ??
+          meta.published_time
       ),
-      imageUrl: sanitizeHttpUrl(obj.imageUrl ?? obj.image ?? meta.ogImage, url),
+      imageUrl: sanitizeEditorialImageUrl(
+        obj.imageUrl ??
+          obj.image ??
+          meta.ogImage ??
+          meta["og:image"] ??
+          meta.twitterImage ??
+          meta["twitter:image"],
+        url,
+        false
+      ),
       author: sanitizeText(obj.author ?? meta.author, 100),
       category,
       markdown: typeof obj.markdown === "string" ? obj.markdown.slice(0, 4000) : null,
@@ -2910,6 +2946,28 @@ function namesRoughlyMatch(targetName: string, candidateName: string): boolean {
   return tokensA.every((tok) => tokensB.has(tok));
 }
 
+const PROFILE_FEED_SUFFIX_RE =
+  /(?:\/(?:feed|rss|rss\.xml|atom\.xml|feed\.xml|index\.xml)\/?|\.(?:rss|xml))$/i;
+
+function normalizeProfileCandidateUrl(rawUrl: string): { profileUrl: string; discoveredFeedUrl: string | null } {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = "";
+    let discoveredFeedUrl: string | null = null;
+    if (PROFILE_FEED_SUFFIX_RE.test(parsed.pathname)) {
+      discoveredFeedUrl = parsed.toString();
+      parsed.search = "";
+      parsed.pathname = parsed.pathname.replace(PROFILE_FEED_SUFFIX_RE, "/");
+    } else if (/\/page\/\d+\/?$/i.test(parsed.pathname)) {
+      parsed.search = "";
+      parsed.pathname = parsed.pathname.replace(/\/page\/\d+\/?$/i, "/");
+    }
+    return { profileUrl: parsed.toString(), discoveredFeedUrl };
+  } catch {
+    return { profileUrl: rawUrl, discoveredFeedUrl: null };
+  }
+}
+
 function profileUrlMatchesAuthorTokens(url: string, authorName: string): boolean {
   const cleanAuthor = authorName.trim().toLowerCase();
   if (!cleanAuthor) return false;
@@ -3006,7 +3064,7 @@ function scoreDiscoveredProfileUrl(
   return score;
 }
 
-function isProfilePageCandidate(url: string, authorName: string): boolean {
+function isProfilePageCandidate(url: string, authorName: string, title?: string | null): boolean {
   const host = extractDomainFromUrl(url);
   if (!host || isChromeOrHelpdeskHost(host)) return false;
   if (FEED_URL_HINT_RE.test(url)) return false;
@@ -3018,8 +3076,28 @@ function isProfilePageCandidate(url: string, authorName: string): boolean {
   } catch {
     return false;
   }
-  if (PROFILE_URL_SEGMENT_RE.test(url)) return true;
+
+  const normAuthorTokens = authorName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff\s]+/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+
+  const lowerUrl = url.toLowerCase();
+  const lowerTitle = (title || "").toLowerCase();
+  const matchesAuthorToken =
+    normAuthorTokens.length === 0 ||
+    normAuthorTokens.some((tok) => lowerUrl.includes(tok) || lowerTitle.includes(tok));
+
+  if (PROFILE_URL_SEGMENT_RE.test(url)) {
+    return matchesAuthorToken;
+  }
   const slug = authorName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/['\u2019]/g, "")
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
@@ -3398,6 +3476,7 @@ export async function enrichAuthorViaFirecrawl(
   const sameAs = new Set<string>();
   const articles: FirecrawlAuthorArticle[] = [];
   const seenArticleUrls = buildCanonicalUrlSet(input.existingArticleUrls);
+  const seenUrlIndex = new Map<string, number>();
   const nextArchiveMap = new Map<string, string>();
   const scrapedProfileDomains = new Set<string>();
   const trustedSameAsDomains = new Set<string>();
@@ -3433,15 +3512,35 @@ export async function enrichAuthorViaFirecrawl(
   };
 
   const appendArticle = (art: FirecrawlAuthorArticle) => {
-    if (articles.length >= maxArticles) return;
     if (!isArticleOwnedByAuthor(art, input)) return;
     const key = canonicalizeFirecrawlUrl(art.url) || art.url.toLowerCase().replace(/\/+$/, "");
+    const existingIdx = seenUrlIndex.get(key);
+    if (existingIdx !== undefined) {
+      const existing = articles[existingIdx];
+      if (!existing.cover_image_url && art.cover_image_url) {
+        existing.cover_image_url = art.cover_image_url;
+      }
+      if (!existing.published_at && art.published_at) {
+        existing.published_at = art.published_at;
+      }
+      if (!existing.summary && art.summary) {
+        existing.summary = art.summary;
+      }
+      if (!existing.audio_url && art.audio_url) {
+        existing.audio_url = art.audio_url;
+      }
+      if (existing.content_kind !== "podcast" && art.content_kind === "podcast") {
+        existing.content_kind = "podcast";
+      }
+      return;
+    }
     if (seenArticleUrls.has(key)) return;
     seenArticleUrls.add(key);
     const sourceDomain = art.source_domain || extractDomainFromUrl(art.url);
     const contentKind =
       art.content_kind ||
       classifyFirecrawlContentKind(art.url, art.title, art.summary, art.audio_url);
+    seenUrlIndex.set(key, articles.length);
     articles.push({
       ...art,
       source_domain: sourceDomain,
@@ -3532,18 +3631,27 @@ export async function enrichAuthorViaFirecrawl(
     const rawSearchCandidates: FirecrawlAuthorArticle[] = [];
 
     for (const r of searchRes.results) {
-      if (!isX && isProfilePageCandidate(r.url, cleanAuthor)) {
-        const canonP = canonicalizeFirecrawlUrl(r.url);
+      const normalizedProfile = !isX ? normalizeProfileCandidateUrl(r.url) : null;
+      if (
+        !isX &&
+        normalizedProfile &&
+        isProfilePageCandidate(normalizedProfile.profileUrl, cleanAuthor, r.title)
+      ) {
+        if (!feedUrl && normalizedProfile.discoveredFeedUrl) {
+          feedUrl = normalizedProfile.discoveredFeedUrl;
+        }
+        const candidateProfileUrl = normalizedProfile.profileUrl;
+        const canonP = canonicalizeFirecrawlUrl(candidateProfileUrl);
         if (
           canonP &&
           !discoveredProfileUrls.some((u) => canonicalizeFirecrawlUrl(u) === canonP)
         ) {
           // Prefer profiles on primary domain first
-          const pHost = extractDomainFromUrl(r.url);
+          const pHost = extractDomainFromUrl(candidateProfileUrl);
           if (pHost === cleanDomain) {
-            discoveredProfileUrls.unshift(r.url);
+            discoveredProfileUrls.unshift(candidateProfileUrl);
           } else {
-            discoveredProfileUrls.push(r.url);
+            discoveredProfileUrls.push(candidateProfileUrl);
           }
         }
         continue;

@@ -114,6 +114,11 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let blocks: [ContentBlock]
     public let contentKind: String?
     public let audioURL: String?
+    public let publisherSiteName: String?
+    public let publisherBrandColor: String?
+    public let publisherLogoURL: String?
+    public let publisherLogoSVGURL: String?
+    public let publisherIconURL: String?
 
     public init(
         id: String,
@@ -141,7 +146,12 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         publishedAt: Date,
         blocks: [ContentBlock],
         contentKind: String? = nil,
-        audioURL: String? = nil
+        audioURL: String? = nil,
+        publisherSiteName: String? = nil,
+        publisherBrandColor: String? = nil,
+        publisherLogoURL: String? = nil,
+        publisherLogoSVGURL: String? = nil,
+        publisherIconURL: String? = nil
     ) {
         self.id = id
         self.articleID = articleID
@@ -169,6 +179,11 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         self.blocks = blocks
         self.contentKind = contentKind
         self.audioURL = audioURL
+        self.publisherSiteName = publisherSiteName
+        self.publisherBrandColor = publisherBrandColor
+        self.publisherLogoURL = publisherLogoURL
+        self.publisherLogoSVGURL = publisherLogoSVGURL
+        self.publisherIconURL = publisherIconURL
     }
 
     public var primaryAuthor: String {

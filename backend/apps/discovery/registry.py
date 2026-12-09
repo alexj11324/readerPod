@@ -30,6 +30,9 @@ from apps.library.models import CanonicalArticle
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
+_HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DOMAIN_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
 DEFAULT_STALE_AFTER_HOURS = 24
 DEFAULT_AUTHOR_PAGE_SIZE = 20
 MAX_AUTHOR_PAGE_SIZE = 50
@@ -53,11 +56,114 @@ def normalize_domain(domain_or_url: str | None) -> str:
     if not raw:
         return ""
     candidate = raw if "://" in raw else f"https://{raw}"
-    parsed = urlsplit(candidate)
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return ""
     if host.startswith("www."):
         host = host[4:]
     return host
+
+
+def is_valid_publisher_domain(domain: str | None) -> bool:
+    """Validate that a publisher domain normalizes to a syntactically valid public hostname."""
+    norm = normalize_domain(domain)
+    if not norm or len(norm) > 253 or "." not in norm:
+        return False
+    labels = norm.split(".")
+    if len(labels) < 2:
+        return False
+    if not all(_DOMAIN_LABEL_RE.match(label) for label in labels):
+        return False
+    return bool(_DOMAIN_TLD_RE.match(labels[-1]))
+
+
+def normalize_brand_color_hex(value: str | None) -> str:
+    """Normalize a CSS hex color (#RGB or #RRGGBB) to lowercase #rrggbb; return '' if invalid."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    match = _HEX_COLOR_RE.match(raw)
+    if not match:
+        return ""
+    digits = match.group(1).lower()
+    if len(digits) == 3:
+        digits = "".join(ch * 2 for ch in digits)
+    return f"#{digits}"
+
+
+def _normalize_brand_color_swatch(entry: Any) -> dict[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    norm_hex = normalize_brand_color_hex(entry.get("hex"))
+    if not norm_hex:
+        return None
+    raw_name = entry.get("name")
+    clean_name = str(raw_name).strip()[:64] if raw_name is not None else ""
+    raw_role = entry.get("role")
+    clean_role = str(raw_role).strip().lower()[:32] if raw_role is not None else ""
+    raw_rgb = entry.get("rgb")
+    clean_rgb: list[int] | None = None
+    if (
+        isinstance(raw_rgb, (list, tuple))
+        and len(raw_rgb) == 3
+        and all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in raw_rgb)
+    ):
+        clean_rgb = [int(c) for c in raw_rgb]
+    return {
+        "hex": norm_hex,
+        "name": clean_name or None,
+        "rgb": clean_rgb,
+        "role": clean_role or None,
+        "is_chromatic": bool(entry.get("is_chromatic", False)),
+    }
+
+
+def _merge_brand_colors(
+    existing: list[dict[str, Any]] | None,
+    incoming: Iterable[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    merged_by_hex: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    for source in (existing or (), incoming or ()):
+        for raw in source:
+            swatch = _normalize_brand_color_swatch(raw)
+            if swatch is None:
+                continue
+            key = swatch["hex"]
+            if key not in merged_by_hex:
+                order.append(key)
+                merged_by_hex[key] = swatch
+            else:
+                prev = merged_by_hex[key]
+                merged_by_hex[key] = {
+                    "hex": key,
+                    "name": swatch["name"] or prev["name"],
+                    "rgb": swatch["rgb"] if swatch["rgb"] is not None else prev["rgb"],
+                    "role": swatch["role"] or prev["role"],
+                    "is_chromatic": bool(swatch["is_chromatic"] or prev["is_chromatic"]),
+                }
+
+    return [merged_by_hex[k] for k in order]
+
+
+def _merge_social_links(
+    existing: list[str] | None, incoming: Iterable[str] | None
+) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for source in (existing or (), incoming or ()):
+        for raw in source:
+            cleaned = str(raw or "").strip()
+            if not cleaned or not cleaned.startswith(("http://", "https://")):
+                continue
+            key = normalize_identity_url(cleaned)
+            if key and key not in seen:
+                seen.add(key)
+                result.append(cleaned)
+    return result
 
 
 def normalize_identity_url(url: str | None) -> str:
@@ -1418,7 +1524,7 @@ def get_author_registry_payload(
 def resolve_or_upsert_publisher(
     *,
     domain: str,
-    display_name: str,
+    display_name: str = "",
     is_multi_author: bool | None = None,
     rsshub_namespace: str = "",
     logo_source_url: str = "",
@@ -1426,56 +1532,174 @@ def resolve_or_upsert_publisher(
     logo_source: str = "",
     logo_cache_allowed: bool | None = None,
     feed_url: str = "",
-    verified_at: datetime | None = None,
+    verified_at: datetime | str | None = None,
+    brand_color_hex: str = "",
+    brand_colors: Iterable[dict[str, Any]] | None = None,
+    brand_color_source: str = "",
+    logo_svg_r2_key: str = "",
+    logo_dark_r2_key: str = "",
+    logo_dark_svg_r2_key: str = "",
+    symbol_svg_r2_key: str = "",
+    icon_r2_key: str = "",
+    brand_description: str = "",
+    brand_industry: str = "",
+    social_links: Iterable[str] | None = None,
+    firecrawl_attempted_at: datetime | str | None = None,
 ) -> tuple[PublisherProfile, bool]:
-    """Resolve or upsert a PublisherProfile keyed by normalized domain."""
+    """Resolve or upsert a PublisherProfile keyed by normalized domain.
+
+    Merges non-empty incoming fields without clobbering existing verified brand fields
+    with empty or invalid values.
+    """
     norm_domain = normalize_domain(domain)
     if not norm_domain:
         raise ValueError("domain must not be empty")
-    clean_display_name = (display_name or "").strip() or norm_domain
+
+    raw_display_name = (display_name or "").strip()[:255]
+    raw_brand_color_input = (brand_color_hex or "").strip()
+    clean_brand_color_hex = normalize_brand_color_hex(raw_brand_color_input)
+    invalid_color_supplied = bool(raw_brand_color_input) and not clean_brand_color_hex
+    clean_brand_color_source = (
+        "" if invalid_color_supplied else (brand_color_source or "").strip()[:64]
+    )
+    clean_brand_colors = _merge_brand_colors(None, brand_colors)
+    clean_social_links = _merge_social_links(None, social_links)
+    parsed_verified_at = _parse_optional_datetime(verified_at)
+    parsed_firecrawl_at = _parse_optional_datetime(firecrawl_attempted_at)
 
     existing = PublisherProfile.objects.filter(domain=norm_domain).first()
     if existing is None:
         publisher = PublisherProfile.objects.create(
             domain=norm_domain,
-            display_name=clean_display_name,
+            display_name=raw_display_name or norm_domain,
             is_multi_author=bool(is_multi_author) if is_multi_author is not None else False,
             rsshub_namespace=(rsshub_namespace or "").strip()[:128],
-            logo_source_url=(logo_source_url or "").strip(),
-            logo_r2_key=(logo_r2_key or "").strip(),
-            logo_source=(logo_source or "").strip(),
+            logo_source_url=(logo_source_url or "").strip()[:1000],
+            logo_r2_key=(logo_r2_key or "").strip()[:512],
+            logo_source=(logo_source or "").strip()[:64],
             logo_cache_allowed=bool(logo_cache_allowed)
             if logo_cache_allowed is not None
             else False,
-            feed_url=(feed_url or "").strip(),
-            verified_at=verified_at,
+            brand_color_hex=clean_brand_color_hex,
+            brand_colors=clean_brand_colors,
+            brand_color_source=clean_brand_color_source,
+            logo_svg_r2_key=(logo_svg_r2_key or "").strip()[:512],
+            logo_dark_r2_key=(logo_dark_r2_key or "").strip()[:512],
+            logo_dark_svg_r2_key=(logo_dark_svg_r2_key or "").strip()[:512],
+            symbol_svg_r2_key=(symbol_svg_r2_key or "").strip()[:512],
+            icon_r2_key=(icon_r2_key or "").strip()[:512],
+            brand_description=(brand_description or "").strip(),
+            brand_industry=(brand_industry or "").strip()[:128],
+            social_links=clean_social_links,
+            firecrawl_attempted_at=parsed_firecrawl_at,
+            feed_url=(feed_url or "").strip()[:1000],
+            verified_at=parsed_verified_at,
         )
         return publisher, True
 
     changed = False
-    if clean_display_name and existing.display_name != clean_display_name:
-        existing.display_name = clean_display_name
-        changed = True
+    # Never downgrade an existing human display_name back to a bare domain or empty string.
+    if raw_display_name:
+        existing_is_domain_fallback = existing.display_name.strip().lower() == norm_domain
+        incoming_is_domain_fallback = raw_display_name.lower() == norm_domain
+        if (
+            existing.display_name != raw_display_name
+            and (not incoming_is_domain_fallback or existing_is_domain_fallback)
+        ):
+            existing.display_name = raw_display_name
+            changed = True
+
     if is_multi_author is not None and existing.is_multi_author != is_multi_author:
         existing.is_multi_author = is_multi_author
         changed = True
+
     for field_name, incoming_value in (
         ("rsshub_namespace", (rsshub_namespace or "").strip()[:128]),
-        ("logo_source_url", (logo_source_url or "").strip()),
-        ("logo_r2_key", (logo_r2_key or "").strip()),
-        ("logo_source", (logo_source or "").strip()),
-        ("feed_url", (feed_url or "").strip()),
+        ("logo_source_url", (logo_source_url or "").strip()[:1000]),
+        ("logo_r2_key", (logo_r2_key or "").strip()[:512]),
+        ("logo_source", (logo_source or "").strip()[:64]),
+        ("logo_svg_r2_key", (logo_svg_r2_key or "").strip()[:512]),
+        ("logo_dark_r2_key", (logo_dark_r2_key or "").strip()[:512]),
+        ("logo_dark_svg_r2_key", (logo_dark_svg_r2_key or "").strip()[:512]),
+        ("symbol_svg_r2_key", (symbol_svg_r2_key or "").strip()[:512]),
+        ("icon_r2_key", (icon_r2_key or "").strip()[:512]),
+        ("brand_description", (brand_description or "").strip()),
+        ("brand_industry", (brand_industry or "").strip()[:128]),
+        ("feed_url", (feed_url or "").strip()[:1000]),
     ):
         if incoming_value and getattr(existing, field_name) != incoming_value:
             setattr(existing, field_name, incoming_value)
             changed = True
+
+    if clean_brand_color_hex and existing.brand_color_hex != clean_brand_color_hex:
+        existing.brand_color_hex = clean_brand_color_hex
+        changed = True
+
+    if clean_brand_color_source:
+        should_set_source = (
+            clean_brand_color_source != "none"
+            or (not existing.brand_color_hex and not existing.brand_color_source)
+        )
+        if should_set_source and existing.brand_color_source != clean_brand_color_source:
+            existing.brand_color_source = clean_brand_color_source
+            changed = True
+
+    if clean_brand_colors:
+        merged_colors = _merge_brand_colors(existing.brand_colors, clean_brand_colors)
+        if merged_colors != (existing.brand_colors or []):
+            existing.brand_colors = merged_colors
+            changed = True
+
+    if clean_social_links:
+        merged_social = _merge_social_links(existing.social_links, clean_social_links)
+        if merged_social != (existing.social_links or []):
+            existing.social_links = merged_social
+            changed = True
+
     if logo_cache_allowed is not None and existing.logo_cache_allowed != logo_cache_allowed:
         existing.logo_cache_allowed = logo_cache_allowed
         changed = True
-    if verified_at is not None and existing.verified_at != verified_at:
-        existing.verified_at = verified_at
+
+    if parsed_verified_at is not None and existing.verified_at != parsed_verified_at:
+        existing.verified_at = parsed_verified_at
+        changed = True
+
+    if (
+        parsed_firecrawl_at is not None
+        and existing.firecrawl_attempted_at != parsed_firecrawl_at
+    ):
+        existing.firecrawl_attempted_at = parsed_firecrawl_at
         changed = True
 
     if changed:
         existing.save()
     return existing, False
+
+
+def serialize_publisher_brand_payload(publisher: PublisherProfile) -> dict[str, Any]:
+    """Serialize a PublisherProfile into the canonical Publisher Brand Registry V2 payload."""
+    clean_color_hex = normalize_brand_color_hex(publisher.brand_color_hex) or None
+    clean_color_source = (publisher.brand_color_source or "").strip() or "none"
+    return {
+        "domain": publisher.domain,
+        "site_name": (publisher.display_name or "").strip() or None,
+        "brand_color_hex": clean_color_hex,
+        "brand_color_source": clean_color_source,
+        "brand_colors": _merge_brand_colors(publisher.brand_colors, None),
+        "logo_r2_key": (publisher.logo_r2_key or "").strip() or None,
+        "logo_dark_r2_key": (publisher.logo_dark_r2_key or "").strip() or None,
+        "logo_svg_r2_key": (publisher.logo_svg_r2_key or "").strip() or None,
+        "logo_dark_svg_r2_key": (publisher.logo_dark_svg_r2_key or "").strip() or None,
+        "symbol_svg_r2_key": (publisher.symbol_svg_r2_key or "").strip() or None,
+        "icon_r2_key": (publisher.icon_r2_key or "").strip() or None,
+        "logo_source": (publisher.logo_source or "").strip() or None,
+        "brand_description": (publisher.brand_description or "").strip() or None,
+        "brand_industry": (publisher.brand_industry or "").strip() or None,
+        "social_links": list(publisher.social_links or []),
+        "firecrawl_attempted_at": (
+            publisher.firecrawl_attempted_at.isoformat()
+            if publisher.firecrawl_attempted_at
+            else None
+        ),
+        "updated_at": publisher.updated_at.isoformat() if publisher.updated_at else None,
+    }

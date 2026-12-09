@@ -6,8 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("discovery", "0005_author_registry_v2"),
-        ("library", "0002_canonicalarticle_content_json"),
+        ("discovery", "0006_publisher_brand_registry"),
     ]
 
     operations = [

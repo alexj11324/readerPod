@@ -24,6 +24,13 @@ import {
 } from "./authors";
 import { normalizeRssHubBaseUrl } from "./author-rsshub";
 import { RssHubContainer, stopRssHubContainer } from "./rsshub-container";
+import {
+  handlePublisherAssetServe,
+  handlePublisherBrandEnrichPost,
+  handlePublisherBrandEnrichQueue,
+  handlePublisherBrandGet,
+  type PublisherBrandEnrichQueueMessage,
+} from "./publisher-brand";
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse } from "./extract";
 import { handleClassifyArticle } from "./classify";
 import {
@@ -76,7 +83,9 @@ import {
 export interface Env
   extends Omit<IngestionEnv, "IMPORT_QUEUE">,
     Omit<IntegrationsEnv, "CONTENT_BUCKET"> {
-  IMPORT_QUEUE: Queue<ImportJobQueueMessage | AuthorEnrichQueueMessage>;
+  IMPORT_QUEUE: Queue<
+    ImportJobQueueMessage | AuthorEnrichQueueMessage | PublisherBrandEnrichQueueMessage
+  >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RSSHUB_CONTAINER?: DurableObjectNamespace<RssHubContainer>;
   RSSHUB_KEEP_WARM?: boolean;
@@ -99,6 +108,7 @@ export interface Env
   CF_AIG_TOKEN?: string;
   CF_AIG_BYOK_ALIAS?: string;
   CF_AIG_FIRECRAWL_PROVIDER?: string;
+  PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
   CF_VERTEX_PROJECT_ID?: string;
   CF_VERTEX_REGION?: string;
   CF_VERTEX_HEDGE_REGION?: string;
@@ -143,6 +153,7 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   classify: 40,
   integrations: 40,
   authors: 40,
+  publishers: 40,
 };
 
 const edgeRateLimitBuckets = new Map<string, number[]>();
@@ -493,7 +504,15 @@ export async function handleLibraryImportWithEdgeSSOT(
 export function checkEdgeRateLimit(
   request: Request,
   env: Env,
-  routeGroup: "extract" | "translation" | "coreader" | "entities" | "classify" | "integrations" | "authors",
+  routeGroup:
+    | "extract"
+    | "translation"
+    | "coreader"
+    | "entities"
+    | "classify"
+    | "integrations"
+    | "authors"
+    | "publishers",
   nowMs: number = Date.now()
 ): Response | null {
   if (hasValidWorkerSecret(request, env)) {
@@ -3339,6 +3358,25 @@ export default {
         return handleAuthorById(request, subPath, ctx, env);
       }
     }
+    if (request.method === "GET" && url.pathname === "/v1/publishers/brand") {
+      return handlePublisherBrandGet(request, env, ctx, {
+        checkMissRateLimit: () => checkEdgeRateLimit(request, env, "publishers"),
+      });
+    }
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      url.pathname.startsWith("/v1/publishers/asset/")
+    ) {
+      const assetKey = url.pathname.slice("/v1/publishers/asset/".length).replace(/\/+$/, "");
+      return handlePublisherAssetServe(request, assetKey, env);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/publishers/brand/enrich") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "publishers");
+      if (limited) return limited;
+      return handlePublisherBrandEnrichPost(request, env, ctx);
+    }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
@@ -3466,13 +3504,17 @@ export default {
 
   async queue(
     batch: MessageBatch<
-      IngestionQueueMessage | DiscoverPrewarmQueueMessage | AuthorEnrichQueueMessage
+      | IngestionQueueMessage
+      | DiscoverPrewarmQueueMessage
+      | AuthorEnrichQueueMessage
+      | PublisherBrandEnrichQueueMessage
     >,
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
     const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
     const authorEnrichMessages: Message<AuthorEnrichQueueMessage>[] = [];
+    const publisherBrandEnrichMessages: Message<PublisherBrandEnrichQueueMessage>[] = [];
     const ingestionMessages: Message<IngestionQueueMessage>[] = [];
 
     for (const message of batch.messages) {
@@ -3481,6 +3523,8 @@ export default {
         prewarmMessages.push(message as Message<DiscoverPrewarmQueueMessage>);
       } else if (body && body.kind === "author_enrich") {
         authorEnrichMessages.push(message as Message<AuthorEnrichQueueMessage>);
+      } else if (body && body.kind === "publisher_brand_enrich") {
+        publisherBrandEnrichMessages.push(message as Message<PublisherBrandEnrichQueueMessage>);
       } else {
         ingestionMessages.push(message as Message<IngestionQueueMessage>);
       }
@@ -3506,6 +3550,11 @@ export default {
           await stopRssHubContainer(env).catch(() => {});
         }
       }
+    }
+
+    // Publisher Brand Registry V2 async logo/SVG/brand-color enrichment (`kind: "publisher_brand_enrich"`).
+    if (publisherBrandEnrichMessages.length > 0) {
+      await handlePublisherBrandEnrichQueue(publisherBrandEnrichMessages, env, ctx);
     }
 
     if (ingestionMessages.length > 0) {

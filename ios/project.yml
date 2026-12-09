@@ -72,7 +72,6 @@ targets:
         POSTHOG_PROJECT_TOKEN: "$(POSTHOG_PROJECT_TOKEN)"
         POSTHOG_HOST: "$(POSTHOG_HOST)"
         API_BASE_URL: "$(API_BASE_URL)"
-        BRANDFETCH_CLIENT_ID: "$(BRANDFETCH_CLIENT_ID)"
         CFBundleURLTypes:
           - CFBundleURLName: app.readerpod.ios
             CFBundleURLSchemes:
@@ -110,7 +109,6 @@ targets:
         INFOPLIST_KEY_POSTHOG_PROJECT_TOKEN: "$(POSTHOG_PROJECT_TOKEN)"
         INFOPLIST_KEY_POSTHOG_HOST: "$(POSTHOG_HOST)"
         INFOPLIST_KEY_API_BASE_URL: "$(API_BASE_URL)"
-        INFOPLIST_KEY_BRANDFETCH_CLIENT_ID: "$(BRANDFETCH_CLIENT_ID)"
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

@@ -11,9 +11,11 @@
 // ZERO per-publisher API clients.
 
 import {
+  buildAuthorSlug,
   discoverAuthorViaLayer1,
   isAuthorScopedFeedUrl,
   parseFeedDocument,
+  type Layer1AuthorDiscoveryResult,
   type RssHubEnv,
 } from "./author-rsshub";
 import {
@@ -540,6 +542,515 @@ const RESERVED_TWITTER_HANDLES = new Set<string>([
 const AVATAR_IMG_PATH_REGEX =
   /(?:^|\/)(?:avi|avatar|profile|portrait|headshot|author|me|bio(?:[-_+ ]|%20)?pic)(?:(?:[-_+ ]|%20)[a-z0-9]+)*\.(?:jpg|jpeg|png|webp)(?:[?#].*)?$/i;
 
+const TRACKING_OR_DECORATIVE_IMG_RE =
+  /(?:1x1|spacer|pixel|beacon|feedburner|doubleclick|googlesyndication|gravatar\.com\/avatar\/000|\/stat\?|\/track\?|\/blank\.(?:gif|png))/i;
+
+const FAVICON_OR_TINY_ICON_URL_RE =
+  /(?:\/(?:favicons?|icons?|sprites?)\/|(?:^|\/)(?:favicon|apple-touch-icon|site-icon|mstile|mask-icon|android-chrome|safari-pinned)(?:[-_.\d@a-z]*)\.[a-z0-9]{2,5}(?:[?#].*)?$|-(?:16|24|32|48)x(?:16|24|32|48)\.[a-z0-9]+(?:[?#].*)?$|\.(?:ico|svg)(?:[?#].*)?$)/i;
+
+const GENERIC_FALLBACK_COVER_RE =
+  /(?:\/(?:logos?|brand-assets?)\/|(?:^|\/)(?:default[-_.]?og|og[-_.]?default|social[-_.]?default|share[-_.]?default|placeholder|wordmark|site[-_.]?logo|brand[-_.]?logo|header[-_.]?logo|footer[-_.]?logo|publisher[-_.]?logo)(?:[-_.\d@a-z]*)\.[a-z0-9]{2,5}(?:[?#].*)?$|(?:^|\/)logo(?:[-_.](?:dark|light|white|black|square|small|large|header|footer|mobile|desktop|rgb|cmyk|color|mono|\d+x\d+|\d+w|@\dx))*\.[a-z0-9]{2,5}(?:[?#].*)?$)/i;
+
+const STRICT_AVATAR_LOGO_RE =
+  /(?:\/(?:logos?|brand-assets?)\/|(?:^|[/_.-])(?:logo|wordmark|masthead|brand-mark|default-avatar|placeholder)(?:[/_.-]|$))/i;
+
+const PORTRAIT_CLASS_ID_RE =
+  /(?:avatar|headshot|portrait|author[-_]*(?:photo|avatar|img|image|pic|portrait|headshot)|profile[-_]*(?:photo|avatar|img|image|pic|portrait|headshot)|writer[-_]*(?:photo|avatar|img|image|pic|portrait)|contributor[-_]*(?:photo|avatar|img|image|pic|portrait)|bio[-_]*(?:photo|avatar|img|image|pic|portrait)|staff[-_]*(?:photo|avatar|img|image|pic|portrait)|byline[-_]*(?:photo|avatar|img|image|pic))/i;
+
+const NON_PORTRAIT_CLASS_ID_RE =
+  /(?:^|[\s_-])(?:logo|wordmark|site-brand|navbar-brand|header-logo|footer-logo|favicon|masthead|article-card|post-thumbnail|story-image|hero-image|featured-image|card-image)(?:$|[\s_-])/i;
+
+const COVER_BACKFILL_MAX_PROBES = 8;
+const COVER_BACKFILL_TIMEOUT_MS = 2_500;
+const COVER_BACKFILL_MAX_BYTES = 32_768;
+const COVER_BACKFILL_CONCURRENCY = 4;
+const FAST_PROFILE_PROBE_TIMEOUT_MS = 2_500;
+
+export function isLikelyLogoOrIconImageUrl(url: string, strictAvatar = false): boolean {
+  const trimmed = (url || "").trim();
+  if (!trimmed) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return true;
+  } catch {
+    return true;
+  }
+  const full = parsed.toString();
+  const pathname = parsed.pathname;
+  if (TRACKING_OR_DECORATIVE_IMG_RE.test(full) || FAVICON_OR_TINY_ICON_URL_RE.test(full)) {
+    return true;
+  }
+  if (GENERIC_FALLBACK_COVER_RE.test(pathname)) return true;
+  if (strictAvatar && STRICT_AVATAR_LOGO_RE.test(pathname)) return true;
+  return false;
+}
+
+export function isUsableArticleCoverUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  return !isLikelyLogoOrIconImageUrl(url, false);
+}
+
+function extractImageDimensions(
+  url: string,
+  widthAttr?: string,
+  heightAttr?: string
+): { width: number; height: number } | null {
+  const wAttr = Number.parseInt(widthAttr || "", 10);
+  const hAttr = Number.parseInt(heightAttr || "", 10);
+  if (Number.isFinite(wAttr) && wAttr > 0 && Number.isFinite(hAttr) && hAttr > 0) {
+    return { width: wAttr, height: hAttr };
+  }
+  const dimMatch = /[-_](\d{2,4})x(\d{2,4})(?:\.[a-z0-9]+)?(?:[?#].*)?$/i.exec(url);
+  if (dimMatch) {
+    const w = Number.parseInt(dimMatch[1], 10);
+    const h = Number.parseInt(dimMatch[2], 10);
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+  return null;
+}
+
+function pickBestSrcFromSrcset(rawSrcset: string | undefined, baseUrl: string): string | null {
+  if (!rawSrcset) return null;
+  let bestUrl: string | null = null;
+  let bestWidth = -1;
+  for (const part of rawSrcset.split(",")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const candidate = resolveAbsoluteHttpUrl(tokens[0], baseUrl);
+    if (!candidate) continue;
+    const widthMatch = /^(\d+)w$/i.exec(tokens[1] || "");
+    const width = widthMatch ? Number.parseInt(widthMatch[1], 10) : 0;
+    if (!bestUrl || (width > bestWidth && width <= 1200)) {
+      bestUrl = candidate;
+      bestWidth = width;
+    }
+  }
+  return bestUrl;
+}
+
+function extractHumanNameTokens(rawName?: string | null): string[] {
+  if (!rawName) return [];
+  return rawName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff\s]+/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+}
+
+/**
+ * Signal-driven HTML author portrait extraction.
+ * Matches `<img>` tags whose filename/URL matches author name tokens (e.g. `Klarreich_Erica1-520x520.jpg`),
+ * explicit avatar/portrait/headshot paths or classes, or author-matching `alt` text — while strictly
+ * rejecting publication logos, icons, SVGs, tracking pixels, and article card thumbnails.
+ */
+export function extractAuthorPortraitImgFromHtml(
+  html: string,
+  baseUrl: string,
+  authorNameHint?: string | null,
+  excludedUrls: ReadonlyArray<string | null | undefined> = []
+): { url: string; alt: string | null } | null {
+  const excludedSet = new Set(
+    excludedUrls
+      .filter((u): u is string => Boolean(u && u.trim()))
+      .map((u) => u.trim().toLowerCase())
+  );
+
+  const nameHintLower = (authorNameHint || "").trim().toLowerCase();
+  const nameTokens = extractHumanNameTokens(authorNameHint);
+
+  let best: { url: string; alt: string | null; score: number } | null = null;
+  const imgRegex = /<img\b[^>]*>/gi;
+  let imgMatch: RegExpExecArray | null;
+
+  while ((imgMatch = imgRegex.exec(html)) !== null) {
+    const attrs = parseHtmlAttributes(imgMatch[0]);
+    const rawCandidates = [
+      attrs.src,
+      attrs["data-src"],
+      attrs["data-lazy-src"],
+      attrs["data-original"],
+      attrs["data-image"],
+    ];
+
+    let absUrl: string | null = null;
+    for (const raw of rawCandidates) {
+      const resolved = resolveAbsoluteHttpUrl(raw, baseUrl);
+      if (resolved) {
+        absUrl = resolved;
+        break;
+      }
+    }
+    if (!absUrl) {
+      absUrl =
+        pickBestSrcFromSrcset(attrs.srcset, baseUrl) ||
+        pickBestSrcFromSrcset(attrs["data-srcset"], baseUrl);
+    }
+    if (!absUrl) continue;
+
+    const absLower = absUrl.toLowerCase();
+    if (excludedSet.has(absLower)) continue;
+    if (isLikelyLogoOrIconImageUrl(absUrl, true)) continue;
+
+    const classAndId = `${attrs.class || ""} ${attrs.id || ""}`;
+    if (NON_PORTRAIT_CLASS_ID_RE.test(classAndId)) continue;
+
+    const altRaw = (attrs.alt || "").trim();
+    const altLower = altRaw.toLowerCase();
+    if (/\b(?:logo|wordmark|favicon|icon|banner|advertisement|sponsor)\b/i.test(altLower)) {
+      continue;
+    }
+
+    const dims = extractImageDimensions(absUrl, attrs.width, attrs.height);
+    if (dims) {
+      if (dims.width <= 32 || dims.height <= 32) continue;
+      const aspect = Math.max(dims.width / dims.height, dims.height / dims.width);
+      if (aspect > 2.2) continue;
+    }
+    const isSquareOrPortrait = Boolean(
+      dims &&
+        Math.min(dims.width, dims.height) >= 80 &&
+        dims.width / dims.height >= 0.65 &&
+        dims.width / dims.height <= 1.45
+    );
+
+    let urlSearchableLower = "";
+    let basenameLower = "";
+    try {
+      const parsedImg = new URL(absUrl);
+      const decodedPath = decodeURIComponent(parsedImg.pathname).toLowerCase();
+      const nestedUrlParam = parsedImg.searchParams.get("url") || parsedImg.searchParams.get("src") || "";
+      const decodedNested = nestedUrlParam ? decodeURIComponent(nestedUrlParam).toLowerCase() : "";
+      urlSearchableLower = decodedNested ? `${decodedPath} ${decodedNested}` : decodedPath;
+      const effectivePath = decodedNested || decodedPath;
+      basenameLower = effectivePath.split("/").pop() || effectivePath;
+    } catch {
+      urlSearchableLower = absLower;
+      basenameLower = absLower.split("/").pop() || absLower;
+    }
+
+    let score = 0;
+
+    // 1. Filename / URL path matches author name tokens (e.g. `Klarreich_Erica1-520x520.jpg`)
+    if (nameTokens.length >= 2) {
+      const firstToken = nameTokens[0];
+      const lastToken = nameTokens[nameTokens.length - 1];
+      const allOrFirstLastInUrl =
+        nameTokens.every((tok) => urlSearchableLower.includes(tok)) ||
+        (urlSearchableLower.includes(firstToken) && urlSearchableLower.includes(lastToken));
+      const surnameInFile = lastToken.length >= 4 && basenameLower.includes(lastToken);
+      if (allOrFirstLastInUrl) {
+        score += 100;
+      } else if (
+        surnameInFile &&
+        (isSquareOrPortrait ||
+          /(?:author|writer|contributor|staff|people|profile|portrait|headshot|bio)/i.test(
+            urlSearchableLower
+          ))
+      ) {
+        score += 70;
+      }
+    }
+
+    // 2. Explicit avatar/portrait/headshot filename convention (`avatar.jpg`, `Bio+pic+casual+crop.jpg`)
+    if (AVATAR_IMG_PATH_REGEX.test(absUrl)) {
+      score += 85;
+    }
+
+    // 3. Semantic portrait/author-photo class or id
+    if (PORTRAIT_CLASS_ID_RE.test(classAndId)) {
+      score += 80;
+    }
+
+    // 4. Alt text matching author name (excluding article titles like "Quantum Leap by Jane Doe")
+    if (nameHintLower.length >= 4 && altLower.length >= 4 && altLower.length <= 80) {
+      const isExactOrPortraitAlt =
+        altLower === nameHintLower ||
+        altLower.includes(`photo of ${nameHintLower}`) ||
+        altLower.includes(`portrait of ${nameHintLower}`) ||
+        altLower.includes(`headshot of ${nameHintLower}`) ||
+        altLower === `${nameHintLower} portrait` ||
+        altLower === `${nameHintLower} photo` ||
+        altLower === `${nameHintLower} headshot`;
+      const isTokenMatchAlt =
+        nameTokens.length >= 2 &&
+        !/\bby\b/i.test(altLower) &&
+        nameTokens.every((tok) => altLower.includes(tok));
+
+      if (isExactOrPortraitAlt) {
+        score += 90;
+      } else if (isTokenMatchAlt) {
+        score += 75;
+      }
+    }
+
+    if (score === 0) continue;
+
+    // Penalize editorial illustration / book-cover filenames when competing against a portrait
+    if (/(?:book[-_]?cover|banner|illustration|diagram|screenshot|infographic)/i.test(basenameLower)) {
+      score -= 45;
+    }
+
+    if (isSquareOrPortrait) {
+      score += 15;
+    }
+
+    if (score >= 65 && (!best || score > best.score)) {
+      best = {
+        url: absUrl,
+        alt: altRaw.length >= 2 && altRaw.length <= 60 ? altRaw : null,
+        score,
+      };
+    }
+  }
+
+  return best ? { url: best.url, alt: best.alt } : null;
+}
+
+function isBoilerplateAuthorMetaDescription(text: string | null | undefined, authorName?: string | null): boolean {
+  if (!text) return true;
+  const cleaned = text.trim();
+  if (cleaned.length < 20) return true;
+  if (
+    /^(?:all\s+)?(?:articles|stories|posts|essays|columns|latest(?:\s+\w+)?|archive|author\s+archive|read\s+(?:the\s+)?latest)\s+(?:written\s+)?(?:by|for|from)\b/i.test(
+      cleaned
+    )
+  ) {
+    return true;
+  }
+  if (authorName) {
+    const normAuthor = authorName.trim().toLowerCase();
+    const normDesc = cleaned.toLowerCase();
+    if (normDesc === normAuthor || normDesc.startsWith(`${normAuthor} |`) || normDesc.startsWith(`${normAuthor} -`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Signal-driven extraction of an author's biography from an author profile HTML page
+ * when JSON-LD `Person.description` and non-boilerplate `<meta name="description">` are absent.
+ * Works across both semantic HTML and CSS-in-JS / Tailwind pages with hashed class names.
+ */
+export function extractProfileBioFromHtml(html: string, authorName?: string | null): string | null {
+  const withoutChrome = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\b[^>]*>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\b[^>]*>/gi, " ")
+    .replace(/<nav\b[^>]*>[\s\S]*?<\/nav\b[^>]*>/gi, " ")
+    .replace(/<footer\b[^>]*>[\s\S]*?<\/footer\b[^>]*>/gi, " ");
+
+  // 1. Semantic bio container (`itemprop="description"` or generic author-bio class/id)
+  const bioContainerRe =
+    /<(?:div|p|section)\b[^>]*(?:itemprop\s*=\s*["']description["']|(?:class|id)\s*=\s*["'][^"']*\b(?:author[-_]?(?:bio|description|desc|about|intro)|bio[-_]?(?:text|content|body|description)|writer[-_]?(?:bio|description)|contributor[-_]?(?:bio|description)|profile[-_]?(?:bio|description|about))\b[^"']*["'])[^>]*>([\s\S]{25,1800}?)<\/(?:div|p|section)>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = bioContainerRe.exec(withoutChrome)) !== null) {
+    const cleaned = cleanBioText(match[1]);
+    if (cleaned && cleaned.length >= 25 && !isBoilerplateAuthorMetaDescription(cleaned, authorName)) {
+      return cleaned;
+    }
+  }
+
+  // 2. Class-agnostic lead bio paragraph starting with "<Author Name> is/was/writes/covers/has/,"
+  const cleanName = (authorName || "").trim();
+  if (cleanName.length >= 4 && cleanName.includes(" ")) {
+    const escapedName = cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const leadBioRe = new RegExp(
+      `^${escapedName}(?:\\s+(?:is|was|writes|covers|has|holds|received|earned|works|teaches|serves|edits|reports)\\b|,\\s+)`,
+      "i"
+    );
+    const pRegex = /<p\b[^>]*>([\s\S]{30,1200}?)<\/p>/gi;
+    let scanned = 0;
+    while ((match = pRegex.exec(withoutChrome)) !== null && scanned < 25) {
+      scanned += 1;
+      const cleaned = cleanBioText(match[1]);
+      if (cleaned && cleaned.length >= 35 && leadBioRe.test(cleaned)) {
+        return cleaned;
+      }
+    }
+  }
+
+  return null;
+}
+
+export function extractCoverFromHtmlHead(
+  headHtml: string,
+  pageUrl: string
+): { coverImageUrl: string | null; publishedAt: string | null } {
+  let ogImage: string | null = null;
+  let twitterImage: string | null = null;
+  let publishedAt: string | null = null;
+
+  const metaRegex = /<meta\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = metaRegex.exec(headHtml)) !== null) {
+    const attrs = parseHtmlAttributes(match[0]);
+    const key = (attrs.property || attrs.name || "").toLowerCase();
+    const content = attrs.content || "";
+    if (!key || !content) continue;
+
+    if ((key === "og:image:secure_url" || key === "og:image") && !ogImage) {
+      const resolved = resolveAbsoluteHttpUrl(content, pageUrl);
+      if (resolved && isUsableArticleCoverUrl(resolved)) {
+        ogImage = resolved;
+      }
+    } else if ((key === "twitter:image" || key === "twitter:image:src") && !twitterImage) {
+      const resolved = resolveAbsoluteHttpUrl(content, pageUrl);
+      if (resolved && isUsableArticleCoverUrl(resolved)) {
+        twitterImage = resolved;
+      }
+    } else if (
+      (key === "article:published_time" || key === "og:published_time" || key === "pubdate" || key === "date") &&
+      !publishedAt
+    ) {
+      const parsedTs = Date.parse(content.trim());
+      if (Number.isFinite(parsedTs)) {
+        publishedAt = new Date(parsedTs).toISOString();
+      }
+    }
+  }
+
+  return {
+    coverImageUrl: ogImage ?? twitterImage,
+    publishedAt,
+  };
+}
+
+async function readBoundedHtmlHead(resp: Response, maxBytes: number): Promise<string> {
+  const body = resp.body;
+  if (!body || typeof body.getReader !== "function") {
+    const text = await resp.text();
+    return text.slice(0, maxBytes);
+  }
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let html = "";
+  let totalBytes = 0;
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - totalBytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      totalBytes += slice.byteLength;
+      html += decoder.decode(slice, { stream: true });
+      if (/<\/head>/i.test(html)) break;
+    }
+    html += decoder.decode();
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return html;
+}
+
+async function probeArticleHeadCover(
+  articleUrl: string,
+  options: { timeoutMs: number; maxBytes: number }
+): Promise<{ coverImageUrl: string | null; publishedAt: string | null }> {
+  try {
+    const parsed = new URL(articleUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { coverImageUrl: null, publishedAt: null };
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "x.com" || host === "twitter.com" || host === "news.google.com") {
+      return { coverImageUrl: null, publishedAt: null };
+    }
+  } catch {
+    return { coverImageUrl: null, publishedAt: null };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  try {
+    const resp = await fetch(articleUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+      },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return { coverImageUrl: null, publishedAt: null };
+    }
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+    if (
+      contentType &&
+      !contentType.includes("text/html") &&
+      !contentType.includes("application/xhtml")
+    ) {
+      await resp.body?.cancel().catch(() => {});
+      return { coverImageUrl: null, publishedAt: null };
+    }
+    const headHtml = await readBoundedHtmlHead(resp, options.maxBytes);
+    return extractCoverFromHtmlHead(headHtml, resp.url || articleUrl);
+  } catch {
+    return { coverImageUrl: null, publishedAt: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Bounded, fail-safe cover thumbnail backfill for articles still missing `cover_image_url`.
+ * Fetches ONLY the initial `<head>` HTML chunk (<= 32KB, aborting stream cleanly on `</head>`),
+ * extracts `og:image` / `twitter:image` (rejecting favicons, logos, SVGs, and tracking pixels),
+ * and opportunistically fills missing `published_at` from `<head>` meta tags.
+ */
+export async function backfillMissingArticleCovers(
+  articles: ResolvedAuthorArticle[],
+  options: {
+    maxProbes?: number;
+    timeoutMs?: number;
+    maxBytes?: number;
+    concurrency?: number;
+  } = {}
+): Promise<ResolvedAuthorArticle[]> {
+  const maxProbes = Math.max(0, options.maxProbes ?? COVER_BACKFILL_MAX_PROBES);
+  const timeoutMs = options.timeoutMs ?? COVER_BACKFILL_TIMEOUT_MS;
+  const maxBytes = options.maxBytes ?? COVER_BACKFILL_MAX_BYTES;
+  const concurrency = Math.max(1, Math.min(6, options.concurrency ?? COVER_BACKFILL_CONCURRENCY));
+
+  if (maxProbes === 0 || articles.length === 0) return articles;
+
+  const targetIndices: number[] = [];
+  for (let i = 0; i < articles.length && targetIndices.length < maxProbes; i += 1) {
+    if (!articles[i].cover_image_url) {
+      targetIndices.push(i);
+    }
+  }
+  if (targetIndices.length === 0) return articles;
+
+  const result = articles.map((a) => ({ ...a }));
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < targetIndices.length) {
+      const idx = targetIndices[cursor];
+      cursor += 1;
+      const art = result[idx];
+      const probed = await probeArticleHeadCover(art.url, { timeoutMs, maxBytes });
+      if (probed.coverImageUrl) {
+        art.cover_image_url = probed.coverImageUrl;
+      }
+      if (!art.published_at && probed.publishedAt) {
+        art.published_at = probed.publishedAt;
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, targetIndices.length) }, () => worker())
+  );
+
+  return result;
+}
+
 const MULTI_AUTHOR_PROFILE_PATH_RE =
   /\/(?:profile|profiles|author|authors|writer|writers|contributor|contributors|columnist|columnists|staff|people|journalist|journalists|by)\/[^/?#]+/i;
 
@@ -615,7 +1126,6 @@ function normalizeSafeArticleUrl(rawUrl: string | null, domain: string): string 
 
 function decodeHtmlEntities(input: string): string {
   return input
-    .replace(/&amp;/gi, "&")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&lt;/gi, "<")
@@ -636,13 +1146,14 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
       const code = Number.parseInt(hex, 16);
       return Number.isFinite(code) ? String.fromCodePoint(code) : "";
-    });
+    })
+    .replace(/&amp;/gi, "&");
 }
 
 function resolveAbsoluteHttpUrl(raw: string | null | undefined, baseUrl: string): string | null {
   if (!raw) return null;
   const cleaned = decodeHtmlEntities(raw).trim();
-  if (!cleaned || cleaned.startsWith("data:") || cleaned.startsWith("javascript:")) {
+  if (!cleaned || /^(?:data|javascript|vbscript):/i.test(cleaned)) {
     return null;
   }
   try {
@@ -1179,41 +1690,15 @@ function extractSignalsFromHtml(
     }
   }
 
-  const nameHintLower = (authorNameHint || jsonLd.authorName || ogSiteName || "")
-    .trim()
-    .toLowerCase();
-  const imgRegex = /<img\b[^>]*>/gi;
-  let imgMatch: RegExpExecArray | null;
-  while ((imgMatch = imgRegex.exec(uncommentedHtml)) !== null) {
-    const attrs = parseHtmlAttributes(imgMatch[0]);
-    const src = attrs.src || attrs["data-src"] || attrs["data-image"] || "";
-    if (!src) continue;
-    const isAvatarPath = AVATAR_IMG_PATH_REGEX.test(src);
-    const classAndId = `${attrs.class || ""} ${attrs.id || ""}`;
-    const isAvatarClass = /\b(?:avatar|author-photo|author-avatar|profile-photo|headshot)\b/i.test(
-      classAndId
-    );
-    const altLower = (attrs.alt || "").trim().toLowerCase();
-    const isAuthorAlt =
-      nameHintLower.length >= 4 &&
-      altLower.length >= 4 &&
-      altLower.length <= 60 &&
-      (altLower === nameHintLower ||
-        altLower.includes(`photo of ${nameHintLower}`) ||
-        altLower.includes(`portrait of ${nameHintLower}`) ||
-        altLower === `${nameHintLower} portrait` ||
-        altLower === `${nameHintLower} photo`);
-
-    if (!isAvatarPath && !isAvatarClass && !isAuthorAlt) continue;
-
-    const abs = resolveAbsoluteHttpUrl(src, baseUrl);
-    if (abs) {
-      htmlAvatarImgUrl = abs;
-      if (attrs.alt && attrs.alt.length >= 2 && attrs.alt.length <= 60) {
-        htmlAvatarImgAlt = attrs.alt;
-      }
-      break;
-    }
+  const portraitMatch = extractAuthorPortraitImgFromHtml(
+    uncommentedHtml,
+    baseUrl,
+    authorNameHint || jsonLd.authorName || ogSiteName || null,
+    [jsonLd.publisherLogoUrl, appleTouchIconUrl]
+  );
+  if (portraitMatch) {
+    htmlAvatarImgUrl = portraitMatch.url;
+    htmlAvatarImgAlt = portraitMatch.alt;
   }
 
   const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(uncommentedHtml);
@@ -1328,10 +1813,11 @@ function mergeSignals(
 }
 
 async function fetchHtmlWithTimeout(
-  targetUrl: string
+  targetUrl: string,
+  timeoutMs: number = PAGE_FETCH_TIMEOUT_MS
 ): Promise<{ html: string; finalUrl: string } | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PAGE_FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(targetUrl, {
       method: "GET",
@@ -1342,13 +1828,17 @@ async function fetchHtmlWithTimeout(
         Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
       },
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
     const contentType = (resp.headers.get("content-type") || "").toLowerCase();
     if (
       contentType &&
       !contentType.includes("text/html") &&
       !contentType.includes("application/xhtml")
     ) {
+      await resp.body?.cancel().catch(() => {});
       return null;
     }
     const text = await resp.text();
@@ -1361,6 +1851,50 @@ async function fetchHtmlWithTimeout(
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function probeStandardCmsAuthorProfilePage(
+  domain: string,
+  authorName: string,
+  timeoutMs: number = FAST_PROFILE_PROBE_TIMEOUT_MS
+): Promise<{ html: string; finalUrl: string } | null> {
+  const cleanDomain = domain.trim().toLowerCase().replace(/^www\./, "").replace(/\/+$/, "");
+  if (!cleanDomain || isMultiTenantUgcHost(cleanDomain) || isXHost(cleanDomain)) return null;
+  const slug = buildAuthorSlug(authorName);
+  if (!slug || !slug.includes("-")) return null;
+
+  const candidates = [
+    `https://${cleanDomain}/authors/${slug}/`,
+    `https://${cleanDomain}/author/${slug}/`,
+  ];
+  if (cleanDomain.split(".").length <= 3) {
+    candidates.push(
+      `https://www.${cleanDomain}/authors/${slug}/`,
+      `https://www.${cleanDomain}/author/${slug}/`
+    );
+  }
+
+  const nameTokens = extractHumanNameTokens(authorName);
+  const pages = await Promise.all(
+    Array.from(new Set(candidates)).map((url) => fetchHtmlWithTimeout(url, timeoutMs))
+  );
+
+  for (const page of pages) {
+    if (!page || !page.html) continue;
+    if (!isAuthorScopedFeedUrl(page.finalUrl, authorName)) continue;
+    const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(page.html);
+    const h1Match = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(page.html);
+    const headingText = stripTagsAndClean(`${titleMatch?.[1] || ""} ${h1Match?.[1] || ""}`).toLowerCase();
+    if (
+      nameTokens.length > 0 &&
+      !nameTokens.every((tok) => headingText.includes(tok))
+    ) {
+      continue;
+    }
+    return page;
+  }
+
+  return null;
 }
 
 async function fetchHomepageWithFallback(
@@ -1484,8 +2018,7 @@ function extractArticlesFromHtmlChunk(
     if (
       !rawHref ||
       rawHref.startsWith("#") ||
-      rawHref.startsWith("mailto:") ||
-      rawHref.startsWith("javascript:")
+      /^(?:mailto|javascript|data|vbscript):/i.test(rawHref)
     ) {
       continue;
     }
@@ -1531,6 +2064,7 @@ function extractArticlesFromHtmlChunk(
       segments[0] === "category" ||
       segments[0] === "categories" ||
       segments[0] === "author" ||
+      segments[0] === "authors" ||
       segments[0] === "page"
     ) {
       continue;
@@ -1884,7 +2418,8 @@ interface ResolvedWikipediaPortrait {
 function extractWikimediaFileName(imageUrl: string): string | null {
   try {
     const parsed = new URL(imageUrl);
-    if (!parsed.hostname.toLowerCase().endsWith("wikimedia.org")) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "wikimedia.org" && !host.endsWith(".wikimedia.org")) return null;
     const segments = parsed.pathname.split("/").filter(Boolean);
     const thumbIdx = segments.indexOf("thumb");
     if (thumbIdx >= 0 && segments.length > thumbIdx + 3) {
@@ -2763,7 +3298,7 @@ async function discoverPersonalWebsiteForWriter(
   const first = parts[0];
   const last = parts[parts.length - 1];
   const candidateDomain = `${first}${last}.com`;
-  const page = await fetchHtmlWithTimeout(`https://${candidateDomain}/`);
+  const page = await fetchHtmlWithTimeout(`https://${candidateDomain}/`, FAST_PROFILE_PROBE_TIMEOUT_MS);
   if (!page || !page.html) return null;
   if (DOMAIN_PARKING_RE.test(page.html.slice(0, 16_000))) return null;
 
@@ -2979,19 +3514,51 @@ function createArticleAppender(
   cleanOptions?: { authorName?: string | null; isPersonalSite?: boolean }
 ) {
   const articles: ResolvedAuthorArticle[] = [];
-  const seenUrls = new Set<string>();
-  const seenTitles = new Set<string>();
+  const indexByUrl = new Map<string, number>();
+  const indexByTitle = new Map<string, number>();
+
+  const mergeInto = (existing: ResolvedAuthorArticle, incoming: ResolvedAuthorArticle) => {
+    if (!existing.cover_image_url && incoming.cover_image_url) {
+      existing.cover_image_url = incoming.cover_image_url;
+    }
+    if (!existing.published_at && incoming.published_at) {
+      existing.published_at = incoming.published_at;
+    }
+    if (!existing.summary && incoming.summary) {
+      existing.summary = incoming.summary;
+    }
+    if (!existing.source_name && incoming.source_name) {
+      existing.source_name = incoming.source_name;
+    }
+    if (!existing.source_domain && incoming.source_domain) {
+      existing.source_domain = incoming.source_domain;
+    }
+    if (!existing.audio_url && incoming.audio_url) {
+      existing.audio_url = incoming.audio_url;
+    }
+    if (existing.content_kind !== "podcast" && incoming.content_kind === "podcast") {
+      existing.content_kind = "podcast";
+    }
+  };
 
   const append = (article: ResolvedAuthorArticle) => {
-    if (articles.length >= maxCount) return;
     if (!isCleanAuthorWorkItem(article, cleanOptions)) return;
     const normalized = normalizeRegistryArticle(article);
     const urlKey = canonicalizeArticleUrlForDedup(normalized.url);
     const titleKey = normalized.title.trim().toLowerCase();
-    if (!urlKey || !titleKey || seenUrls.has(urlKey) || seenTitles.has(titleKey)) return;
-    seenUrls.add(urlKey);
-    seenTitles.add(titleKey);
-    articles.push(normalized);
+    if (!urlKey || !titleKey) return;
+
+    const existingIdx = indexByUrl.get(urlKey) ?? indexByTitle.get(titleKey);
+    if (existingIdx !== undefined) {
+      mergeInto(articles[existingIdx], normalized);
+      return;
+    }
+
+    if (articles.length >= maxCount) return;
+    const idx = articles.length;
+    indexByUrl.set(urlKey, idx);
+    indexByTitle.set(titleKey, idx);
+    articles.push({ ...normalized });
   };
 
   return { articles, append };
@@ -3655,7 +4222,21 @@ async function enrichMultiAuthorWriter(
   }
 
   const safeArticleUrl = normalizeSafeArticleUrl(rawArticleUrl, domain);
-  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes] =
+  const hasArticleInput =
+    params.preFetchedArticlePage !== undefined
+      ? Boolean(params.preFetchedArticlePage)
+      : Boolean(safeArticleUrl);
+
+  let earlyProfilePagePromise: Promise<{ html: string; finalUrl: string } | null> | null = null;
+  let earlyProfileTargetUrl: string | null = null;
+  const triggerEarlyProfileFetch = (discoveredUrl: string) => {
+    if (!earlyProfilePagePromise && discoveredUrl) {
+      earlyProfileTargetUrl = discoveredUrl;
+      earlyProfilePagePromise = fetchHtmlWithTimeout(discoveredUrl, 3_000);
+    }
+  };
+
+  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1] =
     await Promise.all([
       params.preFetchedArticlePage !== undefined
         ? Promise.resolve(params.preFetchedArticlePage)
@@ -3666,6 +4247,17 @@ async function enrichMultiAuthorWriter(
       discoverPersonalWebsiteForWriter(rawAuthor, env),
       fetchR2CatalogArticlesForAuthor(env, { authorName: rawAuthor, domain }),
       fetchFreePodcastEpisodesForAuthor(rawAuthor),
+      !hasArticleInput
+        ? discoverAuthorViaLayer1(
+            {
+              domain,
+              authorName: rawAuthor,
+              isPersonalSite: false,
+              onProfileUrlDiscovered: triggerEarlyProfileFetch,
+            },
+            env
+          )
+        : Promise.resolve(null),
     ]);
 
   let avatarUrl: string | null = null;
@@ -3676,6 +4268,7 @@ async function enrichMultiAuthorWriter(
   let feedUrl: string | null = null;
   let rsshubRoute: string | null = null;
   let publisherAuthorProfileUrl: string | null = null;
+  const knownPublisherLogos = new Set<string>();
   const sameAs = new Set<string>();
   const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
     authorName: rawAuthor,
@@ -3684,15 +4277,85 @@ async function enrichMultiAuthorWriter(
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
 
+  const normalizeComparableUrl = (u?: string | null): string =>
+    (u || "").trim().toLowerCase().replace(/\/+$/, "");
+
+  const isBlockedAuthorAvatar = (candidate: string): boolean => {
+    const lower = candidate.trim().toLowerCase();
+    if (!lower) return true;
+    if (knownPublisherLogos.has(lower)) return true;
+    return isLikelyLogoOrIconImageUrl(candidate, true);
+  };
+
+  const applyProfilePageSignals = (
+    page: { html: string; finalUrl: string },
+    allowUpgradeWeakAvatar = false
+  ): ExtractedPageSignals => {
+    const profSignals = extractSignalsFromHtml(page.html, page.finalUrl, rawAuthor);
+    if (profSignals.jsonLdPublisherLogo) {
+      knownPublisherLogos.add(profSignals.jsonLdPublisherLogo.toLowerCase());
+    }
+    if (profSignals.appleTouchIconUrl) {
+      knownPublisherLogos.add(profSignals.appleTouchIconUrl.toLowerCase());
+    }
+
+    const canSetAvatar = !avatarUrl || allowUpgradeWeakAvatar;
+    if (
+      canSetAvatar &&
+      profSignals.jsonLdAuthorImage &&
+      !isBlockedAuthorAvatar(profSignals.jsonLdAuthorImage) &&
+      (!profSignals.jsonLdAuthorName || !namesConflict(rawAuthor, profSignals.jsonLdAuthorName))
+    ) {
+      avatarUrl = profSignals.jsonLdAuthorImage;
+      source = "json_ld_author_image";
+    } else if (
+      canSetAvatar &&
+      profSignals.htmlAvatarImgUrl &&
+      !isBlockedAuthorAvatar(profSignals.htmlAvatarImgUrl)
+    ) {
+      avatarUrl = profSignals.htmlAvatarImgUrl;
+      source = "html_avatar_img";
+    }
+
+    if (!bio) {
+      const jsonLdBio =
+        profSignals.jsonLdAuthorBio &&
+        (!profSignals.jsonLdAuthorName || !namesConflict(rawAuthor, profSignals.jsonLdAuthorName))
+          ? profSignals.jsonLdAuthorBio
+          : null;
+      const nonBoilerplateMeta =
+        profSignals.metaDescription &&
+        !isBoilerplateAuthorMetaDescription(profSignals.metaDescription, rawAuthor)
+          ? profSignals.metaDescription
+          : null;
+      bio =
+        jsonLdBio ||
+        nonBoilerplateMeta ||
+        extractProfileBioFromHtml(page.html, rawAuthor) ||
+        profSignals.metaDescription ||
+        null;
+    }
+
+    if (!feedUrl && profSignals.feedUrl && isAuthorScopedFeedUrl(profSignals.feedUrl, rawAuthor)) {
+      feedUrl = profSignals.feedUrl;
+    }
+    for (const u of profSignals.jsonLdSameAs) sameAs.add(u);
+    for (const u of profSignals.relMeUrls) sameAs.add(u);
+    return profSignals;
+  };
+
   // 1. Article page JSON-LD Person signals (strictly excluding publication logos)
   if (articlePage) {
     const artSignals = extractSignalsFromHtml(articlePage.html, articlePage.finalUrl, rawAuthor);
-    const pubLogo = artSignals.jsonLdPublisherLogo?.toLowerCase() || "";
-    const touchIcon = artSignals.appleTouchIconUrl?.toLowerCase() || "";
+    if (artSignals.jsonLdPublisherLogo) {
+      knownPublisherLogos.add(artSignals.jsonLdPublisherLogo.toLowerCase());
+    }
+    if (artSignals.appleTouchIconUrl) {
+      knownPublisherLogos.add(artSignals.appleTouchIconUrl.toLowerCase());
+    }
     if (
       artSignals.jsonLdAuthorImage &&
-      artSignals.jsonLdAuthorImage.toLowerCase() !== pubLogo &&
-      artSignals.jsonLdAuthorImage.toLowerCase() !== touchIcon &&
+      !isBlockedAuthorAvatar(artSignals.jsonLdAuthorImage) &&
       (!artSignals.jsonLdAuthorName || !namesConflict(rawAuthor, artSignals.jsonLdAuthorName))
     ) {
       avatarUrl = artSignals.jsonLdAuthorImage;
@@ -3713,60 +4376,129 @@ async function enrichMultiAuthorWriter(
     for (const u of artSignals.jsonLdSameAs) sameAs.add(u);
   }
 
-  // 2. Fetch discovered publisher author profile page (signal-driven, ZERO hardcoded sites)
+  // 2. Layer 1 Discovery + Publisher Author Profile HTML Extraction (parallel where possible)
   let profilePage: { html: string; finalUrl: string } | null = null;
-  if (publisherAuthorProfileUrl) {
-    profilePage = await fetchHtmlWithTimeout(publisherAuthorProfileUrl);
+  let fetchedProfileUrl: string | null = null;
+  let layer1: Layer1AuthorDiscoveryResult;
+
+  if (preProbedLayer1) {
+    layer1 = preProbedLayer1;
+  } else if (publisherAuthorProfileUrl) {
+    const [fetchedPage, initialLayer1] = await Promise.all([
+      fetchHtmlWithTimeout(publisherAuthorProfileUrl, 3_000),
+      discoverAuthorViaLayer1(
+        {
+          domain,
+          authorName: rawAuthor,
+          isPersonalSite: false,
+          articleUrl: articlePage?.finalUrl || safeArticleUrl,
+          articleHtml: articlePage?.html || null,
+          profileUrl: publisherAuthorProfileUrl,
+          sameAs: Array.from(sameAs),
+        },
+        env
+      ),
+    ]);
+    profilePage = fetchedPage;
+    fetchedProfileUrl = fetchedPage?.finalUrl || publisherAuthorProfileUrl;
     if (profilePage) {
       fetchedPageUrls.push(publisherAuthorProfileUrl, profilePage.finalUrl);
       nextArchiveUrls.push(
         ...extractPaginationLinksFromHtml(profilePage.html, profilePage.finalUrl, domain)
       );
-      const profSignals = extractSignalsFromHtml(profilePage.html, profilePage.finalUrl, rawAuthor);
-      const pubLogo = profSignals.jsonLdPublisherLogo?.toLowerCase() || "";
-      if (
-        !avatarUrl &&
-        profSignals.jsonLdAuthorImage &&
-        profSignals.jsonLdAuthorImage.toLowerCase() !== pubLogo
-      ) {
-        avatarUrl = profSignals.jsonLdAuthorImage;
-        source = "json_ld_author_image";
-      } else if (
-        !avatarUrl &&
-        profSignals.htmlAvatarImgUrl &&
-        profSignals.htmlAvatarImgUrl.toLowerCase() !== pubLogo
-      ) {
-        avatarUrl = profSignals.htmlAvatarImgUrl;
-        source = "html_avatar_img";
+      applyProfilePageSignals(profilePage);
+    }
+    layer1 = initialLayer1;
+    // If profile HTML declares a custom author-scoped <link rel="alternate"> feed, follow it
+    if (layer1.layer === "none" && profilePage) {
+      const fromProfileHtml = await discoverAuthorViaLayer1(
+        {
+          domain,
+          authorName: rawAuthor,
+          isPersonalSite: false,
+          profileUrl: profilePage.finalUrl,
+          profileHtml: profilePage.html,
+          sameAs: Array.from(sameAs),
+        },
+        env
+      );
+      if (fromProfileHtml.layer !== "none") {
+        layer1 = fromProfileHtml;
       }
-      if (!bio) bio = profSignals.jsonLdAuthorBio || profSignals.metaDescription || null;
-      if (profSignals.feedUrl && isAuthorScopedFeedUrl(profSignals.feedUrl, rawAuthor)) {
-        feedUrl = profSignals.feedUrl;
+    }
+  } else {
+    layer1 = await discoverAuthorViaLayer1(
+      {
+        domain,
+        authorName: rawAuthor,
+        isPersonalSite: false,
+        articleUrl: articlePage?.finalUrl || safeArticleUrl,
+        articleHtml: articlePage?.html || null,
+        sameAs: Array.from(sameAs),
+      },
+      env
+    );
+  }
+
+  // 2b. If Layer 1 discovered a profileUrl (e.g., parent of `/authors/<slug>/feed/`),
+  //     immediately use the in-flight or freshly fetched profile HTML for real portrait + bio
+  //     BEFORE falling back to feed channel icons!
+  if (layer1.profileUrl) {
+    if (!publisherAuthorProfileUrl) {
+      publisherAuthorProfileUrl = layer1.profileUrl;
+    }
+    sameAs.add(layer1.profileUrl);
+    if (
+      !profilePage &&
+      normalizeComparableUrl(fetchedProfileUrl) !== normalizeComparableUrl(layer1.profileUrl)
+    ) {
+      profilePage =
+        earlyProfilePagePromise &&
+        normalizeComparableUrl(earlyProfileTargetUrl) === normalizeComparableUrl(layer1.profileUrl)
+          ? await earlyProfilePagePromise
+          : await fetchHtmlWithTimeout(layer1.profileUrl, 3_000);
+      fetchedProfileUrl = profilePage?.finalUrl || layer1.profileUrl;
+      if (profilePage) {
+        applyProfilePageSignals(profilePage);
       }
-      for (const u of profSignals.jsonLdSameAs) sameAs.add(u);
-      for (const u of profSignals.relMeUrls) sameAs.add(u);
     }
   }
 
-  // 3. Layer 1: RSSHub / RSSHub Radar / Native Author-Scoped RSS Discovery
-  const layer1 = await discoverAuthorViaLayer1(
-    {
+  // 2c. If neither Layer 1 RSS nor article HTML found a profile page yet, probe standard CMS
+  //     author HTML profile pages (`/authors/<slug>/`, `/author/<slug>/`) with bounded 2.5s timeout
+  //     BEFORE falling through to slow paid Firecrawl!
+  if (!profilePage && !publisherAuthorProfileUrl && layer1.layer === "none") {
+    const probedProfile = await probeStandardCmsAuthorProfilePage(
       domain,
-      authorName: rawAuthor,
-      isPersonalSite: false,
-      articleUrl: articlePage?.finalUrl || safeArticleUrl,
-      articleHtml: articlePage?.html || null,
-      profileUrl: profilePage?.finalUrl || publisherAuthorProfileUrl,
-      profileHtml: profilePage?.html || null,
-      sameAs: Array.from(sameAs),
-    },
-    env
-  );
+      rawAuthor,
+      FAST_PROFILE_PROBE_TIMEOUT_MS
+    );
+    if (probedProfile) {
+      profilePage = probedProfile;
+      publisherAuthorProfileUrl = probedProfile.finalUrl;
+      fetchedProfileUrl = probedProfile.finalUrl;
+      sameAs.add(probedProfile.finalUrl);
+      applyProfilePageSignals(probedProfile);
 
-  if (layer1.profileUrl && !publisherAuthorProfileUrl) {
-    publisherAuthorProfileUrl = layer1.profileUrl;
-    sameAs.add(layer1.profileUrl);
+      const fromProbedProfile = await discoverAuthorViaLayer1(
+        {
+          domain,
+          authorName: rawAuthor,
+          isPersonalSite: false,
+          profileUrl: probedProfile.finalUrl,
+          profileHtml: probedProfile.html,
+          sameAs: Array.from(sameAs),
+        },
+        env
+      );
+      if (fromProbedProfile.layer !== "none") {
+        layer1 = fromProbedProfile;
+      }
+    }
   }
+
+  let effectiveLayer1Kind: "rsshub" | "native_rss" | "none" = layer1.layer;
+
   if (layer1.rsshubRoute) rsshubRoute = layer1.rsshubRoute;
   if (
     layer1.feedUrl &&
@@ -3775,11 +4507,15 @@ async function enrichMultiAuthorWriter(
     feedUrl = layer1.feedUrl;
     fetchedPageUrls.push(layer1.feedUrl);
   }
-  if (!avatarUrl && layer1.avatarUrl && (layer1.layer === "rsshub" || isAuthorScopedFeedUrl(layer1.feedUrl || "", rawAuthor))) {
+  if (
+    !avatarUrl &&
+    layer1.avatarUrl &&
+    !isBlockedAuthorAvatar(layer1.avatarUrl) &&
+    (layer1.layer === "rsshub" || isAuthorScopedFeedUrl(layer1.feedUrl || "", rawAuthor))
+  ) {
     avatarUrl = layer1.avatarUrl;
     source = layer1.layer === "rsshub" ? "rsshub_feed" : "native_rss_feed";
   }
-  if (!bio && layer1.bio) bio = layer1.bio;
   for (const a of layer1.articles) {
     appendArticle({
       title: a.title,
@@ -3836,7 +4572,13 @@ async function enrichMultiAuthorWriter(
     if (wikiLookup.result.pageUrl) sameAs.add(wikiLookup.result.pageUrl);
   }
 
-  // 8. Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 5 works (0 credits when Layer 1 already found >= 5!)
+  // 7b. Feed channel description as bio fallback only if profile/personal/Wikipedia had no bio
+  if (!bio && layer1.bio && !isBoilerplateAuthorMetaDescription(layer1.bio, rawAuthor)) {
+    bio = layer1.bio;
+  }
+
+  // 8. Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 5 works
+  //    (Skipped completely at $0 cost when Layer 1 + profile HTML already succeeded.)
   let usedFirecrawl = false;
   if (
     shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: articles.length }) &&
@@ -3861,7 +4603,106 @@ async function enrichMultiAuthorWriter(
       usedFirecrawl = true;
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
-      if (!avatarUrl && fc.avatarUrl) {
+      if (!publisherAuthorProfileUrl && fc.profileUrl) {
+        publisherAuthorProfileUrl = fc.profileUrl;
+      }
+      if (fc.profileUrl) sameAs.add(fc.profileUrl);
+      for (const u of fc.sameAs) sameAs.add(u);
+
+      // 8b. Post-Firecrawl Feedback Loop:
+      //     When Firecrawl discovers a profileUrl (e.g. non-standard `/contributors/...` or `/staff/...`),
+      //     immediately feed it back into bounded Layer 1 native RSS probing (`<profileUrl>/feed/` + pagination)
+      //     AND profile HTML portrait extraction so bare search snippets are upgraded to full dated,
+      //     cover-illustrated articles + real first-party portrait!
+      if (fc.profileUrl) {
+        const shouldFetchPostProfile =
+          normalizeComparableUrl(fetchedProfileUrl) !== normalizeComparableUrl(fc.profileUrl);
+        const shouldProbePostFeed = !feedUrl || effectiveLayer1Kind === "none";
+
+        const [postProfilePage, initialPostLayer1] = await Promise.all([
+          shouldFetchPostProfile
+            ? fetchHtmlWithTimeout(fc.profileUrl, 3_000)
+            : Promise.resolve(null),
+          shouldProbePostFeed
+            ? discoverAuthorViaLayer1(
+                {
+                  domain,
+                  authorName: rawAuthor,
+                  isPersonalSite: false,
+                  profileUrl: fc.profileUrl,
+                  sameAs: Array.from(sameAs),
+                },
+                env
+              )
+            : Promise.resolve(null),
+        ]);
+
+        let postLayer1 = initialPostLayer1;
+        if (postProfilePage) {
+          profilePage = postProfilePage;
+          fetchedProfileUrl = postProfilePage.finalUrl;
+          fetchedPageUrls.push(fc.profileUrl, postProfilePage.finalUrl);
+          nextArchiveUrls.push(
+            ...extractPaginationLinksFromHtml(postProfilePage.html, postProfilePage.finalUrl, domain)
+          );
+          applyProfilePageSignals(postProfilePage, !avatarUrl || source === "firecrawl_search");
+
+          if ((!postLayer1 || postLayer1.layer === "none") && shouldProbePostFeed) {
+            const altPostLayer1 = await discoverAuthorViaLayer1(
+              {
+                domain,
+                authorName: rawAuthor,
+                isPersonalSite: false,
+                profileUrl: postProfilePage.finalUrl,
+                profileHtml: postProfilePage.html,
+                sameAs: Array.from(sameAs),
+              },
+              env
+            );
+            if (altPostLayer1.layer !== "none") {
+              postLayer1 = altPostLayer1;
+            }
+          }
+        }
+
+        if (postLayer1 && postLayer1.layer !== "none") {
+          effectiveLayer1Kind = postLayer1.layer;
+          if (postLayer1.rsshubRoute && !rsshubRoute) rsshubRoute = postLayer1.rsshubRoute;
+          if (
+            postLayer1.feedUrl &&
+            (postLayer1.layer === "rsshub" || isAuthorScopedFeedUrl(postLayer1.feedUrl, rawAuthor))
+          ) {
+            feedUrl = postLayer1.feedUrl;
+            fetchedPageUrls.push(postLayer1.feedUrl);
+          }
+          if (
+            !avatarUrl &&
+            postLayer1.avatarUrl &&
+            !isBlockedAuthorAvatar(postLayer1.avatarUrl) &&
+            (postLayer1.layer === "rsshub" || isAuthorScopedFeedUrl(postLayer1.feedUrl || "", rawAuthor))
+          ) {
+            avatarUrl = postLayer1.avatarUrl;
+            source = postLayer1.layer === "rsshub" ? "rsshub_feed" : "native_rss_feed";
+          }
+          if (!bio && postLayer1.bio && !isBoilerplateAuthorMetaDescription(postLayer1.bio, rawAuthor)) {
+            bio = postLayer1.bio;
+          }
+          // Append native RSS articles FIRST so dated, cover-illustrated entries take top priority
+          for (const a of postLayer1.articles) {
+            appendArticle({
+              title: a.title,
+              url: a.url,
+              published_at: a.published_at,
+              summary: a.summary,
+              source_domain: extractArticleOwnDomain(a.url, domain),
+              source_name: a.source_name || domain,
+              cover_image_url: a.cover_image_url,
+            });
+          }
+        }
+      }
+
+      if (!avatarUrl && fc.avatarUrl && !isBlockedAuthorAvatar(fc.avatarUrl)) {
         avatarUrl = fc.avatarUrl;
         source = fc.avatarSource ?? "firecrawl_scrape";
       }
@@ -3869,10 +4710,6 @@ async function enrichMultiAuthorWriter(
       if (!feedUrl && fc.feedUrl && isAuthorScopedFeedUrl(fc.feedUrl, rawAuthor)) {
         feedUrl = fc.feedUrl;
       }
-      if (!publisherAuthorProfileUrl && fc.profileUrl) {
-        publisherAuthorProfileUrl = fc.profileUrl;
-      }
-      for (const u of fc.sameAs) sameAs.add(u);
       for (const a of fc.articles) appendArticle(a);
     }
   }
@@ -3883,15 +4720,22 @@ async function enrichMultiAuthorWriter(
     for (const a of newsArticles.slice(0, 5)) appendArticle(a);
   }
 
+  // 10. Bounded, fail-safe `<head>` `og:image` / `twitter:image` cover thumbnail backfill
+  //     for any articles that STILL have `cover_image_url === null`
+  const finalArticles = await backfillMissingArticleCovers(articles, {
+    maxProbes: COVER_BACKFILL_MAX_PROBES,
+    timeoutMs: COVER_BACKFILL_TIMEOUT_MS,
+  });
+
   if (!avatarLicense) {
     avatarLicense = inferDefaultAvatarLicense(source);
   }
 
   const finalSource: AuthorAvatarSource = avatarUrl ? source : "multi_author_publication";
   const enrichmentLayer = determineEnrichmentLayer(
-    layer1.layer,
+    effectiveLayer1Kind,
     usedFirecrawl,
-    articles.length > 0 || avatarUrl ? "native_signals" : "none"
+    finalArticles.length > 0 || avatarUrl ? "native_signals" : "none"
   );
 
   return finalizeAndPersistAuthorRecord(
@@ -3910,11 +4754,11 @@ async function enrichMultiAuthorWriter(
       rsshubRoute,
       bio,
       sameAs: Array.from(sameAs).slice(0, 20),
-      articles,
+      articles: finalArticles,
       fetchedPageUrls,
       nextArchiveUrls,
       enrichmentLayer,
-      enrichmentStatus: determineEnrichmentStatus(avatarUrl, articles.length, false),
+      enrichmentStatus: determineEnrichmentStatus(avatarUrl, finalArticles.length, false),
       identityConflict: wikiLookup.disambiguationCandidates.length > 0,
       existingAuthorId: params.existingAuthorId,
       persistToRegistry: true,
@@ -4246,6 +5090,12 @@ async function enrichPersonalSiteAuthor(
     for (const a of newsArticles) appendArticle(a);
   }
 
+  // Bounded `<head>` `og:image` / `twitter:image` cover thumbnail backfill for text-only feeds
+  const finalArticles = await backfillMissingArticleCovers(articles, {
+    maxProbes: COVER_BACKFILL_MAX_PROBES,
+    timeoutMs: COVER_BACKFILL_TIMEOUT_MS,
+  });
+
   if (!avatarLicense) {
     avatarLicense = inferDefaultAvatarLicense(source);
   }
@@ -4262,7 +5112,7 @@ async function enrichPersonalSiteAuthor(
     capturePostHogEvent(
       env,
       "author_feed_fetch_failed",
-      { domain, display_name: displayName, fallback_articles_count: articles.length },
+      { domain, display_name: displayName, fallback_articles_count: finalArticles.length },
       ctx
     );
   }
@@ -4289,11 +5139,11 @@ async function enrichPersonalSiteAuthor(
       rsshubRoute,
       bio,
       sameAs: Array.from(sameAs).slice(0, 25),
-      articles,
+      articles: finalArticles,
       fetchedPageUrls,
       nextArchiveUrls,
       enrichmentLayer,
-      enrichmentStatus: determineEnrichmentStatus(avatarUrl, articles.length, false),
+      enrichmentStatus: determineEnrichmentStatus(avatarUrl, finalArticles.length, false),
       identityConflict,
       existingAuthorId: params.existingAuthorId,
       persistToRegistry: true,

@@ -99,7 +99,23 @@ public final class ReaderPodAppStore {
     public var isPresentingRootAudioSheet: Bool = false
     public var searchQuery: String = ""
 
-    public var items: [LibraryItemViewModel]
+    /// Tracked generation counter bumped on every `items` mutation so O(1) index readers
+    /// retain SwiftUI `@Observable` invalidation without linearly scanning `items`.
+    internal var itemsRevision: Int = 0
+    @ObservationIgnored internal var indexedItemsRevision: Int? = nil
+    @ObservationIgnored internal var savedCanonicalURLKeys: Set<String> = []
+    @ObservationIgnored internal var savedItemIDs: Set<String> = []
+    @ObservationIgnored internal var savedArticleIDs: Set<String> = []
+    @ObservationIgnored internal var itemIndexByID: [String: Int] = [:]
+    @ObservationIgnored internal var itemIndexByCanonicalURLKey: [String: Int] = [:]
+    @ObservationIgnored internal var itemIndexByArticleID: [String: Int] = [:]
+    @ObservationIgnored internal var itemIDsByArticleID: [String: [String]] = [:]
+
+    public var items: [LibraryItemViewModel] {
+        didSet {
+            itemsRevision &+= 1
+        }
+    }
     public var subscriptions: [FeedSubscriptionItem] {
         didSet {
             guard !isHydratingPersistedState else { return }
@@ -150,8 +166,17 @@ public final class ReaderPodAppStore {
             persistLanguagePreferences()
         }
     }
+    /// Tracked generation counter bumped on every `annotations` mutation so O(1) lookup helpers
+    /// notify SwiftUI views while reading from `@ObservationIgnored` indexes.
+    internal var annotationsRevision: Int = 0
+    @ObservationIgnored internal var indexedAnnotationsRevision: Int? = nil
+    @ObservationIgnored internal var indexedAnnotationsItemsRevision: Int? = nil
+    @ObservationIgnored internal var annotationsByItemID: [String: [ReaderAnnotation]] = [:]
+    @ObservationIgnored internal var annotationsByItemAndLocator: [String: [String: [ReaderAnnotation]]] = [:]
+
     public var annotations: [ReaderAnnotation] = [] {
         didSet {
+            annotationsRevision &+= 1
             guard !isHydratingPersistedState else { return }
             persistAnnotations()
         }
@@ -691,12 +716,48 @@ public final class ReaderPodAppStore {
     private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse) {
         let mapped = LiveDiscoverService.mapSections(from: response)
         guard !mapped.liveSections.isEmpty else { return }
+        let allCards = mapped.liveSections.flatMap(\.items)
         // Immediately hydrate Frame-0 author avatars & registry IDs for every Discover card.
-        AuthorDirectory.hydrateDiscoverCards(mapped.liveSections.flatMap(\.items))
+        AuthorDirectory.hydrateDiscoverCards(allCards)
+        // Immediately hydrate Frame-0 permanent R2 publisher brand metadata & warm R2 logo assets.
+        hydrateDiscoverPublisherBrands(allCards)
         liveDiscoverSections = mapped.liveSections
         discoverCatalog = mapped.catalogSections
         discoverRankingEngine = response.rankingEngine
         discoverErrorMessage = nil
+    }
+
+    private func hydrateDiscoverPublisherBrands(_ cards: [DiscoverCardItem]) {
+        var domainsToWarm: [String] = []
+        var seenDomains = Set<String>()
+        for card in cards {
+            let hasBrandMetadata = card.publisherSiteName != nil
+                || card.publisherBrandColor != nil
+                || card.publisherLogoURL != nil
+                || card.publisherLogoSVGURL != nil
+                || card.publisherIconURL != nil
+            guard hasBrandMetadata else { continue }
+            EditorialBrandMetadataCache.recordBrandProfile(
+                domain: card.sourceDomain,
+                siteName: card.publisherSiteName,
+                brandColorHex: card.publisherBrandColor,
+                brandColorSource: card.publisherBrandColor != nil ? "discover_r2" : nil,
+                logoLightURL: card.publisherLogoURL,
+                logoLightSVGURL: card.publisherLogoSVGURL,
+                iconURL: card.publisherIconURL
+            )
+            let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: card.sourceDomain)
+            if !normalizedDomain.isEmpty,
+               (card.publisherLogoURL != nil || card.publisherIconURL != nil),
+               seenDomains.insert(normalizedDomain).inserted {
+                domainsToWarm.append(normalizedDomain)
+            }
+        }
+        #if canImport(UIKit)
+        if !domainsToWarm.isEmpty {
+            PublisherWordmarkService.warmPermanentR2Assets(forDomains: domainsToWarm)
+        }
+        #endif
     }
 
     private func preferredDiscoverTopics() -> [String] {
