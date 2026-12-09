@@ -578,5 +578,28 @@ struct EPUBImportSecurityPolicyTests {
         #expect(throws: EPUBSecurityError.encryptedEntryForbidden(path: "META-INF/encryption.xml")) {
             try EPUBImportSecurityPolicy.assertNoZIPEncryptedOrTruncatedEntries(in: encryptedZIP, enumeratedEntryCount: 1)
         }
+
+        // Non-zero-indexed Data slice works cleanly without index trap
+        var padded = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        padded.append(cleanZIP)
+        let slice = padded.dropFirst(4)
+        try EPUBImportSecurityPolicy.assertNoZIPEncryptedOrTruncatedEntries(in: slice, enumeratedEntryCount: 2)
+
+        // Malicious ZIP64 locator with zip64Offset64 == Int.max rejects cleanly without arithmetic overflow trap
+        var craftedZIP64 = Data(repeating: 0, count: 64)
+        // ZIP64 EOCD Locator (20 bytes) immediately preceding EOCD
+        craftedZIP64.append(contentsOf: [0x50, 0x4B, 0x06, 0x07]) // signature
+        craftedZIP64.append(contentsOf: [0, 0, 0, 0]) // disk number
+        craftedZIP64.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]) // Int.max little-endian
+        craftedZIP64.append(contentsOf: [1, 0, 0, 0]) // total disks
+        // Standard EOCD (22 bytes) with saturated 0xFFFF / 0xFFFFFFFF fields
+        craftedZIP64.append(contentsOf: [0x50, 0x4B, 0x05, 0x06, 0, 0, 0, 0])
+        craftedZIP64.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF]) // entries saturated
+        craftedZIP64.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF]) // cdSize saturated
+        craftedZIP64.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF]) // cdOffset saturated
+        craftedZIP64.append(contentsOf: [0, 0]) // comment len
+        #expect(throws: EPUBSecurityError.self) {
+            try EPUBImportSecurityPolicy.assertNoZIPEncryptedOrTruncatedEntries(in: craftedZIP64, enumeratedEntryCount: 0)
+        }
     }
 }

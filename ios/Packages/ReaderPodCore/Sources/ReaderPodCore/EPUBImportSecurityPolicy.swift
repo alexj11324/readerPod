@@ -613,18 +613,19 @@ public enum EPUBImportSecurityPolicy: Sendable {
         enumeratedEntryCount: Int,
         limits: EPUBSecurityLimits = .default
     ) throws {
-        guard data.count >= 22 else {
+        let bytes = data.startIndex == 0 ? data : Data(data)
+        guard bytes.count >= 22 else {
             throw EPUBSecurityError.corruptArchive(reason: "Archive shorter than ZIP EOCD header")
         }
 
         // Locate End of Central Directory (PK\x05\x06) within the trailing 64 KiB + 22 bytes.
-        let minOffset = max(0, data.count - 65_557)
+        let minOffset = max(0, bytes.count - 65_557)
         var eocdOffset: Int?
-        var pos = data.count - 22
+        var pos = bytes.count - 22
         while pos >= minOffset {
-            if data[pos] == 0x50 && data[pos + 1] == 0x4B && data[pos + 2] == 0x05 && data[pos + 3] == 0x06 {
-                let commentLen = Int(readLittleEndianUInt16(data, at: pos + 20))
-                if pos + 22 + commentLen <= data.count {
+            if bytes[pos] == 0x50 && bytes[pos + 1] == 0x4B && bytes[pos + 2] == 0x05 && bytes[pos + 3] == 0x06 {
+                let commentLen = Int(readLittleEndianUInt16(bytes, at: pos + 20))
+                if pos + 22 + commentLen <= bytes.count {
                     eocdOffset = pos
                     break
                 }
@@ -635,31 +636,31 @@ public enum EPUBImportSecurityPolicy: Sendable {
             throw EPUBSecurityError.corruptArchive(reason: "Missing ZIP End of Central Directory record")
         }
 
-        var expectedEntries = UInt64(readLittleEndianUInt16(data, at: eocd + 10))
-        var cdSize = UInt64(readLittleEndianUInt32(data, at: eocd + 12))
-        var cdOffset = UInt64(readLittleEndianUInt32(data, at: eocd + 16))
+        var expectedEntries = UInt64(readLittleEndianUInt16(bytes, at: eocd + 10))
+        var cdSize = UInt64(readLittleEndianUInt32(bytes, at: eocd + 12))
+        var cdOffset = UInt64(readLittleEndianUInt32(bytes, at: eocd + 16))
 
         // Resolve ZIP64 EOCD Locator (PK\x06\x07) & Record (PK\x06\x06) when 32-bit fields are saturated.
         if expectedEntries == 0xFFFF || cdSize == 0xFFFF_FFFF || cdOffset == 0xFFFF_FFFF {
             let locatorOffset = eocd - 20
             guard locatorOffset >= 0,
-                  data[locatorOffset] == 0x50, data[locatorOffset + 1] == 0x4B,
-                  data[locatorOffset + 2] == 0x06, data[locatorOffset + 3] == 0x07 else {
+                  bytes[locatorOffset] == 0x50, bytes[locatorOffset + 1] == 0x4B,
+                  bytes[locatorOffset + 2] == 0x06, bytes[locatorOffset + 3] == 0x07 else {
                 throw EPUBSecurityError.corruptArchive(reason: "Missing ZIP64 EOCD locator")
             }
-            let zip64Offset64 = readLittleEndianUInt64(data, at: locatorOffset + 8)
-            guard zip64Offset64 <= UInt64(Int.max),
-                  Int(zip64Offset64) + 56 <= data.count else {
+            let zip64Offset64 = readLittleEndianUInt64(bytes, at: locatorOffset + 8)
+            guard bytes.count >= 56,
+                  zip64Offset64 <= UInt64(bytes.count - 56) else {
                 throw EPUBSecurityError.corruptArchive(reason: "Out-of-bounds ZIP64 EOCD record")
             }
             let z64 = Int(zip64Offset64)
-            guard data[z64] == 0x50, data[z64 + 1] == 0x4B,
-                  data[z64 + 2] == 0x06, data[z64 + 3] == 0x06 else {
+            guard bytes[z64] == 0x50, bytes[z64 + 1] == 0x4B,
+                  bytes[z64 + 2] == 0x06, bytes[z64 + 3] == 0x06 else {
                 throw EPUBSecurityError.corruptArchive(reason: "Invalid ZIP64 EOCD signature")
             }
-            expectedEntries = readLittleEndianUInt64(data, at: z64 + 32)
-            cdSize = readLittleEndianUInt64(data, at: z64 + 40)
-            cdOffset = readLittleEndianUInt64(data, at: z64 + 48)
+            expectedEntries = readLittleEndianUInt64(bytes, at: z64 + 32)
+            cdSize = readLittleEndianUInt64(bytes, at: z64 + 40)
+            cdOffset = readLittleEndianUInt64(bytes, at: z64 + 48)
         }
 
         if expectedEntries > UInt64(limits.maxEntryCount) {
@@ -668,8 +669,8 @@ public enum EPUBImportSecurityPolicy: Sendable {
                 maxCount: limits.maxEntryCount
             )
         }
-        guard cdOffset <= UInt64(data.count),
-              cdSize <= UInt64(data.count) - cdOffset else {
+        guard cdOffset <= UInt64(bytes.count),
+              cdSize <= UInt64(bytes.count) - cdOffset else {
             throw EPUBSecurityError.corruptArchive(reason: "Central Directory bounds exceed archive size")
         }
 
@@ -678,16 +679,16 @@ public enum EPUBImportSecurityPolicy: Sendable {
         var scannedCount = 0
 
         while cursor + 46 <= cdEnd {
-            guard data[cursor] == 0x50, data[cursor + 1] == 0x4B,
-                  data[cursor + 2] == 0x01, data[cursor + 3] == 0x02 else {
+            guard bytes[cursor] == 0x50, bytes[cursor + 1] == 0x4B,
+                  bytes[cursor + 2] == 0x01, bytes[cursor + 3] == 0x02 else {
                 throw EPUBSecurityError.corruptArchive(reason: "Corrupt Central Directory header signature")
             }
 
-            let gpbf = readLittleEndianUInt16(data, at: cursor + 8)
-            let compressionMethod = readLittleEndianUInt16(data, at: cursor + 10)
-            let nameLen = Int(readLittleEndianUInt16(data, at: cursor + 28))
-            let extraLen = Int(readLittleEndianUInt16(data, at: cursor + 30))
-            let commentLen = Int(readLittleEndianUInt16(data, at: cursor + 32))
+            let gpbf = readLittleEndianUInt16(bytes, at: cursor + 8)
+            let compressionMethod = readLittleEndianUInt16(bytes, at: cursor + 10)
+            let nameLen = Int(readLittleEndianUInt16(bytes, at: cursor + 28))
+            let extraLen = Int(readLittleEndianUInt16(bytes, at: cursor + 30))
+            let commentLen = Int(readLittleEndianUInt16(bytes, at: cursor + 32))
 
             let nameStart = cursor + 46
             let nameEnd = nameStart + nameLen
@@ -696,7 +697,7 @@ public enum EPUBImportSecurityPolicy: Sendable {
                 throw EPUBSecurityError.corruptArchive(reason: "Truncated Central Directory entry record")
             }
 
-            let nameData = data.subdata(in: nameStart..<nameEnd)
+            let nameData = bytes.subdata(in: nameStart..<nameEnd)
             let rawName = String(data: nameData, encoding: .utf8)
                 ?? String(data: nameData, encoding: .isoLatin1)
                 ?? "<unnamed>"
