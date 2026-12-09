@@ -36,7 +36,7 @@ struct AuthorIdentityAndIATests {
             progressLocatorID: nil,
             progressRatio: 0,
             blocks: [
-                ContentBlock(locatorID: "b0", blockType: "cover", plainText: "", mediaRef: coverURL.absoluteString, position: 0)
+                ContentBlock(locatorID: "b0", position: 0, blockType: "cover", plainText: "", mediaRef: coverURL.absoluteString)
             ],
             transcriptMetadata: nil,
             transcriptSegments: [],
