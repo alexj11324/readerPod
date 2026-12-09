@@ -103,7 +103,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
           );
         }
 
-        if (url === "https://api.firecrawl.dev/v1/search") {
+        if (url === "https://api.firecrawl.dev/v2/search") {
           firecrawlSearchCalled = true;
           assert.equal(init?.headers?.Authorization || new Headers(init?.headers).get("Authorization"), "Bearer fc-test-key");
           return Response.json({
@@ -129,7 +129,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
           });
         }
 
-        if (url === "https://api.firecrawl.dev/v1/scrape") {
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
           return Response.json({
             success: true,
             data: {
@@ -146,7 +146,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
           });
         }
 
-        if (url === "https://api.firecrawl.dev/v1/map") {
+        if (url === "https://api.firecrawl.dev/v2/map") {
           return Response.json({ success: true, links: [] });
         }
 

@@ -386,7 +386,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
     assert.equal(byokTransport.mode, "cf_ai_gateway_byok");
     assert.equal(
       byokTransport.baseUrl,
-      "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1"
+      "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2"
     );
     assert.equal(byokTransport.headers["cf-aig-authorization"], "Bearer aig-secret-token");
     assert.equal(byokTransport.headers["cf-aig-byok-alias"], "default");
@@ -401,7 +401,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
       FIRECRAWL_API_KEY: "fc-direct-key",
     });
     assert.equal(directTransport.mode, "direct");
-    assert.equal(directTransport.baseUrl, "https://api.firecrawl.dev/v1");
+    assert.equal(directTransport.baseUrl, "https://api.firecrawl.dev/v2");
     assert.equal(directTransport.headers.Authorization, "Bearer fc-direct-key");
     assert.equal(directTransport.headers["cf-aig-authorization"], undefined);
 
@@ -418,13 +418,13 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
           cfAigAuth: headers.get("cf-aig-authorization"),
           byokAlias: headers.get("cf-aig-byok-alias"),
         });
-        if (url.endsWith("/v1/search")) {
+        if (url.endsWith("/v2/search")) {
           return Response.json({
             success: true,
             data: [{ title: "BYOK Essay", url: "https://byok.example/essay-1" }],
           });
         }
-        if (url.endsWith("/v1/scrape")) {
+        if (url.endsWith("/v2/scrape")) {
           return Response.json({
             success: true,
             data: { json: { display_name: "BYOK Writer", articles: [] } },
@@ -447,7 +447,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
 
       assert.equal(
         seenRequests[0].url,
-        "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/search"
+        "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2/search"
       );
       assert.equal(seenRequests[0].cfAigAuth, "Bearer aig-live-tok");
       assert.equal(seenRequests[0].byokAlias, "default");
@@ -455,7 +455,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
 
       assert.equal(
         seenRequests[1].url,
-        "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/scrape"
+        "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2/scrape"
       );
       assert.equal(seenRequests[1].authorization, null, "BYOK scrape MUST NOT send Authorization header");
 
@@ -465,7 +465,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
         { query: '"Direct Writer"' }
       );
       assert.equal(directSearch.ok, true);
-      assert.equal(seenRequests[2].url, "https://api.firecrawl.dev/v1/search");
+      assert.equal(seenRequests[2].url, "https://api.firecrawl.dev/v2/search");
       assert.equal(seenRequests[2].authorization, "Bearer fc-fallback-key");
       assert.equal(seenRequests[2].cfAigAuth, null);
     } finally {
@@ -482,10 +482,10 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
         const body = init?.body ? JSON.parse(String(init.body)) : null;
         recordedCalls.push({ url, method: init?.method, body });
 
-        assert.ok(url.startsWith("https://api.firecrawl.dev/v1/"), `Must only call Firecrawl Cloud: ${url}`);
+        assert.ok(url.startsWith("https://api.firecrawl.dev/v2/"), `Must only call Firecrawl Cloud: ${url}`);
         assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer fc-live-test");
 
-        if (url === "https://api.firecrawl.dev/v1/search") {
+        if (url === "https://api.firecrawl.dev/v2/search") {
           return Response.json({
             success: true,
             data: {
@@ -507,7 +507,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
             },
           });
         }
-        if (url === "https://api.firecrawl.dev/v1/scrape") {
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
           return Response.json({
             success: true,
             data: {
@@ -525,7 +525,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
             },
           });
         }
-        if (url === "https://api.firecrawl.dev/v1/map") {
+        if (url === "https://api.firecrawl.dev/v2/map") {
           return Response.json({
             success: true,
             links: [
@@ -534,10 +534,10 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
             ],
           });
         }
-        if (url === "https://api.firecrawl.dev/v1/batch/scrape") {
+        if (url === "https://api.firecrawl.dev/v2/batch/scrape") {
           return Response.json({ success: true, id: "batch-123" });
         }
-        if (url === "https://api.firecrawl.dev/v1/batch/scrape/batch-123") {
+        if (url === "https://api.firecrawl.dev/v2/batch/scrape/batch-123") {
           return Response.json({
             status: "completed",
             data: [
@@ -545,10 +545,10 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
             ],
           });
         }
-        if (url === "https://api.firecrawl.dev/v1/crawl") {
+        if (url === "https://api.firecrawl.dev/v2/crawl") {
           return Response.json({ success: true, id: "crawl-456" });
         }
-        if (url === "https://api.firecrawl.dev/v1/crawl/crawl-456") {
+        if (url === "https://api.firecrawl.dev/v2/crawl/crawl-456") {
           return Response.json({
             status: "completed",
             data: [
@@ -607,7 +607,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input.url;
-        if (url.endsWith("/custom-firecrawl/v1/search")) {
+        if (url.endsWith("/custom-firecrawl/v2/search")) {
           return Response.json({
             success: true,
             data: [
@@ -630,7 +630,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
             ],
           });
         }
-        if (url.endsWith("/custom-firecrawl/v1/scrape")) {
+        if (url.endsWith("/custom-firecrawl/v2/scrape")) {
           return Response.json({
             success: true,
             data: {
@@ -752,7 +752,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input.url;
-        if (url === "https://api.firecrawl.dev/v1/search") {
+        if (url === "https://api.firecrawl.dev/v2/search") {
           firecrawlCalls += 1;
           return Response.json({
             success: true,
@@ -764,7 +764,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
             ],
           });
         }
-        if (url === "https://api.firecrawl.dev/v1/scrape") {
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
           firecrawlCalls += 1;
           return Response.json({
             success: true,
