@@ -1,4 +1,5 @@
 import Foundation
+import os
 import OSLog
 import ReaderPodCore
 
@@ -67,12 +68,26 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
             operationID: operationID
         )
 
+        let releaseOnce = OSAllocatedUnfairLock<Bool>(initialState: false)
         return try await withTaskCancellationHandler {
-            let result = try await task.value
-            releaseWaiter(forKey: key, cancelIfLast: false)
-            return result
+            defer {
+                if releaseOnce.withLock({ released in
+                    guard !released else { return false }
+                    released = true
+                    return true
+                }) {
+                    releaseWaiter(forKey: key, cancelIfLast: false)
+                }
+            }
+            return try await task.value
         } onCancel: {
-            releaseWaiter(forKey: key, cancelIfLast: true)
+            if releaseOnce.withLock({ released in
+                guard !released else { return false }
+                released = true
+                return true
+            }) {
+                releaseWaiter(forKey: key, cancelIfLast: true)
+            }
         }
     }
 

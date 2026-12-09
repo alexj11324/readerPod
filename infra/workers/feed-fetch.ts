@@ -126,6 +126,8 @@ export interface EdgeFeedFetchErrorResponse {
   request_id: string;
 }
 
+export interface FeedFetchEnv {}
+
 /**
  * Accepts a safe client-provided `X-Request-Id` (`^[A-Za-z0-9_-]{8,64}$`) or generates a fresh UUIDv4.
  * Rejects URLs, emails, whitespace, tokens, or oversized strings to guarantee zero PII leakage.
@@ -140,12 +142,14 @@ export function resolveSafeRequestId(request: Request): string {
 
 /**
  * Returns a Response carrying the safe `X-Request-Id` header without mutating immutable responses.
+ * Preserves 101 WebSocket upgrades and avoids redundant stream wrapping when `X-Request-Id` is already present.
  */
 export function withRequestIdHeader(response: Response, requestId: string): Response {
-  const headers = new Headers(response.headers);
-  if (!headers.get("X-Request-Id")) {
-    headers.set("X-Request-Id", requestId);
+  if (response.status < 200 || response.status > 599 || response.headers.get("X-Request-Id")) {
+    return response;
   }
+  const headers = new Headers(response.headers);
+  headers.set("X-Request-Id", requestId);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -542,7 +546,7 @@ function buildSuccessResponse(
  */
 export async function handleFeedFetch(
   request: Request,
-  _env?: Record<string, unknown>,
+  _env?: FeedFetchEnv,
   _ctx?: ExecutionContext
 ): Promise<Response> {
   const requestId = resolveSafeRequestId(request);

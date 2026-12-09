@@ -2,6 +2,7 @@ import CryptoKit
 #if canImport(ImageIO)
 import ImageIO
 #endif
+import os
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -196,12 +197,26 @@ public final class RemoteImageCache: @unchecked Sendable {
             maxPixelSize: maxPixelSize,
             bypassCache: bypassCache
         )
+        let releaseOnce = OSAllocatedUnfairLock<Bool>(initialState: false)
         return await withTaskCancellationHandler {
-            let result = await task.value
-            releaseWaiter(forKey: inFlightKey, cancelIfLast: false)
-            return result
+            defer {
+                if releaseOnce.withLock({ released in
+                    guard !released else { return false }
+                    released = true
+                    return true
+                }) {
+                    releaseWaiter(forKey: inFlightKey, cancelIfLast: false)
+                }
+            }
+            return await task.value
         } onCancel: {
-            releaseWaiter(forKey: inFlightKey, cancelIfLast: true)
+            if releaseOnce.withLock({ released in
+                guard !released else { return false }
+                released = true
+                return true
+            }) {
+                releaseWaiter(forKey: inFlightKey, cancelIfLast: true)
+            }
         }
     }
 

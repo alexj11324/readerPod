@@ -293,5 +293,6 @@ describe("Edge Canonical Feed Fetcher (POST /v1/feeds/fetch) & sspai.com Golden 
 
     const wrapped = withRequestIdHeader(Response.json({ ok: true }), "req-abc-12345");
     assert.equal(wrapped.headers.get("X-Request-Id"), "req-abc-12345");
+    assert.strictEqual(withRequestIdHeader(wrapped, "req-different-999"), wrapped);
   });
 });
