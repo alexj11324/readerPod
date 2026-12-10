@@ -1,0 +1,197 @@
+import { getContainer } from "@cloudflare/containers";
+import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSourceDef } from "./discover";
+
+const DJANGO_SYNC_TIMEOUT_MS = 6_000;
+const DJANGO_SYNC_BATCH_SIZE = 100;
+
+export interface DiscoverCatalogPgSyncEnv {
+  CONTENT_BUCKET?: R2Bucket;
+  IMPORT_QUEUE?: Queue<unknown>;
+  DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
+  BACKEND_ORIGIN?: string;
+  WORKER_SHARED_SECRET?: string;
+  INTERNAL_WORKER_SECRET?: string;
+}
+
+export interface DiscoverCatalogPgSyncQueueMessage {
+  kind: "discover_catalog_pg_sync";
+  sync_key: string;
+  run_date: string;
+  queued_at: string;
+  canonical_urls?: string[];
+}
+
+function backendConfigured(env: DiscoverCatalogPgSyncEnv): boolean {
+  return Boolean(env.DJANGO_BACKEND || (env.BACKEND_ORIGIN || "").trim());
+}
+
+export async function enqueueDiscoverCatalogPgSync(
+  env: DiscoverCatalogPgSyncEnv,
+  message: Omit<DiscoverCatalogPgSyncQueueMessage, "kind" | "queued_at">
+): Promise<boolean> {
+  if (!env.IMPORT_QUEUE || !backendConfigured(env)) return false;
+  try {
+    await env.IMPORT_QUEUE.send({
+      kind: "discover_catalog_pg_sync",
+      queued_at: new Date().toISOString(),
+      ...message,
+    } satisfies DiscoverCatalogPgSyncQueueMessage);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sourcePayload(source: DiscoverSourceDef): Record<string, unknown> {
+  return {
+    slug: source.slug,
+    name: source.name,
+    domain: source.domain,
+    feed_url: source.feedUrl,
+    adapter: source.adapter || "rss",
+    source_category: source.sourceCategory || "independent_blog",
+    topics: source.topics || [],
+    daily_candidate_budget: source.dailyCandidateBudget || 35,
+  };
+}
+
+function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
+  return {
+    canonical_url: item.canonical_url,
+    title: item.title,
+    summary: item.summary || "",
+    author_name: item.author_name || "",
+    source_slug: item.source_slug,
+    source_name: item.source_name,
+    source_domain: item.source_domain,
+    cover_image_url: item.cover_image_url || null,
+    detected_language: item.detected_language || "en",
+    topics: item.topics || [],
+    reading_time_minutes: item.reading_time_minutes || 5,
+    word_count: item.word_count || Math.max(1, (item.reading_time_minutes || 5) * 225),
+    published_at: item.published_at || null,
+    curation_at: item.curation_at || null,
+    discovered_at: item.discovered_at || null,
+    content_kind: item.content_kind || "article",
+    external_guid: item.external_guid || null,
+    audio_enclosure_url: item.audio_enclosure_url || "",
+    duration_seconds: item.duration_seconds ?? null,
+    metadata_enrichment_state: item.metadata_enrichment_state || null,
+    metadata_failure_reason: item.metadata_failure_reason || null,
+  };
+}
+
+async function postBatchToDjango(
+  env: DiscoverCatalogPgSyncEnv,
+  payload: Record<string, unknown>
+): Promise<void> {
+  const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (workerSecret) headers["X-Worker-Secret"] = workerSecret;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DJANGO_SYNC_TIMEOUT_MS);
+  try {
+    let resp: Response;
+    const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
+    if (backendOrigin) {
+      resp = await fetch(`${backendOrigin}/v1/discover/catalog/upsert-batch`, {
+        method: "POST",
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify(payload),
+      });
+    } else if (env.DJANGO_BACKEND) {
+      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+      resp = await container.fetch(
+        new Request("https://django.readerpod.internal/v1/discover/catalog/upsert-batch", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+        })
+      );
+    } else {
+      return;
+    }
+
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      throw new Error(`django_catalog_sync_http_${resp.status}:${body.slice(0, 160)}`);
+    }
+    const result = (await resp.json().catch(() => null)) as { skipped_items?: number } | null;
+    if ((result?.skipped_items || 0) > 0) {
+      throw new Error(`django_catalog_sync_skipped_items_${result?.skipped_items}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function syncCatalogItemsToPostgres(
+  env: DiscoverCatalogPgSyncEnv,
+  items: DiscoverCatalogArticle[],
+  sources: readonly DiscoverSourceDef[],
+  runDate: string,
+  syncKey: string
+): Promise<number> {
+  if (!backendConfigured(env) || items.length === 0) return 0;
+  const sourceBySlug = new Map(sources.map((source) => [source.slug, source]));
+  const sourcePayloads = Array.from(
+    new Set(items.map((item) => item.source_slug))
+  )
+    .map((slug) => sourceBySlug.get(slug))
+    .filter((source): source is DiscoverSourceDef => Boolean(source))
+    .map(sourcePayload);
+
+  let synced = 0;
+  for (let offset = 0; offset < items.length; offset += DJANGO_SYNC_BATCH_SIZE) {
+    const chunk = items.slice(offset, offset + DJANGO_SYNC_BATCH_SIZE);
+    await postBatchToDjango(env, {
+      run_date: runDate,
+      sync_key: `${syncKey}:chunk:${Math.floor(offset / DJANGO_SYNC_BATCH_SIZE)}`,
+      sources: sourcePayloads,
+      items: chunk.map(itemPayload),
+    });
+    synced += chunk.length;
+  }
+  return synced;
+}
+
+export async function handleDiscoverCatalogPgSyncQueue(
+  messages: Message<DiscoverCatalogPgSyncQueueMessage>[],
+  env: DiscoverCatalogPgSyncEnv,
+  sources: readonly DiscoverSourceDef[]
+): Promise<void> {
+  if (messages.length === 0) return;
+  if (!env.CONTENT_BUCKET || !backendConfigured(env)) {
+    for (const message of messages) message.ack();
+    return;
+  }
+
+  const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
+  if (!object) {
+    for (const message of messages) message.ack();
+    return;
+  }
+  const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
+  const catalogItems = Array.isArray(snapshot.items) ? snapshot.items : [];
+
+  for (const message of messages) {
+    try {
+      const body = message.body;
+      const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
+        ? new Set(body.canonical_urls)
+        : null;
+      const items = wanted
+        ? catalogItems.filter((item) => wanted.has(item.canonical_url))
+        : catalogItems;
+      await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key);
+      message.ack();
+    } catch {
+      message.retry({ delaySeconds: 60 });
+    }
+  }
+}

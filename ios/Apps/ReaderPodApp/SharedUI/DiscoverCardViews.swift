@@ -438,10 +438,12 @@ public struct DiscoverEditorialCardView: View {
                 Label("Hide This Article", systemImage: "hand.thumbsdown")
             }
 
-            Button(role: .destructive) {
-                onNotInterested(.author(card.primaryAuthor))
-            } label: {
-                Label("Less from \(card.primaryAuthor)", systemImage: "person.slash")
+            if !card.authors.isEmpty {
+                Button(role: .destructive) {
+                    onNotInterested(.author(card.primaryAuthor))
+                } label: {
+                    Label("Less from \(card.primaryAuthor)", systemImage: "person.slash")
+                }
             }
 
             Button(role: .destructive) {
