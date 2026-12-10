@@ -551,11 +551,9 @@ export function isFeedAuthoredByTarget(
     return true;
   }
 
-  const evidenceNames = (
-    parsed.authorEvidenceNames && parsed.authorEvidenceNames.length > 0
-      ? parsed.authorEvidenceNames
-      : parsed.articles.map((a) => a.author_name || "")
-  ).filter((name) => Boolean(name && name.trim()));
+  // Channel-level RSS managingEditor/feed author fallback is not per-work authorship evidence.
+  // Missing item bylines are neutral for author-scoped feeds; only explicit entry bylines can disprove ownership.
+  const evidenceNames = (parsed.authorEvidenceNames || []).filter((name) => Boolean(name && name.trim()));
   if (evidenceNames.length >= 2) {
     const matchCount = evidenceNames.filter((name) => authorNamesMatchForFeed(target, name)).length;
     if (matchCount === 0) return false;

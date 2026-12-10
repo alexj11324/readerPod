@@ -561,6 +561,40 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     }
   });
 
+  it("does not treat an RSS channel managing editor as per-entry authorship evidence", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Alice Chen Essays</title>
+          <managingEditor>editor@mixed.example (Morgan Editor)</managingEditor>
+          <item>
+            <title>First Essay</title>
+            <link>https://mixed.example/alice/first-essay</link>
+            <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+          </item>
+          <item>
+            <title>Second Essay</title>
+            <link>https://mixed.example/alice/second-essay</link>
+            <pubDate>Tue, 08 Dec 2026 11:00:00 GMT</pubDate>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://mixed.example/authors/alice-chen/feed/",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 2);
+    assert.equal(parsed?.articles[0].author_name, "Morgan Editor");
+    assert.equal(
+      isFeedAuthoredByTarget(parsed, "Alice Chen"),
+      true,
+      "missing item bylines must remain neutral; a channel editor is not a conflicting writer"
+    );
+  });
+
   it("preserves Media RSS audio playback links without an enclosure", () => {
     const rss = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">

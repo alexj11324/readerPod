@@ -698,9 +698,10 @@ export function parseCanonicalFeed(
     null;
 
   const dcFeed = feed.dc as { creators?: string[] } | undefined;
+  const managingEditor = feed.managingEditor as string | { name?: string } | undefined;
   const authorName =
     normalizeAuthorLabel(itunesFeed?.author) ||
-    normalizeAuthorLabel(feed.managingEditor) ||
+    normalizeAuthorLabel(typeof managingEditor === "string" ? managingEditor : managingEditor?.name) ||
     normalizeAuthorLabel(dcFeed?.creators?.[0]) ||
     null;
 
