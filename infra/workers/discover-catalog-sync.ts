@@ -38,6 +38,10 @@ function catalogSyncProgressKey(syncKey: string): string {
   return `discover/pg_sync_progress/${encodeURIComponent(syncKey)}.json`;
 }
 
+function catalogSyncLeaseKey(syncKey: string): string {
+  return `discover/pg_sync_lease/${encodeURIComponent(syncKey)}.json`;
+}
+
 interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMessage {
   captured_items?: DiscoverCatalogArticle[];
   queue_publish_state?: "pending" | "sent";
@@ -45,6 +49,7 @@ interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMess
 }
 
 const CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS = 30 * 60 * 1000;
+const CATALOG_SYNC_LEASE_TTL_MS = 15 * 60 * 1000;
 
 function catalogSyncRetryDelaySeconds(attempts: number | undefined): number {
   const exponent = Math.max(0, (attempts || 1) - 1);
@@ -85,6 +90,67 @@ async function captureCatalogItemsForOutbox(
   if (!canonicalUrls || canonicalUrls.length === 0) return items;
   const wanted = new Set(canonicalUrls);
   return items.filter((item) => wanted.has(item.canonical_url));
+}
+
+interface DiscoverCatalogSyncLeaseRecord {
+  kind: "discover_catalog_pg_sync_lease";
+  sync_key: string;
+  owner: string;
+  acquired_at: string;
+  expires_at: string;
+}
+
+function catalogSyncLeaseWriteOptions(object: R2ObjectBody | null): R2PutOptions {
+  const etag = object?.etag || object?.httpEtag?.replace(/^W\//, "");
+  return {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+    onlyIf: etag ? { etagMatches: etag } : object ? undefined : new Headers({ "if-none-match": "*" }),
+  };
+}
+
+async function acquireCatalogSyncLease(env: DiscoverCatalogPgSyncEnv, syncKey: string): Promise<string | null> {
+  if (!env.CONTENT_BUCKET) return "no-r2-lease";
+  const key = catalogSyncLeaseKey(syncKey);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const object = await env.CONTENT_BUCKET.get(key);
+    if (object) {
+      const existing = (await object.json().catch(() => null)) as Partial<DiscoverCatalogSyncLeaseRecord> | null;
+      const expiresAtMs = Date.parse(existing?.expires_at || "");
+      if (Number.isFinite(expiresAtMs) && expiresAtMs > Date.now()) return null;
+    }
+    const now = new Date();
+    const lease: DiscoverCatalogSyncLeaseRecord = {
+      kind: "discover_catalog_pg_sync_lease",
+      sync_key: syncKey,
+      owner: crypto.randomUUID(),
+      acquired_at: now.toISOString(),
+      expires_at: new Date(now.getTime() + CATALOG_SYNC_LEASE_TTL_MS).toISOString(),
+    };
+    const written = await env.CONTENT_BUCKET.put(key, JSON.stringify(lease), catalogSyncLeaseWriteOptions(object));
+    if (written) return lease.owner;
+  }
+  return null;
+}
+
+async function releaseCatalogSyncLease(
+  env: DiscoverCatalogPgSyncEnv,
+  syncKey: string,
+  owner: string
+): Promise<void> {
+  if (!env.CONTENT_BUCKET || owner === "no-r2-lease") return;
+  const key = catalogSyncLeaseKey(syncKey);
+  const object = await env.CONTENT_BUCKET.get(key);
+  if (!object) return;
+  const existing = (await object.json().catch(() => null)) as Partial<DiscoverCatalogSyncLeaseRecord> | null;
+  if (existing?.owner !== owner) return;
+  await env.CONTENT_BUCKET.put(
+    key,
+    JSON.stringify({
+      ...existing,
+      expires_at: new Date().toISOString(),
+    }),
+    catalogSyncLeaseWriteOptions(object)
+  );
 }
 
 async function readCatalogSyncOutboxRecord(
@@ -800,6 +866,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
   const catalogItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
 
   for (const message of messages) {
+    let leaseOwner: string | null = null;
     try {
       const body = message.body;
       const successRecord = await readCatalogSyncSuccessRecord(env, body.sync_key);
@@ -816,6 +883,14 @@ export async function handleDiscoverCatalogPgSyncQueue(
       };
       if (isCompletedCatalogSyncRedelivery(effectiveMessage, successRecord)) {
         await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
+        message.ack();
+        continue;
+      }
+      // Queue redelivery can overlap with an earlier invocation that is still inside a long Django
+      // chunk. The durable outbox already makes the message recoverable, so duplicates may ack while
+      // the single active lease holder continues; the lease expires at the consumer wall-clock limit.
+      leaseOwner = await acquireCatalogSyncLease(env, body.sync_key);
+      if (!leaseOwner) {
         message.ack();
         continue;
       }
@@ -895,6 +970,10 @@ export async function handleDiscoverCatalogPgSyncQueue(
       message.ack();
     } catch {
       message.retry({ delaySeconds: catalogSyncRetryDelaySeconds(message.attempts) });
+    } finally {
+      if (leaseOwner) {
+        await releaseCatalogSyncLease(env, message.body.sync_key, leaseOwner).catch(() => undefined);
+      }
     }
   }
 }
