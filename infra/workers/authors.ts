@@ -2673,6 +2673,10 @@ function googleNewsEvidenceHostMatchesArticle(candidate: ResolvedAuthorArticle, 
   return Boolean(sourceHost && articleHost && sourceHost === articleHost);
 }
 
+function isGoogleNewsRecallEnabled(env?: AuthorResolveEnv | RssHubEnv): boolean {
+  return (env?.GOOGLE_NEWS_RECALL_ENABLED || "").trim().toLowerCase() === "true";
+}
+
 async function fetchGoogleNewsRssArticles(
   authorName: string,
   publisherDomain?: string | null,
@@ -5446,7 +5450,7 @@ async function enrichXAuthor(
   }
 
   // Fallback to Google News RSS only if zero articles found
-  if (articles.length === 0 && displayName.split(/\s+/).length >= 2) {
+  if (articles.length === 0 && displayName.split(/\s+/).length >= 2 && isGoogleNewsRecallEnabled(env)) {
     const newsArticles = await fetchGoogleNewsRssArticles(displayName);
     for (const a of newsArticles) {
       const host = normalizeDomain(null, a.url);
@@ -6040,7 +6044,7 @@ async function enrichMultiAuthorWriter(
   // Google News is a free recall-candidate layer, not an acceptance decision. Exact
   // author-name items can reveal publisher author archives that ordinary CMS probes miss;
   // those archives then enter the normal Layer 1/archive verification pipeline.
-  if (rawAuthor.split(/\s+/).length >= 2) {
+  if (rawAuthor.split(/\s+/).length >= 2 && isGoogleNewsRecallEnabled(env)) {
     const targetedGoogleCandidates = await fetchGoogleNewsRssArticles(rawAuthor, domain);
     const broadGoogleCandidates = domain
       ? await fetchGoogleNewsRssArticles(rawAuthor, null, (title) => {
@@ -6616,7 +6620,7 @@ async function enrichMultiAuthorWriter(
   }
 
   // 9. Last-resort Google News RSS only if zero articles found after Layer 1 + Layer 2
-  if (articles.length === 0) {
+  if (articles.length === 0 && isGoogleNewsRecallEnabled(env)) {
     const newsArticles = await fetchGoogleNewsRssArticles(rawAuthor);
     for (const a of newsArticles.slice(0, 5)) appendArticle(a);
   }
@@ -7003,7 +7007,7 @@ async function enrichPersonalSiteAuthor(
   }
 
   // Universal Google News RSS fallback ONLY if neither feed nor HTML nor Firecrawl found articles
-  if (!feedUrl && articles.length === 0) {
+  if (!feedUrl && articles.length === 0 && isGoogleNewsRecallEnabled(env)) {
     const newsArticles = await fetchGoogleNewsRssArticles(displayName);
     for (const a of newsArticles) appendArticle(a);
   }

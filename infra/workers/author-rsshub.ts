@@ -39,6 +39,8 @@ export interface RssHubEnv {
   RSSHUB_CONTAINER?: RssHubContainerNamespace;
   RSSHUB_KEEP_WARM?: boolean;
   CONTENT_BUCKET?: R2Bucket;
+  /** Explicit compliance gate for Google News recall. news.google.com/robots.txt disallows automated access outside a small set of HTML paths, so production must not enable this unless permission is verified. */
+  GOOGLE_NEWS_RECALL_ENABLED?: string;
 }
 
 export interface RssHubRadarRule {
