@@ -135,6 +135,7 @@ export const EXPLICIT_USER_AI_TRIGGERS: ReadonlySet<string> = new Set([
   "user_tap_summary",
   "user_tap_tts",
   "user_tap_stt",
+  "user_request_entity_resolve",
   "user_explicit_request",
 ]);
 
