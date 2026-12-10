@@ -194,8 +194,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     resetDiscoverCacheForTests();
   });
 
-  it("curates at least 20 flagship sources with unique slugs and valid URLs", () => {
-    assert.ok(CURATED_DISCOVER_SOURCES.length >= 20, `Expected >= 20 sources, got ${CURATED_DISCOVER_SOURCES.length}`);
+  it("curates at least 120 verified free-first sources with unique slugs and valid URLs", () => {
+    assert.ok(CURATED_DISCOVER_SOURCES.length >= 120, `Expected >= 120 sources, got ${CURATED_DISCOVER_SOURCES.length}`);
     const slugs = new Set();
     for (const src of CURATED_DISCOVER_SOURCES) {
       assert.equal(slugs.has(src.slug), false, `Duplicate source slug: ${src.slug}`);
@@ -236,10 +236,14 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       "xworkmind-paid-api",
       "firecrawl-cloud-discovery",
       "paid-search-apify-exa-alexandria",
-      "the-browser-sample",
     ]) {
       assert.equal(bySlug.get(slug)?.status, "excluded_paid_or_membership", `${slug} must remain excluded`);
     }
+    assert.equal(bySlug.get("the-browser")?.status, "active_validated_free_public");
+    assert.ok(
+      registry.filter((entry) => entry.status === "active_validated_free_public").length >= 120,
+      "validated free public source matrix must cover at least 120 active entrances"
+    );
     assert.equal(bySlug.get("the-electric-typewriter")?.status, "candidate_unverified");
     assert.equal(bySlug.get("scour-public-curation")?.status, "candidate_unverified");
   });
