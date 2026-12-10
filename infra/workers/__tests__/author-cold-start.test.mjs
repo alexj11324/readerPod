@@ -564,7 +564,7 @@ describe("author cold-start selection", () => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url === "https://blogroll.org/") return new Response(html, { status: 200 });
         if (url === "https://charliebleecker.com/") {
-          return new Response('<html><head><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head></html>', { status: 200 });
+          return new Response('<html><head><link href="/feed.xml" type="application/rss+xml" rel="alternate"></head></html>', { status: 200 });
         }
         if (url === "https://charliebleecker.com/feed.xml") {
           return new Response(`<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Charlie Bleecker</title><item><title>Post</title><link>https://charliebleecker.com/post</link><dc:creator>Charlie Bleecker</dc:creator></item></channel></rss>`, { status: 200 });
@@ -581,6 +581,27 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[0]?.evidence[0]?.kind, "curated_blog_directory");
     assert.equal(result.rejected.length, 1);
     assert.equal(result.rejected[0]?.reason, "blogroll_title_not_verified_natural_person");
+  });
+
+  it("rejects Blogroll homepage redirects into private or blocked network targets", async () => {
+    const html = `<html><body><article class="entry entry-website"><a class="entry-main" href="https://charliebleecker.com/"><h1 class="entry-title">Charlie Bleecker</h1><p class="entry-description">Honest reflections.</p></a></article></body></html>`;
+    const requested = [];
+    const result = await fetchBlogrollCandidates({
+      maxEntries: 1,
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requested.push(url);
+        if (url === "https://blogroll.org/") return new Response(html, { status: 200 });
+        if (url === "https://charliebleecker.com/") {
+          return new Response("", { status: 301, headers: { location: "http://169.254.169.254/latest/meta-data" } });
+        }
+        return new Response("secret", { status: 200 });
+      },
+    });
+    assert.equal(result.candidates.length, 0);
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0]?.reason, "blogroll_verification_fetch_failed");
+    assert.equal(requested.includes("http://169.254.169.254/latest/meta-data"), false);
   });
 
   it("uses structured original-article bylines for Longreads recommendations instead of curator feed metadata", async () => {
@@ -700,6 +721,23 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[0]?.author_name, "Jane Writer");
   });
 
+
+  it("does not wait for a Medium retry beyond the harvest deadline", async () => {
+    let calls = 0;
+    const started = Date.now();
+    const result = await fetchMediumTagCandidates({
+      tags: ["technology"],
+      minIntervalMs: 1,
+      maxDurationMs: 1_000,
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response("rate limited", { status: 429, headers: { "Retry-After": "5" } });
+      },
+    });
+    assert.equal(calls, 1);
+    assert.ok(Date.now() - started < 900, `deadline wait leaked past the configured budget: ${Date.now() - started}ms`);
+    assert.ok(result.errors.some((error) => error.includes("medium_time_budget_exhausted")));
+  });
 
   it("opens a bounded Medium origin circuit after consecutive rate-limited tags", async () => {
     let calls = 0;

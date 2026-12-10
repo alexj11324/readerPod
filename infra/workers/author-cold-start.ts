@@ -8,6 +8,7 @@ import {
 } from "./author-registry";
 import { parseCanonicalFeed, resolveFeedUrl } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
+import { validateSafePublicHttpUrl } from "./url-safety";
 
 export const AUTHOR_COLD_START_MANIFEST_PREFIX = "authors/cold-start/v1/";
 export const AUTHOR_COLD_START_TARGET = 1000;
@@ -1575,6 +1576,49 @@ function decodeHtmlEntities(value: string): string {
   });
 }
 
+function readHtmlAttribute(tag: string, name: string): string | null {
+  const match = tag.match(new RegExp(`${name}\\s*=\\s*(["'])(.*?)\\1`, "i"));
+  return match ? decodeHtmlEntities(match[2]) : null;
+}
+
+function discoverFeedLinkFromHtml(html: string, pageUrl: string): string | null {
+  for (const tag of html.match(/<link\b[^>]*>/gi) || []) {
+    const rel = (readHtmlAttribute(tag, "rel") || "").toLowerCase().split(/\s+/);
+    const type = (readHtmlAttribute(tag, "type") || "").toLowerCase();
+    const href = readHtmlAttribute(tag, "href");
+    if (!href || !rel.includes("alternate")) continue;
+    if (type !== "application/rss+xml" && type !== "application/atom+xml") continue;
+    return resolveFeedUrl(href, pageUrl);
+  }
+  return null;
+}
+
+const COLD_START_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+async function fetchSafePublicHttp(
+  fetchImpl: FetchLike,
+  rawUrl: string,
+  init: RequestInit,
+  maxRedirects = 5
+): Promise<Response> {
+  const initial = validateSafePublicHttpUrl(rawUrl);
+  if (!initial.ok) throw new Error(`unsafe_url_${initial.reason}`);
+  let currentUrl = initial.url.toString();
+  for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
+    const response = await fetchImpl(currentUrl, { ...init, redirect: "manual" });
+    if (!COLD_START_REDIRECT_STATUSES.has(response.status)) return response;
+    const location = response.headers.get("location");
+    if (!location) throw new Error("redirect_location_missing");
+    const redirected = validateSafePublicHttpUrl(location, currentUrl);
+    if (!redirected.ok) throw new Error(`unsafe_redirect_${redirected.reason}`);
+    if (new URL(currentUrl).protocol === "https:" && redirected.url.protocol === "http:") {
+      throw new Error("cleartext_redirect_blocked");
+    }
+    currentUrl = redirected.url.toString();
+  }
+  throw new Error("too_many_redirects");
+}
+
 function stripHtmlTags(value: string): string {
   return decodeHtmlEntities(value.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
 }
@@ -1913,7 +1957,7 @@ export async function fetchBlogrollCandidates(options: {
       const seedKey = `blogroll:${entry.domain}`;
       try {
         if (options.requestCounts) options.requestCounts.blogroll_sites = (options.requestCounts.blogroll_sites || 0) + 1;
-        const homepageResponse = await fetchImpl(entry.homepageUrl, {
+        const homepageResponse = await fetchSafePublicHttp(fetchImpl, entry.homepageUrl, {
           headers: {
             Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
             "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
@@ -1930,9 +1974,7 @@ export async function fetchBlogrollCandidates(options: {
           } satisfies ColdStartCandidateRejection };
         }
         const homepageHtml = await homepageResponse.text();
-        const feedMatch = homepageHtml.match(/<link[^>]+rel=["']alternate["'][^>]+type=["']application\/(?:rss|atom)\+xml["'][^>]+href=["']([^"']+)["'][^>]*>/i)
-          || homepageHtml.match(/<link[^>]+type=["']application\/(?:rss|atom)\+xml["'][^>]+rel=["']alternate["'][^>]+href=["']([^"']+)["'][^>]*>/i);
-        const feedUrl = feedMatch ? resolveFeedUrl(decodeHtmlEntities(feedMatch[1]), entry.homepageUrl) : null;
+        const feedUrl = discoverFeedLinkFromHtml(homepageHtml, homepageResponse.url || entry.homepageUrl);
         if (!feedUrl) {
           return { rejection: {
             seed_key: seedKey,
@@ -1943,7 +1985,7 @@ export async function fetchBlogrollCandidates(options: {
           } satisfies ColdStartCandidateRejection };
         }
         if (options.requestCounts) options.requestCounts.blogroll_feeds = (options.requestCounts.blogroll_feeds || 0) + 1;
-        const feedResponse = await fetchImpl(feedUrl, {
+        const feedResponse = await fetchSafePublicHttp(fetchImpl, feedUrl, {
           headers: {
             Accept: "application/rss+xml,application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.1",
             "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
@@ -2200,12 +2242,24 @@ async function fetchMediumRssText(
   feedUrl: string,
   fetchImpl: FetchLike,
   requestCounts: Record<string, number>,
-  throttleState: { nextAt: number; minIntervalMs: number; baseIntervalMs?: number; serverDirectedCooldown?: boolean }
+  throttleState: {
+    nextAt: number;
+    minIntervalMs: number;
+    baseIntervalMs?: number;
+    serverDirectedCooldown?: boolean;
+    deadlineAtMs?: number;
+  }
 ): Promise<string> {
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (throttleState.deadlineAtMs && Date.now() >= throttleState.deadlineAtMs) {
+      throw new Error("medium_time_budget_exhausted");
+    }
     if (throttleState.minIntervalMs > 0) {
       const waitMs = Math.max(0, throttleState.nextAt - Date.now());
+      if (throttleState.deadlineAtMs && Date.now() + waitMs >= throttleState.deadlineAtMs) {
+        throw new Error("medium_time_budget_exhausted");
+      }
       if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
       if (throttleState.serverDirectedCooldown) {
         throttleState.minIntervalMs = throttleState.baseIntervalMs || throttleState.minIntervalMs;
@@ -2213,13 +2267,15 @@ async function fetchMediumRssText(
       }
       throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
     }
+    const remainingBudgetMs = throttleState.deadlineAtMs ? throttleState.deadlineAtMs - Date.now() : 15_000;
+    if (remainingBudgetMs <= 0) throw new Error("medium_time_budget_exhausted");
     requestCounts.medium_rss = (requestCounts.medium_rss || 0) + 1;
     const resp = await fetchImpl(feedUrl, {
       headers: {
         Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
         "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
       },
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(Math.min(15_000, remainingBudgetMs)),
     } as RequestInit);
     if (resp.ok) {
       if (throttleState.baseIntervalMs) {
@@ -2263,7 +2319,13 @@ export async function fetchMediumTagCandidates(options: {
   const maxTags = Math.max(1, Math.min(150, options.maxTags ?? 100));
   const tagQueue = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, maxTags);
   const seenTags = new Set(tagQueue.map((tag) => tag.toLowerCase()));
-  const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 300), baseIntervalMs: Math.max(0, options.minIntervalMs ?? 300) };
+  const throttleState: {
+    nextAt: number;
+    minIntervalMs: number;
+    baseIntervalMs?: number;
+    serverDirectedCooldown?: boolean;
+    deadlineAtMs?: number;
+  } = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 300), baseIntervalMs: Math.max(0, options.minIntervalMs ?? 300) };
   const errors: string[] = [];
   const rejected: ColdStartCandidateRejection[] = [];
   const byHandle = new Map<string, ColdStartCandidate>();
@@ -2273,6 +2335,7 @@ export async function fetchMediumTagCandidates(options: {
   // truthful bounded completion over a two-minute partial result; the origin circuit still
   // stops persistent 429/5xx pressure.
   const maxDurationMs = Math.max(1000, options.maxDurationMs ?? 600_000);
+  throttleState.deadlineAtMs = startedAtMs + maxDurationMs;
   const maxConsecutiveRateLimitedTags = Math.max(1, options.maxConsecutiveRateLimitedTags ?? 3);
   let consecutiveRateLimitedTags = 0;
 
@@ -2289,6 +2352,7 @@ export async function fetchMediumTagCandidates(options: {
     } catch (err) {
       const message = err instanceof Error ? err.message : "fetch_failed";
       errors.push(`${tag}:${message}`);
+      if (message === "medium_time_budget_exhausted") break;
       if (/medium_http_(429|5\d\d)/.test(message)) {
         consecutiveRateLimitedTags += 1;
         if (consecutiveRateLimitedTags >= maxConsecutiveRateLimitedTags) {
