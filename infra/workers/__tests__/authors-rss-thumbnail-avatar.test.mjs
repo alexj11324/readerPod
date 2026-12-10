@@ -230,6 +230,21 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         }
 
         if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/?paged=4") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Erica Klarreich – Science Journal",
+              items: Array.from({ length: 6 }, (_, i) => ({
+                title: `Mathematics Story ${i + 19}`,
+                url: `https://www.science-journal.example/2026/math-story-${i + 19}/`,
+                pubDate: `Tue, 0${6 - i} Sep 2026 10:00:00 GMT`,
+                coverUrl: `https://cdn.science-journal.example/covers/math-${i + 19}.jpg`,
+              })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+
+        if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/?paged=5") {
           return new Response("Not Found", { status: 404 });
         }
 
@@ -300,7 +315,8 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         data.bio && data.bio.includes("journalist and mathematician"),
         `Expected real profile bio (not boilerplate), got: ${data.bio}`
       );
-      assert.equal(data.articles.length, 18, "Should paginate 3 pages x 6 items = 18 articles");
+      assert.equal(data.articles.length, 20, "Resolve payload should return the first 20-item page");
+      assert.equal(data.article_count, 24, "Registry should persist all 4 pages x 6 items = 24 articles");
       assert.equal(
         data.articles.every((a) => Boolean(a.cover_image_url && a.published_at)),
         true,

@@ -119,6 +119,15 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         max(articleCount ?? 0, articles.count)
     }
 
+    /// Textual bibliography works (articles, newsletters, and verified long-form X Articles).
+    /// Podcast/video appearances are useful supplemental works but must not satisfy the initial
+    /// article-discovery target.
+    public var writtenWorkCount: Int {
+        articles.reduce(0) { count, article in
+            ["article", "newsletter", "x_article"].contains(article.normalizedContentKind) ? count + 1 : count
+        }
+    }
+
     /// Counts works hosted on the author's canonical registry domain, excluding cross-platform
     /// posts that happen to be merged into the same verified identity record.
     public var primaryDomainWorkCount: Int {

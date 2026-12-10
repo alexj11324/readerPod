@@ -33,7 +33,7 @@ import {
   mirrorAuthorAvatarToR2,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import { handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
+import { handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
 import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
 import { handleWebExtract } from "../extract.ts";
 import worker from "../index.ts";
@@ -693,7 +693,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
     }
   });
 
-  it("skips Layer 2 Firecrawl Cloud completely when Layer 1 already returns avatar and >= 5 articles", async () => {
+  it("skips Layer 2 Firecrawl Cloud completely when Layer 1 already returns avatar and >= 20 textual articles", async () => {
     const originalFetch = globalThis.fetch;
     let firecrawlCalls = 0;
     try {
@@ -718,11 +718,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
           return new Response(
             `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
               <title>Sora Patel</title>
-              <item><title>Post One</title><link>https://complete-blog.example/p1</link><dc:creator>Sora Patel</dc:creator></item>
-              <item><title>Post Two</title><link>https://complete-blog.example/p2</link><dc:creator>Sora Patel</dc:creator></item>
-              <item><title>Post Three</title><link>https://complete-blog.example/p3</link><dc:creator>Sora Patel</dc:creator></item>
-              <item><title>Post Four</title><link>https://complete-blog.example/p4</link><dc:creator>Sora Patel</dc:creator></item>
-              <item><title>Post Five</title><link>https://complete-blog.example/p5</link><dc:creator>Sora Patel</dc:creator></item>
+              ${Array.from({ length: 20 }, (_, i) => `<item><title>Post ${i + 1}</title><link>https://complete-blog.example/p${i + 1}</link><dc:creator>Sora Patel</dc:creator></item>`).join("\n")}
             </channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
@@ -739,10 +735,10 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
       );
       assert.equal(resp.status, 200);
       const data = await resp.json();
-      assert.equal(firecrawlCalls, 0, "Firecrawl must NOT run when Layer 1 already delivered avatar + >= 5 articles");
+      assert.equal(firecrawlCalls, 0, "Firecrawl must NOT run when Layer 1 already delivered avatar + >= 20 textual articles");
       assert.equal(data.enrichment_layer, "native_rss");
       assert.equal(data.enrichment_status, "completed");
-      assert.equal(data.articles.length, 5);
+      assert.equal(data.articles.length, 20);
       assert.equal(data.avatar_url, "https://complete-blog.example/sora.png");
     } finally {
       globalThis.fetch = originalFetch;
@@ -990,12 +986,12 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         rsshub_route: null,
         bio: "Mathematician.",
         same_as: [],
-        articles: [
-          { title: "Notes on Engine", url: "https://writer-cache.example/notes" },
-          { title: "Sketch of the Engine", url: "https://writer-cache.example/sketch" },
-          { title: "Engines and Memory", url: "https://writer-cache.example/engines-memory" },
-        ],
-        article_count: 3,
+        articles: Array.from({ length: 20 }, (_, i) => ({
+          title: `Ada bibliography work ${i + 1}`,
+          url: `https://writer-cache.example/ada-work-${i + 1}`,
+          content_kind: "article",
+        })),
+        article_count: 20,
         source: "json_ld_author_image",
         enrichment_layer: "native_rss",
         enrichment_status: "completed",
@@ -1343,6 +1339,15 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             { status: 200, headers: { "Content-Type": "text/html" } }
           );
         }
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          return Response.json({ success: true, data: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
         return new Response("Not Found", { status: 404 });
       };
       const originalSparseRecord = (
@@ -1373,7 +1378,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             },
           },
         ],
-        { CONTENT_BUCKET: bucket },
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-test-deep-check" },
         createWaitUntilCtx()
       );
       assert.equal(result.succeeded, 1);
@@ -1395,9 +1400,20 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         "seeded registry profile_url must drive incomplete bibliography backfill"
       );
       assert.equal(
+        persisted.record?.articles.some((article) => {
+          try {
+            return new URL(article.url).hostname.endsWith("x.com");
+          } catch {
+            return false;
+          }
+        }),
+        false,
+        "legacy unverified X timeline posts must be deleted rather than counted as bibliography works"
+      );
+      assert.equal(
         persisted.record?.bibliography_exhausted,
         true,
-        "a fetched single-page primary author bibliography with no next cursor is a legitimate terminal state"
+        "a fetched single-page primary bibliography plus a bounded cross-web deep check with no further results is a legitimate terminal state"
       );
 
       await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, originalSparseRecord);
@@ -1502,6 +1518,121 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         true,
         "failed bibliography discovery must not be mislabeled as legitimate exhaustion"
       );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("bottom-scroll continuation searches beyond the initial 20-work page and exhausts only after a duplicate-free deep search", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "writer-cache.example",
+      authorName: "Ada Lovelace",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "writer-cache.example",
+        display_name: "Ada Lovelace",
+        normalized_name: "ada lovelace",
+        is_personal_site: false,
+        avatar_source_url: "https://writer-cache.example/ada.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://writer-cache.example/authors/ada-lovelace",
+        bio: "Mathematician.",
+        same_as: [],
+        articles: Array.from({ length: 20 }, (_, i) => ({
+          title: `Ada bibliography work ${i + 1}`,
+          url: `https://writer-cache.example/ada-work-${i + 1}`,
+          source_domain: "writer-cache.example",
+          content_kind: "article",
+        })),
+        article_count: 20,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://writer-cache.example/authors/ada-lovelace"],
+        next_archive_urls: [],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let searchCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchCalls += 1;
+          return Response.json({
+            success: true,
+            data: searchCalls === 1
+              ? [
+                  {
+                    title: "Ada bibliography work 21",
+                    url: "https://writer-cache.example/ada-work-21",
+                    author: "Ada Lovelace",
+                    publishedDate: "2026-12-01T10:00:00.000Z",
+                  },
+                  {
+                    title: "Ada bibliography work 1",
+                    url: "https://writer-cache.example/ada-work-1",
+                    author: "Ada Lovelace",
+                  },
+                ]
+              : [],
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          throw new Error("Continuation must not re-scrape a profile already present in fetched_page_urls");
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const env = { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" };
+      const firstResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env
+      );
+      assert.equal(firstResp.status, 200);
+      const first = await firstResp.json();
+      assert.deepEqual(first.articles.map((a) => a.url), ["https://writer-cache.example/ada-work-21"]);
+      assert.equal(first.fetched_new_count, 1);
+      assert.equal(first.has_more, true);
+      assert.equal(first.next_cursor, "21");
+
+      const persistedAfterFirst = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persistedAfterFirst.record?.article_count, 21);
+      assert.equal(persistedAfterFirst.record?.bibliography_exhausted, false);
+
+      const secondResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=21&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env
+      );
+      assert.equal(secondResp.status, 200);
+      const second = await secondResp.json();
+      assert.equal(second.articles.length, 0);
+      assert.equal(second.has_more, false);
+      assert.equal(second.next_cursor, null);
+      const persistedAfterSecond = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persistedAfterSecond.record?.bibliography_exhausted, true);
     } finally {
       globalThis.fetch = originalFetch;
     }

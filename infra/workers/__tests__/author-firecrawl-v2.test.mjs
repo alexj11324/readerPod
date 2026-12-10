@@ -67,15 +67,15 @@ function buildSampleArchiveMarkdown(pageNum, count, domain = "example-daily.org"
 describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Deterministic Parser", () => {
   it("resolves Firecrawl v2 transport (CF AI Gateway BYOK primary without Authorization header, direct /v2 fallback, fail-closed unconfigured)", () => {
     assert.equal(FIRECRAWL_CLOUD_BASE_URL, "https://api.firecrawl.dev/v2");
-    assert.equal(FIRECRAWL_TRIGGER_MIN_ARTICLES, 5);
+    assert.equal(FIRECRAWL_TRIGGER_MIN_ARTICLES, 20);
     assert.equal(TARGET_INITIAL_ARTICLES, 20);
     assert.equal(MAX_FIRECRAWL_SEARCH_LIMIT, 10);
 
-    // Cost-saving Layer 2 trigger gate: < 5 works OR missing avatar
-    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 5 }), false);
-    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 12 }), false);
-    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 4 }), true);
-    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: null, articlesCount: 8 }), true);
+    // Cost-saving Layer 2 trigger gate: < 20 textual works OR missing avatar.
+    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 20 }), false);
+    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 24 }), false);
+    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 19 }), true);
+    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: null, articlesCount: 20 }), true);
 
     const byok = resolveFirecrawlTransport({
       CF_AIG_TOKEN: "tok-aig",
@@ -591,14 +591,14 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       assert.equal(inc.skippedAlreadyFetchedCount, 1);
       assert.equal(calledUrls.length, 0);
 
-      // 5. Cost-saving trigger gate: Layer 1 already has avatar + >= 5 works -> 0 Firecrawl calls!
+      // 5. Cost-saving trigger gate: Layer 1 already has avatar + >= 20 textual works -> 0 Firecrawl calls!
       const gated = await enrichAuthorViaFirecrawl(
         {
           authorName: "Jane Doe",
           domain: "example-daily.org",
           isPersonalSite: false,
           existingAvatarUrl: "https://cdn.example-daily.org/jane.jpg",
-          existingArticlesCount: 5,
+          existingArticlesCount: 20,
         },
         env
       );

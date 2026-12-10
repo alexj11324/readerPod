@@ -896,7 +896,7 @@ public struct AuthorDetailView: View {
 
     private func isIncompletePartialProfile(_ profile: AuthorEntityProfile?) -> Bool {
         guard let profile, profile.enrichmentStatus == "partial" || profile.enrichmentStatus == "completed", profile.hasMore != true, profile.bibliographyExhausted != true else { return false }
-        return profile.primaryDomainWorkCount < 3 || profile.avatarURL == nil
+        return profile.writtenWorkCount < 20 || profile.avatarURL == nil
     }
 
     @MainActor

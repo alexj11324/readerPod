@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  extractArticlesFromHtml,
   handleAuthorResolve,
   isArticleStrictlyForXAuthor,
   isXHost,
@@ -38,10 +39,33 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       false
     );
 
-    // Dominik Kundel's own X post and personal blog post MUST be accepted
+    // Dominik Kundel's ordinary X status is still social activity, not a long-form work.
     assert.equal(
       isArticleStrictlyForXAuthor(
         "https://x.com/dkundel/status/1900000000000000003",
+        "Building Developer Experience at OpenAI",
+        "Dominik Kundel",
+        "dkundel",
+        "Dominik Kundel",
+        "dkundel.com"
+      ),
+      false
+    );
+    assert.equal(
+      isArticleStrictlyForXAuthor(
+        "https://x.com/dkundel/status/1900000000000000003",
+        "Building Developer Experience at OpenAI",
+        "Dominik Kundel",
+        "dkundel",
+        "Dominik Kundel",
+        "dkundel.com",
+        true
+      ),
+      true
+    );
+    assert.equal(
+      isArticleStrictlyForXAuthor(
+        "https://x.com/dkundel/article/1900000000000000003",
         "Building Developer Experience at OpenAI",
         "Dominik Kundel",
         "dkundel",
@@ -71,7 +95,6 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     try {
       globalThis.fetch = async (input, init) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-
         if (url.includes("api.exa.ai")) {
           exaCalled = true;
           throw new Error("Exa must NEVER be called by Author Registry V2");
@@ -103,6 +126,20 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
           );
         }
 
+        if (url === "https://api.fxtwitter.com/dkundel/status/1900000000000000010") {
+          return Response.json({
+            code: 200,
+            tweet: {
+              created_at: "Sun Nov 16 12:00:00 +0000 2026",
+              author: { name: "Dominik Kundel", screen_name: "dkundel" },
+              article: {
+                title: "The Agent SDK Handbook",
+                preview_text: "A long-form guide to agent SDK design.",
+              },
+            },
+          });
+        }
+
         if (url === "https://api.firecrawl.dev/v2/search") {
           firecrawlSearchCalled = true;
           assert.equal(init?.headers?.Authorization || new Headers(init?.headers).get("Authorization"), "Bearer fc-test-key");
@@ -124,6 +161,12 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
                 url: "https://x.com/dkundel/status/1900000000000000009",
                 author: "Dominik Kundel",
                 publishedDate: "2026-11-15T12:00:00.000Z",
+              },
+              {
+                title: "The Agent SDK Handbook",
+                url: "https://x.com/dkundel/status/1900000000000000010",
+                author: "Dominik Kundel",
+                publishedDate: "2026-11-16T12:00:00.000Z",
               },
             ],
           });
@@ -161,7 +204,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       const data = await resp.json();
 
       assert.equal(exaCalled, false, "Exa must never be invoked");
-      assert.equal(firecrawlSearchCalled, true, "Firecrawl Cloud fallback should supplement bibliography when <3 articles");
+      assert.equal(firecrawlSearchCalled, true, "Firecrawl Cloud fallback should supplement bibliography while textual works are below the 20-item initial target");
       assert.equal(data.display_name, "Dominik Kundel");
       assert.equal(data.domain, "dkundel.com");
       assert.equal(data.bio, "Developer Experience & SDKs at OpenAI");
@@ -173,9 +216,117 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(data.identity_conflict, false);
 
       const urls = data.articles.map((a) => a.url);
-      assert.ok(urls.includes("https://x.com/dkundel/status/1900000000000000009"));
+      assert.ok(urls.includes("https://x.com/dkundel/status/1900000000000000010"));
+      assert.ok(!urls.includes("https://x.com/dkundel/status/1900000000000000009"));
       assert.ok(!urls.includes("https://x.com/trq212/status/1900000000000000001"));
       assert.ok(!urls.includes("https://x.com/OpenAIDevs/status/1900000000000000002"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+
+
+  it("extracts external bibliography links from a verified personal-site articles page without social icons", () => {
+    const html = `<!doctype html><html><body>
+      <a href="https://twitter.com/sven_beckert?lang=en" aria-label="Black Twitter Icon"><img src="icon.png" /></a>
+      <div role="listitem">
+        <h4><span>Emancipation and Empire: Reconstructing the Worldwide Web of Cotton Production</span></h4>
+        <a href="https://dash.harvard.edu/handle/1/3207344" aria-label="View Full Article"><span>View Full Article</span></a>
+      </div>
+      <div role="listitem">
+        <h4><span>Democracy and Its Discontents: Contesting Suffrage Rights in Gilded Age New York</span></h4>
+        <a href="https://academic.oup.com/past/article-abstract/174/1/116/1441752" aria-label="View Full Article"><span>View Full Article</span></a>
+      </div>
+    </body></html>`;
+    const articles = extractArticlesFromHtml(
+      html,
+      "https://www.svenbeckert.com/articles",
+      "svenbeckert.com",
+      "Sven Beckert",
+      { isPersonalSite: true }
+    );
+    assert.deepEqual(
+      articles.map((a) => a.url),
+      [
+        "https://dash.harvard.edu/handle/1/3207344",
+        "https://academic.oup.com/past/article-abstract/174/1/116/1441752",
+      ]
+    );
+    assert.equal(articles[0].source_domain, "dash.harvard.edu");
+    assert.equal(articles[1].source_domain, "academic.oup.com");
+    assert.equal(articles.some((a) => a.url.includes("twitter.com")), false);
+  });
+
+  it("filters RSSHub X user-timeline posts unless FxTwitter proves a long-form article object", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({});
+        }
+        if (url === "https://api.fxtwitter.com/dkundel") {
+          return Response.json({
+            code: 200,
+            user: {
+              screen_name: "dkundel",
+              name: "Dominik Kundel",
+              description: "Developer Experience",
+              avatar_url: "https://pbs.twimg.com/profile_images/12345/dkundel_normal.jpg",
+              website: null,
+            },
+          });
+        }
+        if (url === "https://rsshub.test/twitter/user/dkundel") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Twitter @Dominik Kundel</title>
+              <description>Developer Experience</description>
+              <image><url>https://pbs.twimg.com/profile_images/12345/dkundel_normal.jpg</url></image>
+              <item><title>Join me in Berlin next Thursday</title><link>https://x.com/dkundel/status/1900000000000000101</link><pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate></item>
+              <item><title>RT someone else's post</title><link>https://x.com/dkundel/status/1900000000000000102</link><pubDate>Tue, 07 Dec 2026 10:00:00 GMT</pubDate></item>
+              <item><title>The Agent SDK Handbook</title><link>https://x.com/dkundel/status/1900000000000000103</link><pubDate>Tue, 06 Dec 2026 10:00:00 GMT</pubDate></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://api.fxtwitter.com/dkundel/status/1900000000000000101" ||
+            url === "https://api.fxtwitter.com/dkundel/status/1900000000000000102") {
+          return Response.json({
+            code: 200,
+            tweet: {
+              text: "ordinary timeline post",
+              created_at: "Tue Dec 08 10:00:00 +0000 2026",
+              author: { name: "Dominik Kundel", screen_name: "dkundel" },
+            },
+          });
+        }
+        if (url === "https://api.fxtwitter.com/dkundel/status/1900000000000000103") {
+          return Response.json({
+            code: 200,
+            tweet: {
+              created_at: "Tue Dec 06 10:00:00 +0000 2026",
+              author: { name: "Dominik Kundel", screen_name: "dkundel" },
+              article: {
+                title: "The Agent SDK Handbook",
+                preview_text: "A real long-form X Article.",
+              },
+            },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=x.com&author=Dominik%20Kundel&handle=dkundel&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      const xUrls = data.articles.filter((a) => a.source_domain === "x.com").map((a) => a.url);
+      assert.deepEqual(xUrls, ["https://x.com/dkundel/status/1900000000000000103"]);
+      assert.equal(data.articles[0].x_article_verified, true);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -423,7 +574,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
-  it("resolves classic image-map personal site via <area> Mastodon link + native RSS with 0 Firecrawl credits and ignores commented-out rel='me' links", async () => {
+  it("resolves classic image-map personal site via <area> Mastodon link + native RSS with bounded Firecrawl backfill below 20 works and ignores commented-out rel='me' links", async () => {
     const originalFetch = globalThis.fetch;
     let firecrawlCalls = 0;
     try {
@@ -431,7 +582,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.includes("api.firecrawl.dev") || url.includes("gateway.ai.cloudflare.com")) {
           firecrawlCalls += 1;
-          throw new Error("Firecrawl must NOT run when personal site resolves avatar + >= 5 RSS essays natively");
+          throw new Error("Firecrawl must NOT run when personal site already reaches the textual bibliography target natively");
         }
         if (url === "https://classic-essays.example/" || url === "https://www.classic-essays.example/") {
           return new Response(
@@ -477,15 +628,15 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       const req = new Request(
         "https://api.readerpod.internal/v1/authors/resolve?domain=classic-essays.example&refresh=1"
       );
-      const resp = await handleAuthorResolve(req, undefined, { FIRECRAWL_API_KEY: "fc-must-not-run" });
+      const resp = await handleAuthorResolve(req, undefined, { FIRECRAWL_API_KEY: "fc-bounded-backfill" });
       assert.equal(resp.status, 200);
       const data = await resp.json();
 
-      assert.equal(firecrawlCalls, 0, "Must spend 0 Firecrawl credits when native Mastodon portrait + >=5 RSS essays succeed");
+      assert.equal(firecrawlCalls, 2);
       assert.equal(data.display_name, "Ada Essayist");
       assert.equal(data.avatar_url, "https://media.mas.to/accounts/avatars/ada.jpeg");
       assert.equal(data.avatar_source, "rel_me_mastodon");
-      assert.equal(data.enrichment_layer, "native_rss");
+      assert.equal(data.enrichment_layer, "rsshub_and_firecrawl");
       assert.equal(data.enrichment_status, "completed");
       assert.equal(data.articles.length, 6);
       assert.ok(data.same_as.includes("https://mas.to/@adaessayist"));
@@ -499,7 +650,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
-  it("prioritizes rawAuthor ahead of brand ogSiteName in Wikipedia lookup on branded personal sites and avoids Firecrawl when >= 5 RSS works exist", async () => {
+  it("prioritizes rawAuthor ahead of brand ogSiteName in Wikipedia lookup on branded personal sites and uses bounded Firecrawl when fewer than 20 RSS works exist", async () => {
     const originalFetch = globalThis.fetch;
     let firecrawlCalls = 0;
     const wikiRequestedSlugs = [];
@@ -508,7 +659,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.includes("api.firecrawl.dev")) {
           firecrawlCalls += 1;
-          throw new Error("Firecrawl must NOT run once Wikipedia resolves portrait + >= 5 RSS essays exist");
+          throw new Error("Firecrawl must NOT run once the textual bibliography target is already satisfied");
         }
         if (url === "https://branded-notes.example/" || url === "https://www.branded-notes.example/") {
           return new Response(
@@ -566,14 +717,14 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       const req = new Request(
         "https://api.readerpod.internal/v1/authors/resolve?domain=branded-notes.example&author=Ada%20Lovelace&refresh=1"
       );
-      const resp = await handleAuthorResolve(req, undefined, { FIRECRAWL_API_KEY: "fc-must-not-run" });
+      const resp = await handleAuthorResolve(req, undefined, { FIRECRAWL_API_KEY: "fc-bounded-backfill" });
       assert.equal(resp.status, 200);
       const data = await resp.json();
 
       assert.equal(wikiRequestedSlugs[0], "Ada_Lovelace", "rawAuthor must be tried BEFORE brand ogSiteName in Wikipedia lookup");
-      assert.equal(firecrawlCalls, 0);
+      assert.equal(firecrawlCalls, 2);
       assert.equal(data.avatar_url, "https://upload.wikimedia.org/wikipedia/commons/a/a4/Ada_Lovelace_portrait.jpg");
-      assert.equal(data.enrichment_layer, "native_rss");
+      assert.equal(data.enrichment_layer, "rsshub_and_firecrawl");
       assert.equal(data.enrichment_status, "completed");
       assert.equal(data.articles.length, 5);
     } finally {

@@ -500,6 +500,7 @@ struct AuthorRegistryV2Tests {
         #expect(profile.sourceDomains == ["theguardian.com", "nytimes.com", "podcasts.apple.com"])
         #expect(profile.resolvedArticleCount == 38)
         #expect(profile.primaryDomainWorkCount == 1)
+        #expect(profile.writtenWorkCount == 1)
         #expect(profile.articles.count == 2)
         #expect(profile.articles[0].resolvedSourceDomain == "theguardian.com")
         #expect(profile.articles[0].normalizedContentKind == "article")
