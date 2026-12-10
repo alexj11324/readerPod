@@ -15,6 +15,7 @@ import {
   canonicalizeUrl,
   classifyNonEssayDiscoverReason,
   extractImageUrl,
+  fetchWithoutCleartextRedirects,
   hasQualifiedDiscoverCover,
   isDailyDiscoverRunDue,
   isLowResOrRejectedCoverUrl,
@@ -261,6 +262,39 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(bySlug.get("scour-public-curation")?.status, "candidate_unverified");
     assert.equal(bySlug.get("dan-luu")?.status, "candidate_unverified");
     assert.equal(bySlug.get("3-am-magazine")?.status, "candidate_unverified");
+  });
+
+
+  it("blocks HTTPS feed redirects that downgrade through plaintext HTTP", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (target) => {
+      const value = String(target);
+      calls.push(value);
+      if (value === "https://publisher.example/feed.xml") {
+        return new Response("", { status: 302, headers: { location: "http://feeds.example/feed.xml" } });
+      }
+      throw new Error("plaintext fetch should never execute");
+    };
+    try {
+      await assert.rejects(fetchWithoutCleartextRedirects("https://publisher.example/feed.xml"), /cleartext_redirect_blocked/);
+      assert.deepEqual(calls, ["https://publisher.example/feed.xml"]);
+
+      calls.length = 0;
+      globalThis.fetch = async (target) => {
+        const value = String(target);
+        calls.push(value);
+        if (value === "https://publisher.example/feed.xml") {
+          return new Response("", { status: 302, headers: { location: "https://feeds.example/feed.xml" } });
+        }
+        return new Response("<rss />", { status: 200 });
+      };
+      const response = await fetchWithoutCleartextRedirects("https://publisher.example/feed.xml");
+      assert.equal(response.status, 200);
+      assert.deepEqual(calls, ["https://publisher.example/feed.xml", "https://feeds.example/feed.xml"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("uses TLS for every active source entrance", () => {

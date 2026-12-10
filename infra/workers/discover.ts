@@ -366,6 +366,34 @@ const MAX_CATALOG_ITEMS = 2_500; // Retain full qualified metadata catalog (neve
 const PUBLISHER_DIVERSITY_CAP = 2;
 export const DISCOVER_READER_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-v2-daily)";
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Follow redirects without allowing an HTTPS source to downgrade through a plaintext hop.
+ * Fetch's automatic redirect mode hides intermediate URLs, so a secure feed redirected through
+ * HTTP must be rejected rather than parsed as publisher evidence.
+ */
+export async function fetchWithoutCleartextRedirects(
+  url: string,
+  init: RequestInit = {},
+  maxRedirects = 5
+): Promise<Response> {
+  let currentUrl = url;
+  for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
+    const response = await fetch(currentUrl, { ...init, redirect: "manual" });
+    if (!REDIRECT_STATUSES.has(response.status)) return response;
+    const location = response.headers.get("location");
+    if (!location) return response;
+    await response.body?.cancel().catch(() => {});
+    const nextUrl = new URL(location, currentUrl);
+    if (nextUrl.protocol !== "https:") {
+      throw new Error("cleartext_redirect_blocked");
+    }
+    currentUrl = nextUrl.toString();
+  }
+  throw new Error("too_many_redirects");
+}
+
 export const VALID_DISCOVER_SECTIONS: readonly DiscoverSectionSlug[] = [
   "top_picks",
   "for_you",
@@ -1343,7 +1371,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     slug: "smitten-kitchen",
     name: "Smitten Kitchen",
     domain: "smittenkitchen.com",
-    feedUrl: "https://smittenkitchen.com/feed/",
+    feedUrl: "https://feeds.feedburner.com/smittenkitchen",
     topics: ["culture", "food", "travel"],
     kind: "publisher",
     qualityWeight: 0.84,
@@ -3589,7 +3617,7 @@ async function fetchHackerNewsTopSource(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FEED_FETCH_TIMEOUT_MS);
   try {
-    const resp = await fetch(source.feedUrl, {
+    const resp = await fetchWithoutCleartextRedirects(source.feedUrl, {
       method: "GET",
       signal: controller.signal,
       headers: { "User-Agent": DISCOVER_READER_USER_AGENT, Accept: "application/json" },
@@ -3604,7 +3632,7 @@ async function fetchHackerNewsTopSource(
     const stories = await Promise.all(
       topIds.map(async (id) => {
         try {
-          const itemResp = await fetch(
+          const itemResp = await fetchWithoutCleartextRedirects(
             `https://hacker-news.firebaseio.com/v0/item/${id}.json`,
             { signal: AbortSignal.timeout(3_500), headers: { "User-Agent": DISCOVER_READER_USER_AGENT } }
           );
@@ -3633,7 +3661,7 @@ async function fetchHackerNewsAlgoliaSource(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FEED_FETCH_TIMEOUT_MS);
   try {
-    const resp = await fetch(source.feedUrl, {
+    const resp = await fetchWithoutCleartextRedirects(source.feedUrl, {
       method: "GET",
       signal: controller.signal,
       headers: { "User-Agent": DISCOVER_READER_USER_AGENT, Accept: "application/json" },
@@ -3699,7 +3727,7 @@ async function fetchSingleFeed(
       headers["If-Modified-Since"] = prevState.lastModified;
     }
 
-    const resp = await fetch(source.feedUrl, {
+    const resp = await fetchWithoutCleartextRedirects(source.feedUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,

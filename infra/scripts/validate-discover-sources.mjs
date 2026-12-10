@@ -3,7 +3,7 @@
  * Fetches each active entrance and requires machine-readable parseable items; a web page that
  * merely opens is not accepted as a validated source. Exits non-zero when any active source fails.
  */
-import { CURATED_DISCOVER_SOURCES, BROWSER_USER_AGENT, DISCOVER_READER_USER_AGENT, parseXWorkMindRankingsHtml } from "../workers/discover.ts";
+import { CURATED_DISCOVER_SOURCES, DISCOVER_READER_USER_AGENT, fetchWithoutCleartextRedirects, parseXWorkMindRankingsHtml } from "../workers/discover.ts";
 import { parseCanonicalFeed } from "../workers/feed-parser.ts";
 
 const args = new Set(process.argv.slice(2));
@@ -16,7 +16,7 @@ async function fetchText(url) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, {
+    const response = await fetchWithoutCleartextRedirects(url, {
       signal: controller.signal,
       redirect: "follow",
       headers: { "user-agent": DISCOVER_READER_USER_AGENT, accept: "application/rss+xml, application/atom+xml, application/json, text/xml, text/html;q=0.8, */*;q=0.5" },
