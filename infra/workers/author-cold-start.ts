@@ -423,7 +423,7 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
   ]);
   if (clean.split(/\s+/).some((token) => organizationTokens.has(token))) return true;
   if (/\band\b|^&|\s&\s/.test(clean)) return true;
-  return !looksLikeNaturalPersonName(name);
+  return !looksLikeNaturalPersonName(name) && !looksLikePersonalPseudonym(name, _domain);
 }
 
 
@@ -2021,8 +2021,13 @@ export async function fetchHackerBlogPostsCandidates(options: {
           const observed = new Map<string, { display: string; count: number }>();
           addObservedName(observed, parsed.author_name);
           for (const item of parsed.entries || []) {
-            addObservedName(observed, item.primary_author);
-            for (const author of item.authors || []) addObservedName(observed, author);
+            const itemNames = new Map<string, string>();
+            for (const rawName of [item.primary_author, ...(item.authors || [])]) {
+              const display = cleanIndependentBlogByline(String(rawName || ""));
+              const key = normalizeNameKey(display);
+              if (display && key && !itemNames.has(key)) itemNames.set(key, display);
+            }
+            for (const display of itemNames.values()) addObservedName(observed, display);
           }
           const feedTitleMatchesRankedPerson = rankedTitleIsNatural && feedTitleProvesPersonalOwnership(parsed.title, entry.authorName);
           const observedRankedPerson = observed.has(rankedKey) || Array.from(observed.keys()).some((key) => key.startsWith(`${rankedKey} (`));

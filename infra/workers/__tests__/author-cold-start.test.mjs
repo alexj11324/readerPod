@@ -811,6 +811,62 @@ describe("author cold-start selection", () => {
     assert.equal(result.selected[0]?.author_name, "Dynomight");
   });
 
+  it("verifies an eponymous one-word personal pseudonym through exact feed evidence", async () => {
+    const listHtml = `<html><body><table><tbody>
+      <tr><td class="num rank">1</td><td><a class="blog-cell" href="/blog/dynomight.net"><span><strong>Dynomight</strong><small>dynomight.net</small></span></a></td><td class="hide-sm top-post"><a href="/p/post">Post</a></td><td class="num">9</td><td class="num">900</td></tr>
+    </tbody></table></body></html>`;
+    const detailHtml = `<html><body>
+      <a class="btn primary" href="https://dynomight.net/">Visit dynomight.net</a>
+      <a class="btn" href="https://dynomight.net/feed.xml" rel="noopener">RSS feed</a>
+    </body></html>`;
+    const feed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Dynomight</title>
+      <item><title>Essay</title><link>https://dynomight.net/essay</link></item>
+    </channel></rss>`;
+    const result = await fetchHackerBlogPostsCandidates({
+      maxEntries: 1,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://hackerblogposts.com/blogs?")) return new Response(listHtml, { status: 200 });
+        if (url === "https://hackerblogposts.com/blog/dynomight.net") return new Response(detailHtml, { status: 200 });
+        if (url === "https://dynomight.net/feed.xml") return new Response(feed, { status: 200 });
+        return new Response("missing", { status: 404 });
+      },
+    });
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Dynomight");
+    assert.equal(result.candidates[0]?.feed_url, "https://dynomight.net/feed.xml");
+  });
+
+  it("does not count one guest byline twice as feed ownership evidence", async () => {
+    const listHtml = `<html><body><table><tbody>
+      <tr><td class="num rank">1</td><td><a class="blog-cell" href="/blog/owner.example"><span><strong>Site Owner</strong><small>owner.example</small></span></a></td><td class="hide-sm top-post"><a href="/p/post">Post</a></td><td class="num">9</td><td class="num">900</td></tr>
+    </tbody></table></body></html>`;
+    const detailHtml = `<html><body>
+      <a class="btn primary" href="https://owner.example/">Visit owner.example</a>
+      <a class="btn" href="https://owner.example/feed.xml" rel="noopener">RSS feed</a>
+    </body></html>`;
+    const guestFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Owner Example</title>
+      <item><title>Guest post</title><link>https://owner.example/guest</link><author>Guest Writer</author></item>
+    </channel></rss>`;
+    const result = await fetchHackerBlogPostsCandidates({
+      maxEntries: 1,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://hackerblogposts.com/blogs?")) return new Response(listHtml, { status: 200 });
+        if (url === "https://hackerblogposts.com/blog/owner.example") return new Response(detailHtml, { status: 200 });
+        if (url === "https://owner.example/feed.xml") return new Response(guestFeed, { status: 200 });
+        return new Response("missing", { status: 404 });
+      },
+    });
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Site Owner");
+    assert.equal(result.candidates[0]?.feed_url, null);
+  });
+
   it("verifies Flipboard editorial candidates against structured original-article bylines", async () => {
     const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
       <item><title>Reported Feature</title><link>https://news.example/reported-feature?utm_source=flipboard</link></item>
