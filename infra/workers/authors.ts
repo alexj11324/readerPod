@@ -11,7 +11,7 @@
 // ZERO per-publisher API clients.
 
 import { parseCanonicalFeed } from "./feed-parser";
-import { lookupWikidataAuthorIdentity } from "./author-identity";
+import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
 import {
   buildAuthorSlug,
   discoverAuthorViaLayer1,
@@ -4997,6 +4997,44 @@ async function enrichXAuthor(
   );
 }
 
+async function isWikidataIdentityTrustedForAuthor(
+  identity: WikidataAuthorIdentity | null,
+  input: {
+    authorName: string;
+    domain: string;
+    existingSameAs?: string[];
+  },
+  env?: AuthorRegistryEnv
+): Promise<boolean> {
+  if (!identity || identity.ambiguous) return false;
+  const independentSameAs = (input.existingSameAs || []).filter((url) => {
+    try {
+      const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+      return host !== "wikidata.org" && !host.endsWith(".wikipedia.org");
+    } catch {
+      return false;
+    }
+  });
+  const disambiguation = await disambiguateAuthorIdentityWithJev(
+    {
+      displayName: input.authorName,
+      domain: input.domain,
+      bio: null,
+      sameAs: independentSameAs,
+      sampleTitles: [],
+    },
+    {
+      displayName: identity.label,
+      domain: "wikidata.org",
+      bio: identity.description,
+      sameAs: identity.sameAs,
+      sampleTitles: [],
+    },
+    env
+  );
+  return disambiguation.decision === "same_person";
+}
+
 async function enrichMultiAuthorWriter(
   params: {
     domain: string;
@@ -5064,16 +5102,26 @@ async function enrichMultiAuthorWriter(
   };
 
   const wikidataIdentityPromise = lookupWikidataAuthorIdentity(rawAuthor);
+  const existingIdentitySameAs = (params.existingSameAs || []).filter(
+    (url): url is string => typeof url === "string" && Boolean(url.trim())
+  );
+  const wikidataIdentityTrustedPromise = wikidataIdentityPromise.then((identity) =>
+    isWikidataIdentityTrustedForAuthor(
+      identity,
+      { authorName: rawAuthor, domain, existingSameAs: existingIdentitySameAs },
+      env
+    )
+  );
   const preProbedLayer1Promise = !hasArticleInput
-    ? wikidataIdentityPromise.then((identity) =>
+    ? Promise.all([wikidataIdentityPromise, wikidataIdentityTrustedPromise]).then(([identity, identityTrusted]) =>
         discoverAuthorViaLayer1(
           {
             domain,
             authorName: rawAuthor,
             isPersonalSite: false,
             sameAs: [
-              ...(params.existingSameAs || []).filter((url): url is string => typeof url === "string" && Boolean(url.trim())),
-              ...(identity && !identity.ambiguous ? identity.sameAs : []),
+              ...existingIdentitySameAs,
+              ...(identityTrusted && identity ? identity.sameAs : []),
             ],
             onProfileUrlDiscovered: triggerEarlyProfileFetch,
           },
@@ -5082,7 +5130,7 @@ async function enrichMultiAuthorWriter(
       )
     : Promise.resolve(null);
 
-  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity] =
+  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity, wikidataIdentityTrusted] =
     await Promise.all([
       params.preFetchedArticlePage !== undefined
         ? Promise.resolve(params.preFetchedArticlePage)
@@ -5095,6 +5143,7 @@ async function enrichMultiAuthorWriter(
       fetchFreePodcastEpisodesForAuthor(rawAuthor),
       preProbedLayer1Promise,
       wikidataIdentityPromise,
+      wikidataIdentityTrustedPromise,
     ]);
 
   let avatarUrl: string | null = null;
@@ -5113,7 +5162,7 @@ async function enrichMultiAuthorWriter(
       sameAs.add(existingSameAsUrl.trim());
     }
   }
-  if (wikidataIdentity && !wikidataIdentity.ambiguous) {
+  if (wikidataIdentity && wikidataIdentityTrusted) {
     for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
   }
   if (

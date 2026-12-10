@@ -326,7 +326,15 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       const req = new Request(
         "https://api.readerpod.internal/v1/authors/resolve?domain=x.com&author=Dominik%20Kundel&handle=dkundel&refresh=1"
       );
-      const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
+      const resp = await handleAuthorResolve(req, undefined, {
+        RSSHUB_BASE_URL: "https://rsshub.test",
+        AI: {
+          run: async () => ({
+            answers: { is_same_person: { type: "noul", noul: 0.95 } },
+            usage: { input_tokens: 10, output_tokens: 0 },
+          }),
+        },
+      });
       assert.equal(resp.status, 200);
       const data = await resp.json();
       const xUrls = data.articles.filter((a) => a.source_domain === "x.com").map((a) => a.url);
@@ -765,9 +773,9 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
         if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
         if (url === "https://rsshub.test/twitter/user/Sven_Beckert") {
           return new Response(
-            `<?xml version="1.0"?><rss version="2.0"><channel>
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
               <title>Sven Beckert</title>
-              <item><title>Post</title><link>https://x.com/Sven_Beckert/status/1</link></item>
+              <item><title>Post</title><link>https://x.com/Sven_Beckert/article/1</link><dc:creator>Sven Beckert</dc:creator></item>
             </channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
@@ -779,12 +787,70 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       const req = new Request(
         "https://api.readerpod.internal/v1/authors/resolve?domain=aeon.co&author=Sven%20Beckert&refresh=1"
       );
-      const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
+      const resp = await handleAuthorResolve(req, undefined, {
+        RSSHUB_BASE_URL: "https://rsshub.test",
+        AI: {
+          run: async () => ({
+            answers: { is_same_person: { type: "noul", noul: 0.95 } },
+            usage: { input_tokens: 10, output_tokens: 0 },
+          }),
+        },
+      });
       assert.equal(resp.status, 200);
       const data = await resp.json();
       assert.equal(data.feed_url, "https://rsshub.test/twitter/user/Sven_Beckert");
       assert.ok(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"));
       assert.ok(data.same_as.includes("https://x.com/Sven_Beckert"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("fails closed and does not persist Wikidata namesake links when Jev rejects identity match", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://www.wikidata.org/w/api.php")) {
+          const parsed = new URL(url);
+          if (parsed.searchParams.get("action") === "wbsearchentities") {
+            return Response.json({ search: [{ id: "Q999999" }] });
+          }
+          return Response.json({
+            entities: {
+              Q999999: {
+                id: "Q999999",
+                labels: { en: { value: "Sven Beckert" } },
+                descriptions: { en: { value: "unrelated namesake" } },
+                sitelinks: {},
+                claims: {
+                  P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } } }],
+                  P2002: [{ mainsnak: { datavalue: { value: "wrong_sven" } } }],
+                },
+              },
+            },
+          });
+        }
+        if (url.startsWith("https://itunes.apple.com/search")) return Response.json({ results: [] });
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=aeon.co&author=Sven%20Beckert&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, {
+        RSSHUB_BASE_URL: "https://rsshub.test",
+        AI: {
+          run: async () => ({
+            answers: { is_same_person: { type: "noul", noul: 0.05 } },
+            usage: { input_tokens: 10, output_tokens: 0 },
+          }),
+        },
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.same_as.includes("https://x.com/wrong_sven"), false);
+      assert.equal(data.same_as.some((url) => url.includes("wikidata.org/wiki/Q999999")), false);
     } finally {
       globalThis.fetch = originalFetch;
     }
