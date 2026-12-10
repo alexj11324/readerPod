@@ -231,12 +231,8 @@ function budgetLedgerKey(month: string): string {
   return `discover/jev-budget/v1/${month}.json`;
 }
 
-export async function readJevBudgetLedger(
-  env?: JevEnv,
-  now: Date = new Date()
-): Promise<JevBudgetLedger> {
-  const month = currentBudgetMonth(now);
-  const empty: JevBudgetLedger = {
+function emptyJevBudgetLedger(month: string, now: Date): JevBudgetLedger {
+  return {
     month,
     input_tokens: 0,
     output_tokens: 0,
@@ -244,23 +240,58 @@ export async function readJevBudgetLedger(
     calls: 0,
     updated_at: now.toISOString(),
   };
-  if (!env?.CONTENT_BUCKET) return empty;
-  try {
-    const obj = await env.CONTENT_BUCKET.get(budgetLedgerKey(month));
-    if (!obj) return empty;
-    const parsed = (await obj.json()) as Partial<JevBudgetLedger>;
-    return {
-      month,
-      input_tokens: typeof parsed.input_tokens === "number" ? parsed.input_tokens : 0,
-      output_tokens: typeof parsed.output_tokens === "number" ? parsed.output_tokens : 0,
-      estimated_cost_usd:
-        typeof parsed.estimated_cost_usd === "number" ? parsed.estimated_cost_usd : 0,
-      calls: typeof parsed.calls === "number" ? parsed.calls : 0,
-      updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : now.toISOString(),
-    };
-  } catch {
-    return empty;
+}
+
+function normalizeJevBudgetLedger(
+  parsed: Partial<JevBudgetLedger>,
+  month: string,
+  now: Date
+): JevBudgetLedger {
+  return {
+    month,
+    input_tokens: typeof parsed.input_tokens === "number" ? parsed.input_tokens : 0,
+    output_tokens: typeof parsed.output_tokens === "number" ? parsed.output_tokens : 0,
+    estimated_cost_usd:
+      typeof parsed.estimated_cost_usd === "number" ? parsed.estimated_cost_usd : 0,
+    calls: typeof parsed.calls === "number" ? parsed.calls : 0,
+    updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : now.toISOString(),
+  };
+}
+
+async function readJevBudgetLedgerObject(
+  bucket: R2Bucket,
+  month: string,
+  now: Date
+): Promise<{ object: R2ObjectBody | null; ledger: JevBudgetLedger }> {
+  const object = await bucket.get(budgetLedgerKey(month));
+  if (!object) return { object: null, ledger: emptyJevBudgetLedger(month, now) };
+  const parsed = (await object.json().catch(() => null)) as Partial<JevBudgetLedger> | null;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("jev_budget_ledger_corrupt");
   }
+  return { object, ledger: normalizeJevBudgetLedger(parsed, month, now) };
+}
+
+export async function readJevBudgetLedger(
+  env?: JevEnv,
+  now: Date = new Date()
+): Promise<JevBudgetLedger> {
+  const month = currentBudgetMonth(now);
+  if (!env?.CONTENT_BUCKET) return emptyJevBudgetLedger(month, now);
+  const { ledger } = await readJevBudgetLedgerObject(env.CONTENT_BUCKET, month, now);
+  return ledger;
+}
+
+function budgetLedgerConditionalWriteOptions(object: R2ObjectBody | null): R2PutOptions {
+  const etag = object?.etag || object?.httpEtag?.replace(/^W\//, "");
+  return {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+    // R2 is strongly consistent and conditional writes are atomic compare-and-swap primitives:
+    // If-Match protects existing ledger updates and If-None-Match:* protects first creation.
+    // Test doubles without ETags fall back to an unconditional write, matching the rest of the
+    // worker test harness; production R2 always exposes an ETag.
+    onlyIf: etag ? { etagMatches: etag } : object ? undefined : new Headers({ "if-none-match": "*" }),
+  };
 }
 
 export async function recordJevUsageBatch(
@@ -282,21 +313,49 @@ export async function recordJevUsageBatch(
   totalCost = Number(totalCost.toFixed(8));
   if (!env?.CONTENT_BUCKET) return totalCost;
 
-  // Single per-request R2 read-modify-write (NEVER use module-global Promise chains in Cloudflare Workers —
-  // cross-request Promises trigger Error 1101 under `handle_cross_request_promise_resolution`).
-  const ledger = await readJevBudgetLedger(env, now);
-  const updated: JevBudgetLedger = {
-    month: ledger.month,
-    input_tokens: ledger.input_tokens + totalInput,
-    output_tokens: ledger.output_tokens + totalOutput,
-    estimated_cost_usd: Number((ledger.estimated_cost_usd + totalCost).toFixed(8)),
-    calls: ledger.calls + usages.length,
-    updated_at: now.toISOString(),
-  };
-  await env.CONTENT_BUCKET.put(budgetLedgerKey(ledger.month), JSON.stringify(updated), {
-    httpMetadata: { contentType: "application/json; charset=utf-8" },
-  }).catch(() => {});
-  return totalCost;
+  const month = currentBudgetMonth(now);
+  const key = budgetLedgerKey(month);
+  try {
+    let lastStorageError: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        const { object, ledger } = await readJevBudgetLedgerObject(env.CONTENT_BUCKET, month, now);
+        const updated: JevBudgetLedger = {
+          month: ledger.month,
+          input_tokens: ledger.input_tokens + totalInput,
+          output_tokens: ledger.output_tokens + totalOutput,
+          estimated_cost_usd: Number((ledger.estimated_cost_usd + totalCost).toFixed(8)),
+          calls: ledger.calls + usages.length,
+          updated_at: now.toISOString(),
+        };
+        const result = await env.CONTENT_BUCKET.put(
+          key,
+          JSON.stringify(updated),
+          budgetLedgerConditionalWriteOptions(object)
+        );
+        // Conditional R2 writes return null only when another writer won the race. Re-read and retry;
+        // persistent write failure throws so the caller cannot mistake an unrecorded paid call for
+        // successful budget accounting.
+        if (result !== null) return totalCost;
+      } catch (error) {
+        if (isJevBudgetLedgerError(error)) throw error;
+        lastStorageError = error;
+        if (attempt < 4) {
+          await new Promise((resolve) => setTimeout(resolve, Math.min(600, 75 * 2 ** attempt)));
+        }
+      }
+    }
+    if (lastStorageError) throw lastStorageError;
+    throw new Error("jev_budget_ledger_cas_contention");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.startsWith("jev_budget_ledger_")) throw error;
+    throw new Error(`jev_budget_ledger_write_failed: ${message.slice(0, 200)}`);
+  }
+}
+
+function isJevBudgetLedgerError(error: unknown): error is Error {
+  return error instanceof Error && error.message.startsWith("jev_budget_ledger_");
 }
 
 async function recordJevUsage(
@@ -336,6 +395,14 @@ function unwrapBindingResponse(raw: unknown): JevSystemOneResponse | null {
       input_tokens: typeof usageRaw.input_tokens === "number" ? usageRaw.input_tokens : 0,
       output_tokens: typeof usageRaw.output_tokens === "number" ? usageRaw.output_tokens : 0,
     },
+  };
+}
+
+function meteredJevUsage(usage: JevUsage, estimatedInputTokens: number): JevUsage {
+  if (usage.input_tokens > 0) return usage;
+  return {
+    input_tokens: Math.max(1, Math.round(estimatedInputTokens)),
+    output_tokens: Math.max(0, usage.output_tokens || 0),
   };
 }
 
@@ -428,18 +495,29 @@ export async function callJevSystemOne(
             unavailableReason: "upstream_error",
           };
         }
+        const usage = meteredJevUsage(parsed.usage, estInputTokens);
         const cost = options?.skipBudgetWrite
-          ? estimateJevCostUsd(parsed.usage.input_tokens)
-          : await recordJevUsage(env, parsed.usage, now);
+          ? estimateJevCostUsd(usage.input_tokens)
+          : await recordJevUsage(env, usage, now);
         return {
           ok: true,
           routeMode: "cloudflare_ai_binding",
           httpStatus: 200,
-          response: parsed,
+          response: { ...parsed, usage },
           estimatedCostUsd: cost,
         };
       } catch (err) {
         lastErrorDetail = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
+        if (isJevBudgetLedgerError(err)) {
+          return {
+            ok: false,
+            routeMode: "cloudflare_ai_binding",
+            estimatedCostUsd: 0,
+            httpStatus: 502,
+            errorDetail: lastErrorDetail,
+            unavailableReason: "upstream_error",
+          };
+        }
         const lowerErr = lastErrorDetail.toLowerCase();
         const isRateLimit = lastErrorDetail.includes("429") || lowerErr.includes("rate limit");
         const isOverloaded = lastErrorDetail.includes("529") || lowerErr.includes("overloaded");
@@ -506,10 +584,13 @@ export async function callJevSystemOne(
             errorDetail: "missing_answers_object",
           };
         }
-        const usage: JevUsage = {
-          input_tokens: typeof data.usage?.input_tokens === "number" ? data.usage.input_tokens : 0,
-          output_tokens: typeof data.usage?.output_tokens === "number" ? data.usage.output_tokens : 0,
-        };
+        const usage = meteredJevUsage(
+          {
+            input_tokens: typeof data.usage?.input_tokens === "number" ? data.usage.input_tokens : 0,
+            output_tokens: typeof data.usage?.output_tokens === "number" ? data.usage.output_tokens : 0,
+          },
+          estInputTokens
+        );
         const cost = options?.skipBudgetWrite
           ? estimateJevCostUsd(usage.input_tokens)
           : await recordJevUsage(env, usage, now);
@@ -564,6 +645,17 @@ export async function callJevSystemOne(
         unavailableReason: "upstream_error",
       };
     } catch (err) {
+      if (isJevBudgetLedgerError(err)) {
+        clearTimeout(timer);
+        return {
+          ok: false,
+          routeMode: transport.mode,
+          estimatedCostUsd: 0,
+          httpStatus: lastHttpStatus,
+          errorDetail: err.message.slice(0, 240),
+          unavailableReason: "upstream_error",
+        };
+      }
       const isTimeout =
         err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
       lastReason = isTimeout ? "timeout" : "upstream_error";
@@ -1028,8 +1120,15 @@ export async function classifyDiscoverArticleBatchWithJev(
   const batchUsages: JevUsage[] = [];
 
   for (let waveStart = 0; waveStart < chunks.length; waveStart += concurrency) {
-    // Stop cleanly before starting a wave if the shared monthly budget cap is exhausted
-    if (preloadedLedger.estimated_cost_usd + estimateJevCostUsd(2_500) > capUsd) {
+    const wave = chunks.slice(waveStart, waveStart + concurrency);
+    // Stop cleanly before starting a wave if the shared monthly budget cap cannot cover the
+    // whole concurrent wave. Individual calls in the wave share one mutable in-memory ledger,
+    // so checking only one arbitrary chunk would undercount concurrent admissions.
+    const waveProjectedCostUsd = wave.reduce(
+      (sum, chunk) => sum + estimateJevCostUsd(400 + chunk.slice.length * 850),
+      0
+    );
+    if (preloadedLedger.estimated_cost_usd + waveProjectedCostUsd > capUsd) {
       lastError = "http_0:budget_exceeded";
       for (let k = waveStart; k < chunks.length; k += 1) {
         const ch = chunks[k];
@@ -1040,7 +1139,6 @@ export async function classifyDiscoverArticleBatchWithJev(
       break;
     }
 
-    const wave = chunks.slice(waveStart, waveStart + concurrency);
     const waveOutcomes = await Promise.all(
       wave.map(async (chunk) => {
         const articlesState: Record<string, Record<string, unknown>> = {};
@@ -1232,10 +1330,23 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
   const head = candidates.slice(0, Math.min(maxCandidates, 10));
   const tail = candidates.slice(head.length);
 
-  // Read monthly budget ledger ONCE per request.
+  // Read monthly budget ledger ONCE per request. Personalized reranking is optional:
+  // if accounting storage is unavailable/corrupt, degrade to the deterministic ranked candidates
+  // rather than failing the whole Discover feed.
   const now = new Date();
   const capUsd = resolveJevBudgetCapUsd(env);
-  const preloadedLedger = await readJevBudgetLedger(env, now);
+  let preloadedLedger: JevBudgetLedger;
+  try {
+    preloadedLedger = await readJevBudgetLedger(env, now);
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: "jev_budget_ledger_read_failed",
+        error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+      })
+    );
+    return { ordered: candidates, usedJev: false, reason: "budget_ledger_unavailable" };
+  }
   const estimatedTokens = 350 + head.length * 140;
   if (preloadedLedger.estimated_cost_usd + estimateJevCostUsd(estimatedTokens) > capUsd) {
     return { ordered: candidates, usedJev: false, reason: "budget_exceeded" };
@@ -1302,7 +1413,16 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
 
   if (outcome.response.usage.input_tokens > 0 || outcome.response.usage.output_tokens > 0) {
     if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(recordJevUsageBatch(env, [outcome.response.usage], now).catch(() => {}));
+      ctx.waitUntil(
+        recordJevUsageBatch(env, [outcome.response.usage], now).catch((error) => {
+          console.error(
+            JSON.stringify({
+              event: "jev_budget_ledger_write_failed",
+              error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+            })
+          );
+        })
+      );
     } else {
       await recordJevUsageBatch(env, [outcome.response.usage], now);
     }
