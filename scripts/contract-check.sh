@@ -280,6 +280,32 @@ function assertKeys(obj, keys, label) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     const body = JSON.parse(String(init?.body || "{}"));
+    if (Array.isArray(body.messages)) {
+      return Response.json({
+        id: "chatcmpl-contract",
+        object: "chat.completion",
+        created: 0,
+        model: "google-vertex-ai/google/gemini-3.8-flash",
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                bullets: [
+                  "Edge caching cuts p95 latency to 42ms.",
+                  "Edge inference reduces repeated origin work.",
+                  "Cache placement determines tail-latency improvements.",
+                  "Measured latency budgets should guide rollout decisions.",
+                ],
+              }),
+            },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+      });
+    }
     const isSearch = Array.isArray(body.tools);
     if (isSearch) {
       return Response.json({

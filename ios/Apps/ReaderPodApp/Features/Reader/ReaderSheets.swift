@@ -260,14 +260,10 @@ final class ArticleAISummaryCache {
 
     struct CachedSummary: Codable, Sendable {
         let text: String
-        let entities: [String]
-        let followUps: [String]
         let updatedAt: Date
 
-        init(text: String, entities: [String], followUps: [String], updatedAt: Date = Date()) {
+        init(text: String, updatedAt: Date = Date()) {
             self.text = text
-            self.entities = entities
-            self.followUps = followUps
             self.updatedAt = updatedAt
         }
     }
@@ -288,7 +284,8 @@ final class ArticleAISummaryCache {
         } catch {
             Self.logger.error("Failed to create Folio summary cache directory: \(error.localizedDescription, privacy: .public)")
         }
-        cacheFileURL = cacheFolder.appendingPathComponent("folio_summaries_v2.json", isDirectory: false)
+        try? FileManager.default.removeItem(at: cacheFolder.appendingPathComponent("folio_summaries_v2.json", isDirectory: false))
+        cacheFileURL = cacheFolder.appendingPathComponent("folio_summaries_v3.json", isDirectory: false)
         entries = Self.loadFromDisk(at: cacheFileURL)
     }
 
