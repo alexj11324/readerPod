@@ -1345,6 +1345,48 @@ function canonicalMediumArticleUrl(rawUrl: string): string {
   }
 }
 
+
+async function fetchMediumRssText(
+  feedUrl: string,
+  fetchImpl: FetchLike,
+  requestCounts: Record<string, number>,
+  throttleState: { nextAt: number; minIntervalMs: number; baseIntervalMs?: number }
+): Promise<string> {
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (throttleState.minIntervalMs > 0) {
+      const waitMs = Math.max(0, throttleState.nextAt - Date.now());
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
+    }
+    requestCounts.medium_rss = (requestCounts.medium_rss || 0) + 1;
+    const resp = await fetchImpl(feedUrl, {
+      headers: {
+        Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
+        "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+      },
+      signal: AbortSignal.timeout(15000),
+    } as RequestInit);
+    if (resp.ok) {
+      if (throttleState.baseIntervalMs) {
+        throttleState.minIntervalMs = Math.max(
+          throttleState.baseIntervalMs,
+          Math.floor(throttleState.minIntervalMs * 0.85)
+        );
+      }
+      return resp.text();
+    }
+    lastError = new Error(`medium_http_${resp.status}`);
+    if ((resp.status !== 429 && resp.status < 500) || attempt === 1) break;
+    const retryAfterSeconds = Number.parseFloat(resp.headers.get("retry-after") || "");
+    const retryAfterMs = Number.isFinite(retryAfterSeconds) ? retryAfterSeconds * 1000 : 0;
+    const minimumRetryMs = throttleState.baseIntervalMs ? Math.max(250, throttleState.baseIntervalMs * 2) : 1000;
+    throttleState.minIntervalMs = Math.min(5000, Math.max(throttleState.minIntervalMs * 2, retryAfterMs, minimumRetryMs));
+    throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
+  }
+  throw lastError || new Error("medium_fetch_failed");
+}
+
 export async function fetchMediumTagCandidates(options: {
   tags?: readonly string[];
   maxTags?: number;
@@ -1359,7 +1401,7 @@ export async function fetchMediumTagCandidates(options: {
   const maxTags = Math.max(1, Math.min(100, options.maxTags ?? 50));
   const tagQueue = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, maxTags);
   const seenTags = new Set(tagQueue.map((tag) => tag.toLowerCase()));
-  const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 200) };
+  const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 300), baseIntervalMs: Math.max(0, options.minIntervalMs ?? 300) };
   const errors: string[] = [];
   const rejected: ColdStartCandidateRejection[] = [];
   const byHandle = new Map<string, ColdStartCandidate>();
@@ -1368,22 +1410,9 @@ export async function fetchMediumTagCandidates(options: {
   for (let tagIndex = 0; tagIndex < tagQueue.length && tagIndex < maxTags; tagIndex += 1) {
     const tag = tagQueue[tagIndex];
     const feedUrl = `https://medium.com/feed/tag/${encodeURIComponent(tag)}`;
-    if (throttleState.minIntervalMs > 0) {
-      const waitMs = Math.max(0, throttleState.nextAt - Date.now());
-      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
-      throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
-    }
-    requestCounts.medium_rss = (requestCounts.medium_rss || 0) + 1;
     let xml = "";
     try {
-      const resp = await fetchImpl(feedUrl, {
-        headers: {
-          Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
-          "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
-        },
-      } as RequestInit);
-      if (!resp.ok) throw new Error(`medium_http_${resp.status}`);
-      xml = await resp.text();
+      xml = await fetchMediumRssText(feedUrl, fetchImpl, requestCounts, throttleState);
     } catch (err) {
       errors.push(`${tag}:${err instanceof Error ? err.message : "fetch_failed"}`);
       continue;

@@ -394,6 +394,27 @@ describe("author cold-start selection", () => {
   });
 
 
+
+  it("backs off and retries transient Medium RSS rate limits", async () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <item><title>Retry Essay</title><link>https://medium.com/@janewriter/retry-essay-abcdef123456</link><dc:creator>Jane Writer</dc:creator></item>
+    </channel></rss>`;
+    let calls = 0;
+    const result = await fetchMediumTagCandidates({
+      tags: ["technology"],
+      minIntervalMs: 1,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async () => {
+        calls += 1;
+        if (calls === 1) return new Response("rate limited", { status: 429, headers: { "Retry-After": "0" } });
+        return new Response(rss, { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+      },
+    });
+    assert.equal(calls, 2);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates[0]?.author_name, "Jane Writer");
+  });
+
   it("derives X cold-start handles from article evidence instead of ambiguous display names", () => {
     const candidate = catalogCandidateToColdStart({
       seed_key: "catalog:x.com:tobiadonadon",
