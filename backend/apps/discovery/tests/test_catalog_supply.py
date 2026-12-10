@@ -16,6 +16,7 @@ from apps.discovery.catalog_seed import (
 )
 from apps.discovery.management.commands.sync_discovery_supply import (
     MAX_FEED_TIMEOUT_SECONDS,
+    seed_curated_sources,
     sync_discovery_supply,
 )
 from apps.discovery.models import (
@@ -201,6 +202,46 @@ def test_seed_only_command_is_idempotent():
     assert PublisherProfile.objects.count() == expected_sources
     assert AuthorProfile.objects.count() == expected_authors
     assert "created=0" in out_second.getvalue()
+
+
+def test_seed_only_preserves_runtime_lifecycle_state():
+    curated = CURATED_SOURCES_BY_SLUG["aeon"]
+    DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Aeon",
+        feed_url=curated.feed_url,
+        site_domain="aeon.co",
+        default_topics=[],
+        language_hint="en",
+        is_active=False,
+        is_withdrawn=True,
+        consecutive_failures=7,
+    )
+
+    seed_curated_sources(sources=[curated])
+
+    source = DiscoverySource.objects.get(feed_url=curated.feed_url)
+    assert source.is_active is False
+    assert source.is_withdrawn is True
+    assert source.consecutive_failures == 7
+    assert source.default_topics == list(curated.topics)
+    assert PublisherProfile.objects.get(domain="aeon.co").feed_url == curated.feed_url
+
+
+def test_seed_only_does_not_overwrite_verified_author_feed():
+    curated = CURATED_SOURCES_BY_SLUG["wait-but-why"]
+    existing = AuthorProfile.objects.create(
+        display_name="Tim Urban",
+        normalized_name="tim urban",
+        primary_domain="waitbutwhy.com",
+        personal_website="https://waitbutwhy.com",
+        feed_url="https://waitbutwhy.com/verified-custom-feed.xml",
+    )
+
+    seed_curated_sources(sources=[curated])
+
+    existing.refresh_from_db()
+    assert existing.feed_url == "https://waitbutwhy.com/verified-custom-feed.xml"
 
 
 def test_seed_only_respects_limit():

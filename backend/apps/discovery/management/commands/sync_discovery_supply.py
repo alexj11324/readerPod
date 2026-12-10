@@ -193,7 +193,7 @@ def seed_curated_sources(
 
     for curated in selected:
         norm_domain = normalize_domain(curated.domain)
-        discovery_source, src_created = DiscoverySource.objects.update_or_create(
+        discovery_source, src_created = DiscoverySource.objects.get_or_create(
             feed_url=curated.feed_url,
             defaults={
                 "source_kind": DiscoverySource.SourceKind.RSS,
@@ -204,15 +204,36 @@ def seed_curated_sources(
                 "is_active": True,
             },
         )
+        if not src_created:
+            # Curated seed data is startup input, not authority over runtime lifecycle.
+            # Refresh descriptive metadata without reactivating withdrawn/paused sources
+            # or overwriting operator-controlled polling/license state.
+            discovery_source.source_kind = DiscoverySource.SourceKind.RSS
+            discovery_source.name = curated.name
+            discovery_source.site_domain = norm_domain
+            discovery_source.default_topics = list(curated.topics)
+            discovery_source.language_hint = curated.language
+            discovery_source.save(
+                update_fields=[
+                    "source_kind",
+                    "name",
+                    "site_domain",
+                    "default_topics",
+                    "language_hint",
+                    "updated_at",
+                ]
+            )
         summary.sources_seeded += 1
         if src_created:
             summary.sources_created += 1
 
-        _, pub_created = resolve_or_upsert_publisher(
+        publisher, pub_created = resolve_or_upsert_publisher(
             domain=norm_domain,
             display_name=curated.name,
-            feed_url=curated.feed_url,
         )
+        if not publisher.feed_url:
+            publisher.feed_url = curated.feed_url
+            publisher.save(update_fields=["feed_url", "updated_at"])
         summary.publishers_upserted += 1
         if pub_created:
             summary.publishers_created += 1
@@ -225,8 +246,10 @@ def seed_curated_sources(
                 display_name=author_display_name,
                 primary_domain=norm_domain,
                 personal_website=f"https://{norm_domain}",
-                feed_url=curated.feed_url,
             )
+            if not author_result.author.feed_url:
+                author_result.author.feed_url = curated.feed_url
+                author_result.author.save(update_fields=["feed_url", "updated_at"])
             summary.authors_upserted += 1
             if author_result.created:
                 summary.authors_created += 1

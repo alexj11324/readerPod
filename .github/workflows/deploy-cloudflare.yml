@@ -195,6 +195,9 @@ jobs:
           pip install -e .
           DATABASE_URL="${PROD_DATABASE_URL}" python manage.py ensure_db_migrations --apply
           DATABASE_URL="${PROD_DATABASE_URL}" python manage.py ensure_db_migrations --check
+          # Keep the curated discovery source startup registry present without fetching feeds.
+          # Runtime withdrawal/polling state is authoritative and is not reactivated by seeding.
+          DATABASE_URL="${PROD_DATABASE_URL}" python manage.py sync_discovery_supply --seed-only
 
   deploy:
     name: Build Container (Cloud Docker) & Deploy to Cloudflare
