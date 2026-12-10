@@ -3682,7 +3682,7 @@ function buildAuthorJsonResponse(
   });
 }
 
-function countEditorialBibliographyWorks(
+export function countEditorialBibliographyWorks(
   articles:
     | ReadonlyArray<{
         title: string;
@@ -3690,11 +3690,17 @@ function countEditorialBibliographyWorks(
         content_kind?: AuthorContentKind;
         audio_url?: string | null;
         x_article_verified?: boolean;
+        published_at?: string | null;
+        summary?: string | null;
       }>
     | undefined
 ): number {
   if (!Array.isArray(articles)) return 0;
   return articles.filter((article) => {
+    // Count only items that pass objective editorial hygiene. Intermediate archive/index
+    // extraction can see catalog, event, chrome, or award-news links before createArticleAppender
+    // drops them; counting those rows here would prematurely stop archive/targeted discovery.
+    if (!isCleanAuthorWorkItem(article, { isPersonalSite: true })) return false;
     const kind = normalizeAuthorContentKind(article.content_kind, {
       url: article.url,
       title: article.title,

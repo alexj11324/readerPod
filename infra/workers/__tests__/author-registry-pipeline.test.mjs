@@ -36,7 +36,7 @@ import {
   mirrorAuthorAvatarToR2,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import { createArticleAppender, handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
+import { countEditorialBibliographyWorks, createArticleAppender, handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
 import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
 import { handleWebExtract } from "../extract.ts";
 import worker from "../index.ts";
@@ -846,6 +846,34 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
 });
 
 describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Routes & Queue)", () => {
+  it("does not count metadata or event noise toward the editorial archive target", () => {
+    const rows = [
+      {
+        title: "A real essay about capitalism",
+        url: "https://writer.example/2026/01/02/a-real-essay-about-capitalism",
+        published_at: "2026-01-02T10:00:00Z",
+        content_kind: "article",
+      },
+      ...Array.from({ length: 18 }, (_, index) => ({
+        title: `Metadata catalog title ${index + 1}`,
+        url: `https://www.goodreads.com/book/show/${10000000 + index}-metadata-title-${index + 1}`,
+        published_at: null,
+        content_kind: "article",
+      })),
+      {
+        title: "Book Talk: Capitalism. A Global History",
+        url: "https://writer.example/events/book-talk-capitalism",
+        published_at: "2026-01-03T10:00:00Z",
+        content_kind: "article",
+      },
+    ];
+    assert.equal(
+      countEditorialBibliographyWorks(rows),
+      1,
+      "metadata catalog rows and non-media event notices must not satisfy the 20-textual-work archive target"
+    );
+  });
+
   it("keeps same-titled articles and books separate in streaming enrichment append order", () => {
     const { articles, append } = createArticleAppender(20, {
       authorName: "Sven Beckert",
