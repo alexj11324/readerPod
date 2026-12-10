@@ -452,7 +452,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(bucket.store.has(outboxKey), true, "the outbox remains until PostgreSQL acknowledges the sync");
   });
 
-  it("replays rotated-out articles from the durable outbox without overwriting fresher snapshot rows", async () => {
+  it("replays the durable point-in-time outbox projection after the serving snapshot rotates", async () => {
     const bucket = makeMemoryR2Bucket();
     const rotatedItem = {
       ...catalogItem,
@@ -521,10 +521,10 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
 
     assert.deepEqual(events, ["ack"]);
     const syncedByUrl = new Map(calls[0].items.map((item) => [item.canonical_url, item]));
-    assert.equal(syncedByUrl.get(catalogItem.canonical_url)?.title, "Fresher title");
-    assert.ok(syncedByUrl.has(replacementItem.canonical_url), "replacement snapshot item must sync");
+    assert.equal(syncedByUrl.get(catalogItem.canonical_url)?.title, catalogItem.title);
+    assert.ok(!syncedByUrl.has(replacementItem.canonical_url), "replacement snapshot items belong to a newer projection");
     assert.ok(syncedByUrl.has(rotatedItem.canonical_url), "rotated article must be recovered from the durable outbox");
-    assert.equal(syncedByUrl.size, 3);
+    assert.equal(syncedByUrl.size, 2);
   });
 
 

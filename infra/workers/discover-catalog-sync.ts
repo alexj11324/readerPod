@@ -819,19 +819,13 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;
-      const itemsByUrl = new Map<string, DiscoverCatalogArticle>();
-      // Prefer the freshest serving snapshot for URLs still present there, but retain the captured
-      // point-in-time copy for rotated-out articles. This avoids both stale overwrites and losing
-      // long-term PostgreSQL catalog rows when a feed stops returning an article before replay.
-      for (const item of catalogItems) {
-        itemsByUrl.set(item.canonical_url, item);
-      }
-      for (const item of Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : []) {
-        if (!itemsByUrl.has(item.canonical_url)) {
-          itemsByUrl.set(item.canonical_url, item);
-        }
-      }
-      const recoverableItems = Array.from(itemsByUrl.values());
+      // A durable outbox message represents one point-in-time projection. Replaying exactly that
+      // projection keeps the progress fingerprint stable while metadata enrichment continues to patch
+      // the serving snapshot; fresher metadata is replicated by its own selective outbox, and Django
+      // additionally guards against stale metadata replays. Fall back to the serving snapshot only for
+      // legacy messages that predate captured outbox items.
+      const capturedItems = Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : [];
+      const recoverableItems = capturedItems.length > 0 ? capturedItems : catalogItems;
       const items = wanted
         ? recoverableItems.filter((item) => wanted.has(item.canonical_url))
         : recoverableItems;
@@ -849,7 +843,6 @@ export async function handleDiscoverCatalogPgSyncQueue(
         : isFullCatalogSync && snapshot?.generated_at && snapshotRunDate === body.run_date
           ? discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, body.run_date))
           : null;
-      const capturedItems = Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : [];
       const identityItems = runFromMessage
         ? capturedItems.length > 0
           ? capturedItems
