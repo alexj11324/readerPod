@@ -11,6 +11,8 @@ from ninja.testing import TestClient
 from apps.accounts.auth import ClerkBearerAuth
 from apps.discovery.catalog_sync_api import router as catalog_sync_router
 from apps.discovery.models import CatalogItem, DiscoverySource
+from apps.discovery.service import _active_discover_base_qs
+from apps.library.api import ArticleSummarySchema
 
 pytestmark = pytest.mark.django_db
 
@@ -64,12 +66,20 @@ def _payload(canonical_url: str, *, cover: str | None = "https://images.example.
     }
 
 
-def test_catalog_sync_requires_worker_or_clerk_auth_and_enforces_batch_bound(catalog_sync_client):
+def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sync_client, monkeypatch):
     unauthenticated = catalog_sync_client.post(
         "/discover/catalog/upsert-batch",
         json=_payload("https://www.bbc.com/news/articles/sync-test"),
     )
     assert unauthenticated.status_code == 401
+
+    monkeypatch.setattr(ClerkBearerAuth, "authenticate", lambda self, request, token: object())
+    ordinary_clerk_user = catalog_sync_client.post(
+        "/discover/catalog/upsert-batch",
+        headers={"Authorization": "Bearer ordinary-user-token"},
+        json=_payload("https://www.bbc.com/news/articles/sync-test"),
+    )
+    assert ordinary_clerk_user.status_code == 401, "ordinary Clerk users must not write the shared catalog"
 
     too_large = _payload("https://www.bbc.com/news/articles/sync-test")
     too_large["items"] = too_large["items"] * 101
@@ -117,6 +127,19 @@ def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog
     item.refresh_from_db()
     assert item.cover_image_url == "https://images.example.com/completed-cover.jpg"
     assert item.summary == "Public metadata summary."
+    assert item.published_at == datetime(2026, 12, 10, 1, 0, tzinfo=UTC), (
+        "sparse curator syncs must not erase a previously verified publisher date"
+    )
+    assert item in list(_active_discover_base_qs()), "metadata_only public catalog items must remain SQL-recallable"
+
+    item.is_dead_link = True
+    item.rights_state = CatalogItem.RightsState.WITHDRAWN
+    item.save(update_fields=["is_dead_link", "rights_state"])
+    withdrawn_response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=regressed)
+    assert withdrawn_response.status_code == 200
+    item.refresh_from_db()
+    assert item.is_dead_link is True
+    assert item.rights_state == CatalogItem.RightsState.WITHDRAWN
 
     empty_next_day = {
         **_payload("https://www.bbc.com/news/articles/other"),
@@ -128,6 +151,24 @@ def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog
     assert CatalogItem.objects.filter(canonical_url=url).exists(), (
         "A successful later refresh must not delete still-valid historical PostgreSQL catalog rows"
     )
+
+
+def test_library_article_summary_schema_accepts_metadata_only_state():
+    from uuid import uuid4
+
+    summary = ArticleSummarySchema(
+        id=uuid4(),
+        source_type="web",
+        canonical_url="https://www.bbc.com/news/articles/sync-test",
+        source_domain="bbc.com",
+        title="A verified public article",
+        authors=["BBC Reporter"],
+        detected_language="en",
+        access_state="metadata_only",
+        word_count=1200,
+        content_version=1,
+    )
+    assert summary.access_state == "metadata_only"
 
 
 def test_openapi_schema_exposes_catalog_sync_route():

@@ -10,7 +10,7 @@ from django.utils import timezone
 from ninja import Router, Schema, Status
 from pydantic import Field
 
-from apps.discovery.author_api import worker_or_clerk_auth
+from apps.discovery.author_api import worker_secret_auth
 from apps.discovery.models import CatalogItem, DiscoverySource
 from apps.discovery.service import _upsert_public_catalog_item
 from apps.library.api import ErrorResponseSchema
@@ -90,7 +90,7 @@ def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
 
 @router.post(
     "/catalog/upsert-batch",
-    auth=worker_or_clerk_auth,
+    auth=worker_secret_auth,
     response={200: DiscoverCatalogSyncResponseSchema, 400: ErrorResponseSchema},
     operation_id="upsertDiscoverCatalogBatch",
 )
@@ -136,6 +136,8 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     now = timezone.now()
     for item_payload in payload.items:
         try:
+            preexisting_withdrawn = False
+            preexisting_dead_link = False
             catalog_item = _upsert_public_catalog_item(
                 raw_url=item_payload.canonical_url,
                 title=item_payload.title,
@@ -155,6 +157,8 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 audio_enclosure_url=item_payload.audio_enclosure_url,
                 article_access_state="metadata_only",
             )
+            preexisting_withdrawn = catalog_item.rights_state == CatalogItem.RightsState.WITHDRAWN
+            preexisting_dead_link = catalog_item.is_dead_link
 
             # The Edge snapshot is the freshest Zone A metadata projection. Unlike the initial
             # creation helper, sync may update existing rows so asynchronous metadata completion
@@ -177,15 +181,18 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             catalog_item.detected_language = item_payload.detected_language or "en"
             catalog_item.topics = item_payload.topics
             catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
-            catalog_item.published_at = item_payload.published_at
+            if item_payload.published_at is not None:
+                catalog_item.published_at = item_payload.published_at
             catalog_item.discovered_at = item_payload.discovered_at or now
             catalog_item.external_guid = item_payload.external_guid or ""
             catalog_item.duration_seconds = item_payload.duration_seconds
             catalog_item.audio_enclosure_url = item_payload.audio_enclosure_url or ""
-            catalog_item.rights_state = CatalogItem.RightsState.METADATA_ONLY
-            catalog_item.rights_basis = "edge_discover_metadata_only"
-            catalog_item.last_checked_at = now
-            catalog_item.is_dead_link = False
+            if not preexisting_withdrawn:
+                catalog_item.rights_state = CatalogItem.RightsState.METADATA_ONLY
+                catalog_item.rights_basis = "edge_discover_metadata_only"
+            # Catalog replication is not a dead-link probe or editorial reinstatement path. Never clear
+            # withdrawal/dead-link markers merely because a URL still appears in a later Edge snapshot.
+            catalog_item.is_dead_link = preexisting_dead_link
             catalog_item.ranking_features = {
                 **(catalog_item.ranking_features or {}),
                 "edge_curation_at": item_payload.curation_at.isoformat() if item_payload.curation_at else None,

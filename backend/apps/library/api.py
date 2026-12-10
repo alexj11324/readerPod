@@ -58,6 +58,7 @@ ImportStatusLiteral = Literal["queued", "processing", "ready", "fallback", "fail
 ImportJobStatusLiteral = Literal["queued", "fetching", "parsing", "completed", "fallback", "failed"]
 AccessStateLiteral = Literal[
     "public_full",
+    "metadata_only",
     "authorized_full",
     "paywall_preview",
     "partial_extraction",

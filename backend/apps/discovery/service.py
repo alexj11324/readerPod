@@ -908,6 +908,7 @@ def _active_discover_base_qs() -> QuerySet[CatalogItem]:
         article__access_state__in=[
             CanonicalArticle.AccessState.PUBLIC_FULL,
             CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+            CanonicalArticle.AccessState.METADATA_ONLY,
         ],
     ).exclude(rights_state=CatalogItem.RightsState.WITHDRAWN)
 
