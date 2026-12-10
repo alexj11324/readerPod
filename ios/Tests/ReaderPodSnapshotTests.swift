@@ -985,4 +985,38 @@ final class DiscoverBylineSemanticsTests: XCTestCase {
         XCTAssertTrue(item.authors.isEmpty, "unknown authorship must stay empty instead of using the discovery channel as a mutable author")
         XCTAssertEqual(item.primaryAuthor, "Hacker News", "presentation may still use the source label as display fallback")
     }
+
+    func testCompactSourceLabelKeepsPublisherVisibleBesideIndividualAuthor() {
+        let card = LiveDiscoverCard(
+            catalogItemID: "catalog-pragmatic-1",
+            articleID: "article-pragmatic-1",
+            canonicalURL: "https://newsletter.pragmaticengineer.com/p/building-a-bare-metal-cloud-provider",
+            title: "Building a bare-metal cloud provider with 48 people",
+            summary: "",
+            authors: ["Gergely Orosz"],
+            sourceName: "The Pragmatic Engineer",
+            sourceDomain: "newsletter.pragmaticengineer.com",
+            publisherSiteName: "The Pragmatic Engineer"
+        ).toDiscoverCardItem(index: 0)
+
+        XCTAssertEqual(
+            DiscoverEditorialCardView.compactSourceLabel(for: card),
+            "The Pragmatic Engineer · Gergely Orosz"
+        )
+    }
+
+    func testCompactSourceLabelDoesNotDuplicateSourceFallbackWhenAuthorUnknown() {
+        let card = LiveDiscoverCard(
+            catalogItemID: "catalog-hn-2",
+            articleID: "article-hn-2",
+            canonicalURL: "https://example.com/story",
+            title: "Unknown author story",
+            summary: "",
+            authors: [],
+            sourceName: "Hacker News",
+            sourceDomain: "example.com"
+        ).toDiscoverCardItem(index: 0)
+
+        XCTAssertEqual(DiscoverEditorialCardView.compactSourceLabel(for: card), "Hacker News")
+    }
 }
