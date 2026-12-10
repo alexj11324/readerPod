@@ -522,6 +522,31 @@ def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog
     )
 
 
+def test_catalog_sync_older_projection_replay_does_not_overwrite_newer_same_day_refresh(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/projection-ordering"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    newer = _payload(url)
+    newer["projection_version"] = "2026-12-10T05:10:00Z"
+    newer["items"][0]["title"] = "Corrected same-day title"
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=newer)
+    assert first.status_code == 200, first.content
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.title == "Corrected same-day title"
+    assert item.ranking_features["edge_projection_version"] == "2026-12-10T05:10:00+00:00"
+
+    older = _payload(url)
+    older["projection_version"] = "2026-12-10T05:00:00Z"
+    older["items"][0]["title"] = "Outdated pre-refresh title"
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=older)
+    assert replay.status_code == 200, replay.content
+
+    item.refresh_from_db()
+    assert item.title == "Corrected same-day title"
+    assert item.ranking_features["edge_projection_version"] == "2026-12-10T05:10:00+00:00"
+    assert item.ranking_features["edge_stale_projection_replay_skipped"] is True
+
+
 def test_catalog_sync_real_byline_replaces_publisher_placeholder_and_placeholder_replay_is_ignored(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/byline-correction"
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
