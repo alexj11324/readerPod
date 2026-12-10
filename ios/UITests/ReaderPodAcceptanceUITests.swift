@@ -14,6 +14,21 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         }
     }
 
+    override func tearDownWithError() throws {
+        MainActor.assumeIsolated {
+            let runningApp = XCUIApplication()
+            if runningApp.state != .notRunning {
+                XCUIDevice.shared.press(.home)
+                runningApp.terminate()
+                let notRunning = NSPredicate(format: "state == %d", XCUIApplication.State.notRunning.rawValue)
+                let expectation = XCTNSPredicateExpectation(predicate: notRunning, object: runningApp)
+                _ = XCTWaiter.wait(for: [expectation], timeout: 5)
+            }
+        }
+        app = nil
+        try super.tearDownWithError()
+    }
+
     @MainActor
     private func snap(_ name: String) {
         let screenshot = XCUIScreen.main.screenshot()
@@ -90,11 +105,12 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
     func testPage02_Queue_ImportLibrary_And_DesktopSheet() throws {
         app.launchArguments = ["--acceptance-screen", "queue"]
         app.launch()
+        waitForForegroundReady(timeout: 10)
 
         let moreBtn = app.buttons["More Queue options"].firstMatch
         let fallbackMore = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
-        let menuTrigger = moreBtn.waitForExistence(timeout: 6) ? moreBtn : fallbackMore
-        XCTAssertTrue(menuTrigger.waitForExistence(timeout: 6), "Queue overflow menu button should exist")
+        let menuTrigger = moreBtn.waitForExistence(timeout: 10) ? moreBtn : fallbackMore
+        XCTAssertTrue(menuTrigger.waitForExistence(timeout: 8), "Queue overflow menu button should exist")
         menuTrigger.tap()
 
         let importBtn = app.buttons["Import a library"].firstMatch

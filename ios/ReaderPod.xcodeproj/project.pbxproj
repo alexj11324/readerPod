@@ -65,7 +65,6 @@
 		5A780214FF823AC2955282F7 /* ZhuqueFangsong-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 1441426938CDD61A7FBECC15 /* ZhuqueFangsong-Regular.ttf */; };
 		5C7493F568F6E6091AA4C175 /* edge_es_alvaro.png in Resources */ = {isa = PBXBuildFile; fileRef = A145F3375D611286B68389FC /* edge_es_alvaro.png */; };
 		5E0A3850C05B3F1103CAC322 /* mimo_en_chloe.png in Resources */ = {isa = PBXBuildFile; fileRef = 1658DB2FDB8A29EEB2D5997B /* mimo_en_chloe.png */; };
-		6111E4C2089FF941900ADCDC /* BorderlessTabBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 761EC174A0683783F79D4E01 /* BorderlessTabBar.swift */; };
 		629C5A204800453B3166DCDC /* LiquidGlassModifiers.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA8B18FB29E15C55A387B81A /* LiquidGlassModifiers.swift */; };
 		6324147F5533B38958B3D504 /* RevenueCat in Frameworks */ = {isa = PBXBuildFile; productRef = BB064C2F0572BCFB6153FBA0 /* RevenueCat */; };
 		63C7A426DC47B8628F85A3D4 /* edge_ja_nanami.png in Resources */ = {isa = PBXBuildFile; fileRef = E2A550603F5EDF794EB79460 /* edge_ja_nanami.png */; };
@@ -267,7 +266,6 @@
 		71DBABBC4A45E65E9D33326E /* LibraryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModels.swift; sourceTree = "<group>"; };
 		7331E595F1572DB4C6C1DB36 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		73CF17D0AE118314580AF85A /* QueueSheetsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueSheetsView.swift; sourceTree = "<group>"; };
-		761EC174A0683783F79D4E01 /* BorderlessTabBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BorderlessTabBar.swift; sourceTree = "<group>"; };
 		764A6FFC5FF10331C966F35F /* ShipporiMincho-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "ShipporiMincho-Regular.ttf"; sourceTree = "<group>"; };
 		77956712DE0D7C8220129318 /* ProfileNotificationsAndExportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileNotificationsAndExportView.swift; sourceTree = "<group>"; };
 		78ABDE6A213C7BFA4E92B2AD /* AuthorDirectory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthorDirectory.swift; sourceTree = "<group>"; };
@@ -519,7 +517,6 @@
 		60A0C8118687715CB15D6F34 /* DesignSystem */ = {
 			isa = PBXGroup;
 			children = (
-				761EC174A0683783F79D4E01 /* BorderlessTabBar.swift */,
 				AA022200CC369018386C4BC7 /* DesignTokens.swift */,
 				822EEF1C18CAFD7F3838C1E9 /* FixedAspectImage.swift */,
 				FA8B18FB29E15C55A387B81A /* LiquidGlassModifiers.swift */,
@@ -980,7 +977,6 @@
 				A57D46E3BCDC9AF347272659 /* AudioPlayerViews.swift in Sources */,
 				7905C3AFC5F9F1DB91AF1D34 /* AuthorDetailView.swift in Sources */,
 				2E7BB6802092C78232762BE3 /* AuthorDirectory.swift in Sources */,
-				6111E4C2089FF941900ADCDC /* BorderlessTabBar.swift in Sources */,
 				40749BEA7DD5998346EE1AE6 /* ClipboardLinkPromptBanner.swift in Sources */,
 				EEBB4E1955539BBF5133E202 /* DesignTokens.swift in Sources */,
 				AC73BA4F482669E260752D02 /* DiscoverCardViews.swift in Sources */,
