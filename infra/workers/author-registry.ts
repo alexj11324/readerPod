@@ -52,11 +52,13 @@ const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
   "redirectedfrom",
 ]);
 
-// v4 revalidates terminal exhaustion stamped before targeted bibliographic discovery used
-// live-matrix editorial genre facets, selective evidence scraping, and exact per-item byline evidence.
-export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 4 as const;
-// v2 revalidates registries that may have been healed by the fail-open v1 attribution pass.
-export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 2 as const;
+// v5 revalidates terminal exhaustion stamped before targeted bibliographic discovery used
+// the live-matrix limit-10 editorial genre facets; v4 covered selective evidence scraping
+// and exact per-item byline evidence.
+export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 5 as const;
+// v3 revalidates rows admitted before structured wrong-author evidence failed closed;
+// v2 revalidated registries healed by the fail-open v1 attribution pass.
+export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 3 as const;
 
 export type AuthorContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
@@ -134,6 +136,10 @@ export interface AuthorRegistryRecord {
   bibliography_exhausted?: boolean;
   bibliography_discovery_version?: number;
   bibliography_precision_version?: number;
+  /** Cost guard for bottom-scroll cross-web continuation: catalog size before the last paid attempt. */
+  bibliography_continuation_article_count?: number;
+  /** Cost guard for bottom-scroll cross-web continuation: last paid attempt start time. */
+  bibliography_continuation_attempted_at?: string;
   source: string;
   enrichment_layer: AuthorEnrichmentLayer;
   enrichment_status: AuthorEnrichmentStatus;
@@ -1829,8 +1835,10 @@ export async function enqueueAuthorEnrichJob(
     trigger: AuthorEnrichQueueMessage["trigger"];
     forceRefresh?: boolean;
     dedupTtlMs?: number;
+    /** Explicit user-initiated refresh may bypass dedup; automatic force refreshes may not. */
+    bypassDedup?: boolean;
   },
-  ctx?: ExecutionContext
+  _ctx?: ExecutionContext
 ): Promise<{ enqueued: boolean; reason: string; idempotencyKey?: string }> {
   const queue = env?.IMPORT_QUEUE;
   const cleanDomain = normalizeRegistryDomain(job.domain);
@@ -1844,7 +1852,7 @@ export async function enqueueAuthorEnrichJob(
 
   const bucket = env?.CONTENT_BUCKET;
   const dedupKey = await enrichDedupKey(cleanDomain, cleanName || job.handle || "");
-  if (bucket && !job.forceRefresh) {
+  if (bucket && job.bypassDedup !== true) {
     try {
       const existing = await bucket.get(dedupKey);
       if (existing) {
@@ -1880,13 +1888,12 @@ export async function enqueueAuthorEnrichJob(
   try {
     await queue.send(message);
     if (bucket) {
-      await scheduleR2Write(
-        ctx,
-        bucket.put(
-          dedupKey,
-          JSON.stringify({ enqueued_at: Date.now(), idempotency_key: idempotencyKey }),
-          { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-        )
+      // Dedup state is part of the cost guard, not an optional cache write. Await it so an
+      // immediate repeated trigger cannot slip through before the negative-cache object exists.
+      await bucket.put(
+        dedupKey,
+        JSON.stringify({ enqueued_at: Date.now(), idempotency_key: idempotencyKey }),
+        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
       );
     }
     return { enqueued: true, reason: "enqueued", idempotencyKey };

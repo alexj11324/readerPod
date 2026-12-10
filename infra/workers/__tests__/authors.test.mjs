@@ -968,6 +968,38 @@ describe("cross-publication official archive feed discovery", () => {
     }
   });
 
+  it("falls back to generic archive work-card extraction when no feed or RSSHub route can adapt the archive", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://www.theatlantic.com/author/sven-beckert/";
+    const articleUrl = "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/";
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [archiveUrl],
+          archiveHtmlByUrl: {
+            [archiveUrl]: `<html><body><section><ol><li><article>
+              <a href="${articleUrl}"><h3>Empire of Cotton</h3></a>
+              <p>Cotton is so ubiquitous as to be almost invisible, yet understanding its history is key to understanding modern capitalism.</p>
+              <a href="${archiveUrl}">Sven Beckert</a>
+            </article></li></ol></section></body></html>`,
+          },
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.deepEqual(result.layers, ["native_rss"]);
+      assert.equal(result.articles.length, 1);
+      assert.equal(result.articles[0]?.url, articleUrl);
+      assert.equal(result.articles[0]?.title, "Empire of Cotton");
+      assert.equal(result.articles[0]?.author_name, "Sven Beckert");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("resolves relative archive feed links against the redirected archive URL", async () => {
     const originalFetch = globalThis.fetch;
     const fetchedUrls = [];

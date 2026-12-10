@@ -22,6 +22,7 @@ import {
 import {
   AUTHOR_AVATAR_CACHE_CONTROL,
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+  AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
   AUTHOR_AVATAR_MAX_BYTES,
   authorRegistryByCompositeKey,
   authorRegistryByIdKey,
@@ -997,7 +998,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
         author_id: idOliver,
         domain: "multi-outlet.example",
         display_name: "Oliver Bullough",
@@ -1028,7 +1029,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
         author_id: idHannah,
         domain: "multi-outlet.example",
         display_name: "Hannah Wohl",
@@ -1108,7 +1109,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
         author_id: freshId,
         domain: "writer-cache.example",
         display_name: "Ada Lovelace",
@@ -1143,7 +1144,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
         author_id: staleId,
         domain: "writer-cache.example",
         display_name: "Grace Hopper",
@@ -1239,7 +1240,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const nowIso = new Date().toISOString();
     const baseRecord = {
       schema_version: 2,
-        bibliography_precision_version: 2,
+      bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
       author_id: authorId,
       domain: "partial-outlet.example",
       display_name: "Sparse Writer",
@@ -1300,6 +1301,9 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(secondResp.status, 200);
       assert.equal(queue.sent.length, 1, "R2 negative-cache dedup cooldown must prevent repeated paid re-enrichment");
 
+      for (const key of Array.from(bucket.store.keys())) {
+        if (key.startsWith("authors/enqueue-dedup/")) bucket.store.delete(key);
+      }
       await saveAuthorRegistryRecord(
         { CONTENT_BUCKET: bucket },
         { ...baseRecord, bibliography_exhausted: true }
@@ -1312,6 +1316,14 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         queue.sent.length,
         2,
         "legacy exhausted sparse bibliographies written before targeted bibliographic discovery must revalidate once"
+      );
+      const repeatedLegacyResp = await worker.fetch(new Request(url), env, ctx);
+      await ctx.flush();
+      assert.equal(repeatedLegacyResp.status, 200);
+      assert.equal(
+        queue.sent.length,
+        2,
+        "automatic forceRefresh must still respect dedup cooldown instead of repeatedly burning paid discovery"
       );
 
       await saveAuthorRegistryRecord(
@@ -1403,7 +1415,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       ],
       article_count: 33,
       bibliography_exhausted: true,
-      bibliography_discovery_version: 3,
+      bibliography_discovery_version: 4,
       bibliography_precision_version: 2,
       source: "firecrawl_scrape",
       enrichment_layer: "firecrawl",
@@ -1419,7 +1431,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const firstResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
-    assert.equal(queue.sent.length, 1, "an exhausted v3 registry written before author-archive recall facets must revalidate once under v4");
+    assert.equal(queue.sent.length, 1, "an exhausted v4 registry written before limit-10 author-archive recall facets must revalidate once under v5");
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, true);
 
@@ -1433,7 +1445,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const currentResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(currentResp.status, 200);
-    assert.equal(queue.sent.length, 1, "a current-v4 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
+    assert.equal(queue.sent.length, 1, "a current-v5 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
   });
 
   it("precision-outdated completed records revalidate even when textual count already reaches 20", async () => {
@@ -1982,6 +1994,15 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             source_domain: "hist.uzh.ch",
             content_kind: "article",
           },
+          {
+            title: "This 1300-page anticapitalist history gets a few things wrong",
+            url: "https://reason.com/2025/12/29/this-1300-page-anticapitalist-history-gets-a-few-things-wrong/",
+            published_at: nowIso,
+            summary: "Capitalism: A Global History, by Sven Beckert, Penguin Press, 1,344 pages, $49.",
+            source_domain: "reason.com",
+            content_kind: "article",
+            author_attribution_precision_version: 2,
+          },
           ...negativePbs.map((url, index) => ({
             title: [
               "Explore More from My Station",
@@ -2039,6 +2060,12 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             : "For too long, historian Sven Beckert argues, historians have depicted slavery as a non-capitalist Southern pathology";
           return new Response(
             `<html><head><title>PBS transcript</title><meta name="description" content="${phrase}"></head><body>${phrase}</body></html>`,
+            { status: 200, headers: { "content-type": "text/html" } }
+          );
+        }
+        if (url === "https://reason.com/2025/12/29/this-1300-page-anticapitalist-history-gets-a-few-things-wrong/") {
+          return new Response(
+            "<html><head><title>Reason review</title><meta name=\"author\" content=\"Phillip W. Magness\"><meta name=\"description\" content=\"Capitalism: A Global History, by Sven Beckert\"></head><body>Review by Phillip W. Magness</body></html>",
             { status: 200, headers: { "content-type": "text/html" } }
           );
         }
@@ -2124,10 +2151,11 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         "https://archive.org/details/empireofcottongl0000beck",
         "https://www.svenbeckert.com/more-info",
         "https://www.hist.uzh.ch/en/aktuelles/news/Book_talk_Capitalism_A_Global_History.html",
+        "https://reason.com/2025/12/29/this-1300-page-anticapitalist-history-gets-a-few-things-wrong/",
       ]) {
         assert.equal(urls.has(forbidden), false, `metadata/event notice must be healed out of the registry: ${forbidden}`);
       }
-      assert.equal(persisted.record?.bibliography_precision_version, 2);
+      assert.equal(persisted.record?.bibliography_precision_version, AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -2274,7 +2302,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       const verifiedFirstPassRow = persisted.record?.articles.find((article) => article.url.endsWith("/true-1"));
       assert.equal(
         verifiedFirstPassRow?.author_attribution_precision_version,
-        2,
+        AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
         "accepted rows must persist their attribution-verification version so later passes do not reconsume the evidence prefix"
       );
 
@@ -2315,7 +2343,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       );
       const finalLookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
       const finalUrls = new Set((finalLookup.record?.articles || []).map((article) => article.url));
-      assert.equal(finalLookup.record?.bibliography_precision_version, 2, "a complete second pass must stamp precision-current");
+      assert.equal(finalLookup.record?.bibliography_precision_version, AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION, "a complete second pass must stamp precision-current");
       assert.equal(finalUrls.has("https://archive.example/sven/true-31"), true);
       assert.equal(finalUrls.has("https://archive.example/sven/false-12"), false);
       assert.equal(finalUrls.has("https://archive.example/sven/false-19"), false);
@@ -2428,7 +2456,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       const firstRows = firstLookup.record?.articles || [];
       assert.equal(
         firstRows.find((article) => article.url.endsWith("/unknown-1"))?.author_attribution_evidence_attempted_version,
-        2,
+        AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
         "first-prefix rows whose evidence is unavailable must record their attempt"
       );
       assert.equal(
@@ -2569,10 +2597,12 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     );
 
     const originalFetch = globalThis.fetch;
+    let searchCalls = 0;
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input.url;
         if (url === "https://api.firecrawl.dev/v2/search") {
+          searchCalls += 1;
           return new Response("firecrawl transport failure", { status: 500 });
         }
         if (url === "https://api.firecrawl.dev/v2/map") {
@@ -2597,7 +2627,113 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         false,
         "historical Firecrawl provenance must not replace current-run completion evidence"
       );
+      assert.ok(searchCalls > 0);
+      const callsAfterFirstAttempt = searchCalls;
+      const repeatedResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=6&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-failure-test" }
+      );
+      assert.equal(repeatedResp.status, 200);
+      assert.equal(
+        searchCalls,
+        callsAfterFirstAttempt,
+        "a no-growth continuation failure must enter negative-cache cooldown instead of burning paid search on every page request"
+      );
     } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not duplicate paid continuation while another bottom-scroll continuation is already in flight", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "concurrent-sparse.example",
+      authorName: "Sparse Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        author_id: authorId,
+        domain: "concurrent-sparse.example",
+        display_name: "Sparse Writer",
+        normalized_name: "sparse writer",
+        is_personal_site: false,
+        avatar_source_url: "https://concurrent-sparse.example/portrait.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://concurrent-sparse.example/authors/sparse-writer",
+        bio: "Writer.",
+        same_as: [],
+        articles: Array.from({ length: 6 }, (_, i) => ({
+          title: `Sparse work ${i + 1}`,
+          url: `https://concurrent-sparse.example/work-${i + 1}`,
+          source_domain: "concurrent-sparse.example",
+          content_kind: "article",
+        })),
+        article_count: 6,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://concurrent-sparse.example/authors/sparse-writer"],
+        next_archive_urls: [],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let searchCalls = 0;
+    let releaseFirstSearch = null;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchCalls += 1;
+          if (searchCalls === 1) {
+            return await new Promise((resolve) => {
+              releaseFirstSearch = () => resolve(Response.json({ success: true, data: [] }));
+            });
+          }
+          return Response.json({ success: true, data: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const env = { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-concurrent-continuation-test" };
+      const makeRequest = () => new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=6&limit=20`);
+      const firstPromise = handleAuthorArticlesPage(makeRequest(), authorId, createWaitUntilCtx(), env);
+      for (let i = 0; i < 100 && searchCalls === 0; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      assert.equal(searchCalls, 1, "first bottom scroll must enter paid continuation");
+
+      const secondResp = await handleAuthorArticlesPage(makeRequest(), authorId, createWaitUntilCtx(), env);
+      assert.equal(secondResp.status, 200);
+      assert.equal(
+        searchCalls,
+        1,
+        "the in-flight continuation watermark must prevent a concurrent bottom scroll from launching duplicate paid search"
+      );
+      releaseFirstSearch?.();
+      const firstResp = await firstPromise;
+      assert.equal(firstResp.status, 200);
+    } finally {
+      releaseFirstSearch?.();
       globalThis.fetch = originalFetch;
     }
   });
@@ -2962,6 +3098,22 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(enrichResp.status, 202);
       assert.equal(queue.sent.length, 1);
       assert.equal(queue.sent[0].kind, "author_enrich");
+      const manualRepeatResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/authors/enrich", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            domain: "indie-author.example",
+            author_name: "Nora Chen",
+            async: true,
+          }),
+        }),
+        env,
+        ctx
+      );
+      await ctx.flush();
+      assert.equal(manualRepeatResp.status, 202);
+      assert.equal(queue.sent.length, 2, "explicit manual refresh may bypass dedup cooldown");
 
       // 2. Consume via worker.queue()
       let acked = 0;
