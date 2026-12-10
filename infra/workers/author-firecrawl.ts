@@ -44,6 +44,7 @@ export const DEFAULT_CF_AIG_GATEWAY_ID = "readerpod-ai-gateway" as const;
 export const FIRECRAWL_TRIGGER_MIN_ARTICLES = 20 as const;
 export const TARGET_INITIAL_ARTICLES = 20 as const;
 export const MAX_FIRECRAWL_SEARCH_LIMIT = 10 as const;
+export const MAX_DISCOVERED_PROFILE_SCRAPES = 4 as const;
 
 export type FirecrawlEndpointName =
   | "search"
@@ -3774,46 +3775,34 @@ export async function enrichAuthorViaFirecrawl(
       }
     }
 
-    // Step 2a: ALWAYS scrape discovered official author profile page FIRST via `/v2/scrape`
-    // (`markdown+links`, 1 credit, 0 Jev calls!) so verified author works take top priority.
-    const primaryDiscoveredProfile = discoveredProfileUrls[0] || null;
-    if (primaryDiscoveredProfile) {
-      if (!profileUrl) profileUrl = primaryDiscoveredProfile;
-      sameAs.add(primaryDiscoveredProfile);
-      if (!isUrlInCanonicalSet(primaryDiscoveredProfile, fetchedLedger)) {
-        endpointsUsed.add("scrape");
-        const profileScraped = await firecrawlScrapeAuthor(env, primaryDiscoveredProfile, {
-          authorName: cleanAuthor,
-          isPersonalSite: false,
-          fetchedPageUrls: fetchedLedger,
-          timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
-        });
-        mergeScrapePage(profileScraped, primaryDiscoveredProfile);
+    // Step 2a: Scrape discovered official author profile pages before uncertain keyword hits.
+    // Do not stop at an arbitrary first/second profile while the textual bibliography is still
+    // below target: mature author discovery follows the entity across a bounded set of distinct
+    // authoritative profiles (primary publication, personal site, other publications/archives).
+    // The 4-profile cap is a cost bound, not a completeness signal.
+    let discoveredProfileScrapeCount = 0;
+    for (const candidateProfileUrl of discoveredProfileUrls) {
+      if (discoveredProfileScrapeCount >= MAX_DISCOVERED_PROFILE_SCRAPES) break;
+      if (
+        discoveredProfileScrapeCount > 0 &&
+        existingCount + countTextualFirecrawlWorks(articles) >= TARGET_INITIAL_ARTICLES
+      ) {
+        break;
       }
-    }
-
-    // Optional second cross-platform official profile (e.g., author's Substack or second publication)
-    // ONLY if still below TARGET_INITIAL_ARTICLES and on a distinct unseen domain
-    const secondaryProfile = discoveredProfileUrls.find((u) => {
-      const host = extractDomainFromUrl(u);
-      return (
-        host &&
-        !scrapedProfileDomains.has(host) &&
-        !isUrlInCanonicalSet(u, fetchedLedger)
-      );
-    });
-    if (secondaryProfile && existingCount + countTextualFirecrawlWorks(articles) < TARGET_INITIAL_ARTICLES) {
-      sameAs.add(secondaryProfile);
+      const candidateHost = extractDomainFromUrl(candidateProfileUrl);
+      if (!candidateHost || scrapedProfileDomains.has(candidateHost)) continue;
+      if (!profileUrl) profileUrl = candidateProfileUrl;
+      sameAs.add(candidateProfileUrl);
+      if (isUrlInCanonicalSet(candidateProfileUrl, fetchedLedger)) continue;
       endpointsUsed.add("scrape");
-      const secondaryScraped = await firecrawlScrapeAuthor(env, secondaryProfile, {
+      const profileScraped = await firecrawlScrapeAuthor(env, candidateProfileUrl, {
         authorName: cleanAuthor,
-        isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) =>
-          (extractDomainFromUrl(secondaryProfile) || "").endsWith(s)
-        ),
+        isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) => candidateHost.endsWith(s)),
         fetchedPageUrls: fetchedLedger,
         timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
       });
-      mergeScrapePage(secondaryScraped, secondaryProfile);
+      discoveredProfileScrapeCount += 1;
+      mergeScrapePage(profileScraped, candidateProfileUrl);
     }
 
     // Step 2b: Partition search candidates into trusted (0 Jev calls) vs uncertain cross-web (1 batched Jev call)
