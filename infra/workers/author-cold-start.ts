@@ -1677,13 +1677,17 @@ async function fetchMediumRssText(
   feedUrl: string,
   fetchImpl: FetchLike,
   requestCounts: Record<string, number>,
-  throttleState: { nextAt: number; minIntervalMs: number; baseIntervalMs?: number }
+  throttleState: { nextAt: number; minIntervalMs: number; baseIntervalMs?: number; serverDirectedCooldown?: boolean }
 ): Promise<string> {
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (throttleState.minIntervalMs > 0) {
       const waitMs = Math.max(0, throttleState.nextAt - Date.now());
       if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      if (throttleState.serverDirectedCooldown) {
+        throttleState.minIntervalMs = throttleState.baseIntervalMs || throttleState.minIntervalMs;
+        throttleState.serverDirectedCooldown = false;
+      }
       throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
     }
     requestCounts.medium_rss = (requestCounts.medium_rss || 0) + 1;
@@ -1696,11 +1700,14 @@ async function fetchMediumRssText(
     } as RequestInit);
     if (resp.ok) {
       if (throttleState.baseIntervalMs) {
-        throttleState.minIntervalMs = Math.max(
-          throttleState.baseIntervalMs,
-          Math.floor(throttleState.minIntervalMs * 0.85)
-        );
+        throttleState.minIntervalMs = throttleState.serverDirectedCooldown
+          ? throttleState.baseIntervalMs
+          : Math.max(
+              throttleState.baseIntervalMs,
+              Math.floor(throttleState.minIntervalMs * 0.85)
+            );
       }
+      throttleState.serverDirectedCooldown = false;
       return resp.text();
     }
     lastError = new Error(`medium_http_${resp.status}`);
@@ -1709,6 +1716,7 @@ async function fetchMediumRssText(
       const minimumRetryMs = throttleState.baseIntervalMs ? Math.max(250, throttleState.baseIntervalMs * 2) : 1000;
       const exponentialRetryMs = Math.min(5000, Math.max(throttleState.minIntervalMs * 2, minimumRetryMs));
       throttleState.minIntervalMs = Math.max(exponentialRetryMs, retryAfterMs);
+      throttleState.serverDirectedCooldown = retryAfterMs > exponentialRetryMs;
       throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
     }
     if ((resp.status !== 429 && resp.status < 500) || attempt === 1) break;

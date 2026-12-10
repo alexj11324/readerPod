@@ -450,6 +450,28 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[0]?.author_name, "Jane Writer");
   });
 
+
+  it("does not keep applying a consumed Medium Retry-After cooldown after success", async () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <item><title>Retry Essay</title><link>https://medium.com/@janewriter/retry-essay-abcdef123456</link><dc:creator>Jane Writer</dc:creator></item>
+    </channel></rss>`;
+    const calls = [];
+    const result = await fetchMediumTagCandidates({
+      tags: ["technology", "culture"],
+      minIntervalMs: 1,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        calls.push({ url: String(input), at: Date.now() });
+        if (calls.length === 1) return new Response("rate limited", { status: 429, headers: { "Retry-After": "1" } });
+        return new Response(rss, { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+      },
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(calls.length, 3);
+    assert.ok(calls[1].at - calls[0].at >= 900, "the explicit server cooldown is honored once");
+    assert.ok(calls[2].at - calls[1].at < 400, `successful retry must consume the long cooldown, got ${calls[2].at - calls[1].at}ms`);
+  });
+
   it("derives X cold-start handles from article evidence instead of ambiguous display names", () => {
     const candidate = catalogCandidateToColdStart({
       seed_key: "catalog:x.com:tobiadonadon",
