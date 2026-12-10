@@ -457,7 +457,7 @@ class Command(BaseCommand):
                 self.style.SUCCESS(
                     f"Discover V2 daily run ({ledger.run_date}) complete: "
                     f"sources_synced={ledger.sources_synced}, "
-                    f"skipped_license={ledger.sources_skipped_license}, "
+                    f"skipped_inactive={ledger.sources_skipped_inactive}, "
                     f"raw_candidates={ledger.raw_candidates}, "
                     f"items_created={ledger.items_created}, "
                     f"jev_calls={ledger.jev_calls}, "

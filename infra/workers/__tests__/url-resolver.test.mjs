@@ -407,6 +407,33 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.equal(fetchCount, 1, "Second lookup must hit R2 cache without upstream HTTP fetch");
   });
 
+  it("fails closed within the total resolver deadline when a publisher stalls the response body", async () => {
+    const stalledUrl = "https://slow-publisher.example/article";
+    const mockFetch = async () => {
+      const stream = new ReadableStream({
+        start() {
+          // Headers arrive, but the body never yields or closes.
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    };
+
+    const started = Date.now();
+    const result = await resolveCanonicalUrl(
+      stalledUrl,
+      {},
+      { waitUntil() {} },
+      { fetchFn: mockFetch, totalTimeoutMs: 300 }
+    );
+
+    assert.equal(result.status, "failed");
+    assert.equal(result.fallbackReason, "body_timeout");
+    assert.ok(Date.now() - started < 2_000, "stalled body must not wait for the default 12s resolver deadline");
+  });
+
   it("invokes Firecrawl fallback ONLY when free resolution fails and ALLOW_PAID_EXTRACTION_FALLBACK=true, and does not double-bill", async () => {
     let firecrawlCalls = 0;
     const mockFetch = async (input) => {
@@ -414,7 +441,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       if (target === APPLE_NEWS_WSJ_URL) {
         return new Response("Temporarily Unavailable", { status: 503 });
       }
-      if (target === "https://api.firecrawl.dev/v1/scrape") {
+      if (target === "https://api.firecrawl.dev/v2/scrape") {
         firecrawlCalls += 1;
         return Response.json({
           success: true,
@@ -450,6 +477,121 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.equal(fallbackOk.creditsUsed, 1);
     assert.equal(firecrawlCalls, 1);
     assert.ok(fallbackOk.firecrawlScrapeData?.markdown?.includes("Recovered paragraph"));
+
+    // Cost kill switch is a hard fail-closed gate even when paid fallback is explicitly enabled.
+    const killSwitchBlocked = await resolveCanonicalUrl(
+      APPLE_NEWS_WSJ_URL,
+      {
+        FIRECRAWL_API_KEY: "fc-test-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+        COST_KILL_SWITCH: "true",
+      },
+      { waitUntil() {} },
+      { fetchFn: mockFetch }
+    );
+    assert.equal(killSwitchBlocked.status, "failed");
+    assert.equal(killSwitchBlocked.creditsUsed, 0);
+    assert.equal(firecrawlCalls, 1, "cost kill switch must prevent a second paid Firecrawl scrape");
+  });
+
+  it("does not start or overrun the paid wrapper scrape after the resolver deadline is exhausted", async () => {
+    let firecrawlCalls = 0;
+    const delayedFailureFetch = async (input) => {
+      const target = typeof input === "string" ? input : input.toString();
+      if (target === APPLE_NEWS_WSJ_URL) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return new Response("Temporarily Unavailable", { status: 503 });
+      }
+      if (target === "https://api.firecrawl.dev/v2/scrape") {
+        firecrawlCalls += 1;
+        return Response.json({ success: true, data: { markdown: "late", metadata: {} } });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    };
+
+    const noTimeLeft = await resolveCanonicalUrl(
+      APPLE_NEWS_WSJ_URL,
+      { FIRECRAWL_API_KEY: "fc-test-key", ALLOW_PAID_EXTRACTION_FALLBACK: "true" },
+      { waitUntil() {} },
+      { fetchFn: delayedFailureFetch, totalTimeoutMs: 300 }
+    );
+    assert.equal(noTimeLeft.status, "failed");
+    assert.equal(noTimeLeft.fallbackReason, "resolver_timeout");
+    assert.equal(noTimeLeft.creditsUsed, 0);
+    assert.equal(firecrawlCalls, 0, "paid fallback must not start when the total resolver deadline has effectively expired");
+
+    const hangingFirecrawlFetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input.toString();
+      if (target === APPLE_NEWS_WSJ_URL) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return new Response("Temporarily Unavailable", { status: 503 });
+      }
+      if (target === "https://api.firecrawl.dev/v2/scrape") {
+        firecrawlCalls += 1;
+        return await new Promise((resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    };
+
+    const started = Date.now();
+    const bounded = await resolveCanonicalUrl(
+      APPLE_NEWS_WSJ_URL,
+      { FIRECRAWL_API_KEY: "fc-test-key", ALLOW_PAID_EXTRACTION_FALLBACK: "true" },
+      { waitUntil() {} },
+      { fetchFn: hangingFirecrawlFetch, totalTimeoutMs: 600 }
+    );
+    assert.equal(bounded.status, "failed");
+    assert.equal(bounded.creditsUsed, 1);
+    assert.equal(firecrawlCalls, 1);
+    assert.ok(Date.now() - started < 1_500, "paid wrapper scrape must inherit the remaining resolver deadline rather than its own 18s timeout");
+  });
+
+  it("never falls through to a paid wrapper scrape when adapter resolution exhausts its deadline", async () => {
+    const firecrawlUrl = "https://api.firecrawl.dev/v2/scrape";
+    const originalFetch = globalThis.fetch;
+    const originalNow = Date.now;
+    let simulatedNow = originalNow();
+    let firecrawlCalls = 0;
+    Date.now = () => simulatedNow;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === APPLE_NEWS_WSJ_URL) {
+        simulatedNow += 12_100;
+        return new Response("Temporarily Unavailable", { status: 503 });
+      }
+      if (target === firecrawlUrl) {
+        firecrawlCalls += 1;
+        return Response.json({
+          success: true,
+          data: {
+            markdown: "Opening story… Learn more about Apple News.",
+            metadata: { title: "Apple News Interstitial" },
+          },
+        });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    };
+
+    try {
+      const req = new Request("https://api.getreaderpod.app/v1/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: APPLE_NEWS_WSJ_URL, context: "import" }),
+      });
+      const resp = await handleWebExtract(req, {
+        FIRECRAWL_API_KEY: "fc-test-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+      }, { waitUntil() {} });
+      const data = await resp.json();
+      assert.equal(resp.status, 502, "deadline-exhausted wrapper resolution is transient and must not become stored empty content");
+      assert.equal(data.code, "URL_RESOLUTION_FAILED");
+      assert.equal(firecrawlCalls, 0, "extraction must not restart a paid wrapper scrape after resolver deadline exhaustion");
+    } finally {
+      globalThis.fetch = originalFetch;
+      Date.now = originalNow;
+    }
   });
 
   it("marks Apple News interstitial with no external URL as unresolved/fetch_failed and NEVER ingests interstitial text", async () => {
@@ -528,5 +670,34 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     const shortRes = await extractArticleFromHtml(shortNoteHtml, "https://blog.example.org/short-note");
     assert.equal(shortRes.access_state, "public_full");
     assert.ok(shortRes.blocks.length >= 2);
+  });
+
+  it("Direct paywalled WSJ fallback strips opaque trailing slug hash and never injects boilerplate summary text", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response("DataDome Challenge", {
+        status: 401,
+        headers: { "Content-Type": "text/html", "x-datadome": "protected" },
+      });
+    try {
+      const req = new Request("https://api.getreaderpod.app/v1/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: "https://www.wsj.com/tech/ai/openai-anthropic-china-ai-model-competition-7ae7665b",
+          context: "import",
+        }),
+      });
+      const resp = await handleWebExtract(req, {}, { waitUntil() {} });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.access_state, "paywall_direct");
+      assert.equal(data.domain, "wsj.com");
+      assert.equal(data.site_name, "The Wall Street Journal");
+      assert.ok(!/7ae7665b/i.test(data.title), `Unexpected opaque hash in title: ${data.title}`);
+      assert.equal(data.summary, "");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

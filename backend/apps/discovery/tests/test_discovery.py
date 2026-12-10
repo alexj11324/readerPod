@@ -431,7 +431,7 @@ def test_not_interested_feedback_and_personalization_reset(discover_client, user
         ).json()["personalization_state"]
         == "personalization_disabled"
     )
-    assert UserPreference.objects.get(user=alice).interest_embedding is None
+    assert not hasattr(UserPreference.objects.get(user=alice), "interest_embedding")
 
 
 @pytest.mark.django_db

@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import worker from "../index.ts";
 import {
   DISCOVER_AI_PREWARM_ENABLED,
@@ -139,6 +142,43 @@ test("legacy discover_prewarm queue messages are safely drained & acked without 
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+
+test("iOS automatic library self-healing has no implicit Cloud STT trigger", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const iosAppRoot = path.join(repoRoot, "ios/Apps/ReaderPodApp");
+  const swiftFiles = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(fullPath);
+      else if (entry.isFile() && entry.name.endsWith(".swift")) swiftFiles.push(fullPath);
+    }
+  };
+  walk(iosAppRoot);
+
+  const automaticSttHits = swiftFiles.flatMap((file) => {
+    const source = fs.readFileSync(file, "utf8");
+    return source.includes("transcribeAudioViaCloudSTT") || source.includes("Auto Cloud STT fallback")
+      ? [path.relative(repoRoot, file)]
+      : [];
+  });
+  assert.deepEqual(
+    automaticSttHits,
+    [],
+    "automatic/background Cloud STT helpers must not exist in iOS save/open/refresh/sync paths"
+  );
+
+  const storeSource = fs.readFileSync(
+    path.join(iosAppRoot, "Features/Library/ReaderPodAppStore.swift"),
+    "utf8"
+  );
+  assert.equal(
+    storeSource.includes("CloudSTTClient.transcribeStream"),
+    false,
+    "ReaderPodAppStore automatic library sync/self-healing must never invoke STT"
+  );
 });
 
 test("POST /v1/ops/discover/prewarm returns 410 Gone (DISCOVER_PREWARM_DISABLED)", async () => {

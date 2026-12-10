@@ -3,8 +3,8 @@
 **Feature**: `002-discover-and-cold-start` | **Date**: 2026-12-09 (Discover V2 Revision) | **Spec**: [spec.md](spec.md)
 
 > **2026-12-09 Discover V2 Schema Delta (`0004_discover_v2_jev_and_supply`)**:
-> - `DiscoverySource`: adds `source_category`, `license_status` (`verified_commercial|verified_public_feed|unverified|restricted`, default `unverified`), `license_evidence_url`, `display_scope`, `discovery_method`, `feed_verified_at`, `daily_candidate_budget`, `is_withdrawn`; `poll_interval_minutes` default raised to `1440` (24h).
-> - `CatalogItem`: `published_at` is now nullable (never backfilled with ingestion time; `discovered_at` tracks discovery timestamp separately), `quality_score` is now nullable (unassessed = `NULL`, never fabricated `0.92`), adds `quality_score_source`, `content_kind` (`article|x_article|x_post|podcast_episode|video`), `rights_state` (`metadata_only|public_or_licensed_full|authorized_private_full|partial_preview|access_restricted|transient_error|withdrawn`), `license_basis`, `content_hash`, `content_version`, `external_guid`, `audio_enclosure_url`, `duration_seconds`, `triage_action`, `canonical_duplicate_of`, `event_cluster_id`. Legacy `embedding` and `UserPreference.interest_embedding` remain nullable for safe compatibility only (zero writes/reads in Discover V2).
+> - `DiscoverySource`: adds `source_category`, `display_scope`, `discovery_method`, `feed_verified_at`, `daily_candidate_budget`, `is_withdrawn` (no license metadata or license gate; activation is operational only); `poll_interval_minutes` default raised to `1440` (24h).
+> - `CatalogItem`: `published_at` is now nullable (never backfilled with ingestion time; `discovered_at` tracks discovery timestamp separately), `quality_score` is now nullable (unassessed = `NULL`, never fabricated `0.92`), adds `quality_score_source`, `content_kind` (`article|x_article|x_post|podcast_episode|video`), `rights_state` (`metadata_only|public_or_licensed_full|authorized_private_full|partial_preview|access_restricted|transient_error|withdrawn`), `rights_basis`, `content_hash`, `content_version`, `external_guid`, `audio_enclosure_url`, `duration_seconds`, `triage_action`, `canonical_duplicate_of`, `event_cluster_id`. Legacy embedding vector runtime paths and schema columns are removed; Discover uses bounded SQL + persisted TypeSafe Jev decisions only.
 > - New Zone A / Governance tables: `CuratorProfile`, `ArticleDiscoveryEvidence`, `ArticleDecision` (persisted Jev classification/triage/composite score keyed by `(catalog_item, content_version, evidence_level, question_set_version)`), `ArticlePairRelation` (semantic dedup & directed related-value judgements), `DiscoverRecommendationSnapshot`, `DiscoverDailyRunLedger` (7-day zero-background-AI & cost audit), `ProviderCallLedger`.
 
 > **2026-12-09 Author Registry V2 Schema Delta (`0005_author_registry_v2`, `ADR-0020`)**:
@@ -32,13 +32,13 @@ AuthorProfile (author_id PK, enrichment_layer, enrichment_status, article_count)
    └──< (0..N) AuthorEnrichmentJob (idempotency_key UNIQUE, status, layer_used, firecrawl_endpoints_used)
 
 [Zone B: User-Private Personalization & Feedback]
-User (1) ──── (0..1) UserDiscoveryPreference (interest_embedding, personalization_enabled)
+User (1) ──── (0..1) UserDiscoveryPreference (personalization_enabled)
   │
   ├──────────< (N) UserDiscoveryFeedback (not_interested: article | author | source | topic)
   └──────────< (N) EngagementEventDedup (unique user+article+event_type guard, Zone B internal only)
 ```
 
-## 2. Core Entities (PlanetScale for Postgres + `pgvector`)
+## 2. Core Entities (PlanetScale for Postgres bounded SQL indexes)
 
 ### `DiscoverySource` (PostgreSQL: `discovery_source` — Zone A, Django Admin Managed)
 | Field | Type | Constraints | Notes |
@@ -80,7 +80,6 @@ User (1) ──── (0..1) UserDiscoveryPreference (interest_embedding, person
 | `is_dead_link` | `BOOLEAN` | Default `false`, INDEX | Set `true` by dead-link probe on 404/410/paywall conversion |
 | `is_suppressed` | `BOOLEAN` | Default `false`, INDEX | Manual Django Admin suppression switch |
 | `last_checked_at` | `TIMESTAMPTZ` | NULL | Last dead-link verification timestamp |
-| `embedding` | `vector(1536)` | NULL, HNSW/vectorscale INDEX | Optional semantic recall embedding (PlanetScale `pgvector`) |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
 
 **Zone A Integrity Invariant**: A database check / application guard enforces that `DiscoveryCatalogItem` can ONLY be created for `CanonicalArticle` rows where `visibility_zone = 'public'` and `access_state = 'public_full'`. If an article is later reclassified as `paywall_preview` or `fetch_failed`, `is_dead_link` / `is_suppressed` is immediately flipped to `true`.
@@ -137,7 +136,6 @@ User (1) ──── (0..1) UserDiscoveryPreference (interest_embedding, person
 | `user_id` | `UUID` | PK, FK -> `User` | Strict tenant boundary |
 | `personalization_enabled` | `BOOLEAN` | Default `true` | Instant disable switch |
 | `preferred_topics` | `JSONB` | Default `[]` | Explicit user-selected topic slugs |
-| `interest_embedding` | `vector(1536)` | NULL | Centroid of recent valid reads/favorites (cleared on reset) |
 | `last_reset_at` | `TIMESTAMPTZ` | NULL | Signals prior to this timestamp are ignored for personalization |
 | `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
 
@@ -287,8 +285,8 @@ All Author & Publisher Registry tables store strictly **Zone A public metadata**
 Section              | Personalized Source (when enabled + history)         | Cold-Start / Fallback (Honest Labels)
 ---------------------+------------------------------------------------------+-----------------------------------------------
 top_picks            | Active EditorialPick (section='top_picks')           | Same ("Editorial Pick")
-for_you              | pgvector + topic/author affinity + diversity cap     | Omitted if anonymous/disabled; or explicit preferred_topics
-because_you_read     | pgvector nearest neighbors to recent anchor article  | Omitted if no eligible anchor article
+for_you              | bounded SQL + Jev/topic/author affinity + diversity cap     | Omitted if anonymous/disabled; or explicit preferred_topics
+because_you_read     | bounded SQL + persisted Jev relatedness to recent anchor article  | Omitted if no eligible anchor article
 trending             | PlatformEngagementSignal (meets_min_threshold=true)  | ExternalTrendSignal ("External Trending: HN") or EditorialPick
 favorite_authors     | Recent Zone A articles from followed/read authors    | Omitted if user has no followed/read authors
 timeless_classics    | EditorialPick (section='timeless_classics') + flags  | Same ("Timeless Classic")

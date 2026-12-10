@@ -16,7 +16,8 @@ import {
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
 import { parseCanonicalFeed } from "./feed-parser";
-import { isBlocklistedDomain } from "./extract";
+import { validateSafePublicHttpUrl } from "./url-resolver";
+import { fetchOriginMetadata, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CONTRACT,
   assertDiscoverCandidateBudget,
@@ -76,12 +77,6 @@ export type DiscoverSourceAdapter =
   | "apple_podcasts_episodes"
   | "xworkmind_ranking";
 
-export type DiscoverSourceLicenseStatus =
-  | "verified_public_feed"
-  | "verified_free_api"
-  | "verified_commercial"
-  | "restricted_pending_license";
-
 export type DiscoverContentKind =
   | "article"
   | "x_article"
@@ -109,7 +104,6 @@ export interface DiscoverSourceDef {
     | "independent_blog"
     | "tech_community"
     | "podcast_episodes";
-  licenseStatus?: DiscoverSourceLicenseStatus;
   isActive?: boolean;
   isLinkAggregator?: boolean;
   termsUrl?: string;
@@ -168,7 +162,7 @@ export interface DiscoverCatalogSnapshot {
   cadence_hours?: 24;
   source_count: number;
   synced_sources: number;
-  skipped_unlicensed_sources?: string[];
+  skipped_inactive_sources?: string[];
   failed_sources: string[];
   item_count: number;
   xworkmind_item_count?: number;
@@ -578,7 +572,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     qualityWeight: 0.92,
     typicalReadMinutes: 12,
     sourceCategory: "independent_blog",
-    licenseStatus: "verified_public_feed",
     isActive: true,
   },
   // --- Discover V2 Free-First Multi-Category Supply (Issue #11, 2026-12-09) ---
@@ -593,7 +586,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "independent_blog",
-    licenseStatus: "verified_public_feed",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -608,7 +600,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 16,
     adapter: "rss",
     sourceCategory: "cross_media_curated",
-    licenseStatus: "verified_public_feed",
     isActive: true,
   },
   {
@@ -622,7 +613,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "cross_media_curated",
-    licenseStatus: "verified_public_feed",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -637,7 +627,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 4,
     adapter: "rss",
     sourceCategory: "tech_community",
-    licenseStatus: "verified_public_feed",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -652,7 +641,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "tech_community",
-    licenseStatus: "verified_public_feed",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -667,7 +655,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 6,
     adapter: "hn_api",
     sourceCategory: "tech_community",
-    licenseStatus: "verified_free_api",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -682,7 +669,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 30,
     adapter: "apple_podcasts_episodes",
     sourceCategory: "podcast_episodes",
-    licenseStatus: "verified_free_api",
     isActive: true,
   },
   {
@@ -696,7 +682,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 8,
     adapter: "xworkmind_ranking",
     sourceCategory: "x_articles",
-    licenseStatus: "verified_public_feed",
     isActive: true,
   },
 ];
@@ -1221,91 +1206,37 @@ export function hasQualifiedDiscoverCover(item: DiscoverCatalogArticle): boolean
 }
 
 async function fetchOgImageFromArticlePage(
-  articleUrl: string
+  articleUrl: string,
+  env: DiscoverEnv,
+  ctx?: ExecutionContext
 ): Promise<{ url: string; width: number | null; height: number | null } | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3_000);
-  try {
-    const resp = await fetch(articleUrl, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": BROWSER_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
-      },
-    });
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
-    }
-    const ct = (resp.headers.get("content-type") || "").toLowerCase();
-    if (ct && !ct.includes("text/html") && !ct.includes("application/xhtml")) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
-    }
-    const reader = resp.body?.getReader();
-    let html = "";
-    if (reader) {
-      const decoder = new TextDecoder();
-      let total = 0;
-      while (total < 65_536) {
-        const { done, value } = await reader.read();
-        if (done || !value) break;
-        total += value.byteLength;
-        html += decoder.decode(value, { stream: true });
-        if (html.includes("</head>")) break;
-      }
-      await reader.cancel().catch(() => {});
-    } else {
-      html = (await resp.text()).slice(0, 65_536);
-    }
-
-    const extractMeta = (names: string[]): string | null => {
-      const metaRegex = /<meta\b[^>]*>/gi;
-      let m: RegExpExecArray | null;
-      while ((m = metaRegex.exec(html)) !== null) {
-        const tag = m[0];
-        const keyMatch = /\b(?:property|name)\s*=\s*["']([^"']+)["']/i.exec(tag);
-        if (!keyMatch?.[1]) continue;
-        const key = keyMatch[1].toLowerCase().trim();
-        if (!names.includes(key)) continue;
-        const contentMatch = /\bcontent\s*=\s*["']([^"']+)["']/i.exec(tag);
-        if (contentMatch?.[1]) return decodeHtmlEntities(contentMatch[1]).trim();
-      }
-      return null;
-    };
-
-    const rawImg = extractMeta(["og:image:secure_url", "og:image", "twitter:image", "twitter:image:src"]);
-    if (!rawImg) return null;
-    let absUrl: string;
-    try {
-      absUrl = new URL(rawImg, resp.url || articleUrl).toString();
-    } catch {
-      return null;
-    }
-    const normalized = normalizeCoverImageUrl(absUrl);
-    if (!normalized) return null;
-    const rawW = extractMeta(["og:image:width"]);
-    const rawH = extractMeta(["og:image:height"]);
-    const width = rawW && /^\d+$/.test(rawW) ? Number.parseInt(rawW, 10) : null;
-    const height = rawH && /^\d+$/.test(rawH) ? Number.parseInt(rawH, 10) : null;
-    if (isLowResOrRejectedCoverUrl(normalized, width, height)) return null;
-    return { url: normalized, width, height };
-  } catch {
+  const metadata = await fetchOriginMetadata(articleUrl, env, ctx, {
+    timeoutMs: 3_000,
+    maxBytes: 96 * 1024,
+  });
+  if (metadata.extraction_status === "failed" || !metadata.cover) return null;
+  if (metadata.cover.kind === "publisher_logo" || metadata.cover.kind === "author_portrait") {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
+  const normalized = normalizeCoverImageUrl(metadata.cover.url);
+  if (!normalized) return null;
+  const width = metadata.cover.width;
+  const height = metadata.cover.height;
+  if (isLowResOrRejectedCoverUrl(normalized, width, height)) return null;
+  return { url: normalized, width, height };
 }
 
 async function probeCoverImageDimensions(
   imageUrl: string
 ): Promise<{ ok: boolean; width: number | null; height: number | null }> {
+  const safeImageUrl = validateSafePublicHttpUrl(imageUrl);
+  if (!safeImageUrl.ok) {
+    return { ok: false, width: null, height: null };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2_500);
   try {
-    const resp = await fetch(imageUrl, {
+    const resp = await fetch(safeImageUrl.url.toString(), {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -1474,12 +1405,6 @@ function parseIsoDate(raw: string): string | null {
   const year = parsed.getUTCFullYear();
   if (year < 1995 || year > 2100) return null;
   return parsed.toISOString();
-}
-
-export function isDiscoverSourcePermitted(source: DiscoverSourceDef): boolean {
-  if (source.isActive === false) return false;
-  if (source.licenseStatus === "restricted_pending_license") return false;
-  return true;
 }
 
 export function parseApplePodcastsTopEpisodesJson(
@@ -2076,7 +2001,7 @@ async function fetchSingleFeed(
   etag?: string;
   lastModified?: string;
 }> {
-  if (!isDiscoverSourcePermitted(source)) {
+  if (source.isActive === false) {
     return { source, items: [], ok: false };
   }
   if (source.adapter === "hn_api") {
@@ -2186,18 +2111,18 @@ export async function refreshDiscoverCatalog(
       }
     }
 
-    const permittedSources: DiscoverSourceDef[] = [];
-    const skippedUnlicensedSources: string[] = [];
+    const activeSources: DiscoverSourceDef[] = [];
+    const skippedInactiveSources: string[] = [];
     for (const src of sources) {
-      if (isDiscoverSourcePermitted(src)) {
-        permittedSources.push(src);
+      if (src.isActive !== false) {
+        activeSources.push(src);
       } else {
-        skippedUnlicensedSources.push(src.slug);
+        skippedInactiveSources.push(src.slug);
       }
     }
 
     const settled = await Promise.all(
-      permittedSources.map((src) => fetchSingleFeed(src, nowIso, sourceStates[src.slug]))
+      activeSources.map((src) => fetchSingleFeed(src, nowIso, sourceStates[src.slug]))
     );
 
     const byUrl = new Map<string, DiscoverCatalogArticle>();
@@ -2303,7 +2228,7 @@ export async function refreshDiscoverCatalog(
     // Bounded cover enrichment & dimension probing on full catalog refreshes (skipped for small synthetic test subsets)
     const shouldEnrichCovers =
       options?.enrichCovers === true ||
-      (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && permittedSources.length >= 4);
+      (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && activeSources.length >= 4);
     if (shouldEnrichCovers && items.length > 0) {
       // Phase A: Rescue missing high-res og:image for up to 18 recent items (e.g. unwrapped Techmeme / HN / Longreads)
       const missingCoverPool = items
@@ -2311,7 +2236,7 @@ export async function refreshDiscoverCatalog(
         .slice(0, 18);
       for (let i = 0; i < missingCoverPool.length; i += 6) {
         const batch = missingCoverPool.slice(i, i + 6);
-        const ogResults = await Promise.all(batch.map((it) => fetchOgImageFromArticlePage(it.canonical_url)));
+        const ogResults = await Promise.all(batch.map((it) => fetchOgImageFromArticlePage(it.canonical_url, env, ctx)));
         for (let j = 0; j < batch.length; j += 1) {
           const og = ogResults[j];
           if (og?.url) {
@@ -2598,9 +2523,9 @@ export async function refreshDiscoverCatalog(
       generated_at: nowIso,
       daily_run_date: runDateUtc,
       cadence_hours: DISCOVER_CADENCE_HOURS,
-      source_count: permittedSources.length,
+      source_count: activeSources.length,
       synced_sources: syncedSources,
-      skipped_unlicensed_sources: skippedUnlicensedSources,
+      skipped_inactive_sources: skippedInactiveSources,
       failed_sources: failedSources,
       item_count: items.length,
       xworkmind_item_count: xworkmindItemCount,
@@ -2629,7 +2554,7 @@ export async function refreshDiscoverCatalog(
               run_date: runDateUtc,
               completed_at: nowIso,
               synced_sources: syncedSources,
-              skipped_unlicensed_sources: skippedUnlicensedSources,
+              skipped_inactive_sources: skippedInactiveSources,
               failed_sources: failedSources,
               item_count: items.length,
               xworkmind_item_count: xworkmindItemCount,
@@ -2665,7 +2590,7 @@ export async function refreshDiscoverCatalog(
         cadence_hours: DISCOVER_CADENCE_HOURS,
         source_count: snapshot.source_count,
         synced_sources: snapshot.synced_sources,
-        skipped_unlicensed_count: skippedUnlicensedSources.length,
+        skipped_inactive_count: skippedInactiveSources.length,
         failed_count: snapshot.failed_sources.length,
         item_count: snapshot.item_count,
         duration_ms: Date.now() - startedAt,

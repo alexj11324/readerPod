@@ -1100,7 +1100,15 @@ public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
     public let articleTitle: String
     public let sourceDomain: String
     public let locatorID: String
+    public let utf16Start: Int?
+    public let utf16Length: Int?
     public let quotedText: String
+    public let prefixContext: String?
+    public let suffixContext: String?
+    public let track: HighlightTrack
+    public let isLegacyTrackInferred: Bool
+    public let contentVersion: Int
+    public var presentationStyle: HighlightPresentationStyle
     public var noteBody: String
     public var color: HighlightColor
     public let viewLanguage: String
@@ -1114,7 +1122,15 @@ public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
         articleTitle: String,
         sourceDomain: String,
         locatorID: String,
+        utf16Start: Int? = nil,
+        utf16Length: Int? = nil,
         quotedText: String,
+        prefixContext: String? = nil,
+        suffixContext: String? = nil,
+        track: HighlightTrack = .original,
+        isLegacyTrackInferred: Bool = false,
+        contentVersion: Int = 1,
+        presentationStyle: HighlightPresentationStyle = .highlight,
         noteBody: String = "",
         color: HighlightColor = .yellow,
         viewLanguage: String = "en",
@@ -1127,12 +1143,49 @@ public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
         self.articleTitle = articleTitle
         self.sourceDomain = sourceDomain
         self.locatorID = locatorID
+        if let start = utf16Start, let length = utf16Length, start >= 0, length > 0 {
+            self.utf16Start = start
+            self.utf16Length = length
+        } else {
+            self.utf16Start = nil
+            self.utf16Length = nil
+        }
         self.quotedText = quotedText
+        self.prefixContext = prefixContext?.isEmpty == true ? nil : prefixContext
+        self.suffixContext = suffixContext?.isEmpty == true ? nil : suffixContext
+        self.track = track
+        self.isLegacyTrackInferred = isLegacyTrackInferred
+        self.contentVersion = max(1, contentVersion)
+        self.presentationStyle = presentationStyle
         self.noteBody = noteBody
         self.color = color
         self.viewLanguage = viewLanguage
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    public func resolvedTrack(articleDetectedLanguage: String = "en") -> HighlightTrack {
+        if isLegacyTrackInferred {
+            return HighlightAnchorResolver.inferredLegacyTrack(
+                viewLanguage: viewLanguage,
+                articleDetectedLanguage: articleDetectedLanguage
+            )
+        }
+        return track
+    }
+
+    public func highlightAnchor(articleDetectedLanguage: String = "en") -> HighlightAnchor {
+        HighlightAnchor(
+            locatorID: locatorID,
+            utf16Start: utf16Start,
+            utf16Length: utf16Length,
+            quotedText: quotedText,
+            prefixContext: prefixContext,
+            suffixContext: suffixContext,
+            track: resolvedTrack(articleDetectedLanguage: articleDetectedLanguage),
+            viewLanguage: viewLanguage,
+            contentVersion: contentVersion
+        )
     }
 }
 
@@ -1279,6 +1332,17 @@ public final class ArticleDocumentProjectionCache {
 
     public func codeLanguage(for articleID: String, locatorID: String) -> String? {
         cachedDocument(for: articleID)?.codeLanguageByLocator[locatorID]
+    }
+
+    public func locatorAliases(for articleID: String) -> [String: String]? {
+        guard let aliases = cachedDocument(for: articleID)?.locatorAliases, !aliases.isEmpty else {
+            return nil
+        }
+        return aliases
+    }
+
+    public func contentVersion(for articleID: String) -> Int {
+        latestKeyByArticleID[articleID]?.contentVersion ?? 1
     }
 
     public func clearAll() {

@@ -215,13 +215,16 @@ export interface FirecrawlCrawlResponse {
 
 export interface FirecrawlMonitorRequestPayload {
   url: string;
-  formats: ["markdown", "changeTracking"];
-  changeTrackingOptions: {
-    modes: Array<"git-diff" | "json">;
-    schema: Record<string, unknown>;
-    tag: string;
-    prompt: string;
-  };
+  formats: [
+    "markdown",
+    {
+      type: "changeTracking";
+      modes: Array<"git-diff" | "json">;
+      schema: Record<string, unknown>;
+      tag: string;
+      prompt: string;
+    },
+  ];
 }
 
 export interface ParsedArchivePage {
@@ -2224,10 +2227,10 @@ function parseScrapeDataObject(
   };
 }
 
-async function firecrawlFetchJson(
+export async function firecrawlFetchJson(
   transport: FirecrawlResolvedTransport,
   path: string,
-  options: { method?: "GET" | "POST"; body?: Record<string, unknown>; timeoutMs?: number } = {}
+  options: { method?: "GET" | "POST"; body?: Record<string, unknown>; timeoutMs?: number; fetchFn?: typeof fetch } = {}
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null; error?: string }> {
   if (transport.mode === "unconfigured" || !transport.baseUrl) {
     return { ok: false, status: 0, data: null, error: "unconfigured" };
@@ -2238,7 +2241,8 @@ async function firecrawlFetchJson(
   const url = `${transport.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
 
   try {
-    const resp = await fetch(url, {
+    const httpFetch = options.fetchFn ?? fetch;
+    const resp = await httpFetch(url, {
       method: options.method ?? "POST",
       signal: controller.signal,
       headers: transport.headers,
@@ -2923,15 +2927,18 @@ export function firecrawlMonitorPayload(
 
   return {
     url: cleanUrl,
-    formats: ["markdown", "changeTracking"],
-    changeTrackingOptions: {
-      modes: ["git-diff", "json"],
-      schema: AUTHOR_PROFILE_JSON_SCHEMA,
-      tag: safeTag,
-      prompt: options.authorName
-        ? `Track newly published articles, bio edits, or portrait updates for author "${options.authorName}".`
-        : "Track newly published articles, bio edits, or portrait updates on this author page.",
-    },
+    formats: [
+      "markdown",
+      {
+        type: "changeTracking",
+        modes: ["git-diff", "json"],
+        schema: AUTHOR_PROFILE_JSON_SCHEMA,
+        tag: safeTag,
+        prompt: options.authorName
+          ? `Track newly published articles, bio edits, or portrait updates for author "${options.authorName}".`
+          : "Track newly published articles, bio edits, or portrait updates on this author page.",
+      },
+    ],
   };
 }
 
