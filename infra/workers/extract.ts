@@ -382,6 +382,9 @@ function classifyOriginCoverKind(
  * and JSON-LD only as supporting evidence/fallbacks. No article body is required or returned.
  */
 export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: string): OriginMetadata {
+  const { document: fullDocument } = parseHTML(rawHtml);
+  const visibleBodyText = normalizeVisibleText(fullDocument.body?.textContent || "");
+  const botChallenge = isBotChallengeShell(rawHtml, visibleBodyText);
   const lowerHtml = rawHtml.toLowerCase();
   const headEnd = lowerHtml.indexOf("</head>");
   const metadataInputHtml = headEnd >= 0 ? rawHtml.slice(0, headEnd + "</head>".length) : rawHtml;
@@ -417,12 +420,13 @@ export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: str
 
   const ogTitle = getMetaContent(doc, ["og:title", "twitter:title"]);
   const docTitle = doc.title ? cleanTextWhitespace(doc.title) : null;
-  const title =
-    cleanTextWhitespace(defuddleMeta?.title || "") ||
+  const rawTitle =
+    (botChallenge && ogTitle ? ogTitle : cleanTextWhitespace(defuddleMeta?.title || "")) ||
     ogTitle ||
     jsonLd.publisherName ||
     docTitle ||
     cleanFallbackTitle(canonicalUrl);
+  const title = botChallenge && BOT_CHALLENGE_TITLE_RE.test(rawTitle) ? cleanFallbackTitle(canonicalUrl) : rawTitle;
   if (defuddleMeta?.title) evidence.add("defuddle:title");
   else if (ogTitle) evidence.add("meta:og_title");
 
@@ -512,9 +516,32 @@ export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: str
 
   const missingCritical = !title || title === cleanFallbackTitle(canonicalUrl);
   const extractionStatus: OriginMetadata["extraction_status"] = missingCritical ? "partial" : "ok";
+  const hasMeaningfulOgTitle = Boolean(ogTitle && !BOT_CHALLENGE_TITLE_RE.test(ogTitle));
+  const hasArticleMetadataEvidence = Boolean(hasMeaningfulOgTitle || cover || publishedAt || authors.length > 0);
+  if (botChallenge) {
+    evidence.add("bot_challenge_shell");
+    if (!hasArticleMetadataEvidence) {
+      return {
+        extraction_scope: "metadata_only",
+        extraction_status: "failed",
+        canonical_url: canonicalUrl,
+        title,
+        authors,
+        publisher,
+        description,
+        published_at: publishedAt,
+        language,
+        cover,
+        access_state: "access_restricted",
+        failure_reason: "bot_challenge_shell",
+        evidence: Array.from(evidence),
+        metadata_provider: "none",
+      };
+    }
+  }
   return {
     extraction_scope: "metadata_only",
-    extraction_status: extractionStatus,
+    extraction_status: botChallenge ? "partial" : extractionStatus,
     canonical_url: canonicalUrl,
     title,
     authors,
@@ -523,8 +550,8 @@ export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: str
     published_at: publishedAt,
     language,
     cover,
-    access_state: "metadata_only",
-    failure_reason: null,
+    access_state: botChallenge ? "access_restricted" : "metadata_only",
+    failure_reason: botChallenge ? "bot_challenge_shell" : null,
     evidence: Array.from(evidence),
     metadata_provider: defuddleMeta ? "defuddle" : "dom_metadata",
   };
@@ -2605,6 +2632,39 @@ const INTERSTITIAL_SHELL_PHRASES = [
   "checking your browser before accessing",
 ];
 
+const BOT_CHALLENGE_TITLE_RE =
+  /(access\s+(to\s+this\s+page\s+has\s+been\s+)?denied|just\s+a\s+moment|attention\s+required|are\s+you\s+a\s+robot|robot\s+or\s+human|please\s+enable\s+js|verify\s+you\s+are\s+human|403\s+forbidden|401\s+unauthorized)/i;
+
+const BOT_CHALLENGE_PHRASES = [
+  "are you a robot",
+  "unusual activity from your computer network",
+  "let us know you're not a robot",
+  "let us know you’re not a robot",
+  "verify you are human",
+  "robot or human",
+  "browser supports javascript and cookies",
+  "enable javascript and cookies",
+  "checking your browser before accessing",
+  "access to this page has been denied",
+];
+
+function normalizeVisibleText(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function isBotChallengeShell(rawHtml: string | undefined, visibleText: string): boolean {
+  const titleMatch = rawHtml ? /<title[^>]*>([\s\S]*?)<\/title>/i.exec(rawHtml) : null;
+  const title = normalizeVisibleText(titleMatch?.[1] || "");
+  if (title && BOT_CHALLENGE_TITLE_RE.test(title)) return true;
+  const normalized = normalizeVisibleText(visibleText);
+  if (!normalized) return false;
+  let hits = 0;
+  for (const phrase of BOT_CHALLENGE_PHRASES) {
+    if (normalized.includes(phrase)) hits += 1;
+  }
+  return hits >= 2;
+}
+
 const PAYWALL_TEASER_MARKERS = [
   "subscribe to continue reading",
   "subscribe to read the full",
@@ -2615,6 +2675,19 @@ const PAYWALL_TEASER_MARKERS = [
   "this article is for subscribers only",
   "continue reading your article with a wsj",
   "continue reading with a",
+];
+
+const COOKIE_OR_JS_WALL_MARKERS = [
+  "please enable javascript",
+  "enable javascript and cookies",
+  "javascript is required",
+  "checking your browser before accessing",
+  "just a moment...",
+  "verify you are human",
+  "accept all cookies to continue",
+  "we value your privacy",
+  "please turn javascript on",
+  "browser does not support javascript",
 ];
 
 export function detectInterstitialOrRedirectShell(
@@ -2631,6 +2704,10 @@ export function detectInterstitialOrRedirectShell(
     .trim();
 
   const words = proseText ? proseText.split(" ").filter(Boolean).length : 0;
+
+  if (isBotChallengeShell(rawHtml, proseText)) {
+    return { isInterstitial: true, reason: "bot_challenge_shell" };
+  }
 
   // Apple News interstitial shell signature (structural match, never mis-ingested as article prose)
   const hasOpeningStory = proseText.includes("opening story");
@@ -2739,6 +2816,30 @@ export function classifyExtractedAccessState(params: {
     return {
       accessState: "paywall_preview",
       fallbackReason: "paywall_teaser_detected",
+    };
+  }
+
+  // Match the Django extraction contract: an HTTP-200 JS/cookie wall or thin shell is
+  // partial content, never a truthful `public_full` article.
+  const hasCookieOrJsWall = COOKIE_OR_JS_WALL_MARKERS.some((marker) => combinedProseLower.includes(marker));
+  if (hasCookieOrJsWall && extractedWords < 120) {
+    return {
+      accessState: "partial_extraction",
+      fallbackReason: "http200_incomplete",
+    };
+  }
+
+  const substantiveBlocks = params.blocks.filter(
+    (b) => b.block_type !== "image" && b.block_type !== "cover" && b.block_type !== "divider"
+  );
+  const isThin = params.qualitySignals.word_count < 40 || substantiveBlocks.length < 2;
+  const rawHtml = params.rawHtml || "";
+  const scriptTagCount = (rawHtml.match(/<script\b/gi) || []).length;
+  const looksLikeDynamicShell = rawHtml.length > 20_000 && scriptTagCount >= 3;
+  if (isThin && looksLikeDynamicShell) {
+    return {
+      accessState: "partial_extraction",
+      fallbackReason: "http200_incomplete",
     };
   }
 
@@ -3915,8 +4016,6 @@ async function fetchApifyCrawlerFallback(
 
 const PAYWALL_META_TIMEOUT_MS = 2_500;
 const PAYWALL_META_MAX_BYTES = 64 * 1024;
-const BOT_BLOCK_TITLE_RE =
-  /(access\s+(to\s+this\s+page\s+has\s+been\s+)?denied|just\s+a\s+moment|attention\s+required|robot\s+or\s+human|please\s+enable\s+js|verify\s+you\s+are\s+human|403\s+forbidden|401\s+unauthorized)/i;
 
 interface LightweightPublicMeta {
   title: string;
@@ -4011,7 +4110,7 @@ async function fetchLightweightPublicMetadata(
     const rawTitle =
       getMetaContent(doc, ["og:title", "twitter:title", "title"]) ||
       cleanTextWhitespace(doc.querySelector("title")?.textContent || "");
-    const title = rawTitle && !BOT_BLOCK_TITLE_RE.test(rawTitle) ? rawTitle : fallbackTitle;
+    const title = rawTitle && !BOT_CHALLENGE_TITLE_RE.test(rawTitle) ? rawTitle : fallbackTitle;
 
     const rawAuthor = getMetaContent(doc, ["author", "article:author", "parsely-author", "byl", "twitter:creator"]);
     const author =
@@ -4029,7 +4128,7 @@ async function fetchLightweightPublicMetadata(
 
     const rawExcerpt = getMetaContent(doc, ["og:description", "description", "twitter:description"]);
     const leadExcerpt =
-      rawExcerpt && rawExcerpt.length >= 20 && !BOT_BLOCK_TITLE_RE.test(rawExcerpt) ? rawExcerpt : null;
+      rawExcerpt && rawExcerpt.length >= 20 && !BOT_CHALLENGE_TITLE_RE.test(rawExcerpt) ? rawExcerpt : null;
 
     const heroImageUrl = resolveHttpUrl(
       getMetaContent(doc, ["og:image", "twitter:image", "twitter:image:src"]),
@@ -4793,8 +4892,18 @@ export async function handleWebExtract(
     const qualitySignals =
       bestResult.quality_signals ??
       computeQualitySignals(0, bestResult.blocks, bestResult.hero_image_url);
-    const resolvedAccessState = bestResult.access_state ?? "public_full";
-    const resolvedFallbackReason = bestResult.fallback_reason ?? null;
+    let resolvedAccessState = bestResult.access_state ?? "public_full";
+    let resolvedFallbackReason = bestResult.fallback_reason ?? null;
+    if (
+      !bestResult.access_state &&
+      resolvedAccessState === "public_full" &&
+      bestResult.content_type !== "video" &&
+      bestResult.extractor_provider !== "direct_markdown" &&
+      isThinExtraction(bestResult)
+    ) {
+      resolvedAccessState = "partial_extraction";
+      resolvedFallbackReason = resolvedFallbackReason || "http200_incomplete";
+    }
 
     let suggestedTags: string[] = [];
     if (

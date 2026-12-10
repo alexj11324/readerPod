@@ -238,6 +238,70 @@ describe("Discover persistent metadata enrichment queue", () => {
     }
   });
 
+  it("bot-challenge metadata remains access-restricted while preserving evidenced title and reachable cover", async () => {
+    const bucket = makeCasMemoryR2Bucket();
+    const canonicalUrl = "https://www.bloomberg.com/news/articles/2026-12-09/example-story";
+    await bucket.put(
+      DISCOVER_CATALOG_R2_KEY,
+      JSON.stringify({ version: 1, generated_at: "2026-12-09T05:00:00.000Z", items: [catalogItem(canonicalUrl)], item_count: 1 })
+    );
+    const articleHtml = `<!doctype html><html lang="en"><head>
+      <title>Bloomberg - Are you a robot?</title>
+      <link rel="canonical" href="${canonicalUrl}" />
+      <meta property="og:title" content="Real Bloomberg Story Title" />
+      <meta name="author" content="Jane Bloomberg" />
+      <meta property="og:description" content="Publisher supplied story description." />
+      <meta property="article:published_time" content="2026-12-09T10:00:00Z" />
+      <meta property="og:image" content="https://images.example/bloomberg-cover.png" />
+      </head><body><main>
+      <h1>Are you a robot?</h1>
+      <p>We've detected unusual activity from your computer network.</p>
+      <p>To continue, please click the box below to let us know you're not a robot.</p>
+      <p>Please make sure your browser supports JavaScript and cookies.</p>
+      </main></body></html>`;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === canonicalUrl) return new Response(articleHtml, { status: 200, headers: { "content-type": "text/html" } });
+      if (target === "https://images.example/bloomberg-cover.png") {
+        return new Response(makePng(1200, 800), { status: 200, headers: { "content-type": "image/png" } });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+    const taskKey = await sha256Hex(`discover-metadata-v1:${canonicalUrl}`);
+    const message = {
+      id: "msg-botwall",
+      timestamp: new Date(),
+      attempts: 1,
+      body: {
+        kind: "discover_metadata_enrich",
+        batch_key: "batch-botwall",
+        run_date: "2026-12-09",
+        queued_at: "2026-12-09T05:00:00.000Z",
+        items: [{ task_key: taskKey, canonical_url: canonicalUrl, source_slug: "example-source" }],
+      },
+      acked: false,
+      retried: false,
+      ack() { this.acked = true; },
+      retry() { this.retried = true; },
+    };
+
+    try {
+      await handleDiscoverMetadataEnrichQueue([message], { CONTENT_BUCKET: bucket }, undefined);
+      assert.equal(message.acked, true);
+      assert.equal(message.retried, false);
+      const patched = JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items[0];
+      assert.equal(patched.metadata_enrichment_state, "access_restricted");
+      assert.equal(patched.metadata_failure_reason, "bot_challenge_shell");
+      assert.equal(patched.title, "Real Bloomberg Story Title");
+      assert.equal(patched.author_name, "Jane Bloomberg");
+      assert.equal(patched.cover_image_url, "https://images.example/bloomberg-cover.png");
+      assert.equal(patched.cover_image_probed, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("transient origin failure is retryable with backoff instead of being marked terminal-empty", async () => {
     const bucket = makeCasMemoryR2Bucket();
     const canonicalUrl = "https://publisher.example/articles/transient";
