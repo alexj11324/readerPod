@@ -124,6 +124,51 @@ def strip_unsafe_xml_declarations(raw_body: str) -> str:
     return _UNSAFE_XML_DECL_RE.sub("", raw_body or "")
 
 
+_TRUNCATION_TEXT_SUFFIX_RE = re.compile(
+    r"(?:\.\.\.|…|\[\.\.\.\]|\[…\]|\s*(?:查看全文|阅读全文|阅读原文|继续阅读|read\s+more|continue\s+reading|view\s+full\s+(?:post|article)|keep\s+reading)\s*[»›→]*)\s*$",
+    re.IGNORECASE,
+)
+_TRUNCATION_LINK_HTML_RE = re.compile(
+    r"<a\b[^>]*>\s*(?:查看全文|阅读全文|阅读原文|继续阅读|read\s+more|continue\s+reading|view\s+full\s+(?:post|article)|keep\s+reading)\s*[»›→]*\s*</a>\s*(?:</(?:p|div|span)>\s*)*$",
+    re.IGNORECASE,
+)
+
+
+def has_truncation_signal(raw_html: str, plain_text: str) -> bool:
+    """Detect explicit summary truncation markers (ellipsis, 查看全文, Read more)."""
+    trimmed = (plain_text or "").strip()
+    if not trimmed:
+        return False
+    if _TRUNCATION_TEXT_SUFFIX_RE.search(trimmed):
+        return True
+    if raw_html and _TRUNCATION_LINK_HTML_RE.search(raw_html.strip()):
+        return True
+    return False
+
+
+def classify_body_completeness(
+    content_html: str,
+    content_text: str,
+    summary_text: str,
+) -> tuple[bool, str]:
+    """
+    Parity with Edge `feed-parser.ts`: classify feed entry body completeness as
+    'full' | 'partial' | 'summary_only' | 'empty'. Never marks truncated content:encoded
+    or summary-only RSS items as full.
+    """
+    c_text = (content_text or "").strip()
+    s_text = (summary_text or "").strip()
+    if c_text and has_truncation_signal(content_html, c_text):
+        return False, ("partial" if len(c_text) >= 240 else "summary_only")
+    if len(c_text) >= 120 and len(c_text) >= len(s_text):
+        return True, "full"
+    if c_text and not s_text:
+        return False, ("partial" if len(c_text) >= 60 else "summary_only")
+    if s_text:
+        return False, "summary_only"
+    return False, "empty"
+
+
 def extract_visible_entry_text(entry: Any) -> tuple[str, bool]:
     """
     Prefer `content:encoded` / Atom `<content>` over `<summary>` when richer, strip HTML
@@ -146,7 +191,7 @@ def extract_visible_entry_text(entry: Any) -> tuple[str, bool]:
 
     content_text = _clean(content_html) if content_html else ""
     summary_text = _clean(summary_html) if summary_html else ""
-    has_full = len(content_text) >= 120 and len(content_text) >= len(summary_text)
+    has_full, _completeness = classify_body_completeness(content_html, content_text, summary_text)
     primary = content_text if len(content_text) >= len(summary_text) else summary_text
     return primary, has_full
 
@@ -191,7 +236,7 @@ def _ingest_parsed_entries(
 
         title = html_unescape(_HTML_TAG_RE.sub(" ", str(entry.get("title") or canonical_url))).strip()
         title = " ".join(title.split()) or canonical_url
-        visible_text, _has_full = extract_visible_entry_text(entry)
+        visible_text, has_full = extract_visible_entry_text(entry)
         word_count = count_visible_prose_words(visible_text)
         published_at = _parse_entry_published(entry)
         authors = _extract_entry_authors(entry)
@@ -209,7 +254,11 @@ def _ingest_parsed_entries(
                 "authors": authors,
                 "published_at": published_at,
                 "detected_language": "en",
-                "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
+                "access_state": (
+                    CanonicalArticle.AccessState.PUBLIC_FULL
+                    if has_full
+                    else CanonicalArticle.AccessState.PARTIAL_EXTRACTION
+                ),
                 "word_count": word_count,
             },
         )
@@ -221,7 +270,11 @@ def _ingest_parsed_entries(
                 defaults={
                     "state": LibraryItem.State.INBOX,
                     "saved_via": LibraryItem.SavedVia.RSS,
-                    "import_status": LibraryItem.ImportStatus.READY,
+                    "import_status": (
+                        LibraryItem.ImportStatus.READY
+                        if has_full
+                        else LibraryItem.ImportStatus.QUEUED
+                    ),
                 },
             )
             if created:
