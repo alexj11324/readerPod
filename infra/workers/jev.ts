@@ -23,7 +23,7 @@ import {
   MICROUSD_PER_USD,
   type CostGuardEnv,
 } from "./cost-budget-guard";
-import { edgeAIGatewayMetadataFields } from "./ai/gateway-metadata";
+import { edgeAIGatewayMetadataFields, type EdgeAIGatewayTrigger } from "./ai/gateway-metadata";
 
 export const DEFAULT_JEV_BASE_URL = "https://api.typesafe.ai";
 export const DEFAULT_CF_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace";
@@ -352,6 +352,7 @@ export async function callJevSystemOne(
     preloadedLedger?: JevBudgetLedger;
     skipBudgetWrite?: boolean;
     action?: string;
+    trigger?: EdgeAIGatewayTrigger;
   }
 ): Promise<JevCallOutcome> {
   const transport = resolveJevTransport(env);
@@ -411,7 +412,7 @@ export async function callJevSystemOne(
               id: transport.gatewayId,
               metadata: edgeAIGatewayMetadataFields(
                 options?.action || "discover:jev_system_one",
-                "system_discover_jev"
+                options?.trigger || "system_discover_jev"
               ),
             },
           }

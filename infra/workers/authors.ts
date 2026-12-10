@@ -141,6 +141,8 @@ export interface ResolvedAuthorArticle {
   content_kind?: AuthorContentKind;
   audio_url?: string | null;
   x_article_verified?: boolean;
+  author_attribution_precision_version?: number;
+  author_attribution_evidence_attempted_version?: number;
 }
 
 export interface AuthorResolvePayload {
@@ -3829,6 +3831,14 @@ function createArticleAppender(
     if (existing.content_kind !== "podcast" && incoming.content_kind === "podcast") {
       existing.content_kind = "podcast";
     }
+    const incomingAttributionVersion = incoming.author_attribution_precision_version ?? 0;
+    if (incomingAttributionVersion > (existing.author_attribution_precision_version ?? 0)) {
+      existing.author_attribution_precision_version = incomingAttributionVersion;
+    }
+    const incomingEvidenceAttemptVersion = incoming.author_attribution_evidence_attempted_version ?? 0;
+    if (incomingEvidenceAttemptVersion > (existing.author_attribution_evidence_attempted_version ?? 0)) {
+      existing.author_attribution_evidence_attempted_version = incomingEvidenceAttemptVersion;
+    }
   };
 
   const append = (article: ResolvedAuthorArticle) => {
@@ -3916,7 +3926,7 @@ async function verifyLegacyRegistryAttribution(
     bio?: string | null;
   },
   env: AuthorResolveEnv | undefined
-): Promise<{ articles: RegistryAuthorArticle[]; completed: boolean; uncertainCount: number; acceptedCount: number }> {
+): Promise<{ articles: RegistryAuthorArticle[]; completed: boolean; uncertainCount: number; acceptedCount: number; unevaluatedCount: number }> {
   const explicitKeys = new Set<string>();
   const uncertain: RegistryAuthorArticle[] = [];
   for (const article of articles) {
@@ -3926,18 +3936,30 @@ async function verifyLegacyRegistryAttribution(
       articleHost && isXHost(articleHost) &&
         (article.x_article_verified === true || isStructuralXArticleUrl(article.url))
     );
-    if (verifiedXArticle || registryArticleHasExplicitAttribution(article, input.authorName)) {
+    const attributionPrecisionVerified =
+      (article.author_attribution_precision_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION;
+    if (verifiedXArticle || attributionPrecisionVerified || registryArticleHasExplicitAttribution(article, input.authorName)) {
       explicitKeys.add(key);
     } else {
       uncertain.push(article);
     }
   }
 
+  // Rows whose publisher evidence failed in a prior pass are preserved, but they must not
+  // repeatedly consume the bounded evidence prefix before never-attempted rows. Keep their
+  // relative order while putting fresh rows first; once all fresh rows have had a chance,
+  // failed rows are retried naturally in case the publisher block was transient.
+  uncertain.sort((a, b) => {
+    const aAttempted = (a.author_attribution_evidence_attempted_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION ? 1 : 0;
+    const bAttempted = (b.author_attribution_evidence_attempted_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION ? 1 : 0;
+    return aAttempted - bAttempted;
+  });
+
   if (uncertain.length === 0) {
-    return { articles, completed: true, uncertainCount: 0, acceptedCount: 0 };
+    return { articles, completed: true, uncertainCount: 0, acceptedCount: 0, unevaluatedCount: 0 };
   }
   if (!isJevConfigured(env)) {
-    return { articles, completed: false, uncertainCount: uncertain.length, acceptedCount: 0 };
+    return { articles, completed: false, uncertainCount: uncertain.length, acceptedCount: 0, unevaluatedCount: uncertain.length };
   }
 
   const verification = await verifyCrossWebCandidatesWithJev(
@@ -3949,26 +3971,51 @@ async function verifyLegacyRegistryAttribution(
       bio: input.bio,
       knownTitles: articles.slice(0, 5).map((article) => article.title),
     },
-    { unattributedFallback: "reject", fetchPageEvidence: true }
+    { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
   );
-  if (!verification.usedJev) {
-    return { articles, completed: false, uncertainCount: uncertain.length, acceptedCount: 0 };
-  }
-
   const acceptedKeys = new Set(
     verification.accepted
       .map((article) => canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, ""))
       .filter(Boolean)
   );
-  const healed = articles.filter((article) => {
+  const unevaluatedKeys = new Set(
+    verification.unevaluated
+      .map((article) => canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, ""))
+      .filter(Boolean)
+  );
+  const unevaluatedCandidatesByKey = new Map<string, FirecrawlAuthorArticle>();
+  for (const article of verification.unevaluated) {
     const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
-    return explicitKeys.has(key) || acceptedKeys.has(key);
-  });
+    if (key) unevaluatedCandidatesByKey.set(key, article);
+  }
+  const healed = articles
+    .filter((article) => {
+      const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
+      return explicitKeys.has(key) || acceptedKeys.has(key) || unevaluatedKeys.has(key);
+    })
+    .map((article) => {
+      const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
+      if (explicitKeys.has(key) || acceptedKeys.has(key)) {
+        return {
+          ...article,
+          author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        };
+      }
+      const unevaluatedCandidate = unevaluatedCandidatesByKey.get(key);
+      if (unevaluatedCandidate?.page_evidence_fetch_failed === true) {
+        return {
+          ...article,
+          author_attribution_evidence_attempted_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        };
+      }
+      return article;
+    });
   return {
     articles: healed,
-    completed: true,
+    completed: !verification.incomplete,
     uncertainCount: uncertain.length,
     acceptedCount: verification.accepted.length,
+    unevaluatedCount: verification.unevaluated.length,
   };
 }
 
@@ -4121,6 +4168,7 @@ async function finalizeAndPersistAuthorRecord(
         completed: true,
         uncertainCount: 0,
         acceptedCount: 0,
+        unevaluatedCount: 0,
       };
   const cleanExistingArticles = legacyAttributionHeal.articles;
   const bibliographyPrecisionVersion = legacyAttributionHeal.completed
@@ -4136,6 +4184,7 @@ async function finalizeAndPersistAuthorRecord(
         existing_count: genericallyCleanExistingArticles.length,
         uncertain_count: legacyAttributionHeal.uncertainCount,
         accepted_count: legacyAttributionHeal.acceptedCount,
+        unevaluated_count: legacyAttributionHeal.unevaluatedCount ?? 0,
         healed_count: cleanExistingArticles.length,
         completed: legacyAttributionHeal.completed,
       },
@@ -4303,7 +4352,9 @@ async function finalizeAndPersistAuthorRecord(
 function didFirecrawlDeepSearchSucceed(fc: {
   endpointsUsed: ReadonlyArray<"search" | "scrape" | "map" | "batch_scrape" | "crawl" | "monitor">;
   errors: string[];
+  attributionIncomplete?: boolean;
 }): boolean {
+  if (fc.attributionIncomplete === true) return false;
   return fc.endpointsUsed.includes("search") && !fc.errors.some((error) => error.startsWith("search:"));
 }
 
@@ -5112,6 +5163,7 @@ async function enrichMultiAuthorWriter(
     });
   }
 
+  let nativeProfileAttributionIncomplete = false;
   // 4. Articles from profile page HTML (if Layer 1 didn't already populate a full first page)
   if (profilePage && countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
     const profileArticles = extractArticlesFromHtml(
@@ -5121,7 +5173,32 @@ async function enrichMultiAuthorWriter(
       domain,
       { isPersonalSite: false }
     );
-    for (const a of profileArticles) appendArticle(a);
+    // Native profile pages can mix author cards with site-wide recommendation/news modules.
+    // Apply the same per-item attribution verification as Firecrawl profile candidates before
+    // any link is allowed into the canonical bibliography.
+    const verifiedProfileArticles = await verifyCrossWebCandidatesWithJev(
+      env,
+      profileArticles.map((article) => ({
+        title: article.title,
+        url: article.url,
+        published_at: article.published_at ?? null,
+        summary: article.summary ?? null,
+        source_name: article.source_name ?? null,
+        source_domain: article.source_domain ?? null,
+        cover_image_url: article.cover_image_url ?? null,
+        content_kind: article.content_kind,
+        audio_url: article.audio_url ?? null,
+      })),
+      {
+        authorName: rawAuthor,
+        primaryDomain: domain,
+        bio,
+        knownTitles: articles.slice(0, 5).map((article) => article.title),
+      },
+      { unattributedFallback: "reject", fetchPageEvidence: true }
+    );
+    if (verifiedProfileArticles.incomplete) nativeProfileAttributionIncomplete = true;
+    for (const a of verifiedProfileArticles.accepted) appendArticle(a);
   }
 
   // 5. Verified R2 Discover Catalog articles written by this exact author
@@ -5343,7 +5420,7 @@ async function enrichMultiAuthorWriter(
       articles: finalArticles,
       fetchedPageUrls,
       nextArchiveUrls,
-      deepDiscoveryCompleted,
+      deepDiscoveryCompleted: deepDiscoveryCompleted && !nativeProfileAttributionIncomplete,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict: wikiLookup.disambiguationCandidates.length > 0,

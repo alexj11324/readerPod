@@ -20,6 +20,7 @@ import {
   assertDiscoverCandidateBudget,
   assertDiscoverProviderAllowed,
   assertExplicitUserTriggerForAI,
+  admitEdgeVertexCall,
   buildPrivacyScopedEdgeCacheKey,
   effectiveEdgeTier,
   estimateEdgeCostMicroUsd,
@@ -334,6 +335,21 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
     }
     assert.doesNotThrow(() => assertExplicitUserTriggerForAI("user_tap_translate", "translation"));
     assert.doesNotThrow(() => assertExplicitUserTriggerForAI("user_tap_folio", "folio"));
+    assert.doesNotThrow(() => assertExplicitUserTriggerForAI("user_request_entity_resolve", "translation"));
+
+    const entityAdmission = admitEdgeVertexCall(undefined, {
+      action: "entity:resolve_domain",
+      promptChars: 240,
+      endpoint: "https://gateway.ai.cloudflare.com/v1/account/gateway/google-vertex-ai/v1/projects/project/locations/global/publishers/google/models/gemini-3.8-flash:generateContent",
+      trigger: "user_request_entity_resolve",
+      nowMs: PRE_PROMO_MS,
+    });
+    entityAdmission.guard.reconcile(entityAdmission.reservation.reservationId, {
+      succeeded: false,
+      cancelled: true,
+      reason: "test_cleanup",
+      nowMs: PRE_PROMO_MS,
+    });
 
     // Spy injection across prewarm helpers, HTTP endpoint, and legacy queue consumer
     let spyInvocations = 0;
