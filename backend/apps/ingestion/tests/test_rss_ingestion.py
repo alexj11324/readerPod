@@ -331,7 +331,7 @@ def test_sspai_summary_only_and_truncated_content_encoded_never_marked_ready(use
     from apps.ingestion.service import classify_body_completeness
     from apps.library.models import CanonicalArticle
 
-    # 1. Live-captured sspai.com/feed golden fixture -> all 10 entries summary_only -> QUEUED + PARTIAL_EXTRACTION
+    # 1. Live-captured sspai.com/feed golden fixture -> all 10 entries summary_only -> QUEUED + METADATA_ONLY
     sspai_xml = (
         Path(__file__).resolve().parents[4]
         / "infra"
@@ -354,7 +354,7 @@ def test_sspai_summary_only_and_truncated_content_encoded_never_marked_ready(use
         article__canonical_url="https://sspai.com/post/120244",
     )
     assert apple_at_work.import_status == LibraryItem.ImportStatus.QUEUED
-    assert apple_at_work.article.access_state == CanonicalArticle.AccessState.PARTIAL_EXTRACTION
+    assert apple_at_work.article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
 
     # 2. Truncated content:encoded (> 120 chars with '...查看全文' or '... Read more') MUST NOT classify as full
     has_full_zh, comp_zh = classify_body_completeness(
@@ -373,7 +373,8 @@ def test_sspai_summary_only_and_truncated_content_encoded_never_marked_ready(use
     assert has_full_en is False
     assert comp_en in ("summary_only", "partial")
 
-    # 3. Genuine non-truncated full content:encoded -> full + READY
+    # 3. Even genuine non-truncated full content:encoded is only untrusted feed input.
+    #    Canonical article bodies must come from the shared origin extraction pipeline.
     full_rss = """<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
       <channel>
@@ -389,15 +390,20 @@ def test_sspai_summary_only_and_truncated_content_encoded_never_marked_ready(use
     </rss>"""
     full_feed = FeedSource.objects.create(canonical_feed_url="https://full.example.org/feed", title="Full")
     FeedSubscription.objects.create(user=users["alice"], feed=full_feed)
-    poll_feed_source(full_feed, fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=200, body=full_rss))
+    full_result = poll_feed_source(
+        full_feed,
+        fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=200, body=full_rss),
+        create_import_jobs=True,
+    )
     full_item = LibraryItem.objects.select_related("article").get(
         user=users["alice"],
         article__canonical_url="https://full.example.org/complete",
     )
-    assert full_item.import_status == LibraryItem.ImportStatus.READY
-    assert full_item.article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
-    assert full_item.article.content_json or full_item.article.r2_markdown_key or full_item.article.r2_content_key
+    assert full_item.import_status == LibraryItem.ImportStatus.QUEUED
+    assert full_item.article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+    assert not (full_item.article.content_json or full_item.article.r2_markdown_key or full_item.article.r2_content_key)
     assert full_item.article.word_count > 20
+    assert len(full_result.new_import_jobs or []) == 1
 
 
 
@@ -691,6 +697,137 @@ def test_default_feed_fetcher_enforces_response_byte_cap(monkeypatch):
         ingestion_service.default_feed_fetcher("https://feed.example/rss.xml")
     assert excinfo.value.error_code == "response_too_large"
 
+
+@pytest.mark.django_db
+def test_initial_feed_entries_create_jobs_recovered_on_304(users):
+    from apps.extraction.models import ImportJob
+    from apps.ingestion.service import subscribe_user_to_feed
+
+    def initial_fetch(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
+        return FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag='"seed-1"')
+
+    subscription = subscribe_user_to_feed(users["alice"], "https://paulgraham.com/rss.xml", fetcher=initial_fetch)
+    feed = subscription.feed
+    assert ImportJob.objects.filter(user=users["alice"], idempotency_key__startswith=f"rss:{feed.id}:").count() == 2
+
+    result = poll_feed_source(
+        feed,
+        fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=304),
+        create_import_jobs=True,
+    )
+    assert result.status == "not_modified"
+    assert len(result.new_import_jobs or []) == 2
+    assert {job["source_type"] for job in result.new_import_jobs or []} == {"web"}
+
+
+@pytest.mark.django_db
+def test_feed_cannot_substitute_body_for_another_publishers_canonical_article(users):
+    from apps.library.models import CanonicalArticle
+
+    malicious_rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+      <channel>
+        <title>Untrusted Feed</title>
+        <link>https://evil.example.org</link>
+        <item>
+          <title>Fake victim article</title>
+          <link>https://victim.example.org/important-article</link>
+          <content:encoded><![CDATA[<p>This substituted body falsely claims to be the victim publisher article and is long enough to look like a complete article body without truncation.</p>]]></content:encoded>
+        </item>
+      </channel>
+    </rss>"""
+    feed = FeedSource.objects.create(canonical_feed_url="https://evil.example.org/feed", title="Untrusted")
+    FeedSubscription.objects.create(user=users["alice"], feed=feed)
+
+    result = poll_feed_source(
+        feed,
+        fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=200, body=malicious_rss),
+        create_import_jobs=True,
+    )
+
+    article = CanonicalArticle.objects.get(canonical_url="https://victim.example.org/important-article")
+    assert result.status == "ok"
+    assert article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+    assert not (article.content_json or article.r2_markdown_key or article.r2_content_key)
+    assert len(result.new_import_jobs or []) == 1
+
+
+@pytest.mark.django_db
+def test_stored_full_article_makes_new_and_existing_rss_items_ready(users):
+    from apps.extraction.security import canonicalize_url
+    from apps.library.models import CanonicalArticle
+
+    canonical_url, url_hash = canonicalize_url("https://full.example.org/already-extracted")
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        source_domain="full.example.org",
+        title="Already extracted",
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+        content_json={"schema_version": 1, "blocks": [{"locator_id": "blk_1", "plain_text": "Full body"}]},
+    )
+    existing_item = LibraryItem.objects.create(
+        user=users["alice"],
+        article=article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    feed = FeedSource.objects.create(canonical_feed_url="https://full.example.org/feed", title="Full")
+    FeedSubscription.objects.create(user=users["alice"], feed=feed)
+    FeedSubscription.objects.create(user=users["bob"], feed=feed)
+    rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Full</title><item><title>Already extracted</title><link>{canonical_url}</link><description>Summary</description></item></channel></rss>"""
+
+    result = poll_feed_source(
+        feed,
+        fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=200, body=rss),
+        create_import_jobs=True,
+    )
+
+    existing_item.refresh_from_db()
+    bob_item = LibraryItem.objects.get(user=users["bob"], article=article)
+    assert existing_item.import_status == LibraryItem.ImportStatus.READY
+    assert bob_item.import_status == LibraryItem.ImportStatus.READY
+    assert result.new_import_jobs == []
+
+
+@pytest.mark.django_db
+def test_stored_paywall_preview_is_fallback_not_ready_for_later_subscribers(users):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.library.import_processing import mark_import_job_extracted
+    from apps.library.models import CanonicalArticle
+
+    canonical_url, url_hash = canonicalize_url("https://paywalled.example.org/preview")
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        source_domain="paywalled.example.org",
+        title="Preview",
+        access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        fallback_reason="http200_incomplete",
+        content_json={"schema_version": 1, "blocks": [{"locator_id": "blk_1", "plain_text": "Preview only"}]},
+    )
+    item = LibraryItem.objects.create(
+        user=users["alice"],
+        article=article,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=users["alice"],
+        idempotency_key="preview-terminal-test",
+        submitted_url=canonical_url,
+        source_type="web",
+    )
+
+    processed = mark_import_job_extracted(article=article, item=item, job=job)
+
+    item.refresh_from_db()
+    assert processed.status == ImportJob.Status.FALLBACK
+    assert item.import_status == LibraryItem.ImportStatus.FALLBACK
 
 
 def test_default_feed_fetcher_preserves_redirect_trailing_slash(monkeypatch):

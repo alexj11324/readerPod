@@ -43,12 +43,32 @@ def mark_import_job_extracted(
 ) -> ImportJob:
     """Extract and persist canonical content, then apply terminal job/item states idempotently."""
     if article_has_stored_content(article):
-        item.import_status = LibraryItem.ImportStatus.READY
-        item.save(update_fields=["import_status"])
-        job.status = ImportJob.Status.COMPLETED
-        job.completed_at = job.completed_at or timezone.now()
-        job.save(update_fields=["status", "completed_at"])
-        return job
+        terminal_status: tuple[str, str] | None = None
+        if article.access_state in {
+            CanonicalArticle.AccessState.PUBLIC_FULL,
+            CanonicalArticle.AccessState.AUTHORIZED_FULL,
+        }:
+            terminal_status = (LibraryItem.ImportStatus.READY, ImportJob.Status.COMPLETED)
+        elif article.access_state in {
+            CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+            CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+        }:
+            terminal_status = (LibraryItem.ImportStatus.FALLBACK, ImportJob.Status.FALLBACK)
+        elif article.access_state in {
+            CanonicalArticle.AccessState.FETCH_FAILED,
+            CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+        }:
+            terminal_status = (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED)
+
+        if terminal_status is not None:
+            item.import_status = terminal_status[0]
+            item.save(update_fields=["import_status"])
+            job.status = terminal_status[1]
+            if job.status == ImportJob.Status.FAILED:
+                job.error_category = (article.fallback_reason or article.access_state)[:64]
+            job.completed_at = job.completed_at or timezone.now()
+            job.save(update_fields=["status", "error_category", "completed_at"])
+            return job
 
     service = extraction_service or ContentExtractionService()
     extracted = service.extract(article.canonical_url)

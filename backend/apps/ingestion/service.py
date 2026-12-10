@@ -16,12 +16,10 @@ from django.utils import timezone
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob
 from apps.extraction.security import UnsafeURLError, canonicalize_url, detect_source_type
-from apps.extraction.service import SemanticHTMLParser
 from apps.ingestion.models import FeedSource, FeedSubscription
 from apps.library.api import validate_safe_public_url
 from apps.library.import_processing import article_has_stored_content
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import article_content_repo
 
 MAX_BACKOFF_MINUTES = 24 * 60
 ERROR_STATUS_FAILURE_THRESHOLD = 3
@@ -260,59 +258,26 @@ def count_visible_prose_words(text: str) -> int:
     return latin_words + (cjk_count + 1) // 2
 
 
-def _persist_full_feed_entry_content(
-    article: CanonicalArticle,
-    *,
-    content_html: str,
-    canonical_url: str,
-    title: str,
-    author_names: list[str],
-    source_type: str,
-) -> bool:
-    """Persist verified full RSS/Atom body through the shared semantic parser + Markdown repository."""
-    if not content_html or article_has_stored_content(article):
-        return article_has_stored_content(article)
-
-    parsed_doc = SemanticHTMLParser().parse(
-        html=content_html,
-        base_url=canonical_url,
-        metadata={
-            "title": title,
-            "author": author_names[0] if author_names else "",
-        },
-        source_type=source_type,
-    )
-    if not parsed_doc.blocks:
-        return False
-
-    article_content_repo.write_article_content(
-        article,
-        blocks=[block.to_dict() for block in parsed_doc.blocks],
-        detected_language=parsed_doc.detected_language or "en",
-        save_article=False,
-    )
-    article.title = title or parsed_doc.title or article.title
-    article.word_count = parsed_doc.word_count
-    article.detected_language = parsed_doc.detected_language or "en"
-    article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
-    article.fallback_reason = None
-    article.save(
-        update_fields=[
-            "title",
-            "word_count",
-            "detected_language",
-            "access_state",
-            "fallback_reason",
-            "r2_content_key",
-            "content_json",
-            "content_format",
-            "r2_markdown_key",
-            "r2_sidecar_key",
-            "content_sha256",
-            "updated_at",
-        ]
-    )
-    return True
+def _stored_article_import_status(article: CanonicalArticle) -> str | None:
+    """Map already-extracted canonical content to the equivalent terminal per-user import state."""
+    if not article_has_stored_content(article):
+        return None
+    if article.access_state in {
+        CanonicalArticle.AccessState.PUBLIC_FULL,
+        CanonicalArticle.AccessState.AUTHORIZED_FULL,
+    }:
+        return LibraryItem.ImportStatus.READY
+    if article.access_state in {
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+    }:
+        return LibraryItem.ImportStatus.FALLBACK
+    if article.access_state in {
+        CanonicalArticle.AccessState.FETCH_FAILED,
+        CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+    }:
+        return LibraryItem.ImportStatus.FAILED
+    return None
 
 
 def _ingest_parsed_entries(
@@ -346,7 +311,7 @@ def _ingest_parsed_entries(
 
         title = html_unescape(_HTML_TAG_RE.sub(" ", str(entry.get("title") or canonical_url))).strip()
         title = " ".join(title.split()) or canonical_url
-        visible_text, has_full, content_html = extract_visible_entry_text(entry)
+        visible_text, _has_full_content, _content_html = extract_visible_entry_text(entry)
         word_count = count_visible_prose_words(visible_text)
         published_at = _parse_entry_published(entry)
         authors = _extract_entry_authors(entry)
@@ -364,50 +329,31 @@ def _ingest_parsed_entries(
                 "authors": authors,
                 "published_at": published_at,
                 "detected_language": "en",
-                "access_state": (
-                    CanonicalArticle.AccessState.PUBLIC_FULL
-                    if has_full
-                    else CanonicalArticle.AccessState.PARTIAL_EXTRACTION
-                ),
+                "access_state": CanonicalArticle.AccessState.METADATA_ONLY,
                 "word_count": word_count,
             },
         )
 
-        full_content_persisted = False
-        if has_full:
-            full_content_persisted = _persist_full_feed_entry_content(
-                article,
-                content_html=content_html,
-                canonical_url=canonical_url,
-                title=title,
-                author_names=[a["name"] for a in authors if a.get("name")],
-                source_type=source_type,
-            )
-
-        if has_full and not full_content_persisted and not article_has_stored_content(article):
-            article.access_state = CanonicalArticle.AccessState.PARTIAL_EXTRACTION
-            article.save(update_fields=["access_state", "updated_at"])
-
+        stored_import_status = _stored_article_import_status(article)
         for sub in subscriptions:
-            _item, created = LibraryItem.objects.get_or_create(
+            item, created = LibraryItem.objects.get_or_create(
                 user=sub.user,
                 article=article,
                 defaults={
                     "state": LibraryItem.State.INBOX,
                     "saved_via": LibraryItem.SavedVia.RSS,
-                    "import_status": (
-                        LibraryItem.ImportStatus.READY
-                        if full_content_persisted
-                        else LibraryItem.ImportStatus.QUEUED
-                    ),
+                    "import_status": stored_import_status or LibraryItem.ImportStatus.QUEUED,
                 },
             )
             if created:
                 entries_created += 1
             else:
                 entries_skipped += 1
+                if stored_import_status is not None and item.import_status != stored_import_status:
+                    item.import_status = stored_import_status
+                    item.save(update_fields=["import_status"])
 
-            if import_jobs_out is not None and not article_has_stored_content(article):
+            if import_jobs_out is not None and stored_import_status is None:
                 idempotency_key = f"rss:{feed.id}:{url_hash}"[:128]
                 job, job_created = ImportJob.objects.get_or_create(
                     user=sub.user,
@@ -437,6 +383,31 @@ def _ingest_parsed_entries(
                     )
 
     return entries_created, entries_skipped
+
+
+def _active_import_jobs_for_feed(feed: FeedSource, now: datetime) -> list[dict[str, str]]:
+    """Recover active RSS extraction jobs even when the feed itself is unchanged (HTTP 304)."""
+    prefix = f"rss:{feed.id}:"
+    stale_processing_before = now - timedelta(minutes=3)
+    recoverable_statuses = [ImportJob.Status.QUEUED, ImportJob.Status.FETCHING, ImportJob.Status.PARSING]
+    jobs: list[dict[str, str]] = []
+    for job in ImportJob.objects.filter(
+        user__feed_subscriptions__feed=feed,
+        idempotency_key__startswith=prefix,
+        status__in=recoverable_statuses,
+    ).distinct().order_by("created_at"):
+        if job.status in {ImportJob.Status.FETCHING, ImportJob.Status.PARSING}:
+            if job.processing_started_at is not None and job.processing_started_at > stale_processing_before:
+                continue
+        jobs.append(
+            {
+                "job_id": str(job.id),
+                "url": job.submitted_url,
+                "user_id": str(job.user_id),
+                "source_type": job.source_type,
+            }
+        )
+    return jobs
 
 
 def _apply_poll_failure(feed: FeedSource, *, error_code: str, now: datetime) -> PollResult:
@@ -511,6 +482,9 @@ def poll_feed_source(
             status="not_modified",
             entries_created=0,
             entries_skipped=0,
+            new_import_jobs=(
+                _active_import_jobs_for_feed(feed, current_time) if create_import_jobs else None
+            ),
             consecutive_failures=0,
             next_poll_at=feed.next_poll_at,
         )
@@ -625,7 +599,7 @@ def subscribe_user_to_feed(
                 etag=(response.etag if response else "")[:255],
                 last_modified=(response.last_modified if response else "")[:255],
                 last_polled_at=current_time,
-                next_poll_at=current_time + timedelta(minutes=60),
+                next_poll_at=current_time,
             )
 
         subscription, _ = FeedSubscription.objects.get_or_create(
@@ -636,7 +610,7 @@ def subscribe_user_to_feed(
         subscription.feed = feed
 
         if parsed is not None:
-            _ingest_parsed_entries(feed, parsed, [subscription])
+            _ingest_parsed_entries(feed, parsed, [subscription], import_jobs_out=[])
 
     return subscription
 
