@@ -23,6 +23,7 @@
  *        summaries, cover_image_url, and author_name.
  */
 
+import { parseHTML } from "linkedom/worker";
 import { parseCanonicalFeed } from "./feed-parser";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
 import { validateSafePublicHttpUrl } from "./url-safety";
@@ -1920,10 +1921,9 @@ async function resolveSubstackPublicationHomepage(sourceUrl: string): Promise<st
       return null;
     }
     const html = (await response.text()).slice(0, 300_000);
-    const hrefRegex = /href=["']([^"']+)["']/gi;
-    let match: RegExpExecArray | null;
-    while ((match = hrefRegex.exec(html)) !== null) {
-      const href = match[1].replace(/&amp;/g, "&");
+    const { document } = parseHTML(html);
+    for (const anchor of Array.from(document.querySelectorAll("a[href]"))) {
+      const href = anchor.getAttribute("href") || "";
       if (!href.includes("profile_chips")) continue;
       const resolved = resolveHttpUrl(href, response.url || sourceUrl);
       if (!resolved || !validateSafePublicHttpUrl(resolved)) continue;
