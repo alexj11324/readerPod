@@ -12,6 +12,7 @@ from ninja import Router, Schema, Status
 from pydantic import Field
 
 from apps.discovery.author_api import worker_secret_auth
+from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
 from apps.discovery.models import CatalogItem, DiscoverySource
 from apps.discovery.service import _upsert_public_catalog_item
 from apps.library.api import ErrorResponseSchema
@@ -56,6 +57,16 @@ class DiscoverCatalogSyncItemSchema(Schema):
     metadata_enrichment_state: str | None = None
     metadata_enriched_at: datetime | None = None
     metadata_failure_reason: str | None = None
+    quality_weight: float | None = None
+    external_bookmarks: int | None = None
+    jev_assessed: bool = False
+    jev_intel_version: str | None = None
+    jev_content_format: str | None = None
+    jev_standalone_prob: float | None = None
+    jev_timeliness_type: str | None = None
+    jev_assessed_at: datetime | None = None
+    jev_composite_score: float | None = None
+    jev_triage_action: str | None = None
 
 
 class DiscoverCatalogSyncBatchSchema(Schema):
@@ -86,6 +97,19 @@ def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
         return _aware_datetime(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
     except (TypeError, ValueError):
         return None
+
+
+def _parse_ranking_feature_datetime(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        return _aware_datetime(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+    except (TypeError, ValueError):
+        return None
+
+
+def _stored_edge_jev_version(catalog_item: CatalogItem) -> datetime | None:
+    return _parse_ranking_feature_datetime((catalog_item.ranking_features or {}).get("jev_assessed_at"))
 
 
 def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
@@ -220,6 +244,39 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 # Catalog replication is not a dead-link probe or editorial reinstatement path. Never clear
                 # withdrawal/dead-link markers merely because a URL still appears in a later Edge snapshot.
                 catalog_item.is_dead_link = preexisting_dead_link
+                incoming_jev_version = (
+                    _aware_datetime(item_payload.jev_assessed_at)
+                    if item_payload.jev_assessed_at is not None
+                    else None
+                )
+                stored_jev_version = _stored_edge_jev_version(catalog_item)
+                stale_jev_replay = item_payload.jev_assessed and stored_jev_version is not None and (
+                    incoming_jev_version is None or incoming_jev_version < stored_jev_version
+                )
+                incoming_triage_action = (
+                    item_payload.jev_triage_action
+                    if item_payload.jev_triage_action in CatalogItem.TriageAction.values
+                    else None
+                )
+                # Catalog replication is never an editorial reinstatement path. A suppressed row may
+                # receive fresher assessment evidence, but only an explicit editorial/manual action may
+                # move it back into Discover recall.
+                suppression_reactivation_blocked = (
+                    incoming_triage_action is not None
+                    and catalog_item.triage_action == CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER
+                    and incoming_triage_action != CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER
+                )
+                can_apply_jev = item_payload.jev_assessed and not stale_jev_replay
+                if can_apply_jev:
+                    if item_payload.jev_composite_score is not None:
+                        catalog_item.quality_score = max(0.0, min(1.0, item_payload.jev_composite_score))
+                        catalog_item.quality_score_source = (
+                            f"edge_jev_{item_payload.jev_intel_version}"
+                            if item_payload.jev_intel_version
+                            else "edge_jev_article_intel"
+                        )
+                    if incoming_triage_action and not suppression_reactivation_blocked:
+                        catalog_item.triage_action = incoming_triage_action
                 ranking_features = {
                     **(catalog_item.ranking_features or {}),
                     "edge_sync_key": payload.sync_key,
@@ -238,6 +295,38 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     if incoming_metadata_version is not None:
                         ranking_features["edge_metadata_enriched_at"] = incoming_metadata_version.isoformat()
                     ranking_features.pop("edge_stale_metadata_replay_skipped", None)
+                if item_payload.quality_weight is not None:
+                    ranking_features["source_prior"] = max(0.0, min(1.0, item_payload.quality_weight))
+                if item_payload.external_bookmarks is not None:
+                    ranking_features["external_bookmarks"] = max(0, item_payload.external_bookmarks)
+                if stale_jev_replay:
+                    ranking_features["edge_stale_jev_replay_skipped"] = True
+                else:
+                    ranking_features.pop("edge_stale_jev_replay_skipped", None)
+                if can_apply_jev:
+                    if item_payload.jev_intel_version:
+                        ranking_features["jev_intel_version"] = item_payload.jev_intel_version
+                    if item_payload.jev_content_format in CONTENT_FORMAT_CRITERIA:
+                        ranking_features["content_format"] = item_payload.jev_content_format
+                    if item_payload.jev_standalone_prob is not None:
+                        ranking_features["standalone_probability"] = max(
+                            0.0, min(1.0, item_payload.jev_standalone_prob)
+                        )
+                    if item_payload.jev_timeliness_type in TIMELINESS_CRITERIA:
+                        ranking_features["timeliness_type"] = item_payload.jev_timeliness_type
+                    if incoming_jev_version is not None:
+                        ranking_features["jev_assessed_at"] = incoming_jev_version.isoformat()
+                    if item_payload.jev_composite_score is not None:
+                        ranking_features["jev_composite_score"] = max(
+                            0.0, min(1.0, item_payload.jev_composite_score)
+                        )
+                    if incoming_triage_action:
+                        if suppression_reactivation_blocked:
+                            ranking_features["jev_triage_action"] = catalog_item.triage_action
+                            ranking_features["jev_replication_reactivation_blocked"] = incoming_triage_action
+                        else:
+                            ranking_features["jev_triage_action"] = incoming_triage_action
+                            ranking_features.pop("jev_replication_reactivation_blocked", None)
                 catalog_item.ranking_features = ranking_features
                 catalog_item.save()
             upserted += 1

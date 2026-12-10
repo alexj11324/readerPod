@@ -29,6 +29,7 @@ from apps.discovery.jev.client import (
 from apps.discovery.jev.questions import build_article_intel_questions
 from apps.discovery.jev.scoring import (
     CompositeWeights,
+    compute_discover_rank_score,
     evaluate_article_triage,
     evaluate_pair_relation,
 )
@@ -225,6 +226,30 @@ def test_truth_table_never_auto_suppresses_metadata_only_and_protects_legitimate
     assert ev_v1.weights_version == "v1"
     assert ev_v2.weights_version == "v2"
     assert ev_v2.composite_score != ev_v1.composite_score
+
+
+def test_evergreen_deep_articles_remain_recallable_across_years():
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    old_date = now - timedelta(days=5 * 365)
+    common = {
+        "published_at": old_date,
+        "discovered_at": old_date,
+        "now": now,
+        "jev_composite_score": 0.8,
+        "triage_action": "pass",
+        "topic_affinity": 1.0,
+        "author_affinity": 0.0,
+        "lexical_relevance": 0.4,
+        "source_prior": 0.8,
+    }
+
+    evergreen_score = compute_discover_rank_score(timeliness_type="evergreen_deep", **common)
+    timely_score = compute_discover_rank_score(timeliness_type="timely_discussion", **common)
+
+    assert evergreen_score > timely_score
+    assert evergreen_score - timely_score > 0.2, (
+        "Evergreen articles must not be effectively erased from cross-year recall by short freshness decay"
+    )
 
 
 def test_evidence_gating_omits_body_questions_for_metadata_only() -> None:
