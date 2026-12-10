@@ -4378,7 +4378,10 @@ export async function handleWebExtract(
         );
       }
 
-      if (urlResolution.status === "unresolved" && urlResolution.interstitialDetected) {
+      const isAdapterWrapperFailure =
+        (urlResolution.status === "unresolved" || urlResolution.status === "failed") &&
+        (urlResolution.interstitialDetected || Boolean(urlResolution.adapterName));
+      if (isAdapterWrapperFailure) {
         const wrapperTitle =
           urlResolution.wrapperMeta?.title?.trim() || cleanFallbackTitle(effectiveUrl);
         const wrapperPublisher = urlResolution.wrapperMeta?.publisher?.trim() || null;

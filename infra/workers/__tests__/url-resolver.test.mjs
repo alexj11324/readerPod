@@ -548,6 +548,53 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.ok(Date.now() - started < 1_500, "paid wrapper scrape must inherit the remaining resolver deadline rather than its own 18s timeout");
   });
 
+  it("never falls through to a paid wrapper scrape when adapter resolution exhausts its deadline", async () => {
+    const firecrawlUrl = "https://api.firecrawl.dev/v2/scrape";
+    const originalFetch = globalThis.fetch;
+    const originalNow = Date.now;
+    let simulatedNow = originalNow();
+    let firecrawlCalls = 0;
+    Date.now = () => simulatedNow;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === APPLE_NEWS_WSJ_URL) {
+        simulatedNow += 12_100;
+        return new Response("Temporarily Unavailable", { status: 503 });
+      }
+      if (target === firecrawlUrl) {
+        firecrawlCalls += 1;
+        return Response.json({
+          success: true,
+          data: {
+            markdown: "Opening story… Learn more about Apple News.",
+            metadata: { title: "Apple News Interstitial" },
+          },
+        });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    };
+
+    try {
+      const req = new Request("https://api.getreaderpod.app/v1/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: APPLE_NEWS_WSJ_URL, context: "import" }),
+      });
+      const resp = await handleWebExtract(req, {
+        FIRECRAWL_API_KEY: "fc-test-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+      }, { waitUntil() {} });
+      const data = await resp.json();
+      assert.equal(resp.status, 200);
+      assert.equal(data.access_state, "fetch_failed");
+      assert.equal(data.blocks.length, 0, "adapter wrapper failure must never ingest or pay to scrape interstitial shell text");
+      assert.equal(firecrawlCalls, 0, "extraction must not restart a paid wrapper scrape after resolver deadline exhaustion");
+    } finally {
+      globalThis.fetch = originalFetch;
+      Date.now = originalNow;
+    }
+  });
+
   it("marks Apple News interstitial with no external URL as unresolved/fetch_failed and NEVER ingests interstitial text", async () => {
     const exclusiveUrl = "https://apple.news/AappleNewsExclusiveNoExternal";
     const exclusiveHtml = `<!doctype html><html><head>
