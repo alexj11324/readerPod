@@ -220,6 +220,22 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   });
 
 
+  it("includes the Issue 12 Matter regression sources in the Worker source directory", () => {
+    const slugs = new Set(CURATED_DISCOVER_SOURCES.map((source) => source.slug));
+    for (const slug of [
+      "wait-but-why",
+      "slate-star-codex",
+      "astral-codex-ten",
+      "after-babel",
+      "wired",
+      "lesswrong",
+      "rootsofprogress",
+      "the-substack-post",
+    ]) {
+      assert.ok(slugs.has(slug), `Missing Issue 12 regression source ${slug}`);
+    }
+  });
+
   it("registers every active free entrance and explicitly excludes paid/unverified discovery paths", () => {
     const registry = buildCompleteDiscoverSourceAccessRegistry(CURATED_DISCOVER_SOURCES);
     const bySlug = new Map(registry.map((entry) => [entry.slug, entry]));
