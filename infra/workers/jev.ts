@@ -121,6 +121,7 @@ export interface JevBudgetLedger {
   estimated_cost_usd: number;
   calls: number;
   updated_at: string;
+  write_ids: string[];
 }
 
 export type JevRouteMode = "cloudflare_ai_binding" | "direct" | "unconfigured";
@@ -239,6 +240,7 @@ function emptyJevBudgetLedger(month: string, now: Date): JevBudgetLedger {
     estimated_cost_usd: 0,
     calls: 0,
     updated_at: now.toISOString(),
+    write_ids: [],
   };
 }
 
@@ -255,6 +257,9 @@ function normalizeJevBudgetLedger(
       typeof parsed.estimated_cost_usd === "number" ? parsed.estimated_cost_usd : 0,
     calls: typeof parsed.calls === "number" ? parsed.calls : 0,
     updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : now.toISOString(),
+    write_ids: Array.isArray(parsed.write_ids)
+      ? parsed.write_ids.filter((id): id is string => typeof id === "string").slice(-5_000)
+      : [],
   };
 }
 
@@ -315,11 +320,16 @@ export async function recordJevUsageBatch(
 
   const month = currentBudgetMonth(now);
   const key = budgetLedgerKey(month);
+  const writeId = crypto.randomUUID();
   try {
     let lastStorageError: unknown = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         const { object, ledger } = await readJevBudgetLedgerObject(env.CONTENT_BUCKET, month, now);
+        // A lost acknowledgement can occur after R2 committed the prior conditional write.
+        // The stable per-call write id makes retrying this exact mutation idempotent, while
+        // independently identical batches still receive distinct ids and remain separate usage.
+        if (ledger.write_ids.includes(writeId)) return totalCost;
         const updated: JevBudgetLedger = {
           month: ledger.month,
           input_tokens: ledger.input_tokens + totalInput,
@@ -327,6 +337,7 @@ export async function recordJevUsageBatch(
           estimated_cost_usd: Number((ledger.estimated_cost_usd + totalCost).toFixed(8)),
           calls: ledger.calls + usages.length,
           updated_at: now.toISOString(),
+          write_ids: [...ledger.write_ids, writeId].slice(-5_000),
         };
         const result = await env.CONTENT_BUCKET.put(
           key,

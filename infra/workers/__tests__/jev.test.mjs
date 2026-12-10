@@ -37,7 +37,11 @@ function makeMemoryR2Bucket() {
   };
 }
 
-function makeCasMemoryR2Bucket({ failFirstWrite = false, throwFirstWrite = false } = {}) {
+function makeCasMemoryR2Bucket({
+  failFirstWrite = false,
+  throwFirstWrite = false,
+  commitThenThrowFirstWrite = false,
+} = {}) {
   const store = new Map();
   let version = 0;
   let writes = 0;
@@ -69,6 +73,7 @@ function makeCasMemoryR2Bucket({ failFirstWrite = false, throwFirstWrite = false
         body: typeof value === "string" ? value : String(value),
         etag: `etag-${version}`,
       });
+      if (commitThenThrowFirstWrite && writes === 1) throw new Error("simulated_lost_acknowledgement");
       return { key };
     },
   };
@@ -524,6 +529,35 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
     assert.equal(ledger.input_tokens, 100);
     assert.equal(ledger.calls, 1);
+  });
+
+  it("does not double-count usage when a committed ledger write acknowledgement is lost", async () => {
+    const bucket = makeCasMemoryR2Bucket({ commitThenThrowFirstWrite: true });
+    const now = new Date("2026-12-10T12:00:00Z");
+
+    await recordJevUsageBatch(
+      { CONTENT_BUCKET: bucket },
+      [{ input_tokens: 100, output_tokens: 0 }],
+      now
+    );
+
+    const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
+    assert.equal(ledger.input_tokens, 100, "the committed write must be recognized idempotently on retry");
+    assert.equal(ledger.calls, 1);
+    assert.equal(ledger.write_ids.length, 1);
+
+    await recordJevUsageBatch(
+      { CONTENT_BUCKET: bucket },
+      [{ input_tokens: 100, output_tokens: 0 }],
+      now
+    );
+    const afterIndependentBatch = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
+    assert.equal(
+      afterIndependentBatch.input_tokens,
+      200,
+      "an independently identical usage batch must still be recorded separately"
+    );
+    assert.equal(afterIndependentBatch.calls, 2);
   });
 
   it("degrades optional personalized reranking instead of failing the feed when the ledger is unreadable", async () => {
