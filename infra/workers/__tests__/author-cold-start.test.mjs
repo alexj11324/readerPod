@@ -1222,6 +1222,44 @@ describe("author cold-start selection", () => {
     assert.equal(duplicates.length, 1);
   });
 
+  it("does not admit an existing registry author whose only work is a podcast guest appearance", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    await saveColdStartRegistryRecord(bucket, {
+      articles: [{
+        title: "Shared Writer on creativity",
+        url: "https://podcasts.apple.com/us/podcast/shared-writer-on-creativity/id123",
+        published_at: "2026-12-01T00:00:00.000Z",
+        content_kind: "podcast",
+        audio_url: "https://audio.example/episode.mp3",
+      }],
+      article_count: 1,
+      enrichment_status: "completed",
+    });
+    const mock = sharedPublicationMockFetch([
+      { name: "One Publication", baseUrl: "https://one.substack.com" },
+    ]);
+    const manifest = await runColdStartAuthorSelection(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      {
+        maxSelections: 10,
+        substackMaxCategories: 1,
+        substackMaxPagesPerCategory: 1,
+        substackMinIntervalMs: 0,
+        includeMedium: false,
+        includeTraditionalSitemaps: false,
+        includeXWorkMind: false,
+        includeKagiSmallWeb: false,
+        fetchImpl: mock.fetch,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      }
+    );
+    const entry = manifest.entries.find((item) => item.author_name === "Shared Writer");
+    assert.notEqual(entry.state, "admitted_existing_registry");
+    assert.equal(manifest.admitted_existing_count, 0);
+    assert.equal(queue.sent.length, 1, "podcast-only evidence must trigger textual-work enrichment instead of admission");
+  });
+
   it("queues new evidence for an incomplete existing registry author instead of skipping it", async () => {
     const bucket = createMemoryR2();
     const queue = createMemoryQueue();

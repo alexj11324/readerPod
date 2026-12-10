@@ -6,6 +6,7 @@ import {
   lookupAuthorRegistry,
   type AuthorRegistryEnv,
 } from "./author-registry";
+import { countEditorialBibliographyWorks } from "./authors";
 import { parseCanonicalFeed, resolveFeedUrl } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
 import { validateSafePublicHttpUrl } from "./url-safety";
@@ -3018,7 +3019,7 @@ export async function runColdStartAuthorSelection(
       }
       seenRegistryAuthorIds.add(record.author_id);
       dedupedAuthorIds.add(record.author_id);
-      const hasValidWorks = (record.article_count || record.articles.length) > 0;
+      const hasValidWorks = countEditorialBibliographyWorks(record.articles) > 0;
       if (hasValidWorks && record.enrichment_status !== "failed") {
         effectiveSelections += 1;
         categoryCounts[candidate.primary_category] = (categoryCounts[candidate.primary_category] || 0) + 1;
