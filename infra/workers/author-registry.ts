@@ -1039,7 +1039,7 @@ function strongIdentityConflict(
 ): boolean {
   const a = strongIdentityValues(sameAsA);
   const b = strongIdentityValues(sameAsB);
-  return disjointNonEmptySets(a.wikidata, b.wikidata) || disjointNonEmptySets(a.x, b.x);
+  return disjointNonEmptySets(a.wikidata, b.wikidata);
 }
 
 function isStrongPersonalIdentityUrl(url: string): boolean {
@@ -1052,9 +1052,7 @@ function isStrongPersonalIdentityUrl(url: string): boolean {
     if ((host === "en.wikipedia.org" || host.endsWith(".wikipedia.org")) && path.startsWith("/wiki/")) return true;
     if (!segments.length) return true;
     if (segments[0].startsWith("@") && segments[0].length > 3) return true;
-    const profileMarkers = new Set(["author", "authors", "profile", "profiles", "user", "users", "people", "by", "writer", "writers"]);
-    const last = segments[segments.length - 1];
-    return segments.some((segment) => profileMarkers.has(segment.toLowerCase())) && last.length >= 3;
+    return false;
   } catch {
     return false;
   }
@@ -1749,14 +1747,16 @@ export async function disambiguateAuthorIdentityWithJev(
     };
   }
 
-  let overlappingSameAs: string | null = null;
+  let hasOverlappingSameAs = false;
+  let hasStrongOverlappingSameAs = false;
   for (const canonB of sameAsB) {
-    if (sameAsA.has(canonB)) {
-      overlappingSameAs = canonB;
-      break;
+    if (!sameAsA.has(canonB)) continue;
+    hasOverlappingSameAs = true;
+    if (isStrongPersonalIdentityUrl(canonB)) {
+      hasStrongOverlappingSameAs = true;
     }
   }
-  if (overlappingSameAs && isStrongPersonalIdentityUrl(overlappingSameAs)) {
+  if (hasOverlappingSameAs && (nameCompatibility === "equivalent" || hasStrongOverlappingSameAs)) {
     return {
       decision: "same_person",
       identityConflict: false,

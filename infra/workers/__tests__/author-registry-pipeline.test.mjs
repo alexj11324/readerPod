@@ -3225,13 +3225,79 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         displayName: "John Smith",
         domain: "editorial.example",
         bio: null,
-        sameAs: ["https://shared-publication.example/authors/john-smith"],
+        sameAs: ["https://www.johnsmith.example"],
       },
       {
         displayName: "John Q Smith",
         domain: "wikidata.org",
         bio: null,
+        sameAs: ["https://www.johnsmith.example"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("does not merge a name variant solely because both sides cite the same publisher profile", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "John Smith",
+        domain: "editorial.example",
+        bio: null,
         sameAs: ["https://shared-publication.example/authors/john-smith"],
+      },
+      {
+        displayName: "John Quincy Smith",
+        domain: "another-publication.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/john-smith"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.method, "unconfigured_fail_closed");
+  });
+
+  it("uses a strong identity overlap even when a weaker shared link appears first", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Ana Silva",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: [
+          "https://shared-publication.example/authors/ana-silva",
+          "https://x.com/ana_silva",
+        ],
+      },
+      {
+        displayName: "Ana da Silva",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: [
+          "https://shared-publication.example/authors/ana-silva",
+          "https://x.com/ana_silva",
+        ],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("does not treat alternate X accounts as a hard identity conflict when a personal homepage overlaps", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Sven Beckert",
+        domain: "aeon.co",
+        bio: null,
+        sameAs: ["https://x.com/Sven_Beckert", "https://www.svenbeckert.com/"],
+      },
+      {
+        displayName: "Sven Beckert",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://x.com/SvenBeckertAlt", "https://svenbeckert.com"],
       },
       {}
     );
