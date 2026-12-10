@@ -64,6 +64,7 @@ import {
 } from "./ai/folio-chat";
 import type { ModelMessage } from "ai";
 import { generateBlockTranslationsStructured, streamBlockTranslationsStructured } from "./ai/translation";
+import { normalizeAIGatewayModelId } from "./ai/provider";
 import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
@@ -719,6 +720,14 @@ export function checkEdgeRateLimit(
 
 const VERTEX_MODEL = "gemini-3.8-flash";
 
+function translationModelId(env: Pick<Env, "AI_GATEWAY_MODEL">): string {
+  return normalizeAIGatewayModelId(env.AI_GATEWAY_MODEL);
+}
+
+function canUseLegacyTranslationV1Cache(env: Pick<Env, "AI_GATEWAY_MODEL">): boolean {
+  return translationModelId(env) === normalizeAIGatewayModelId();
+}
+
 export function isTranslationQualityValid(
   sourceText: string,
   translatedText: string,
@@ -769,7 +778,7 @@ export async function computeTranslationCacheKeys(params: {
   const contentFormat: TranslationContentFormat =
     params.contentFormat === "markdown_v1" ? "markdown_v1" : "plain";
   const promptVersion = params.promptVersion || TRANSLATION_PROMPT_VERSION;
-  const model = params.model || VERTEX_MODEL;
+  const model = params.model || normalizeAIGatewayModelId();
   const normalizedText = normalizeCacheText(params.text);
   const titleNorm = normalizeCacheText(params.articleTitle || "");
   const contextNorm = normalizeCacheText((params.articleContext || "").slice(0, 2000));
@@ -828,8 +837,9 @@ async function lookupTranslationCacheWithFallback(params: {
   contentFormat: TranslationContentFormat;
   v2Key: string;
   v1Key: string;
+  allowV1Fallback: boolean;
 }): Promise<string | null> {
-  const { bucket, ctx, block, targetLang, contentFormat, v2Key, v1Key } = params;
+  const { bucket, ctx, block, targetLang, contentFormat, v2Key, v1Key, allowV1Fallback } = params;
 
   // 1. Primary v2 key lookup
   try {
@@ -848,7 +858,8 @@ async function lookupTranslationCacheWithFallback(params: {
     // Fall through cleanly on transient R2 read error
   }
 
-  // 2. Read-only v1 fallback (preserves existing historical entries with zero re-translation)
+  // 2. Read-only v1 fallback (only for the legacy Gemini model that historically wrote those entries)
+  if (!allowV1Fallback) return null;
   try {
     const cachedV1 = await bucket.get(v1Key);
     if (cachedV1) {
@@ -999,6 +1010,7 @@ export async function handleLiveBlockTranslationStream(
                 contentFormat,
                 articleTitle,
                 articleContext,
+                model: translationModelId(env),
               });
               blockWriteKeys.set(block.locator_id, keys.v2Key);
               const cachedText = await lookupTranslationCacheWithFallback({
@@ -1009,6 +1021,7 @@ export async function handleLiveBlockTranslationStream(
                 contentFormat,
                 v2Key: keys.v2Key,
                 v1Key: keys.v1Key,
+                allowV1Fallback: canUseLegacyTranslationV1Cache(env),
               });
               return { block, cachedText };
             })
@@ -1151,7 +1164,7 @@ export async function handleLiveBlockTranslationStream(
                   target_lang: targetLang,
                   content_format: contentFormat,
                   prompt_version: TRANSLATION_PROMPT_VERSION,
-                  provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+                  provider_model: translationModelId(env),
                   cached_at: cachedAt,
                 }),
                 { httpMetadata: { contentType: "application/json; charset=utf-8" } }
@@ -1218,7 +1231,7 @@ export async function handleLiveBlockTranslation(
     if (blocks.length === 0) {
       return Response.json({
         target_lang: targetLang,
-        provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+        provider_model: translationModelId(env),
         validated_count: 0,
         retried_count: 0,
         cache_hits: 0,
@@ -1242,6 +1255,7 @@ export async function handleLiveBlockTranslation(
             contentFormat,
             articleTitle,
             articleContext,
+            model: translationModelId(env),
           });
           blockWriteKeys.set(block.locator_id, keys.v2Key);
           const cachedText = await lookupTranslationCacheWithFallback({
@@ -1252,6 +1266,7 @@ export async function handleLiveBlockTranslation(
             contentFormat,
             v2Key: keys.v2Key,
             v1Key: keys.v1Key,
+            allowV1Fallback: canUseLegacyTranslationV1Cache(env),
           });
           return { block, cachedText };
         })
@@ -1356,7 +1371,7 @@ export async function handleLiveBlockTranslation(
               target_lang: targetLang,
               content_format: contentFormat,
               prompt_version: TRANSLATION_PROMPT_VERSION,
-              provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+              provider_model: translationModelId(env),
               cached_at: cachedAt,
             }),
             { httpMetadata: { contentType: "application/json; charset=utf-8" } }
@@ -1380,7 +1395,7 @@ export async function handleLiveBlockTranslation(
     return Response.json(
       {
         target_lang: targetLang,
-        provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+        provider_model: translationModelId(env),
         validated_count: orderedOutput.length,
         retried_count: retriedCount,
         cache_hits: cacheHits,
