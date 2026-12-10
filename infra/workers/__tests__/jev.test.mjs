@@ -398,6 +398,40 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     assert.equal(ledger.calls, 5);
   });
 
+
+  it("marks incomplete batch item answers as unassessed instead of persisting a partial audit", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const mockAiBinding = {
+      async run() {
+        const answers = {};
+        for (const [qName, ans] of Object.entries(makeEssayAnswers())) {
+          if (qName !== "timeliness_type") answers[`a0_${qName}`] = ans;
+        }
+        return {
+          model: "jev-1.14.0",
+          answers,
+          usage: { input_tokens: 1200, output_tokens: 0 },
+        };
+      },
+    };
+
+    const res = await classifyDiscoverArticleBatchWithJev(
+      { AI: mockAiBinding, CONTENT_BUCKET: bucket },
+      [{
+        title: "Incomplete Answer Essay",
+        summary: "A substantive essay summary with enough public metadata context.",
+        source_name: "Example Review",
+        source_domain: "example.org",
+      }],
+      { batchSize: 10 }
+    );
+
+    assert.equal(res.enrichedCount, 0);
+    assert.equal(res.decisions[0].ok, false);
+    assert.equal(res.decisions[0].triageAction, "unassessed");
+    assert.equal(res.decisions[0].errorDetail, "missing_item_answers_in_batch");
+  });
+
   it("rerankCandidatesWithJev packs shortlist into 1 request with atomic Nouls and rejects non-standalone threads", async () => {
     const bucket = makeMemoryR2Bucket();
     const calls = [];

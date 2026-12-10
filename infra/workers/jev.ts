@@ -1280,15 +1280,16 @@ export async function classifyDiscoverArticleBatchWithJev(
       for (let i = 0; i < chunk.slice.length; i += 1) {
         const key = `a${i}`;
         const itemAnswers: Record<string, JevAnswer> = {};
-        let foundAnyAnswer = false;
+        let foundAllAnswers = true;
         for (const qKey of ARTICLE_INTEL_QUESTION_KEYS) {
           const ans = rawAnswers[`${key}_${qKey}`];
           if (ans) {
             itemAnswers[qKey] = ans;
-            foundAnyAnswer = true;
+          } else {
+            foundAllAnswers = false;
           }
         }
-        if (!foundAnyAnswer) {
+        if (!foundAllAnswers) {
           decisions[chunk.startIdx + i] = makeUnassessed(
             outcome.httpStatus,
             "missing_item_answers_in_batch"
