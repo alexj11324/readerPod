@@ -2223,6 +2223,77 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     assert.equal(queue.sent[0].authorName, "Elena Vance");
   });
 
+  it("auto-heals production-shaped canonical duplicates, subscription utility links, and award-news mentions", async () => {
+    const bucket = createMemoryR2();
+    const authorId = "a0256bef-f4ad-581c-8711-0e58623c873a";
+    const nowIso = new Date().toISOString();
+    const poisonedRecord = {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "aeon.example",
+      display_name: "Sven Beckert",
+      normalized_name: "sven beckert",
+      is_personal_site: false,
+      avatar_source_url: "https://cdn.example/sven.jpg",
+      avatar_r2_key: null,
+      avatar_source: "html_avatar_img",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://aeon.example/users/sven-beckert",
+      rsshub_route: null,
+      bio: "Historian.",
+      same_as: ["https://x.com/Sven_Beckert"],
+      articles: [
+        {
+          title: "From Tuskegee to Togo: The Problem of Freedom in the Empire of Cotton",
+          url: "https://www.jstor.org/stable/3659276?seq=1",
+          content_kind: "article",
+        },
+        {
+          title: "From Tuskegee to Togo",
+          url: "http://www.jstor.org/stable/3659276",
+          content_kind: "article",
+        },
+        {
+          title: "to subscribe to The Good Fight",
+          url: "https://yaschamounk.substack.com/account/add-podcast?utm_source=all-podcasts",
+          content_kind: "podcast",
+        },
+        {
+          title: "Winner of the Bancroft Prize",
+          url: "https://history.fas.harvard.edu/news/beckerts-book-empire-cotton-named-bancroft-award",
+          content_kind: "article",
+        },
+      ],
+      article_count: 4,
+      source: "html_avatar_img",
+      enrichment_layer: "firecrawl",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+    await bucket.put(authorRegistryByIdKey(authorId), JSON.stringify(poisonedRecord));
+
+    const lookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+    assert.equal(lookup.hit, true);
+    assert.equal(lookup.didAutoHeal, true);
+    assert.equal(lookup.record?.article_count, 1);
+    assert.equal(lookup.record?.articles.length, 1);
+    assert.equal(lookup.record?.articles[0].url, "https://www.jstor.org/stable/3659276?seq=1");
+    assert.equal(
+      lookup.record?.articles.some((article) => article.url.includes("/account/add-podcast")),
+      false,
+      "podcast subscription utility routes must not survive registry healing as works"
+    );
+    assert.equal(
+      lookup.record?.articles.some((article) => article.url.includes("bancroft-award")),
+      false,
+      "institutional award/news mentions are not author-written bibliography works"
+    );
+  });
+
   it("static architecture guard: Author V2 pipeline modules contain ZERO Exa, ZERO Firecrawl Local, and ZERO hardcoded editorial domain lists", () => {
     const files = [
       "author-rsshub.ts",
