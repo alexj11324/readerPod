@@ -147,6 +147,7 @@ public final class ReaderPodAppStore {
         }
     }
     public var lastDismissedTarget: NotInterestedTarget? = nil
+    public var lastDismissedItemURL: String? = nil
 
     public var appearance = ReaderAppearanceSettings() {
         didSet {

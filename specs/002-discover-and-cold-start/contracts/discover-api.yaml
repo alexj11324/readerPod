@@ -44,6 +44,13 @@ paths:
             minimum: 4
             maximum: 20
             default: 10
+        - name: topics
+          in: query
+          required: false
+          description: Comma-separated explicit cold-start interest topics used only for this request
+          schema:
+            type: string
+            example: ai,science
       responses:
         '200':
           description: Populated Discover sections with truthful recommendation reasons
@@ -123,6 +130,13 @@ paths:
             minimum: 1
             maximum: 50
             default: 20
+        - name: topics
+          in: query
+          required: false
+          description: Comma-separated explicit cold-start interest topics used only for this request
+          schema:
+            type: string
+            example: ai,science
       responses:
         '200':
           description: Paginated cards for the requested section
@@ -136,6 +150,49 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
+
+  /discover/related:
+    get:
+      operationId: getDiscoverRelated
+      summary: Fetch long-term-catalog "More Like This" recommendations for a public anchor article
+      description: >
+        Returns related Zone A catalog cards using bounded SQL recall plus PostgreSQL/TIN BM25
+        lexical recall across the authoritative long-term catalog. Canonical URL anchors are the
+        stable client-facing form used by the Edge hybrid path; database UUID anchors remain
+        supported for internal callers.
+      security:
+        - clerkBearerAuth: []
+        - {}
+      parameters:
+        - name: article_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: url
+          in: query
+          required: false
+          description: Canonical/public article URL used to resolve the anchor by URL hash
+          schema:
+            type: string
+            format: uri
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 6
+      responses:
+        '200':
+          description: Related cards from the authoritative PostgreSQL catalog, or an empty result when the anchor is unknown
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverRelatedResponse'
 
   /discover/feedback:
     post:
@@ -258,6 +315,37 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /discover/signals:
+    post:
+      operationId: recordDiscoverUrlSignal
+      summary: Replicate an Edge Discover open/save/feedback interaction by canonical URL
+      description: >
+        Authenticated user interaction replication endpoint used by the Cloudflare Edge gateway.
+        The Edge serving layer stores low-latency interaction state in R2, while PostgreSQL remains
+        the authoritative long-term personalization store. The backend resolves item_url to the
+        canonical Zone A catalog item, records positive open/save/thumbs_up activity as deduplicated
+        engagement evidence, records thumbs_down/dismiss as immediate article suppression, and undo_not_interested as idempotent article restoration.
+        user_id in the payload is ignored; the authenticated Bearer/worker-forwarded identity is authoritative.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiscoverUrlSignalRequest'
+      responses:
+        '202':
+          description: Signal accepted or ignored idempotently when the canonical catalog item is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverUrlSignalResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /discover/events:
     post:
       operationId: recordDiscoverEngagementEvent
@@ -338,6 +426,12 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DiscoverSection'
+        dismissed_article_urls:
+          type: array
+          description: Canonical URLs hidden by the authenticated reader, used by hybrid Edge serving to suppress stale R2 browsing-section cards.
+          items:
+            type: string
+            format: uri
 
     DiscoverSection:
       type: object
@@ -356,6 +450,26 @@ components:
         has_more:
           type: boolean
         cards:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCard'
+
+
+    DiscoverRelatedResponse:
+      type: object
+      required: [cards, items]
+      properties:
+        anchor_article_id:
+          type: string
+          format: uuid
+          nullable: true
+        ranking_engine:
+          type: string
+        cards:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCard'
+        items:
           type: array
           items:
             $ref: '#/components/schemas/DiscoverCard'
@@ -466,6 +580,7 @@ components:
             - because_you_read
             - favorite_author
             - topic_match
+            - lexical_interest_match
             - timeless_classic
         label:
           type: string
@@ -477,6 +592,43 @@ components:
           format: uuid
           nullable: true
           description: Set when reason_type is because_you_read
+
+    DiscoverUrlSignalRequest:
+      type: object
+      required: [item_url, signal]
+      properties:
+        item_url:
+          type: string
+          format: uri
+        signal:
+          type: string
+          enum: [open, save, thumbs_up, thumbs_down, dismiss, undo_not_interested]
+        section:
+          type: string
+          nullable: true
+        topics:
+          type: array
+          nullable: true
+          items:
+            type: string
+        source_domain:
+          type: string
+          nullable: true
+        user_id:
+          type: string
+          nullable: true
+          description: Legacy Edge payload field; ignored in favor of the authenticated identity.
+        timestamp:
+          type: string
+          format: date-time
+          nullable: true
+
+    DiscoverUrlSignalResponse:
+      type: object
+      required: [accepted]
+      properties:
+        accepted:
+          type: boolean
 
     DiscoverFeedbackRequest:
       type: object

@@ -30,6 +30,11 @@ export interface DiscoverSourceAccessAudit {
 }
 
 const VALIDATED_2026_12_10 = new Set([
+  "aeon",
+  "psyche",
+  "quanta-magazine",
+  "works-in-progress",
+  "guardian-long-read",
   "nytimes-homepage",
   "bbc-news-top",
   "npr-top-news",
@@ -38,11 +43,35 @@ const VALIDATED_2026_12_10 = new Set([
   "medium-topic-technology",
   "medium-topic-science",
   "medium-topic-culture",
+  "simon-willison",
+  "stratechery",
+  "farnam-street",
+  "noema",
+  "mit-tech-review",
+  "paul-graham",
+  "asimov-press",
+  "astral-codex-ten",
+  "marginal-revolution",
+  "benedict-evans",
+  "pragmatic-engineer",
+  "interconnected",
+  "lilian-weng",
+  "julia-evans",
+  "martin-fowler",
+  "construction-physics",
+  "nautilus",
+  "asterisk",
+  "kagi-small-web",
+  "longreads",
+  "arts-and-letters-daily",
+  "techmeme",
   "mediagazer",
   "sunday-long-read",
+  "lobsters",
+  "hacker-news-top",
   "hacker-news-algolia-evergreen",
-  "longreads",
-  "techmeme",
+  "apple-podcasts-top-episodes",
+  "xworkmind-overseas",
 ]);
 
 function entranceTypeFor(source: DiscoverSourceDef): DiscoverSourceEntranceType {
@@ -72,7 +101,9 @@ export function buildDiscoverSourceAccessRegistry(
   sources: readonly DiscoverSourceDef[]
 ): DiscoverSourceAccessAudit[] {
   return sources.map((source) => {
-    const validated = VALIDATED_2026_12_10.has(source.slug);
+    const validated =
+      VALIDATED_2026_12_10.has(source.slug) ||
+      source.validationProvenance === "feedsbar_signal500_ccby40_live_validated_2026-12-10";
     return {
       slug: source.slug,
       entrance_url: source.feedUrl,
@@ -91,27 +122,24 @@ export function buildDiscoverSourceAccessRegistry(
       observed_request_cost_usd: 0,
       reuse_condition:
         "Free public RSS/API/curation entrance; store links and necessary metadata only, respect robots/terms/access boundaries, no paywall bypass or paid auto-fallback.",
-      status: validated ? "active_validated_free_public" : "active_legacy_unrevalidated",
-      last_verified_at: validated ? "2026-12-10" : null,
-      failure_reason: validated ? null : "pre-existing active source; requires scheduled revalidation evidence",
+      status:
+        source.isActive === false
+          ? "candidate_unverified"
+          : validated
+            ? "active_validated_free_public"
+            : "active_legacy_unrevalidated",
+      last_verified_at: validated && source.isActive !== false ? "2026-12-10" : null,
+      failure_reason:
+        source.isActive === false
+          ? "live entrance failed machine-readable sustainability validation; inactive pending replacement"
+          : validated
+            ? null
+            : "pre-existing active source; requires scheduled revalidation evidence",
     };
   });
 }
 
 export const EXCLUDED_OR_UNVERIFIED_DISCOVER_ENTRANCES: readonly DiscoverSourceAccessAudit[] = [
-  {
-    slug: "the-browser-sample",
-    entrance_url: "https://thebrowser.com/sample/",
-    entrance_type: "human_curation",
-    original_publisher_model: "aggregator_links_to_originals",
-    date_window: "evergreen_archive",
-    public_fields: ["sample_article_links"],
-    observed_request_cost_usd: 0,
-    reuse_condition: "Public sample may be used only as a one-time parser fixture; paid daily edition/history are excluded.",
-    status: "excluded_paid_or_membership",
-    last_verified_at: "2026-12-09",
-    failure_reason: "No continuously free article-level public entrance verified.",
-  },
   {
     slug: "the-electric-typewriter",
     entrance_url: "https://tetw.org/",

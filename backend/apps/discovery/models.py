@@ -2,6 +2,7 @@ import uuid
 from typing import ClassVar
 
 from django.db import models
+from django.db.models.functions import Now
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
@@ -378,7 +379,9 @@ class UserDiscoveryFeedback(models.Model):
     target_type = models.CharField(max_length=16, choices=TargetType.choices)
     target_value = models.CharField(max_length=255)
     feedback_kind = models.CharField(max_length=24, default="not_interested")
+    event_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True, db_default=Now())
 
     class Meta:
         app_label = "discovery"

@@ -165,6 +165,39 @@ def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog
     )
 
 
+def test_catalog_sync_stale_replay_does_not_overwrite_newer_enriched_metadata(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/stale-replay-test"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    sparse = _payload(url)
+    sparse["items"][0]["title"] = "Sparse feed title"
+    sparse["items"][0]["author_name"] = ""
+    sparse["items"][0]["metadata_enrichment_state"] = "queued"
+    sparse["items"][0]["metadata_enriched_at"] = "2026-12-10T01:10:00Z"
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=sparse)
+    assert first.status_code == 200, first.content
+
+    enriched = _payload(url, cover="https://images.example.com/enriched-cover.jpg")
+    enriched["items"][0]["title"] = "Recovered original article title"
+    enriched["items"][0]["author_name"] = "Real Byline"
+    enriched["items"][0]["metadata_enrichment_state"] = "succeeded"
+    enriched["items"][0]["metadata_enriched_at"] = "2026-12-10T01:20:00Z"
+    second = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=enriched)
+    assert second.status_code == 200, second.content
+
+    stale = sparse
+    stale["sync_key"] = "full:2026-12-10"
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=stale)
+    assert replay.status_code == 200, replay.content
+
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.title == "Recovered original article title"
+    assert item.cover_image_url == "https://images.example.com/enriched-cover.jpg"
+    assert item.authors == [{"name": "Real Byline", "slug": "real-byline"}]
+    assert item.ranking_features["edge_metadata_enriched_at"] == "2026-12-10T01:20:00+00:00"
+    assert item.ranking_features["edge_stale_metadata_replay_skipped"] is True
+
+
 def test_library_article_summary_schema_accepts_metadata_only_state():
     from uuid import uuid4
 

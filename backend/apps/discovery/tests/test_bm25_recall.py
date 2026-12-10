@@ -1,0 +1,633 @@
+from datetime import timedelta
+
+import pytest
+from django.utils import timezone
+from ninja import NinjaAPI
+from ninja.testing import TestClient
+
+import apps.discovery.service as service_module
+from apps.accounts.auth import ClerkBearerAuth
+from apps.discovery.api import router as discovery_router
+from apps.discovery.models import CatalogItem, UserDiscoveryFeedback, UserPreference, UserSignal
+from apps.discovery.service import (
+    BM25RecallHit,
+    _bm25_candidate_recall,
+    _build_tinql_query,
+    _ordered_lexical_query_terms,
+    build_discover_feed,
+    get_dismissed_article_urls,
+    get_related_catalog_items,
+    record_discover_url_signal,
+)
+from apps.extraction.security import canonicalize_url
+from apps.library.models import CanonicalArticle, UserProfile
+
+
+def _make_item(
+    *,
+    slug: str,
+    title: str,
+    domain: str,
+    topics: list[str],
+    published_at,
+    summary: str = "A substantive long-form analysis.",
+    quality_score: float = 0.8,
+) -> CatalogItem:
+    url = f"https://{domain}/{slug}"
+    url_hash = f"h_{slug}_{domain}"[:64]
+    article = CanonicalArticle.objects.create(
+        url_hash=url_hash,
+        canonical_url=url,
+        source_domain=domain,
+        title=title,
+        authors=["Test Author"],
+        published_at=published_at,
+        detected_language="en",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+        word_count=1600,
+    )
+    return CatalogItem.objects.create(
+        article=article,
+        url_hash=url_hash,
+        canonical_url=url,
+        title=title,
+        summary=summary,
+        authors=[{"name": "Test Author", "slug": "test-author"}],
+        source_name=domain,
+        source_domain=domain,
+        detected_language="en",
+        topics=topics,
+        reading_time_minutes=8,
+        published_at=published_at,
+        quality_score=quality_score,
+    )
+
+
+def _align_item_url_hash(item: CatalogItem) -> CatalogItem:
+    canonical_url, url_hash = canonicalize_url(item.canonical_url)
+    item.article.canonical_url = canonical_url
+    item.article.url_hash = url_hash
+    item.article.save(update_fields=["canonical_url", "url_hash"])
+    item.canonical_url = canonical_url
+    item.url_hash = url_hash
+    item.save(update_fields=["canonical_url", "url_hash"])
+    return item
+
+
+@pytest.mark.django_db
+def test_edge_url_open_signal_is_recorded_for_metadata_only_catalog_item() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user", email="signal@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="metadata-only-classic",
+            title="Metadata Only Classic",
+            domain="signals.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+    item.article.access_state = CanonicalArticle.AccessState.METADATA_ONLY
+    item.article.save(update_fields=["access_state"])
+
+    accepted = record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="open",
+        now=now,
+    )
+
+    assert accepted is True
+    signal = UserSignal.objects.get(user=user, catalog_item=item)
+    assert signal.event_type == UserSignal.EventType.VALID_READ
+
+
+@pytest.mark.django_db
+def test_edge_url_negative_signal_suppresses_resolved_catalog_item() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user_negative", email="negative@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="negative-classic",
+            title="Negative Classic",
+            domain="negative.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    accepted = record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        now=now,
+    )
+
+    assert accepted is True
+    feedback = UserDiscoveryFeedback.objects.get(user=user)
+    assert feedback.target_type == UserDiscoveryFeedback.TargetType.ARTICLE
+    assert feedback.target_value == str(item.id)
+
+
+@pytest.mark.django_db
+def test_dismissed_article_urls_resolve_catalog_and_article_uuid_targets() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="dismissed_urls_user", email="dismissed-urls@example.com")
+    item = _make_item(
+        slug="hidden-classic",
+        title="Hidden Classic",
+        domain="hidden.example.org",
+        topics=["ai"],
+        published_at=now - timedelta(days=400),
+    )
+    UserDiscoveryFeedback.objects.create(
+        user=user,
+        target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+        target_value=str(item.id),
+        feedback_kind="not_interested",
+    )
+
+    assert get_dismissed_article_urls(user) == [item.canonical_url]
+
+
+@pytest.mark.django_db
+def test_edge_url_undo_signal_restores_suppressed_catalog_item() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user_undo", email="undo@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="undo-classic",
+            title="Undo Classic",
+            domain="undo.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    assert record_discover_url_signal(user=user, item_url=item.canonical_url, signal="dismiss", now=now)
+    assert UserDiscoveryFeedback.objects.filter(user=user, feedback_kind="not_interested").exists()
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="undo_not_interested",
+        now=now + timedelta(seconds=1),
+    )
+    feedback = UserDiscoveryFeedback.objects.get(user=user)
+    assert feedback.feedback_kind == "undo_not_interested"
+
+
+@pytest.mark.django_db
+def test_edge_url_stale_dismiss_retry_does_not_overwrite_newer_undo() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user_order", email="ordering@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="ordered-classic",
+            title="Ordered Classic",
+            domain="ordered.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    dismiss_at = now
+    undo_at = now + timedelta(seconds=5)
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        occurred_at=dismiss_at,
+    )
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="undo_not_interested",
+        occurred_at=undo_at,
+    )
+
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        occurred_at=dismiss_at,
+    )
+    feedback = UserDiscoveryFeedback.objects.get(user=user)
+    assert feedback.feedback_kind == "undo_not_interested"
+    assert feedback.event_at == undo_at
+
+    redismiss_at = now + timedelta(seconds=10)
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        occurred_at=redismiss_at,
+    )
+    feedback.refresh_from_db()
+    assert feedback.feedback_kind == "not_interested"
+    assert feedback.event_at == redismiss_at
+
+
+@pytest.mark.django_db
+def test_edge_url_same_second_dismiss_retry_does_not_overwrite_undo() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user_tie", email="tie@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="tie-classic",
+            title="Tie Classic",
+            domain="tie.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="undo_not_interested",
+        occurred_at=now,
+    )
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        occurred_at=now,
+    )
+    feedback = UserDiscoveryFeedback.objects.get(user=user)
+    assert feedback.feedback_kind == "undo_not_interested"
+
+
+@pytest.mark.django_db
+def test_url_signal_endpoint_accepts_authenticated_edge_replication(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="endpoint_signal_user", email="endpoint@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="endpoint-classic",
+            title="Endpoint Classic",
+            domain="endpoint.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    monkeypatch.setattr(
+        ClerkBearerAuth,
+        "authenticate",
+        lambda self, request, token: user if token == "tok-endpoint" else None,
+    )
+    test_api = NinjaAPI(auth=ClerkBearerAuth(), urls_namespace="test_bm25_url_signal_api")
+    test_api.add_router("/discover", discovery_router)
+    client = TestClient(test_api)
+
+    response = client.post(
+        "/discover/signals",
+        json={"item_url": item.canonical_url, "signal": "open", "section": "for_you"},
+        headers={"Authorization": "Bearer tok-endpoint"},
+    )
+
+    assert response.status_code == 202
+    assert response.json()["accepted"] is True
+    assert UserSignal.objects.filter(user=user, catalog_item=item).exists()
+
+
+def test_tinql_query_terms_are_bounded_deduped_and_operator_safe() -> None:
+    terms = _ordered_lexical_query_terms(
+        [
+            "artificial-intelligence AND OR NOT",
+            "software engineering",
+            "software engineering",
+            "ai",
+        ],
+        max_terms=6,
+    )
+
+    assert terms == ["artificial", "intelligence", "software", "engineering", "ai"]
+    assert all(term.islower() for term in terms)
+    assert all(" " not in term and '"' not in term for term in terms)
+    assert _build_tinql_query(terms[:3]) == "AT LEAST 2 OF [artificial^1.0 intelligence^1.0 software^1.0]"
+    assert _build_tinql_query(terms[:2]) == "artificial^1.0 OR intelligence^1.0"
+
+
+def test_tin_index_readiness_requires_valid_and_ready_rows() -> None:
+    rows = [
+        ("discovery_catalog_title_tin", True, True),
+        ("discovery_catalog_summary_tin", True, True),
+    ]
+    assert service_module._tin_index_rows_ready(rows)
+    assert not service_module._tin_index_rows_ready(rows[:-1])
+    assert not service_module._tin_index_rows_ready(
+        [rows[0], ("discovery_catalog_summary_tin", False, True)]
+    )
+
+
+@pytest.mark.django_db
+def test_bm25_recall_degrades_cleanly_without_tin_index() -> None:
+    hits = _bm25_candidate_recall(
+        base_qs=service_module._active_discover_base_qs(),
+        query_texts=["durable systems"],
+        exclude_ids=set(),
+        suppression=service_module._SuppressionFilter(set(), set(), set(), set()),
+        limit=20,
+    )
+
+    assert hits == []
+
+
+@pytest.mark.django_db
+def test_bm25_channel_recalls_evergreen_catalog_item_beyond_recent_sql_window(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="bm25_user", email="bm25@example.com")
+    UserPreference.objects.create(
+        user=user,
+        personalization_enabled=True,
+        preferred_topics=["durable-systems"],
+    )
+    evergreen = _make_item(
+        slug="evergreen-systems-classic",
+        title="Durable Systems Classic",
+        domain="classic.example.org",
+        topics=["history"],
+        published_at=now - timedelta(days=1500),
+        summary="A durable systems evergreen essay with lasting relevance.",
+    )
+    for idx in range(160):
+        _make_item(
+            slug=f"recent-{idx}",
+            title=f"Recent Product News {idx}",
+            domain=f"recent{idx % 8}.example.org",
+            topics=["product-news"],
+            published_at=now - timedelta(hours=idx),
+            quality_score=0.7,
+        )
+
+    real_recall = service_module._bm25_candidate_recall
+
+    def fake_bm25_recall(**kwargs):
+        if "durable-systems" not in kwargs["query_texts"]:
+            return []
+        return [BM25RecallHit(item=evergreen, relative_score=0.91, evidence="bm25_title_summary")]
+
+    monkeypatch.setattr(service_module, "_bm25_candidate_recall", fake_bm25_recall)
+    try:
+        feed = build_discover_feed(user=user, limit_per_section=10, now=now)
+    finally:
+        monkeypatch.setattr(service_module, "_bm25_candidate_recall", real_recall)
+
+    sections = {section["section_key"]: section for section in feed["sections"]}
+    cards = sections["for_you"]["cards"]
+    evergreen_cards = [card for card in cards if card["catalog_item_id"] == evergreen.id]
+    assert evergreen_cards, (
+        "BM25-only evergreen candidate must enter For You beyond the recent SQL window"
+    )
+    assert evergreen_cards[0]["reason"]["reason_type"] == "lexical_interest_match"
+
+
+@pytest.mark.django_db
+def test_explicit_query_topics_seed_cold_start_for_you_without_persisted_preferences(monkeypatch) -> None:
+    now = timezone.now()
+    evergreen = _make_item(
+        slug="anonymous-evergreen-systems",
+        title="Durable Systems Classic",
+        domain="anonclassic.example.org",
+        topics=["history"],
+        published_at=now - timedelta(days=1500),
+        summary="A durable systems evergreen essay with lasting relevance.",
+    )
+
+    def fake_bm25_recall(**kwargs):
+        if "durable-systems" not in kwargs["query_texts"]:
+            return []
+        return [BM25RecallHit(item=evergreen, relative_score=0.91, evidence="bm25_title_summary")]
+
+    monkeypatch.setattr(service_module, "_bm25_candidate_recall", fake_bm25_recall)
+    feed = build_discover_feed(
+        user=None,
+        limit_per_section=10,
+        now=now,
+        query_topics=["durable-systems"],
+    )
+
+    assert feed["personalization_state"] == "personalized"
+    sections = {section["section_key"]: section for section in feed["sections"]}
+    cards = sections["for_you"]["cards"]
+    assert any(card["catalog_item_id"] == evergreen.id for card in cards)
+
+
+@pytest.mark.django_db
+def test_bm25_channel_recalls_historical_related_item_for_because_you_read(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="bm25_related_user", email="bm25r@example.com")
+    pref = UserPreference.objects.create(
+        user=user, personalization_enabled=True, preferred_topics=[]
+    )
+    assert pref.personalization_enabled
+    anchor = _make_item(
+        slug="anchor-chip-act",
+        title="CHIP Act Supply Chain Deep Dive",
+        domain="anchor.example.org",
+        topics=["policy"],
+        published_at=now - timedelta(hours=2),
+    )
+    historical = _make_item(
+        slug="historic-semiconductor-capex",
+        title="Semiconductor Capital Cycles Revisited",
+        domain="classic2.example.org",
+        topics=["history"],
+        published_at=now - timedelta(days=1200),
+        summary="A historical semiconductor supply-chain essay.",
+    )
+    for idx in range(160):
+        _make_item(
+            slug=f"unrelated-recent-{idx}",
+            title=f"Unrelated Product News {idx}",
+            domain=f"noise{idx % 8}.example.org",
+            topics=["product-news"],
+            published_at=now - timedelta(hours=idx + 3),
+            quality_score=0.7,
+        )
+    service_module.record_engagement_event(
+        user=user,
+        catalog_item_id=anchor.id,
+        event_type=service_module.UserSignal.EventType.VALID_READ,
+        dwell_seconds=90,
+    )
+
+    def fake_bm25_recall(**kwargs):
+        assert historical.id not in kwargs["exclude_ids"]
+        if anchor.title not in kwargs["query_texts"]:
+            return []
+        return [BM25RecallHit(item=historical, relative_score=0.86, evidence="bm25_title_summary")]
+
+    monkeypatch.setattr(service_module, "_bm25_candidate_recall", fake_bm25_recall)
+    feed = build_discover_feed(user=user, limit_per_section=10, now=now)
+
+    sections = {section["section_key"]: section for section in feed["sections"]}
+    cards = sections["because_you_read"]["cards"]
+    related_cards = [card for card in cards if card["catalog_item_id"] == historical.id]
+    assert related_cards, (
+        "BM25-only historical candidate must enter Because You Read beyond the recent SQL window"
+    )
+    assert related_cards[0]["reason"]["anchor_article_id"] == anchor.article_id
+
+@pytest.mark.django_db
+def test_related_endpoint_recall_uses_canonical_url_anchor_and_bm25_history(monkeypatch) -> None:
+    now = timezone.now()
+    anchor = _align_item_url_hash(
+        _make_item(
+            slug="related-anchor-chip-act",
+            title="CHIP Act Supply Chain Deep Dive",
+            domain="related-anchor.example.org",
+            topics=["policy"],
+            published_at=now - timedelta(hours=2),
+        )
+    )
+    historical = _make_item(
+        slug="related-historical-semiconductor-cycles",
+        title="Semiconductor Capital Cycles Revisited",
+        domain="related-classic.example.org",
+        topics=["history"],
+        published_at=now - timedelta(days=1200),
+        summary="A historical semiconductor supply-chain essay.",
+    )
+    for idx in range(160):
+        noise = _make_item(
+            slug=f"related-noise-{idx}",
+            title=f"Related Noise Product News {idx}",
+            domain=f"relatednoise{idx % 8}.example.org",
+            topics=["product-news"],
+            published_at=now - timedelta(hours=idx + 3),
+            summary=f"Product launch noise {idx}.",
+        )
+        noise.authors = [{"name": f"Noise Author {idx}", "slug": f"noise-author-{idx}"}]
+        noise.save(update_fields=["authors"])
+
+    def fake_bm25_recall(**kwargs):
+        assert anchor.title in kwargs["query_texts"]
+        return [BM25RecallHit(item=historical, relative_score=0.86, evidence="bm25_title_summary")]
+
+    monkeypatch.setattr(service_module, "_bm25_candidate_recall", fake_bm25_recall)
+    cards = get_related_catalog_items(anchor_url=anchor.canonical_url, limit=6, now=now)
+
+    assert any(card["catalog_item_id"] == historical.id for card in cards), (
+        "More Like This must use PostgreSQL BM25 recall across the long-term catalog, not only recent R2 items"
+    )
+
+
+@pytest.mark.django_db
+def test_favorite_authors_integrates_structured_long_term_json_recall(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="author_recall_user", email="author-recall@example.com")
+    UserPreference.objects.create(user=user, personalization_enabled=True, preferred_topics=[])
+    read_item = _make_item(
+        slug="read-author-piece",
+        title="Already Read Piece",
+        domain="read-author.example.org",
+        topics=["history"],
+        published_at=now - timedelta(days=2),
+    )
+    historical = _make_item(
+        slug="old-author-evergreen",
+        title="Obscure Historical Title",
+        domain="old-author.example.org",
+        topics=["archival"],
+        published_at=now - timedelta(days=1400),
+        summary="An evergreen archive piece with no recent-SQL visibility.",
+    )
+    UserSignal.objects.create(
+        user=user,
+        catalog_item=read_item,
+        event_type=UserSignal.EventType.VALID_READ,
+        created_at=now - timedelta(days=1),
+    )
+
+    def fake_json_recall(**kwargs):
+        if kwargs.get("author_slugs"):
+            assert "test-author" in kwargs["author_slugs"]
+            return [historical]
+        return []
+
+    monkeypatch.setattr(service_module, "_json_metadata_candidate_recall", fake_json_recall)
+    feed = build_discover_feed(user=user, limit_per_section=10, now=now)
+
+    sections = {section["section_key"]: section for section in feed["sections"]}
+    cards = sections["favorite_authors"]["cards"]
+    assert any(card["catalog_item_id"] == historical.id for card in cards), (
+        "Favorite Authors must use bounded long-term author recall rather than only the recent SQL window"
+    )
+
+
+@pytest.mark.django_db
+def test_for_you_structured_recall_prioritizes_strongest_interest_keys(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="interest_weight_user", email="interest-weight@example.com")
+    preferred = [f"topic-{idx}" for idx in range(12)]
+    UserPreference.objects.create(user=user, personalization_enabled=True, preferred_topics=preferred)
+    read_item = _make_item(
+        slug="strongest-interest-anchor",
+        title="Strongest Interest Anchor",
+        domain="strongest.example.org",
+        topics=["strongest-interest"],
+        published_at=now - timedelta(hours=4),
+    )
+    UserSignal.objects.create(
+        user=user,
+        catalog_item=read_item,
+        event_type=UserSignal.EventType.COMPLETION,
+        created_at=now - timedelta(hours=1),
+    )
+    captured: dict[str, list[str]] = {}
+
+    def fake_json_recall(**kwargs):
+        if kwargs.get("topic_slugs"):
+            captured["topic_slugs"] = list(kwargs["topic_slugs"])
+        if kwargs.get("author_slugs"):
+            captured["author_slugs"] = list(kwargs["author_slugs"])
+        return []
+
+    monkeypatch.setattr(service_module, "_json_metadata_candidate_recall", fake_json_recall)
+    build_discover_feed(user=user, limit_per_section=10, now=now)
+
+    assert captured["topic_slugs"][0] == "strongest-interest", (
+        "the highest-weighted interest must not be truncated away when more than twelve interests exist"
+    )
+
+
+@pytest.mark.django_db
+def test_sql_bounded_recall_uses_discovery_recency_for_undated_items() -> None:
+    now = timezone.now()
+    undated_new = _make_item(
+        slug="undated-newly-discovered",
+        title="Undated Newly Discovered Essay",
+        domain="undated.example.org",
+        topics=["ai"],
+        published_at=None,
+    )
+    undated_new.discovered_at = now - timedelta(hours=1)
+    undated_new.save(update_fields=["discovered_at"])
+    dated_newer = _make_item(
+        slug="dated-newer",
+        title="Dated Newer Essay",
+        domain="datednew.example.org",
+        topics=["ai"],
+        published_at=now - timedelta(hours=2),
+    )
+    _make_item(
+        slug="dated-older",
+        title="Dated Older Essay",
+        domain="datedold.example.org",
+        topics=["ai"],
+        published_at=now - timedelta(hours=3),
+    )
+
+    rows = service_module._sql_bounded_candidate_recall(
+        base_qs=service_module._active_discover_base_qs(),
+        exclude_ids=set(),
+        suppression=service_module._SuppressionFilter(set(), set(), set(), set()),
+        limit=2,
+    )
+
+    assert [item.id for item in rows] == [undated_new.id, dated_newer.id], (
+        "undated articles must compete by discovery recency instead of being dropped after all dated rows"
+    )

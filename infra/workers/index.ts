@@ -57,6 +57,8 @@ import {
   handleDiscoverRelated,
   handleDiscoverSectionPage,
   handleDiscoverSignals,
+  mergeBackendPersonalizedDiscoverFeed,
+  normalizeBackendDiscoverSectionPayload,
   CURATED_DISCOVER_SOURCES,
   isDailyDiscoverRunDue,
   refreshDiscoverCatalog,
@@ -71,8 +73,11 @@ import {
   type DiscoverMetadataEnrichQueueMessage,
 } from "./discover-metadata";
 import {
+  enqueueDiscoverUserSignal,
   handleDiscoverCatalogPgSyncQueue,
+  handleDiscoverUserSignalQueue,
   type DiscoverCatalogPgSyncQueueMessage,
+  type DiscoverUserSignalQueueMessage,
 } from "./discover-catalog-sync";
 import type { AiBindingLike } from "./jev";
 import {
@@ -112,6 +117,7 @@ export interface Env
     | PublisherBrandEnrichQueueMessage
     | DiscoverMetadataEnrichQueueMessage
     | DiscoverCatalogPgSyncQueueMessage
+    | DiscoverUserSignalQueueMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RSSHUB_CONTAINER?: DurableObjectNamespace<RssHubContainer>;
@@ -378,6 +384,56 @@ export function buildContainerForwardRequest(
     init.duplex = "half";
   }
   return new Request(targetUrl.toString(), init);
+}
+
+async function resolveDiscoverSignalUserId(
+  request: Request,
+  env: Env,
+  verifiedApiUserId?: string
+): Promise<string | undefined> {
+  if (verifiedApiUserId) return verifiedApiUserId;
+  const authHeader = (request.headers.get("Authorization") || "").trim();
+  const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
+  if (!match) return undefined;
+  const token = match[1].trim();
+  if (isPersonalApiTokenValue(token)) return undefined;
+  const verified = await verifyClerkJWT(token, env);
+  return verified.ok && verified.sub ? verified.sub : undefined;
+}
+
+
+async function discoverRequestWithVerifiedUser(request: Request, verifiedUserId?: string): Promise<Request> {
+  const targetUrl = new URL(request.url);
+  if (request.method === "GET" || request.method === "HEAD") {
+    if (verifiedUserId) {
+      targetUrl.searchParams.set("user_id", verifiedUserId);
+    } else {
+      targetUrl.searchParams.delete("user_id");
+    }
+    return new Request(targetUrl.toString(), request);
+  }
+
+  const bodyText = await request.text();
+  let nextBody = bodyText;
+  try {
+    const parsed = JSON.parse(bodyText) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const mutable = parsed as Record<string, unknown>;
+      if (verifiedUserId) {
+        mutable.user_id = verifiedUserId;
+      } else {
+        delete mutable.user_id;
+      }
+      nextBody = JSON.stringify(mutable);
+    }
+  } catch {
+    // Malformed JSON remains malformed for the route's normal validation path.
+  }
+  return new Request(targetUrl.toString(), {
+    method: request.method,
+    headers: request.headers,
+    body: nextBody,
+  });
 }
 
 const PREEXTRACTED_ALLOWED_BLOCK_TYPES = new Set([
@@ -3859,18 +3915,168 @@ export default {
     if (request.method === "POST" && url.pathname === "/v1/discovery/search") {
       return handleDiscoverySearch(request, env);
     }
-    if (request.method === "GET" && url.pathname === "/v1/discover/feed") {
-      return handleDiscoverFeed(request, env, ctx);
-    }
-    if (request.method === "GET" && url.pathname.startsWith("/v1/discover/sections/")) {
-      const slug = decodeURIComponent(url.pathname.slice("/v1/discover/sections/".length)).replace(/\/+$/, "");
-      return handleDiscoverSectionPage(request, slug, env, ctx);
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/v1/discover/feed" || url.pathname.startsWith("/v1/discover/sections/"))
+    ) {
+      const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
+      const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
+      const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
+        ? decodeURIComponent(url.pathname.slice("/v1/discover/sections/".length)).replace(/\/+$/, "")
+        : "";
+      const backendOwnsSection = sectionSlug === "for_you" || sectionSlug === "because_you_read";
+      const canUseBackend =
+        hasUserCredential &&
+        Boolean(env.DJANGO_BACKEND || containerFetchOverride) &&
+        (url.pathname === "/v1/discover/feed" || backendOwnsSection);
+      const backendPromise = canUseBackend
+        ? fetchDjangoContainer(
+            env,
+            buildContainerForwardRequest(effectiveRequest, {
+              verifiedApiUserId,
+              workerSecret: getConfiguredWorkerSecret(env),
+            })
+          ).catch(() => null)
+        : null;
+
+      if (url.pathname === "/v1/discover/feed") {
+        const edgeResp = await handleDiscoverFeed(effectiveRequest, env, ctx);
+        const backendResp = backendPromise ? await backendPromise : null;
+        if (backendResp?.status === 200) {
+          try {
+            const [edgePayload, backendPayload] = await Promise.all([
+              edgeResp.clone().json() as Promise<Record<string, unknown>>,
+              backendResp.json() as Promise<Record<string, unknown>>,
+            ]);
+            const merged = mergeBackendPersonalizedDiscoverFeed(edgePayload, backendPayload);
+            return Response.json(merged, {
+              status: 200,
+              headers: {
+                "Cache-Control": "private, max-age=60",
+                Vary: "Authorization",
+                "X-Discover-Cache": edgeResp.headers.get("X-Discover-Cache") || "hybrid",
+                "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
+              },
+            });
+          } catch {
+            // Fall through to the complete Edge feed if either payload is malformed.
+          }
+        }
+        return edgeResp;
+      }
+
+      const slug = sectionSlug;
+      if (backendOwnsSection && backendPromise) {
+        const backendResp = await backendPromise;
+        if (backendResp?.status === 200) {
+          try {
+            const payload = normalizeBackendDiscoverSectionPayload(
+              (await backendResp.json()) as Record<string, unknown>
+            );
+            const cards = Array.isArray(payload.cards) ? payload.cards : [];
+            if (cards.length > 0) {
+              return Response.json(payload, {
+                status: 200,
+                headers: {
+                  "Cache-Control": backendResp.headers.get("Cache-Control") || "private, max-age=60",
+                  "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
+                },
+              });
+            }
+          } catch {
+            // Fall through to the bounded R2 snapshot when the Django payload is malformed.
+          }
+        }
+      }
+      return handleDiscoverSectionPage(effectiveRequest, slug, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
-      return handleDiscoverSignals(request, env, ctx);
+      const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const effectiveRequest = await discoverRequestWithVerifiedUser(request, signalUserId);
+      const replicationRequest = effectiveRequest.clone();
+      let replicationPayload: Record<string, unknown> | null = null;
+      try {
+        const parsed = await replicationRequest.clone().json();
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          replicationPayload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        replicationPayload = null;
+      }
+      const edgeResp = await handleDiscoverSignals(effectiveRequest, env, ctx);
+      const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
+      if (edgeResp.status < 300 && hasUserCredential && (env.DJANGO_BACKEND || containerFetchOverride)) {
+        const itemUrl = typeof replicationPayload?.item_url === "string" ? replicationPayload.item_url.trim() : "";
+        const signal = typeof replicationPayload?.signal === "string" ? replicationPayload.signal.trim() : "";
+        const validSignals = new Set(["open", "save", "thumbs_up", "thumbs_down", "dismiss", "undo_not_interested"]);
+        const queued =
+          signalUserId && itemUrl && validSignals.has(signal)
+            ? await enqueueDiscoverUserSignal(env, {
+                api_user_id: signalUserId,
+                item_url: itemUrl,
+                signal: signal as "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss" | "undo_not_interested",
+                timestamp:
+                  typeof replicationPayload?.timestamp === "string" ? replicationPayload.timestamp : undefined,
+                section: typeof replicationPayload?.section === "string" ? replicationPayload.section : undefined,
+                topics: Array.isArray(replicationPayload?.topics)
+                  ? replicationPayload.topics.filter((topic): topic is string => typeof topic === "string")
+                  : undefined,
+                source_domain:
+                  typeof replicationPayload?.source_domain === "string" ? replicationPayload.source_domain : undefined,
+              })
+            : false;
+        if (!queued) {
+          const replication = fetchDjangoContainer(
+            env,
+            buildContainerForwardRequest(replicationRequest, {
+              verifiedApiUserId: signalUserId,
+              workerSecret: getConfiguredWorkerSecret(env),
+            })
+          ).catch(() => null);
+          if (ctx?.waitUntil) {
+            ctx.waitUntil(replication);
+          } else {
+            await replication;
+          }
+        }
+      }
+      return edgeResp;
     }
     if (request.method === "GET" && url.pathname === "/v1/discover/related") {
-      return handleDiscoverRelated(request, env, ctx);
+      const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
+      const backendPromise =
+        hasUserCredential && Boolean(env.DJANGO_BACKEND || containerFetchOverride)
+          ? fetchDjangoContainer(
+              env,
+              buildContainerForwardRequest(request, {
+                verifiedApiUserId,
+                workerSecret: getConfiguredWorkerSecret(env),
+              })
+            ).catch(() => null)
+          : null;
+      const edgeResp = await handleDiscoverRelated(request, env, ctx);
+      const backendResp = backendPromise ? await backendPromise : null;
+      if (backendResp?.status === 200) {
+        try {
+          const payload = normalizeBackendDiscoverSectionPayload(
+            (await backendResp.json()) as Record<string, unknown>
+          );
+          if (Array.isArray(payload.cards)) {
+            return Response.json(payload, {
+              status: 200,
+              headers: {
+                "Cache-Control": "private, max-age=60",
+                Vary: "Authorization",
+                "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
+              },
+            });
+          }
+        } catch {
+          // Fall through to the bounded R2 snapshot when the Django payload is malformed.
+        }
+      }
+      return edgeResp;
     }
     if (
       request.method === "POST" &&
@@ -3955,6 +4161,7 @@ export default {
       | PublisherBrandEnrichQueueMessage
       | DiscoverMetadataEnrichQueueMessage
       | DiscoverCatalogPgSyncQueueMessage
+      | DiscoverUserSignalQueueMessage
     >,
     env: Env,
     ctx: ExecutionContext
@@ -3964,6 +4171,7 @@ export default {
     const publisherBrandEnrichMessages: Message<PublisherBrandEnrichQueueMessage>[] = [];
     const discoverMetadataMessages: Message<DiscoverMetadataEnrichQueueMessage>[] = [];
     const discoverCatalogSyncMessages: Message<DiscoverCatalogPgSyncQueueMessage>[] = [];
+    const discoverUserSignalMessages: Message<DiscoverUserSignalQueueMessage>[] = [];
     const ingestionMessages: Message<IngestionQueueMessage>[] = [];
 
     for (const message of batch.messages) {
@@ -3978,6 +4186,8 @@ export default {
         discoverMetadataMessages.push(message as Message<DiscoverMetadataEnrichQueueMessage>);
       } else if (body && body.kind === "discover_catalog_pg_sync") {
         discoverCatalogSyncMessages.push(message as Message<DiscoverCatalogPgSyncQueueMessage>);
+      } else if (body && body.kind === "discover_user_signal") {
+        discoverUserSignalMessages.push(message as Message<DiscoverUserSignalQueueMessage>);
       } else {
         ingestionMessages.push(message as Message<IngestionQueueMessage>);
       }
@@ -4019,6 +4229,10 @@ export default {
 
     // Replicate the public Edge catalog projection into PostgreSQL without coupling serving latency
     // to Django/container availability. Upserts are idempotent, so queue duplicates are safe.
+    if (discoverUserSignalMessages.length > 0) {
+      await handleDiscoverUserSignalQueue(discoverUserSignalMessages, env);
+    }
+
     if (discoverCatalogSyncMessages.length > 0) {
       await handleDiscoverCatalogPgSyncQueue(discoverCatalogSyncMessages, env, CURATED_DISCOVER_SOURCES);
     }

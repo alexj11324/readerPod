@@ -15,6 +15,7 @@ from apps.discovery.service import (
     get_dismissed_counts,
     get_or_create_preferences,
     get_related_catalog_items,
+    record_discover_url_signal,
     record_engagement_event,
     reset_personalization,
     submit_feedback,
@@ -46,6 +47,7 @@ ReasonTypeLiteral = Literal[
     "because_you_read",
     "favorite_author",
     "topic_match",
+    "lexical_interest_match",
     "timeless_classic",
 ]
 FeedbackActionLiteral = Literal["not_interested", "undo_not_interested"]
@@ -143,6 +145,7 @@ class DiscoverFeedResponseSchema(Schema):
     personalization_state: PersonalizationStateLiteral
     generated_at: datetime
     sections: list[DiscoverSectionSchema]
+    dismissed_article_urls: list[str] = Field(default_factory=list)
 
 
 class DiscoverSectionPageResponseSchema(Schema):
@@ -185,6 +188,23 @@ class DiscoverPreferencesUpdateRequestSchema(Schema):
 
 class ResetPersonalizationRequestSchema(Schema):
     scope: ResetScopeLiteral
+
+
+UrlSignalTypeLiteral = Literal["open", "save", "thumbs_up", "thumbs_down", "dismiss", "undo_not_interested"]
+
+
+class DiscoverUrlSignalRequestSchema(Schema):
+    item_url: str
+    signal: UrlSignalTypeLiteral
+    section: str | None = None
+    topics: list[str] | None = None
+    source_domain: str | None = None
+    user_id: str | None = None
+    timestamp: datetime | None = None
+
+
+class DiscoverUrlSignalResponseSchema(Schema):
+    accepted: bool
 
 
 class EngagementEventRequestSchema(Schema):
@@ -236,12 +256,14 @@ def get_discover_feed(
     request: Any,
     preferred_lang: str | None = Query(default=None),
     limit_per_section: int = Query(default=10, ge=4, le=20),
+    topics: str | None = Query(default=None),
 ):
     user = _get_optional_user(request)
     payload = build_discover_feed(
         user=user,
         preferred_lang=preferred_lang,
         limit_per_section=limit_per_section,
+        query_topics=[part for part in (topics or "").split(",") if part.strip()],
     )
     return Status(200, DiscoverFeedResponseSchema(**payload))
 
@@ -262,6 +284,7 @@ def get_discover_section_detail(
     preferred_lang: str | None = Query(default=None),
     cursor: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=50),
+    topics: str | None = Query(default=None),
 ):
     if section_key not in VALID_SECTION_KEYS:
         return Status(
@@ -276,6 +299,7 @@ def get_discover_section_detail(
             preferred_lang=preferred_lang,
             cursor=cursor,
             limit=limit,
+            query_topics=[part for part in (topics or "").split(",") if part.strip()],
         )
     except ValueError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
@@ -381,11 +405,13 @@ class DiscoverRelatedResponseSchema(Schema):
 def get_discover_related(
     request: Any,
     article_id: UUID | None = Query(default=None),
+    url: str | None = Query(default=None),
     limit: int = Query(default=6, ge=1, le=20),
 ):
     user = _get_optional_user(request)
     cards = get_related_catalog_items(
         article_id=article_id,
+        anchor_url=url,
         user=user,
         limit=limit,
     )
@@ -398,6 +424,22 @@ def get_discover_related(
             items=cards,
         ),
     )
+
+
+@router.post(
+    "/signals",
+    response={202: DiscoverUrlSignalResponseSchema},
+    operation_id="recordDiscoverUrlSignal",
+)
+def record_discover_url_signal_endpoint(request: Any, payload: DiscoverUrlSignalRequestSchema):
+    user = _get_required_user(request)
+    accepted = record_discover_url_signal(
+        user=user,
+        item_url=payload.item_url,
+        signal=payload.signal,
+        occurred_at=payload.timestamp,
+    )
+    return Status(202, DiscoverUrlSignalResponseSchema(accepted=accepted))
 
 
 @router.post(
