@@ -1749,6 +1749,60 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   });
 
 
+
+  it("uses the 48-hour breaking-news half-life instead of the longer section half-life", () => {
+    const nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+    const weekOldIso = new Date(nowMs - 7 * 24 * 3600_000).toISOString();
+    const base = {
+      id: "breaking-test",
+      title: "Industry breaking news analysis",
+      summary: "A current news event with substantive context.",
+      author_name: "News Author",
+      author_slug: "news-author",
+      source_slug: "news-source",
+      source_name: "News Source",
+      source_domain: "news.example.org",
+      cover_image_url: null,
+      detected_language: "en",
+      topics: ["news"],
+      reading_time_minutes: 8,
+      word_count: 1800,
+      published_at: weekOldIso,
+      discovered_at: weekOldIso,
+      quality_weight: 0.9,
+      jev_assessed: true,
+      jev_intel_version: "article_intel_v2",
+      jev_content_format: "standalone_essay_or_report",
+      jev_standalone_prob: 0.94,
+      jev_composite_score: 0.82,
+      jev_triage_action: "pass",
+    };
+    const breakingOld = {
+      ...base,
+      id: "breaking-old",
+      canonical_url: "https://news.example.org/breaking-old",
+      jev_timeliness_type: "breaking_news",
+    };
+    const timelyOld = {
+      ...base,
+      id: "timely-old",
+      canonical_url: "https://news.example.org/timely-old",
+      jev_timeliness_type: "timely_discussion",
+    };
+
+    const ranked = buildSectionItems("top_picks", [breakingOld, timelyOld], {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+
+    assert.equal(ranked[0].item.id, "timely-old");
+    assert.ok(
+      ranked[0].score - ranked[1].score > 0.2,
+      `week-old breaking news must not retain section-level freshness: ${ranked[0].score} vs ${ranked[1].score}`
+    );
+  });
+
   it("Layer 1 deterministically drops Open Thread 463, Hidden Open Threads, AMAs, Classifieds, Housekeeping, and Link Stubs without false positives on real essays", () => {
     // 1. Placeholder RSS descriptions ("...", "Comments") must be recognized so <content:encoded> is used
     assert.equal(isPlaceholderRssDescription("..."), true);

@@ -4557,7 +4557,9 @@ function scoreArticleHybrid(
   const timelinessHalfLifeDays =
     JEV_TIMELINESS_HALF_LIFE_DAYS[item.jev_timeliness_type || "timely_discussion"] ||
     JEV_TIMELINESS_HALF_LIFE_DAYS.timely_discussion;
-  const effectiveHalfLifeDays = Math.max(halfLifeDays, timelinessHalfLifeDays);
+  const effectiveHalfLifeDays = item.jev_timeliness_type
+    ? timelinessHalfLifeDays
+    : halfLifeDays;
   const evergreenFloor = item.jev_timeliness_type === "evergreen_deep" ? 0.65 : 0;
   const rawFreshness = Math.max(
     evergreenFloor,
