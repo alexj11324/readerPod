@@ -327,6 +327,7 @@ def test_catalog_sync_edge_jev_decision_replay_never_overwrites_manual_review(ca
     item = payload["items"][0]
     item.update(
         {
+            "jev_evidence_hash": "c" * 64,
             "jev_answers": {"is_standalone_reading": {"type": "noul", "noul": 0.94}},
             "jev_request_correlation_id": "edge-batch-correlation-manual",
         }

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -242,24 +241,6 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
         ledger.save()
 
 
-def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def _edge_decision_evidence_hash(item_payload: DiscoverCatalogSyncItemSchema, evidence_level: str) -> str:
-    summary = (item_payload.summary or "").strip()
-    state = {
-        "title": item_payload.title[:240],
-        "source": item_payload.source_name[:100],
-        "domain": item_payload.source_domain[:100],
-        "content_kind": item_payload.content_kind or "article",
-        "evidence_level": evidence_level,
-    }
-    if len(summary) >= 40:
-        state["excerpt"] = summary[:420]
-    return hashlib.sha256(_canonical_json(state).encode()).hexdigest()
-
-
 def _build_edge_article_decision(
     catalog_item: CatalogItem,
     item_payload: DiscoverCatalogSyncItemSchema,
@@ -283,12 +264,9 @@ def _build_edge_article_decision(
             else ArticleDecision.EvidenceLevel.METADATA_ONLY
         )
     )
-    replicated_evidence_hash = (item_payload.jev_evidence_hash or "").strip().lower()
-    evidence_hash = (
-        replicated_evidence_hash
-        if len(replicated_evidence_hash) == 64 and all(c in "0123456789abcdef" for c in replicated_evidence_hash)
-        else _edge_decision_evidence_hash(item_payload, evidence_level)
-    )
+    evidence_hash = (item_payload.jev_evidence_hash or "").strip().lower()
+    if len(evidence_hash) != 64 or any(c not in "0123456789abcdef" for c in evidence_hash):
+        return None
     content_hash = catalog_item.content_hash or catalog_item.url_hash
     idempotency_key = hashlib.sha256(
         f"{catalog_item.id}|v{catalog_item.content_version}|{evidence_level}|{evidence_hash[:16]}|{question_set_version}".encode()
