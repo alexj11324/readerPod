@@ -125,6 +125,17 @@ function catalogRunGeneratedAt(run: Record<string, unknown> | null | undefined):
   return typeof value === "string" && value ? value : null;
 }
 
+async function readDailyRunCompletedAt(
+  env: DiscoverCatalogPgSyncEnv,
+  runDate: string
+): Promise<string | null> {
+  if (!env.CONTENT_BUCKET || !/^\d{4}-\d{2}-\d{2}$/.test(runDate)) return null;
+  const object = await env.CONTENT_BUCKET.get(`discover/daily-run/v1/${runDate}.json`);
+  if (!object) return null;
+  const parsed = (await object.json()) as { completed_at?: unknown };
+  return typeof parsed.completed_at === "string" && parsed.completed_at ? parsed.completed_at : null;
+}
+
 function isCatalogRunCovered(
   successRecord: DiscoverCatalogSyncSuccessRecord,
   runGeneratedAt: string | null
@@ -310,7 +321,7 @@ export async function reconcileDiscoverCatalogPgSync(
   if (items.length === 0 || !/^\d{4}-\d{2}-\d{2}$/.test(runDate)) return "missing_snapshot";
 
   const syncKey = `full:${runDate}`;
-  const run = discoverCatalogRunPayload(snapshot);
+  const run = discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, runDate));
   await drainDiscoverCatalogPgSyncOutbox(env);
   const successRecord = await readCatalogSyncSuccessRecord(env, syncKey);
   if (successRecord && isCatalogRunCovered(successRecord, catalogRunGeneratedAt(run))) {
@@ -362,11 +373,14 @@ function sourcePayload(source: DiscoverSourceDef): Record<string, unknown> {
   };
 }
 
-export function discoverCatalogRunPayload(snapshot: DiscoverCatalogSnapshot): Record<string, unknown> {
+export function discoverCatalogRunPayload(
+  snapshot: DiscoverCatalogSnapshot,
+  legacyRunCompletedAt?: string | null
+): Record<string, unknown> {
   const failedSources = Array.isArray(snapshot.failed_sources) ? snapshot.failed_sources : [];
   const skippedInactiveSources = Array.isArray(snapshot.skipped_inactive_sources) ? snapshot.skipped_inactive_sources : [];
   return {
-    generated_at: snapshot.run_completed_at || snapshot.generated_at,
+    generated_at: snapshot.run_completed_at || legacyRunCompletedAt || snapshot.generated_at,
     source_count: snapshot.source_count || 0,
     synced_sources: snapshot.synced_sources || 0,
     skipped_inactive_sources: skippedInactiveSources.length,
@@ -668,7 +682,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const replicatedRun = effectiveMessage.run && typeof effectiveMessage.run === "object"
         ? effectiveMessage.run
         : isFullCatalogSync && snapshot?.generated_at && snapshotRunDate === body.run_date
-          ? discoverCatalogRunPayload(snapshot)
+          ? discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, body.run_date))
           : null;
       const replicatedRunGeneratedAt = catalogRunGeneratedAt(replicatedRun);
       if (
