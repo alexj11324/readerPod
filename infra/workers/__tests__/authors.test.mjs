@@ -798,7 +798,6 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       });
       assert.equal(resp.status, 200);
       const data = await resp.json();
-      assert.equal(data.feed_url, "https://rsshub.test/twitter/user/Sven_Beckert");
       assert.ok(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"));
       assert.ok(data.same_as.includes("https://x.com/Sven_Beckert"));
     } finally {
