@@ -31,6 +31,7 @@
  *     ZERO hardcoded editorial newspaper/magazine domain lists.
  */
 
+import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import {
   callJevSystemOne,
   isJevConfigured,
@@ -2293,7 +2294,13 @@ function parseScrapeDataObject(
 export async function firecrawlFetchJson(
   transport: FirecrawlResolvedTransport,
   path: string,
-  options: { method?: "GET" | "POST"; body?: Record<string, unknown>; timeoutMs?: number; fetchFn?: typeof fetch } = {}
+  options: {
+    method?: "GET" | "POST";
+    body?: Record<string, unknown>;
+    timeoutMs?: number;
+    fetchFn?: typeof fetch;
+    action?: string;
+  } = {}
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null; error?: string }> {
   if (transport.mode === "unconfigured" || !transport.baseUrl) {
     return { ok: false, status: 0, data: null, error: "unconfigured" };
@@ -2305,10 +2312,17 @@ export async function firecrawlFetchJson(
 
   try {
     const httpFetch = options.fetchFn ?? fetch;
+    const headers = { ...transport.headers };
+    if (transport.mode === "cf_ai_gateway_byok" && options.action) {
+      headers["cf-aig-metadata"] = edgeAIGatewayMetadata(
+        options.action,
+        "system_author_enrichment"
+      );
+    }
     const resp = await httpFetch(url, {
       method: options.method ?? "POST",
       signal: controller.signal,
-      headers: transport.headers,
+      headers,
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
     });
     if (!resp.ok) {
@@ -2424,6 +2438,7 @@ export async function firecrawlSearch(
     method: "POST",
     body: payload,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_search",
   });
   if (!res.ok || !res.data) {
     return { ok: false, results: [], images: [], httpStatus: res.status, error: res.error };
@@ -2560,6 +2575,7 @@ export async function firecrawlScrapeAuthor(
       onlyMainContent: true,
     },
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_profile_scrape",
   });
 
   if (!res.ok || !res.data) {
@@ -2619,6 +2635,7 @@ export async function firecrawlMap(
     method: "POST",
     body,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_archive_map",
   });
   if (!res.ok || !res.data) {
     return { ok: false, links: [], httpStatus: res.status, error: res.error };
@@ -2728,6 +2745,7 @@ export async function firecrawlBatchScrape(
       onlyMainContent: true,
     },
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_batch_scrape",
   });
 
   if (!res.ok || !res.data) {
@@ -2762,6 +2780,7 @@ export async function firecrawlBatchScrape(
         {
           method: "GET",
           timeoutMs: 4_000,
+          action: "authors:firecrawl_batch_status",
         }
       );
       if (!statusRes.ok || !statusRes.data) break;
@@ -2895,6 +2914,7 @@ export async function firecrawlCrawl(
     method: "POST",
     body,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action: "authors:firecrawl_crawl",
   });
   if (!res.ok || !res.data) {
     return {
@@ -2922,6 +2942,7 @@ export async function firecrawlCrawl(
       const statusRes = await firecrawlFetchJson(transport, `/crawl/${encodeURIComponent(jobId)}`, {
         method: "GET",
         timeoutMs: 4_000,
+        action: "authors:firecrawl_crawl_status",
       });
       if (!statusRes.ok || !statusRes.data) break;
       if (Array.isArray(statusRes.data.data) && statusRes.data.data.length > 0) {

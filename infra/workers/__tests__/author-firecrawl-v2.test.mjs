@@ -15,6 +15,7 @@ import {
   fetchNextAuthorArchivePagesViaFirecrawl,
   firecrawlBatchScrape,
   firecrawlCrawl,
+  firecrawlFetchJson,
   firecrawlMap,
   firecrawlScrapeAuthor,
   firecrawlSearch,
@@ -102,6 +103,47 @@ describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Determin
     const unconfigured = resolveFirecrawlTransport({});
     assert.equal(unconfigured.mode, "unconfigured");
     assert.equal(isFirecrawlConfigured({}), false);
+  });
+
+  it("attributes Firecrawl AI Gateway BYOK calls without exposing content or mutating shared transport headers", async () => {
+    const transport = resolveFirecrawlTransport({
+      CF_AIG_TOKEN: "tok-aig",
+      CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+      CF_ACCOUNT_ID: "acct-123",
+      CF_AIG_GATEWAY_ID: "gw-main",
+    });
+    const originalMetadataAbsent = transport.headers["cf-aig-metadata"];
+    const seen = [];
+    const result = await firecrawlFetchJson(transport, "/search", {
+      body: { query: "author example", limit: 1 },
+      action: "authors:firecrawl_search",
+      fetchFn: async (url, init) => {
+        seen.push({ url, init });
+        return Response.json({ success: true, data: [] });
+      },
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(seen.length, 1);
+    const metadata = JSON.parse(seen[0].init.headers["cf-aig-metadata"]);
+    assert.deepEqual(metadata, {
+      action: "authors:firecrawl_search",
+      trigger: "system_author_enrichment",
+      surface: "edge_worker",
+    });
+    assert.equal(transport.headers["cf-aig-metadata"], originalMetadataAbsent);
+
+    const direct = resolveFirecrawlTransport({ FIRECRAWL_API_KEY: "fc-direct" });
+    const directSeen = [];
+    await firecrawlFetchJson(direct, "/search", {
+      body: { query: "author example", limit: 1 },
+      action: "authors:firecrawl_search",
+      fetchFn: async (url, init) => {
+        directSeen.push({ url, init });
+        return Response.json({ success: true, data: [] });
+      },
+    });
+    assert.equal(directSeen[0].init.headers["cf-aig-metadata"], undefined);
   });
 
   it("sends 1-credit formats: ['markdown', 'links'] by default on /v2/scrape, /v2/batch/scrape, and /v2/crawl (NEVER 5-credit JSON mode by default)", async () => {
