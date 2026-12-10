@@ -2181,8 +2181,8 @@ function hostOfUrl(rawUrl: string | null | undefined): string {
 }
 
 function isXTimelineDiscovery(result: Layer1AuthorDiscoveryResult): boolean {
-  const route = result.rsshubRoute || "";
-  const feed = result.feedUrl || "";
+  const route = result.rsshubRoute || result.discoveryRsshubRoute || "";
+  const feed = result.feedUrl || result.discoveryFeedUrl || "";
   return route.startsWith("/twitter/user/") || feed.includes("/twitter/user/");
 }
 

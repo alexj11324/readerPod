@@ -1510,10 +1510,10 @@ describe("primary bibliography source provenance", () => {
 
       const result = await discoverAuthorViaLayer1(
         {
-          domain: "aeon.co",
+          domain: "x.com",
           authorName: "Matt Taibbi",
           isPersonalSite: false,
-          profileUrl: "https://aeon.co/users/matt-taibbi",
+          profileUrl: "https://x.com/mtaibbi",
           sameAs: [
             "https://x.com/mtaibbi",
             "https://medium.com/@mtaibbi",
