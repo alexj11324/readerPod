@@ -690,3 +690,41 @@ def test_default_feed_fetcher_enforces_response_byte_cap(monkeypatch):
     with pytest.raises(FeedFetchError) as excinfo:
         ingestion_service.default_feed_fetcher("https://feed.example/rss.xml")
     assert excinfo.value.error_code == "response_too_large"
+
+
+
+def test_default_feed_fetcher_preserves_redirect_trailing_slash(monkeypatch):
+    import socket
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "feed.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    real_client = ingestion_service.httpx.Client
+    requested_paths = []
+
+    def handler(request):
+        requested_paths.append(request.url.path)
+        if request.url.path == "/feed":
+            return ingestion_service.httpx.Response(301, headers={"location": "/feed/"}, request=request)
+        return ingestion_service.httpx.Response(
+            200,
+            headers={"content-type": "application/rss+xml"},
+            content=b"<rss version='2.0'><channel><title>Feed</title></channel></rss>",
+            request=request,
+        )
+
+    transport = ingestion_service.httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        ingestion_service.httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(*args, transport=transport, **kwargs),
+    )
+
+    response = ingestion_service.default_feed_fetcher("https://feed.example/feed")
+    assert response.status_code == 200
+    assert requested_paths == ["/feed", "/feed/"]

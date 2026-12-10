@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html import unescape as html_unescape
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import UUID
 
 import feedparser
@@ -64,6 +64,15 @@ class PollResult:
     next_poll_at: datetime | None = None
 
 
+def validate_feed_fetch_url(raw_url: str) -> str:
+    """Validate SSRF safety while preserving the origin server's exact redirect path spelling."""
+    validate_safe_public_url(raw_url, resolve_dns=True)
+    parsed = urlsplit(raw_url)
+    if parsed.username is not None or parsed.password is not None:
+        raise UnsafeURLError("Feed URL must not embed credentials")
+    return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path or "/", parsed.query, ""))
+
+
 def default_feed_fetcher(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
     """Fetch an RSS/Atom feed with conditional headers, redirect SSRF checks, and a byte cap."""
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"}
@@ -73,7 +82,7 @@ def default_feed_fetcher(url: str, etag: str = "", last_modified: str = "") -> F
         headers["If-Modified-Since"] = last_modified
 
     try:
-        current_url = validate_safe_public_url(url, resolve_dns=True)
+        current_url = validate_feed_fetch_url(url)
     except UnsafeURLError as exc:
         raise FeedFetchError(f"Unsafe feed URL: {exc}", error_code="unsafe_url") from exc
 
@@ -84,9 +93,8 @@ def default_feed_fetcher(url: str, etag: str = "", last_modified: str = "") -> F
                 with client.stream("GET", current_url, headers=headers) as resp:
                     if resp.status_code in {301, 302, 303, 307, 308} and resp.headers.get("location"):
                         try:
-                            current_url = validate_safe_public_url(
-                                urljoin(current_url, resp.headers["location"]),
-                                resolve_dns=True,
+                            current_url = validate_feed_fetch_url(
+                                urljoin(current_url, resp.headers["location"])
                             )
                         except UnsafeURLError as exc:
                             raise FeedFetchError(
