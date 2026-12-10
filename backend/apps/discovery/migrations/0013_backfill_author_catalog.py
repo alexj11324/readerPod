@@ -242,6 +242,11 @@ def backfill_author_catalog(apps, schema_editor):
 
 
 class Migration(migrations.Migration):
+    # The backfill is resumable: rows are marked with catalog_item/canonical_article as
+    # they complete. Keep each row-level transaction short instead of holding one
+    # migration-wide transaction and its row locks for the entire production backfill.
+    atomic = False
+
     dependencies = [
         ("library", "0004_alter_canonicalarticle_access_state"),
         ("discovery", "0012_alter_authorarticle_content_kind"),
