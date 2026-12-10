@@ -635,6 +635,7 @@ async function syncCatalogItemsToPostgres(
     completedCanonicalUrls?: readonly string[];
     runReplicated?: boolean;
     runFingerprint?: string | null;
+    projectionVersion?: string;
   } = {}
 ): Promise<number> {
   if (!backendConfigured(env)) return 0;
@@ -660,6 +661,7 @@ async function syncCatalogItemsToPostgres(
       await postBatchToDjango(env, {
         run_date: runDate,
         sync_key: `${syncKey}:run`,
+        projection_version: options.projectionVersion,
         sources: [],
         items: [],
         run,
@@ -684,6 +686,7 @@ async function syncCatalogItemsToPostgres(
     await postBatchToDjango(env, {
       run_date: runDate,
       sync_key: `${syncKey}:chunk:${Math.floor((completedBeforeResume + offset) / DJANGO_SYNC_BATCH_SIZE)}`,
+      projection_version: options.projectionVersion,
       sources: chunkSourcePayloads,
       items: chunk.map(itemPayload),
       run: includeRun && run ? run : undefined,
@@ -882,6 +885,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
             && progressRecord?.run_replicated === true
             && progressRecord?.run_fingerprint === runFingerprint,
           runFingerprint,
+          projectionVersion: outboxRecord?.queued_at || body.queued_at,
         }
       );
       await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint, replicatedRun);

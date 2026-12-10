@@ -114,6 +114,7 @@ class DiscoverCatalogSyncRunSchema(Schema):
 class DiscoverCatalogSyncBatchSchema(Schema):
     run_date: str
     sync_key: str
+    projection_version: datetime | None = None
     sources: list[DiscoverCatalogSyncSourceSchema] = Field(default_factory=list)
     items: list[DiscoverCatalogSyncItemSchema] = Field(default_factory=list)
     run: DiscoverCatalogSyncRunSchema | None = None
@@ -400,6 +401,16 @@ def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
         return None
 
 
+def _stored_edge_projection_version(catalog_item: CatalogItem) -> datetime | None:
+    raw = (catalog_item.ranking_features or {}).get("edge_projection_version")
+    if not raw:
+        return None
+    try:
+        return _aware_datetime(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+    except (TypeError, ValueError):
+        return None
+
+
 def _parse_ranking_feature_datetime(raw: Any) -> datetime | None:
     if not raw:
         return None
@@ -512,10 +523,20 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 stale_metadata_replay = stored_metadata_version is not None and (
                     incoming_metadata_version is None or incoming_metadata_version < stored_metadata_version
                 )
+                stored_projection_version = _stored_edge_projection_version(catalog_item)
+                incoming_projection_version = (
+                    _aware_datetime(payload.projection_version) if payload.projection_version is not None else None
+                )
+                stale_projection_replay = (
+                    stored_projection_version is not None
+                    and incoming_projection_version is not None
+                    and incoming_projection_version < stored_projection_version
+                )
                 # The Edge snapshot is normally the freshest Zone A metadata projection, but queue/outbox
-                # replay is at-least-once and can arrive after selective metadata enrichment. Compare the
-                # per-item enrichment version before allowing replayed sparse metadata to overwrite it.
-                if not stale_metadata_replay:
+                # replay is at-least-once and can arrive after selective metadata enrichment or a newer
+                # same-day refresh. Compare both the per-item enrichment version and the sync projection
+                # version before allowing replayed sparse metadata to overwrite fresher PostgreSQL fields.
+                if not stale_metadata_replay and not stale_projection_replay:
                     if item_payload.title.strip():
                         catalog_item.title = item_payload.title.strip()[:500]
                     if item_payload.summary.strip():
@@ -559,8 +580,12 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     else None
                 )
                 stored_jev_version = _stored_edge_jev_version(catalog_item)
-                stale_jev_replay = item_payload.jev_assessed and stored_jev_version is not None and (
-                    incoming_jev_version is None or incoming_jev_version < stored_jev_version
+                stale_jev_replay = item_payload.jev_assessed and (
+                    stale_projection_replay
+                    or (
+                        stored_jev_version is not None
+                        and (incoming_jev_version is None or incoming_jev_version < stored_jev_version)
+                    )
                 )
                 incoming_triage_action = (
                     item_payload.jev_triage_action
@@ -591,7 +616,13 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     "edge_sync_key": payload.sync_key,
                     "edge_run_date": payload.run_date,
                 }
-                if stale_metadata_replay:
+                if incoming_projection_version is not None and not stale_projection_replay:
+                    ranking_features["edge_projection_version"] = incoming_projection_version.isoformat()
+                if stale_projection_replay:
+                    ranking_features["edge_stale_projection_replay_skipped"] = True
+                else:
+                    ranking_features.pop("edge_stale_projection_replay_skipped", None)
+                if stale_metadata_replay or stale_projection_replay:
                     ranking_features["edge_stale_metadata_replay_skipped"] = True
                 else:
                     ranking_features.update(

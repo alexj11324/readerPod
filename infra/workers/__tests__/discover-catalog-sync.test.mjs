@@ -924,6 +924,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       kind: "discover_catalog_pg_sync",
       sync_key: "full:chunked",
       run_date: "2026-12-10",
+      queued_at: "2026-12-10T05:00:47.000Z",
       captured_items: items,
       run: { generated_at: "2026-12-10T05:00:00.000Z", completion_time_source: "run_completed_at" },
     }));
@@ -950,6 +951,11 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
 
     assert.deepEqual(events, ["ack"]);
     assert.deepEqual(calls.map((call) => call.items.length), [10, 10, 6]);
+    assert.deepEqual(calls.map((call) => call.projection_version), [
+      "2026-12-10T05:00:47.000Z",
+      "2026-12-10T05:00:47.000Z",
+      "2026-12-10T05:00:47.000Z",
+    ]);
     assert.deepEqual(calls.map((call) => call.sources.map((entry) => entry.slug)), [[source.slug], [source.slug], [secondSource.slug]]);
     assert.ok(calls[0].run, "the first posted chunk replicates the daily audit run");
     assert.equal(calls[1].run, undefined);
