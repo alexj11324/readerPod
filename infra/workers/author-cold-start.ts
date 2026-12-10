@@ -102,7 +102,7 @@ interface CatalogCandidatesResponse {
 }
 
 export interface ColdStartEvidence {
-  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile";
+  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile" | "author_archive";
   url: string;
   title?: string | null;
   source_name?: string | null;
@@ -687,6 +687,305 @@ function isCrossPlatformColdStartCandidate(candidate: ColdStartCandidate): boole
 }
 
 
+
+export const TRADITIONAL_MEDIA_CONTRIBUTOR_SITEMAPS = [
+  {
+    sourceName: "The New Yorker",
+    sitemapUrl: "https://www.newyorker.com/contributors-sitemap.xml",
+    parser: "conde_og_title",
+  },
+  {
+    sourceName: "Wired",
+    sitemapUrl: "https://www.wired.com/contributors-sitemap.xml",
+    parser: "conde_og_title",
+  },
+  {
+    sourceName: "Vanity Fair",
+    sitemapUrl: "https://www.vanityfair.com/contributors-sitemap.xml",
+    parser: "conde_og_title",
+  },
+  {
+    sourceName: "GQ",
+    sitemapUrl: "https://www.gq.com/contributors-sitemap.xml",
+    parser: "conde_og_title",
+  },
+  {
+    sourceName: "Noema",
+    sitemapUrl: "https://www.noemamag.com/author-sitemap.xml",
+    parser: "wordpress_author_at",
+  },
+  {
+    sourceName: "The Athletic",
+    sitemapUrl: "https://www.nytimes.com/athletic/sitemap-authors.xml",
+    parser: "athletic_title",
+  },
+] as const;
+
+type TraditionalMediaSitemapSource = (typeof TRADITIONAL_MEDIA_CONTRIBUTOR_SITEMAPS)[number];
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function parseSitemapUrlEntries(xml: string): Array<{ url: string; lastmod: string | null }> {
+  const entries: Array<{ url: string; lastmod: string | null }> = [];
+  for (const match of xml.matchAll(/<url>([\s\S]*?)<\/url>/g)) {
+    const block = match[1] || "";
+    const loc = /<loc>([\s\S]*?)<\/loc>/.exec(block)?.[1]?.trim();
+    if (!loc) continue;
+    const lastmod = /<lastmod>([\s\S]*?)<\/lastmod>/.exec(block)?.[1]?.trim() || null;
+    entries.push({ url: decodeXmlEntities(loc), lastmod });
+  }
+  return entries;
+}
+
+function extractMetaPropertyContent(html: string, property: string): string {
+  const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const patterns = [
+    new RegExp(`<meta[^>]+property=["']${escaped}["'][^>]+content=["']([^"']*)["']`, "i"),
+    new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+property=["']${escaped}["']`, "i"),
+  ];
+  for (const pattern of patterns) {
+    const value = pattern.exec(html)?.[1];
+    if (value) return decodeXmlEntities(value).replace(/\s+/g, " ").trim();
+  }
+  return "";
+}
+
+function jsonLdPersonDescription(value: unknown): string {
+  if (!value || typeof value !== "object") return "";
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const nested = jsonLdPersonDescription(item);
+      if (nested) return nested;
+    }
+    return "";
+  }
+  const record = value as Record<string, unknown>;
+  if (record["@type"] === "Person" && typeof record.description === "string" && record.description.trim()) {
+    return record.description.replace(/\s+/g, " ").trim();
+  }
+  for (const nestedValue of Object.values(record)) {
+    const nested = jsonLdPersonDescription(nestedValue);
+    if (nested) return nested;
+  }
+  return "";
+}
+
+function extractJsonLdPersonDescription(html: string): string {
+  for (const match of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const description = jsonLdPersonDescription(JSON.parse((match[1] || "").trim()));
+      if (description) return description;
+    } catch {
+      // Ignore unrelated or malformed JSON-LD blocks on magazine profile pages.
+    }
+  }
+  return "";
+}
+
+function extractTraditionalProfileAuthorName(html: string, parser: TraditionalMediaSitemapSource["parser"]): string {
+  if (parser === "conde_og_title") {
+    const ogTitle = extractMetaPropertyContent(html, "og:title");
+    if (ogTitle) return ogTitle;
+  }
+  const title = decodeXmlEntities(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!title) return "";
+  if (parser === "wordpress_author_at") {
+    return title.split(/,\s*Author at\s/i)[0].trim();
+  }
+  if (parser === "athletic_title") {
+    const ogTitle = extractMetaPropertyContent(html, "og:title");
+    return (ogTitle || title).replace(/\s+-\s+The Athletic\s*$/i, "").trim();
+  }
+  return title
+    .replace(/\s+Latest Articles\s*\|.*$/i, "")
+    .replace(/\s+-\s+Bio, latest news and articles\s*\|.*$/i, "")
+    .replace(/\s*\|.*$/, "")
+    .trim();
+}
+
+async function fetchTextWithThrottle(
+  url: string,
+  fetchImpl: FetchLike,
+  throttleState: { nextAt: number; minIntervalMs: number },
+  accept: string
+): Promise<{ status: number; text: string }> {
+  if (throttleState.minIntervalMs > 0) {
+    const waitMs = Math.max(0, throttleState.nextAt - Date.now());
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
+  }
+  const resp = await fetchImpl(url, {
+    headers: {
+      Accept: accept,
+      "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+    },
+    signal: AbortSignal.timeout(12000),
+  } as RequestInit);
+  return { status: resp.status, text: await resp.text() };
+}
+
+async function fetchTraditionalSitemapSourceCandidates(
+  source: TraditionalMediaSitemapSource,
+  sourceIndex: number,
+  options: {
+    maxProfilesPerSource: number;
+    minIntervalMs: number;
+    fetchImpl: FetchLike;
+    requestCounts: Record<string, number>;
+    observedAt: string;
+  }
+): Promise<{ candidates: ColdStartCandidate[]; rejected: ColdStartCandidateRejection[]; errors: string[] }> {
+  const throttleState = { nextAt: 0, minIntervalMs: options.minIntervalMs };
+  const candidates: ColdStartCandidate[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  const errors: string[] = [];
+  options.requestCounts.traditional_sitemap = (options.requestCounts.traditional_sitemap || 0) + 1;
+  let sitemap: { status: number; text: string };
+  try {
+    sitemap = await fetchTextWithThrottle(
+      source.sitemapUrl,
+      options.fetchImpl,
+      throttleState,
+      "application/xml, text/xml;q=0.9, */*;q=0.1"
+    );
+    if (sitemap.status !== 200) throw new Error(`traditional_sitemap_http_${sitemap.status}`);
+  } catch (err) {
+    return {
+      candidates,
+      rejected,
+      errors: [`${source.sourceName}:${err instanceof Error ? err.message : "sitemap_fetch_failed"}`],
+    };
+  }
+  const entries = parseSitemapUrlEntries(sitemap.text).slice(0, options.maxProfilesPerSource);
+  async function processProfileEntry(entry: { url: string; lastmod: string | null }, index: number): Promise<void> {
+    const rank = index + 1;
+    const domain = normalizeHost(entry.url);
+    const seedKey = `traditional_sitemap:${domain}:${entry.url.split("/").filter(Boolean).pop() || rank}`;
+    options.requestCounts.traditional_profile = (options.requestCounts.traditional_profile || 0) + 1;
+    let profile: { status: number; text: string };
+    try {
+      profile = await fetchTextWithThrottle(
+        entry.url,
+        options.fetchImpl,
+        throttleState,
+        "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"
+      );
+      if (profile.status !== 200) throw new Error(`traditional_profile_http_${profile.status}`);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "profile_fetch_failed";
+      errors.push(`${source.sourceName}/${rank}:${reason}`);
+      rejected.push({
+        seed_key: seedKey,
+        author_name: entry.url,
+        primary_domain: domain,
+        reason: "author_profile_fetch_failed",
+        discovery_channel: "traditional_media_contributor_sitemap",
+      });
+      return;
+    }
+    const authorName = extractTraditionalProfileAuthorName(profile.text, source.parser);
+    if (!authorName) {
+      rejected.push({
+        seed_key: seedKey,
+        author_name: entry.url,
+        primary_domain: domain,
+        reason: "author_profile_name_missing",
+        discovery_channel: "traditional_media_contributor_sitemap",
+      });
+      return;
+    }
+    if (source.parser !== "wordpress_author_at" && !extractJsonLdPersonDescription(profile.text)) {
+      rejected.push({
+        seed_key: seedKey,
+        author_name: authorName,
+        primary_domain: domain,
+        reason: "author_profile_biography_missing",
+        discovery_channel: "traditional_media_contributor_sitemap",
+      });
+      return;
+    }
+    candidates.push({
+      seed_key: seedKey,
+      author_name: authorName,
+      primary_domain: domain,
+      primary_category: "traditional_media",
+      discovery_channel: "traditional_media_contributor_sitemap",
+      article_url: null,
+      profile_url: entry.url,
+      feed_url: null,
+      original_rank: rank,
+      topic: source.sourceName,
+      observed_at: entry.lastmod || options.observedAt,
+      evidence: [
+        {
+          kind: "author_archive",
+          url: entry.url,
+          canonical_url: entry.url,
+          title: authorName,
+          source_name: source.sourceName,
+          original_rank: rank,
+          observed_at: entry.lastmod || options.observedAt,
+        },
+      ],
+      input_priority: 30_000 + rank * TRADITIONAL_MEDIA_CONTRIBUTOR_SITEMAPS.length + sourceIndex,
+    });
+  }
+
+  let nextEntryIndex = 0;
+  async function profileWorker(): Promise<void> {
+    while (nextEntryIndex < entries.length) {
+      const index = nextEntryIndex;
+      nextEntryIndex += 1;
+      await processProfileEntry(entries[index], index);
+    }
+  }
+  const profileConcurrency = Math.min(2, entries.length);
+  await Promise.all(Array.from({ length: profileConcurrency }, () => profileWorker()));
+  return { candidates, rejected, errors };
+}
+
+export async function fetchTraditionalMediaSitemapCandidates(options: {
+  sources?: readonly TraditionalMediaSitemapSource[];
+  maxProfilesPerSource?: number;
+  minIntervalMs?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}): Promise<{ candidates: ColdStartCandidate[]; rejected: ColdStartCandidateRejection[]; errors: string[] }> {
+  const fetchImpl = options.fetchImpl || fetch;
+  const requestCounts = options.requestCounts || {};
+  const observedAt = options.nowIso || new Date().toISOString();
+  const sources = (options.sources || TRADITIONAL_MEDIA_CONTRIBUTOR_SITEMAPS).slice(0, 12);
+  const maxProfilesPerSource = Math.max(1, Math.min(100, options.maxProfilesPerSource ?? 100));
+  const minIntervalMs = Math.max(0, options.minIntervalMs ?? 150);
+  const results = await Promise.all(
+    sources.map((source, sourceIndex) =>
+      fetchTraditionalSitemapSourceCandidates(source, sourceIndex, {
+        maxProfilesPerSource,
+        minIntervalMs,
+        fetchImpl,
+        requestCounts,
+        observedAt,
+      })
+    )
+  );
+  return {
+    candidates: results.flatMap((result) => result.candidates),
+    rejected: results.flatMap((result) => result.rejected),
+    errors: results.flatMap((result) => result.errors),
+  };
+}
+
 export const MEDIUM_COLD_START_TAGS = [
   "technology",
   "culture",
@@ -883,6 +1182,9 @@ export async function runColdStartAuthorSelection(
     substackMinIntervalMs?: number;
     includeSubstack?: boolean;
     includeMedium?: boolean;
+    includeTraditionalSitemaps?: boolean;
+    traditionalMaxProfilesPerSource?: number;
+    traditionalMinIntervalMs?: number;
     mediumMaxTags?: number;
     mediumMinIntervalMs?: number;
     quotas?: Partial<Record<ColdStartCategory, number>>;
@@ -912,6 +1214,22 @@ export async function runColdStartAuthorSelection(
   } else {
     inputCounts.existing_catalog = 0;
     inputErrors.push("catalog:missing_django_backend");
+  }
+
+  if (options.includeTraditionalSitemaps !== false) {
+    const traditional = await fetchTraditionalMediaSitemapCandidates({
+      maxProfilesPerSource: options.traditionalMaxProfilesPerSource,
+      minIntervalMs: options.traditionalMinIntervalMs,
+      fetchImpl: options.fetchImpl,
+      requestCounts,
+      nowIso,
+    });
+    inputCounts.traditional_media_sitemaps = traditional.candidates.length;
+    rawCandidates.push(...traditional.candidates);
+    rejectedInputs.push(...traditional.rejected);
+    inputErrors.push(...traditional.errors.map((error) => `traditional:${error}`));
+  } else {
+    inputCounts.traditional_media_sitemaps = 0;
   }
 
   if (options.includeSubstack !== false) {
@@ -1163,6 +1481,11 @@ export async function handleAuthorColdStartRun(
     substackMaxPagesPerCategory: numeric(body.substack_max_pages ?? url.searchParams.get("substack_max_pages")),
     includeSubstack: body.include_substack !== false && url.searchParams.get("include_substack") !== "false",
     includeMedium: body.include_medium !== false && url.searchParams.get("include_medium") !== "false",
+    includeTraditionalSitemaps:
+      body.include_traditional_sitemaps !== false && url.searchParams.get("include_traditional_sitemaps") !== "false",
+    traditionalMaxProfilesPerSource: numeric(
+      body.traditional_max_profiles_per_source ?? url.searchParams.get("traditional_max_profiles_per_source")
+    ),
     mediumMaxTags: numeric(body.medium_max_tags ?? url.searchParams.get("medium_max_tags")),
   });
   return Response.json(manifest, {

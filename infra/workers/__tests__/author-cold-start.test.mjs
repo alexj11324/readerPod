@@ -4,6 +4,7 @@ import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
   fetchMediumTagCandidates,
   fetchSubstackLeaderboardCandidates,
+  fetchTraditionalMediaSitemapCandidates,
   runColdStartAuthorSelection,
   selectColdStartCandidates,
 } from "../author-cold-start.ts";
@@ -298,6 +299,7 @@ describe("author cold-start selection", () => {
         substackMaxPagesPerCategory: 1,
         substackMinIntervalMs: 0,
         includeMedium: false,
+        includeTraditionalSitemaps: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }
@@ -323,6 +325,44 @@ describe("author cold-start selection", () => {
     assert.equal(persisted.estimated_paid_cost_usd, 0);
   });
 
+
+
+  it("extracts auditable traditional-media authors from public contributor sitemaps and profiles", async () => {
+    const source = {
+      sourceName: "Example Review",
+      sitemapUrl: "https://traditional.example/authors-sitemap.xml",
+      parser: "conde_og_title",
+    };
+    const result = await fetchTraditionalMediaSitemapCandidates({
+      sources: [source],
+      maxProfilesPerSource: 2,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url === source.sitemapUrl) {
+          return new Response(`<?xml version="1.0"?><urlset><url><loc>https://traditional.example/contributors/jane-writer</loc><lastmod>2026-12-09T00:00:00Z</lastmod></url><url><loc>https://traditional.example/contributors/subject-person</loc><lastmod>2026-12-08T00:00:00Z</lastmod></url></urlset>`, { status: 200 });
+        }
+        if (url === "https://traditional.example/contributors/jane-writer") {
+          return new Response(`<html><head><meta property="og:title" content="Jane Writer"><script type="application/ld+json">{"@type":"Person","description":"Jane Writer is a staff writer.","name":"Jane Writer"}</script><title>Jane Writer Latest Articles | Example Review</title></head></html>`, { status: 200 });
+        }
+        if (url === "https://traditional.example/contributors/subject-person") {
+          return new Response(`<html><head><meta property="og:title" content="Subject Person"><script type="application/ld+json">{"@type":"Person","description":"","name":"Subject Person"}</script><title>Subject Person Latest Articles | Example Review</title></head></html>`, { status: 200 });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    const candidate = result.candidates[0];
+    assert.equal(candidate.author_name, "Jane Writer");
+    assert.equal(candidate.primary_category, "traditional_media");
+    assert.equal(candidate.profile_url, "https://traditional.example/contributors/jane-writer");
+    assert.equal(candidate.original_rank, 1);
+    assert.equal(candidate.evidence[0]?.kind, "author_archive");
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0]?.reason, "author_profile_biography_missing");
+  });
 
   it("extracts auditable Medium authors only when the article exposes a verified Medium handle", async () => {
     const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Medium Technology</title>
@@ -490,6 +530,7 @@ describe("author cold-start selection", () => {
         substackMaxPagesPerCategory: 1,
         substackMinIntervalMs: 0,
         includeMedium: false,
+        includeTraditionalSitemaps: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }
@@ -516,6 +557,7 @@ describe("author cold-start selection", () => {
         substackMaxPagesPerCategory: 1,
         substackMinIntervalMs: 0,
         includeMedium: false,
+        includeTraditionalSitemaps: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }
