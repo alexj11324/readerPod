@@ -774,6 +774,10 @@ public enum FolioLiveClient {
                     return .success(LiveResponse(message: message, threadID: "edge-\(item.id)"))
                 }
 
+                if streamErrorMessage != nil && mode == "summary" {
+                    return .failure(.serverError(502))
+                }
+
                 let fallbackAnswer = accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !fallbackAnswer.isEmpty {
                     let message = buildEdgeMessage(
