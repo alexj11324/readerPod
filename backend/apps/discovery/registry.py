@@ -1397,12 +1397,24 @@ def get_author_articles_page(
         raise ValueError(f"Unsupported content kind filter: {kind!r}")
 
     base_qs = AuthorArticle.objects.filter(author=author)
-    filtered_qs = base_qs if normalized_kind == "all" else base_qs.filter(content_kind=normalized_kind)
-    ordered_qs = filtered_qs.order_by(F("published_at").desc(nulls_last=True), "-created_at", "id")
+    ordered_rows = list(base_qs.order_by(F("published_at").desc(nulls_last=True), "-created_at", "id"))
 
-    all_total = base_qs.count()
-    filtered_total = all_total if normalized_kind == "all" else filtered_qs.count()
-    rows = list(ordered_qs[offset : offset + page_limit])
+    def effective_kind(row: AuthorArticle) -> str:
+        return normalize_content_kind(
+            row.content_kind,
+            url=row.canonical_url or "",
+            audio_url=row.audio_url or "",
+        )
+
+    filtered_rows = (
+        ordered_rows
+        if normalized_kind == "all"
+        else [row for row in ordered_rows if effective_kind(row) == normalized_kind]
+    )
+
+    all_total = len(ordered_rows)
+    filtered_total = len(filtered_rows)
+    rows = filtered_rows[offset : offset + page_limit]
     serialized = [serialize_author_article(row) for row in rows]
 
     content_kinds, source_domains = compute_author_article_facets(author)

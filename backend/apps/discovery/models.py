@@ -520,6 +520,7 @@ class AuthorArticle(models.Model):
 
     class ContentKind(models.TextChoices):
         ARTICLE = "article", "Article"
+        BOOK = "book", "Book"
         PODCAST = "podcast", "Podcast"
         NEWSLETTER = "newsletter", "Newsletter"
         X_ARTICLE = "x_article", "X Article"

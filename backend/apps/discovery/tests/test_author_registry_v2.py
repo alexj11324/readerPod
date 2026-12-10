@@ -1360,6 +1360,38 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
 # ---------------------------------------------------------------------------
 
 
+def test_legacy_publisher_book_rows_filter_by_normalized_book_kind(author_api_client):
+    author = AuthorProfile.objects.create(
+        display_name="Sven Beckert",
+        normalized_name="sven beckert",
+        primary_domain="aeon.co",
+        article_count=1,
+    )
+    canonical_url = "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/"
+    AuthorArticle.objects.create(
+        author=author,
+        canonical_url=canonical_url,
+        url_hash=hash_identity_url(canonical_url),
+        title="Empire of Cotton",
+        source_domain="penguinrandomhouse.com",
+        content_kind="article",  # legacy pre-classification stored kind
+    )
+
+    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book")
+    assert book_resp.status_code == 200
+    book_page = book_resp.json()
+    assert book_page["returned_count"] == 1
+    assert book_page["articles"][0]["url"] == canonical_url
+    assert book_page["articles"][0]["content_kind"] == "book"
+
+    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article")
+    assert article_resp.status_code == 200
+    article_page = article_resp.json()
+    assert article_page["returned_count"] == 0
+    assert article_page["articles"] == []
+
+
+
 def test_author_pagination_first_page_20_content_kinds_and_dedup_ledger(author_api_client):
     deterministic_id = uuid.uuid4()
     base_time = timezone.now()
