@@ -1593,8 +1593,11 @@ public enum AuthorAvatarLookupStatus: Sendable, Equatable {
 /// 2. Positive hits expire after `positiveTTLSeconds` (default 24h).
 /// 3. Confirmed-missing portraits are negatively cached for `negativeTTLSeconds` (default 6h) so
 ///    scrolling or reopening screens never triggers repeated upstream lookups.
+/// 4. The v2 schema intentionally discards legacy v1 positives because pre-isolation publisher-logo
+///    cache entries cannot be distinguished from verified portraits.
 public final class AuthorAvatarCacheStore: Sendable {
-    public static let defaultStorageKey = "readerpod.author_avatar_cache.v1"
+    public static let defaultStorageKey = "readerpod.author_avatar_cache.v2"
+    private static let legacyStorageKeys = ["readerpod.author_avatar_cache.v1"]
     private static let missingPrefix = "__missing__@"
     private static let positivePrefix = "__ts__@"
 
@@ -1617,6 +1620,11 @@ public final class AuthorAvatarCacheStore: Sendable {
         positiveTTLSeconds: TimeInterval = 24 * 60 * 60,
         negativeTTLSeconds: TimeInterval = 6 * 60 * 60
     ) {
+        if storageKey == Self.defaultStorageKey {
+            for legacyKey in Self.legacyStorageKeys {
+                UserDefaults.standard.removeObject(forKey: legacyKey)
+            }
+        }
         self.storageKey = storageKey
         self.maxEntries = maxEntries
         self.positiveTTLSeconds = positiveTTLSeconds

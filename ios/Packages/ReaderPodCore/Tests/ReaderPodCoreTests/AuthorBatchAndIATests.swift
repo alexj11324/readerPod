@@ -176,6 +176,26 @@ struct AuthorBatchAndIATests {
         )
     }
 
+    @Test("AuthorAvatarCacheStore v2 upgrade purges legacy poisoned positive avatar cache")
+    func avatarCacheUpgradePurgesLegacyPoisonedStore() {
+        let legacyKey = "readerpod.author_avatar_cache.v1"
+        let poisonedID = AuthorIdentityMatcher.deterministicAuthorID(domain: "theguardian.com", authorName: "Cache Repair Writer")
+        UserDefaults.standard.set(
+            ["author_id:\(poisonedID)": "__ts__@1700000000|https://cdn.example/publisher-logo.png"],
+            forKey: legacyKey
+        )
+        defer {
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+            UserDefaults.standard.removeObject(forKey: AuthorAvatarCacheStore.defaultStorageKey)
+        }
+
+        let store = AuthorAvatarCacheStore()
+        #expect(UserDefaults.standard.object(forKey: legacyKey) == nil)
+        #expect(
+            store.status(authorID: poisonedID, authorName: "Cache Repair Writer", domain: "theguardian.com") == .miss
+        )
+    }
+
     @Test("AuthorBatchHydrationCoordinator deduplicates in-flight requests, honors negative cache, and bounds batch size")
     func batchHydrationCoordinatorDedupAndBounds() async throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
