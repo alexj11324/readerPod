@@ -6,6 +6,7 @@ import {
   fetchMediumTagCandidates,
   fetchSubstackLeaderboardCandidates,
   fetchTraditionalMediaSitemapCandidates,
+  fetchKagiSmallWebCandidates,
   fetchXWorkMindArticleCandidates,
   parseXWorkMindArticleRankingEntries,
   runColdStartAuthorSelection,
@@ -304,6 +305,7 @@ describe("author cold-start selection", () => {
         includeMedium: false,
         includeTraditionalSitemaps: false,
         includeXWorkMind: false,
+        includeKagiSmallWeb: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }
@@ -428,6 +430,32 @@ describe("author cold-start selection", () => {
     assert.equal(unresolved.profile_url, null);
   });
 
+
+
+  it("extracts independent blog authors and byline evidence from Kagi Small Web", async () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Kagi Small Web</title>
+  <entry>
+    <title>Independent Essay</title>
+    <id>https://janewriter.example/essays/independent-essay</id>
+    <updated>2026-12-10T00:00:00Z</updated>
+    <link href="https://janewriter.example/essays/independent-essay" />
+    <author><name>jane@janewriter.example Jane Writer</name></author>
+  </entry>
+</feed>`;
+    const result = await fetchKagiSmallWebCandidates({
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async () => new Response(atom, { status: 200 }),
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Jane Writer");
+    assert.equal(result.candidates[0]?.primary_category, "independent_blog");
+    assert.equal(result.candidates[0]?.primary_domain, "janewriter.example");
+    assert.equal(result.candidates[0]?.homepage_url, "https://janewriter.example");
+    assert.equal(result.candidates[0]?.evidence[0]?.source_feed_url, "https://kagi.com/smallweb/feed");
+  });
 
   it("extracts auditable natural-person X long-form candidates from XWorkMind rankings", async () => {
     const escapeFlight = (value) => value.replaceAll('"', '\\"');
@@ -617,6 +645,7 @@ describe("author cold-start selection", () => {
         includeMedium: false,
         includeTraditionalSitemaps: false,
         includeXWorkMind: false,
+        includeKagiSmallWeb: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }
@@ -645,6 +674,7 @@ describe("author cold-start selection", () => {
         includeMedium: false,
         includeTraditionalSitemaps: false,
         includeXWorkMind: false,
+        includeKagiSmallWeb: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }

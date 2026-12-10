@@ -1137,6 +1137,139 @@ export async function fetchXWorkMindArticleCandidates(options: {
   return { candidates: Array.from(byHandle.values()), rejected, errors };
 }
 
+
+
+async function readXmlFeedPrefix(
+  resp: Response,
+  itemCloseTag: string,
+  maxItems: number,
+  rootCloseTag: string,
+  maxChars = 4 * 1024 * 1024
+): Promise<string> {
+  if (!resp.body) return resp.text();
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    while (text.length < maxChars) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+      let seen = 0;
+      let endIndex = -1;
+      while (seen < maxItems) {
+        const nextIndex = text.indexOf(itemCloseTag, endIndex + 1);
+        if (nextIndex < 0) break;
+        seen += 1;
+        endIndex = nextIndex + itemCloseTag.length;
+      }
+      if (seen >= maxItems && endIndex > 0) {
+        await reader.cancel().catch(() => undefined);
+        return `${text.slice(0, endIndex)}\n${rootCloseTag}`;
+      }
+    }
+    text += decoder.decode();
+    return text.slice(0, maxChars);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export const KAGI_SMALL_WEB_FEED_URL = "https://kagi.com/smallweb/feed";
+
+function cleanIndependentBlogByline(rawName: string): string {
+  return rawName
+    .trim()
+    .replace(/^[^\s@]+@[^\s@]+\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export async function fetchKagiSmallWebCandidates(options: {
+  maxEntries?: number;
+  maxAuthors?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}): Promise<{ candidates: ColdStartCandidate[]; rejected: ColdStartCandidateRejection[]; errors: string[] }> {
+  const fetchImpl = options.fetchImpl || fetch;
+  const requestCounts = options.requestCounts || {};
+  const observedAt = options.nowIso || new Date().toISOString();
+  const maxEntries = Math.max(1, Math.min(500, options.maxEntries ?? 500));
+  const maxAuthors = Math.max(1, Math.min(500, options.maxAuthors ?? 300));
+  const errors: string[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  requestCounts.kagi_small_web = (requestCounts.kagi_small_web || 0) + 1;
+  let xml = "";
+  try {
+    const resp = await fetchImpl(KAGI_SMALL_WEB_FEED_URL, {
+      headers: {
+        Accept: "application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
+        "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+      },
+      signal: AbortSignal.timeout(20000),
+    } as RequestInit);
+    if (!resp.ok) throw new Error(`kagi_small_web_http_${resp.status}`);
+    xml = await readXmlFeedPrefix(resp, "</entry>", maxEntries, "</feed>");
+  } catch (err) {
+    return { candidates: [], rejected, errors: [err instanceof Error ? err.message : "kagi_small_web_fetch_failed"] };
+  }
+  const parsed = parseCanonicalFeed(xml, KAGI_SMALL_WEB_FEED_URL, { maxEntries });
+  if (!parsed) return { candidates: [], rejected, errors: ["invalid_feed"] };
+
+  const byAuthor = new Map<string, ColdStartCandidate>();
+  for (const [entryIndex, entry] of parsed.entries.entries()) {
+    const authorName = cleanIndependentBlogByline((entry.primary_author || entry.authors[0] || "").trim());
+    const articleUrl = (entry.url || "").trim();
+    if (!authorName || !articleUrl) continue;
+    let host = "";
+    let origin = "";
+    try {
+      const parsedUrl = new URL(articleUrl);
+      host = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
+      origin = parsedUrl.origin;
+    } catch {
+      continue;
+    }
+    const authorKey = `${host}:${normalizeNameKey(authorName)}`;
+    const rank = entryIndex + 1;
+    const evidence: ColdStartEvidence = {
+      kind: "catalog_article",
+      url: articleUrl,
+      canonical_url: articleUrl,
+      title: entry.title,
+      source_name: "Kagi Small Web",
+      original_rank: rank,
+      observed_at: entry.published_at || observedAt,
+      source_feed_url: KAGI_SMALL_WEB_FEED_URL,
+      content_kind: "independent_blog",
+    };
+    const existing = byAuthor.get(authorKey);
+    if (existing) {
+      if (existing.evidence.length < 5 && !existing.evidence.some((item) => item.canonical_url === articleUrl)) {
+        existing.evidence.push(evidence);
+      }
+      continue;
+    }
+    if (byAuthor.size >= maxAuthors) continue;
+    byAuthor.set(authorKey, {
+      seed_key: `kagi-small-web:${authorKey}`,
+      author_name: authorName,
+      primary_domain: host,
+      primary_category: "independent_blog",
+      discovery_channel: "kagi_small_web_feed",
+      article_url: articleUrl,
+      homepage_url: origin,
+      feed_url: null,
+      original_rank: rank,
+      observed_at: entry.published_at || observedAt,
+      evidence: [evidence],
+      input_priority: 15_000 + rank,
+    });
+  }
+  return { candidates: Array.from(byAuthor.values()), rejected, errors };
+}
+
 export const MEDIUM_COLD_START_TAGS = [
   "technology",
   "culture",
@@ -1148,6 +1281,46 @@ export const MEDIUM_COLD_START_TAGS = [
   "history",
   "health",
   "education",
+  "artificial-intelligence",
+  "programming",
+  "software-development",
+  "machine-learning",
+  "data-science",
+  "cybersecurity",
+  "startups",
+  "entrepreneurship",
+  "economics",
+  "finance",
+  "psychology",
+  "philosophy",
+  "society",
+  "world",
+  "climate-change",
+  "environment",
+  "space",
+  "neuroscience",
+  "medicine",
+  "mental-health",
+  "relationships",
+  "parenting",
+  "food",
+  "travel",
+  "art",
+  "design",
+  "film",
+  "music",
+  "sports",
+  "true-crime",
+  "literature",
+  "fiction",
+  "productivity",
+  "self-improvement",
+  "creativity",
+  "leadership",
+  "marketing",
+  "ux",
+  "architecture",
+  "gaming",
 ] as const;
 
 function mediumHandleFromArticleUrl(rawUrl: string): string | null {
@@ -1183,7 +1356,7 @@ export async function fetchMediumTagCandidates(options: {
   const fetchImpl = options.fetchImpl || fetch;
   const requestCounts = options.requestCounts || {};
   const observedAt = options.nowIso || new Date().toISOString();
-  const maxTags = Math.max(1, Math.min(50, options.maxTags ?? 30));
+  const maxTags = Math.max(1, Math.min(100, options.maxTags ?? 50));
   const tagQueue = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, maxTags);
   const seenTags = new Set(tagQueue.map((tag) => tag.toLowerCase()));
   const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 200) };
@@ -1338,6 +1511,9 @@ export async function runColdStartAuthorSelection(
     traditionalMinIntervalMs?: number;
     includeXWorkMind?: boolean;
     xworkmindMaxEntriesPerSort?: number;
+    includeKagiSmallWeb?: boolean;
+    kagiMaxEntries?: number;
+    kagiMaxAuthors?: number;
     mediumMaxTags?: number;
     mediumMinIntervalMs?: number;
     quotas?: Partial<Record<ColdStartCategory, number>>;
@@ -1415,6 +1591,22 @@ export async function runColdStartAuthorSelection(
     inputErrors.push(...substack.errors.map((error) => `substack:${error}`));
   } else {
     inputCounts.substack_leaderboard = 0;
+  }
+
+  if (options.includeKagiSmallWeb !== false) {
+    const kagi = await fetchKagiSmallWebCandidates({
+      maxEntries: options.kagiMaxEntries,
+      maxAuthors: options.kagiMaxAuthors,
+      fetchImpl: options.fetchImpl,
+      requestCounts,
+      nowIso,
+    });
+    inputCounts.kagi_small_web = kagi.candidates.length;
+    rawCandidates.push(...kagi.candidates);
+    rejectedInputs.push(...kagi.rejected);
+    inputErrors.push(...kagi.errors.map((error) => `kagi:${error}`));
+  } else {
+    inputCounts.kagi_small_web = 0;
   }
 
   if (options.includeMedium !== false) {
@@ -1653,6 +1845,9 @@ export async function handleAuthorColdStartRun(
       body.include_traditional_sitemaps !== false && url.searchParams.get("include_traditional_sitemaps") !== "false",
     includeXWorkMind: body.include_xworkmind !== false && url.searchParams.get("include_xworkmind") !== "false",
     xworkmindMaxEntriesPerSort: numeric(body.xworkmind_max_entries_per_sort ?? url.searchParams.get("xworkmind_max_entries_per_sort")),
+    includeKagiSmallWeb: body.include_kagi_small_web !== false && url.searchParams.get("include_kagi_small_web") !== "false",
+    kagiMaxEntries: numeric(body.kagi_max_entries ?? url.searchParams.get("kagi_max_entries")),
+    kagiMaxAuthors: numeric(body.kagi_max_authors ?? url.searchParams.get("kagi_max_authors")),
     traditionalMaxProfilesPerSource: numeric(
       body.traditional_max_profiles_per_source ?? url.searchParams.get("traditional_max_profiles_per_source")
     ),
