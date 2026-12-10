@@ -26,8 +26,24 @@ function catalogSyncOutboxKey(syncKey: string): string {
   return `discover/pg_sync_outbox/${encodeURIComponent(syncKey)}.json`;
 }
 
+function catalogSyncSuccessKey(syncKey: string): string {
+  return `discover/pg_sync_success/${encodeURIComponent(syncKey)}.json`;
+}
+
 interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMessage {
   captured_items?: DiscoverCatalogArticle[];
+  queue_publish_state?: "pending" | "sent";
+  last_enqueued_at?: string;
+}
+
+const CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS = 10 * 60 * 1000;
+
+interface DiscoverCatalogSyncSuccessRecord {
+  kind: "discover_catalog_pg_sync_success";
+  sync_key: string;
+  run_date: string;
+  item_count: number;
+  synced_at: string;
 }
 
 async function captureCatalogItemsForOutbox(
@@ -55,6 +71,29 @@ async function readCatalogSyncOutboxRecord(
   if (!object) return null;
   const parsed = (await object.json()) as DiscoverCatalogSyncOutboxRecord;
   return parsed && parsed.kind === "discover_catalog_pg_sync" ? parsed : null;
+}
+
+function catalogSyncOutboxDueForRepublish(payload: DiscoverCatalogSyncOutboxRecord, nowMs = Date.now()): boolean {
+  if (payload.queue_publish_state !== "sent") return true;
+  const lastEnqueuedAt = Date.parse(payload.last_enqueued_at || "");
+  return !Number.isFinite(lastEnqueuedAt) || nowMs - lastEnqueuedAt >= CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS;
+}
+
+async function markCatalogSyncOutboxSent(
+  env: DiscoverCatalogPgSyncEnv,
+  syncKey: string
+): Promise<void> {
+  if (!env.CONTENT_BUCKET) return;
+  const record = await readCatalogSyncOutboxRecord(env, syncKey);
+  if (!record) return;
+  await env.CONTENT_BUCKET.put(
+    catalogSyncOutboxKey(syncKey),
+    JSON.stringify({
+      ...record,
+      queue_publish_state: "sent",
+      last_enqueued_at: new Date().toISOString(),
+    })
+  );
 }
 
 export interface DiscoverUserSignalQueueMessage {
@@ -132,6 +171,7 @@ export async function enqueueDiscoverCatalogPgSync(
   }
   try {
     await queue.send(payload);
+    await markCatalogSyncOutboxSent(env, payload.sync_key).catch(() => undefined);
     return true;
   } catch {
     return false;
@@ -152,15 +192,19 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
       try {
         const stored = await env.CONTENT_BUCKET.get(object.key);
         if (!stored) continue;
-        const payload = (await stored.json()) as DiscoverCatalogPgSyncQueueMessage;
+        const payload = (await stored.json()) as DiscoverCatalogSyncOutboxRecord;
         if (payload.kind !== "discover_catalog_pg_sync" || !payload.sync_key || !payload.run_date) {
           await env.CONTENT_BUCKET.delete(object.key).catch(() => undefined);
           continue;
         }
+        if (!catalogSyncOutboxDueForRepublish(payload)) continue;
         const queueMessage = { ...payload } as Record<string, unknown>;
         delete queueMessage.captured_items;
+        delete queueMessage.queue_publish_state;
+        delete queueMessage.last_enqueued_at;
         await env.IMPORT_QUEUE.send(queueMessage);
         drained += 1;
+        await markCatalogSyncOutboxSent(env, payload.sync_key).catch(() => undefined);
       } catch {
         // Leave the object in place for the next drain; poison/transport failures must not be acked away.
       }
@@ -168,6 +212,55 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return drained;
+}
+
+async function writeCatalogSyncSuccess(
+  env: DiscoverCatalogPgSyncEnv,
+  message: DiscoverCatalogPgSyncQueueMessage,
+  itemCount: number
+): Promise<void> {
+  if (!env.CONTENT_BUCKET) return;
+  const record: DiscoverCatalogSyncSuccessRecord = {
+    kind: "discover_catalog_pg_sync_success",
+    sync_key: message.sync_key,
+    run_date: message.run_date,
+    item_count: itemCount,
+    synced_at: new Date().toISOString(),
+  };
+  await env.CONTENT_BUCKET.put(catalogSyncSuccessKey(message.sync_key), JSON.stringify(record));
+}
+
+export type DiscoverCatalogPgSyncReconcileStatus =
+  | "disabled"
+  | "missing_snapshot"
+  | "already_synced"
+  | "outbox_pending"
+  | "queued"
+  | "outbox_write_failed";
+
+export async function reconcileDiscoverCatalogPgSync(
+  env: DiscoverCatalogPgSyncEnv
+): Promise<DiscoverCatalogPgSyncReconcileStatus> {
+  if (!isDiscoverCatalogPgSyncConfigured(env) || !env.CONTENT_BUCKET) return "disabled";
+  const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
+  if (!object) return "missing_snapshot";
+  const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
+  const items = Array.isArray(snapshot.items) ? snapshot.items : [];
+  const runDate = (snapshot.daily_run_date || snapshot.generated_at || "").slice(0, 10);
+  if (items.length === 0 || !/^\d{4}-\d{2}-\d{2}$/.test(runDate)) return "missing_snapshot";
+
+  const syncKey = `full:${runDate}`;
+  if (await env.CONTENT_BUCKET.get(catalogSyncSuccessKey(syncKey))) return "already_synced";
+
+  await drainDiscoverCatalogPgSyncOutbox(env);
+  if (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) return "outbox_pending";
+
+  const sent = await enqueueDiscoverCatalogPgSync(env, {
+    sync_key: syncKey,
+    run_date: runDate,
+  });
+  if (sent) return "queued";
+  return (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) ? "outbox_pending" : "outbox_write_failed";
 }
 
 
@@ -408,6 +501,11 @@ export async function handleDiscoverCatalogPgSyncQueue(
   for (const message of messages) {
     try {
       const body = message.body;
+      if (await env.CONTENT_BUCKET.get(catalogSyncSuccessKey(body.sync_key))) {
+        await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
+        message.ack();
+        continue;
+      }
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;
@@ -432,8 +530,9 @@ export async function handleDiscoverCatalogPgSyncQueue(
         throw new Error("catalog_sync_items_unavailable");
       }
       await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key);
-      // Cleanup is part of successful completion. If R2 delete fails, retrying the idempotent batch is
-      // safer than leaving a stale outbox record that would be republished indefinitely.
+      await writeCatalogSyncSuccess(env, body, items.length);
+      // Cleanup is part of successful completion. If R2 delete fails, the success marker lets a retry
+      // finish cleanup without rewriting every PostgreSQL row.
       await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
       message.ack();
     } catch {
