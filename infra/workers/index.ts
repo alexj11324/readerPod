@@ -50,6 +50,7 @@ import {
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
 import { handleListDynamicVoices } from "./voices";
 import { handleFolioSseStream } from "./folio-stream";
+import { generateArticleSummary, handleAISummarySseStream } from "./ai/summary";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
@@ -2138,9 +2139,7 @@ export async function handleLiveCoReaderAsk(
       blocks?: Array<FolioContextBlockInput>;
     };
     const isSummaryMode = forceSummaryMode || body.mode === "summary";
-    const question =
-      (body.question || "").trim() ||
-      (isSummaryMode ? "Summarize this article into an executive brief with key takeaways and follow-up questions." : "");
+    const question = (body.question || "").trim();
     const responseLanguage = (body.response_language || "").trim();
 
     const locatorAliases = new Map<string, string>();
@@ -2186,7 +2185,7 @@ export async function handleLiveCoReaderAsk(
         content: (turn.content || turn.text || "").trim().slice(0, 1200),
       }))
       .filter((turn) => turn.content.length > 0);
-    if (!question) {
+    if (!question && !isSummaryMode) {
       return Response.json({ code: "INVALID_REQUEST", message: "question is required" }, { status: 400 });
     }
 
@@ -2206,16 +2205,18 @@ export async function handleLiveCoReaderAsk(
     const compactArticleBlocks = buildFolioMarkdownContext(resolvedBlocks);
     const userPrompt =
       `Article Title: ${body.article_title || "(Untitled)"}\n` +
-      (history.length > 0 ? `<conversation_history>\n${JSON.stringify(history)}\n</conversation_history>\n` : "") +
+      (!isSummaryMode && history.length > 0 ? `<conversation_history>\n${JSON.stringify(history)}\n</conversation_history>\n` : "") +
       `<article_blocks>\n${compactArticleBlocks}\n</article_blocks>\n` +
-      `Reader Question: ${question}`;
+      (isSummaryMode
+        ? "Task: Produce the structured article brief requested by the system instructions."
+        : `Reader Question: ${question}`);
 
     const wantsSseStream = (request.headers.get("Accept") || "").toLowerCase().includes("text/event-stream");
 
     // Summary mode: dedicated systemInstruction, NO Google Search (low latency & cost)
     if (isSummaryMode) {
       const bucket = env.CONTENT_BUCKET;
-      const canUseSummaryCache = Boolean(bucket) && history.length === 0;
+      const canUseSummaryCache = Boolean(bucket);
       const summaryLang = responseLanguage || "default";
       let summaryCacheKey: string | null = null;
 
@@ -2227,7 +2228,7 @@ export async function handleLiveCoReaderAsk(
         const hash = await sha256Hex(
           `${FOLIO_SUMMARY_PROMPT_VERSION}|${summaryLang}|${articleTitleNorm}|${first1500Chars}`
         );
-        summaryCacheKey = `cache/summaries/v1/${summaryLang}/${hash}.json`;
+        summaryCacheKey = `cache/summaries/v2/${summaryLang}/${hash}.json`;
 
         if (body.force_refresh !== true && bucket) {
           try {
@@ -2244,7 +2245,7 @@ export async function handleLiveCoReaderAsk(
                     env,
                     ctx,
                     isSummaryMode: true,
-                    systemInstruction: buildSummarySystemInstruction(languageDirective, true),
+                    systemInstruction: buildSummarySystemInstruction(languageDirective),
                     userPrompt,
                     enableGoogleSearch: false,
                     vertexModel: VERTEX_MODEL,
@@ -2252,7 +2253,7 @@ export async function handleLiveCoReaderAsk(
                     validIds,
                     locatorAliases,
                     summaryCacheHit: {
-                      provider_model: cached.provider_model || `google-vertex-ai/${VERTEX_MODEL}`,
+                      provider_model: cached.provider_model || `google-vertex-ai/google/${VERTEX_MODEL}`,
                       answer_markdown: cached.answer_markdown,
                       citations: cached.citations,
                     },
@@ -2263,7 +2264,7 @@ export async function handleLiveCoReaderAsk(
                 }
                 return Response.json(
                   {
-                    provider_model: cached.provider_model || `google-vertex-ai/${VERTEX_MODEL}`,
+                    provider_model: cached.provider_model || `google-vertex-ai/google/${VERTEX_MODEL}`,
                     mode: "summary",
                     answer_markdown: cached.answer_markdown,
                     citations: (cached.citations || [])
@@ -2283,35 +2284,23 @@ export async function handleLiveCoReaderAsk(
         }
       }
 
+      const summaryInstruction = buildSummarySystemInstruction(languageDirective);
       if (wantsSseStream) {
-        return handleFolioSseStream({
+        return handleAISummarySseStream({
           env,
           ctx,
-          isSummaryMode: true,
-          systemInstruction: buildSummarySystemInstruction(languageDirective, true),
+          systemInstruction: summaryInstruction,
           userPrompt,
-          enableGoogleSearch: false,
-          vertexModel: VERTEX_MODEL,
-          blockTextById,
-          validIds,
-          locatorAliases,
-          summaryCacheHit: null,
           summaryCacheKey,
-          extractInlineLocatorCitations,
-          extractSuggestedFollowUps,
         });
       }
 
-      const summaryInstruction = buildSummarySystemInstruction(languageDirective);
-      const raw = await callVertexGemini(env, summaryInstruction, userPrompt, "application/json", undefined, "LOW");
-      const parsed = JSON.parse(stripJsonCodeFences(raw)) as {
-        answer_markdown?: string;
-        citations?: Array<{ locator_id: string; quoted_text?: string }>;
-      };
-      const groundedCitations = (parsed.citations || [])
-        .map((c) => ({ ...c, locator_id: resolveCanonicalCitation(c.locator_id) }))
-        .filter((c) => validIds.has(c.locator_id));
-      const answerMarkdown = parsed.answer_markdown || "";
+      const generatedSummary = await generateArticleSummary(env, {
+        systemInstruction: summaryInstruction,
+        userPrompt,
+      });
+      const groundedCitations: Array<{ locator_id: string; quoted_text?: string }> = [];
+      const answerMarkdown = generatedSummary.answerMarkdown;
 
       if (bucket && summaryCacheKey && answerMarkdown.trim()) {
         await scheduleR2Write(
@@ -2319,7 +2308,7 @@ export async function handleLiveCoReaderAsk(
           bucket.put(
             summaryCacheKey,
             JSON.stringify({
-              provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+              provider_model: generatedSummary.providerModel,
               answer_markdown: answerMarkdown,
               citations: groundedCitations,
               cached_at: new Date().toISOString(),
@@ -2331,7 +2320,7 @@ export async function handleLiveCoReaderAsk(
 
       return Response.json(
         {
-          provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+          provider_model: generatedSummary.providerModel,
           mode: "summary",
           answer_markdown: answerMarkdown,
           citations: groundedCitations,

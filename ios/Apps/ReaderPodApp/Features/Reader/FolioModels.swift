@@ -334,6 +334,9 @@ public enum FolioLiveClient {
         }
 
         if Task.isCancelled { return .failure(.cancelled) }
+        if mode == "summary" {
+            return .failure(edgeError)
+        }
         guard UUID(uuidString: item.id) != nil else {
             return .failure(edgeError)
         }
@@ -772,6 +775,10 @@ public enum FolioLiveClient {
                         articleCanonicalURL: item.canonicalURL
                     )
                     return .success(LiveResponse(message: message, threadID: "edge-\(item.id)"))
+                }
+
+                if mode == "summary" {
+                    return .failure(.serverError(streamErrorMessage != nil ? 502 : 204))
                 }
 
                 let fallbackAnswer = accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines)

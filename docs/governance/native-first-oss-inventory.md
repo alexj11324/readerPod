@@ -58,7 +58,7 @@ All production dependencies across iOS, Cloudflare Edge Workers, and Django Back
 | **[`PostHog`](https://github.com/PostHog/posthog-ios)** | `>= 3.0.0` (`ios/project.yml`) | `MIT` | `ReaderPodApp` | Remote Feature Flag kill-switches (< 60 s mitigation without App Store hotfix) and anonymized MetricKit diagnostics forwarding (`ADR-0003`, `D7`). | Wrapped behind `FeatureFlags` with fail-safe local defaults. |
 | **`AudioToolbox` Streaming MP3** | Apple System SDK (`iOS 18+`) | Apple System Framework | `ReaderPodCore` (`StreamingMP3AudioPlayer.swift`) | Zero-dependency native Apple framework; retained as canonical progressive MP3 byte-stream player for Edge/Fish/MiMo/Edge-TTS synthesis. | Native Apple framework; zero external dependency risk. |
 
-### 3.2 Cloudflare Edge Workers (`infra/package.json` & `infra/package-lock.json` — 42 locked packages, 0 GPL/AGPL/LGPL)
+### 3.2 Cloudflare Edge Workers (`infra/package.json` & `infra/package-lock.json` — 64 locked packages, 0 GPL/AGPL/LGPL)
 
 | Component | Locked Version | Verified SPDX License | Role & ADR |
 | :--- | :--- | :--- | :--- |
@@ -69,6 +69,9 @@ All production dependencies across iOS, Cloudflare Edge Workers, and Django Back
 | **`postal-mime`** | `4.2.1` | `MIT-0` | Official Cloudflare Email Worker RFC 822 / MIME parser (`ADR-0038`, PR `#45`). Replaces hand-rolled MIME parsing. |
 | **`@resvg/resvg-wasm`** | `^2.6.2` | `MPL-2.0` | Server-side SVG → PNG publisher wordmark conversion into R2 (`ADR-0021`). File-level weak copyleft, unmodified npm dependency in Worker only. |
 | **`@cloudflare/containers`** | `^0.3.7` | `Apache-2.0` | Cloudflare Containers entrypoint binding (`ADR-0001`). |
+| **`ai`** | `^7.1.4` | `Apache-2.0` | Official Vercel AI SDK core used only in Cloudflare Workers for validated structured output/streaming (`ADR-0107`); zero iOS/Web UI dependency. |
+| **`@ai-sdk/openai-compatible`** | `^3.0.103` | `Apache-2.0` | Official Vercel AI SDK OpenAI-compatible provider adapter for Cloudflare AI Gateway `/compat` (`ADR-0107`). |
+| **`zod`** | `^4.6.7` | `MIT` | Runtime schema validation for AI structured outputs (`ADR-0107`); permissive license and Worker-safe. |
 
 ### 3.3 Django Backend (`backend/pyproject.toml` & `backend/uv.lock` — 66 upstream packages, 0 GPL/AGPL)
 

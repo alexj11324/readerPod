@@ -484,6 +484,23 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       const folioJson = await folioResp.json();
       assert.equal(folioJson.code, "KILL_SWITCH_ACTIVE");
 
+      // 2b. AI SDK structured Folio Summary SSE also fails closed before any /compat outbound fetch
+      const summaryResp = await handleLiveCoReaderAsk(
+        new Request("https://api.getreaderpod.app/v1/co-reader/co-reader/summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+          body: JSON.stringify({
+            article_title: "Test",
+            blocks: [{ locator_id: "b1", plain_text: "Thesis text." }],
+          }),
+        }),
+        { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" },
+        true
+      );
+      assert.equal(summaryResp.status, 503);
+      const summaryJson = await summaryResp.json();
+      assert.equal(summaryJson.code, "KILL_SWITCH_ACTIVE");
+
       // 3. Live Folio SSE stream fails closed with HTTP 503 on kill-switch (unless serving 0-cost R2 cache hit)
       const sseBlocked = await handleFolioSseStream({
         env: { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" },
