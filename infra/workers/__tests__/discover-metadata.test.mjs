@@ -1,0 +1,306 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  CURATED_DISCOVER_SOURCES,
+  refreshDiscoverCatalog,
+  resetDiscoverCacheForTests,
+} from "../discover.ts";
+import {
+  DISCOVER_CATALOG_R2_KEY,
+  discoverMetadataNeedsEnrichment,
+  enqueueDiscoverMetadataTasks,
+  handleDiscoverMetadataEnrichQueue,
+} from "../discover-metadata.ts";
+import { sha256Hex } from "../r2-cache.ts";
+
+function makeCasMemoryR2Bucket() {
+  const store = new Map();
+  let version = 0;
+  return {
+    store,
+    async get(key) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        etag: entry.etag,
+        async text() {
+          return entry.raw;
+        },
+        async json() {
+          return JSON.parse(entry.raw);
+        },
+      };
+    },
+    async put(key, value, options = {}) {
+      const existing = store.get(key);
+      const onlyIf = options.onlyIf;
+      if (onlyIf?.etagMatches && existing?.etag !== onlyIf.etagMatches) return null;
+      if (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && existing) return null;
+      version += 1;
+      const etag = `test-etag-${version}`;
+      store.set(key, { raw: typeof value === "string" ? value : String(value), etag });
+      return { key, etag };
+    },
+    async delete(keys) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
+    },
+  };
+}
+
+function makeMemoryQueue() {
+  const batches = [];
+  return {
+    batches,
+    messages: () => batches.flat().map((entry) => entry.body),
+    async send(message) {
+      batches.push([{ body: message }]);
+    },
+    async sendBatch(messages) {
+      batches.push(Array.from(messages));
+    },
+  };
+}
+
+function makePng(width, height) {
+  const bytes = new Uint8Array(64);
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  bytes[16] = (width >>> 24) & 0xff;
+  bytes[17] = (width >>> 16) & 0xff;
+  bytes[18] = (width >>> 8) & 0xff;
+  bytes[19] = width & 0xff;
+  bytes[20] = (height >>> 24) & 0xff;
+  bytes[21] = (height >>> 16) & 0xff;
+  bytes[22] = (height >>> 8) & 0xff;
+  bytes[23] = height & 0xff;
+  return bytes;
+}
+
+function catalogItem(canonicalUrl, overrides = {}) {
+  return {
+    id: `id-${canonicalUrl}`,
+    canonical_url: canonicalUrl,
+    title: "Feed supplied title",
+    summary: "A substantive essay summary supplied by the source feed.",
+    author_name: "Example Publisher",
+    author_slug: "example-publisher",
+    source_slug: "example-source",
+    source_name: "Example Publisher",
+    source_domain: new URL(canonicalUrl).hostname.replace(/^www\./, ""),
+    cover_image_url: null,
+    detected_language: "en",
+    topics: ["tech"],
+    reading_time_minutes: 8,
+    word_count: 1800,
+    published_at: null,
+    quality_weight: 0.9,
+    content_kind: "article",
+    rights_state: "metadata_only",
+    ...overrides,
+  };
+}
+
+describe("Discover persistent metadata enrichment queue", () => {
+  it("refresh does not inline-probe covers and enqueues deterministic domain-grouped persistent tasks", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = makeCasMemoryR2Bucket();
+    const queue = makeMemoryQueue();
+    const originalFetch = globalThis.fetch;
+    const imageFetches = [];
+    const source = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine");
+    const feedFor = (n) => `<?xml version="1.0"?><rss version="2.0"><channel><title>Example ${n}</title>
+      <item><title>Essay ${n}</title><link>https://publisher${n}.example/story-${n}?utm_source=x</link><pubDate>Tue, 08 Dec 2026 09:00:00 GMT</pubDate><description>Substantive essay description ${n}.</description></item>
+      </channel></rss>`;
+    const sources = [1, 2, 3, 4].map((n) => ({
+      ...source,
+      slug: `example-${n}`,
+      name: `Example ${n}`,
+      domain: `publisher${n}.example`,
+      feedUrl: `https://publisher${n}.example/feed.xml`,
+    }));
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (/\.jpg|\.png/.test(target)) imageFetches.push(target);
+      const feedNo = /publisher(\d)\.example\/feed\.xml/.exec(target)?.[1];
+      if (feedNo) {
+        return new Response(feedFor(feedNo), { status: 200, headers: { "content-type": "application/rss+xml" } });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+    try {
+      const snapshot = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+        undefined,
+        sources,
+        { dailyRunDate: "2026-12-09" }
+      );
+      assert.equal(imageFetches.length, 0, "daily refresh must not synchronously probe/rescue images");
+      assert.ok(queue.batches.length > 0, "metadata tasks must be queued");
+      const metadataMessages = queue.messages().filter((message) => message.kind === "discover_metadata_enrich");
+      const queuedItems = metadataMessages.flatMap((message) => message.items || []);
+      assert.equal(queuedItems.length, snapshot.item_count);
+      assert.ok(queuedItems.every((item) => /^[a-f0-9]{64}$/.test(item.task_key)));
+      for (const message of metadataMessages) {
+        const hosts = new Set(message.items.map((item) => new URL(item.canonical_url).hostname));
+        assert.equal(hosts.size, 1, "each queue batch must be domain-grouped for origin rate limiting");
+      }
+      const persisted = JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw);
+      assert.ok(persisted.items.every((item) => item.metadata_enrichment_state === "queued"));
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
+
+  it("consumer uses shared origin metadata extraction, CAS-patches the catalog, and duplicate delivery is idempotent", async () => {
+    const bucket = makeCasMemoryR2Bucket();
+    const canonicalUrl = "https://publisher.example/articles/deep-dive";
+    const item = catalogItem(canonicalUrl);
+    const snapshot = {
+      version: 1,
+      generated_at: "2026-12-09T05:00:00.000Z",
+      daily_run_date: "2026-12-09",
+      items: [item],
+      item_count: 1,
+    };
+    await bucket.put(DISCOVER_CATALOG_R2_KEY, JSON.stringify(snapshot));
+
+    const articleHtml = `<!doctype html><html lang="en"><head>
+      <title>Origin Deep Dive Title</title>
+      <link rel="canonical" href="${canonicalUrl}" />
+      <meta property="og:title" content="Origin Deep Dive Title" />
+      <meta name="author" content="Jane Reporter" />
+      <meta property="og:description" content="Origin supplied description." />
+      <meta property="article:published_time" content="2026-12-08T10:00:00Z" />
+      <meta property="og:image" content="https://images.example/cover.png" />
+      </head><body></body></html>`;
+    const originalFetch = globalThis.fetch;
+    let articleFetches = 0;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === canonicalUrl) {
+        articleFetches += 1;
+        return new Response(articleHtml, { status: 200, headers: { "content-type": "text/html" } });
+      }
+      if (target === "https://images.example/cover.png") {
+        return new Response(makePng(640, 360), { status: 200, headers: { "content-type": "image/png" } });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const taskKey = await sha256Hex(`discover-metadata-v1:${canonicalUrl}`);
+    const makeMessage = () => ({
+      id: "msg-1",
+      timestamp: new Date(),
+      attempts: 1,
+      body: {
+        kind: "discover_metadata_enrich",
+        batch_key: "batch-1",
+        run_date: "2026-12-09",
+        queued_at: "2026-12-09T05:00:00.000Z",
+        items: [{ task_key: taskKey, canonical_url: canonicalUrl, source_slug: "example-source" }],
+      },
+      acked: false,
+      retried: false,
+      ack() {
+        this.acked = true;
+      },
+      retry() {
+        this.retried = true;
+      },
+    });
+
+    try {
+      const first = makeMessage();
+      await handleDiscoverMetadataEnrichQueue([first], { CONTENT_BUCKET: bucket }, undefined);
+      assert.equal(first.acked, true);
+      assert.equal(first.retried, false);
+      const patched = JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items[0];
+      assert.equal(patched.title, "Origin Deep Dive Title");
+      assert.equal(patched.author_name, "Jane Reporter");
+      assert.equal(patched.published_at, "2026-12-08T10:00:00.000Z");
+      assert.equal(patched.cover_image_url, "https://images.example/cover.png");
+      assert.equal(patched.cover_image_width, 640);
+      assert.equal(patched.cover_image_height, 360);
+      assert.equal(patched.cover_image_probed, true);
+      assert.equal(patched.metadata_enrichment_state, "succeeded");
+      assert.equal(articleFetches, 1);
+
+      const second = makeMessage();
+      await handleDiscoverMetadataEnrichQueue([second], { CONTENT_BUCKET: bucket }, undefined);
+      assert.equal(second.acked, true);
+      assert.equal(second.retried, false);
+      assert.equal(articleFetches, 1, "at-least-once duplicate must hit the terminal task ledger, not refetch");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("transient origin failure is retryable with backoff instead of being marked terminal-empty", async () => {
+    const bucket = makeCasMemoryR2Bucket();
+    const canonicalUrl = "https://publisher.example/articles/transient";
+    await bucket.put(
+      DISCOVER_CATALOG_R2_KEY,
+      JSON.stringify({ version: 1, generated_at: "2026-12-09T05:00:00.000Z", items: [catalogItem(canonicalUrl)], item_count: 1 })
+    );
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response("server error", { status: 500 });
+    const taskKey = await sha256Hex(`discover-metadata-v1:${canonicalUrl}`);
+    const message = {
+      id: "msg-retry",
+      timestamp: new Date(),
+      attempts: 1,
+      body: {
+        kind: "discover_metadata_enrich",
+        batch_key: "batch-retry",
+        run_date: "2026-12-09",
+        queued_at: "2026-12-09T05:00:00.000Z",
+        items: [{ task_key: taskKey, canonical_url: canonicalUrl, source_slug: "example-source" }],
+      },
+      acked: false,
+      retryOptions: null,
+      ack() {
+        this.acked = true;
+      },
+      retry(options) {
+        this.retryOptions = options || {};
+      },
+    };
+    try {
+      await handleDiscoverMetadataEnrichQueue([message], { CONTENT_BUCKET: bucket }, undefined);
+      assert.equal(message.acked, false);
+      assert.equal(message.retryOptions.delaySeconds, 60);
+      const patched = JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items[0];
+      assert.equal(patched.metadata_enrichment_state, "retryable_failed");
+      assert.equal(patched.cover_image_url, null);
+      assert.equal(patched.cover_image_probed, undefined);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("terminal/retry metadata states suppress duplicate work until their backoff expires", () => {
+    const item = catalogItem("https://publisher.example/articles/state");
+    assert.equal(discoverMetadataNeedsEnrichment(item), true);
+    item.metadata_enrichment_state = "succeeded";
+    item.metadata_next_retry_at = new Date(Date.now() + 60_000).toISOString();
+    assert.equal(discoverMetadataNeedsEnrichment(item), false);
+    item.metadata_enrichment_state = "retryable_failed";
+    assert.equal(discoverMetadataNeedsEnrichment(item), false);
+    item.metadata_next_retry_at = new Date(Date.now() - 60_000).toISOString();
+    assert.equal(discoverMetadataNeedsEnrichment(item), true);
+  });
+
+  it("enqueue helper chunks large domain groups without fixed 18/150 backlog slices", async () => {
+    const queue = makeMemoryQueue();
+    const items = Array.from({ length: 20 }, (_, index) =>
+      catalogItem(`https://same-host.example/articles/${index}`)
+    );
+    const count = await enqueueDiscoverMetadataTasks({ IMPORT_QUEUE: queue }, items, "2026-12-09", undefined);
+    assert.equal(count, 20);
+    assert.equal(queue.messages().length, 4);
+    assert.deepEqual(queue.messages().map((message) => message.items.length), [6, 6, 6, 2]);
+    assert.ok(queue.messages().every((message) => message.kind === "discover_metadata_enrich"));
+  });
+});

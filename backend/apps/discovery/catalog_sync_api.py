@@ -1,0 +1,213 @@
+"""Authenticated Edge Worker -> PostgreSQL Discover catalog sync endpoints."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any
+
+from django.utils import timezone
+from ninja import Router, Schema, Status
+from pydantic import Field
+
+from apps.discovery.author_api import worker_or_clerk_auth
+from apps.discovery.models import CatalogItem, DiscoverySource
+from apps.discovery.service import _upsert_public_catalog_item
+from apps.library.api import ErrorResponseSchema
+
+router = Router(tags=["discovery-catalog-sync"])
+logger = logging.getLogger(__name__)
+
+MAX_CATALOG_SYNC_BATCH = 100
+
+
+class DiscoverCatalogSyncSourceSchema(Schema):
+    slug: str
+    name: str
+    domain: str
+    feed_url: str
+    adapter: str = "rss"
+    source_category: str = "independent_blog"
+    topics: list[str] = Field(default_factory=list)
+    daily_candidate_budget: int = 35
+
+
+class DiscoverCatalogSyncItemSchema(Schema):
+    canonical_url: str
+    title: str
+    summary: str = ""
+    author_name: str = ""
+    source_slug: str
+    source_name: str
+    source_domain: str
+    cover_image_url: str | None = None
+    detected_language: str = "en"
+    topics: list[str] = Field(default_factory=list)
+    reading_time_minutes: int = 5
+    word_count: int = 1125
+    published_at: datetime | None = None
+    curation_at: datetime | None = None
+    discovered_at: datetime | None = None
+    content_kind: str = CatalogItem.ContentKind.ARTICLE
+    external_guid: str | None = None
+    audio_enclosure_url: str = ""
+    duration_seconds: int | None = None
+    metadata_enrichment_state: str | None = None
+    metadata_failure_reason: str | None = None
+
+
+class DiscoverCatalogSyncBatchSchema(Schema):
+    run_date: str
+    sync_key: str
+    sources: list[DiscoverCatalogSyncSourceSchema] = Field(default_factory=list)
+    items: list[DiscoverCatalogSyncItemSchema] = Field(default_factory=list)
+
+
+class DiscoverCatalogSyncResponseSchema(Schema):
+    ok: bool
+    run_date: str
+    sync_key: str
+    sources_upserted: int
+    items_upserted: int
+    skipped_items: int
+
+
+def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
+    if adapter in {"hn_api", "hn_algolia"}:
+        return DiscoverySource.SourceKind.HN_API
+    if adapter == "apple_podcasts_episodes":
+        return DiscoverySource.SourceKind.PODCAST_CHART
+    if adapter == "xworkmind_ranking":
+        return DiscoverySource.SourceKind.X_RANKING_FEED
+    if source_category == DiscoverySource.SourceCategory.MEDIUM:
+        return DiscoverySource.SourceKind.MEDIUM_CURATED
+    if source_category == DiscoverySource.SourceCategory.SUBSTACK:
+        return DiscoverySource.SourceKind.SUBSTACK_CURATED
+    if source_category == DiscoverySource.SourceCategory.CROSS_MEDIA_CURATED:
+        return DiscoverySource.SourceKind.CURATED_LIST
+    return DiscoverySource.SourceKind.RSS
+
+
+@router.post(
+    "/catalog/upsert-batch",
+    auth=worker_or_clerk_auth,
+    response={200: DiscoverCatalogSyncResponseSchema, 400: ErrorResponseSchema},
+    operation_id="upsertDiscoverCatalogBatch",
+)
+def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatchSchema):
+    """Idempotently upsert Zone A public Edge catalog metadata into the authoritative PostgreSQL catalog.
+
+    The Edge R2 snapshot remains a bounded serving cache; this endpoint is the expand-only
+    replication path that keeps PostgreSQL as the long-term searchable catalog. Upserts are keyed
+    by canonical URL hash, so Cloudflare Queues at-least-once redelivery is safe.
+    """
+    if len(payload.items) > MAX_CATALOG_SYNC_BATCH:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="batch_too_large",
+                message=f"Catalog sync batches are limited to {MAX_CATALOG_SYNC_BATCH} items.",
+            ),
+        )
+
+    source_by_slug: dict[str, DiscoverySource] = {}
+    for source_payload in payload.sources:
+        source, _ = DiscoverySource.objects.update_or_create(
+            feed_url=source_payload.feed_url,
+            defaults={
+                "source_kind": _source_kind_for_adapter(source_payload.adapter, source_payload.source_category),
+                "source_category": source_payload.source_category
+                if source_payload.source_category in DiscoverySource.SourceCategory.values
+                else DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+                "name": source_payload.name,
+                "site_domain": source_payload.domain,
+                "default_topics": source_payload.topics,
+                "is_active": True,
+                "display_scope": DiscoverySource.DisplayScope.METADATA_AND_EXCERPT,
+                "discovery_method": "edge_discover_v2",
+                "feed_verified_at": timezone.now(),
+                "daily_candidate_budget": max(1, source_payload.daily_candidate_budget),
+            },
+        )
+        source_by_slug[source_payload.slug] = source
+
+    upserted = 0
+    skipped = 0
+    now = timezone.now()
+    for item_payload in payload.items:
+        try:
+            catalog_item = _upsert_public_catalog_item(
+                raw_url=item_payload.canonical_url,
+                title=item_payload.title,
+                summary=item_payload.summary,
+                authors=[item_payload.author_name] if item_payload.author_name else [],
+                source=source_by_slug.get(item_payload.source_slug),
+                source_name=item_payload.source_name,
+                topics=item_payload.topics,
+                detected_language=item_payload.detected_language,
+                published_at=item_payload.published_at,
+                word_count=item_payload.word_count,
+                cover_image_url=item_payload.cover_image_url,
+                quality_score=None,
+                content_kind=item_payload.content_kind
+                if item_payload.content_kind in CatalogItem.ContentKind.values
+                else CatalogItem.ContentKind.ARTICLE,
+                audio_enclosure_url=item_payload.audio_enclosure_url,
+                article_access_state="metadata_only",
+            )
+
+            # The Edge snapshot is the freshest Zone A metadata projection. Unlike the initial
+            # creation helper, sync may update existing rows so asynchronous metadata completion
+            # does not wait for a destructive catalog rebuild.
+            if item_payload.title.strip():
+                catalog_item.title = item_payload.title.strip()[:500]
+            if item_payload.summary.strip():
+                catalog_item.summary = item_payload.summary[:320]
+            # PostgreSQL is the long-term catalog: never erase an already recovered truthful cover or
+            # metadata field merely because a later Edge serving snapshot has not completed enrichment yet.
+            if item_payload.cover_image_url:
+                catalog_item.cover_image_url = item_payload.cover_image_url
+            if item_payload.author_name:
+                catalog_item.authors = [
+                    {"name": item_payload.author_name, "slug": item_payload.author_name.lower().replace(" ", "-")}
+                ]
+            catalog_item.source = source_by_slug.get(item_payload.source_slug)
+            catalog_item.source_name = item_payload.source_name[:255]
+            catalog_item.source_domain = item_payload.source_domain[:255]
+            catalog_item.detected_language = item_payload.detected_language or "en"
+            catalog_item.topics = item_payload.topics
+            catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
+            catalog_item.published_at = item_payload.published_at
+            catalog_item.discovered_at = item_payload.discovered_at or now
+            catalog_item.external_guid = item_payload.external_guid or ""
+            catalog_item.duration_seconds = item_payload.duration_seconds
+            catalog_item.audio_enclosure_url = item_payload.audio_enclosure_url or ""
+            catalog_item.rights_state = CatalogItem.RightsState.METADATA_ONLY
+            catalog_item.rights_basis = "edge_discover_metadata_only"
+            catalog_item.last_checked_at = now
+            catalog_item.is_dead_link = False
+            catalog_item.ranking_features = {
+                **(catalog_item.ranking_features or {}),
+                "edge_curation_at": item_payload.curation_at.isoformat() if item_payload.curation_at else None,
+                "edge_metadata_enrichment_state": item_payload.metadata_enrichment_state,
+                "edge_metadata_failure_reason": item_payload.metadata_failure_reason,
+                "edge_sync_key": payload.sync_key,
+                "edge_run_date": payload.run_date,
+            }
+            catalog_item.save()
+            upserted += 1
+        except Exception:
+            logger.exception("discover_catalog_sync_item_failed url=%s", item_payload.canonical_url)
+            skipped += 1
+
+    return Status(
+        200,
+        DiscoverCatalogSyncResponseSchema(
+            ok=True,
+            run_date=payload.run_date,
+            sync_key=payload.sync_key,
+            sources_upserted=len(source_by_slug),
+            items_upserted=upserted,
+            skipped_items=skipped,
+        ),
+    )

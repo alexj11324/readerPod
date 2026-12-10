@@ -58,6 +58,40 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+
+  /discover/catalog/upsert-batch:
+    post:
+      operationId: upsertDiscoverCatalogBatch
+      summary: Authenticated Edge Worker -> PostgreSQL idempotent catalog replication batch
+      description: >
+        Internal service-to-service endpoint used by the Cloudflare Discover pipeline.
+        PostgreSQL is the authoritative long-term searchable Zone A catalog while the
+        Edge R2 catalog is only a bounded serving snapshot. Batches are idempotently
+        keyed by canonical URL hash, limited to 100 items, preserve historical rows,
+        and never erase previously recovered truthful metadata with sparse incomplete snapshots.
+      security:
+        - workerSecretAuth: []
+        - clerkBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiscoverCatalogSyncBatch'
+      responses:
+        '200':
+          description: Catalog batch upserted idempotently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverCatalogSyncResponse'
+        '400':
+          description: Invalid or oversized batch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /discover/sections/{section_key}:
     get:
       operationId: getDiscoverSectionDetail
@@ -273,6 +307,11 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: Clerk-issued JWT verified via Clerk JWKS (ADR 0003)
+    workerSecretAuth:
+      type: apiKey
+      in: header
+      name: X-Worker-Secret
+      description: Cloudflare Worker service-to-service shared secret for internal replication endpoints
 
   schemas:
     DiscoverSectionKey:
@@ -507,6 +546,138 @@ components:
           maxItems: 20
           items:
             type: string
+
+
+    DiscoverCatalogSyncBatch:
+      type: object
+      required: [run_date, sync_key, sources, items]
+      properties:
+        run_date:
+          type: string
+          format: date
+        sync_key:
+          type: string
+          maxLength: 255
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCatalogSyncSource'
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/DiscoverCatalogSyncItem'
+
+    DiscoverCatalogSyncSource:
+      type: object
+      required: [slug, name, domain, feed_url]
+      properties:
+        slug:
+          type: string
+        name:
+          type: string
+        domain:
+          type: string
+        feed_url:
+          type: string
+          format: uri
+        adapter:
+          type: string
+        source_category:
+          type: string
+        topics:
+          type: array
+          items:
+            type: string
+        daily_candidate_budget:
+          type: integer
+          minimum: 1
+
+    DiscoverCatalogSyncItem:
+      type: object
+      required: [canonical_url, title, source_slug, source_name, source_domain]
+      properties:
+        canonical_url:
+          type: string
+          format: uri
+        title:
+          type: string
+        summary:
+          type: string
+        author_name:
+          type: string
+        source_slug:
+          type: string
+        source_name:
+          type: string
+        source_domain:
+          type: string
+        cover_image_url:
+          type: string
+          format: uri
+          nullable: true
+        detected_language:
+          type: string
+        topics:
+          type: array
+          items:
+            type: string
+        reading_time_minutes:
+          type: integer
+          minimum: 1
+        word_count:
+          type: integer
+          minimum: 0
+        published_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Original publisher publication time; null when unknown.
+        curation_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Discovery/curator observation time evidence; never substitutes for published_at.
+        discovered_at:
+          type: string
+          format: date-time
+          nullable: true
+        content_kind:
+          type: string
+        external_guid:
+          type: string
+          nullable: true
+        audio_enclosure_url:
+          type: string
+        duration_seconds:
+          type: integer
+          nullable: true
+        metadata_enrichment_state:
+          type: string
+          nullable: true
+        metadata_failure_reason:
+          type: string
+          nullable: true
+
+    DiscoverCatalogSyncResponse:
+      type: object
+      required: [ok, run_date, sync_key, sources_upserted, items_upserted, skipped_items]
+      properties:
+        ok:
+          type: boolean
+        run_date:
+          type: string
+        sync_key:
+          type: string
+        sources_upserted:
+          type: integer
+          minimum: 0
+        items_upserted:
+          type: integer
+          minimum: 0
+        skipped_items:
+          type: integer
+          minimum: 0
 
     ErrorResponse:
       type: object

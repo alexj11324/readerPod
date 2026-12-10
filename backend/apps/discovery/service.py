@@ -154,6 +154,7 @@ def _upsert_public_catalog_item(
     is_timeless_classic: bool = False,
     content_kind: str = CatalogItem.ContentKind.ARTICLE,
     audio_enclosure_url: str = "",
+    article_access_state: str = CanonicalArticle.AccessState.PUBLIC_FULL,
 ) -> CatalogItem:
     """Create or update a Zone A public CanonicalArticle + CatalogItem with SSRF & dedup guards.
 
@@ -184,13 +185,14 @@ def _upsert_public_catalog_item(
                 "authors": [a["name"] for a in norm_authors],
                 "published_at": published_at,
                 "detected_language": detected_language or "en",
-                "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
+                "access_state": article_access_state,
                 "word_count": word_count,
             },
         )
         if article.access_state not in {
             CanonicalArticle.AccessState.PUBLIC_FULL,
             CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+            CanonicalArticle.AccessState.METADATA_ONLY,
         }:
             raise ValueError(
                 f"Cannot ingest non-public article ({article.access_state}) into Zone A catalog."
