@@ -4418,10 +4418,12 @@ async function fetchR2CatalogArticlesForAuthor(
 // Signal-Driven Multi-Author Publication Classifier (ZERO Hardcoded Lists!)
 // ============================================================================
 
-function looksLikePublicationName(authorName: string, domain: string): boolean {
+export function looksLikePublicationName(authorName: string, domain: string): boolean {
   const clean = authorName.trim().toLowerCase();
   if (!clean) return true;
-  if (clean.includes(".")) return true;
+  // Dots are valid in personal names with initials (for example "Pedro L. Gonzalez").
+  // Only a compact domain-shaped token is publication/platform-like evidence.
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(clean)) return true;
   const domainCore = domain.toLowerCase().replace(/^www\./, "").split(".")[0] || "";
   const compactAuthor = clean.replace(/^the\s+/i, "").replace(/[^a-z0-9]/g, "");
   if (

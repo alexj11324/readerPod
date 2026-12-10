@@ -15,6 +15,7 @@ import {
   layer1RecoveredWorksForProfile,
   mergeAuthorSourceFeedReferences,
   mergeSameAsWithIdentityRevalidation,
+  looksLikePublicationName,
   resolvePersistedAuthorSubscriptionReferences,
   resolveGoogleNewsArticleUrlCachedForAuthorRecall,
   resolveXBioWebsiteIdentity,
@@ -27,6 +28,15 @@ import {
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
 import { decodeGoogleNewsArticleUrlDirect, decodeGoogleNewsTargetsBatch } from "../google-news.ts";
+
+describe("publication-name hygiene", () => {
+  it("does not treat initials in natural-person names as domain-shaped publication names", () => {
+    assert.equal(looksLikePublicationName("Pedro L. Gonzalez", "post.substack.com"), false);
+    assert.equal(looksLikePublicationName("J. R. R. Tolkien", "example.com"), false);
+    assert.equal(looksLikePublicationName("post.substack.com", "post.substack.com"), true);
+    assert.equal(looksLikePublicationName("The Post", "post.substack.com"), true);
+  });
+});
 
 describe("personal-site identity probing", () => {
   it("does not blind-probe firstnamelastname.com without explicit seed evidence", async () => {
