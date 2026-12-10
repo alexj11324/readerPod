@@ -28,6 +28,7 @@ On 2026-12-09, Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, and `#14` revoked all
 4. **User-Initiated On-Demand AI Remains Intact**:
    - When a user explicitly requests Translation, TTS playback, Transcript/STT, or Folio Summary/Q&A inside the Reader, handlers check authorized R2 cache first and invoke configured providers on miss per `#5`/`#7`/`#8`.
    - Browsing Discover, saving an article, opening an article, pull-to-refresh, and library sync MUST NOT trigger generative translation, summary, TTS, or STT.
+   - iOS/library self-healing may fetch lawful public extraction metadata and official RSS `<podcast:transcript>` tracks, but MUST NOT invoke Cloud STT implicitly. The dedicated automatic `transcribeAudioViaCloudSTT` helper is removed so future agents cannot accidentally reintroduce that trigger; only explicit user-initiated Reader/Audio transcription flows may call `CloudSTTClient`.
 
 ### 2. Revoked & Disabled Capabilities
 1. **Zero Discover Background AI Pre-Warming**:
@@ -41,4 +42,4 @@ On 2026-12-09, Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, and `#14` revoked all
 ## Consequences
 
 - Discover background runs produce **0** translation, summary, TTS, STT, embedding, and paid-search requests while preserving instant R2 cache hits and full user-initiated Reader/Folio capabilities.
-- Verified via `infra/workers/__tests__/discover-prewarm.test.mjs`, `infra/workers/__tests__/discover.test.mjs`, and the 7-day production-equivalent Discover V2 regression gate.
+- Locally verified via `infra/workers/__tests__/discover-prewarm.test.mjs`, `infra/workers/__tests__/discover.test.mjs`, the iOS static no-implicit-STT guard, and the offline 7-day production-equivalent Discover V2 regression gate. A continuous 7-day live production trace remains an operational acceptance observation and MUST NOT be claimed complete from tests or PR merge alone.
