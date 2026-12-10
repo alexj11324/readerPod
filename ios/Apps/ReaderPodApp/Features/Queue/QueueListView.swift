@@ -99,14 +99,15 @@ public struct QueueListView: View {
     }
 
     private func highlightCount(for item: LibraryItemViewModel) -> Int {
-        store.annotations.filter { $0.itemID == item.id || $0.articleID == item.articleID }.count
+        store.annotationCount(for: item.id)
     }
 
     public var body: some View {
+        let items = visibleItems
         ZStack {
             surfaceBackground.ignoresSafeArea()
 
-            queueListContent
+            queueListContent(items: items)
         }
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
@@ -164,18 +165,18 @@ public struct QueueListView: View {
         .toolbar {
             if isBulkSelecting {
                 ToolbarItem(placement: .topBarTrailing) {
-                    let allSelected = !visibleItems.isEmpty && selectedIDs.count == visibleItems.count
+                    let allSelected = !items.isEmpty && selectedIDs.count == items.count
                     Button {
                         if allSelected {
                             selectedIDs.removeAll()
                         } else {
-                            selectedIDs = Set(visibleItems.map(\.id))
+                            selectedIDs = Set(items.map(\.id))
                         }
                     } label: {
                         Text(allSelected ? "Deselect All" : "Select All")
                             .font(.subheadline.weight(.semibold))
                     }
-                    .disabled(visibleItems.isEmpty)
+                    .disabled(items.isEmpty)
                 }
 
                 ToolbarItem(placement: .confirmationAction) {
@@ -203,7 +204,7 @@ public struct QueueListView: View {
                         sort: $store.queueSort,
                         showSortOptions: true,
                         showReadStatusFilters: false,
-                        canSelectItems: !visibleItems.isEmpty,
+                        canSelectItems: !items.isEmpty,
                         onOpenFromPhone: { activeSheet = .phoneSetup },
                         onOpenFromComputer: { activeSheet = .desktopSetup },
                         onOpenTags: { activeSheet = .tags },
@@ -367,7 +368,7 @@ public struct QueueListView: View {
     // MARK: - Queue List Content
 
     @ViewBuilder
-    private var queueListContent: some View {
+    private func queueListContent(items: [LibraryItemViewModel]) -> some View {
         List(selection: $selectedIDs) {
             if hasActiveChips && !isBulkSelecting {
                 activeFilterChipsRow
@@ -393,7 +394,7 @@ public struct QueueListView: View {
                 .selectionDisabled(true)
             }
 
-            if visibleItems.isEmpty {
+            if items.isEmpty {
                 VStack(spacing: 12) {
                     Text(emptyStateTitle)
                         .font(.headline)
@@ -424,7 +425,7 @@ public struct QueueListView: View {
                 .listRowSeparator(.hidden)
                 .selectionDisabled(true)
             } else {
-                ForEach(visibleItems) { item in
+                ForEach(items) { item in
                     rowContainer(for: item)
                         .listRowBackground(surfaceBackground)
                         .listRowSeparator(.hidden)
