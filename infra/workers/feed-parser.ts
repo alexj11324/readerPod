@@ -56,6 +56,8 @@ export interface CanonicalFeedEntry {
   has_full_content: boolean;
   body_completeness: FeedBodyCompleteness;
   source_name: string | null;
+  /** Publisher root URL carried by RSS 2.0 `<source url="...">` when present. */
+  source_url?: string | null;
   cover_image_url: string | null;
   enclosures: CanonicalFeedEnclosure[];
   podcast: CanonicalPodcastMeta | null;
@@ -842,11 +844,15 @@ export function parseCanonicalFeed(
           }
         : null;
 
-    const sourceObj = item.source as { title?: string; value?: string } | string | undefined;
+    const sourceObj = item.source as { title?: string; value?: string; url?: string } | string | undefined;
     const sourceName =
       stripHtmlToPlainText(
         typeof sourceObj === "string" ? sourceObj : sourceObj?.title || sourceObj?.value || ""
       ) || title;
+    const sourceUrl =
+      typeof sourceObj === "object" && typeof sourceObj?.url === "string" && sourceObj.url.startsWith("http")
+        ? sourceObj.url
+        : null;
 
     const categories = Array.isArray(item.categories)
       ? dedupeStrings(
@@ -879,6 +885,7 @@ export function parseCanonicalFeed(
       has_full_content: hasFullContent,
       body_completeness: completeness,
       source_name: sourceName,
+      source_url: sourceUrl,
       cover_image_url: coverImageUrl,
       enclosures,
       podcast,

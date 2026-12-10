@@ -922,27 +922,19 @@ export async function deduplicateAndMergeArticles(
   const indexByXSourcePostId = new Map<string, number>();
   const seenTitleKeys = new Set<string>();
 
-  for (const raw of existing) {
-    if (merged.length >= cap) break;
-    const norm = normalizeRegistryArticle(raw);
-    const canonUrl = canonicalizeArticleUrlForDedup(norm.url);
-    if (!canonUrl || !norm.title) continue;
-    const urlHash = await sha256Hex(canonUrl);
-    const xSourcePostId = registryArticleXSourcePostId(norm);
-    const duplicateIdx = indexByHash.get(urlHash) ?? (xSourcePostId ? indexByXSourcePostId.get(xSourcePostId) : undefined);
-    if (duplicateIdx !== undefined) {
-      merged[duplicateIdx] = mergeRegistryArticlePair(merged[duplicateIdx], norm);
-      continue;
-    }
-    indexByHash.set(urlHash, merged.length);
-    if (xSourcePostId) indexByXSourcePostId.set(xSourcePostId, merged.length);
-    if (norm.x_article_verified !== true) seenTitleKeys.add(`${norm.content_kind}:${norm.title.toLowerCase()}`);
-    merged.push(norm);
-  }
+  // Verified long-form X Articles are primary author works, not ordinary social provenance.
+  // Process them as a cross-collection high-priority tier so high-volume native/docs/video
+  // expansion cannot crowd them out regardless of which side of the merge currently holds them.
+  const mergeItems = [
+    ...existing.filter((item) => item.x_article_verified === true).map((raw) => ({ raw, isIncoming: false })),
+    ...incoming.filter((item) => item.x_article_verified === true).map((raw) => ({ raw, isIncoming: true })),
+    ...existing.filter((item) => item.x_article_verified !== true).map((raw) => ({ raw, isIncoming: false })),
+    ...incoming.filter((item) => item.x_article_verified !== true).map((raw) => ({ raw, isIncoming: true })),
+  ];
 
   let addedCount = 0;
-  for (const raw of incoming) {
-    const norm = normalizeRegistryArticle(raw);
+  for (const item of mergeItems) {
+    const norm = normalizeRegistryArticle(item.raw);
     const canonUrl = canonicalizeArticleUrlForDedup(norm.url);
     if (!canonUrl || !norm.title) continue;
     const urlHash = await sha256Hex(canonUrl);
@@ -961,7 +953,7 @@ export async function deduplicateAndMergeArticles(
     if (xSourcePostId) indexByXSourcePostId.set(xSourcePostId, merged.length);
     if (norm.x_article_verified !== true) seenTitleKeys.add(titleKey);
     merged.push(norm);
-    addedCount += 1;
+    if (item.isIncoming) addedCount += 1;
   }
 
   return { merged, addedCount };

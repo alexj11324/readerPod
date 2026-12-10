@@ -1040,6 +1040,35 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.merged.filter((article) => article.content_kind === "article").length, 1);
   });
 
+  it("never lets high-volume feed expansion crowd verified X Articles out of the merge cap", async () => {
+    const nativeRows = Array.from({ length: 200 }, (_, index) => ({
+      title: `Developer documentation ${index}`,
+      url: `https://developers.example/docs/${index}`,
+      published_at: null,
+      source_domain: "developers.example",
+      content_kind: "article",
+    }));
+    const xRows = Array.from({ length: 15 }, (_, index) => {
+      const id = `2000000000000${index}`;
+      return {
+        title: `X long-form article ${index}`,
+        url: `https://x.com/OpenAIDevs/article/${id}`,
+        published_at: null,
+        source_domain: "x.com",
+        content_kind: "x_article",
+        x_article_verified: true,
+        x_article_id: id,
+        x_source_post_id: id,
+      };
+    });
+
+    for (const [existing, incoming] of [[nativeRows, xRows], [xRows, nativeRows]]) {
+      const result = await deduplicateAndMergeArticles(existing, incoming);
+      assert.equal(result.merged.filter((article) => article.content_kind === "x_article").length, 15);
+      assert.equal(result.merged.length, 200);
+    }
+  });
+
   it("enforces strict multi-author isolation: Oliver Bullough and Hannah Wohl on same domain NEVER collide or write bare domain key", async () => {
     const bucket = createMemoryR2();
     const idOliver = await computeDeterministicAuthorId({

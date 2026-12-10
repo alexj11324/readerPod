@@ -47,6 +47,7 @@ describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
               <enclosure url="https://cdn.example.com/ep42.mp3" type="audio/mpeg" length="48123456"/>
               <itunes:duration>42:15</itunes:duration>
               <podcast:transcript url="https://cdn.example.com/ep42.vtt" type="text/vtt"/>
+              <source url="https://www.nytimes.com">The New York Times</source>
               <category>Systems</category>
             </item>
           </channel>
@@ -68,6 +69,8 @@ describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
       assert.equal(entry.has_full_content, true);
       assert.equal(entry.body_completeness, "full");
       assert.equal(entry.cover_image_url, "https://cdn.example.com/ep42-thumb.jpg");
+      assert.equal(entry.source_name, "The New York Times");
+      assert.equal(entry.source_url, "https://www.nytimes.com");
       assert.equal(entry.podcast?.audio_url, "https://cdn.example.com/ep42.mp3");
       assert.equal(entry.podcast?.duration, "2535");
       assert.equal(entry.podcast?.transcript_url, "https://cdn.example.com/ep42.vtt");

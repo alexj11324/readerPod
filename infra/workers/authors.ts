@@ -40,6 +40,7 @@ import {
 } from "./author-firecrawl";
 import { isJevConfigured } from "./jev";
 import { validateSafePublicHttpUrl } from "./url-safety";
+import { isGoogleNewsArticleUrl, resolveGoogleNewsArticleUrl } from "./google-news";
 import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
@@ -2651,7 +2652,32 @@ async function discoverHtmlIndexArticlesWithPagination(
   return { articles: collectedArticles, fetchedUrls, nextArchiveUrls };
 }
 
-async function fetchGoogleNewsRssArticles(authorName: string): Promise<ResolvedAuthorArticle[]> {
+function isExactGoogleNewsAuthorArchiveCandidate(
+  title: string,
+  candidateUrl: string,
+  authorName: string
+): boolean {
+  const targetName = normalizedExactPersonName(authorName);
+  const candidateName = normalizedExactPersonName(title);
+  return Boolean(
+    targetName &&
+      candidateName === targetName &&
+      isAuthorScopedFeedUrl(candidateUrl, authorName) &&
+      validateSafePublicHttpUrl(candidateUrl).ok
+  );
+}
+
+function googleNewsEvidenceHostMatchesArticle(candidate: ResolvedAuthorArticle, articleUrl: string): boolean {
+  const sourceHost = normalizeRegistryDomain(candidate.evidence_source_url || "") || normalizeRegistryDomain(candidate.source_domain || "");
+  const articleHost = normalizeRegistryDomain(articleUrl);
+  return Boolean(sourceHost && articleHost && sourceHost === articleHost);
+}
+
+async function fetchGoogleNewsRssArticles(
+  authorName: string,
+  publisherDomain?: string | null,
+  shouldDecodeWrapper?: (title: string) => boolean
+): Promise<ResolvedAuthorArticle[]> {
   const trimmed = authorName.trim();
   if (!trimmed || trimmed.includes(".") || trimmed.split(/\s+/).length < 2) {
     return [];
@@ -2659,7 +2685,9 @@ async function fetchGoogleNewsRssArticles(authorName: string): Promise<ResolvedA
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
   try {
-    const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(`"${trimmed}"`)}&hl=en-US&gl=US&ceid=US:en`;
+    const cleanPublisherDomain = (publisherDomain || "").trim().toLowerCase().replace(/^www\./, "");
+    const query = cleanPublisherDomain ? `"${trimmed}" site:${cleanPublisherDomain}` : `"${trimmed}"`;
+    const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`;
     const resp = await fetch(rssUrl, {
       method: "GET",
       redirect: "follow",
@@ -2674,19 +2702,35 @@ async function fetchGoogleNewsRssArticles(authorName: string): Promise<ResolvedA
     const parsedFeed = parseCanonicalFeed(xml, rssUrl, { maxEntries: 15 });
     if (!parsedFeed) return [];
     const items: ResolvedAuthorArticle[] = [];
-    for (const entry of parsedFeed.entries.slice(0, 15)) {
+    const entries = parsedFeed.entries.slice(0, 15);
+    const decodedTargets = await Promise.all(
+      entries.map((entry) => {
+        if (!isGoogleNewsArticleUrl(entry.url)) return Promise.resolve({ targetUrl: null });
+        const titleForDecision = entry.title || "";
+        if (shouldDecodeWrapper && !shouldDecodeWrapper(titleForDecision)) return Promise.resolve({ targetUrl: null });
+        return resolveGoogleNewsArticleUrl(entry.url).catch(() => ({ targetUrl: null }));
+      })
+    );
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index];
       let title = entry.title;
       const sourceName = entry.source_name && entry.source_name !== parsedFeed.title ? entry.source_name : null;
       if (sourceName && title.endsWith(` - ${sourceName}`)) {
         title = title.slice(0, -(sourceName.length + 3)).trim();
       }
       if (!title || !entry.url.startsWith("http")) continue;
+      const resolvedTarget = decodedTargets[index]?.targetUrl || null;
+      const canonicalUrl = resolvedTarget || entry.url;
+      const publisherSourceUrl = entry.source_url || null;
       items.push({
         title,
-        url: entry.url,
+        url: canonicalUrl,
         published_at: entry.published_at,
         summary: null,
+        source_domain: extractArticleOwnDomain(publisherSourceUrl || canonicalUrl, ""),
         source_name: sourceName,
+        evidence_url: entry.url,
+        evidence_source_url: publisherSourceUrl,
       });
     }
     return items;
@@ -5673,6 +5717,7 @@ async function enrichMultiAuthorWriter(
   });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
+  let googleNewsCandidates: ResolvedAuthorArticle[] = [];
 
   const normalizeComparableUrl = (u?: string | null): string =>
     (u || "").trim().toLowerCase().replace(/\/+$/, "");
@@ -5971,6 +6016,89 @@ async function enrichMultiAuthorWriter(
     }
   }
 
+
+  // Google News is a free recall-candidate layer, not an acceptance decision. Exact
+  // author-name items can reveal publisher author archives that ordinary CMS probes miss;
+  // those archives then enter the normal Layer 1/archive verification pipeline.
+  if (rawAuthor.split(/\s+/).length >= 2) {
+    const targetedGoogleCandidates = await fetchGoogleNewsRssArticles(rawAuthor, domain);
+    const broadGoogleCandidates = domain
+      ? await fetchGoogleNewsRssArticles(rawAuthor, null, (title) => {
+          const sourceStripped = title.replace(/\s+-\s+[^-]+$/, "").trim();
+          return normalizedExactPersonName(sourceStripped) === normalizedExactPersonName(rawAuthor);
+        })
+      : [];
+    googleNewsCandidates = Array.from(
+      new Map(
+        [...targetedGoogleCandidates, ...broadGoogleCandidates].map((candidate) => [
+          canonicalArticleMatchKey(candidate.url) || canonicalArticleMatchKey(candidate.evidence_url || candidate.url),
+          candidate,
+        ] as const)
+      ).values()
+    );
+    const discoveredArchiveUrls = new Set<string>();
+    for (const candidate of googleNewsCandidates) {
+      if (!isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, rawAuthor)) continue;
+      if (sameAs.has(candidate.url)) continue;
+      sameAs.add(candidate.url);
+      discoveredArchiveUrls.add(candidate.url);
+      if (normalizeRegistryDomain(candidate.url) === domain && !publisherAuthorProfileUrl) {
+        publisherAuthorProfileUrl = candidate.url;
+      }
+    }
+
+    if (discoveredArchiveUrls.size > 0) {
+      const fromGoogleNewsIdentities = await discoverAuthorViaLayer1(
+        {
+          domain,
+          authorName: rawAuthor,
+          isPersonalSite: false,
+          articleUrl: articlePage?.finalUrl || safeArticleUrl,
+          articleHtml: articlePage?.html || null,
+          profileUrl: profilePage?.finalUrl || publisherAuthorProfileUrl || null,
+          profileHtml: profilePage?.html || null,
+          sameAs: Array.from(sameAs),
+        },
+        env
+      );
+      if (fromGoogleNewsIdentities.layer !== "none") {
+        layer1 =
+          layer1.layer === "none"
+            ? fromGoogleNewsIdentities
+            : mergeLayer1AuthorDiscoveryResults(fromGoogleNewsIdentities, layer1);
+      }
+    }
+  }
+
+  // A user-supplied direct article is a high-value candidate, not automatic truth. When
+  // publisher HTML is bot-blocked, an exact decoded Google News item for the same canonical
+  // URL on the same publisher source can verify that input; arbitrary Google results are not
+  // admitted through this path. Titles phrased as "<work>, by <author>" usually describe the
+  // author's book rather than an article written by them, so they fail closed.
+  if (safeArticleUrl && !articles.some((article) => canonicalArticleMatchKey(article.url) === canonicalArticleMatchKey(safeArticleUrl))) {
+    const directKey = canonicalArticleMatchKey(safeArticleUrl);
+    const directGoogleEvidence = googleNewsCandidates.find((candidate) => {
+      if (canonicalArticleMatchKey(candidate.url) !== directKey) return false;
+      if (!googleNewsEvidenceHostMatchesArticle(candidate, safeArticleUrl)) return false;
+      const escapedAuthor = rawAuthor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return !new RegExp(`\\bby\\s+${escapedAuthor}\\b`, "i").test(candidate.title);
+    });
+    if (directGoogleEvidence) {
+      appendArticle({
+        title: directGoogleEvidence.title,
+        url: directGoogleEvidence.url,
+        published_at: directGoogleEvidence.published_at,
+        summary: null,
+        source_domain: extractArticleOwnDomain(directGoogleEvidence.url, domain),
+        source_name: directGoogleEvidence.source_name,
+        content_kind: "article",
+        author_name: rawAuthor,
+        evidence_url: directGoogleEvidence.evidence_url || directGoogleEvidence.url,
+        evidence_source_url: directGoogleEvidence.evidence_source_url || directGoogleEvidence.url,
+        author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+      });
+    }
+  }
 
   if (!wikidataIdentityTrusted && profilePage && wikidataIdentity) {
     const publisherTargetIdentity = extractTargetPersonIdentityLinksFromHtml(
@@ -6401,7 +6529,13 @@ async function enrichMultiAuthorWriter(
       articles: finalArticles,
       fetchedPageUrls,
       nextArchiveUrls,
-      deepDiscoveryCompleted: deepDiscoveryCompleted && !nativeProfileAttributionIncomplete,
+      deepDiscoveryCompleted:
+        deepDiscoveryCompleted &&
+        !nativeProfileAttributionIncomplete &&
+        Boolean(
+          !safeArticleUrl ||
+            articles.some((article) => canonicalArticleMatchKey(article.url) === canonicalArticleMatchKey(safeArticleUrl))
+        ),
       deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
