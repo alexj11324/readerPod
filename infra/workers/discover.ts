@@ -61,6 +61,7 @@ import {
   recordJevUsageBatch,
   rerankCandidatesWithJev,
   resolveJevTransport,
+  type JevAnswer,
   type JevContentFormat,
   type JevEnv,
   type JevRouteMode,
@@ -197,6 +198,15 @@ export interface DiscoverCatalogArticle {
   jev_assessed_at?: string | null;
   jev_composite_score?: number | null;
   jev_triage_action?: JevTriageAction;
+  jev_evidence_level?: "metadata_only" | "excerpt" | null;
+  jev_answers?: Record<string, JevAnswer> | null;
+  jev_primary_topic?: string | null;
+  jev_secondary_topics?: string[] | null;
+  jev_input_tokens?: number | null;
+  jev_output_tokens?: number | null;
+  jev_estimated_cost_usd?: number | null;
+  jev_request_correlation_id?: string | null;
+  jev_model_id?: string | null;
 }
 
 export interface DiscoverCatalogSnapshot {
@@ -4093,6 +4103,15 @@ export async function refreshDiscoverCatalog(
           item.jev_assessed_at = new Date().toISOString();
           item.jev_composite_score = decision.compositeScore ?? null;
           item.jev_triage_action = decision.triageAction;
+          item.jev_evidence_level = decision.evidenceLevel ?? null;
+          item.jev_answers = decision.answers ?? null;
+          item.jev_primary_topic = decision.primaryTopic ?? null;
+          item.jev_secondary_topics = decision.secondaryTopics;
+          item.jev_input_tokens = decision.inputTokens;
+          item.jev_output_tokens = decision.outputTokens;
+          item.jev_estimated_cost_usd = decision.estimatedCostUsd;
+          item.jev_request_correlation_id = decision.requestCorrelationId ?? null;
+          item.jev_model_id = decision.modelId ?? null;
           if (decision.primaryTopic) {
             const mergedTopics = [
               decision.primaryTopic,

@@ -740,6 +740,10 @@ export interface JevArticleIntelDecision {
   estimatedCostUsd: number;
   httpStatus?: number;
   errorDetail?: string;
+  evidenceLevel?: "metadata_only" | "excerpt";
+  answers?: Record<string, JevAnswer>;
+  requestCorrelationId?: string;
+  modelId?: string;
 }
 
 export const JEV_CONTENT_FORMAT_CRITERIA: Record<JevContentFormat, string> = {
@@ -1008,6 +1012,7 @@ export async function classifyDiscoverArticleWithJev(
   const cleanSummary = item.summary.trim();
   const hasSummary = cleanSummary.length >= 40;
   const evidenceLevel = hasSummary ? "excerpt" : "metadata_only";
+  const requestCorrelationId = crypto.randomUUID();
   const outcome = await callJevSystemOne(
     env,
     {
@@ -1061,6 +1066,10 @@ export async function classifyDiscoverArticleWithJev(
     outputTokens: outcome.response.usage.output_tokens,
     estimatedCostUsd: outcome.estimatedCostUsd,
     httpStatus: outcome.httpStatus,
+    evidenceLevel,
+    answers: outcome.response.answers,
+    requestCorrelationId,
+    modelId: outcome.response.model,
   };
 }
 
@@ -1200,6 +1209,7 @@ export async function classifyDiscoverArticleBatchWithJev(
         }
 
         const estimatedInputTokens = 400 + chunk.slice.length * 1_500;
+        const requestCorrelationId = crypto.randomUUID();
         const outcome = await callJevSystemOne(
           env,
           { articles: articlesState },
@@ -1213,12 +1223,12 @@ export async function classifyDiscoverArticleBatchWithJev(
             action: "discover:jev_article_intel_batch",
           }
         );
-        return { chunk, hasSummaryFlags, outcome };
+        return { chunk, hasSummaryFlags, outcome, requestCorrelationId };
       })
     );
 
     let waveAllHardFailed = true;
-    for (const { chunk, hasSummaryFlags, outcome } of waveOutcomes) {
+    for (const { chunk, hasSummaryFlags, outcome, requestCorrelationId } of waveOutcomes) {
       requestCount += 1;
       if (!outcome.ok || !outcome.response) {
         const errCode = `http_${outcome.httpStatus ?? 0}:${outcome.errorDetail || outcome.unavailableReason || "unavailable"}`;
@@ -1287,6 +1297,10 @@ export async function classifyDiscoverArticleBatchWithJev(
           outputTokens: perItemOutputTokens,
           estimatedCostUsd: perItemCost,
           httpStatus: outcome.httpStatus,
+          evidenceLevel: hasSummaryFlags[i] ? "excerpt" : "metadata_only",
+          answers: itemAnswers,
+          requestCorrelationId,
+          modelId: outcome.response.model,
         };
       }
     }

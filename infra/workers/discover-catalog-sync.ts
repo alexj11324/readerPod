@@ -551,6 +551,15 @@ function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
     jev_assessed_at: item.jev_assessed_at || null,
     jev_composite_score: item.jev_composite_score ?? null,
     jev_triage_action: item.jev_triage_action || null,
+    jev_evidence_level: item.jev_evidence_level || null,
+    jev_answers: item.jev_answers || null,
+    jev_primary_topic: item.jev_primary_topic || null,
+    jev_secondary_topics: item.jev_secondary_topics || [],
+    jev_input_tokens: item.jev_input_tokens ?? null,
+    jev_output_tokens: item.jev_output_tokens ?? null,
+    jev_estimated_cost_usd: item.jev_estimated_cost_usd ?? null,
+    jev_request_correlation_id: item.jev_request_correlation_id || null,
+    jev_model_id: item.jev_model_id || null,
   };
 }
 

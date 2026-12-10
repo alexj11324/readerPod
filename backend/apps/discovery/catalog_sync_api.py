@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -13,7 +15,12 @@ from pydantic import Field
 
 from apps.discovery.author_api import worker_secret_auth
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
-from apps.discovery.models import CatalogItem, DiscoverDailyRunLedger, DiscoverySource
+from apps.discovery.models import (
+    ArticleDecision,
+    CatalogItem,
+    DiscoverDailyRunLedger,
+    DiscoverySource,
+)
 from apps.discovery.service import _upsert_public_catalog_item
 from apps.discovery.slugs import author_slug
 from apps.library.api import ErrorResponseSchema
@@ -68,6 +75,15 @@ class DiscoverCatalogSyncItemSchema(Schema):
     jev_assessed_at: datetime | None = None
     jev_composite_score: float | None = None
     jev_triage_action: str | None = None
+    jev_evidence_level: str | None = None
+    jev_answers: dict[str, Any] | None = None
+    jev_primary_topic: str | None = None
+    jev_secondary_topics: list[str] = Field(default_factory=list)
+    jev_input_tokens: int | None = None
+    jev_output_tokens: int | None = None
+    jev_estimated_cost_usd: float | None = None
+    jev_request_correlation_id: str | None = None
+    jev_model_id: str | None = None
 
 
 class DiscoverCatalogSyncRunSchema(Schema):
@@ -223,6 +239,78 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
         if ledger.started_at is None or incoming_generated_at < ledger.started_at:
             ledger.started_at = incoming_generated_at
         ledger.save()
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _edge_decision_evidence_hash(item_payload: DiscoverCatalogSyncItemSchema, evidence_level: str) -> str:
+    summary = (item_payload.summary or "").strip()
+    state = {
+        "title": item_payload.title[:240],
+        "source": item_payload.source_name[:100],
+        "domain": item_payload.source_domain[:100],
+        "content_kind": item_payload.content_kind or "article",
+        "evidence_level": evidence_level,
+    }
+    if len(summary) >= 40:
+        state["excerpt"] = summary[:420]
+    return hashlib.sha256(_canonical_json(state).encode()).hexdigest()
+
+
+def _build_edge_article_decision(
+    catalog_item: CatalogItem,
+    item_payload: DiscoverCatalogSyncItemSchema,
+) -> ArticleDecision | None:
+    """Build the immutable Edge Jev decision row for one exact replicated evidence version."""
+    answers = item_payload.jev_answers or {}
+    question_set_version = item_payload.jev_intel_version or ""
+    if (
+        not item_payload.jev_assessed
+        or not question_set_version
+        or not answers
+        or item_payload.jev_triage_action not in CatalogItem.TriageAction.values
+    ):
+        return None
+    evidence_level = (
+        item_payload.jev_evidence_level
+        if item_payload.jev_evidence_level in ArticleDecision.EvidenceLevel.values
+        else (
+            ArticleDecision.EvidenceLevel.EXCERPT
+            if len((item_payload.summary or "").strip()) >= 40
+            else ArticleDecision.EvidenceLevel.METADATA_ONLY
+        )
+    )
+    evidence_hash = _edge_decision_evidence_hash(item_payload, evidence_level)
+    content_hash = catalog_item.content_hash or catalog_item.url_hash
+    idempotency_key = hashlib.sha256(
+        f"{catalog_item.id}|v{catalog_item.content_version}|{evidence_level}|{evidence_hash[:16]}|{question_set_version}".encode()
+    ).hexdigest()[:64]
+    return ArticleDecision(
+        catalog_item=catalog_item,
+        idempotency_key=idempotency_key,
+        content_hash=content_hash,
+        content_version=catalog_item.content_version,
+        visibility_scope="zone_a_public",
+        evidence_level=evidence_level,
+        evidence_hash=evidence_hash,
+        model_id=(item_payload.jev_model_id or "jev-1.14.0")[:64],
+        question_set_version=question_set_version,
+        answers_json=answers,
+        composite_score=item_payload.jev_composite_score,
+        triage_action=item_payload.jev_triage_action,
+        primary_topic=(item_payload.jev_primary_topic or "")[:64],
+        secondary_topics=item_payload.jev_secondary_topics or [],
+        content_type=item_payload.jev_content_format or "",
+        audience_depth="",
+        timeliness_type=item_payload.jev_timeliness_type or "",
+        input_tokens=max(0, item_payload.jev_input_tokens or 0),
+        output_tokens=max(0, item_payload.jev_output_tokens or 0),
+        estimated_cost_usd=max(0.0, item_payload.jev_estimated_cost_usd or 0.0),
+        status=ArticleDecision.DecisionStatus.COMPLETED,
+        request_correlation_id=(item_payload.jev_request_correlation_id or "")[:64],
+    )
 
 
 def _author_name_key(name: str) -> str:
@@ -386,6 +474,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     upserted = 0
     skipped = 0
     now = timezone.now()
+    decision_rows: list[ArticleDecision] = []
     for item_payload in payload.items:
         try:
             preexisting_withdrawn = False
@@ -548,10 +637,23 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                             ranking_features.pop("jev_replication_reactivation_blocked", None)
                 catalog_item.ranking_features = ranking_features
                 catalog_item.save()
+            if can_apply_jev:
+                decision = _build_edge_article_decision(catalog_item, item_payload)
+                if decision is not None:
+                    decision_rows.append(decision)
             upserted += 1
         except Exception:
             logger.exception("discover_catalog_sync_item_failed url=%s", item_payload.canonical_url)
             skipped += 1
+
+    if decision_rows:
+        try:
+            # A decision row is immutable for one article/content/evidence/question-set version.
+            # Create-if-absent keeps retries O(1) in bulk and never overwrites manual review rows.
+            ArticleDecision.objects.bulk_create(decision_rows, ignore_conflicts=True)
+        except Exception:
+            logger.exception("discover_catalog_sync_decision_bulk_write_failed count=%s", len(decision_rows))
+            skipped += len(decision_rows)
 
     if payload.run is not None:
         _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
