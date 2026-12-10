@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from django.test import Client
+from django.utils import timezone
 
 from apps.accounts.auth import ClerkBearerAuth
 from apps.accounts.models import UserProfile
@@ -395,5 +396,297 @@ def test_sspai_summary_only_and_truncated_content_encoded_never_marked_ready(use
     )
     assert full_item.import_status == LibraryItem.ImportStatus.READY
     assert full_item.article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+    assert full_item.article.content_json or full_item.article.r2_markdown_key or full_item.article.r2_content_key
+    assert full_item.article.word_count > 20
 
 
+
+
+@pytest.mark.django_db
+def test_internal_due_feeds_and_poll_use_worker_secret_and_existing_ingestion_service(
+    monkeypatch, users, auth_client
+):
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-worker-secret")
+    feed = FeedSource.objects.create(
+        canonical_feed_url="https://paulgraham.com/rss.xml",
+        title="Paul Graham Essays",
+        next_poll_at=datetime(2026, 12, 10, 0, 0, tzinfo=UTC),
+    )
+    FeedSubscription.objects.create(user=users["alice"], feed=feed, status=FeedSubscription.Status.ACTIVE)
+    not_due = FeedSource.objects.create(
+        canonical_feed_url="https://example.com/not-due.xml",
+        next_poll_at=timezone.now() + timedelta(hours=2),
+    )
+    FeedSubscription.objects.create(user=users["alice"], feed=not_due, status=FeedSubscription.Status.ACTIVE)
+
+    denied = auth_client.get("/v1/internal/feeds/due")
+    assert denied.status_code == 401
+
+    headers = {"HTTP_X_WORKER_SECRET": "test-rss-worker-secret"}
+    due = auth_client.get("/v1/internal/feeds/due", **headers)
+    assert due.status_code == 200, due.content
+    assert [item["id"] for item in due.json()["feeds"]] == [str(feed.id)]
+    assert due.json()["feeds"][0]["canonical_feed_url"] == feed.canonical_feed_url
+
+    def fake_fetch(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
+        return FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag='"etag-v2"')
+
+    monkeypatch.setattr(ingestion_service, "default_feed_fetcher", fake_fetch)
+    polled = auth_client.post(
+        f"/v1/internal/feeds/{feed.id}/poll",
+        data=json.dumps({"feed_id": str(feed.id), "canonical_feed_url": feed.canonical_feed_url}),
+        content_type="application/json",
+        **headers,
+    )
+    assert polled.status_code == 200, polled.content
+    body = polled.json()
+    assert body["status"] == "ok"
+    assert body["entries_created"] == 2
+    assert len(body["new_import_jobs"]) == 2
+    assert {job["source_type"] for job in body["new_import_jobs"]} == {"web"}
+    assert LibraryItem.objects.filter(user=users["alice"], saved_via=LibraryItem.SavedVia.RSS).count() == 2
+    from apps.extraction.models import ImportJob
+    assert ImportJob.objects.filter(user=users["alice"], source_type="web").count() == 2
+
+    mismatch = auth_client.post(
+        f"/v1/internal/feeds/{feed.id}/poll",
+        data=json.dumps({"feed_id": str(feed.id), "canonical_feed_url": "https://evil.example.com/rss.xml"}),
+        content_type="application/json",
+        **headers,
+    )
+    assert mismatch.status_code == 409
+
+
+@pytest.mark.django_db
+def test_internal_import_process_is_idempotent_and_uses_shared_extraction_processor(
+    monkeypatch, users, auth_client
+):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.ingestion import internal_api
+    from apps.library.models import CanonicalArticle
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-worker-secret")
+    user = users["alice"]
+    url = "https://paulgraham.com/greatwork.html"
+    canonical_url, url_hash = canonicalize_url(url)
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        owner_user=None,
+        source_domain="paulgraham.com",
+        title=canonical_url,
+        detected_language="en",
+        access_state=CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+    )
+    item = LibraryItem.objects.create(
+        user=user,
+        article=article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-import-test",
+        submitted_url=canonical_url,
+        source_type="web",
+        status=ImportJob.Status.QUEUED,
+    )
+
+    calls = []
+
+    def fake_mark(*, article, item, job):
+        calls.append((article.id, item.id, job.id))
+        job.status = ImportJob.Status.COMPLETED
+        job.completed_at = timezone.now()
+        job.save(update_fields=["status", "completed_at"])
+        return job
+
+    monkeypatch.setattr(internal_api, "mark_import_job_extracted", fake_mark)
+    headers = {"HTTP_X_WORKER_SECRET": "test-rss-worker-secret"}
+    payload = {
+        "job_id": str(job.id),
+        "url": url,
+        "user_id": str(user.id),
+        "source_type": "web",
+        "idempotency_key": "rss-import:test",
+    }
+    first = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(payload),
+        content_type="application/json",
+        **headers,
+    )
+    assert first.status_code == 200, first.content
+    assert first.json()["status"] == "completed"
+    assert calls == [(article.id, item.id, job.id)]
+
+    second = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(payload),
+        content_type="application/json",
+        **headers,
+    )
+    assert second.status_code == 200
+    assert second.json()["deduplicated"] is True
+    assert len(calls) == 1
+
+    wrong_user = dict(payload, user_id=str(users["bob"].id))
+    conflict = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(wrong_user),
+        content_type="application/json",
+        **headers,
+    )
+    assert conflict.status_code == 409
+
+
+@pytest.mark.django_db
+def test_internal_import_processing_lease_dedupes_active_duplicate_and_recovers_stale_claim(
+    monkeypatch, users, auth_client
+):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.ingestion import internal_api
+    from apps.library.models import CanonicalArticle
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-worker-secret")
+    user = users["alice"]
+    canonical_url, url_hash = canonicalize_url("https://example.org/lease-test")
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        source_domain="example.org",
+        title=canonical_url,
+    )
+    LibraryItem.objects.create(
+        user=user,
+        article=article,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-import-lease-test",
+        submitted_url=canonical_url,
+        source_type="web",
+        status=ImportJob.Status.FETCHING,
+        processing_started_at=timezone.now(),
+        retry_count=1,
+    )
+    calls = []
+    monkeypatch.setattr(
+        internal_api,
+        "mark_import_job_extracted",
+        lambda **kwargs: calls.append(kwargs) or kwargs["job"],
+    )
+    headers = {"HTTP_X_WORKER_SECRET": "test-rss-worker-secret"}
+    payload = {"job_id": str(job.id), "url": canonical_url, "user_id": str(user.id)}
+
+    active = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(payload),
+        content_type="application/json",
+        **headers,
+    )
+    assert active.status_code == 503
+    assert active.json()["code"] == "import_processing_in_progress"
+    assert calls == []
+
+    job.processing_started_at = timezone.now() - timedelta(minutes=4)
+    job.save(update_fields=["processing_started_at"])
+    stale = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(payload),
+        content_type="application/json",
+        **headers,
+    )
+    assert stale.status_code == 200
+    assert len(calls) == 1
+    job.refresh_from_db()
+    assert job.retry_count == 2
+    assert job.processing_started_at is not None
+
+
+@pytest.mark.django_db
+def test_internal_due_feeds_includes_errored_subscriptions_for_recovery(monkeypatch, users, auth_client):
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-worker-secret")
+    feed = FeedSource.objects.create(
+        canonical_feed_url="https://example.org/recoverable.xml",
+        next_poll_at=timezone.now() - timedelta(minutes=1),
+    )
+    FeedSubscription.objects.create(user=users["alice"], feed=feed, status=FeedSubscription.Status.ERROR)
+    response = auth_client.get(
+        "/v1/internal/feeds/due",
+        HTTP_X_WORKER_SECRET="test-rss-worker-secret",
+    )
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()["feeds"]] == [str(feed.id)]
+
+
+def test_default_feed_fetcher_rejects_redirects_to_private_network(monkeypatch):
+    import socket
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "feed.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    real_client = ingestion_service.httpx.Client
+
+    def handler(request):
+        return ingestion_service.httpx.Response(
+            302,
+            headers={"location": "http://127.0.0.1/internal-feed.xml"},
+            request=request,
+        )
+
+    transport = ingestion_service.httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        ingestion_service.httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(*args, transport=transport, **kwargs),
+    )
+
+    with pytest.raises(FeedFetchError) as excinfo:
+        ingestion_service.default_feed_fetcher("https://feed.example/rss.xml")
+    assert excinfo.value.error_code == "unsafe_redirect"
+
+
+def test_default_feed_fetcher_enforces_response_byte_cap(monkeypatch):
+    import socket
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "feed.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    real_client = ingestion_service.httpx.Client
+
+    def handler(request):
+        return ingestion_service.httpx.Response(
+            200,
+            headers={"content-type": "application/rss+xml"},
+            content=b"x" * (ingestion_service.MAX_FEED_RESPONSE_BYTES + 1),
+            request=request,
+        )
+
+    transport = ingestion_service.httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        ingestion_service.httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(*args, transport=transport, **kwargs),
+    )
+
+    with pytest.raises(FeedFetchError) as excinfo:
+        ingestion_service.default_feed_fetcher("https://feed.example/rss.xml")
+    assert excinfo.value.error_code == "response_too_large"

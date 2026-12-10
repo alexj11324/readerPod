@@ -35,7 +35,7 @@ from apps.extraction.security import (
     canonicalize_url,
     detect_source_type,
 )
-from apps.extraction.service import ContentExtractionService
+from apps.library.import_processing import article_has_stored_content, mark_import_job_extracted
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import (
     TenantIsolationError,
@@ -298,7 +298,7 @@ _VALID_SPAN_KINDS = frozenset({"bold", "italic", "code", "strike", "link"})
 
 
 def _article_has_stored_content(article: CanonicalArticle) -> bool:
-    return bool(article.r2_markdown_key or article.r2_content_key or article.content_json)
+    return article_has_stored_content(article)
 
 
 def _serialize_rich_spans(raw_spans: Any) -> list[RichSpanSchema]:
@@ -801,44 +801,7 @@ def import_content_url(
         and not _article_has_stored_content(article)
     ):
         try:
-            extracted = ContentExtractionService().extract(canonical_url)
-            content_payload = extracted.to_content_payload(
-                str(article.id), content_version=article.content_version
-            )
-            article_content_repo.write_article_content(
-                article,
-                blocks=list(content_payload.get("blocks") or []),
-                detected_language=extracted.detected_language or "en",
-                save_article=False,
-            )
-            article.title = extracted.title or article.title
-            article.authors = extracted.authors or []
-            article.word_count = extracted.word_count
-            article.detected_language = extracted.detected_language or "en"
-            article.access_state = extracted.access_state
-            article.fallback_reason = extracted.fallback_reason
-            article.save(
-                update_fields=[
-                    "title",
-                    "authors",
-                    "word_count",
-                    "detected_language",
-                    "access_state",
-                    "fallback_reason",
-                    "r2_content_key",
-                    "content_json",
-                    "content_format",
-                    "r2_markdown_key",
-                    "r2_sidecar_key",
-                    "content_sha256",
-                    "updated_at",
-                ]
-            )
-            item.import_status = LibraryItem.ImportStatus.READY
-            item.save(update_fields=["import_status"])
-            job.status = ImportJob.Status.COMPLETED
-            job.completed_at = timezone.now()
-            job.save(update_fields=["status", "completed_at"])
+            mark_import_job_extracted(article=article, item=item, job=job)
         except Exception as exc:
             job.status = ImportJob.Status.FAILED
             job.error_category = type(exc).__name__[:64]

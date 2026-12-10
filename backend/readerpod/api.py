@@ -13,6 +13,7 @@ from apps.discovery.catalog_sync_api import router as discovery_catalog_sync_rou
 from apps.discovery.publisher_api import router as publishers_router
 from apps.extended.api import router as extended_router
 from apps.ingestion.api import router as ingestion_router
+from apps.ingestion.internal_api import router as ingestion_internal_router
 from apps.library.api import router as library_router
 from apps.sync.api import router as sync_router
 from apps.translation.api import router as translation_router
@@ -28,6 +29,7 @@ api = NinjaAPI(
 
 api.add_router("/library", library_router, tags=["library"])
 api.add_router("/feeds", ingestion_router, tags=["feeds"])
+api.add_router("/internal", ingestion_internal_router, tags=["internal-ingestion"])
 api.add_router("/discover", discovery_router, tags=["discovery"])
 api.add_router("/discover", discovery_catalog_sync_router, tags=["discovery-catalog-sync"])
 api.add_router("/authors", authors_router, tags=["authors"])

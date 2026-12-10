@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  IMPORT_JOBS_QUEUE_NAME,
+  RssIngestionWorkflow,
+  handleIngestionQueue,
+} from "../../workflows/rss-ingestion";
+
+function jsonResponse(payload, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+test("legacy import-job queue messages use the backend worker-secret contract", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return jsonResponse({ job_id: "job-1", status: "completed", deduplicated: false });
+  };
+
+  try {
+    let acked = 0;
+    const env = {
+      BACKEND_ORIGIN: "https://backend.example.test",
+      WORKER_SHARED_SECRET: "worker-secret-test",
+      INGESTION_DLQ: { send: async () => undefined },
+    };
+    await handleIngestionQueue(
+      {
+        queue: IMPORT_JOBS_QUEUE_NAME,
+        messages: [
+          {
+            id: "msg-1",
+            attempts: 1,
+            body: {
+              kind: "import_job",
+              jobId: "job-1",
+              url: "https://example.org/article",
+              userId: "user-1",
+              sourceType: "web",
+              idempotencyKey: "rss-import:test",
+              enqueuedAt: "2026-12-10T00:00:00.000Z",
+            },
+            ack: () => { acked += 1; },
+            retry: () => { throw new Error("unexpected retry"); },
+          },
+        ],
+      },
+      env,
+      {}
+    );
+
+    assert.equal(acked, 1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://backend.example.test/v1/internal/imports/process");
+    const headers = new Headers(calls[0].init.headers);
+    assert.equal(headers.get("X-Worker-Secret"), "worker-secret-test");
+    assert.equal(headers.get("X-ReaderPod-Worker-Secret"), null);
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      job_id: "job-1",
+      url: "https://example.org/article",
+      user_id: "user-1",
+      source_type: "web",
+      idempotency_key: "rss-import:test",
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("due-feed workflow consumes the snake_case internal API contract", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    if (url.endsWith("/v1/internal/feeds/due")) {
+      return jsonResponse({
+        feeds: [
+          {
+            id: "feed-1",
+            canonical_feed_url: "https://example.org/rss.xml",
+            etag: "etag-1",
+            last_modified: "Wed, 10 Dec 2026 00:00:00 GMT",
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/v1/internal/feeds/feed-1/poll")) {
+      return jsonResponse({
+        feed_id: "feed-1",
+        status: "ok",
+        entries_created: 1,
+        entries_skipped: 0,
+        new_import_jobs: [
+          {
+            job_id: "job-1",
+            url: "https://example.org/article",
+            user_id: "user-1",
+            source_type: "web",
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+
+  try {
+    const sentBatches = [];
+    const env = {
+      BACKEND_ORIGIN: "https://backend.example.test",
+      WORKER_SHARED_SECRET: "worker-secret-test",
+      IMPORT_QUEUE: {
+        sendBatch: async (messages) => { sentBatches.push(messages); },
+      },
+      INGESTION_DLQ: { send: async () => undefined },
+    };
+    const step = {
+      do: async (_name, _options, callback) => callback(),
+    };
+    const workflow = new RssIngestionWorkflow({}, env);
+    const summary = await workflow.run(
+      {
+        instanceId: "rss-test-instance",
+        payload: {
+          kind: "poll_due_feeds",
+          triggeredAt: "2026-12-10T00:00:00.000Z",
+          idempotencyKey: "rss-due-test",
+        },
+      },
+      step
+    );
+
+    assert.deepEqual(summary, {
+      idempotencyKey: "rss-due-test",
+      feedsProcessed: 1,
+      feedsSucceeded: 1,
+      feedsDeadLettered: 0,
+      entriesEnqueued: 1,
+    });
+    assert.equal(calls.length, 2);
+    const pollPayload = JSON.parse(calls[1].init.body);
+    assert.deepEqual(pollPayload, {
+      feed_id: "feed-1",
+      canonical_feed_url: "https://example.org/rss.xml",
+      etag: "etag-1",
+      last_modified: "Wed, 10 Dec 2026 00:00:00 GMT",
+      triggered_at: "2026-12-10T00:00:00.000Z",
+    });
+    assert.equal(sentBatches.length, 1);
+    assert.equal(sentBatches[0][0].body.jobId, "job-1");
+    assert.equal(sentBatches[0][0].body.userId, "user-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

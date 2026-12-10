@@ -14,14 +14,20 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
+from apps.extraction.models import ImportJob
 from apps.extraction.security import UnsafeURLError, canonicalize_url, detect_source_type
+from apps.extraction.service import SemanticHTMLParser
 from apps.ingestion.models import FeedSource, FeedSubscription
 from apps.library.api import validate_safe_public_url
+from apps.library.import_processing import article_has_stored_content
 from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.storage import article_content_repo
 
 MAX_BACKOFF_MINUTES = 24 * 60
 ERROR_STATUS_FAILURE_THRESHOLD = 3
 DEFAULT_USER_AGENT = "ReaderPodBot/0.2 (+https://readerpod.example/bot)"
+MAX_FEED_RESPONSE_BYTES = 1024 * 1024
+MAX_FEED_REDIRECT_HOPS = 5
 
 
 class InvalidFeedError(ValueError):
@@ -52,13 +58,14 @@ class PollResult:
     status: str  # "ok" | "not_modified" | "error"
     entries_created: int = 0
     entries_skipped: int = 0
+    new_import_jobs: list[dict[str, str]] | None = None
     error_code: str | None = None
     consecutive_failures: int = 0
     next_poll_at: datetime | None = None
 
 
 def default_feed_fetcher(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
-    """Fetch an RSS/Atom feed with ETag / Last-Modified conditional headers."""
+    """Fetch an RSS/Atom feed with conditional headers, redirect SSRF checks, and a byte cap."""
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"}
     if etag:
         headers["If-None-Match"] = etag
@@ -66,18 +73,56 @@ def default_feed_fetcher(url: str, etag: str = "", last_modified: str = "") -> F
         headers["If-Modified-Since"] = last_modified
 
     try:
-        with httpx.Client(timeout=10.0, follow_redirects=True) as client:
-            resp = client.get(url, headers=headers)
+        current_url = validate_safe_public_url(url, resolve_dns=True)
+    except UnsafeURLError as exc:
+        raise FeedFetchError(f"Unsafe feed URL: {exc}", error_code="unsafe_url") from exc
+
+    try:
+        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+            response: httpx.Response | None = None
+            for _hop in range(MAX_FEED_REDIRECT_HOPS + 1):
+                with client.stream("GET", current_url, headers=headers) as resp:
+                    if resp.status_code in {301, 302, 303, 307, 308} and resp.headers.get("location"):
+                        try:
+                            current_url = validate_safe_public_url(
+                                urljoin(current_url, resp.headers["location"]),
+                                resolve_dns=True,
+                            )
+                        except UnsafeURLError as exc:
+                            raise FeedFetchError(
+                                f"Unsafe feed redirect: {exc}", error_code="unsafe_redirect"
+                            ) from exc
+                        continue
+
+                    body = ""
+                    if resp.status_code == 200:
+                        chunks: list[bytes] = []
+                        total = 0
+                        for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                            total += len(chunk)
+                            if total > MAX_FEED_RESPONSE_BYTES:
+                                raise FeedFetchError(
+                                    f"Feed response exceeded {MAX_FEED_RESPONSE_BYTES} bytes",
+                                    error_code="response_too_large",
+                                )
+                            chunks.append(chunk)
+                        encoding = resp.encoding or "utf-8"
+                        body = b"".join(chunks).decode(encoding, errors="replace")
+                    response = resp
+                    break
+            else:
+                raise FeedFetchError("Feed redirect limit exceeded", error_code="too_many_redirects")
     except httpx.TimeoutException as exc:
         raise FeedFetchError(f"Feed request timed out: {url}", error_code="timeout") from exc
     except httpx.HTTPError as exc:
         raise FeedFetchError(f"Feed request failed: {exc}", error_code="network_error") from exc
 
+    assert response is not None
     return FetchedFeedResponse(
-        status_code=resp.status_code,
-        body=resp.text if resp.status_code == 200 else "",
-        etag=resp.headers.get("ETag", ""),
-        last_modified=resp.headers.get("Last-Modified", ""),
+        status_code=response.status_code,
+        body=body,
+        etag=response.headers.get("ETag", ""),
+        last_modified=response.headers.get("Last-Modified", ""),
     )
 
 
@@ -169,11 +214,11 @@ def classify_body_completeness(
     return False, "empty"
 
 
-def extract_visible_entry_text(entry: Any) -> tuple[str, bool]:
+def extract_visible_entry_text(entry: Any) -> tuple[str, bool, str]:
     """
     Prefer `content:encoded` / Atom `<content>` over `<summary>` when richer, strip HTML
     markup and raw URLs so word_count reflects visible body prose (Content G — Issue #38).
-    Returns `(plain_text, has_full_content)`.
+    Returns `(plain_text, has_full_content, content_html)`.
     """
     content_html = ""
     raw_content = entry.get("content")
@@ -193,7 +238,7 @@ def extract_visible_entry_text(entry: Any) -> tuple[str, bool]:
     summary_text = _clean(summary_html) if summary_html else ""
     has_full, _completeness = classify_body_completeness(content_html, content_text, summary_text)
     primary = content_text if len(content_text) >= len(summary_text) else summary_text
-    return primary, has_full
+    return primary, has_full, content_html
 
 
 def count_visible_prose_words(text: str) -> int:
@@ -207,10 +252,67 @@ def count_visible_prose_words(text: str) -> int:
     return latin_words + (cjk_count + 1) // 2
 
 
+def _persist_full_feed_entry_content(
+    article: CanonicalArticle,
+    *,
+    content_html: str,
+    canonical_url: str,
+    title: str,
+    author_names: list[str],
+    source_type: str,
+) -> bool:
+    """Persist verified full RSS/Atom body through the shared semantic parser + Markdown repository."""
+    if not content_html or article_has_stored_content(article):
+        return article_has_stored_content(article)
+
+    parsed_doc = SemanticHTMLParser().parse(
+        html=content_html,
+        base_url=canonical_url,
+        metadata={
+            "title": title,
+            "author": author_names[0] if author_names else "",
+        },
+        source_type=source_type,
+    )
+    if not parsed_doc.blocks:
+        return False
+
+    article_content_repo.write_article_content(
+        article,
+        blocks=[block.to_dict() for block in parsed_doc.blocks],
+        detected_language=parsed_doc.detected_language or "en",
+        save_article=False,
+    )
+    article.title = title or parsed_doc.title or article.title
+    article.word_count = parsed_doc.word_count
+    article.detected_language = parsed_doc.detected_language or "en"
+    article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
+    article.fallback_reason = None
+    article.save(
+        update_fields=[
+            "title",
+            "word_count",
+            "detected_language",
+            "access_state",
+            "fallback_reason",
+            "r2_content_key",
+            "content_json",
+            "content_format",
+            "r2_markdown_key",
+            "r2_sidecar_key",
+            "content_sha256",
+            "updated_at",
+        ]
+    )
+    return True
+
+
 def _ingest_parsed_entries(
     feed: FeedSource,
     parsed: Any,
     subscriptions: list[FeedSubscription],
+    *,
+    import_jobs_out: list[dict[str, str]] | None = None,
 ) -> tuple[int, int]:
     entries_created = 0
     entries_skipped = 0
@@ -236,7 +338,7 @@ def _ingest_parsed_entries(
 
         title = html_unescape(_HTML_TAG_RE.sub(" ", str(entry.get("title") or canonical_url))).strip()
         title = " ".join(title.split()) or canonical_url
-        visible_text, has_full = extract_visible_entry_text(entry)
+        visible_text, has_full, content_html = extract_visible_entry_text(entry)
         word_count = count_visible_prose_words(visible_text)
         published_at = _parse_entry_published(entry)
         authors = _extract_entry_authors(entry)
@@ -263,8 +365,23 @@ def _ingest_parsed_entries(
             },
         )
 
+        full_content_persisted = False
+        if has_full:
+            full_content_persisted = _persist_full_feed_entry_content(
+                article,
+                content_html=content_html,
+                canonical_url=canonical_url,
+                title=title,
+                author_names=[a["name"] for a in authors if a.get("name")],
+                source_type=source_type,
+            )
+
+        if has_full and not full_content_persisted and not article_has_stored_content(article):
+            article.access_state = CanonicalArticle.AccessState.PARTIAL_EXTRACTION
+            article.save(update_fields=["access_state", "updated_at"])
+
         for sub in subscriptions:
-            _, created = LibraryItem.objects.get_or_create(
+            _item, created = LibraryItem.objects.get_or_create(
                 user=sub.user,
                 article=article,
                 defaults={
@@ -272,7 +389,7 @@ def _ingest_parsed_entries(
                     "saved_via": LibraryItem.SavedVia.RSS,
                     "import_status": (
                         LibraryItem.ImportStatus.READY
-                        if has_full
+                        if full_content_persisted
                         else LibraryItem.ImportStatus.QUEUED
                     ),
                 },
@@ -281,6 +398,35 @@ def _ingest_parsed_entries(
                 entries_created += 1
             else:
                 entries_skipped += 1
+
+            if import_jobs_out is not None and not article_has_stored_content(article):
+                idempotency_key = f"rss:{feed.id}:{url_hash}"[:128]
+                job, job_created = ImportJob.objects.get_or_create(
+                    user=sub.user,
+                    idempotency_key=idempotency_key,
+                    defaults={
+                        "submitted_url": canonical_url,
+                        "source_type": source_type,
+                        "status": ImportJob.Status.QUEUED,
+                    },
+                )
+                active_statuses = {
+                    ImportJob.Status.QUEUED,
+                    ImportJob.Status.FETCHING,
+                    ImportJob.Status.PARSING,
+                }
+                already_listed = any(
+                    existing["job_id"] == str(job.id) for existing in import_jobs_out
+                )
+                if (job_created or job.status in active_statuses) and not already_listed:
+                    import_jobs_out.append(
+                        {
+                            "job_id": str(job.id),
+                            "url": canonical_url,
+                            "user_id": str(sub.user.id),
+                            "source_type": source_type,
+                        }
+                    )
 
     return entries_created, entries_skipped
 
@@ -318,6 +464,7 @@ def poll_feed_source(
     *,
     fetcher: FeedFetcher | None = None,
     now: datetime | None = None,
+    create_import_jobs: bool = False,
 ) -> PollResult:
     """Poll a FeedSource with ETag/Last-Modified, deduplicate entries into Inbox, and backoff on failures."""
     current_time = now or timezone.now()
@@ -409,12 +556,19 @@ def poll_feed_source(
                 feed=feed, status=FeedSubscription.Status.ACTIVE
             )
         )
-        created_count, skipped_count = _ingest_parsed_entries(feed, parsed, active_subs)
+        import_jobs: list[dict[str, str]] = []
+        created_count, skipped_count = _ingest_parsed_entries(
+            feed,
+            parsed,
+            active_subs,
+            import_jobs_out=import_jobs if create_import_jobs else None,
+        )
 
     return PollResult(
         status="ok",
         entries_created=created_count,
         entries_skipped=skipped_count,
+        new_import_jobs=import_jobs if create_import_jobs else None,
         consecutive_failures=0,
         next_poll_at=feed.next_poll_at,
     )
