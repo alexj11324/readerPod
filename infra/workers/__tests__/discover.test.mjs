@@ -569,6 +569,75 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
+
+  it("authenticated GET /v1/discover/related uses Django PostgreSQL recall with stable client identity", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const backendCanonical = "https://example.com/historical-related-systems";
+    const backendStableId = stableArticleId(backendCanonical);
+    const backendPayload = {
+      anchor_article_id: "11111111-1111-4111-8111-111111111111",
+      ranking_engine: "postgres_bm25_sql_hybrid",
+      cards: [
+        {
+          id: "22222222-2222-4222-8222-222222222222",
+          article_id: "22222222-2222-4222-8222-222222222222",
+          catalog_item_id: "22222222-2222-4222-8222-222222222222",
+          canonical_url: backendCanonical,
+          title: "Historical Related Systems",
+          summary: "A long-term catalog article recalled through PostgreSQL BM25.",
+          authors: [{ name: "Historical Author", slug: "historical-author" }],
+          source_name: "Example Archive",
+          source_domain: "example.com",
+          detected_language: "en",
+          topics: ["systems"],
+          reading_time_minutes: 18,
+          published_at: "2020-04-12T00:00:00Z",
+          score: 0.91,
+          reason: { reason_type: "because_you_read", label: "Because you read CHIP Act", is_external_signal: false },
+          is_saved: false,
+        },
+      ],
+    };
+    const seen = [];
+    try {
+      setContainerFetchForTests(async (request) => {
+        seen.push({ path: new URL(request.url).pathname, search: new URL(request.url).search });
+        return Response.json(backendPayload);
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fexample.com%2Fanchor&title=CHIP%20Act&limit=6", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-Discover-Ranking-Engine"), "postgres_bm25_sql_hybrid");
+      assert.equal(resp.headers.get("Cache-Control"), "private, max-age=60");
+      const payload = await resp.json();
+      assert.equal(payload.cards[0].canonical_url, backendCanonical);
+      assert.equal(payload.cards[0].catalog_item_id, backendStableId);
+      assert.equal(payload.items[0].article_id, backendStableId);
+      assert.equal(seen[0]?.path, "/v1/discover/related");
+      assert.ok(seen[0]?.search.includes("url=https"));
+
+      setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
+      const fallbackResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(fallbackResp.status, 200);
+      const fallbackPayload = await fallbackResp.json();
+      assert.equal(fallbackPayload.ranking_engine, "sql_rules_hybrid");
+    } finally {
+      setContainerFetchForTests(null);
+    }
+  });
+
   it("GET /v1/discover/feed returns all 6 sections with diversity cap and GET /v1/discover/sections/:slug paginates", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));

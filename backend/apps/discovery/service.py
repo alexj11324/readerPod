@@ -1812,6 +1812,7 @@ def get_related_catalog_items(
     *,
     anchor_item: CatalogItem | None = None,
     article_id: UUID | None = None,
+    anchor_url: str | None = None,
     user: UserProfile | None = None,
     limit: int = 5,
     preferred_lang: str | None = None,
@@ -1825,6 +1826,13 @@ def get_related_catalog_items(
     anchor = anchor_item
     if anchor is None and article_id is not None:
         anchor = base_qs.filter(article_id=article_id).first()
+    if anchor is None and anchor_url:
+        try:
+            safe_url = assert_safe_public_url(anchor_url, resolve_dns=False)
+            _canonical_url, url_hash = canonicalize_url(safe_url)
+        except (UnsafeURLError, ValueError):
+            return []
+        anchor = base_qs.filter(article__url_hash=url_hash).first()
     if anchor is None:
         return []
     # Never share/expose Zone B/C private anchors via public related lookup
@@ -1855,6 +1863,15 @@ def get_related_catalog_items(
         limit=SQL_BOUNDED_RECALL_LIMIT,
         now=ts,
     )
+    bm25_hits = _bm25_candidate_recall(
+        base_qs=base_qs,
+        query_texts=[anchor.title, anchor.summary],
+        exclude_ids=exclude_ids,
+        suppression=suppression,
+        limit=SQL_BOUNDED_RECALL_LIMIT,
+    )
+    bm25_score_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
+    bounded_pool = _merge_recall_items(bounded_pool, bm25_hits)
 
     anchor_topics = set(normalize_topics(anchor.topics))
     anchor_authors = {a["slug"] for a in normalize_authors(anchor.authors)}
@@ -1871,7 +1888,14 @@ def get_related_catalog_items(
         ]
         lex_overlap = len(anchor_tokens & _tokenize_text(f"{item.title} {item.summary}"))
         jev_rel_score = rel_row.related_score if rel_row is not None else 0.0
-        if not matched_topics and not matched_authors and lex_overlap < 2 and jev_rel_score < 0.45:
+        bm25_score = bm25_score_by_id.get(item.id, 0.0)
+        if (
+            not matched_topics
+            and not matched_authors
+            and lex_overlap < 2
+            and bm25_score < 0.25
+            and jev_rel_score < 0.45
+        ):
             continue
 
         rf = item.ranking_features or {}
@@ -1880,6 +1904,7 @@ def get_related_catalog_items(
             + (len(matched_topics) * 1.3)
             + (len(matched_authors) * 1.6)
             + (min(lex_overlap, 6) * 0.45)
+            + (bm25_score * 1.8)
             + compute_discover_rank_score(
                 published_at=item.published_at,
                 discovered_at=item.discovered_at,

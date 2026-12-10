@@ -151,6 +151,49 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+
+  /discover/related:
+    get:
+      operationId: getDiscoverRelated
+      summary: Fetch long-term-catalog "More Like This" recommendations for a public anchor article
+      description: >
+        Returns related Zone A catalog cards using bounded SQL recall plus PostgreSQL/TIN BM25
+        lexical recall across the authoritative long-term catalog. Canonical URL anchors are the
+        stable client-facing form used by the Edge hybrid path; database UUID anchors remain
+        supported for internal callers.
+      security:
+        - clerkBearerAuth: []
+        - {}
+      parameters:
+        - name: article_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: url
+          in: query
+          required: false
+          description: Canonical/public article URL used to resolve the anchor by URL hash
+          schema:
+            type: string
+            format: uri
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 6
+      responses:
+        '200':
+          description: Related cards from the authoritative PostgreSQL catalog, or an empty result when the anchor is unknown
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverRelatedResponse'
+
   /discover/feedback:
     post:
       operationId: submitDiscoverFeedback
@@ -407,6 +450,26 @@ components:
         has_more:
           type: boolean
         cards:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCard'
+
+
+    DiscoverRelatedResponse:
+      type: object
+      required: [cards, items]
+      properties:
+        anchor_article_id:
+          type: string
+          format: uuid
+          nullable: true
+        ranking_engine:
+          type: string
+        cards:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCard'
+        items:
           type: array
           items:
             $ref: '#/components/schemas/DiscoverCard'

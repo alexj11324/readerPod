@@ -4006,7 +4006,40 @@ export default {
       return edgeResp;
     }
     if (request.method === "GET" && url.pathname === "/v1/discover/related") {
-      return handleDiscoverRelated(request, env, ctx);
+      const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
+      const backendPromise =
+        hasUserCredential && Boolean(env.DJANGO_BACKEND || containerFetchOverride)
+          ? fetchDjangoContainer(
+              env,
+              buildContainerForwardRequest(request, {
+                verifiedApiUserId,
+                workerSecret: getConfiguredWorkerSecret(env),
+              })
+            ).catch(() => null)
+          : null;
+      const edgeResp = await handleDiscoverRelated(request, env, ctx);
+      const backendResp = backendPromise ? await backendPromise : null;
+      if (backendResp?.status === 200) {
+        try {
+          const payload = normalizeBackendDiscoverSectionPayload(
+            (await backendResp.json()) as Record<string, unknown>
+          );
+          const cards = Array.isArray(payload.cards) ? payload.cards : [];
+          if (cards.length > 0) {
+            return Response.json(payload, {
+              status: 200,
+              headers: {
+                "Cache-Control": "private, max-age=60",
+                Vary: "Authorization",
+                "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
+              },
+            });
+          }
+        } catch {
+          // Fall through to the bounded R2 snapshot when the Django payload is malformed.
+        }
+      }
+      return edgeResp;
     }
     if (
       request.method === "POST" &&

@@ -16,6 +16,7 @@ from apps.discovery.service import (
     _ordered_lexical_query_terms,
     build_discover_feed,
     get_dismissed_article_urls,
+    get_related_catalog_items,
     record_discover_url_signal,
 )
 from apps.extraction.security import canonicalize_url
@@ -469,3 +470,46 @@ def test_bm25_channel_recalls_historical_related_item_for_because_you_read(monke
         "BM25-only historical candidate must enter Because You Read beyond the recent SQL window"
     )
     assert related_cards[0]["reason"]["anchor_article_id"] == anchor.article_id
+
+@pytest.mark.django_db
+def test_related_endpoint_recall_uses_canonical_url_anchor_and_bm25_history(monkeypatch) -> None:
+    now = timezone.now()
+    anchor = _align_item_url_hash(
+        _make_item(
+            slug="related-anchor-chip-act",
+            title="CHIP Act Supply Chain Deep Dive",
+            domain="related-anchor.example.org",
+            topics=["policy"],
+            published_at=now - timedelta(hours=2),
+        )
+    )
+    historical = _make_item(
+        slug="related-historical-semiconductor-cycles",
+        title="Semiconductor Capital Cycles Revisited",
+        domain="related-classic.example.org",
+        topics=["history"],
+        published_at=now - timedelta(days=1200),
+        summary="A historical semiconductor supply-chain essay.",
+    )
+    for idx in range(160):
+        noise = _make_item(
+            slug=f"related-noise-{idx}",
+            title=f"Related Noise Product News {idx}",
+            domain=f"relatednoise{idx % 8}.example.org",
+            topics=["product-news"],
+            published_at=now - timedelta(hours=idx + 3),
+            summary=f"Product launch noise {idx}.",
+        )
+        noise.authors = [{"name": f"Noise Author {idx}", "slug": f"noise-author-{idx}"}]
+        noise.save(update_fields=["authors"])
+
+    def fake_bm25_recall(**kwargs):
+        assert anchor.title in kwargs["query_texts"]
+        return [BM25RecallHit(item=historical, relative_score=0.86, evidence="bm25_title_summary")]
+
+    monkeypatch.setattr(service_module, "_bm25_candidate_recall", fake_bm25_recall)
+    cards = get_related_catalog_items(anchor_url=anchor.canonical_url, limit=6, now=now)
+
+    assert any(card["catalog_item_id"] == historical.id for card in cards), (
+        "More Like This must use PostgreSQL BM25 recall across the long-term catalog, not only recent R2 items"
+    )

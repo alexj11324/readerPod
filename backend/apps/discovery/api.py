@@ -405,11 +405,13 @@ class DiscoverRelatedResponseSchema(Schema):
 def get_discover_related(
     request: Any,
     article_id: UUID | None = Query(default=None),
+    url: str | None = Query(default=None),
     limit: int = Query(default=6, ge=1, le=20),
 ):
     user = _get_optional_user(request)
     cards = get_related_catalog_items(
         article_id=article_id,
+        anchor_url=url,
         user=user,
         limit=limit,
     )
