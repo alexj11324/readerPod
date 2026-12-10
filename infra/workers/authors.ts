@@ -23,13 +23,18 @@ import {
   FIRECRAWL_TRIGGER_MIN_ARTICLES,
   enrichAuthorViaFirecrawl,
   fetchNextAuthorArchivePagesViaFirecrawl,
+  hasExplicitAuthorAttribution,
   isCleanAuthorWorkItem,
   isFirecrawlConfigured,
   shouldTriggerFirecrawlFallback,
+  verifyCrossWebCandidatesWithJev,
+  type FirecrawlAuthorArticle,
   type FirecrawlEnv,
 } from "./author-firecrawl";
+import { isJevConfigured } from "./jev";
 import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+  AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
   DEFAULT_AUTHOR_PAGE_SIZE,
   MAX_AUTHOR_PAGE_SIZE,
   MAX_PERSISTED_AUTHOR_ARTICLES,
@@ -3700,8 +3705,15 @@ function countEditorialBibliographyWorks(
   }).length;
 }
 
+function needsAuthorBibliographyPrecisionHeal(record: AuthorRegistryRecord): boolean {
+  return (record.bibliography_precision_version ?? 0) < AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION;
+}
+
 function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
   if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
+  // Precision healing is independent of the textual-count target: a registry can be inflated
+  // to 20+ by false positives and still require one bounded attribution-verification pass.
+  if (needsAuthorBibliographyPrecisionHeal(record)) return true;
   const editorialWorkCount = countEditorialBibliographyWorks(record.articles);
   const missingPortrait = !record.avatar_r2_key && !record.avatar_source_url;
   const needsBackfill = editorialWorkCount < MIN_SUFFICIENT_ARTICLES || missingPortrait;
@@ -3761,6 +3773,7 @@ async function enqueueIncompleteAuthorRevalidation(
   const legacyExhaustedStrategy =
     record.bibliography_exhausted === true &&
     (record.bibliography_discovery_version ?? 0) < AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION;
+  const precisionHealRequired = needsAuthorBibliographyPrecisionHeal(record);
   const enqueuePromise = enqueueAuthorEnrichJob(
     env,
     {
@@ -3774,7 +3787,7 @@ async function enqueueIncompleteAuthorRevalidation(
       // an older exhaustive-looking terminal marker may otherwise suppress the one paid
       // discovery pass needed to heal it. Cost remains bounded because the new record is
       // written with the current discovery version.
-      forceRefresh: legacyExhaustedStrategy,
+      forceRefresh: legacyExhaustedStrategy || precisionHealRequired,
       dedupTtlMs: INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS,
     },
     ctx
@@ -3864,6 +3877,99 @@ function determineEnrichmentStatus(
   if (avatarUrl && articleCount >= MIN_COMPLETED_ARTICLES) return "completed";
   if (avatarUrl || articleCount > 0) return "partial";
   return "partial";
+}
+
+function registryArticleAsAttributionCandidate(article: RegistryAuthorArticle): FirecrawlAuthorArticle {
+  return {
+    title: article.title,
+    url: article.url,
+    published_at: article.published_at ?? null,
+    summary: article.summary ?? null,
+    source_name: article.source_name ?? null,
+    source_domain: article.source_domain ?? null,
+    cover_image_url: article.cover_image_url ?? null,
+    author_name: null,
+    content_kind: article.content_kind,
+    audio_url: article.audio_url ?? null,
+    x_article_verified: article.x_article_verified,
+  };
+}
+
+function registryArticleHasExplicitAttribution(article: RegistryAuthorArticle, authorName: string): boolean {
+  return hasExplicitAuthorAttribution(
+    {
+      title: article.title,
+      url: article.url,
+      summary: article.summary ?? null,
+      author_name: null,
+      page_evidence: null,
+    },
+    authorName
+  );
+}
+
+async function verifyLegacyRegistryAttribution(
+  articles: RegistryAuthorArticle[],
+  input: {
+    authorName: string;
+    primaryDomain: string;
+    bio?: string | null;
+  },
+  env: AuthorResolveEnv | undefined
+): Promise<{ articles: RegistryAuthorArticle[]; completed: boolean; uncertainCount: number; acceptedCount: number }> {
+  const explicitKeys = new Set<string>();
+  const uncertain: RegistryAuthorArticle[] = [];
+  for (const article of articles) {
+    const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
+    const articleHost = normalizeDomain(null, article.url);
+    const verifiedXArticle = Boolean(
+      articleHost && isXHost(articleHost) &&
+        (article.x_article_verified === true || isStructuralXArticleUrl(article.url))
+    );
+    if (verifiedXArticle || registryArticleHasExplicitAttribution(article, input.authorName)) {
+      explicitKeys.add(key);
+    } else {
+      uncertain.push(article);
+    }
+  }
+
+  if (uncertain.length === 0) {
+    return { articles, completed: true, uncertainCount: 0, acceptedCount: 0 };
+  }
+  if (!isJevConfigured(env)) {
+    return { articles, completed: false, uncertainCount: uncertain.length, acceptedCount: 0 };
+  }
+
+  const verification = await verifyCrossWebCandidatesWithJev(
+    env,
+    uncertain.map(registryArticleAsAttributionCandidate),
+    {
+      authorName: input.authorName,
+      primaryDomain: input.primaryDomain,
+      bio: input.bio,
+      knownTitles: articles.slice(0, 5).map((article) => article.title),
+    },
+    { unattributedFallback: "reject", fetchPageEvidence: true }
+  );
+  if (!verification.usedJev) {
+    return { articles, completed: false, uncertainCount: uncertain.length, acceptedCount: 0 };
+  }
+
+  const acceptedKeys = new Set(
+    verification.accepted
+      .map((article) => canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, ""))
+      .filter(Boolean)
+  );
+  const healed = articles.filter((article) => {
+    const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
+    return explicitKeys.has(key) || acceptedKeys.has(key);
+  });
+  return {
+    articles: healed,
+    completed: true,
+    uncertainCount: uncertain.length,
+    acceptedCount: verification.accepted.length,
+  };
 }
 
 async function finalizeAndPersistAuthorRecord(
@@ -3993,9 +4099,49 @@ async function finalizeAndPersistAuthorRecord(
   const cleanIncomingArticles = verifiedIncomingArticles
     .filter((article) => !isUnverifiedXWork(article) && isCleanAuthorWorkItem(article, cleanOptions))
     .map(normalizeRegistryArticle);
-  const cleanExistingArticles = (existingRecord?.articles || [])
+  const genericallyCleanExistingArticles = (existingRecord?.articles || [])
     .filter((article) => !isUnverifiedXWork(article) && isCleanAuthorWorkItem(article, cleanOptions))
     .map(normalizeRegistryArticle);
+  const existingNeedsPrecisionHeal = Boolean(
+    existingRecord &&
+      (existingRecord.bibliography_precision_version ?? 0) < AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION
+  );
+  const legacyAttributionHeal = existingNeedsPrecisionHeal
+    ? await verifyLegacyRegistryAttribution(
+        genericallyCleanExistingArticles,
+        {
+          authorName: params.displayName || params.requestedAuthor,
+          primaryDomain: params.domain,
+          bio: params.bio ?? existingRecord?.bio ?? null,
+        },
+        env
+      )
+    : {
+        articles: genericallyCleanExistingArticles,
+        completed: true,
+        uncertainCount: 0,
+        acceptedCount: 0,
+      };
+  const cleanExistingArticles = legacyAttributionHeal.articles;
+  const bibliographyPrecisionVersion = legacyAttributionHeal.completed
+    ? AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION
+    : (existingRecord?.bibliography_precision_version ?? 0);
+  if (existingNeedsPrecisionHeal && legacyAttributionHeal.uncertainCount > 0) {
+    capturePostHogEvent(
+      env,
+      "author_bibliography_precision_heal",
+      {
+        domain: params.domain,
+        author: params.displayName,
+        existing_count: genericallyCleanExistingArticles.length,
+        uncertain_count: legacyAttributionHeal.uncertainCount,
+        accepted_count: legacyAttributionHeal.acceptedCount,
+        healed_count: cleanExistingArticles.length,
+        completed: legacyAttributionHeal.completed,
+      },
+      ctx
+    );
+  }
 
   const mergedArticlesResult = cleanExistingArticles.length
     ? await deduplicateAndMergeArticles(
@@ -4085,6 +4231,7 @@ async function finalizeAndPersistAuthorRecord(
     fetched_page_urls: mergedLedgers.fetchedPageUrls,
     next_archive_urls: mergedLedgers.nextArchiveUrls,
     bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+    bibliography_precision_version: bibliographyPrecisionVersion,
     bibliography_exhausted:
       mergedLedgers.nextArchiveUrls.length === 0 &&
       countEditorialBibliographyWorks(persistedArticles) < MIN_SUFFICIENT_ARTICLES &&
