@@ -1473,6 +1473,8 @@ export async function discoverAuthorViaLayer1(
     );
   }
 
+  let metadataOnlyRssHubResult: Layer1AuthorDiscoveryResult | null = null;
+
   // 1. RSSHub / RSSHub Radar (HTTP RSSHUB_BASE_URL priority, else serverless RSSHUB_CONTAINER)
   if (transport.kind !== "none") {
     let matchedRoute: string | null = null;
@@ -1543,8 +1545,9 @@ export async function discoverAuthorViaLayer1(
           });
         }
 
-        if (parsed && (parsed.articles.length > 0 || parsed.avatarUrl || parsed.bio)) {
-          return {
+        if (parsed) {
+          const filteredArticles = filterLayer1ArticlesForTargetByline(parsed.articles, input).slice(0, maxArticles);
+          const result: Layer1AuthorDiscoveryResult = {
             layer: "rsshub",
             feedUrl: reportedFeedUrl,
             rsshubRoute: matchedRoute,
@@ -1553,9 +1556,15 @@ export async function discoverAuthorViaLayer1(
             avatarUrl: parsed.avatarUrl,
             bio: parsed.bio,
             authorName: parsed.authorName,
-            articles: filterLayer1ArticlesForTargetByline(parsed.articles, input).slice(0, maxArticles),
+            articles: filteredArticles,
             distinctAuthors: parsed.distinctAuthors,
           };
+          if (filteredArticles.length > 0) {
+            return result;
+          }
+          if (!metadataOnlyRssHubResult && (parsed.avatarUrl || parsed.bio || reportedFeedUrl)) {
+            metadataOnlyRssHubResult = result;
+          }
         }
       }
     } finally {
@@ -1773,6 +1782,10 @@ export async function discoverAuthorViaLayer1(
         };
       }
     }
+  }
+
+  if (metadataOnlyRssHubResult) {
+    return metadataOnlyRssHubResult;
   }
 
   return {
