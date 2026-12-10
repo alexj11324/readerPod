@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import {
   evaluatePaywallPolicy,
   extractArticleFromHtml,
+  extractOriginMetadataFromHtml,
+  fetchOriginMetadata,
   handleWebExtract,
 } from "../extract.ts";
 import { buildSectionItems, isVideoOnlyUrl } from "../discover.ts";
@@ -27,6 +29,95 @@ function makeExtractRequest(payload) {
 }
 
 describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
+  it("shared metadata-only contract extracts Defuddle/OpenGraph origin metadata without body coupling", () => {
+    const html = loadFixture("nyt-longform.html");
+    const metadata = extractOriginMetadataFromHtml(
+      html,
+      "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html"
+    );
+
+    assert.equal(metadata.extraction_scope, "metadata_only");
+    assert.equal(metadata.extraction_status, "ok");
+    assert.equal(metadata.metadata_provider, "defuddle");
+    assert.equal(metadata.title, "Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America");
+    assert.deepEqual(metadata.authors, ["Shane Goldmacher"]);
+    assert.equal(metadata.publisher, "The New York Times");
+    assert.equal(metadata.published_at, "2026-04-05T09:00:00.000Z");
+    assert.equal(metadata.cover?.url, "https://static01.nyt.com/images/2026/04/05/us/00warren-facebookJumbo.jpg");
+    assert.equal(metadata.cover?.kind, "editorial_image");
+    assert.equal(metadata.cover?.source, "open_graph");
+    assert.equal(Object.hasOwn(metadata, "blocks"), false);
+
+    const ssrfCover = extractOriginMetadataFromHtml(
+      `<html><head><title>x</title><meta property="og:image" content="http://169.254.169.254/latest/meta-data"></head></html>`,
+      "https://publisher.example/story"
+    );
+    assert.equal(ssrfCover.cover, null, "private/link-local image URLs must be rejected before any probe");
+  });
+
+  it("full-content extraction and metadata-only extraction publish the same canonical article identity", async () => {
+    const html = `<!doctype html><html lang="en"><head>
+      <link rel="canonical" href="https://publisher.example/news/canonical-story">
+      <meta property="og:title" content="Canonical Story">
+      <meta property="og:site_name" content="Publisher Example">
+      <meta property="og:image" content="https://cdn.example.com/hero.jpg">
+      </head><body><article><p>${"This is a sufficiently long paragraph of real editorial prose for extraction. ".repeat(5)}</p><p>${"A second paragraph keeps the mature extractor above its prose threshold. ".repeat(4)}</p></article></body></html>`;
+    const [metadata, full] = await Promise.all([
+      Promise.resolve(extractOriginMetadataFromHtml(html, "https://publisher.example/news/canonical-story?utm_source=share")),
+      extractArticleFromHtml(html, "https://publisher.example/news/canonical-story?utm_source=share"),
+    ]);
+
+    assert.equal(metadata.canonical_url, "https://publisher.example/news/canonical-story");
+    assert.equal(full.canonical_url, metadata.canonical_url);
+    assert.equal(full.hero_image_url, metadata.cover?.url);
+  });
+
+  it("metadata-only fetch reuses URL Resolver's single safe response and blocks SSRF before network access", async () => {
+    const html = `<!doctype html><html lang="en"><head>
+      <link rel="canonical" href="https://publisher.example/news/real-story">
+      <meta property="og:title" content="Real Story">
+      <meta property="og:site_name" content="Publisher Example">
+      <meta property="og:image" content="/img/hero.jpg">
+      <meta property="og:image:width" content="1200">
+      <meta property="og:image:height" content="675">
+      <meta name="author" content="Jane Doe">
+      </head><body><article>Full body bytes are outside this contract.</article></body></html>`;
+    const originalFetch = globalThis.fetch;
+    let originFetchCount = 0;
+    globalThis.fetch = async () => {
+      originFetchCount += 1;
+      return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+    };
+
+    try {
+      const metadata = await fetchOriginMetadata("https://publisher.example/news/real-story?utm_source=aggregator");
+      assert.equal(metadata.extraction_status, "ok");
+      assert.equal(metadata.canonical_url, "https://publisher.example/news/real-story");
+      assert.equal(metadata.publisher, "Publisher Example");
+      assert.equal(metadata.cover?.url, "https://publisher.example/img/hero.jpg");
+      assert.equal(metadata.cover?.width, 1200);
+      assert.equal(metadata.cover?.height, 675);
+      assert.equal(originFetchCount, 1, "URL Resolver prefetch must be reused rather than double-fetching the origin");
+
+      const blockedCountBefore = originFetchCount;
+      const blocked = await fetchOriginMetadata("http://127.0.0.1:8000/admin");
+      assert.equal(blocked.extraction_status, "failed");
+      assert.equal(blocked.access_state, "access_restricted");
+      assert.equal(originFetchCount, blockedCountBefore, "SSRF-blocked URL must not reach fetch");
+
+      globalThis.fetch = async () => new Response("<html><head><title>denied</title></head></html>", {
+        status: 403,
+        headers: { "Content-Type": "text/html" },
+      });
+      const restricted = await fetchOriginMetadata("https://publisher.example/restricted-story");
+      assert.equal(restricted.extraction_status, "failed");
+      assert.equal(restricted.access_state, "access_restricted");
+      assert.equal(restricted.failure_reason, "http_403");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("Fixture 1 (NYT longform): extracts <picture><source srcset>, promotes cover without duplication, preserves inline figure + caption, and enforces allowlist policy", async () => {
     const html = loadFixture("nyt-longform.html");
     const url = "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html";

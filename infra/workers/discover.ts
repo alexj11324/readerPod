@@ -16,7 +16,8 @@ import {
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
 import { parseCanonicalFeed } from "./feed-parser";
-import { isBlocklistedDomain } from "./extract";
+import { validateSafePublicHttpUrl } from "./url-resolver";
+import { fetchOriginMetadata, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CONTRACT,
   assertDiscoverCandidateBudget,
@@ -1221,91 +1222,37 @@ export function hasQualifiedDiscoverCover(item: DiscoverCatalogArticle): boolean
 }
 
 async function fetchOgImageFromArticlePage(
-  articleUrl: string
+  articleUrl: string,
+  env: DiscoverEnv,
+  ctx?: ExecutionContext
 ): Promise<{ url: string; width: number | null; height: number | null } | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3_000);
-  try {
-    const resp = await fetch(articleUrl, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": BROWSER_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
-      },
-    });
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
-    }
-    const ct = (resp.headers.get("content-type") || "").toLowerCase();
-    if (ct && !ct.includes("text/html") && !ct.includes("application/xhtml")) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
-    }
-    const reader = resp.body?.getReader();
-    let html = "";
-    if (reader) {
-      const decoder = new TextDecoder();
-      let total = 0;
-      while (total < 65_536) {
-        const { done, value } = await reader.read();
-        if (done || !value) break;
-        total += value.byteLength;
-        html += decoder.decode(value, { stream: true });
-        if (html.includes("</head>")) break;
-      }
-      await reader.cancel().catch(() => {});
-    } else {
-      html = (await resp.text()).slice(0, 65_536);
-    }
-
-    const extractMeta = (names: string[]): string | null => {
-      const metaRegex = /<meta\b[^>]*>/gi;
-      let m: RegExpExecArray | null;
-      while ((m = metaRegex.exec(html)) !== null) {
-        const tag = m[0];
-        const keyMatch = /\b(?:property|name)\s*=\s*["']([^"']+)["']/i.exec(tag);
-        if (!keyMatch?.[1]) continue;
-        const key = keyMatch[1].toLowerCase().trim();
-        if (!names.includes(key)) continue;
-        const contentMatch = /\bcontent\s*=\s*["']([^"']+)["']/i.exec(tag);
-        if (contentMatch?.[1]) return decodeHtmlEntities(contentMatch[1]).trim();
-      }
-      return null;
-    };
-
-    const rawImg = extractMeta(["og:image:secure_url", "og:image", "twitter:image", "twitter:image:src"]);
-    if (!rawImg) return null;
-    let absUrl: string;
-    try {
-      absUrl = new URL(rawImg, resp.url || articleUrl).toString();
-    } catch {
-      return null;
-    }
-    const normalized = normalizeCoverImageUrl(absUrl);
-    if (!normalized) return null;
-    const rawW = extractMeta(["og:image:width"]);
-    const rawH = extractMeta(["og:image:height"]);
-    const width = rawW && /^\d+$/.test(rawW) ? Number.parseInt(rawW, 10) : null;
-    const height = rawH && /^\d+$/.test(rawH) ? Number.parseInt(rawH, 10) : null;
-    if (isLowResOrRejectedCoverUrl(normalized, width, height)) return null;
-    return { url: normalized, width, height };
-  } catch {
+  const metadata = await fetchOriginMetadata(articleUrl, env, ctx, {
+    timeoutMs: 3_000,
+    maxBytes: 96 * 1024,
+  });
+  if (metadata.extraction_status === "failed" || !metadata.cover) return null;
+  if (metadata.cover.kind === "publisher_logo" || metadata.cover.kind === "author_portrait") {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
+  const normalized = normalizeCoverImageUrl(metadata.cover.url);
+  if (!normalized) return null;
+  const width = metadata.cover.width;
+  const height = metadata.cover.height;
+  if (isLowResOrRejectedCoverUrl(normalized, width, height)) return null;
+  return { url: normalized, width, height };
 }
 
 async function probeCoverImageDimensions(
   imageUrl: string
 ): Promise<{ ok: boolean; width: number | null; height: number | null }> {
+  const safeImageUrl = validateSafePublicHttpUrl(imageUrl);
+  if (!safeImageUrl.ok) {
+    return { ok: false, width: null, height: null };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2_500);
   try {
-    const resp = await fetch(imageUrl, {
+    const resp = await fetch(safeImageUrl.url.toString(), {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -2311,7 +2258,7 @@ export async function refreshDiscoverCatalog(
         .slice(0, 18);
       for (let i = 0; i < missingCoverPool.length; i += 6) {
         const batch = missingCoverPool.slice(i, i + 6);
-        const ogResults = await Promise.all(batch.map((it) => fetchOgImageFromArticlePage(it.canonical_url)));
+        const ogResults = await Promise.all(batch.map((it) => fetchOgImageFromArticlePage(it.canonical_url, env, ctx)));
         for (let j = 0; j < batch.length; j += 1) {
           const og = ogResults[j];
           if (og?.url) {

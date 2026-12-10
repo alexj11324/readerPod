@@ -83,6 +83,8 @@ export interface ResolveUrlOptions {
   context?: "discover" | "reader" | "import";
   /** Optional custom fetch function for deterministic tests. */
   fetchFn?: typeof fetch;
+  /** Lower HTML capture ceiling for metadata-only callers; defaults to the full resolver cap. */
+  maxHtmlBytes?: number;
 }
 
 export interface AdapterMatch {
@@ -1078,6 +1080,7 @@ export async function resolveCanonicalUrl(
   let fallbackReason: string | null = null;
   let creditsUsed = 0;
   let firecrawlScrapeData: FirecrawlScrapePayload | undefined;
+  const maxHtmlBytes = Math.max(16 * 1024, Math.min(options?.maxHtmlBytes ?? URL_RESOLVER_MAX_HTML_BYTES, URL_RESOLVER_MAX_HTML_BYTES));
 
   const deadline = startedAt + URL_RESOLVER_TOTAL_TIMEOUT_MS;
 
@@ -1214,7 +1217,7 @@ export async function resolveCanonicalUrl(
       contentType.includes("text/markdown") || contentType.includes("text/x-markdown");
 
     if (isMarkdown) {
-      prefetchedHtml = await readBoundedHtml(resp, URL_RESOLVER_MAX_HTML_BYTES);
+      prefetchedHtml = await readBoundedHtml(resp, maxHtmlBytes);
       prefetchedContentType = contentType;
       status = hops.length > 0 ? "resolved" : "direct";
       break;
@@ -1226,7 +1229,7 @@ export async function resolveCanonicalUrl(
       break;
     }
 
-    const html = await readBoundedHtml(resp, URL_RESOLVER_MAX_HTML_BYTES);
+    const html = await readBoundedHtml(resp, maxHtmlBytes);
 
     // 3a. Domain adapter deterministic extraction (e.g. Apple News 200 interstitial)
     if (hopAdapter?.extractFromHtml) {
