@@ -611,6 +611,7 @@ function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
     duration_seconds: item.duration_seconds ?? null,
     metadata_enrichment_state: item.metadata_enrichment_state || null,
     metadata_enriched_at: item.metadata_enriched_at || null,
+    metadata_completed_at: item.metadata_completed_at || null,
     metadata_failure_reason: item.metadata_failure_reason || null,
     quality_weight: item.quality_weight ?? null,
     external_bookmarks: item.external_bookmarks ?? null,

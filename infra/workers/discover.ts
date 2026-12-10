@@ -172,6 +172,7 @@ export interface DiscoverCatalogArticle {
   cover_image_probed?: boolean;
   metadata_enrichment_state?: DiscoverMetadataEnrichmentState;
   metadata_enriched_at?: string;
+  metadata_completed_at?: string;
   metadata_next_retry_at?: string | null;
   metadata_failure_reason?: string | null;
   detected_language: string;
@@ -3950,6 +3951,7 @@ export async function refreshDiscoverCatalog(
           ? {
               metadata_enrichment_state: priorAssessed.metadata_enrichment_state,
               metadata_enriched_at: priorAssessed.metadata_enriched_at,
+              metadata_completed_at: priorAssessed.metadata_completed_at,
               metadata_next_retry_at: priorAssessed.metadata_next_retry_at ?? null,
               metadata_failure_reason: priorAssessed.metadata_failure_reason ?? null,
             }

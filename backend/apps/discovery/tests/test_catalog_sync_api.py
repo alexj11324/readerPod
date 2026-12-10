@@ -17,7 +17,9 @@ from apps.discovery.models import (
     DiscoverySource,
 )
 from apps.discovery.service import _active_discover_base_qs
+from apps.extraction.security import canonicalize_url
 from apps.library.api import ArticleSummarySchema
+from apps.library.models import CanonicalArticle
 
 pytestmark = pytest.mark.django_db
 
@@ -736,6 +738,71 @@ def test_catalog_sync_stale_replay_does_not_overwrite_newer_enriched_metadata(ca
     assert item.ranking_features["edge_metadata_enriched_at"] == "2026-12-10T01:20:00+00:00"
     assert item.ranking_features["edge_stale_metadata_replay_skipped"] is True
 
+
+
+
+def test_catalog_sync_recovers_fetch_failed_article_as_metadata_only(catalog_sync_client):
+    url = "https://simonwillison.net/2026/Dec/10/donate"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    canonical_url, url_hash = canonicalize_url(url)
+    CanonicalArticle.objects.create(
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="simonwillison.net",
+        title=canonical_url,
+        access_state=CanonicalArticle.AccessState.FETCH_FAILED,
+    )
+    payload = _payload(url)
+    payload["items"][0]["title"] = "PSF Fundraiser campaign for 2026"
+    payload["items"][0]["author_name"] = "Simon Willison"
+
+    response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+
+    assert response.status_code == 200, response.content
+    assert response.json()["skipped_items"] == 0
+    article = CanonicalArticle.objects.get(url_hash=url_hash, visibility_zone="public")
+    assert article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+    assert article.title == "PSF Fundraiser campaign for 2026"
+    assert CatalogItem.objects.get(url_hash=url_hash).title == "PSF Fundraiser campaign for 2026"
+
+
+def test_catalog_sync_cover_blocked_metadata_completion_wins_across_older_projection(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/cover-blocked-completion"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    fresh_sparse = _payload(url)
+    fresh_sparse["projection_version"] = "2026-12-10T02:00:00Z"
+    fresh_sparse["items"][0].update(
+        {
+            "title": "Fresh sparse feed title",
+            "topics": ["fresh-feed-topic"],
+            "metadata_enrichment_state": "queued",
+            "metadata_enriched_at": "2026-12-10T02:00:00Z",
+        }
+    )
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=fresh_sparse)
+    assert first.status_code == 200, first.content
+
+    older_completed = _payload(url)
+    older_completed["projection_version"] = "2026-12-10T01:00:00Z"
+    older_completed["items"][0].update(
+        {
+            "title": "Recovered article title despite blocked cover",
+            "topics": ["old-feed-topic"],
+            "metadata_enrichment_state": "access_restricted",
+            "metadata_enriched_at": "2026-12-10T02:05:00Z",
+            "metadata_completed_at": "2026-12-10T02:05:00Z",
+            "metadata_failure_reason": "cover_http_403",
+        }
+    )
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=older_completed)
+
+    assert replay.status_code == 200, replay.content
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.title == "Recovered article title despite blocked cover"
+    assert item.topics == ["fresh-feed-topic"]
+    assert item.ranking_features["edge_metadata_completed_at"] == "2026-12-10T02:05:00+00:00"
 
 def test_catalog_sync_replicates_jev_suppression_for_sql_recall(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/suppressed-sync-test"

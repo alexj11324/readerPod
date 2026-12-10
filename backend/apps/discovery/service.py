@@ -190,7 +190,35 @@ def _upsert_public_catalog_item(
                 "word_count": word_count,
             },
         )
-        if article.access_state not in {
+        metadata_recoverable_states = {
+            CanonicalArticle.AccessState.FETCH_FAILED,
+            CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+        }
+        if (
+            article.access_state in metadata_recoverable_states
+            and article_access_state == CanonicalArticle.AccessState.METADATA_ONLY
+        ):
+            article.access_state = CanonicalArticle.AccessState.METADATA_ONLY
+            if title.strip():
+                article.title = title.strip()[:500]
+            if norm_authors:
+                article.authors = [a["name"] for a in norm_authors]
+            if published_at is not None:
+                article.published_at = published_at
+            article.detected_language = detected_language or "en"
+            article.word_count = word_count
+            article.save(
+                update_fields=[
+                    "access_state",
+                    "title",
+                    "authors",
+                    "published_at",
+                    "detected_language",
+                    "word_count",
+                    "updated_at",
+                ]
+            )
+        elif article.access_state not in {
             CanonicalArticle.AccessState.PUBLIC_FULL,
             CanonicalArticle.AccessState.PAYWALL_PREVIEW,
             CanonicalArticle.AccessState.METADATA_ONLY,
