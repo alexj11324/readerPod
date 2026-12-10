@@ -967,14 +967,14 @@ function registryNamesConflict(a: string, b: string): boolean {
       .trim()
       .split(/\s+/)
       .map((token) => token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""));
-  const hasLowercaseUnaccentedParticle = (rawName: string, particle: string) =>
-    surfaceTokens(rawName).some((token) => token === particle);
+  const hasUnaccentedParticle = (rawName: string, particle: string) =>
+    surfaceTokens(rawName).some((token) => token.toLowerCase() === particle);
   const omittedInitialsOrParticlesOnly = (extraTokens: string[] | null, rawName: string) =>
     extraTokens !== null &&
     extraTokens.every(
       (token) =>
         token.length === 1 ||
-        (optionalSurnameParticles.has(token) && hasLowercaseUnaccentedParticle(rawName, token))
+        (optionalSurnameParticles.has(token) && hasUnaccentedParticle(rawName, token))
     );
   if (
     omittedInitialsOrParticlesOnly(extraTokensA, a) ||

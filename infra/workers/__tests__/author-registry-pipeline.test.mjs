@@ -3182,7 +3182,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         sameAs: ["https://x.com/ana-silva"],
       },
       {
-        displayName: "Ana da Silva",
+        displayName: "ANA DA SILVA",
         domain: "wikidata.org",
         bio: null,
         sameAs: ["https://x.com/ana-silva"],
