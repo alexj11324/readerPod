@@ -1358,7 +1358,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
             return Response.json({
               success: true,
               data: {
-                markdown: "",
+                markdown: "# Access denied\\n\\nPlease verify you are human.",
                 links: [],
                 metadata: { sourceURL: body.url, statusCode: 403 },
               },

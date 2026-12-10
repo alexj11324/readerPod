@@ -2373,12 +2373,7 @@ function parseScrapeDataObject(
     mergedArticles.push(art);
   }
 
-  const targetPageFailed =
-    pageStatusCode !== undefined &&
-    pageStatusCode >= 400 &&
-    mergedArticles.length === 0 &&
-    !displayName &&
-    !bio;
+  const targetPageFailed = pageStatusCode !== undefined && pageStatusCode >= 400;
 
   return {
     ok: !targetPageFailed,
