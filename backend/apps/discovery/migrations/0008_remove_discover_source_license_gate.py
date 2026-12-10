@@ -37,8 +37,25 @@ def adapt_legacy_columns_for_current_schema(apps, schema_editor) -> None:
     schema_editor.execute("ALTER TABLE discovery_source DROP COLUMN license_status")
 
 
-def noop_reverse(apps, schema_editor) -> None:
-    return None
+def restore_legacy_columns_sqlite(apps, schema_editor) -> None:
+    """Restore SQLite-only dropped columns when rolling back to the pre-0008 schema."""
+    if schema_editor.connection.vendor != "sqlite":
+        return
+    statements = [
+        "ALTER TABLE discovery_catalog_item ADD COLUMN embedding text NULL",
+        "ALTER TABLE discovery_catalog_item ADD COLUMN embedding_model varchar(128) NOT NULL DEFAULT ''",
+        "ALTER TABLE discovery_catalog_item ADD COLUMN embedding_updated_at datetime NULL",
+        "ALTER TABLE discovery_user_preference ADD COLUMN interest_embedding text NULL",
+        "ALTER TABLE discovery_source ADD COLUMN license_evidence_url varchar(1000) NOT NULL DEFAULT ''",
+        "ALTER TABLE discovery_source ADD COLUMN license_status varchar(32) NOT NULL DEFAULT 'unverified'",
+        "CREATE INDEX IF NOT EXISTS discovery_catalog_item_embedding_updated_at_450642da "
+        "ON discovery_catalog_item (embedding_updated_at)",
+        "CREATE INDEX IF NOT EXISTS discovery_source_license_status_cd3ca496 "
+        "ON discovery_source (license_status)",
+    ]
+    for statement in statements:
+        schema_editor.execute(statement)
+
 
 
 class Migration(migrations.Migration):
@@ -58,7 +75,10 @@ class Migration(migrations.Migration):
     operations = [
         migrations.SeparateDatabaseAndState(
             database_operations=[
-                migrations.RunPython(adapt_legacy_columns_for_current_schema, reverse_code=noop_reverse),
+                migrations.RunPython(
+                    adapt_legacy_columns_for_current_schema,
+                    reverse_code=restore_legacy_columns_sqlite,
+                ),
             ],
             state_operations=[
                 # migration-safety-ignore: state-only expand phase; physical embedding column remains for N-1 containers
