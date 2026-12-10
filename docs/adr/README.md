@@ -40,3 +40,4 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0038` | `#38` | Accepted | [Feed & Newsletter Ingestion Standardization (Content G — PostalMime, Feedsmith & Markdown-First Integration)](ADR-0038-feed-and-newsletter-ingestion-standardization.md) |
 | `ADR-0047` | `#47` | Accepted | [Native TextKit 2 Highlights, Exact UTF-16 Anchors, and `UIFindInteraction`](ADR-0047-native-textkit2-highlights-and-uifindinteraction.md) |
 | `ADR-0050` | `#50` | Accepted | [Mature EPUB/ZIP Extraction, PDFKit + On-Device Vision OCR, and Local HTML Alignment](ADR-0050-mature-epub-zip-and-pdfkit-vision-ocr.md) |
+| `ADR-0051` | `#51` | Accepted | [Core Spotlight Local Article Indexing, Privacy Boundaries & System Dictionary Verification](ADR-0051-core-spotlight-local-indexing-and-privacy.md) |
