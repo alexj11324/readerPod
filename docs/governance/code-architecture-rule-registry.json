@@ -827,6 +827,20 @@
       "negative_test_id": null
     },
     {
+      "id": "NO_NESTED_LAZY_LAYOUT_IN_DISCOVER",
+      "source": "scripts/ios-architecture-guard.sh#R39b",
+      "category": "static_guard",
+      "title": "Ban nested LazyVStack section rows inside Discover feed",
+      "official_reference": "Apple SwiftUI lazy layout performance guidance / production iPhone 100%-CPU hang evidence / AGENTS.md D1-D2",
+      "scope": "ios/Apps/ReaderPodApp/SharedUI/DiscoverView.swift",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": null
+    },
+    {
       "id": "NO_NONISOLATED_UNSAFE_IN_APP",
       "source": "scripts/ios-architecture-guard.sh#R40",
       "category": "static_guard",
