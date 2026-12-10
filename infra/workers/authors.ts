@@ -2718,12 +2718,6 @@ function isExactGoogleNewsAuthorArchiveCandidate(
   );
 }
 
-function googleNewsEvidenceHostMatchesArticle(candidate: ResolvedAuthorArticle, articleUrl: string): boolean {
-  const sourceHost = normalizeRegistryDomain(candidate.evidence_source_url || "") || normalizeRegistryDomain(candidate.source_domain || "");
-  const articleHost = normalizeRegistryDomain(articleUrl);
-  return Boolean(sourceHost && articleHost && sourceHost === articleHost);
-}
-
 async function fetchExactStructuredAuthorArticle(
   candidateUrl: string,
   authorName: string,
@@ -6459,36 +6453,10 @@ async function enrichMultiAuthorWriter(
     }
   }
 
-  // A user-supplied direct article is a high-value candidate, not automatic truth. When
-  // publisher HTML is bot-blocked, an exact decoded Google News item for the same canonical
-  // URL on the same publisher source can verify that input; arbitrary Google results are not
-  // admitted through this path. Titles phrased as "<work>, by <author>" usually describe the
-  // author's book rather than an article written by them, so they fail closed.
-  if (safeArticleUrl && !articles.some((article) => canonicalArticleMatchKey(article.url) === canonicalArticleMatchKey(safeArticleUrl))) {
-    const directKey = canonicalArticleMatchKey(safeArticleUrl);
-    const directGoogleEvidence = googleNewsCandidates.find((candidate) => {
-      if (canonicalArticleMatchKey(candidate.url) !== directKey) return false;
-      if (!googleNewsEvidenceHostMatchesArticle(candidate, safeArticleUrl)) return false;
-      const escapedAuthor = rawAuthor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return !new RegExp(`\\bby\\s+${escapedAuthor}\\b`, "i").test(candidate.title);
-    });
-    if (directGoogleEvidence) {
-      appendArticle({
-        title: directGoogleEvidence.title,
-        url: directGoogleEvidence.url,
-        published_at: directGoogleEvidence.published_at,
-        summary: null,
-        source_domain: extractArticleOwnDomain(directGoogleEvidence.url, domain),
-        source_name: directGoogleEvidence.source_name,
-        content_kind: "article",
-        author_name: rawAuthor,
-        evidence_url: directGoogleEvidence.evidence_url || directGoogleEvidence.url,
-        evidence_source_url: directGoogleEvidence.evidence_source_url || directGoogleEvidence.url,
-        author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
-      });
-    }
-  }
-
+  // A user-supplied direct article remains a high-value candidate, not automatic truth. If
+  // Google News surfaces the same URL it is already included in directVerificationCandidates
+  // above; only the shared deterministic/Jev verification result may admit it. Exact Google
+  // recall alone must not override conflicting metadata or bypass Jev for ambiguous items.
   if (!wikidataIdentityTrusted && profilePage && wikidataIdentity) {
     const publisherTargetIdentity = extractTargetPersonIdentityLinksFromHtml(
       profilePage.html,

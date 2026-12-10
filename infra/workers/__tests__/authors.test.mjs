@@ -739,6 +739,46 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
+  it("does not admit an exact Google News direct-input recall hit over conflicting byline metadata", async () => {
+    const originalFetch = globalThis.fetch;
+    const inputUrl = "https://publisher.example/articles/direct-input-profile";
+    const googleRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><title>Google News</title>
+        <item>
+          <title>Direct Input Profile - Publisher</title>
+          <link>${inputUrl}</link>
+          <pubDate>Mon, 01 Dec 2025 00:00:00 GMT</pubDate>
+          <source url="https://publisher.example">Publisher</source>
+        </item>
+      </channel></rss>`;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === inputUrl) {
+          return new Response(
+            `<html><head><title>Direct Input Profile</title><meta name="author" content="Other Writer"></head><body>Profile</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url.startsWith("https://news.google.com/rss/search")) {
+          return new Response(googleRss, { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const response = await handleAuthorResolve(
+        new Request(`https://api.readerpod.internal/v1/authors/resolve?domain=publisher.example&author=Jane%20Doe&url=${encodeURIComponent(inputUrl)}&refresh=1`),
+        undefined,
+        {}
+      );
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.equal(payload.articles.some((article) => article.url === inputUrl), false);
+      assert.equal(payload.unresolved_direct_article_url, inputUrl);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("preserves unresolved direct input state across later refreshes", async () => {
     const originalFetch = globalThis.fetch;
     const store = new Map();
