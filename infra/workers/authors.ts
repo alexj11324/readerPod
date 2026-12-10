@@ -4665,9 +4665,10 @@ export function classifySiteAsMultiAuthor(
   return { isMultiAuthor: false, reason: "verified_personal_site" };
 }
 
-async function discoverPersonalWebsiteForWriter(
+export async function discoverPersonalWebsiteForWriter(
   authorName: string,
-  env?: AuthorResolveEnv
+  env?: AuthorResolveEnv,
+  explicitHomepageUrl?: string | null
 ): Promise<{
   domain: string;
   avatarUrl: string | null;
@@ -4689,8 +4690,18 @@ async function discoverPersonalWebsiteForWriter(
 
   const first = parts[0];
   const last = parts[parts.length - 1];
-  const candidateDomain = `${first}${last}.com`;
-  const page = await fetchHtmlWithTimeout(`https://${candidateDomain}/`, FAST_PROFILE_PROBE_TIMEOUT_MS);
+  const explicitHomepage = (explicitHomepageUrl || "").trim();
+  if (!explicitHomepage) return null;
+  let homepageUrl: URL;
+  try {
+    homepageUrl = new URL(explicitHomepage);
+  } catch {
+    return null;
+  }
+  if (homepageUrl.protocol !== "https:" && homepageUrl.protocol !== "http:") return null;
+  const candidateDomain = homepageUrl.hostname.replace(/^www\./i, "").toLowerCase();
+  if (!candidateDomain) return null;
+  const page = await fetchHtmlWithTimeout(homepageUrl.toString(), FAST_PROFILE_PROBE_TIMEOUT_MS);
   if (!page || !page.html) return null;
   if (DOMAIN_PARKING_RE.test(page.html.slice(0, 16_000))) return null;
 
@@ -6772,7 +6783,9 @@ async function enrichMultiAuthorWriter(
   };
 
   const wikidataIdentityPromise = lookupWikidataAuthorIdentity(rawAuthor);
-  const personalSitePromise = discoverPersonalWebsiteForWriter(rawAuthor, env);
+  const personalSitePromise = wikidataIdentityPromise.then((identity) =>
+    discoverPersonalWebsiteForWriter(rawAuthor, env, params.seedHomepageUrl || identity?.officialWebsites?.[0] || null)
+  );
   const existingIdentitySameAs = (params.existingSameAs || []).filter(
     (url): url is string => typeof url === "string" && Boolean(url.trim())
   );

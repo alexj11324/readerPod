@@ -165,7 +165,7 @@ export function mergeLayer1AuthorDiscoveryResults(
   const sourceFeeds: Layer1AuthorSourceFeed[] = [];
   const seenSourceFeeds = new Set<string>();
   for (const result of [primary, supplemental]) {
-    const candidates = [...(result.sourceFeeds || [])];
+    const candidates = [...(result.sourceFeeds || []).filter((sourceFeed) => !isXTimelineSourceFeed(sourceFeed))];
     const ownFeed = layer1SourceFeedForResult(
       result,
       result.rsshubRouteSourceUrl || result.discoveryRsshubRouteSourceUrl || result.discoverySourceUrl || result.profileUrl
@@ -2241,10 +2241,17 @@ function layer1PrimaryScore(result: Layer1AuthorDiscoveryResult, input: Layer1Au
   return 30;
 }
 
+function isXTimelineSourceFeed(sourceFeed: Layer1AuthorSourceFeed): boolean {
+  const route = sourceFeed.rsshubRoute || "";
+  const feed = sourceFeed.feedUrl || "";
+  return route.startsWith("/twitter/user/") || feed.includes("/twitter/user/");
+}
+
 function layer1SourceFeedForResult(
   result: Layer1AuthorDiscoveryResult,
   fallbackSourceUrl?: string | null
 ): Layer1AuthorSourceFeed | null {
+  if (isXTimelineDiscovery(result)) return null;
   if (result.layer === "none" || (!result.feedUrl && !result.rsshubRoute && !result.discoveryRsshubRoute)) return null;
   return {
     layer: result.layer,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   discoverOfficialArchiveFeedArticles,
+  discoverPersonalWebsiteForWriter,
   didFetchPrimaryBibliographySource,
   extractArticlesFromHtml,
   extractTargetPersonIdentityLinksFromHtml,
@@ -26,6 +27,38 @@ import {
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
 import { decodeGoogleNewsArticleUrlDirect, decodeGoogleNewsTargetsBatch } from "../google-news.ts";
+
+describe("personal-site identity probing", () => {
+  it("does not blind-probe firstnamelastname.com without explicit seed evidence", async () => {
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return new Response("<html><title>Emma Court Family Clinic</title></html>", { status: 200 });
+    };
+    try {
+      const result = await discoverPersonalWebsiteForWriter("Emma Court", undefined, null);
+      assert.equal(result, null);
+      assert.equal(calls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rejects an explicit homepage whose visible identity evidence is a different namesake business", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(
+      "<html><head><title>Family Clinic</title><meta name=\"description\" content=\"Local family medical clinic\"></head><body>Family Clinic</body></html>",
+      { status: 200, headers: { "content-type": "text/html" } }
+    );
+    try {
+      const result = await discoverPersonalWebsiteForWriter("Emma Court", undefined, "https://emmacourt.example/");
+      assert.equal(result, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("does not reduce non-root X bio links to shared publication homepages", () => {
@@ -68,7 +101,11 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
 
     const merged = mergeLayer1AuthorDiscoveryResults(xIdentityDiscovery, publisherDiscovery);
     assert.ok((merged.sourceFeeds || []).some((source) => source.feedUrl === publisherDiscovery.feedUrl));
-    assert.ok((merged.sourceFeeds || []).some((source) => source.rsshubRoute === "/twitter/user/janedoe"));
+    assert.equal(
+      (merged.sourceFeeds || []).some((source) => source.rsshubRoute === "/twitter/user/janedoe"),
+      false,
+      "X social timelines may guide discovery but must not persist as canonical subscription sources"
+    );
   });
 
   it("supersedes stale weak identity links while preserving strong identity memory", () => {
@@ -1718,6 +1755,26 @@ ${framedRows}
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://www.wikidata.org/w/api.php")) {
+          const parsed = new URL(url);
+          if (parsed.searchParams.get("action") === "wbsearchentities") {
+            return Response.json({ search: [{ id: "Q1000001" }] });
+          }
+          return Response.json({
+            entities: {
+              Q1000001: {
+                id: "Q1000001",
+                labels: { en: { value: "Hannah Wohl" } },
+                descriptions: { en: { value: "American sociologist" } },
+                sitelinks: {},
+                claims: {
+                  P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } } }],
+                  P856: [{ mainsnak: { datavalue: { value: "https://hannahwohl.com/" } } }],
+                },
+              },
+            },
+          });
+        }
         if (url === "https://hannahwohl.com/") {
           return new Response(
             `<!doctype html><html><head>
@@ -2278,7 +2335,7 @@ ${framedRows}
             },
           });
         }
-        if (url === "https://svenbeckert.com/") {
+        if (url === "https://www.svenbeckert.com/") {
           return new Response(
             `<!doctype html><html><head><title>Sven Beckert</title><meta name="description" content="Sven Beckert historian"></head><body>Sven Beckert</body></html>`,
             { status: 200, headers: { "Content-Type": "text/html" } }
@@ -2722,8 +2779,7 @@ describe("primary bibliography source provenance", () => {
       assert.ok(result.feedUrl, "a verified non-social feed should become the canonical primary feed");
       assert.ok(!result.feedUrl.includes("/twitter/user/"));
       const xSourceFeed = (result.sourceFeeds || []).find((source) => source.rsshubRoute === "/twitter/user/mtaibbi");
-      assert.ok(xSourceFeed);
-      assert.equal(xSourceFeed.sourceUrl, "https://x.com/mtaibbi");
+      assert.equal(xSourceFeed, undefined, "X social timeline discovery must not persist as a canonical source feed");
       assert.ok((result.sourceFeeds || []).some((source) => source.feedUrl === "https://medium.com/feed/@mtaibbi"));
       assert.ok((result.sourceFeeds || []).some((source) => source.feedUrl === "https://www.racket.news/feed"));
     } finally {
