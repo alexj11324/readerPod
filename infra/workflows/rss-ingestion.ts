@@ -8,6 +8,8 @@ export const INGESTION_DLQ_NAME = "readerpod-ingestion-dlq";
 export const MAX_QUEUE_ATTEMPTS = 5;
 export const BASE_BACKOFF_SECONDS = 15;
 export const MAX_BACKOFF_SECONDS = 3600; // 1 hour cap for queue redelivery
+// Django container cold starts have exceeded the previous 30–45s step budgets in production.
+export const DJANGO_CONTAINER_STEP_TIMEOUT = "2 minutes" as const;
 
 export interface IngestionEnv {
   CONTENT_BUCKET: R2Bucket;
@@ -384,7 +386,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
           delay: "10 seconds",
           backoff: "exponential",
         },
-        timeout: "30 seconds",
+        timeout: DJANGO_CONTAINER_STEP_TIMEOUT,
       },
       async (): Promise<DueFeedDescriptor[]> => {
         if (params.kind === "poll_feed" && params.feedId) {
@@ -427,7 +429,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               delay: "15 seconds",
               backoff: "exponential",
             },
-            timeout: "45 seconds",
+            timeout: DJANGO_CONTAINER_STEP_TIMEOUT,
           },
           async (): Promise<PollFeedOutcome> => {
             return postBackendJson<PollFeedOutcome>(
