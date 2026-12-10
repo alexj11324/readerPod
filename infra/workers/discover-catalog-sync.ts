@@ -272,9 +272,8 @@ export async function reconcileDiscoverCatalogPgSync(
   if (items.length === 0 || !/^\d{4}-\d{2}-\d{2}$/.test(runDate)) return "missing_snapshot";
 
   const syncKey = `full:${runDate}`;
-  if (await env.CONTENT_BUCKET.get(catalogSyncSuccessKey(syncKey))) return "already_synced";
-
   await drainDiscoverCatalogPgSyncOutbox(env);
+  if (await env.CONTENT_BUCKET.get(catalogSyncSuccessKey(syncKey))) return "already_synced";
   if (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) return "outbox_pending";
 
   const sent = await enqueueDiscoverCatalogPgSync(

@@ -620,6 +620,40 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.deepEqual(outbox.captured_items.map((item) => item.canonical_url), [catalogItem.canonical_url]);
   });
 
+  it("drains independent metadata outboxes even when the full daily sync already succeeded", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:00:46.104Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(successKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_success",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      item_count: 1,
+      synced_at: "2026-12-10T05:10:00.000Z",
+    }));
+    const metadataOutboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("metadata:batch-1") + ".json";
+    await bucket.put(metadataOutboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: "metadata:batch-1",
+      run_date: "2026-12-10",
+      canonical_urls: [catalogItem.canonical_url],
+      captured_items: [catalogItem],
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "already_synced");
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.sync_key, "metadata:batch-1");
+  });
+
   it("republishes a stale unreconciled outbox without depending on user traffic", async () => {
     const bucket = makeMemoryR2Bucket();
     const queue = makeQueue();
