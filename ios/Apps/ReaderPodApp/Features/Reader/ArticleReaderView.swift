@@ -1182,8 +1182,9 @@ public struct ArticleReaderView: View {
 
     private func updateProgress(for block: ContentBlock) {
         activeLocatorID = block.locatorID
+        let effectiveBodyCompleteness = resolvedBodyCompleteness(for: liveItem, blocks: displayBlocks)
         let canComplete = BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
-            bodyCompleteness: liveItem.bodyCompleteness, accessState: liveItem.accessState, isTranscriptItem: liveItem.isTranscriptItem
+            bodyCompleteness: effectiveBodyCompleteness, accessState: liveItem.accessState, isTranscriptItem: liveItem.isTranscriptItem
         )
         guard liveItem.sourceType != .podcast, liveItem.sourceType != .youtube, canComplete,
               !displayBlocks.isEmpty, !hasPlaceholderOnlyBlocks,
