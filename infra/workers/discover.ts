@@ -192,6 +192,8 @@ export interface DiscoverCatalogArticle {
   jev_intel_version?: string;
   jev_content_format?: JevContentFormat;
   jev_standalone_prob?: number | null;
+  jev_timeliness_type?: "breaking_news" | "timely_discussion" | "evergreen_deep" | null;
+  jev_assessed_at?: string | null;
   jev_composite_score?: number | null;
   jev_triage_action?: JevTriageAction;
 }
@@ -3910,7 +3912,8 @@ export async function refreshDiscoverCatalog(
         const canReusePriorJev =
           priorAssessed?.jev_assessed === true &&
           priorAssessed.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
-          priorAssessed.jev_triage_action !== "unassessed";
+          priorAssessed.jev_triage_action !== "unassessed" &&
+          Boolean(priorAssessed.jev_timeliness_type);
         const normalizedIncomingCover = normalizeCoverImageUrl(item.cover_image_url);
         const priorCover = normalizeCoverImageUrl(priorAssessed?.cover_image_url);
         const retainedCover =
@@ -3964,6 +3967,8 @@ export async function refreshDiscoverCatalog(
               jev_intel_version: priorAssessed.jev_intel_version,
               jev_content_format: priorAssessed.jev_content_format,
               jev_standalone_prob: priorAssessed.jev_standalone_prob ?? null,
+              jev_timeliness_type: priorAssessed.jev_timeliness_type ?? null,
+              jev_assessed_at: priorAssessed.jev_assessed_at ?? null,
               jev_composite_score: priorAssessed.jev_composite_score,
               jev_triage_action: priorAssessed.jev_triage_action,
             }
@@ -4020,7 +4025,8 @@ export async function refreshDiscoverCatalog(
           (it) =>
             !it.jev_assessed ||
             it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
-            it.jev_triage_action === "unassessed"
+            it.jev_triage_action === "unassessed" ||
+            !it.jev_timeliness_type
         )
         // Prioritize highest-visibility illustrated candidates in wave 1 so top Discover slots are
         // always audited first even if an external outage or monthly budget cap stops a later wave.
@@ -4072,6 +4078,8 @@ export async function refreshDiscoverCatalog(
           item.jev_intel_version = decision.intelVersion;
           item.jev_content_format = decision.contentFormat;
           item.jev_standalone_prob = decision.standaloneProbability ?? null;
+          item.jev_timeliness_type = decision.timelinessType ?? null;
+          item.jev_assessed_at = new Date().toISOString();
           item.jev_composite_score = decision.compositeScore ?? null;
           item.jev_triage_action = decision.triageAction;
           if (decision.primaryTopic) {
@@ -4531,6 +4539,12 @@ export function applyPublisherDiversityCap<T extends { source_domain: string }>(
   return selected;
 }
 
+const JEV_TIMELINESS_HALF_LIFE_DAYS: Record<string, number> = {
+  breaking_news: 2,
+  timely_discussion: 21,
+  evergreen_deep: 1095,
+};
+
 function scoreArticleHybrid(
   item: DiscoverCatalogArticle,
   nowMs: number,
@@ -4540,7 +4554,17 @@ function scoreArticleHybrid(
 ): number {
   const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
   const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
-  const rawFreshness = Math.exp(-ageDays / halfLifeDays);
+  const timelinessHalfLifeDays =
+    JEV_TIMELINESS_HALF_LIFE_DAYS[item.jev_timeliness_type || "timely_discussion"] ||
+    JEV_TIMELINESS_HALF_LIFE_DAYS.timely_discussion;
+  const effectiveHalfLifeDays = item.jev_timeliness_type
+    ? timelinessHalfLifeDays
+    : halfLifeDays;
+  const evergreenFloor = item.jev_timeliness_type === "evergreen_deep" ? 0.65 : 0;
+  const rawFreshness = Math.max(
+    evergreenFloor,
+    Math.exp((-Math.log(2) * ageDays) / effectiveHalfLifeDays)
+  );
   // Items without an honest publisher `published_at` timestamp (e.g. ranking scrapes) cap at 0.75
   // freshness so they cannot artificially outrank freshly published dated essays.
   const freshness = item.published_at ? rawFreshness : Math.min(0.75, rawFreshness);
