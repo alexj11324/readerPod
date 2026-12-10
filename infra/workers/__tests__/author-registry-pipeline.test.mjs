@@ -3939,6 +3939,69 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     }
   });
 
+  it("does not trust or alias a caller-controlled author id without an existing matching record", async () => {
+    const bucket = createMemoryR2();
+    const attackerControlledId = "11111111-1111-4111-8111-111111111111";
+    const inputUrl = "https://publisher.example/articles/caller-controlled-id";
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === inputUrl) {
+          return new Response(
+            `<html><head><title>Verified article</title><meta name="author" content="Same Writer"><script type="application/ld+json">${JSON.stringify({
+              "@context": "https://schema.org",
+              "@type": "NewsArticle",
+              headline: "Verified article",
+              author: { "@type": "Person", name: "Same Writer" },
+            })}</script></head><body><article>Verified article</article></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url.includes("itunes.apple.com/search")) return Response.json({ resultCount: 0, results: [] });
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-caller-controlled-id",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId: attackerControlledId,
+              domain: "publisher.example",
+              authorName: "Same Writer",
+              articleUrl: inputUrl,
+              trigger: "manual_enrich",
+              forceRefresh: true,
+              idempotencyKey: "test-caller-controlled-id",
+              enqueuedAt: "2026-12-10T00:00:00.000Z",
+            },
+            ack() {},
+            retry() { assert.fail("caller-controlled id regression should not retry"); },
+          },
+        ],
+        { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" },
+        undefined
+      );
+      assert.equal(result.succeeded, 1);
+      assert.equal(
+        bucket.store.has(authorRegistryByIdKey(attackerControlledId)),
+        false,
+        "an unverified caller-supplied id must not become a canonical record or alias pointer"
+      );
+      const byIdKeys = [...bucket.store.keys()].filter((key) => key.startsWith("authors/by-id/"));
+      assert.ok(byIdKeys.length > 0, "verified enrichment should still persist a server-derived author id");
+      assert.ok(
+        byIdKeys.every((key) => !key.endsWith(attackerControlledId)),
+        "the server-derived canonical id must replace the caller-controlled id instead of trusting it"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("treats unaccented byline variants as compatible enough for deterministic same_as overlap", async () => {
     const result = await disambiguateAuthorIdentityWithJev(
       {

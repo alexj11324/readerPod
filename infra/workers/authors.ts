@@ -5848,7 +5848,37 @@ async function finalizeAndPersistAuthorRecord(
   // identity disambiguation because publisher profile links are weak evidence and can be shared
   // by distinct writers; exact-name/strong-evidence cases still resolve deterministically.
   let identityConflict = params.identityConflict;
-  let canonicalAuthorId = params.existingAuthorId?.trim() || "";
+  const requestedCompositeId = await computeCompositeAuthorId(
+    params.requestedDomain || params.domain,
+    params.requestedAuthor || params.displayName,
+    params.isPersonalSite,
+    params.requestedHandle
+  );
+  const suppliedExistingAuthorId = params.existingAuthorId?.trim() || "";
+  let suppliedExistingAuthorIdTrusted = Boolean(
+    suppliedExistingAuthorId && suppliedExistingAuthorId === requestedCompositeId
+  );
+  if (suppliedExistingAuthorId && !suppliedExistingAuthorIdTrusted && env?.CONTENT_BUCKET) {
+    try {
+      const object = await env.CONTENT_BUCKET.get(authorRegistryByIdKey(suppliedExistingAuthorId));
+      const parsed = object ? ((await object.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string }) : null;
+      if (
+        parsed &&
+        typeof parsed.alias_of !== "string" &&
+        typeof parsed.author_id === "string" &&
+        parsed.author_id.toLowerCase() === suppliedExistingAuthorId.toLowerCase() &&
+        normalizeRegistryDomain(parsed.domain || "") === normalizeRegistryDomain(params.requestedDomain || params.domain)
+      ) {
+        const requestedNameKey = normalizeAuthorKeyName(params.requestedAuthor || params.displayName);
+        const existingNameKey = normalizeAuthorKeyName(parsed.display_name || "");
+        suppliedExistingAuthorIdTrusted = !requestedNameKey || !existingNameKey || requestedNameKey === existingNameKey;
+      }
+    } catch {
+      suppliedExistingAuthorIdTrusted = false;
+    }
+  }
+  const trustedExistingAuthorId = suppliedExistingAuthorIdTrusted ? suppliedExistingAuthorId : "";
+  let canonicalAuthorId = trustedExistingAuthorId;
 
   if (env?.CONTENT_BUCKET && params.sameAs.length > 0) {
     const sameAsHit = await lookupAuthorRegistry(env, {
@@ -5893,16 +5923,13 @@ async function finalizeAndPersistAuthorRecord(
     });
   }
 
-  // Compute fallback composite ID so Discover/Extract pre-enrichment links seamlessly alias to canonical ID
+  // Compute fallback composite ID so Discover/Extract pre-enrichment links seamlessly alias to canonical ID.
+  // A caller-supplied id is not trusted merely because it is present: only server-consistent
+  // composite ids or ids of an existing same-domain/same-name record may be canonicalized/aliased.
   const aliasIds: string[] = [];
-  const compositeId = await computeCompositeAuthorId(
-    params.requestedDomain || params.domain,
-    params.requestedAuthor || params.displayName,
-    params.isPersonalSite,
-    params.requestedHandle
-  );
-  if (params.existingAuthorId && params.existingAuthorId !== canonicalAuthorId) {
-    aliasIds.push(params.existingAuthorId);
+  const compositeId = requestedCompositeId;
+  if (trustedExistingAuthorId && trustedExistingAuthorId !== canonicalAuthorId) {
+    aliasIds.push(trustedExistingAuthorId);
   }
   if (compositeId !== canonicalAuthorId && !aliasIds.includes(compositeId)) {
     aliasIds.push(compositeId);
