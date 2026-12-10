@@ -427,6 +427,26 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
 }
 
 
+function looksLikePersonalPseudonym(name: string, domain: string): boolean {
+  const clean = name.trim();
+  if (!/^\p{L}[\p{L}\p{N}'’_-]{2,31}$/u.test(clean) || /\s/.test(clean)) return false;
+  const lower = clean.toLowerCase();
+  const blocked = new Set(["staff", "news", "press", "media", "magazine", "journal", "review", "editorial", "team", "newsroom"]);
+  if (blocked.has(lower)) return false;
+  const domainCore = normalizeHost(domain).split(".")[0] || "";
+  const compactDomain = domainCore.replace(/[^a-z0-9]/gi, "").toLowerCase();
+  const compactName = lower.replace(/[^\p{L}\p{N}]+/gu, "");
+  return compactName.length >= 3 && compactDomain.length >= 3 && (compactDomain === compactName || compactDomain.includes(compactName) || compactName.includes(compactDomain));
+}
+
+function hasVerifiedPersonalPseudonymEvidence(candidate: ColdStartCandidate): boolean {
+  if (!looksLikePersonalPseudonym(candidate.author_name, candidate.primary_domain)) return false;
+  const nameKey = normalizeNameKey(candidate.author_name);
+  return (candidate.evidence || []).some((item) =>
+    item.kind === "author_feed" && normalizeNameKey(item.title || "") === nameKey
+  );
+}
+
 function looksLikePersonStyledTitle(name: string): boolean {
   if (!looksLikeNaturalPersonName(name)) return false;
   const tokens = name.trim().split(/\s+/);
@@ -878,7 +898,10 @@ export function selectColdStartCandidates(
       rejected.push(rejectCandidate(candidate, "natural_person_evidence_missing"));
       continue;
     }
-    if (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain)) {
+    if (
+      looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain) &&
+      !hasVerifiedPersonalPseudonymEvidence(candidate)
+    ) {
       rejected.push(rejectCandidate(candidate, "organization_or_publication_not_natural_person"));
       continue;
     }
@@ -1879,7 +1902,10 @@ export async function fetchHackerBlogPostsCandidates(options: {
         for (const author of item.authors || []) addObservedName(observed, author);
       }
       const rankedKey = normalizeNameKey(entry.authorName);
-      const rankedTitleIsNatural = looksLikePersonStyledTitle(entry.authorName) && !looksLikeOrganizationOrPublicationName(entry.authorName, canonicalDomain);
+      const rankedTitleIsNatural = (
+        looksLikePersonStyledTitle(entry.authorName) ||
+        looksLikePersonalPseudonym(entry.authorName, canonicalDomain)
+      ) && !looksLikeOrganizationOrPublicationName(entry.authorName, canonicalDomain);
       const feedTitleMatchesRankedPerson = rankedTitleIsNatural && normalizeNameKey(parsed.title || "") === rankedKey;
       let verifiedName: string | null = null;
       if (rankedTitleIsNatural && (observed.has(rankedKey) || feedTitleMatchesRankedPerson) && personNameMatchesDomain(entry.authorName, canonicalDomain)) {

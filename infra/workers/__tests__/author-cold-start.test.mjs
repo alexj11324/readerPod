@@ -760,6 +760,27 @@ describe("author cold-start selection", () => {
     assert.equal(result.rejected[0]?.reason, "hacker_blog_feed_author_unverified");
   });
 
+  it("admits an eponymous personal pseudonym only when feed evidence verifies the same identity", () => {
+    const result = selectColdStartCandidates([
+      {
+        seed_key: "hacker-blog-posts:dynomight.net",
+        author_name: "Dynomight",
+        primary_domain: "dynomight.net",
+        primary_category: "independent_blog",
+        discovery_channel: "hacker_blog_posts_personal_ranking",
+        homepage_url: "https://dynomight.net/",
+        feed_url: "https://dynomight.net/feed.xml",
+        evidence: [
+          { kind: "curated_blog_ranking", url: "https://hackerblogposts.com/blog/dynomight.net", title: "Dynomight" },
+          { kind: "author_feed", url: "https://dynomight.net/feed.xml", title: "Dynomight" },
+        ],
+        input_priority: 1,
+      },
+    ], { independent_blog: 1 }, 1);
+    assert.equal(result.selected.length, 1);
+    assert.equal(result.selected[0]?.author_name, "Dynomight");
+  });
+
   it("verifies Flipboard editorial candidates against structured original-article bylines", async () => {
     const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
       <item><title>Reported Feature</title><link>https://news.example/reported-feature?utm_source=flipboard</link></item>
