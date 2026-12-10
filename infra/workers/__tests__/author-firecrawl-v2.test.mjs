@@ -838,6 +838,10 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
               data: {
                 web: [
                   {
+                    title: "Sven Beckert | Harvard Scholars",
+                    url: "https://sbeckert.scholars.harvard.edu/people/sven-beckert",
+                  },
+                  {
                     title: "Sven Beckert on How Capitalism Won",
                     url: "https://podcasts.apple.com/us/podcast/sven-beckert-on-how-capitalism-won/id1693218758?i=1000746683830",
                     description: "Podcast appearance",
@@ -854,6 +858,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
                 web: [
                   { title: "Sven Beckert - The New York Times", url: "https://www.nytimes.com/by/sven-beckert" },
                   { title: "Publications | Sven Beckert", url: "https://sbeckert.scholars.harvard.edu/publications" },
+                  { title: "Publications | John Beckert", url: "https://jbeckert.scholars.harvard.edu/publications" },
                   {
                     title: "Empire of Cotton",
                     url: "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
@@ -909,6 +914,16 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
               },
             });
           }
+          if (body?.url === "https://sbeckert.scholars.harvard.edu/people/sven-beckert") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "# Sven Beckert | Harvard Scholars",
+                links: [],
+                metadata: { sourceURL: body.url, author: "Sven Beckert" },
+              },
+            });
+          }
           if (body?.url === "https://sbeckert.scholars.harvard.edu/publications") {
             return Response.json({
               success: true,
@@ -944,7 +959,15 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       assert.ok(searchQueries.includes('"Sven Beckert" author articles essays'));
       assert.ok(searchQueries.includes('"Sven Beckert" "by Sven Beckert"'));
       assert.ok(scrapedUrls.includes("https://www.nytimes.com/by/sven-beckert"));
-      assert.ok(scrapedUrls.includes("https://sbeckert.scholars.harvard.edu/publications"));
+      assert.ok(scrapedUrls.includes("https://sbeckert.scholars.harvard.edu/people/sven-beckert"));
+      assert.ok(
+        scrapedUrls.includes("https://sbeckert.scholars.harvard.edu/publications"),
+        "an independently discovered bibliography index must not be skipped merely because a profile on the same host was scraped"
+      );
+      assert.ok(
+        !scrapedUrls.includes("https://jbeckert.scholars.harvard.edu/publications"),
+        "a same-surname publication index without complete-name evidence must not be trusted as this author's bibliography"
+      );
       for (const expected of [
         "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html",
         "https://www.nytimes.com/2018/07/23/books/review/james-walvin-sugar.html",

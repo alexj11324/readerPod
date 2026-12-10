@@ -6317,7 +6317,10 @@ export async function handleAuthorArticlesPage(
     article_count: mergedArticles.length,
     fetched_page_urls: updatedLedgers.fetchedPageUrls,
     next_archive_urls: updatedLedgers.nextArchiveUrls,
-    bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+    bibliography_discovery_version:
+      shouldRunContinuationDiscovery && continuationDeepSearchSucceeded
+        ? AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION
+        : (record.bibliography_discovery_version ?? 0),
     bibliography_exhausted:
       updatedLedgers.nextArchiveUrls.length === 0 &&
       ((shouldRunContinuationDiscovery && continuationDeepSearchSucceeded && continuationAddedCount === 0) ||
