@@ -848,6 +848,63 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
+  it("handleLiveBlockTranslation does not reuse legacy cache entries after the configured model changes", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const targetLang = "zh-Hans";
+    const sourceText = "Model-specific translation caches must not leak across provider model upgrades.";
+    const configuredModel = "google-vertex-ai/google/gemini-3.9-flash";
+    const legacyTranslation = "旧模型生成的缓存译文不应该在新模型下复用。";
+    const newTranslation = "新的模型会生成并缓存属于自己的中文翻译。";
+    const v1Hash = await sha256Hex(`${targetLang}
+${normalizeCacheText(sourceText)}`);
+    await bucket.put(
+      `cache/translations/v1/${targetLang}/${v1Hash}.json`,
+      JSON.stringify({ translated_text: legacyTranslation, target_lang: targetLang })
+    );
+
+    let fetchCalls = 0;
+    let capturedBody = null;
+    globalThis.fetch = async (_input, init) => {
+      fetchCalls += 1;
+      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      return makeOpenAICompatibleJsonResponse({
+        elements: [{ locator_id: "b1", translated_text: newTranslation }],
+      });
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: targetLang,
+          blocks: [{ locator_id: "b1", text: sourceText }],
+        }),
+      });
+      const resp = await handleLiveBlockTranslation(req, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+        AI_GATEWAY_MODEL: configuredModel,
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(fetchCalls, 1);
+      assert.equal(capturedBody.model, configuredModel);
+      assert.equal(data.provider_model, configuredModel);
+      assert.equal(data.blocks[0].translated_text, newTranslation);
+
+      const { v2Key } = await computeTranslationCacheKeys({
+        targetLang,
+        text: sourceText,
+        model: configuredModel,
+      });
+      assert.ok(await bucket.get(v2Key), "Configured model must write its own v2 cache key");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("handleLiveCoReaderAsk (summary mode) caches in R2 and respects force_refresh", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
