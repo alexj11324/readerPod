@@ -1091,7 +1091,9 @@ def parse_feed_payload(
             feed_authors = data.get("authors") or ([data["author"]] if isinstance(data.get("author"), dict) else [])
             distinct_authors: set[str] = set()
             parsed_articles: list[dict[str, Any]] = []
-            for item in data["items"][:MAX_ARTICLES_PER_AUTHOR]:
+            for item in data["items"]:
+                if len(parsed_articles) >= MAX_ARTICLES_PER_AUTHOR:
+                    break
                 if not isinstance(item, dict):
                     continue
                 item_url = str(item.get("url") or item.get("external_url") or "").strip()

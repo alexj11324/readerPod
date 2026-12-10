@@ -881,6 +881,32 @@ def test_rss_feed_event_notices_are_excluded_before_sufficiency():
     assert not result.is_sufficient, "a filtered book-talk notice must not satisfy the editorial article threshold"
 
 
+def test_json_feed_filtered_noise_does_not_consume_work_slots():
+    items = [
+        {
+            "url": f"https://writer.example/events/book-talk-{index}",
+            "title": f"Book Talk: Event {index}",
+            "date_published": "2026-01-05T00:00:00Z",
+        }
+        for index in range(40)
+    ]
+    items.append(
+        {
+            "url": "https://writer.example/2026/01/08/a-real-essay-about-capitalism",
+            "title": "A Real Essay About Capitalism",
+            "date_published": "2026-01-08T00:00:00Z",
+        }
+    )
+    parsed = parse_feed_payload(
+        json.dumps({"version": "https://jsonfeed.org/version/1.1", "title": "Sven Beckert", "items": items}),
+        feed_url="https://writer.example/feed.json",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(parsed["articles"]) == 1
+    assert parsed["articles"][0]["title"] == "A Real Essay About Capitalism"
+
+
 def test_feed_event_recordings_with_audio_attachments_remain_media_works():
     rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Sven Beckert</title>
