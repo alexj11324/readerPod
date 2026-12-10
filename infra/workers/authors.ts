@@ -4345,6 +4345,14 @@ function canRunRegistryContinuationDiscovery(record: AuthorRegistryRecord, catal
   if (typeof lastCount === "number" && Number.isFinite(lastCount) && catalogCount > lastCount) return true;
   const incompleteMs = Date.parse(record.bibliography_continuation_incomplete_at || "");
   if (Number.isFinite(incompleteMs)) {
+    const lastAttemptMs = Date.parse(record.bibliography_continuation_attempted_at || "");
+    if (
+      Number.isFinite(lastAttemptMs) &&
+      lastAttemptMs > incompleteMs &&
+      Date.now() - lastAttemptMs < CONTINUATION_INCOMPLETE_RETRY_TTL_MS
+    ) {
+      return false;
+    }
     return Date.now() - incompleteMs >= CONTINUATION_INCOMPLETE_RETRY_TTL_MS;
   }
   if (typeof lastCount !== "number" || !Number.isFinite(lastCount)) return true;

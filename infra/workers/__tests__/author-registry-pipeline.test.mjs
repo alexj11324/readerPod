@@ -3118,11 +3118,30 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
 
       const retryableRecord = persistedAfterFailure.record;
       assert.ok(retryableRecord);
+      const agedIncompleteAt = new Date(Date.now() - 11 * 60 * 1000).toISOString();
       await saveAuthorRegistryRecord(
         { CONTENT_BUCKET: bucket },
         {
           ...retryableRecord,
-          bibliography_continuation_incomplete_at: new Date(Date.now() - 11 * 60 * 1000).toISOString(),
+          bibliography_continuation_incomplete_at: agedIncompleteAt,
+          bibliography_continuation_attempted_at: new Date().toISOString(),
+        }
+      );
+      const concurrentResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=${encodeURIComponent(first.next_cursor)}&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env
+      );
+      assert.equal(concurrentResp.status, 200);
+      assert.equal(googleCalls, 2, "a fresh continuation start marker must suppress concurrent retries even after the incomplete cooldown expires");
+
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        {
+          ...retryableRecord,
+          bibliography_continuation_incomplete_at: agedIncompleteAt,
+          bibliography_continuation_attempted_at: undefined,
         }
       );
       const secondResp = await handleAuthorArticlesPage(
