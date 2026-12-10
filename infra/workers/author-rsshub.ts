@@ -557,14 +557,28 @@ export function isFeedAuthoredByTarget(
   }
 
   // Channel-level RSS managingEditor/feed author fallback is not per-work authorship evidence.
-  // Missing item bylines are neutral for author-scoped feeds; only explicit entry bylines can disprove ownership.
+  // Missing item bylines are neutral as conflict evidence, but they are not positive ownership
+  // proof: some CMSes serve a site-wide feed on unknown author slugs. Multi-author feeds need
+  // at least one target-bearing entry before their items may enter the canonical bibliography.
   const evidenceNames = (parsed.authorEvidenceNames || []).filter((name) => Boolean(name && name.trim()));
-  if (evidenceNames.length >= 2) {
+  if (evidenceNames.length > 0) {
     const matchCount = evidenceNames.filter((name) => authorNamesMatchForFeed(target, name)).length;
     if (matchCount === 0) return false;
     if (parsed.distinctAuthors.length >= 3 && matchCount * 2 < evidenceNames.length) return false;
+    return true;
   }
-  return true;
+
+  // Some valid author-feed CMSes omit per-item dc:creator because the author-branded channel
+  // itself is the ownership evidence. Accept that positive channel signal only together with an
+  // author-scoped feed URL; a generic site-wide title on an unknown author slug remains rejected.
+  if (
+    parsed.title &&
+    authorNamesMatchForFeed(target, parsed.title) &&
+    isAuthorScopedFeedUrl(parsed.feedUrl, target)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function layer1ArticleMatchesTargetByline(

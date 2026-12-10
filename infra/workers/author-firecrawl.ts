@@ -1884,7 +1884,9 @@ function extractImmediateItemAuthorByline(
       const completeNameMatch = new RegExp(`(^|[^\\p{L}\\p{N}])${escapedAuthor}(?![\\p{L}\\p{N}])`, "iu").exec(bylineBody);
       const targetIndex = completeNameMatch ? completeNameMatch.index + completeNameMatch[1].length : -1;
       const beforeTarget = bylineBody.slice(0, targetIndex);
-      const sentenceBoundaryEvidence = beforeTarget.replace(/\b\p{L}\./gu, "");
+      const sentenceBoundaryEvidence = beforeTarget
+        .replace(/\b(?:jr|sr|md|phd|esq)\./giu, "")
+        .replace(/\b\p{L}\./gu, "");
       if (
         targetIndex >= 0 &&
         targetIndex <= 140 &&
@@ -3360,9 +3362,19 @@ function structuredAuthorEvidenceContainsName(evidenceText: string, authorName: 
 
 function summaryContainsStandaloneBylineLabel(summary: string | null | undefined, authorName: string): boolean {
   if (!summary) return false;
+  const cleanAuthor = authorName.trim();
+  if (!cleanAuthor) return false;
+  const escapedAuthor = escapeRegExpText(cleanAuthor);
+  const completeNameRe = new RegExp(`(^|[^\\p{L}\\p{N}])${escapedAuthor}(?![\\p{L}\\p{N}])`, "iu");
+  const mediaCreditBeforeNameRe = /\b(?:photo|photograph|photography|illustration|image|video|credit)s?\b/i;
   for (const line of summary.split(/\r?\n/)) {
     const match = /^\s*byline:\s*([^.;!?]+)\s*$/i.exec(line.trim());
-    if (match?.[1] && normalizedTextContainsCompleteName(match[1], authorName)) return true;
+    if (!match?.[1]) continue;
+    const nameMatch = completeNameRe.exec(match[1]);
+    if (!nameMatch) continue;
+    const targetIndex = nameMatch.index + nameMatch[1].length;
+    const beforeTarget = match[1].slice(0, targetIndex);
+    if (!/\bby\b/i.test(beforeTarget) && !mediaCreditBeforeNameRe.test(beforeTarget)) return true;
   }
   return false;
 }

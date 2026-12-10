@@ -769,6 +769,21 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       null,
       "a reviewed book citation after the real writer's sentence must not become the target author's byline"
     );
+
+    const suffixCoauthor = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://news.example/author/jane-doe",
+      markdown: [
+        "[Suffix coauthor article](https://news.example/2025/01/06/suffix-coauthor-article)",
+        "By Robert Smith Jr. and Jane Doe",
+      ].join("\n"),
+      authorName: "Jane Doe",
+      isPersonalSite: false,
+    });
+    assert.equal(
+      suffixCoauthor.articles.find((article) => article.title === "Suffix coauthor article")?.author_name ?? null,
+      "Jane Doe",
+      "a name suffix such as Jr. must not hide a later valid coauthor"
+    );
   });
 
   it("recognizes target authors after earlier coauthors in structured metadata", async () => {
@@ -808,6 +823,18 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       ),
       true,
       "a standalone publisher archive-card byline label remains deterministic authorship evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Archive card photo credit article",
+          url: "https://news.example/2025/01/04/archive-card-photo-credit-article",
+          summary: "Byline: Jane Doe | Photography by John Smith",
+        },
+        "John Smith"
+      ),
+      false,
+      "a photography segment in a byline label is not article authorship evidence"
     );
 
     const originalFetch = globalThis.fetch;

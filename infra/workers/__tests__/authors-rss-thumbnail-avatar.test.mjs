@@ -565,7 +565,7 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     const rss = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0">
         <channel>
-          <title>Alice Chen Essays</title>
+          <title>Mixed Essays</title>
           <managingEditor>editor@mixed.example (Morgan Editor)</managingEditor>
           <item>
             <title>First Essay</title>
@@ -590,8 +590,36 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     assert.equal(parsed?.articles[0].author_name, null, "managingEditor must not be credited as the item writer");
     assert.equal(
       isFeedAuthoredByTarget(parsed, "Alice Chen"),
-      true,
-      "missing item bylines must remain neutral; a channel editor is not a conflicting writer"
+      false,
+      "missing item bylines are not positive ownership proof; otherwise unknown author slugs can serve site-wide feeds"
+    );
+  });
+
+  it("rejects a site-wide feed served on an unknown author slug when no entry names the target", () => {
+    const rss = buildRssPageXml({
+      channelTitle: "Reason Magazine",
+      items: [
+        {
+          title: "This 1,300-Page Anticapitalist History Gets a Few Things Wrong",
+          url: "https://reason.com/2025/12/29/this-1300-page-anticapitalist-history-gets-a-few-things-wrong/",
+        },
+        {
+          title: "Peter Pan Tariffs for Companies That Never Grow Up",
+          url: "https://reason.com/2026/10/22/peter-pan-tariffs-for-companies-that-never-grow-up/",
+        },
+      ],
+    });
+    const parsed = parseFeedDocument(
+      rss,
+      "https://reason.com/author/sven-beckert/feed/",
+      "application/rss+xml",
+      30,
+      { authorName: "Sven Beckert", isPersonalSite: false }
+    );
+    assert.equal(
+      isFeedAuthoredByTarget(parsed, "Sven Beckert"),
+      false,
+      "an author-looking URL is not enough when the CMS returns entries with no target-bearing byline evidence"
     );
   });
 
