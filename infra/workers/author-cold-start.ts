@@ -464,6 +464,7 @@ async function fetchSubstackJson(
         Accept: "application/json",
         "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
       },
+      signal: AbortSignal.timeout(15000),
     } as RequestInit);
     if (resp.ok) {
       if (throttleState?.baseIntervalMs) {
