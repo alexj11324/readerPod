@@ -152,6 +152,26 @@ function isLocatorPrefixAtEnd(text: string, start: number): boolean {
   return index === rest.length;
 }
 
+function firstUnclosedInlineCodeStart(text: string, codeMask: boolean[]): number {
+  let activeLength: number | null = null;
+  let activeStart = -1;
+  for (let index = 0; index < text.length; index += 1) {
+    if (codeMask[index] || text[index] !== "`") continue;
+    let end = index + 1;
+    while (end < text.length && text[end] === "`") end += 1;
+    const length = end - index;
+    if (activeLength === null) {
+      activeLength = length;
+      activeStart = index;
+    } else if (length === activeLength) {
+      activeLength = null;
+      activeStart = -1;
+    }
+    index = end - 1;
+  }
+  return activeLength === null ? -1 : activeStart;
+}
+
 function hasControlMarkerAt(text: string, index: number): boolean {
   return text.startsWith("[[", index) || text.startsWith("<<<", index) || text.startsWith(">>>", index);
 }
@@ -167,9 +187,12 @@ function containsForbiddenInlineMarkers(text: string): boolean {
 
 function stripPartialControlMarkers(text: string): string {
   const codeMask = computeMarkdownCodeMask(text);
+  const unclosedInlineCodeStart = firstUnclosedInlineCodeStart(text, codeMask);
+  const scanEnd = unclosedInlineCodeStart === -1 ? text.length : unclosedInlineCodeStart;
+  const scannedText = text.slice(0, scanEnd);
   let visible = "";
   let index = 0;
-  while (index < text.length) {
+  while (index < scanEnd) {
     if (hasControlMarkerAt(text, index)) break;
 
     const locatorEnd = locatorTokenEnd(text, index);
@@ -184,11 +207,11 @@ function stripPartialControlMarkers(text: string): string {
         index = bracketEnd;
         continue;
       }
-      if (isNumericBracketPartialAtEnd(text, index)) break;
+      if (isNumericBracketPartialAtEnd(scannedText, index)) break;
     }
 
-    if (isLocatorPrefixAtEnd(text, index)) break;
-    const rest = text.slice(index);
+    if (isLocatorPrefixAtEnd(scannedText, index)) break;
+    const rest = text.slice(index, scanEnd);
     if (rest === "<" || rest === "<<" || rest === ">" || rest === ">>") break;
 
     visible += text[index];

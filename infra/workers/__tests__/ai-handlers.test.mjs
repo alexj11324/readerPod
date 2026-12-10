@@ -467,6 +467,14 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       visibleChatAnswerFromPartial({ answerMarkdown: "Use `items[0]` to read the first element." }),
       "Use `items[0]` to read the first element."
     );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Use `items[0] before the code span closes" }),
+      "Use "
+    );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Use `items[0]` before citation [1]." }),
+      "Use `items[0]` before citation ."
+    );
   });
 
   it("handleLiveCoReaderAsk (Q&A nonstream mode) returns normalized structured follow-ups without marker parsing", async () => {
