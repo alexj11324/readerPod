@@ -222,8 +222,7 @@ jobs:
               echo "::error::sync_discovery_seed requires production_change_id and production_rollback_plan."
               exit 1
             fi
-            printf 'Running approved discovery seed sync: change_id=%s
-' "${PRODUCTION_CHANGE_ID_INPUT}"
+            printf '%s\n' "Running approved discovery seed sync: change_id=${PRODUCTION_CHANGE_ID_INPUT}"
             DATABASE_URL="${PROD_DATABASE_URL}" python manage.py sync_discovery_supply --seed-only
           else
             echo "Skipping discovery seed sync: no explicit approved production data-write input."
