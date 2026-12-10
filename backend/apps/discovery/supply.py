@@ -1,10 +1,10 @@
 """Discover V2 Free-First Daily Content Supply Pipeline (Issue #11, 2026-12-09).
 
 Key invariants enforced in code:
-1. Every active, commercially/publicly licensed Discover source runs AT MOST ONCE per 24h UTC day
+1. Every operationally active Discover source runs AT MOST ONCE per 24h UTC day
    (`DiscoverDailyRunLedger` idempotency by `run_date`).
-2. Sources with `license_status in {unverified, restricted}` (including XWorkMind until written
-   commercial permission is obtained) or `is_active=False` / `is_withdrawn=True` are strictly skipped.
+2. Collection is controlled only by operational `is_active` / `is_withdrawn` flags; there is no
+   license gate or license metadata in Discover supply.
 3. Free-first collectors: RSS/Atom (with conditional ETag / Last-Modified -> 304), Kagi Small Web,
    Hacker News official Firebase API, Lobsters, Techmeme, Longreads, Arts & Letters Daily, and
    Apple Podcasts Top Episodes JSON (episode-level only; zero audio download/STT/TTS).
@@ -84,10 +84,8 @@ class DiscoverV2SeedSource:
     source_kind: str
     source_category: str
     topics: tuple[str, ...]
-    license_status: str
     is_active: bool = True
     display_scope: str = DiscoverySource.DisplayScope.METADATA_AND_EXCERPT
-    license_evidence_url: str = ""
     daily_candidate_budget: int = 35
     language_hint: str = "en"
 
@@ -101,8 +99,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.KAGI_SMALLWEB,
         source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
         topics=("tech", "culture", "science"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://help.kagi.com/kagi/api/smallweb.html",
         daily_candidate_budget=120,
     ),
     DiscoverV2SeedSource(
@@ -113,8 +109,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.CURATED_LIST,
         source_category=DiscoverySource.SourceCategory.CROSS_MEDIA_CURATED,
         topics=("culture", "history", "classic-longform"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://longreads.com/picks/",
         daily_candidate_budget=25,
     ),
     DiscoverV2SeedSource(
@@ -125,8 +119,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.CURATED_LIST,
         source_category=DiscoverySource.SourceCategory.CROSS_MEDIA_CURATED,
         topics=("philosophy", "culture", "history"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://www.aldaily.com/",
         daily_candidate_budget=25,
     ),
     DiscoverV2SeedSource(
@@ -137,8 +129,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.CURATED_LIST,
         source_category=DiscoverySource.SourceCategory.TECH_COMMUNITY,
         topics=("tech", "ai", "business"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://www.techmeme.com/feed.xml",
         daily_candidate_budget=25,
     ),
     DiscoverV2SeedSource(
@@ -149,8 +139,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.LOBSTERS_RSS,
         source_category=DiscoverySource.SourceCategory.TECH_COMMUNITY,
         topics=("software-engineering", "tech"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://lobste.rs/about",
         daily_candidate_budget=25,
     ),
     DiscoverV2SeedSource(
@@ -161,8 +149,6 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.HN_API,
         source_category=DiscoverySource.SourceCategory.TECH_COMMUNITY,
         topics=("tech", "software-engineering", "ai"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
-        license_evidence_url="https://github.com/HackerNews/API",
         daily_candidate_budget=30,
     ),
     DiscoverV2SeedSource(
@@ -173,9 +159,7 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.PODCAST_CHART,
         source_category=DiscoverySource.SourceCategory.PODCAST_EPISODES,
         topics=("culture", "tech", "science"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
         display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
-        license_evidence_url="https://rss.marketingtools.apple.com/",
         daily_candidate_budget=50,
     ),
     DiscoverV2SeedSource(
@@ -186,10 +170,8 @@ DISCOVER_V2_MULTI_CATEGORY_SOURCES: tuple[DiscoverV2SeedSource, ...] = (
         source_kind=DiscoverySource.SourceKind.X_RANKING_FEED,
         source_category=DiscoverySource.SourceCategory.X_ARTICLES,
         topics=("ai", "tech", "business"),
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
         is_active=True,
         display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
-        license_evidence_url="https://xworkmind.com/en/rankings/articles?sort=bookmarks&zone=overseas",
         daily_candidate_budget=100,
     ),
 )
@@ -480,8 +462,6 @@ def seed_discover_v2_multi_category_sources() -> list[DiscoverySource]:
                 "default_topics": list(spec.topics),
                 "language_hint": spec.language_hint,
                 "is_active": spec.is_active,
-                "license_status": spec.license_status,
-                "license_evidence_url": spec.license_evidence_url,
                 "display_scope": spec.display_scope,
                 "daily_candidate_budget": spec.daily_candidate_budget,
                 "poll_interval_minutes": 1440,
@@ -870,11 +850,11 @@ def _upsert_v2_candidate(
     if policy.decision == "paywall_handoff":
         access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
         rights_state = CatalogItem.RightsState.METADATA_ONLY
-        license_basis = "public_rss_metadata_only"
+        rights_basis = "public_rss_metadata_only"
     elif candidate.content_kind == CatalogItem.ContentKind.PODCAST_EPISODE:
         access_state = CanonicalArticle.AccessState.PUBLIC_FULL
         rights_state = CatalogItem.RightsState.METADATA_ONLY
-        license_basis = "official_podcast_metadata_passthrough"
+        rights_basis = "official_podcast_metadata_passthrough"
     else:
         access_state = CanonicalArticle.AccessState.PUBLIC_FULL
         rights_state = (
@@ -882,7 +862,7 @@ def _upsert_v2_candidate(
             if source.display_scope == DiscoverySource.DisplayScope.PUBLIC_FULL_AUTHORIZED
             else CatalogItem.RightsState.METADATA_ONLY
         )
-        license_basis = source.license_status
+        rights_basis = "public_feed"
 
     # Episode GUID / X identity dedup before URL lookup
     existing_by_guid: CatalogItem | None = None
@@ -937,7 +917,7 @@ def _upsert_v2_candidate(
                     "quality_score_source": "",
                     "content_kind": candidate.content_kind,
                     "rights_state": rights_state,
-                    "license_basis": license_basis,
+                    "rights_basis": rights_basis,
                     "content_hash": url_hash,
                     "external_guid": candidate.external_guid,
                     "audio_enclosure_url": candidate.audio_enclosure_url,
@@ -998,7 +978,7 @@ def run_daily_discover_pipeline(
 
     sources_eligible = 0
     sources_synced = 0
-    sources_skipped_license = 0
+    sources_skipped_inactive = 0
     sources_not_modified = 0
     sources_failed = 0
     raw_candidates = 0
@@ -1013,9 +993,9 @@ def run_daily_discover_pipeline(
     new_items: list[CatalogItem] = []
 
     for src in all_sources:
-        if not src.is_collection_permitted:
-            sources_skipped_license += 1
-            per_source_metrics[src.name] = {"status": "skipped_license", "license_status": src.license_status}
+        if not src.is_active or src.is_withdrawn:
+            sources_skipped_inactive += 1
+            per_source_metrics[src.name] = {"status": "skipped_inactive"}
             continue
         sources_eligible += 1
         max_items = max(1, min(src.daily_candidate_budget or 35, 200))
@@ -1109,7 +1089,7 @@ def run_daily_discover_pipeline(
     ledger.status = "completed"
     ledger.sources_eligible = sources_eligible
     ledger.sources_synced = sources_synced
-    ledger.sources_skipped_license = sources_skipped_license
+    ledger.sources_skipped_inactive = sources_skipped_inactive
     ledger.sources_not_modified = sources_not_modified
     ledger.sources_failed = sources_failed
     ledger.raw_candidates = raw_candidates

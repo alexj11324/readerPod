@@ -195,61 +195,6 @@ static float getBayerValue(float2 uv, int size) {
     return half4(outRgb, half(1.0));
 }
 
-/// Horizontal-only Liquid Glass capsule lens with real RGB chromatic dispersion on left/right caps
-/// and mathematically zero vertical (top/bottom) refraction.
-[[ stitchable ]] half4 horizontalGlassLens(
-    float2 position,
-    SwiftUI::Layer layer,
-    float2 center,
-    float2 halfSize,
-    float strength,
-    float isDarkMode
-) {
-    if (strength <= 0.001) {
-        return layer.sample(position);
-    }
-
-    float2 p = position - center;
-    float r = halfSize.y;
-    float straightHalf = max(halfSize.x - r, 0.0);
-    float2 q = float2(max(abs(p.x) - straightHalf, 0.0), abs(p.y));
-    float dist = length(q) - r;
-
-    if (dist >= 0.75) {
-        return layer.sample(position);
-    }
-
-    float aa = smoothstep(0.75, -0.75, dist);
-
-    // Horizontal-only edge bevel factor (0 in flat center, ramps smoothly to 1 at left/right caps)
-    float nx = clamp(p.x / max(halfSize.x, 1.0), -1.0, 1.0);
-    float edge = smoothstep(0.28, 0.98, abs(nx));
-    float curve = edge * edge;
-    float dir = (nx >= 0.0) ? 1.0 : -1.0;
-
-    // Horizontal-only optical bend + RGB chromatic prism dispersion (Y displacement strictly 0.0)
-    float bendX = -dir * curve * 11.5 * strength * aa;
-    float disp = curve * 4.8 * strength * aa;
-
-    half4 sampleR = layer.sample(float2(position.x + bendX + disp, position.y));
-    half4 sampleG = layer.sample(float2(position.x + bendX, position.y));
-    half4 sampleB = layer.sample(float2(position.x + bendX - disp, position.y));
-
-    half alpha = max(sampleR.a, max(sampleG.a, sampleB.a));
-    half3 rgb = half3(sampleR.r, sampleG.g, sampleB.b);
-
-    // Clean borderless translucent lens interior (zero artificial rim stroke)
-    half darkFactor = half(clamp(isDarkMode, 0.0, 1.0));
-    half3 darkBody = half3(0.14h, 0.14h, 0.16h) * half(0.38 * strength * aa);
-    half3 lightBody = half3(0.0h, 0.0h, 0.0h) * half(0.06 * strength * aa);
-    half3 glassBody = mix(lightBody, darkBody, darkFactor);
-
-    half3 outRGB = rgb + glassBody * (1.0h - alpha);
-    half baseGlassAlpha = half(mix(0.07, 0.34, clamp(isDarkMode, 0.0, 1.0)) * strength * aa);
-    half outAlpha = max(alpha, baseGlassAlpha);
-    return half4(outRGB, outAlpha);
-}
-
 // MARK: - @paper-design/shaders Liquid Metal (Molten Silver Chrome)
 
 static float liquidMetalColorChanges(
