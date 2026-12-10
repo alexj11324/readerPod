@@ -5,8 +5,8 @@ info:
   description: >
     Django Ninja OpenAPI 3.1 contract for feature 002-discover-and-cold-start.
     Authenticated via Clerk Bearer JWTs (ADR 0003), with optional anonymous access
-    to the Zone A cold-start feed. Backed by PlanetScale for Postgres (pgvector)
-    and Cloudflare Containers/Workers/KV. Enforces Section-based Editorial Layout,
+    to the Zone A cold-start feed. Backed by PlanetScale for Postgres bounded SQL
+    indexes and Cloudflare Containers/Workers/KV. Enforces Section-based Editorial Layout,
     truthful recommendation reason labels, privacy-respecting trending aggregation,
     "Not Interested" suppression, and personalization reset controls.
 servers:
@@ -190,7 +190,7 @@ paths:
   /discover/preferences/reset:
     post:
       operationId: resetDiscoverPersonalization
-      summary: Clear personalization history, interest embedding, and/or "Not Interested" dismissals
+      summary: Clear personalization history and/or "Not Interested" dismissals
       parameters:
         - name: Idempotency-Key
           in: header

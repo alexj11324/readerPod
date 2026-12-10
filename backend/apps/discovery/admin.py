@@ -32,7 +32,6 @@ class DiscoverySourceAdmin(admin.ModelAdmin):
         "source_kind",
         "source_category",
         "site_domain",
-        "license_status",
         "display_scope",
         "is_active",
         "is_withdrawn",
@@ -40,8 +39,8 @@ class DiscoverySourceAdmin(admin.ModelAdmin):
         "consecutive_failures",
         "last_polled_at",
     )
-    list_filter = ("source_kind", "source_category", "license_status", "display_scope", "is_active", "is_withdrawn")
-    search_fields = ("name", "site_domain", "feed_url", "license_evidence_url")
+    list_filter = ("source_kind", "source_category", "display_scope", "is_active", "is_withdrawn")
+    search_fields = ("name", "site_domain", "feed_url")
     readonly_fields = ("created_at", "updated_at")
 
 
@@ -108,7 +107,7 @@ class DiscoverDailyRunLedgerAdmin(admin.ModelAdmin):
         "run_date",
         "status",
         "sources_synced",
-        "sources_skipped_license",
+        "sources_skipped_inactive",
         "raw_candidates",
         "items_created",
         "jev_calls",

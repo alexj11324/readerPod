@@ -76,12 +76,6 @@ export type DiscoverSourceAdapter =
   | "apple_podcasts_episodes"
   | "xworkmind_ranking";
 
-export type DiscoverSourceLicenseStatus =
-  | "verified_public_feed"
-  | "verified_free_api"
-  | "verified_commercial"
-  | "restricted_pending_license";
-
 export type DiscoverContentKind =
   | "article"
   | "x_article"
@@ -109,7 +103,6 @@ export interface DiscoverSourceDef {
     | "independent_blog"
     | "tech_community"
     | "podcast_episodes";
-  licenseStatus?: DiscoverSourceLicenseStatus;
   isActive?: boolean;
   isLinkAggregator?: boolean;
   termsUrl?: string;
@@ -168,7 +161,7 @@ export interface DiscoverCatalogSnapshot {
   cadence_hours?: 24;
   source_count: number;
   synced_sources: number;
-  skipped_unlicensed_sources?: string[];
+  skipped_inactive_sources?: string[];
   failed_sources: string[];
   item_count: number;
   xworkmind_item_count?: number;
@@ -578,7 +571,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     qualityWeight: 0.92,
     typicalReadMinutes: 12,
     sourceCategory: "independent_blog",
-    licenseStatus: "verified_public_feed",
     isActive: true,
   },
   // --- Discover V2 Free-First Multi-Category Supply (Issue #11, 2026-12-09) ---
@@ -593,7 +585,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "independent_blog",
-    licenseStatus: "verified_public_feed",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -608,7 +599,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 16,
     adapter: "rss",
     sourceCategory: "cross_media_curated",
-    licenseStatus: "verified_public_feed",
     isActive: true,
   },
   {
@@ -622,7 +612,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "cross_media_curated",
-    licenseStatus: "verified_public_feed",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -637,7 +626,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 4,
     adapter: "rss",
     sourceCategory: "tech_community",
-    licenseStatus: "verified_public_feed",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -652,7 +640,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "tech_community",
-    licenseStatus: "verified_public_feed",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -667,7 +654,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 6,
     adapter: "hn_api",
     sourceCategory: "tech_community",
-    licenseStatus: "verified_free_api",
     isActive: true,
     isLinkAggregator: true,
   },
@@ -682,7 +668,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 30,
     adapter: "apple_podcasts_episodes",
     sourceCategory: "podcast_episodes",
-    licenseStatus: "verified_free_api",
     isActive: true,
   },
   {
@@ -696,7 +681,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 8,
     adapter: "xworkmind_ranking",
     sourceCategory: "x_articles",
-    licenseStatus: "verified_public_feed",
     isActive: true,
   },
 ];
@@ -1476,12 +1460,6 @@ function parseIsoDate(raw: string): string | null {
   return parsed.toISOString();
 }
 
-export function isDiscoverSourcePermitted(source: DiscoverSourceDef): boolean {
-  if (source.isActive === false) return false;
-  if (source.licenseStatus === "restricted_pending_license") return false;
-  return true;
-}
-
 export function parseApplePodcastsTopEpisodesJson(
   payload: unknown,
   source: DiscoverSourceDef,
@@ -2076,7 +2054,7 @@ async function fetchSingleFeed(
   etag?: string;
   lastModified?: string;
 }> {
-  if (!isDiscoverSourcePermitted(source)) {
+  if (source.isActive === false) {
     return { source, items: [], ok: false };
   }
   if (source.adapter === "hn_api") {
@@ -2186,18 +2164,18 @@ export async function refreshDiscoverCatalog(
       }
     }
 
-    const permittedSources: DiscoverSourceDef[] = [];
-    const skippedUnlicensedSources: string[] = [];
+    const activeSources: DiscoverSourceDef[] = [];
+    const skippedInactiveSources: string[] = [];
     for (const src of sources) {
-      if (isDiscoverSourcePermitted(src)) {
-        permittedSources.push(src);
+      if (src.isActive !== false) {
+        activeSources.push(src);
       } else {
-        skippedUnlicensedSources.push(src.slug);
+        skippedInactiveSources.push(src.slug);
       }
     }
 
     const settled = await Promise.all(
-      permittedSources.map((src) => fetchSingleFeed(src, nowIso, sourceStates[src.slug]))
+      activeSources.map((src) => fetchSingleFeed(src, nowIso, sourceStates[src.slug]))
     );
 
     const byUrl = new Map<string, DiscoverCatalogArticle>();
@@ -2303,7 +2281,7 @@ export async function refreshDiscoverCatalog(
     // Bounded cover enrichment & dimension probing on full catalog refreshes (skipped for small synthetic test subsets)
     const shouldEnrichCovers =
       options?.enrichCovers === true ||
-      (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && permittedSources.length >= 4);
+      (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && activeSources.length >= 4);
     if (shouldEnrichCovers && items.length > 0) {
       // Phase A: Rescue missing high-res og:image for up to 18 recent items (e.g. unwrapped Techmeme / HN / Longreads)
       const missingCoverPool = items
@@ -2598,9 +2576,9 @@ export async function refreshDiscoverCatalog(
       generated_at: nowIso,
       daily_run_date: runDateUtc,
       cadence_hours: DISCOVER_CADENCE_HOURS,
-      source_count: permittedSources.length,
+      source_count: activeSources.length,
       synced_sources: syncedSources,
-      skipped_unlicensed_sources: skippedUnlicensedSources,
+      skipped_inactive_sources: skippedInactiveSources,
       failed_sources: failedSources,
       item_count: items.length,
       xworkmind_item_count: xworkmindItemCount,
@@ -2629,7 +2607,7 @@ export async function refreshDiscoverCatalog(
               run_date: runDateUtc,
               completed_at: nowIso,
               synced_sources: syncedSources,
-              skipped_unlicensed_sources: skippedUnlicensedSources,
+              skipped_inactive_sources: skippedInactiveSources,
               failed_sources: failedSources,
               item_count: items.length,
               xworkmind_item_count: xworkmindItemCount,
@@ -2665,7 +2643,7 @@ export async function refreshDiscoverCatalog(
         cadence_hours: DISCOVER_CADENCE_HOURS,
         source_count: snapshot.source_count,
         synced_sources: snapshot.synced_sources,
-        skipped_unlicensed_count: skippedUnlicensedSources.length,
+        skipped_inactive_count: skippedInactiveSources.length,
         failed_count: snapshot.failed_sources.length,
         item_count: snapshot.item_count,
         duration_ms: Date.now() - startedAt,
