@@ -23,7 +23,7 @@ export interface AISummaryResult {
 }
 
 const SUMMARY_PROVIDER_OPTIONS = {
-  "cloudflare-ai-gateway": {
+  cloudflareAiGateway: {
     reasoningEffort: "low",
   },
 } as const;
