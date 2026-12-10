@@ -659,6 +659,72 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
+  it("uses X timeline links only as verified external article candidates", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/janedoe") {
+          return Response.json({
+            code: 200,
+            user: { screen_name: "janedoe", name: "Jane Doe", description: "Writer" },
+          });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/janedoe/articles") {
+          return Response.json({ code: 200, results: [], cursor: { bottom: "" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/janedoe/statuses") {
+          return Response.json({
+            code: 200,
+            results: [
+              {
+                type: "status",
+                url: "https://x.com/janedoe/status/123",
+                id: "123",
+                text: "My new essay https://publisher.example/essays/real-work",
+                author: { screen_name: "janedoe", name: "Jane Doe" },
+                raw_text: {
+                  text: "My new essay https://t.co/abc",
+                  facets: [{ type: "url", replacement: "https://publisher.example/essays/real-work?fbclid=abc" }],
+                },
+                card: { url: "https://publisher.example/essays/real-work?fbclid=abc" },
+              },
+              {
+                type: "status",
+                url: "https://x.com/janedoe/status/124",
+                id: "124",
+                text: "Ordinary post with no article",
+                author: { screen_name: "janedoe", name: "Jane Doe" },
+                raw_text: { text: "Ordinary post with no article", facets: [] },
+              },
+            ],
+            cursor: { bottom: "" },
+          });
+        }
+        if (url === "https://publisher.example/essays/real-work?fbclid=abc") {
+          return new Response(
+            `<!doctype html><html><head><title>Real Work</title><meta name="author" content="Jane Doe"><meta property="og:title" content="Real Work"></head><body>essay</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const response = await handleAuthorResolve(
+        new Request("https://api.readerpod.internal/v1/authors/resolve?domain=x.com&author=Jane%20Doe&handle=janedoe&refresh=1"),
+        undefined,
+        {}
+      );
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.ok(payload.articles.some((article) => article.url === "https://publisher.example/essays/real-work"));
+      assert.ok(payload.articles.every((article) => !article.url.includes("/status/124")));
+      assert.equal(payload.feed_url, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not erase a valid refreshed feed merely because the stale route was an X timeline", () => {
     assert.deepEqual(
       resolvePersistedAuthorSubscriptionReferences(

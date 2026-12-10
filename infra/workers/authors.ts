@@ -2673,6 +2673,41 @@ function googleNewsEvidenceHostMatchesArticle(candidate: ResolvedAuthorArticle, 
   return Boolean(sourceHost && articleHost && sourceHost === articleHost);
 }
 
+async function fetchExactStructuredAuthorArticle(
+  candidateUrl: string,
+  authorName: string,
+  fallbackDomain: string,
+  provenanceUrl?: string | null
+): Promise<ResolvedAuthorArticle | null> {
+  const page = await fetchHtmlWithTimeout(candidateUrl, 2_500).catch(() => null);
+  if (!page) return null;
+  const normalizedTargetAuthor = normalizedExactPersonName(authorName);
+  const signals = extractSignalsFromHtml(page.html, page.finalUrl, authorName);
+  const exactStructuredAuthor =
+    signals.jsonLdPersonNames.find((name) => normalizedExactPersonName(name) === normalizedTargetAuthor) ||
+    (signals.jsonLdAuthorName && normalizedExactPersonName(signals.jsonLdAuthorName) === normalizedTargetAuthor
+      ? signals.jsonLdAuthorName
+      : null) ||
+    (signals.metaAuthorName && normalizedExactPersonName(signals.metaAuthorName) === normalizedTargetAuthor
+      ? signals.metaAuthorName
+      : null);
+  if (!exactStructuredAuthor) return null;
+  return {
+    title: extractArticleTitleFromHtmlDocument(page.html) || page.finalUrl,
+    url: page.finalUrl || candidateUrl,
+    published_at: null,
+    summary: signals.metaDescription,
+    source_domain: extractArticleOwnDomain(page.finalUrl || candidateUrl, fallbackDomain),
+    source_name: signals.ogSiteName || extractArticleOwnDomain(page.finalUrl || candidateUrl, fallbackDomain),
+    cover_image_url: signals.ogImageUrl,
+    content_kind: "article",
+    author_name: exactStructuredAuthor,
+    evidence_url: page.finalUrl || candidateUrl,
+    evidence_source_url: provenanceUrl || page.finalUrl || candidateUrl,
+    author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+  };
+}
+
 function isGoogleNewsRecallEnabled(env?: AuthorResolveEnv | RssHubEnv): boolean {
   return (env?.GOOGLE_NEWS_RECALL_ENABLED || "").trim().toLowerCase() === "true";
 }
@@ -2992,6 +3027,7 @@ interface FxTwitterStatusObject {
   type?: string;
   url?: string;
   id?: string;
+  text?: string;
   created_at?: string;
   created_timestamp?: number;
   is_note_tweet?: boolean;
@@ -3000,6 +3036,11 @@ interface FxTwitterStatusObject {
     screen_name?: string;
     avatar_url?: string;
   };
+  raw_text?: {
+    text?: string;
+    facets?: Array<{ type?: string; replacement?: string }>;
+  };
+  card?: { url?: string };
   article?: FxTwitterArticleObject;
   media?: { photos?: Array<{ url?: string }> };
 }
@@ -3193,6 +3234,76 @@ async function fetchFxTwitterStatusById(
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchPublicXExternalLinkCandidates(
+  handle: string,
+  maxPages = 4,
+  maxCandidates = 16
+): Promise<Array<{ url: string; provenanceUrl: string; ownPost: boolean }>> {
+  const cleanHandle = normalizeTwitterHandle(handle);
+  if (!cleanHandle) return [];
+  const candidates = new Map<string, { url: string; provenanceUrl: string; ownPost: boolean }>();
+  let cursor: string | null = null;
+  const seenCursors = new Set<string>();
+
+  for (let page = 0; page < maxPages && candidates.size < maxCandidates; page += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4_000);
+    try {
+      const endpoint = `https://api.fxtwitter.com/2/profile/${encodeURIComponent(cleanHandle)}/statuses`;
+      const url = new URL(endpoint);
+      if (cursor) url.searchParams.set("cursor", cursor);
+      const resp = await fetch(url.toString(), {
+        method: "GET",
+        redirect: "follow",
+        signal: controller.signal,
+        headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+      });
+      if (!resp.ok) break;
+      const data = (await resp.json()) as FxTwitterProfileArticlesPage;
+      if (data.code !== 200 || !Array.isArray(data.results)) break;
+
+      for (const status of data.results) {
+        const statusHandle = normalizeTwitterHandle(status.author?.screen_name || "");
+        const ownPost = Boolean(statusHandle && statusHandle.toLowerCase() === cleanHandle.toLowerCase());
+        const externalUrls = new Set<string>();
+        for (const facet of status.raw_text?.facets || []) {
+          if (facet.type === "url" && facet.replacement) externalUrls.add(facet.replacement);
+        }
+        if (status.card?.url) externalUrls.add(status.card.url);
+        for (const rawExternalUrl of externalUrls) {
+          const safe = validateSafePublicHttpUrl(rawExternalUrl);
+          if (!safe.ok) continue;
+          const normalizedUrl = safe.url.toString();
+          const host = normalizeRegistryDomain(normalizedUrl);
+          if (!host || isXHost(host) || host === "t.co") continue;
+          const key = canonicalArticleMatchKey(normalizedUrl);
+          const existing = candidates.get(key);
+          if (!existing || (!existing.ownPost && ownPost)) {
+            candidates.set(key, {
+              url: normalizedUrl,
+              provenanceUrl: status.url || endpoint,
+              ownPost,
+            });
+          }
+        }
+      }
+
+      const nextCursor = typeof data.cursor?.bottom === "string" && data.cursor.bottom.trim() ? data.cursor.bottom : null;
+      if (!nextCursor || seenCursors.has(nextCursor)) break;
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    } catch {
+      break;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return Array.from(candidates.values())
+    .sort((a, b) => Number(b.ownPost) - Number(a.ownPost))
+    .slice(0, maxCandidates);
 }
 
 export async function fetchPublicXAuthorArticles(
@@ -5216,6 +5327,22 @@ async function enrichXAuthor(
       }
     }
 
+    // The X social timeline is only a controlled discovery input. External links found in
+    // posts/cards must independently carry exact structured authorship evidence before they
+    // can enter the bibliography; ordinary posts, reposts, event links, and mentions cannot.
+    const xExternalLinkCandidates = await fetchPublicXExternalLinkCandidates(handle, 4, 12);
+    await Promise.all(
+      xExternalLinkCandidates.map(async (candidate) => {
+        const verified = await fetchExactStructuredAuthorArticle(
+          candidate.url,
+          displayName,
+          personalDomain || "x.com",
+          candidate.provenanceUrl
+        );
+        if (verified) appendArticle(verified);
+      })
+    );
+
     // RSSHub `/twitter/user` is a social timeline (RSSHub classifies it as
     // `ViewType.SocialMedia`). Treat it only as an identity/avatar/bio source and
     // as a candidate list: each candidate must be positively verified through the
@@ -6123,7 +6250,6 @@ async function enrichMultiAuthorWriter(
     // Direct article candidates remain candidates until the publisher page itself carries
     // exact structured authorship evidence. This keeps reviews/interviews/about-the-author
     // noise fail-closed while allowing free verification for accessible publisher HTML.
-    const normalizedGoogleTargetAuthor = normalizedExactPersonName(rawAuthor);
     const directVerificationCandidates = articlesFacetGoogleCandidates
       .filter((candidate) =>
         !isGoogleNewsArticleUrl(candidate.url) &&
@@ -6132,31 +6258,18 @@ async function enrichMultiAuthorWriter(
       .slice(0, 12);
     await Promise.all(
       directVerificationCandidates.map(async (candidate) => {
-        const page = await fetchHtmlWithTimeout(candidate.url, 2_500).catch(() => null);
-        if (!page) return;
-        const signals = extractSignalsFromHtml(page.html, page.finalUrl, rawAuthor);
-        const exactStructuredAuthor =
-          signals.jsonLdPersonNames.find((name) => normalizedExactPersonName(name) === normalizedGoogleTargetAuthor) ||
-          (signals.jsonLdAuthorName && normalizedExactPersonName(signals.jsonLdAuthorName) === normalizedGoogleTargetAuthor
-            ? signals.jsonLdAuthorName
-            : null) ||
-          (signals.metaAuthorName && normalizedExactPersonName(signals.metaAuthorName) === normalizedGoogleTargetAuthor
-            ? signals.metaAuthorName
-            : null);
-        if (!exactStructuredAuthor) return;
+        const verified = await fetchExactStructuredAuthorArticle(
+          candidate.url,
+          rawAuthor,
+          domain,
+          candidate.evidence_url || candidate.url
+        );
+        if (!verified) return;
         appendArticle({
-          title: extractArticleTitleFromHtmlDocument(page.html) || candidate.title,
-          url: page.finalUrl || candidate.url,
+          ...verified,
+          title: verified.title === verified.url ? candidate.title : verified.title,
           published_at: candidate.published_at,
-          summary: signals.metaDescription,
-          source_domain: extractArticleOwnDomain(page.finalUrl || candidate.url, domain),
-          source_name: signals.ogSiteName || candidate.source_name,
-          cover_image_url: signals.ogImageUrl,
-          content_kind: "article",
-          author_name: exactStructuredAuthor,
-          evidence_url: page.finalUrl || candidate.url,
-          evidence_source_url: candidate.evidence_url || page.finalUrl || candidate.url,
-          author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+          source_name: verified.source_name || candidate.source_name,
         });
       })
     );
@@ -6276,6 +6389,22 @@ async function enrichMultiAuthorWriter(
             : mergeLayer1AuthorDiscoveryResults(fromTrustedIdentities, layer1);
       }
     }
+  }
+
+  // Trusted X identity doubles as a free cross-platform recall channel. The timeline itself
+  // is never a subscription feed or a work; only external links whose publisher pages carry
+  // exact structured authorship evidence are admitted.
+  const identityXHandle = Array.from(sameAs)
+    .map((identityUrl) => extractXHandleFromAnyUrl(identityUrl))
+    .find((handle): handle is string => Boolean(handle));
+  if (identityXHandle) {
+    const xExternalLinkCandidates = await fetchPublicXExternalLinkCandidates(identityXHandle, 4, 12);
+    await Promise.all(
+      xExternalLinkCandidates.map(async (candidate) => {
+        const verified = await fetchExactStructuredAuthorArticle(candidate.url, rawAuthor, domain, candidate.provenanceUrl);
+        if (verified) appendArticle(verified);
+      })
+    );
   }
 
   if (layer1.rsshubRoute) {
