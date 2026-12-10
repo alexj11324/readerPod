@@ -45,6 +45,29 @@ class _WorkerServicePrincipal:
 WORKER_SERVICE = _WorkerServicePrincipal()
 
 
+class WorkerSecretAuth(AuthBase):
+    """Fail-closed service-to-service auth accepting only the Edge Worker shared secret."""
+
+    openapi_type = "apiKey"
+    openapi_scheme = "workerSecret"
+
+    def __call__(self, request: Any) -> _WorkerServicePrincipal | None:
+        expected_secret = _get_worker_shared_secret()
+        provided_secret = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
+        forwarded_user_id = _extract_header(
+            request, "X-ReaderPod-Api-User-Id", "HTTP_X_READERPOD_API_USER_ID"
+        )
+        # The public Edge gateway intentionally attaches the Worker secret when proxying a
+        # verified personal API token so ordinary user routes can trust the forwarded user id.
+        # Service-only endpoints must reject that user-proxied shape even though the shared
+        # secret itself is valid; genuine service-to-service sync never carries a user context.
+        if forwarded_user_id:
+            return None
+        if expected_secret and provided_secret and hmac.compare_digest(provided_secret, expected_secret):
+            return WORKER_SERVICE
+        return None
+
+
 class WorkerSecretOrClerkAuth(AuthBase):
     """Fail-closed auth accepting Edge Worker shared secret (X-Worker-Secret) or Clerk Bearer JWT."""
 
@@ -62,6 +85,7 @@ class WorkerSecretOrClerkAuth(AuthBase):
         return self._clerk(request)
 
 
+worker_secret_auth = WorkerSecretAuth()
 worker_or_clerk_auth = WorkerSecretOrClerkAuth()
 
 
