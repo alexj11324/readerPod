@@ -3024,6 +3024,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(page.fetched_new_count, 1);
       assert.equal(page.has_more, true);
       assert.equal(page.next_cursor, "21");
+      const ledgerKey = Array.from(bucket.store.keys()).find((key) => key.startsWith("authors/google-news-candidates/v1/"));
+      assert.ok(ledgerKey, "continuation recall must persist the raw Google candidate ledger");
+      const ledger = JSON.parse(bucket.store.get(ledgerKey).value);
+      const ledgerEntry = ledger.candidates.find((candidate) => candidate.wrapper_url === newWorkUrl);
+      assert.equal(ledgerEntry?.verification_state, "accepted");
+      assert.ok(ledgerEntry?.first_seen_at);
+      assert.ok(ledgerEntry?.last_seen_at);
     } finally {
       globalThis.fetch = originalFetch;
     }

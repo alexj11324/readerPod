@@ -11,7 +11,7 @@
 // ZERO per-publisher API clients.
 
 import { parseHTML } from "linkedom/worker";
-import { parseCanonicalFeed } from "./feed-parser";
+import { parseCanonicalFeed, type CanonicalFeedEntry } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
 import { sanitizeArticleUrlForPersistence } from "./author-url";
 import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
@@ -34,6 +34,7 @@ import {
   hasExplicitAuthorAttribution,
   isCleanAuthorWorkItem,
   isHighPrecisionEditorialArchiveUrl,
+  isBookReviewAboutAuthor,
   isFirecrawlConfigured,
   shouldTriggerFirecrawlFallback,
   verifyCrossWebCandidatesWithJev,
@@ -42,7 +43,12 @@ import {
 } from "./author-firecrawl";
 import { isJevConfigured } from "./jev";
 import { validateSafePublicHttpUrl } from "./url-safety";
-import { isGoogleNewsArticleUrl, resolveGoogleNewsArticleUrl } from "./google-news";
+import {
+  decodeGoogleNewsArticleUrlDirect,
+  decodeGoogleNewsTargetsBatch,
+  fetchGoogleNewsDecodeParams,
+  isGoogleNewsArticleUrl,
+} from "./google-news";
 import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
@@ -2796,7 +2802,7 @@ async function verifyGoogleNewsRecallCandidates(
     bio?: string | null;
     knownTitles?: string[];
   }
-): Promise<{ accepted: ResolvedAuthorArticle[]; incomplete: boolean }> {
+): Promise<{ accepted: ResolvedAuthorArticle[]; unevaluated: Array<Pick<ResolvedAuthorArticle, "url">>; incomplete: boolean }> {
   const verification = await verifyCrossWebCandidatesWithJev(
     env,
     candidates.map((candidate) => ({
@@ -2829,6 +2835,7 @@ async function verifyGoogleNewsRecallCandidates(
         author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
       };
     }),
+    unevaluated: verification.unevaluated,
     incomplete:
       verification.incomplete ||
       candidates.some(
@@ -2844,11 +2851,327 @@ function isGoogleNewsRecallEnabled(env?: AuthorResolveEnv | RssHubEnv): boolean 
 }
 
 const GOOGLE_NEWS_DECODE_CACHE_PREFIX = "authors/google-news-decode/v1/";
+const GOOGLE_NEWS_DECODE_CIRCUIT_KEY = "authors/google-news-decode-circuit/v1.json";
 const GOOGLE_NEWS_DECODE_POSITIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const GOOGLE_NEWS_DECODE_NEGATIVE_TTL_MS = 24 * 60 * 60 * 1000;
 const GOOGLE_NEWS_DECODE_TRANSIENT_TTL_MS = 10 * 60 * 1000;
 const GOOGLE_NEWS_DECODE_PER_AUTHOR_BUDGET = 16;
 const GOOGLE_NEWS_DECODE_CONCURRENCY = 2;
+
+const GOOGLE_NEWS_CANDIDATE_LEDGER_PREFIX = "authors/google-news-candidates/v1/";
+const GOOGLE_NEWS_CANDIDATE_LEDGER_MAX_ENTRIES = 100;
+const GOOGLE_NEWS_CANDIDATE_LEDGER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const GOOGLE_NEWS_LEDGER_HISTORICAL_BONUS_ENTRIES = 8;
+const GOOGLE_NEWS_CANDIDATE_RETRY_BASE_MS = 10 * 60 * 1000;
+const GOOGLE_NEWS_CANDIDATE_RETRY_MAX_MS = 6 * 60 * 60 * 1000;
+
+type GoogleNewsCandidateVerificationState = "unresolved" | "incomplete" | "accepted" | "rejected";
+
+interface GoogleNewsCandidateLedgerEntry {
+  wrapper_url: string;
+  title: string;
+  source_name: string | null;
+  source_url: string | null;
+  published_at: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  target_url?: string | null;
+  decode_reason?: string | null;
+  last_decode_attempt_at?: string | null;
+  decode_attempt_count?: number;
+  verification_state: GoogleNewsCandidateVerificationState;
+  verification_updated_at?: string | null;
+  verification_attempt_count?: number;
+}
+
+interface GoogleNewsCandidateLedger {
+  schema_version: 1;
+  updated_at: string;
+  candidates: GoogleNewsCandidateLedgerEntry[];
+}
+
+const googleNewsCandidateLedgerLocks = new Map<string, Promise<unknown>>();
+
+async function withGoogleNewsCandidateLedgerLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = googleNewsCandidateLedgerLocks.get(key) || Promise.resolve();
+  const next = previous.catch(() => undefined).then(fn);
+  googleNewsCandidateLedgerLocks.set(
+    key,
+    next.catch(() => undefined)
+  );
+  return next;
+}
+
+async function googleNewsCandidateLedgerKey(authorName: string): Promise<string> {
+  const normalized = normalizeAuthorKeyName(authorName).toLowerCase();
+  return `${GOOGLE_NEWS_CANDIDATE_LEDGER_PREFIX}${await sha256Hex(normalized)}.json`;
+}
+
+function googleNewsCandidateLedgerKeyForUrl(rawUrl: string): string {
+  return canonicalArticleMatchKey(rawUrl) || rawUrl.trim().toLowerCase();
+}
+
+function sanitizeGoogleNewsCandidateLedgerEntry(raw: unknown): GoogleNewsCandidateLedgerEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as Record<string, unknown>;
+  const wrapperUrl = typeof value.wrapper_url === "string" ? value.wrapper_url.trim() : "";
+  const title = typeof value.title === "string" ? value.title.trim() : "";
+  const firstSeenAt = typeof value.first_seen_at === "string" ? value.first_seen_at : "";
+  const lastSeenAt = typeof value.last_seen_at === "string" ? value.last_seen_at : "";
+  const verificationState = value.verification_state;
+  if (!wrapperUrl.startsWith("http") || !title || !firstSeenAt || !lastSeenAt) return null;
+  if (
+    verificationState !== "unresolved" &&
+    verificationState !== "incomplete" &&
+    verificationState !== "accepted" &&
+    verificationState !== "rejected"
+  ) {
+    return null;
+  }
+  return {
+    wrapper_url: wrapperUrl,
+    title,
+    source_name: typeof value.source_name === "string" ? value.source_name : null,
+    source_url: typeof value.source_url === "string" ? value.source_url : null,
+    published_at: typeof value.published_at === "string" ? value.published_at : null,
+    first_seen_at: firstSeenAt,
+    last_seen_at: lastSeenAt,
+    target_url: typeof value.target_url === "string" ? value.target_url : null,
+    decode_reason: typeof value.decode_reason === "string" ? value.decode_reason : null,
+    last_decode_attempt_at: typeof value.last_decode_attempt_at === "string" ? value.last_decode_attempt_at : null,
+    decode_attempt_count: typeof value.decode_attempt_count === "number" && Number.isFinite(value.decode_attempt_count) ? Math.max(0, Math.floor(value.decode_attempt_count)) : 0,
+    verification_state: verificationState,
+    verification_updated_at: typeof value.verification_updated_at === "string" ? value.verification_updated_at : null,
+    verification_attempt_count: typeof value.verification_attempt_count === "number" && Number.isFinite(value.verification_attempt_count) ? Math.max(0, Math.floor(value.verification_attempt_count)) : 0,
+  };
+}
+
+async function readGoogleNewsCandidateLedger(
+  key: string,
+  env?: AuthorResolveEnv
+): Promise<GoogleNewsCandidateLedger> {
+  const empty = { schema_version: 1 as const, updated_at: new Date().toISOString(), candidates: [] };
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return empty;
+  try {
+    const object = await bucket.get(key);
+    if (!object) return empty;
+    const parsed = (await object.json()) as { candidates?: unknown };
+    const now = Date.now();
+    const candidates = (Array.isArray(parsed.candidates) ? parsed.candidates : [])
+      .map(sanitizeGoogleNewsCandidateLedgerEntry)
+      .filter((entry): entry is GoogleNewsCandidateLedgerEntry => {
+        if (!entry) return false;
+        const seenMs = Date.parse(entry.last_seen_at);
+        return Number.isFinite(seenMs) && now - seenMs < GOOGLE_NEWS_CANDIDATE_LEDGER_TTL_MS;
+      })
+      .sort((a, b) => {
+        const aOpen = a.verification_state === "unresolved" || a.verification_state === "incomplete" ? 0 : 1;
+        const bOpen = b.verification_state === "unresolved" || b.verification_state === "incomplete" ? 0 : 1;
+        if (aOpen !== bOpen) return aOpen - bOpen;
+        return Date.parse(a.first_seen_at) - Date.parse(b.first_seen_at);
+      })
+      .slice(0, GOOGLE_NEWS_CANDIDATE_LEDGER_MAX_ENTRIES);
+    return { schema_version: 1, updated_at: new Date().toISOString(), candidates };
+  } catch {
+    return empty;
+  }
+}
+
+async function writeGoogleNewsCandidateLedger(
+  key: string,
+  ledger: GoogleNewsCandidateLedger,
+  env?: AuthorResolveEnv
+): Promise<void> {
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return;
+  try {
+    await bucket.put(key, JSON.stringify({ ...ledger, updated_at: new Date().toISOString() }), {
+      httpMetadata: { contentType: "application/json; charset=utf-8" },
+    });
+  } catch {
+    // Candidate-ledger writes are best-effort; recall correctness must not depend on R2 write latency.
+  }
+}
+
+function googleNewsLedgerEntryAsFeedEntry(entry: GoogleNewsCandidateLedgerEntry): CanonicalFeedEntry {
+  return {
+    guid: entry.wrapper_url,
+    url: entry.wrapper_url,
+    title: entry.title,
+    published_at: entry.published_at,
+    updated_at: null,
+    authors: [],
+    primary_author: null,
+    summary_html: null,
+    summary_text: null,
+    content_html: null,
+    content_text: null,
+    has_full_content: false,
+    body_completeness: "empty",
+    source_name: entry.source_name,
+    source_url: entry.source_url,
+    cover_image_url: null,
+    enclosures: [],
+    podcast: null,
+    categories: [],
+  };
+}
+
+function googleNewsCandidateRetryDelayMs(attemptCount: number): number {
+  const exponent = Math.max(0, Math.min(5, attemptCount - 1));
+  return Math.min(GOOGLE_NEWS_CANDIDATE_RETRY_MAX_MS, GOOGLE_NEWS_CANDIDATE_RETRY_BASE_MS * 2 ** exponent);
+}
+
+function googleNewsCandidateRetryDue(entry: GoogleNewsCandidateLedgerEntry, nowMs: number): boolean {
+  if (entry.verification_state === "incomplete") {
+    const attemptedMs = Date.parse(entry.verification_updated_at || "");
+    if (!Number.isFinite(attemptedMs)) return true;
+    return nowMs - attemptedMs >= googleNewsCandidateRetryDelayMs(entry.verification_attempt_count || 1);
+  }
+  return entry.verification_state === "unresolved";
+}
+
+async function prepareGoogleNewsCandidateEntries(
+  authorName: string,
+  currentEntries: CanonicalFeedEntry[],
+  maxEntries: number,
+  env?: AuthorResolveEnv
+): Promise<{ entries: CanonicalFeedEntry[]; ledgerKey: string | null }> {
+  if (!env?.CONTENT_BUCKET) return { entries: currentEntries, ledgerKey: null };
+  const ledgerKey = await googleNewsCandidateLedgerKey(authorName);
+  return withGoogleNewsCandidateLedgerLock(ledgerKey, async () => {
+    const ledger = await readGoogleNewsCandidateLedger(ledgerKey, env);
+    const byKey = new Map<string, GoogleNewsCandidateLedgerEntry>();
+    for (const entry of ledger.candidates) byKey.set(googleNewsCandidateLedgerKeyForUrl(entry.wrapper_url), entry);
+    const nowIso = new Date().toISOString();
+    const currentKeys = new Set<string>();
+    for (const feedEntry of currentEntries) {
+      if (!feedEntry.url.startsWith("http")) continue;
+      const key = googleNewsCandidateLedgerKeyForUrl(feedEntry.url);
+      currentKeys.add(key);
+      const existing = byKey.get(key);
+      const deterministicBookReviewRejection = isBookReviewAboutAuthor(feedEntry.title || "", authorName);
+      const sourceName = feedEntry.source_name && feedEntry.source_name !== "Google News" ? feedEntry.source_name : null;
+      if (existing) {
+        if (deterministicBookReviewRejection && existing.verification_state === "unresolved") {
+          existing.verification_state = "rejected";
+          existing.verification_updated_at = nowIso;
+        }
+        existing.title = feedEntry.title || existing.title;
+        existing.source_name = sourceName || existing.source_name;
+        existing.source_url = feedEntry.source_url || existing.source_url;
+        existing.published_at = feedEntry.published_at || existing.published_at;
+        existing.last_seen_at = nowIso;
+      } else {
+        const created: GoogleNewsCandidateLedgerEntry = {
+          wrapper_url: feedEntry.url,
+          title: feedEntry.title || feedEntry.url,
+          source_name: sourceName,
+          source_url: feedEntry.source_url || null,
+          published_at: feedEntry.published_at || null,
+          first_seen_at: nowIso,
+          last_seen_at: nowIso,
+          verification_state: deterministicBookReviewRejection ? "rejected" : "unresolved",
+          verification_updated_at: deterministicBookReviewRejection ? nowIso : null,
+        };
+        byKey.set(key, created);
+      }
+    }
+    ledger.candidates = Array.from(byKey.values())
+      .sort((a, b) => {
+        const aOpen = a.verification_state === "unresolved" || a.verification_state === "incomplete" ? 0 : 1;
+        const bOpen = b.verification_state === "unresolved" || b.verification_state === "incomplete" ? 0 : 1;
+        if (aOpen !== bOpen) return aOpen - bOpen;
+        return Date.parse(a.first_seen_at) - Date.parse(b.first_seen_at);
+      })
+      .slice(0, GOOGLE_NEWS_CANDIDATE_LEDGER_MAX_ENTRIES);
+    await writeGoogleNewsCandidateLedger(ledgerKey, ledger, env);
+
+    const historicalEntries = ledger.candidates
+      .filter((entry) => {
+        if (currentKeys.has(googleNewsCandidateLedgerKeyForUrl(entry.wrapper_url))) return false;
+        return googleNewsCandidateRetryDue(entry, Date.now());
+      })
+      .sort((a, b) => Date.parse(a.first_seen_at) - Date.parse(b.first_seen_at))
+      .slice(0, GOOGLE_NEWS_LEDGER_HISTORICAL_BONUS_ENTRIES)
+      .map(googleNewsLedgerEntryAsFeedEntry);
+    return {
+      entries: [...currentEntries, ...historicalEntries].slice(0, maxEntries + GOOGLE_NEWS_LEDGER_HISTORICAL_BONUS_ENTRIES),
+      ledgerKey,
+    };
+  });
+}
+
+async function finalizeGoogleNewsCandidateLedgerDecode(
+  ledgerKey: string | null,
+  entries: ReadonlyArray<CanonicalFeedEntry>,
+  decodedTargets: ReadonlyArray<GoogleNewsDecodeResult | undefined>,
+  env?: AuthorResolveEnv
+): Promise<void> {
+  if (!ledgerKey || !env?.CONTENT_BUCKET) return;
+  await withGoogleNewsCandidateLedgerLock(ledgerKey, async () => {
+    const ledger = await readGoogleNewsCandidateLedger(ledgerKey, env);
+    const byKey = new Map<string, GoogleNewsCandidateLedgerEntry>();
+    for (const entry of ledger.candidates) byKey.set(googleNewsCandidateLedgerKeyForUrl(entry.wrapper_url), entry);
+    const nowIso = new Date().toISOString();
+    for (let index = 0; index < entries.length; index += 1) {
+      const feedEntry = entries[index];
+      if (!feedEntry?.url?.startsWith("http")) continue;
+      const ledgerEntry = byKey.get(googleNewsCandidateLedgerKeyForUrl(feedEntry.url));
+      if (!ledgerEntry) continue;
+      const decoded = decodedTargets[index];
+      if (!decoded) continue;
+      if (decoded.targetUrl) ledgerEntry.target_url = decoded.targetUrl;
+      ledgerEntry.decode_reason = decoded.reason || null;
+      if (decoded.reason !== "google_news_decode_not_requested" && decoded.reason !== "google_news_decode_budget_exhausted") {
+        ledgerEntry.last_decode_attempt_at = nowIso;
+        ledgerEntry.decode_attempt_count = (ledgerEntry.decode_attempt_count || 0) + 1;
+      }
+    }
+    await writeGoogleNewsCandidateLedger(ledgerKey, ledger, env);
+  });
+}
+
+async function markGoogleNewsCandidateVerificationOutcome(
+  authorName: string,
+  candidates: ReadonlyArray<ResolvedAuthorArticle>,
+  verification: {
+    accepted: ReadonlyArray<Pick<ResolvedAuthorArticle, "url">>;
+    unevaluated?: ReadonlyArray<Pick<ResolvedAuthorArticle, "url">>;
+  },
+  env?: AuthorResolveEnv
+): Promise<void> {
+  if (!env?.CONTENT_BUCKET || candidates.length === 0) return;
+  const ledgerKey = await googleNewsCandidateLedgerKey(authorName);
+  const acceptedKeys = new Set(verification.accepted.map((item) => canonicalArticleMatchKey(item.url)));
+  const unevaluatedKeys = new Set((verification.unevaluated || []).map((item) => canonicalArticleMatchKey(item.url)));
+  const statesByWrapperKey = new Map<string, GoogleNewsCandidateVerificationState>();
+  for (const candidate of candidates) {
+    const wrapperUrl = candidate.evidence_url || candidate.url;
+    if (!wrapperUrl || !wrapperUrl.startsWith("http")) continue;
+    const candidateKey = canonicalArticleMatchKey(candidate.url);
+    const state: GoogleNewsCandidateVerificationState = acceptedKeys.has(candidateKey)
+      ? "accepted"
+      : unevaluatedKeys.has(candidateKey)
+        ? "incomplete"
+        : "rejected";
+    statesByWrapperKey.set(googleNewsCandidateLedgerKeyForUrl(wrapperUrl), state);
+  }
+  if (statesByWrapperKey.size === 0) return;
+  await withGoogleNewsCandidateLedgerLock(ledgerKey, async () => {
+    const ledger = await readGoogleNewsCandidateLedger(ledgerKey, env);
+    const nowIso = new Date().toISOString();
+    for (const entry of ledger.candidates) {
+      const state = statesByWrapperKey.get(googleNewsCandidateLedgerKeyForUrl(entry.wrapper_url));
+      if (!state) continue;
+      entry.verification_state = state;
+      entry.verification_updated_at = nowIso;
+      entry.verification_attempt_count = (entry.verification_attempt_count || 0) + 1;
+    }
+    await writeGoogleNewsCandidateLedger(ledgerKey, ledger, env);
+  });
+}
 
 interface GoogleNewsDecodeResult {
   targetUrl: string | null;
@@ -2866,7 +3189,12 @@ function createGoogleNewsDecodeBudget(maxDecodes = GOOGLE_NEWS_DECODE_PER_AUTHOR
 }
 
 function isTransientGoogleNewsDecodeReason(reason: string | undefined): boolean {
-  return Boolean(reason && (/google_news_(?:wrapper|decode)_http_(?:429|5\d\d)/.test(reason) || /timeout|error/.test(reason)));
+  return Boolean(
+    reason &&
+      (/google_news_(?:wrapper|decode)_http_(?:429|5\d\d)/.test(reason) ||
+        /timeout|error/.test(reason) ||
+        reason === "google_news_decode_budget_exhausted")
+  );
 }
 
 async function googleNewsDecodeCacheKey(articleUrl: string): Promise<string> {
@@ -2898,6 +3226,37 @@ async function readGoogleNewsDecodeCache(
   return null;
 }
 
+async function readGoogleNewsDecodeCircuit(env?: AuthorResolveEnv): Promise<{ open: boolean; retryAfterSeconds: number }> {
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return { open: false, retryAfterSeconds: 0 };
+  try {
+    const object = await bucket.get(GOOGLE_NEWS_DECODE_CIRCUIT_KEY);
+    if (!object) return { open: false, retryAfterSeconds: 0 };
+    const parsed = (await object.json()) as { blocked_until?: string };
+    const remainingMs = Date.parse(parsed.blocked_until || "") - Date.now();
+    if (Number.isFinite(remainingMs) && remainingMs > 0) {
+      return { open: true, retryAfterSeconds: Math.max(1, Math.ceil(remainingMs / 1000)) };
+    }
+  } catch {
+    // Circuit state is an optimization; never let it disable cached recall.
+  }
+  return { open: false, retryAfterSeconds: 0 };
+}
+
+async function writeGoogleNewsDecodeCircuit(env: AuthorResolveEnv | undefined, ttlMs = GOOGLE_NEWS_DECODE_TRANSIENT_TTL_MS): Promise<void> {
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return;
+  try {
+    await bucket.put(
+      GOOGLE_NEWS_DECODE_CIRCUIT_KEY,
+      JSON.stringify({ blocked_until: new Date(Date.now() + ttlMs).toISOString() }),
+      { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+    );
+  } catch {
+    // Circuit writes are best-effort; per-candidate negative caches still bound retries.
+  }
+}
+
 async function writeGoogleNewsDecodeCache(
   key: string,
   decoded: { targetUrl: string | null; reason?: string },
@@ -2916,48 +3275,146 @@ async function writeGoogleNewsDecodeCache(
   }
 }
 
-async function resolveAndCacheGoogleNewsArticleUrl(
-  articleUrl: string,
-  key: string,
+interface GoogleNewsDecodeSlot {
+  articleUrl: string;
+  promise: Promise<GoogleNewsDecodeResult>;
+  resolve: (result: GoogleNewsDecodeResult) => void;
+  owned: boolean;
+}
+
+async function resolveAndCacheGoogleNewsArticleUrls(
+  articleUrls: ReadonlyArray<string>,
+  cacheKeys: ReadonlyArray<string>,
   env?: AuthorResolveEnv
-): Promise<GoogleNewsDecodeResult> {
-  const decoded = await resolveGoogleNewsArticleUrl(articleUrl);
-  await writeGoogleNewsDecodeCache(key, decoded, env);
-  return { ...decoded, cacheHit: false };
+): Promise<GoogleNewsDecodeResult[]> {
+  const results: GoogleNewsDecodeResult[] = new Array(articleUrls.length);
+  const paramsResults = await mapWithConcurrency(articleUrls, GOOGLE_NEWS_DECODE_CONCURRENCY, (articleUrl) =>
+    fetchGoogleNewsDecodeParams(articleUrl)
+  );
+  const preparedRequests: Array<{ index: number; request: NonNullable<Awaited<ReturnType<typeof fetchGoogleNewsDecodeParams>>["prepared"]> }> = [];
+  for (let index = 0; index < paramsResults.length; index += 1) {
+    const paramsResult = paramsResults[index];
+    if (paramsResult.prepared) {
+      preparedRequests.push({ index, request: paramsResult.prepared });
+      continue;
+    }
+    const failed = paramsResult.result || { targetUrl: null, reason: "google_news_missing_decoding_params" };
+    results[index] = { ...failed, cacheHit: false };
+    await writeGoogleNewsDecodeCache(cacheKeys[index], failed, env);
+  }
+  const decodedBatch = await decodeGoogleNewsTargetsBatch(
+    preparedRequests.map((entry) => entry.request),
+    articleUrls[0] || "https://news.google.com/"
+  );
+  for (let batchIndex = 0; batchIndex < preparedRequests.length; batchIndex += 1) {
+    const entry = preparedRequests[batchIndex];
+    const decoded = decodedBatch[batchIndex] || { targetUrl: null, reason: "google_news_decode_missing_target" };
+    results[entry.index] = { ...decoded, cacheHit: false };
+    await writeGoogleNewsDecodeCache(cacheKeys[entry.index], decoded, env);
+  }
+  if (
+    results.some((result) =>
+      /google_news_(?:wrapper|decode)_http_(?:429|5\d\d)/.test(result?.reason || "")
+    )
+  ) {
+    await writeGoogleNewsDecodeCircuit(env);
+  }
+  return results;
+}
+
+async function settleGoogleNewsDecodeSlots(
+  slots: ReadonlyArray<GoogleNewsDecodeSlot>,
+  env: AuthorResolveEnv | undefined,
+  budget: GoogleNewsDecodeBudget
+): Promise<void> {
+  const networkSlots: Array<{ slot: GoogleNewsDecodeSlot; cacheKey: string }> = [];
+  try {
+    const circuit = await readGoogleNewsDecodeCircuit(env);
+    for (const slot of slots) {
+      const cacheKey = await googleNewsDecodeCacheKey(slot.articleUrl);
+      const cached = await readGoogleNewsDecodeCache(cacheKey, env);
+      if (cached) {
+        slot.resolve(cached);
+        continue;
+      }
+      const directTarget = decodeGoogleNewsArticleUrlDirect(slot.articleUrl);
+      if (directTarget) {
+        const directResult = { targetUrl: directTarget, cacheHit: false };
+        await writeGoogleNewsDecodeCache(cacheKey, directResult, env);
+        slot.resolve(directResult);
+        continue;
+      }
+      if (circuit.open) {
+        slot.resolve({ targetUrl: null, reason: "google_news_decode_circuit_open", cacheHit: false });
+        continue;
+      }
+      if (budget.remaining <= 0) {
+        slot.resolve({ targetUrl: null, reason: "google_news_decode_budget_exhausted", cacheHit: false });
+        continue;
+      }
+      budget.remaining -= 1;
+      networkSlots.push({ slot, cacheKey });
+    }
+    if (networkSlots.length === 0) return;
+    const decoded = await resolveAndCacheGoogleNewsArticleUrls(
+      networkSlots.map((entry) => entry.slot.articleUrl),
+      networkSlots.map((entry) => entry.cacheKey),
+      env
+    );
+    for (let index = 0; index < networkSlots.length; index += 1) {
+      networkSlots[index].slot.resolve(decoded[index] || { targetUrl: null, reason: "google_news_decode_error", cacheHit: false });
+    }
+  } catch {
+    for (const slot of slots) {
+      slot.resolve({ targetUrl: null, reason: "google_news_decode_error", cacheHit: false });
+    }
+  }
+}
+
+async function resolveGoogleNewsArticleUrlsCachedForAuthorRecall(
+  articleUrls: ReadonlyArray<string>,
+  env?: AuthorResolveEnv,
+  budget?: GoogleNewsDecodeBudget
+): Promise<GoogleNewsDecodeResult[]> {
+  const effectiveBudget = budget || {
+    remaining: articleUrls.length,
+    inFlightByUrl: new Map<string, Promise<GoogleNewsDecodeResult>>(),
+  };
+  const slots: GoogleNewsDecodeSlot[] = [];
+  const ownedSlots: GoogleNewsDecodeSlot[] = [];
+  const seenOwned = new Set<string>();
+  for (const articleUrl of articleUrls) {
+    const existing = effectiveBudget.inFlightByUrl.get(articleUrl);
+    if (existing) {
+      slots.push({ articleUrl, promise: existing, resolve: () => {}, owned: false });
+      continue;
+    }
+    let resolvePromise: (result: GoogleNewsDecodeResult) => void = () => {};
+    const promise = new Promise<GoogleNewsDecodeResult>((resolve) => {
+      resolvePromise = resolve;
+    });
+    effectiveBudget.inFlightByUrl.set(articleUrl, promise);
+    const slot: GoogleNewsDecodeSlot = { articleUrl, promise, resolve: resolvePromise, owned: true };
+    slots.push(slot);
+    if (!seenOwned.has(articleUrl)) {
+      seenOwned.add(articleUrl);
+      ownedSlots.push(slot);
+    }
+  }
+  const settlement = settleGoogleNewsDecodeSlots(ownedSlots, env, effectiveBudget);
+  return Promise.all(
+    slots.map((slot) => {
+      if (!slot.owned) return slot.promise;
+      return Promise.race([slot.promise, settlement.then(() => slot.promise)]);
+    })
+  );
 }
 
 export async function resolveGoogleNewsArticleUrlCachedForAuthorRecall(
   articleUrl: string,
   env?: AuthorResolveEnv
 ): Promise<GoogleNewsDecodeResult> {
-  const key = await googleNewsDecodeCacheKey(articleUrl);
-  const cached = await readGoogleNewsDecodeCache(key, env);
-  if (cached) return cached;
-  return resolveAndCacheGoogleNewsArticleUrl(articleUrl, key, env);
-}
-
-async function resolveGoogleNewsWrapperWithBudget(
-  articleUrl: string,
-  env: AuthorResolveEnv | undefined,
-  budget: GoogleNewsDecodeBudget | undefined
-): Promise<GoogleNewsDecodeResult> {
-  if (!budget) return resolveGoogleNewsArticleUrlCachedForAuthorRecall(articleUrl, env);
-  const existing = budget.inFlightByUrl.get(articleUrl);
-  if (existing) return existing;
-  const pending = (async (): Promise<GoogleNewsDecodeResult> => {
-    const key = await googleNewsDecodeCacheKey(articleUrl);
-    const cached = await readGoogleNewsDecodeCache(key, env);
-    if (cached) return cached;
-    if (budget.remaining <= 0) return { targetUrl: null, reason: "google_news_decode_budget_exhausted" };
-    budget.remaining -= 1;
-    return resolveAndCacheGoogleNewsArticleUrl(articleUrl, key, env);
-  })().catch(() => ({
-    targetUrl: null,
-    reason: "google_news_decode_error",
-    cacheHit: false,
-  }));
-  budget.inFlightByUrl.set(articleUrl, pending);
-  return pending;
+  return (await resolveGoogleNewsArticleUrlsCachedForAuthorRecall([articleUrl], env))[0];
 }
 
 async function mapWithConcurrency<T, U>(
@@ -3007,24 +3464,46 @@ async function fetchGoogleNewsRssArticlesDetailed(
         Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
       },
     });
-    if (!resp.ok) return { articles: [], incomplete: true };
-    const xml = (await resp.text()).slice(0, 500_000);
-    const parsedFeed = parseCanonicalFeed(xml, rssUrl, { maxEntries: 60 });
-    if (!parsedFeed) return { articles: [], incomplete: true };
+    let feedTransportIncomplete = false;
+    let parsedFeed: ReturnType<typeof parseCanonicalFeed> = null;
+    if (!resp.ok) {
+      feedTransportIncomplete = true;
+      await resp.body?.cancel().catch(() => {});
+    } else {
+      const xml = (await resp.text()).slice(0, 500_000);
+      parsedFeed = parseCanonicalFeed(xml, rssUrl, { maxEntries: 60 });
+      if (!parsedFeed) feedTransportIncomplete = true;
+    }
     const items: ResolvedAuthorArticle[] = [];
-    const entries = parsedFeed.entries.slice(0, Math.max(1, Math.min(60, maxEntries)));
-    const decodedTargets = await mapWithConcurrency(entries, GOOGLE_NEWS_DECODE_CONCURRENCY, (entry) => {
-      if (!isGoogleNewsArticleUrl(entry.url)) return Promise.resolve({ targetUrl: null });
+    const maxEntryCount = Math.max(1, Math.min(60, maxEntries));
+    const currentEntries = (parsedFeed?.entries || []).slice(0, maxEntryCount);
+    const ledgerPreparation = await prepareGoogleNewsCandidateEntries(trimmed, currentEntries, maxEntryCount, env);
+    const entries = ledgerPreparation.entries;
+    const decodeInputs: Array<{ index: number; articleUrl: string }> = [];
+    const decodedTargets: Array<GoogleNewsDecodeResult | undefined> = entries.map((entry, index) => {
+      if (!isGoogleNewsArticleUrl(entry.url)) return { targetUrl: null };
       const titleForDecision = entry.title || "";
-      if (shouldDecodeWrapper && !shouldDecodeWrapper(titleForDecision)) {
-        return Promise.resolve({ targetUrl: null, reason: "google_news_decode_not_requested" });
+      if (
+        (shouldDecodeWrapper && !shouldDecodeWrapper(titleForDecision)) ||
+        isBookReviewAboutAuthor(titleForDecision, trimmed)
+      ) {
+        return { targetUrl: null, reason: "google_news_decode_not_requested" };
       }
-      return resolveGoogleNewsWrapperWithBudget(entry.url, env, decodeBudget);
+      decodeInputs.push({ index, articleUrl: entry.url });
+      return undefined;
     });
+    const decodedBatch = await resolveGoogleNewsArticleUrlsCachedForAuthorRecall(
+      decodeInputs.map((input) => input.articleUrl),
+      env,
+      decodeBudget
+    );
+    for (let batchIndex = 0; batchIndex < decodeInputs.length; batchIndex += 1) {
+      decodedTargets[decodeInputs[batchIndex].index] = decodedBatch[batchIndex];
+    }
     for (let index = 0; index < entries.length; index += 1) {
       const entry = entries[index];
       let title = entry.title;
-      const sourceName = entry.source_name && entry.source_name !== parsedFeed.title ? entry.source_name : null;
+      const sourceName = entry.source_name && entry.source_name !== parsedFeed?.title ? entry.source_name : null;
       if (sourceName && title.endsWith(` - ${sourceName}`)) {
         title = title.slice(0, -(sourceName.length + 3)).trim();
       }
@@ -3047,13 +3526,16 @@ async function fetchGoogleNewsRssArticlesDetailed(
           : {}),
       });
     }
+    await finalizeGoogleNewsCandidateLedgerDecode(ledgerPreparation.ledgerKey, entries, decodedTargets, env);
     return {
       articles: items,
-      incomplete: items.some(
-        (item) =>
-          item.google_news_decode_failed === true &&
-          item.google_news_decode_reason !== "google_news_decode_not_requested"
-      ),
+      incomplete:
+        feedTransportIncomplete ||
+        items.some(
+          (item) =>
+            item.google_news_decode_failed === true &&
+            item.google_news_decode_reason !== "google_news_decode_not_requested"
+        ),
     };
   } catch {
     return { articles: [], incomplete: true };
@@ -6764,6 +7246,17 @@ async function enrichMultiAuthorWriter(
 
     // Direct article candidates remain recall candidates until deterministic evidence or Jev
     // verifies authorship. Model/API failure is incomplete, never proof of non-authorship.
+    const exactArchiveGoogleCandidates = googleNewsCandidates.filter((candidate) =>
+      isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, rawAuthor)
+    );
+    if (exactArchiveGoogleCandidates.length > 0) {
+      await markGoogleNewsCandidateVerificationOutcome(
+        rawAuthor,
+        exactArchiveGoogleCandidates,
+        { accepted: [], unevaluated: [] },
+        env
+      );
+    }
     const directVerificationCandidates = googleNewsCandidates
       .filter((candidate) =>
         !isGoogleNewsArticleUrl(candidate.url) &&
@@ -6776,6 +7269,7 @@ async function enrichMultiAuthorWriter(
       bio,
       knownTitles: articles.slice(0, 5).map((article) => article.title),
     });
+    await markGoogleNewsCandidateVerificationOutcome(rawAuthor, directVerificationCandidates, googleVerification, env);
     if (googleVerification.incomplete) googleNewsAttributionIncomplete = true;
     for (const accepted of googleVerification.accepted) appendArticle(accepted);
   }
@@ -8533,6 +9027,30 @@ export async function handleAuthorArticlesPage(
       uniqueGoogleCandidates.push(candidate);
       if (uniqueGoogleCandidates.length >= 16) break;
     }
+    const exactArchiveGoogleContinuationCandidates = googleContinuationCandidates.filter((candidate) =>
+      isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, record.display_name)
+    );
+    if (exactArchiveGoogleContinuationCandidates.length > 0) {
+      await markGoogleNewsCandidateVerificationOutcome(
+        record.display_name,
+        exactArchiveGoogleContinuationCandidates,
+        { accepted: [], unevaluated: [] },
+        env
+      );
+    }
+    const alreadyKnownGoogleCandidates = googleContinuationCandidates.filter((candidate) => {
+      if (isGoogleNewsArticleUrl(candidate.url)) return false;
+      const key = canonicalArticleMatchKey(candidate.url);
+      return Boolean(key && continuationKeys.has(key));
+    });
+    if (alreadyKnownGoogleCandidates.length > 0) {
+      await markGoogleNewsCandidateVerificationOutcome(
+        record.display_name,
+        alreadyKnownGoogleCandidates,
+        { accepted: alreadyKnownGoogleCandidates, unevaluated: [] },
+        env
+      );
+    }
     const verifiedGoogleContinuation = await verifyGoogleNewsRecallCandidates(
       env,
       uniqueGoogleCandidates,
@@ -8543,6 +9061,7 @@ export async function handleAuthorArticlesPage(
         knownTitles: archiveMerge.merged.slice(0, 5).map((article) => article.title),
       }
     );
+    await markGoogleNewsCandidateVerificationOutcome(record.display_name, uniqueGoogleCandidates, verifiedGoogleContinuation, env);
     if (verifiedGoogleContinuation.incomplete) {
       continuationDeepSearchSucceeded = false;
       continuationEvidenceIncomplete = true;

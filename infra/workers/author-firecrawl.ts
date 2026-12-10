@@ -700,7 +700,7 @@ function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
+export function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
   const cleanTitle = title.trim();
   const cleanAuthor = authorName.trim();
   if (!cleanTitle || !cleanAuthor || cleanAuthor.length < 3) return false;

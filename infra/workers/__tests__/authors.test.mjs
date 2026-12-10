@@ -234,6 +234,25 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(negativeFirst.reason, "google_news_decode_http_429");
       assert.equal(negativeSecond.reason, "google_news_decode_http_429");
       assert.equal(decodeCalls, 1, "a transient 429 negative decode should be cached instead of repeatedly hammering Google");
+
+      const secondWrapperUrl = "https://news.google.com/rss/articles/aftercircuit?oc=5";
+      let secondWrapperFetches = 0;
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === secondWrapperUrl) {
+          secondWrapperFetches += 1;
+          return new Response(wrapperHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+        }
+        if (url === "https://news.google.com/_/DotsSplashUi/data/batchexecute") {
+          decodeCalls += 1;
+          return new Response("rate limited", { status: 429 });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const circuitBlocked = await resolveGoogleNewsArticleUrlCachedForAuthorRecall(secondWrapperUrl, { CONTENT_BUCKET: bucket });
+      assert.equal(circuitBlocked.reason, "google_news_decode_circuit_open");
+      assert.equal(secondWrapperFetches, 0, "a 429 must slow the whole Google decode origin instead of burning new uncached wrappers");
+      assert.equal(decodeCalls, 1);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -269,7 +288,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
         remaining: 2,
         inFlightByUrl: new Map(),
       });
-      assert.equal(decodeCalls, 2, "the per-author budget must cap wrapper decode attempts");
+      assert.equal(decodeCalls, 1, "the per-author budget must cap wrapper decode attempts while batching them into one batchexecute POST");
       const failed = articles.filter((article) => article.google_news_decode_failed);
       assert.equal(failed.length, 3);
       assert.ok(failed.some((article) => article.google_news_decode_reason === "google_news_decode_http_429"));
@@ -368,6 +387,160 @@ ${JSON.stringify([["wrb.fr", "Fbv4je", inner, null, null, "generic"]])}`, {
       assert.equal(second[0]?.url, publisherUrl, "a positive cache hit must resolve even when the network decode budget is exhausted");
       assert.equal(second[0]?.google_news_decode_reason, undefined);
       assert.equal(decodeCalls, 1, "cache hits must not trigger another network decode");
+
+      const cacheKey = Array.from(store.keys()).find((key) => key.startsWith("authors/google-news-decode/v1/"));
+      assert.ok(cacheKey);
+      store.set(cacheKey, JSON.stringify({ target_url: null, reason: "google_news_decode_budget_exhausted", expires_at: new Date(Date.now() + 60000).toISOString() }));
+      const thirdBudget = { remaining: 1, inFlightByUrl: new Map() };
+      const third = await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 1, { CONTENT_BUCKET: bucket }, thirdBudget);
+      assert.equal(third[0]?.url, publisherUrl, "legacy budget-exhausted cache rows must be ignored and retried as real decode misses");
+      assert.equal(decodeCalls, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("decodes legacy direct Google wrapper payloads locally without consuming network budget", async () => {
+    const originalFetch = globalThis.fetch;
+    const wrapperUrl = "https://news.google.com/rss/articles/CBMiLmh0dHBzOi8vd3d3LmJiYy5jb20vbmV3cy9hcnRpY2xlcy9jampqbnhkdjE4OG_SATJodHRwczovL3d3dy5iYmMuY29tL25ld3MvYXJ0aWNsZXMvY2pqam54ZHYxODhvLmFtcA?oc=5";
+    let upstreamFetches = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://news.google.com/rss/search?")) {
+          return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><item><title>Direct Work - BBC</title><link>${wrapperUrl}</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate></item></channel></rss>`, {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        upstreamFetches += 1;
+        return new Response("unexpected upstream fetch", { status: 500 });
+      };
+      const budget = { remaining: 0, inFlightByUrl: new Map() };
+      const articles = await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 1, {}, budget);
+      assert.equal(articles[0]?.url, "https://www.bbc.com/news/articles/cjjjnxdv188o");
+      assert.equal(upstreamFetches, 0, "direct base64 wrapper payloads must not require wrapper HTML or batchexecute network calls");
+      assert.equal(budget.remaining, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("decodes multiple Google wrappers through one ordered batchexecute request", async () => {
+    const originalFetch = globalThis.fetch;
+    const wrapperIds = ["batchone", "batchtwo", "reviewthree"];
+    const wrapperHtml = `<!doctype html><html><body><c-wiz><div jscontroller data-n-a-sg="testsignature" data-n-a-ts="1234567890"></div></c-wiz></body></html>`;
+    let decodeCalls = 0;
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://news.google.com/rss/search?")) {
+          const items = wrapperIds.map((id, index) => `<item><title>${id === "reviewthree" ? "Useful Book by Jane Doe review" : `Batch Work ${index}`} - Example Source</title><link>https://news.google.com/rss/articles/${id}?oc=5</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate></item>`).join("");
+          return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><title>Google News</title>${items}</channel></rss>`, {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (wrapperIds.some((id) => url === `https://news.google.com/rss/articles/${id}?oc=5`)) {
+          return new Response(wrapperHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+        }
+        if (url === "https://news.google.com/_/DotsSplashUi/data/batchexecute") {
+          decodeCalls += 1;
+          const body = decodeURIComponent(String(init?.body || "").replace(/^f\.req=/, ""));
+          assert.ok(body.includes("batchone"));
+          assert.ok(body.includes("batchtwo"));
+          assert.ok(!body.includes("reviewthree"), "deterministic book-review candidates must not consume wrapper decode budget");
+          assert.ok(body.includes("testsignature"));
+          const rows = wrapperIds.filter((id) => id !== "reviewthree").map((id, index) => [
+            "wrb.fr",
+            "Fbv4je",
+            JSON.stringify(["garturlres", `https://example.com/articles/${id}`]),
+            null,
+            null,
+            String(index),
+          ]);
+          const framedRows = JSON.stringify(rows);
+          return new Response(`')]}'
+
+${framedRows.length}
+${framedRows}
+0
+`, {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const articles = await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 3, {}, {
+        remaining: 2,
+        inFlightByUrl: new Map(),
+      });
+      assert.equal(decodeCalls, 1, "multiple uncached wrappers must share one batchexecute POST");
+      assert.deepEqual(
+        articles.map((article) => article.url),
+        [
+          "https://example.com/articles/batchone",
+          "https://example.com/articles/batchtwo",
+          "https://news.google.com/rss/articles/reviewthree?oc=5",
+        ]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("retains unresolved Google candidates when the time-varying RSS page changes", async () => {
+    const originalFetch = globalThis.fetch;
+    const store = new Map();
+    const bucket = {
+      async get(key) {
+        const value = store.get(key);
+        if (value === undefined) return null;
+        return { async json() { return JSON.parse(value); } };
+      },
+      async put(key, value) { store.set(key, String(value)); },
+    };
+    const wrapperUrl = "https://news.google.com/rss/articles/timevaryingcandidate?oc=5";
+    let rssCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://news.google.com/rss/search?")) {
+          rssCalls += 1;
+          const item = rssCalls === 1
+            ? `<item><title>Time Varying Work - Example Source</title><link>${wrapperUrl}</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate><source url="https://example.com">Example Source</source></item>`
+            : "";
+          return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><title>Google News</title>${item}</channel></rss>`, {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (url === wrapperUrl) return new Response("rate limited", { status: 429 });
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const first = await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 1, { CONTENT_BUCKET: bucket });
+      assert.equal(first[0]?.evidence_url, wrapperUrl);
+      assert.equal(first[0]?.google_news_decode_reason, "google_news_wrapper_http_429");
+
+      const second = await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 1, { CONTENT_BUCKET: bucket });
+      assert.equal(
+        second[0]?.evidence_url,
+        wrapperUrl,
+        "a candidate that fell out of the time-varying RSS page must remain available from the raw ledger"
+      );
+      assert.equal(second[0]?.google_news_decode_reason, "google_news_wrapper_http_429");
+      assert.equal(rssCalls, 2);
+
+      const ledgerKey = Array.from(store.keys()).find((key) => key.startsWith("authors/google-news-candidates/v1/"));
+      assert.ok(ledgerKey, "raw Google candidates must persist outside the current RSS page");
+      const ledger = JSON.parse(store.get(ledgerKey));
+      assert.equal(ledger.candidates[0]?.wrapper_url, wrapperUrl);
+      assert.equal(ledger.candidates[0]?.verification_state, "unresolved");
+      assert.ok(ledger.candidates[0]?.first_seen_at);
+      assert.ok(ledger.candidates[0]?.last_seen_at);
     } finally {
       globalThis.fetch = originalFetch;
     }
