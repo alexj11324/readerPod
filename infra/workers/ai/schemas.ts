@@ -19,7 +19,7 @@ export type ArticleSummaryOutput = z.infer<typeof ArticleSummarySchema>;
 
 function normalizeBulletText(text: string): string {
   return text
-    .replace(/^[\s\-*•\d.、]+/, "")
+    .replace(/^\s*(?:[-*•]\s+|\d{1,3}[.、)]\s+)/, "")
     .replace(/\s+/g, " ")
     .replace(/\s+([，。！？；：、.,!?;:])/g, "$1")
     .trim();

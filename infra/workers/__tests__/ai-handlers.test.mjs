@@ -290,7 +290,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       seenBody = JSON.parse(String(init?.body || "{}"));
       return makeOpenAICompatibleJsonResponse({
         bullets: [
-          "Hyperscalers fund 70% of new transoceanic fiber capacity.",
+          "2026 hyperscaler investment funds 70% of new transoceanic fiber capacity.",
           "Repair ships remain scarce enough to make outages slow and costly.",
           "Cable resilience now shapes cloud infrastructure planning.",
           "Operators increasingly treat subsea routes as strategic assets.",
@@ -315,7 +315,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(data.mode, "summary");
       assert.equal(data.grounding_used, false);
       assert.equal(data.citations.length, 0);
-      assert.ok(data.answer_markdown.startsWith("- Hyperscalers fund 70%"));
+      assert.ok(data.answer_markdown.startsWith("- 2026 hyperscaler investment funds 70%"));
       assert.equal(data.answer_markdown.includes("[["), false);
       assert.ok(seenUrl.includes("/readerpod-ai-gateway/compat/chat/completions"));
       assert.equal(seenBody.model, "google-vertex-ai/google/gemini-3.8-flash");
