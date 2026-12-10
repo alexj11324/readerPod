@@ -215,27 +215,36 @@ async function readResponsePrefix(response: Response, maxBytes: number): Promise
 function findXmlDoctypeEnd(text: string, startIndex: number): number {
   let quote: string | null = null;
   let subsetDepth = 0;
-  for (let index = startIndex + "<!doctype".length; index < text.length; index += 1) {
-    const char = text[index];
+  let index = startIndex + "<!doctype".length;
+  while (index < text.length) {
     if (quote) {
-      if (char === quote) quote = null;
+      if (text[index] === quote) quote = null;
+      index += 1;
       continue;
     }
+    if (text.startsWith("<!--", index)) {
+      const end = text.indexOf("-->", index + 4);
+      if (end < 0) return -1;
+      index = end + 3;
+      continue;
+    }
+    if (text.startsWith("<?", index)) {
+      const end = text.indexOf("?>", index + 2);
+      if (end < 0) return -1;
+      index = end + 2;
+      continue;
+    }
+    const char = text[index];
     if (char === '"' || char === "'") {
       quote = char;
-      continue;
-    }
-    if (char === "[") {
+    } else if (char === "[") {
       subsetDepth += 1;
-      continue;
-    }
-    if (char === "]" && subsetDepth > 0) {
+    } else if (char === "]" && subsetDepth > 0) {
       subsetDepth -= 1;
-      continue;
-    }
-    if (char === ">" && subsetDepth === 0) {
+    } else if (char === ">" && subsetDepth === 0) {
       return index + 1;
     }
+    index += 1;
   }
   return -1;
 }

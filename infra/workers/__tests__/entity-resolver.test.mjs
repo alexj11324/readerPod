@@ -281,7 +281,7 @@ test("handleEntityResolve accepts valid feed XML after processing instructions a
         "<?xml version=\"1.0\"?>\n" +
           "<?xml-stylesheet type=\"text/xsl\" href=\"/feed.xsl\"?>\n" +
           "<!-- publisher comment -->\n" +
-          "<!DOCTYPE rss [ <!ENTITY publisher \"Example\"> ]>\n" +
+          "<!DOCTYPE rss [ <!-- publisher's DTD comment --> <?dtd-pi [not-a-bracket] ?> <!ENTITY publisher \"Example\"> ]>\n" +
           "<rss version=\"2.0\"><channel><title>Example</title></channel></rss>",
         {
           status: 200,
