@@ -206,6 +206,24 @@ public enum BodyCompletenessPolicy {
         return bodyCompleteness == .full
     }
 
+    /// Resolves a stored completeness value, applying the conservative legacy-row migration
+    /// only when older persisted data did not yet record an explicit completeness state.
+    public static func resolveEffectiveCompleteness(
+        stored: BodyCompleteness,
+        accessState: AccessState,
+        importStatus: String,
+        blocks: [ContentBlock],
+        savedVia: String = ""
+    ) -> BodyCompleteness {
+        guard stored == .unknown else { return stored }
+        return inferLegacyCompleteness(
+            accessState: accessState,
+            importStatus: importStatus,
+            blocks: blocks,
+            savedVia: savedVia
+        )
+    }
+
     /// Conservative forward-migration helper for legacy GRDB rows persisted before `v7_body_completeness`.
     public static func inferLegacyCompleteness(
         accessState: AccessState,
@@ -213,7 +231,7 @@ public enum BodyCompletenessPolicy {
         blocks: [ContentBlock],
         savedVia: String = ""
     ) -> BodyCompleteness {
-        if accessState == .paywallPreview {
+        if accessState == .paywallPreview || accessState == .partialExtraction {
             return .partial
         }
         let nonMediaBlocks = blocks.filter {

@@ -169,13 +169,13 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launch()
         waitForForegroundReady(timeout: 6)
 
-        let ellipsis = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
+        let ellipsis = app.buttons.matching(identifier: "discover.card.moreOptions").firstMatch
         let hasEllipsis = ellipsis.waitForExistence(timeout: 5)
         snap("p04_discover")
 
         if hasEllipsis {
             ellipsis.tap()
-            let loveBtn = app.buttons["Love it!"].firstMatch
+            let loveBtn = app.buttons["Recommend More Like This"].firstMatch
             let hasLove = loveBtn.waitForExistence(timeout: 4)
             snap("p04_discover_menu")
             if hasLove {
