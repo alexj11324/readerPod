@@ -433,6 +433,43 @@ describe("author cold-start selection", () => {
     assert.deepEqual(feedEvidence, ["https://one.substack.com/feed", "https://two.substack.com/feed"]);
   });
 
+  it("repairs publication-style dedupe names and queues all verified Substack publication feeds", async () => {
+    const mock = sharedPublicationMockFetch([
+      { name: "Platform Weekly", baseUrl: "https://platform.example.com", ownerId: 42, ownerName: "Platform Weekly" },
+      { name: "Casey Letters", baseUrl: "https://casey.substack.com", ownerId: 42, ownerName: "Casey Newton" },
+    ]);
+    const result = await fetchSubstackLeaderboardCandidates({
+      maxCategories: 1,
+      maxPagesPerCategory: 1,
+      minIntervalMs: 0,
+      fetchImpl: mock.fetch,
+      nowIso: "2026-12-10T00:00:00.000Z",
+    });
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Casey Newton");
+
+    const queue = createMemoryQueue();
+    const manifest = await runColdStartAuthorSelection(
+      { CONTENT_BUCKET: createMemoryR2(), IMPORT_QUEUE: queue },
+      {
+        maxSelections: 1,
+        substackMaxCategories: 1,
+        substackMaxPagesPerCategory: 1,
+        substackMinIntervalMs: 0,
+        includeMedium: false,
+        includeTraditionalSitemaps: false,
+        includeXWorkMind: false,
+        includeKagiSmallWeb: false,
+        fetchImpl: mock.fetch,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      }
+    );
+    assert.equal(manifest.queued_count, 1);
+    assert.equal(queue.sent.length, 1);
+    assert.deepEqual(queue.sent[0]?.feedUrl, "https://platform.example.com/feed");
+    assert.deepEqual(queue.sent[0]?.seedFeedUrls, ["https://casey.substack.com/feed"]);
+  });
+
   it("extracts auditable Medium authors only when the article exposes a verified Medium handle", async () => {
     const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Medium Technology</title>
       <item><title>Real Essay</title><link>https://medium.com/@janewriter/real-essay-abcdef123456?source=rss------technology-5</link><dc:creator><![CDATA[Jane Writer]]></dc:creator><pubDate>Thu, 10 Dec 2026 00:00:00 GMT</pubDate></item>

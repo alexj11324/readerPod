@@ -333,6 +333,11 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
   return !looksLikeNaturalPersonName(name);
 }
 
+function isPublicationEchoName(authorName: string, evidence: ReadonlyArray<ColdStartEvidence>): boolean {
+  const publicationTitle = evidence.find((item) => item.kind === "substack_leaderboard")?.title || "";
+  return Boolean(publicationTitle) && normalizeNameKey(publicationTitle) === normalizeNameKey(authorName);
+}
+
 function substackNaturalPersonName(person: SubstackPerson | null, publication: SubstackPublication): string {
   const personName = String(person?.name || "").trim();
   if (looksLikeNaturalPersonName(personName)) return personName;
@@ -605,6 +610,13 @@ export async function fetchSubstackLeaderboardCandidates(options: {
               }
             }
             existing.input_priority = Math.min(existing.input_priority, candidate.input_priority);
+            const existingIsPublicationEcho = isPublicationEchoName(existing.author_name, existing.evidence);
+            const candidateIsPublicationEcho = isPublicationEchoName(candidate.author_name, candidate.evidence);
+            if (
+              ((!looksLikeNaturalPersonName(existing.author_name) || existingIsPublicationEcho) && looksLikeNaturalPersonName(candidate.author_name) && !candidateIsPublicationEcho)
+            ) {
+              existing.author_name = candidate.author_name;
+            }
             if ((candidate.original_rank || 9999) < (existing.original_rank || 9999)) {
               existing.original_rank = candidate.original_rank;
               existing.topic = candidate.topic;
@@ -2031,7 +2043,7 @@ export async function runColdStartAuthorSelection(
     .sort((a, b) => a.input_priority - b.input_priority || a.seed_key.localeCompare(b.seed_key));
   const registryLookups = new Map<string, Awaited<ReturnType<typeof lookupAuthorRegistry>>>();
   await mapWithConcurrency(candidatePool, 8, async (candidate) => {
-    const lookup = registryLookups.get(candidate.seed_key) || await lookupAuthorRegistry(env, {
+    const lookup = await lookupAuthorRegistry(env, {
       domain: candidate.primary_domain,
       authorName: candidate.author_name,
       handle: candidate.handle,
@@ -2039,6 +2051,12 @@ export async function runColdStartAuthorSelection(
     });
     registryLookups.set(candidate.seed_key, lookup);
   });
+  const candidateSeedFeedUrls = (candidate: ColdStartCandidate): string[] => Array.from(new Set(
+    candidate.evidence
+      .filter((item) => item.kind === "author_feed")
+      .map((item) => String(item.url || "").trim())
+      .filter((url) => Boolean(url) && url !== candidate.feed_url)
+  )).slice(0, 5);
   const seenRegistryAuthorIds = new Set<string>();
   let effectiveSelections = 0;
   const categoryCounts: Record<string, number> = {};
@@ -2053,7 +2071,7 @@ export async function runColdStartAuthorSelection(
       ? candidatePool.findIndex((candidate) => candidate.primary_category === preferredCategory)
       : 0;
     const candidate = candidatePool.splice(Math.max(0, candidateIndex), 1)[0];
-    const lookup = await lookupAuthorRegistry(env, {
+    const lookup = registryLookups.get(candidate.seed_key) || await lookupAuthorRegistry(env, {
       domain: candidate.primary_domain,
       authorName: candidate.author_name,
       handle: candidate.handle,
@@ -2098,6 +2116,7 @@ export async function runColdStartAuthorSelection(
         profileUrl: candidate.profile_url || null,
         homepageUrl: candidate.homepage_url || null,
         feedUrl: candidate.feed_url || null,
+        seedFeedUrls: candidateSeedFeedUrls(candidate),
         trigger: "cold_start",
         forceRefresh: true,
       });
@@ -2130,6 +2149,7 @@ export async function runColdStartAuthorSelection(
       profileUrl: candidate.profile_url || null,
       homepageUrl: candidate.homepage_url || null,
       feedUrl: candidate.feed_url || null,
+      seedFeedUrls: candidateSeedFeedUrls(candidate),
       trigger: "cold_start",
       forceRefresh: false,
     });

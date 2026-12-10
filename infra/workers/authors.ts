@@ -6683,6 +6683,23 @@ async function fetchVerifiedSeedNativeFeed(
   return parsed;
 }
 
+async function fetchVerifiedSeedNativeFeeds(
+  seedFeedUrls: ReadonlyArray<string> | null | undefined,
+  authorName: string,
+  isPersonalSite: boolean,
+  alreadyDiscoveredFeedUrl?: string | null
+): Promise<ParsedFeedDocument[]> {
+  const uniqueUrls = Array.from(new Set((seedFeedUrls || []).map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5);
+  const feeds: ParsedFeedDocument[] = [];
+  for (const url of uniqueUrls) {
+    const parsed = await fetchVerifiedSeedNativeFeed(url, authorName, isPersonalSite, alreadyDiscoveredFeedUrl);
+    if (parsed && !feeds.some((feed) => canonicalizeArticleUrlForDedup(feed.feedUrl) === canonicalizeArticleUrlForDedup(parsed.feedUrl))) {
+      feeds.push(parsed);
+    }
+  }
+  return feeds;
+}
+
 async function enrichMultiAuthorWriter(
   params: {
     domain: string;
@@ -6696,6 +6713,7 @@ async function enrichMultiAuthorWriter(
     seedProfileUrl?: string | null;
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
+    seedFeedUrls?: ReadonlyArray<string> | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -7463,13 +7481,17 @@ async function enrichMultiAuthorWriter(
     });
   }
 
-  const seedNativeFeed = await fetchVerifiedSeedNativeFeed(
-    params.seedFeedUrl,
+  const seedNativeFeedUrls = Array.from(new Set([
+    params.seedFeedUrl || "",
+    ...(params.seedFeedUrls || []),
+  ].map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5);
+  const seedNativeFeeds = await fetchVerifiedSeedNativeFeeds(
+    seedNativeFeedUrls,
     rawAuthor,
     false,
     layer1.feedUrl
   );
-  if (seedNativeFeed) {
+  for (const seedNativeFeed of seedNativeFeeds) {
     if (!feedUrl) feedUrl = seedNativeFeed.feedUrl;
     if (!bio && seedNativeFeed.bio) bio = seedNativeFeed.bio;
     if (!avatarUrl && seedNativeFeed.avatarUrl && !isBlockedAuthorAvatar(seedNativeFeed.avatarUrl)) {
@@ -8338,6 +8360,7 @@ export async function enrichAuthorAndPersist(
     profileUrl?: string | null;
     homepageUrl?: string | null;
     feedUrl?: string | null;
+    seedFeedUrls?: ReadonlyArray<string> | null;
     existingAuthorId?: string | null;
   },
   env?: AuthorResolveEnv,
@@ -8389,6 +8412,7 @@ export async function enrichAuthorAndPersist(
         seedProfileUrl: params.profileUrl || null,
         seedHomepageUrl: params.homepageUrl || null,
         seedFeedUrl: params.feedUrl || null,
+        seedFeedUrls: params.seedFeedUrls || [],
       },
       env,
       ctx,
@@ -9587,6 +9611,7 @@ export async function handleAuthorEnrichQueue(
         profileUrl: msg.profileUrl ?? null,
         homepageUrl: msg.homepageUrl ?? null,
         feedUrl: msg.feedUrl ?? null,
+        seedFeedUrls: msg.seedFeedUrls || [],
         existingAuthorId: msg.authorId ?? null,
       },
       resolveEnv,

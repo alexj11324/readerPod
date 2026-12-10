@@ -213,6 +213,7 @@ export interface AuthorEnrichQueueMessage {
   profileUrl?: string | null;
   homepageUrl?: string | null;
   feedUrl?: string | null;
+  seedFeedUrls?: string[] | null;
   trigger:
     | "stale_revalidate"
     | "discover_refresh"
@@ -2278,6 +2279,7 @@ async function authorEnrichJobEvidenceKey(job: {
   profileUrl?: string | null;
   homepageUrl?: string | null;
   feedUrl?: string | null;
+  seedFeedUrls?: string[] | null;
 }): Promise<string> {
   return sha256Hex(JSON.stringify({
     articleUrl: (job.articleUrl || "").trim(),
@@ -2285,6 +2287,7 @@ async function authorEnrichJobEvidenceKey(job: {
     profileUrl: (job.profileUrl || "").trim(),
     homepageUrl: (job.homepageUrl || "").trim(),
     feedUrl: (job.feedUrl || "").trim(),
+    seedFeedUrls: (job.seedFeedUrls || []).map((url) => String(url || "").trim()).filter(Boolean).sort(),
   }));
 }
 
@@ -2299,6 +2302,7 @@ export async function enqueueAuthorEnrichJob(
     profileUrl?: string | null;
     homepageUrl?: string | null;
     feedUrl?: string | null;
+    seedFeedUrls?: string[] | null;
     trigger: AuthorEnrichQueueMessage["trigger"];
     forceRefresh?: boolean;
     dedupTtlMs?: number;
@@ -2357,6 +2361,7 @@ export async function enqueueAuthorEnrichJob(
     ...(job.profileUrl ? { profileUrl: job.profileUrl } : {}),
     ...(job.homepageUrl ? { homepageUrl: job.homepageUrl } : {}),
     ...(job.feedUrl ? { feedUrl: job.feedUrl } : {}),
+    ...(Array.isArray(job.seedFeedUrls) && job.seedFeedUrls.length > 0 ? { seedFeedUrls: Array.from(new Set(job.seedFeedUrls.map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5) } : {}),
     trigger: job.trigger,
     ...(job.forceRefresh ? { forceRefresh: true } : {}),
     idempotencyKey,
