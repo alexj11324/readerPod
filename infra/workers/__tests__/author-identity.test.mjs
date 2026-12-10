@@ -3,15 +3,19 @@ import assert from "node:assert/strict";
 
 import { lookupWikidataAuthorIdentity } from "../author-identity.ts";
 
-function wikidataEntity({ id, label, human = true, x = null, official = null, enwiki = null }) {
+function wikidataEntity({ id, label, aliases = [], human = true, x = null, medium = null, substack = null, substackId = null, official = null, enwiki = null }) {
   return {
     id,
     labels: { en: { value: label } },
+    aliases: { en: aliases.map((value) => ({ value })) },
     descriptions: { en: { value: `${label} description` } },
     sitelinks: enwiki ? { enwiki: { title: enwiki } } : {},
     claims: {
       ...(human ? { P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } } }] } : {}),
       ...(x ? { P2002: [{ mainsnak: { datavalue: { value: x } } }] } : {}),
+      ...(medium ? { P3899: [{ mainsnak: { datavalue: { value: medium } } }] } : {}),
+      ...(substack ? { P13568: [{ mainsnak: { datavalue: { value: substack } } }] } : {}),
+      ...(substackId ? { P12007: [{ mainsnak: { datavalue: { value: substackId } } }] } : {}),
       ...(official ? { P856: [{ mainsnak: { datavalue: { value: official } } }] } : {}),
     },
   };
@@ -92,6 +96,43 @@ test("fails closed as ambiguous when multiple exact human matches exist", async 
     const identity = await lookupWikidataAuthorIdentity("Jane Smith");
     assert.equal(identity.ambiguous, true);
     assert.deepEqual(identity.sameAs, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test("matches exact aliases and exposes verified Medium and Substack identities", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.url);
+      if (url.searchParams.get("action") === "wbsearchentities") {
+        return Response.json({ search: [{ id: "Q6791456" }] });
+      }
+      return Response.json({
+        entities: {
+          Q6791456: wikidataEntity({
+            id: "Q6791456",
+            label: "Matthew Yglesias",
+            aliases: ["Matt Yglesias"],
+            x: "mattyglesias",
+            medium: "mattyglesias",
+            substack: "mattyglesias",
+            substackId: "12345",
+          }),
+        },
+      });
+    };
+
+    const identity = await lookupWikidataAuthorIdentity("Matt Yglesias");
+    assert.equal(identity.qid, "Q6791456");
+    assert.deepEqual(identity.mediumUsernames, ["mattyglesias"]);
+    assert.deepEqual(identity.substackHandles, ["mattyglesias"]);
+    assert.deepEqual(identity.substackUserIds, ["12345"]);
+    assert.ok(identity.sameAs.includes("https://medium.com/@mattyglesias"));
+    assert.ok(identity.sameAs.includes("https://substack.com/@mattyglesias"));
+    assert.ok(identity.sameAs.includes("https://substack.com/profile/12345"));
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -6,6 +6,9 @@ export interface WikidataAuthorIdentity {
   wikipediaUrl: string | null;
   officialWebsites: string[];
   xUsernames: string[];
+  mediumUsernames: string[];
+  substackHandles: string[];
+  substackUserIds: string[];
   sameAs: string[];
   ambiguous: boolean;
 }
@@ -30,6 +33,7 @@ interface WikidataClaim {
 interface WikidataEntity {
   id?: unknown;
   labels?: Record<string, WikidataLanguageValue | undefined>;
+  aliases?: Record<string, WikidataLanguageValue[] | undefined>;
   descriptions?: Record<string, WikidataLanguageValue | undefined>;
   sitelinks?: Record<string, { title?: unknown } | undefined>;
   claims?: Record<string, WikidataClaim[] | undefined>;
@@ -93,7 +97,11 @@ async function fetchWikidataJson(params: Record<string, string>): Promise<unknow
 
 function entityExactNameMatches(entity: WikidataEntity, normalizedTarget: string): boolean {
   const label = entity?.labels?.en?.value;
-  return typeof label === "string" && normalizeIdentityName(label) === normalizedTarget;
+  if (typeof label === "string" && normalizeIdentityName(label) === normalizedTarget) return true;
+  const aliases = entity?.aliases?.en;
+  return Array.isArray(aliases) && aliases.some((alias) =>
+    typeof alias?.value === "string" && normalizeIdentityName(alias.value) === normalizedTarget
+  );
 }
 
 export async function lookupWikidataAuthorIdentity(authorName: string): Promise<WikidataAuthorIdentity | null> {
@@ -118,7 +126,7 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
   const entitiesResponse = await fetchWikidataJson({
     action: "wbgetentities",
     ids: candidateIds.join("|"),
-    props: "labels|descriptions|claims|sitelinks",
+    props: "labels|aliases|descriptions|claims|sitelinks",
     languages: "en",
     sitefilter: "enwiki",
   });
@@ -141,6 +149,9 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
         wikipediaUrl: null,
         officialWebsites: [],
         xUsernames: [],
+        mediumUsernames: [],
+        substackHandles: [],
+        substackUserIds: [],
         sameAs: [],
         ambiguous: true,
       };
@@ -162,12 +173,23 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
   const xUsernames = stringClaimValues(entity, "P2002")
     .map((username) => username.replace(/^@+/, ""))
     .filter((username) => /^[A-Za-z0-9_]{1,15}$/.test(username));
+  const mediumUsernames = stringClaimValues(entity, "P3899")
+    .map((username) => username.replace(/^@+/, ""))
+    .filter((username) => /^[A-Za-z0-9_.-]{1,80}$/i.test(username));
+  const substackHandles = stringClaimValues(entity, "P13568")
+    .map((username) => username.replace(/^@+/, ""))
+    .filter((username) => /^[A-Za-z0-9_.-]{1,80}$/i.test(username));
+  const substackUserIds = stringClaimValues(entity, "P12007")
+    .filter((userId) => /^\d{1,20}$/.test(userId));
   const wikidataUrl = `https://www.wikidata.org/wiki/${qid}`;
   const sameAs = Array.from(new Set([
     wikidataUrl,
     ...(wikipediaUrl ? [wikipediaUrl] : []),
     ...officialWebsites,
     ...xUsernames.map((username) => `https://x.com/${username}`),
+    ...mediumUsernames.map((username) => `https://medium.com/@${username}`),
+    ...substackHandles.map((username) => `https://substack.com/@${username}`),
+    ...substackUserIds.map((userId) => `https://substack.com/profile/${userId}`),
   ]));
 
   return {
@@ -178,6 +200,9 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
     wikipediaUrl,
     officialWebsites,
     xUsernames,
+    mediumUsernames,
+    substackHandles,
+    substackUserIds,
     sameAs,
     ambiguous: false,
   };
