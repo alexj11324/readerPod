@@ -103,6 +103,8 @@ export interface RegistryAuthorArticle {
   audio_url?: string | null;
   /** Exact public feed/archive entrance that surfaced this work; internal catalog provenance. */
   evidence_url?: string | null;
+  /** Identity/profile/source page that led to the evidence feed or route. */
+  evidence_source_url?: string | null;
   /**
    * True only when an X/Twitter work was positively verified as a long-form X Article.
    * Legacy registry rows do not carry this marker; ordinary `/status/` posts, replies,
@@ -111,6 +113,12 @@ export interface RegistryAuthorArticle {
   x_article_verified?: boolean;
   /** Internal X Article entity id (`tweet.article.id`), distinct from the public seed post id. */
   x_article_id?: string;
+  /** Public X seed post id used to hydrate and canonicalize the article. */
+  x_source_post_id?: string;
+  /** Articles-only endpoint that enumerated this X article, when applicable. */
+  x_discovery_endpoint?: string;
+  /** Pagination cursor used for the endpoint request that first enumerated this X article. */
+  x_discovery_cursor?: string;
   /** Precision-strategy version at which this work's attribution was positively verified. */
   author_attribution_precision_version?: number;
   /** Precision-strategy version whose evidence pass last failed to fetch this work's page. */
@@ -145,6 +153,8 @@ export interface AuthorRegistryRecord {
   bibliography_continuation_article_count?: number;
   /** Cost guard for bottom-scroll cross-web continuation: last paid attempt start time. */
   bibliography_continuation_attempted_at?: string;
+  /** Whether the current X articles-only enumeration reached a successful terminal page. */
+  x_articles_enumeration_complete?: boolean;
   source: string;
   enrichment_layer: AuthorEnrichmentLayer;
   enrichment_status: AuthorEnrichmentStatus;
@@ -522,6 +532,16 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     (article.evidence_url.trim().startsWith("http://") || article.evidence_url.trim().startsWith("https://"))
       ? article.evidence_url.trim()
       : null;
+  const cleanEvidenceSourceUrl =
+    typeof article.evidence_source_url === "string" &&
+    (article.evidence_source_url.trim().startsWith("http://") || article.evidence_source_url.trim().startsWith("https://"))
+      ? article.evidence_source_url.trim()
+      : null;
+  const cleanXDiscoveryEndpoint =
+    typeof article.x_discovery_endpoint === "string" &&
+    (article.x_discovery_endpoint.trim().startsWith("http://") || article.x_discovery_endpoint.trim().startsWith("https://"))
+      ? article.x_discovery_endpoint.trim()
+      : null;
 
   return {
     title: article.title.trim(),
@@ -539,9 +559,17 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     }),
     audio_url: cleanAudioUrl,
     ...(cleanEvidenceUrl ? { evidence_url: cleanEvidenceUrl } : {}),
+    ...(cleanEvidenceSourceUrl ? { evidence_source_url: cleanEvidenceSourceUrl } : {}),
     ...(article.x_article_verified === true ? { x_article_verified: true } : {}),
     ...(typeof article.x_article_id === "string" && /^\d{10,25}$/.test(article.x_article_id)
       ? { x_article_id: article.x_article_id }
+      : {}),
+    ...(typeof article.x_source_post_id === "string" && /^\d{10,25}$/.test(article.x_source_post_id)
+      ? { x_source_post_id: article.x_source_post_id }
+      : {}),
+    ...(cleanXDiscoveryEndpoint ? { x_discovery_endpoint: cleanXDiscoveryEndpoint } : {}),
+    ...(typeof article.x_discovery_cursor === "string" && article.x_discovery_cursor.trim()
+      ? { x_discovery_cursor: article.x_discovery_cursor.trim() }
       : {}),
     ...(typeof article.author_attribution_precision_version === "number"
       ? { author_attribution_precision_version: article.author_attribution_precision_version }

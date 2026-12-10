@@ -3465,7 +3465,7 @@ export async function extractXPostOrArticleViaFxTwitter(
         quality_signals: qualitySignals,
         extractor_provider: "fxtwitter",
         access_state: "public_full",
-        canonical_url: canonicalStatusUrl,
+        canonical_url: `https://x.com/${screenName}/article/${tweet.id || parsedRef.statusId}`,
         x_content_kind: "x_article",
         x_identity: xIdentity,
       };

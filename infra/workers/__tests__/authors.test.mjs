@@ -465,6 +465,9 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(data.articles.length, 1);
       assert.equal(data.articles[0].url, "https://x.com/ryangrowthh/article/2128880064855204219");
       assert.equal(data.articles[0].x_article_id, "2128880064855204220");
+      assert.equal(data.articles[0].x_source_post_id, "2128880064855204219");
+      assert.equal(data.articles[0].x_discovery_endpoint, "https://api.fxtwitter.com/2/profile/ryangrowthh/articles");
+      assert.equal(data.articles[0].evidence_url, "https://api.fxtwitter.com/2/profile/ryangrowthh/articles");
       assert.equal(data.articles[0].cover_image_url, "https://pbs.twimg.com/media/HYfjaqAbIAA075_.jpg");
     } finally {
       globalThis.fetch = originalFetch;
