@@ -18,7 +18,11 @@ from apps.ai_companion.grounding import (
     run_citation_grounding_gate,
 )
 from apps.ai_companion.models import CoReaderMessage, CoReaderThread, CoReaderUsageLedger
-from apps.core.ai_gateway import CloudflareAIGatewayClient, _strip_json_fences
+from apps.core.ai_gateway import (
+    CloudflareAIGatewayClient,
+    _strip_json_fences,
+    cloudflare_ai_gateway_metadata,
+)
 from apps.core.provider_governance import (
     DEFAULT_BUDGET_ADMISSION,
     SKU_REGISTRY,
@@ -355,7 +359,13 @@ class CloudflareAIGatewayLLMProvider:
             messages.append({"role": turn["role"], "content": turn["content"]})
         messages.append({"role": "user", "content": _build_user_prompt(ctx)})
 
-        extra_headers: dict[str, str] = {}
+        extra_headers: dict[str, str] = {
+            "cf-aig-metadata": cloudflare_ai_gateway_metadata(
+                action=f"folio:{ctx.action_kind}",
+                trigger="user_tap_folio",
+                extra={"privacy_zone": "private" if ctx.is_private_article else "public"},
+            )
+        }
         if ctx.is_private_article:
             # Zone C isolation: never cache private article payloads in shared gateway cache
             extra_headers["cf-skip-cache"] = "true"

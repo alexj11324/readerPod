@@ -223,11 +223,13 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
   it("handleLiveBlockTranslation translates blocks, strips fences, and retries failed blocks individually", async () => {
     const originalFetch = globalThis.fetch;
     let callCount = 0;
+    let firstHeaders = null;
 
-    globalThis.fetch = async (input) => {
+    globalThis.fetch = async (input, init) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       assert.ok(target.includes("gateway.ai.cloudflare.com"), `Unexpected target: ${target}`);
       callCount += 1;
+      if (callCount === 1) firstHeaders = init?.headers || null;
       if (callCount === 1) {
         // First batch call: b1 is valid Chinese, b2 is untranslated English (triggers retry)
         return makeVertexSuccessResponse(
@@ -274,6 +276,10 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(data.blocks[0].locator_id, "b1");
       assert.equal(data.blocks[1].locator_id, "b2");
       assert.ok(data.blocks[1].translated_text.includes("单段落重试"));
+      const translationMetadata = JSON.parse(firstHeaders?.["cf-aig-metadata"] || "{}");
+      assert.equal(translationMetadata.action, "edge:vertex_generate_content");
+      assert.equal(translationMetadata.trigger, "user_tap_translate");
+      assert.equal(translationMetadata.surface, "edge_worker");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1063,6 +1069,9 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.match(capturedUrl, /\/custom-fish-audio\/v1\/tts$/);
       assert.equal(capturedHeaders["model"], "s3-pro-free");
       assert.equal(capturedHeaders["cf-aig-skip-cache"], "true");
+      const fishMetadata = JSON.parse(capturedHeaders["cf-aig-metadata"] || "{}");
+      assert.equal(fishMetadata.action, "tts:fish_native_stream");
+      assert.equal(fishMetadata.trigger, "user_tap_tts");
       assert.equal(capturedPayload.text, fullParagraph);
       assert.equal(capturedPayload.reference_id, voiceId);
       assert.equal(capturedPayload.condition_on_previous_chunks, true);
@@ -1856,6 +1865,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     let attemptCount = 0;
     let attempt1Aborted = false;
     const seenSkipCacheHeaders = [];
+    const seenMetadataHeaders = [];
     const seenUrls = [];
 
     globalThis.fetch = async (input, init) => {
@@ -1865,6 +1875,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       seenUrls.push(target);
       const headers = new Headers(init?.headers || {});
       seenSkipCacheHeaders.push(headers.get("cf-aig-skip-cache"));
+      seenMetadataHeaders.push(headers.get("cf-aig-metadata"));
 
       if (myAttempt === 1) {
         // Simulates a congested Vertex locations/global replica: HTTP 200 arrives fast,
@@ -1917,6 +1928,10 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(attemptCount, 2);
       assert.equal(attempt1Aborted, true, "Stalled Attempt 1 must be aborted immediately once Attempt 2 wins");
       assert.deepEqual(seenSkipCacheHeaders, ["true", "true"]);
+      assert.deepEqual(
+        seenMetadataHeaders.map((value) => JSON.parse(value || "{}").trigger),
+        ["user_tap_translate", "user_tap_translate"]
+      );
       assert.ok(seenUrls[0].includes("/locations/global/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse"));
       assert.ok(seenUrls[1].includes("/locations/us/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse"));
 
@@ -1946,10 +1961,12 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     let vertexCalls = 0;
+    const seenGatewayMetadata = [];
 
-    globalThis.fetch = async (url) => {
+    globalThis.fetch = async (url, init) => {
       vertexCalls += 1;
       const target = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+      seenGatewayMetadata.push(new Headers(init?.headers || {}).get("cf-aig-metadata"));
       if (target.includes("/compat/chat/completions")) {
         const summaryPayload = JSON.stringify({
           bullets: [
@@ -1994,6 +2011,9 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(qaDone.mode, "qa");
       assert.equal(qaDone.citations.length, 1);
       assert.equal(qaDone.citations[0].locator_id, "s1");
+      const qaMetadata = JSON.parse(seenGatewayMetadata[0] || "{}");
+      assert.equal(qaMetadata.action, "folio:answer_question_sse_stream");
+      assert.equal(qaMetadata.trigger, "user_tap_folio");
       assert.deepEqual(qaDone.suggested_follow_ups, ["光缆断裂如何修复？", "卫星网络能否替代？"]);
 
       // 2. Folio Summary SSE stream -> writes R2 via waitUntil -> 2nd SSE request returns instant HIT

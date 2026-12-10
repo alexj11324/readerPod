@@ -1203,7 +1203,12 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(jevData.ranking_engine, "jev_system_one");
       assert.equal(jevCalls, 1, "Shortlist rerank must pack candidates into ONE single Jev request");
       assert.equal(bindingCalls[0].model, "typesafe/jev-1.14.0");
-      assert.deepEqual(bindingCalls[0].options, { gateway: { id: "readerpod-ai-gateway" } });
+      assert.equal(bindingCalls[0].options.gateway.id, "readerpod-ai-gateway");
+      assert.deepEqual(bindingCalls[0].options.gateway.metadata, {
+        action: "discover:jev_personalized_rerank",
+        trigger: "system_discover_jev",
+        surface: "edge_worker",
+      });
       const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket });
       assert.equal(ledger.calls, 1);
       assert.ok(ledger.estimated_cost_usd > 0 && ledger.estimated_cost_usd < 0.01);

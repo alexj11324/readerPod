@@ -5,7 +5,9 @@ export type VertexGeminiCaller = (
   sys: string,
   user: string,
   mime?: string,
-  schema?: Record<string, unknown>
+  schema?: Record<string, unknown>,
+  thinkingLevel?: "LOW" | "MEDIUM" | "HIGH",
+  attribution?: { action?: string; trigger?: "user_request_entity_resolve" }
 ) => Promise<string>;
 
 export interface EntityResolvePayload {
@@ -541,7 +543,9 @@ export async function handleEntityResolve(
         sysInstruction,
         userPrompt,
         "application/json",
-        ENTITY_RESOLVE_SCHEMA
+        ENTITY_RESOLVE_SCHEMA,
+        "LOW",
+        { action: "entity:resolve_domain", trigger: "user_request_entity_resolve" }
       );
       const parsed = JSON.parse(rawGemini) as GeminiEntityResponse;
       if (parsed.display_name && parsed.display_name.trim()) {

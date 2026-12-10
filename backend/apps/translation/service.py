@@ -9,7 +9,11 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
-from apps.core.ai_gateway import ChatCompletionResult, CloudflareAIGatewayClient
+from apps.core.ai_gateway import (
+    ChatCompletionResult,
+    CloudflareAIGatewayClient,
+    cloudflare_ai_gateway_metadata,
+)
 from apps.core.provider_governance import (
     PaidFallbackNotApprovedError,
     assert_billing_allowed,
@@ -156,12 +160,17 @@ class OpenAIGatewayTranslationClient:
         user_prompt: str,
     ) -> tuple[dict[str, Any], ChatCompletionResult] | None:
         gateway = self._gateway_client()
+        translation_metadata = cloudflare_ai_gateway_metadata(
+            action="translation:card_metadata",
+            trigger="user_tap_translate",
+        )
         if gateway.is_vertex_configured() and self._can_call_gateway(
             "google_vertex_ai:gemini-3.8-flash"
         ):
             vertex_result = gateway.vertex_generate_json(
                 prompt=user_prompt,
                 system_instruction=system_prompt,
+                extra_headers={"cf-aig-metadata": translation_metadata},
             )
             if vertex_result is not None:
                 return vertex_result
@@ -174,6 +183,7 @@ class OpenAIGatewayTranslationClient:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
+                extra_headers={"cf-aig-metadata": translation_metadata},
             )
         return None
 
