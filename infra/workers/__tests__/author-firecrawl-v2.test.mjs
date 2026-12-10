@@ -2680,6 +2680,53 @@ describe("Attribution verification fail-closed hardening", () => {
     }
   });
 
+  it("prefers an exact candidate JSON-LD identity over a conflicting print-variant byline", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const candidateUrl = "https://news.example/articles/canonical-essay";
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "NewsArticle",
+            headline: "Canonical essay",
+            url: candidateUrl,
+            author: { "@type": "Person", name: "Other Writer" },
+          },
+          {
+            "@type": "NewsArticle",
+            headline: "Canonical essay print",
+            url: "https://news.example/print/articles/canonical-essay",
+            author: { "@type": "Person", name: "Sven Beckert" },
+          },
+        ],
+      })}</script></head><body>Article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Canonical essay",
+            url: candidateUrl,
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0, "an exact candidate byline must not be merged with a conflicting print-variant byline");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not borrow a sibling JSON-LD byline when that sibling identifies a different article", async () => {
     const originalFetch = globalThis.fetch;
     try {

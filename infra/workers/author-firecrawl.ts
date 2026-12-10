@@ -3670,12 +3670,20 @@ function extractJsonLdAuthorNames(html: string, pageUrl?: string): string[] {
   }
   if (!entities.length) return [];
 
-  const targetKey = pageUrl ? canonicalizeArticleVariantIdentityUrl(pageUrl) : null;
-  const matchingEntities = targetKey
+  const exactTargetKey = pageUrl ? canonicalizeFirecrawlUrl(pageUrl) : null;
+  const variantTargetKey = pageUrl ? canonicalizeArticleVariantIdentityUrl(pageUrl) : null;
+  const exactMatchingEntities = exactTargetKey
     ? entities.filter((entity) =>
-        entity.identityUrls.some((identityUrl) => canonicalizeArticleVariantIdentityUrl(identityUrl) === targetKey)
+        entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === exactTargetKey)
       )
     : [];
+  const matchingEntities = exactMatchingEntities.length
+    ? exactMatchingEntities
+    : variantTargetKey
+      ? entities.filter((entity) =>
+          entity.identityUrls.some((identityUrl) => canonicalizeArticleVariantIdentityUrl(identityUrl) === variantTargetKey)
+        )
+      : [];
   const mergedMatchingAuthors: string[] = [];
   for (const entity of matchingEntities) {
     for (const author of entity.authors) {
@@ -3690,8 +3698,11 @@ function extractJsonLdAuthorNames(html: string, pageUrl?: string): string[] {
   // would become proof of authorship for this page.
   const compatibleBylineEntity = entities.find((entity) => {
     if (entity.authors.length === 0) return false;
-    if (!targetKey || entity.identityUrls.length === 0) return true;
-    return entity.identityUrls.some((identityUrl) => canonicalizeArticleVariantIdentityUrl(identityUrl) === targetKey);
+    if (!variantTargetKey || entity.identityUrls.length === 0) return true;
+    const exactMatch = entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === exactTargetKey);
+    if (exactMatch) return true;
+    if (exactMatchingEntities.length > 0) return false;
+    return entity.identityUrls.some((identityUrl) => canonicalizeArticleVariantIdentityUrl(identityUrl) === variantTargetKey);
   });
   return (compatibleBylineEntity?.authors || []).slice(0, 4);
 }
