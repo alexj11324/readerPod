@@ -36,7 +36,11 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
             "Separated margin note indicator must appear for noted highlight block"
         )
 
-        // 3. Open native UIFindInteraction via More reading options -> Find in Article.
+        // 3. Audit the deterministic Reader screen before opening Apple's system find navigator.
+        //    The transient system navigator itself is not ReaderPod-controlled UI.
+        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .trait, .elementDetection])
+
+        // 4. Open native UIFindInteraction via More reading options -> Find in Article.
         let moreButton = app.buttons["More reading options"]
         XCTAssertTrue(moreButton.waitForExistence(timeout: 6), "More reading options toolbar menu must exist")
         moreButton.tap()
@@ -45,7 +49,7 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
         XCTAssertTrue(findButton.waitForExistence(timeout: 6), "'Find in Article' menu item must exist")
         findButton.tap()
 
-        // 4. Native UIKit Find Navigator presents a search/text field (not custom ReaderFindBarView).
+        // 5. Native UIKit Find Navigator presents a search/text field (not custom ReaderFindBarView).
         let findField = app.searchFields.firstMatch.waitForExistence(timeout: 6)
             ? app.searchFields.firstMatch
             : app.textFields.firstMatch
@@ -53,7 +57,7 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
         findField.tap()
         findField.typeText("river")
 
-        // 5. Verify exact occurrence summary reports 5 total matches (3 in paragraph 1 + 2 in paragraph 2),
+        // 6. Verify exact occurrence summary reports 5 total matches (3 in paragraph 1 + 2 in paragraph 2),
         //    never the old block count of 2.
         let countPredicate = NSPredicate(
             format: "label CONTAINS '1 of 5' OR label CONTAINS '5' OR value CONTAINS '1 of 5'"
@@ -64,7 +68,7 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
             "Native UIFindSession must report exact 5 occurrences (3 + 2), not 2 matching blocks"
         )
 
-        // 6. Step forward using system Find Next control if present, then dismiss native navigator.
+        // 7. Step forward using system Find Next control if present, then dismiss native navigator.
         let nextPredicate = NSPredicate(format: "label CONTAINS[c] 'Next' OR identifier CONTAINS[c] 'next'")
         let nextButton = app.buttons.matching(nextPredicate).firstMatch
         if nextButton.waitForExistence(timeout: 2), nextButton.isHittable {
@@ -76,7 +80,5 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
             doneButton.tap()
         }
 
-        // 7. Run Apple accessibility audit on the Reader screen (matching deterministic CI audit types).
-        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .trait, .elementDetection])
     }
 }

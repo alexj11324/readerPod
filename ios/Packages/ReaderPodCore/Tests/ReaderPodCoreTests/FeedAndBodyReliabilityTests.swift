@@ -36,6 +36,27 @@ struct FeedAndBodyReliabilityTests {
         #expect(fullCompleteness.isVerifiedFull == true)
     }
 
+    @Test("Legacy partial extraction access state never resolves to verified full")
+    func legacyPartialExtractionNeverResolvesFull() {
+        let blocks = (0..<3).map {
+            ContentBlock(
+                locatorID: "blk_v1_000\($0)_abcdef0\($0)",
+                position: $0,
+                blockType: "paragraph",
+                plainText: String(repeating: "Partial preview paragraph. ", count: 8)
+            )
+        }
+        let resolved = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: .unknown,
+            accessState: .partialExtraction,
+            importStatus: "ready",
+            blocks: blocks,
+            savedVia: SavedVia.manual.rawValue
+        )
+        #expect(resolved == .partial)
+        #expect(resolved.isVerifiedFull == false)
+    }
+
     @Test("Reader open contract: summary_only shows skeleton+fetch; verified full renders immediately")
     func readerOpenActionContract() {
         // Summary-only sspai entry with 1 block MUST NOT masquerade as full article
