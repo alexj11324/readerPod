@@ -141,7 +141,9 @@ class CatalogItem(models.Model):
         default=RightsState.METADATA_ONLY,
         db_index=True,
     )
-    rights_basis = models.CharField(max_length=128, blank=True, default="")
+    # Expand-contract transition: the physical column is renamed in the post-deploy
+    # contract migration; the logical ORM field is already neutral in this release.
+    rights_basis = models.CharField(max_length=128, blank=True, default="", db_column="license_basis")
     content_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
     content_version = models.PositiveIntegerField(default=1)
     external_guid = models.CharField(max_length=255, blank=True, default="", db_index=True)
@@ -841,7 +843,8 @@ class DiscoverDailyRunLedger(models.Model):
     status = models.CharField(max_length=24, default="completed")
     sources_eligible = models.PositiveIntegerField(default=0)
     sources_synced = models.PositiveIntegerField(default=0)
-    sources_skipped_inactive = models.PositiveIntegerField(default=0)
+    # Expand-contract transition: physical column rename happens after this release is live.
+    sources_skipped_inactive = models.PositiveIntegerField(default=0, db_column="sources_skipped_license")
     sources_not_modified = models.PositiveIntegerField(default=0)
     sources_failed = models.PositiveIntegerField(default=0)
     raw_candidates = models.PositiveIntegerField(default=0)

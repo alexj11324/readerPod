@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 from datetime import UTC, datetime, timedelta
@@ -561,6 +562,20 @@ SAMPLE_APPLE_PODCASTS = json.dumps(
         }
     }
 )
+
+
+def test_license_and_vector_contract_migration_is_state_only_expand_phase() -> None:
+    migration = importlib.import_module(
+        "apps.discovery.migrations.0008_remove_discover_source_license_gate"
+    ).Migration
+    operation = migration.operations[0]
+    assert len(operation.database_operations) == 1
+    assert operation.database_operations[0].code.__name__ == "set_legacy_column_defaults"
+    assert CatalogItem._meta.get_field("rights_basis").db_column == "license_basis"
+    assert (
+        DiscoverDailyRunLedger._meta.get_field("sources_skipped_inactive").db_column
+        == "sources_skipped_license"
+    )
 
 
 def test_legacy_embedding_and_google_ranking_runtime_paths_are_removed() -> None:
