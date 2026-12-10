@@ -215,13 +215,16 @@ export interface FirecrawlCrawlResponse {
 
 export interface FirecrawlMonitorRequestPayload {
   url: string;
-  formats: ["markdown", "changeTracking"];
-  changeTrackingOptions: {
-    modes: Array<"git-diff" | "json">;
-    schema: Record<string, unknown>;
-    tag: string;
-    prompt: string;
-  };
+  formats: [
+    "markdown",
+    {
+      type: "changeTracking";
+      modes: Array<"git-diff" | "json">;
+      schema: Record<string, unknown>;
+      tag: string;
+      prompt: string;
+    },
+  ];
 }
 
 export interface ParsedArchivePage {
@@ -2924,15 +2927,18 @@ export function firecrawlMonitorPayload(
 
   return {
     url: cleanUrl,
-    formats: ["markdown", "changeTracking"],
-    changeTrackingOptions: {
-      modes: ["git-diff", "json"],
-      schema: AUTHOR_PROFILE_JSON_SCHEMA,
-      tag: safeTag,
-      prompt: options.authorName
-        ? `Track newly published articles, bio edits, or portrait updates for author "${options.authorName}".`
-        : "Track newly published articles, bio edits, or portrait updates on this author page.",
-    },
+    formats: [
+      "markdown",
+      {
+        type: "changeTracking",
+        modes: ["git-diff", "json"],
+        schema: AUTHOR_PROFILE_JSON_SCHEMA,
+        tag: safeTag,
+        prompt: options.authorName
+          ? `Track newly published articles, bio edits, or portrait updates for author "${options.authorName}".`
+          : "Track newly published articles, bio edits, or portrait updates on this author page.",
+      },
+    ],
   };
 }
 

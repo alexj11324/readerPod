@@ -1094,6 +1094,9 @@ def test_author_enrichment_static_d9_and_v2_guards():
         Path(__file__).resolve().parents[2] / "core" / "provider_pricing_registry.json"
     ).read_text(encoding="utf-8").lower()
     assert "firecrawl-v1-scrape" not in pricing_src
+    for legacy_v1_field in ("jsonoptions", "changetrackingoptions", "screenshot@fullpage"):
+        assert legacy_v1_field not in src
+        assert legacy_v1_field not in extraction_src
     assert "api.exa.ai" not in src
     assert "exa_api_key" not in src
     assert "firecrawl_local_url" not in src

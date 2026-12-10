@@ -84,7 +84,7 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
     - **Direct Fallback**: When AI Gateway BYOK is unconfigured but `FIRECRAWL_API_KEY` is set, requests fall back directly to `https://api.firecrawl.dev/v2/{endpointPath}` with `Authorization: Bearer <FIRECRAWL_API_KEY>`.
     - **Six Structured Capabilities**:
     1. **Search (`POST /v1/search`)**: Domain/time/news/image filtering with optional inline `scrapeOptions` to locate author profile pages and recent bylines.
-    2. **Scrape + JSON Mode (`POST /v1/scrape`, `formats: ["json"]`)**: Schema-constrained structured extraction of `display_name`, `bio`, `avatar_url`, `feed_url`, `same_as`, and `articles[]`.
+    2. **Scrape + JSON Mode (`POST /v2/scrape`, `formats: ["json"]`)**: Schema-constrained structured extraction of `display_name`, `bio`, `avatar_url`, `feed_url`, `same_as`, and `articles[]`.
     3. **Map (`POST /v1/map`)**: Discovers author profile subpaths and archive pagination URLs.
     4. **Batch Scrape (`POST /v1/batch/scrape`)**: Extracts paginated author archive pages in a bounded batch.
     5. **Crawl (`POST /v1/crawl`)**: Crawls multi-page author archives when Map indicates paginated archive structure.

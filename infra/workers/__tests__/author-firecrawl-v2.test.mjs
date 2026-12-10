@@ -1418,6 +1418,13 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         false,
         `${fileName} must use the v2 Firecrawl pricing/model identifier`
       );
+      for (const legacyV1Field of ["jsonOptions", "changeTrackingOptions", "screenshot@fullPage"]) {
+        assert.equal(
+          productionSrc.includes(legacyV1Field),
+          false,
+          `${fileName} must use Firecrawl v2 structured formats rather than legacy ${legacyV1Field}`
+        );
+      }
     }
   });
 });

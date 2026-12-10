@@ -58,7 +58,7 @@ To solve all four problems with deterministic unit economics, zero Brandfetch AP
                   │   Layer 0 ($0): First-party theme-color / mask-icon /    │
                   │                 og:site_name                             │
                   │   Layer 1 (1 Firecrawl credit, ONLY on miss):            │
-                  │            Firecrawl /v1/scrape brandfetch.com/<domain>  │
+                  │            Firecrawl /v2/scrape brandfetch.com/<domain>  │
                   │            via CF AI Gateway BYOK -> Pure Regex Parser   │
                   │            -> R2 SVG archive + @resvg/resvg-wasm PNG     │
                   └──────────────────────────────────────────────────────────┘

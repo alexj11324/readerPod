@@ -2396,18 +2396,19 @@ class FirecrawlCloudAuthorClient:
                 }
             )
         if include_change_tracking:
-            formats.append("changeTracking")
+            formats.append(
+                {
+                    "type": "changeTracking",
+                    "modes": ["git-diff", "json"],
+                    **({"tag": monitor_tag} if monitor_tag else {}),
+                }
+            )
 
         body: dict[str, Any] = {
             "url": safe_url,
             "formats": formats,
             "onlyMainContent": True,
         }
-        if include_change_tracking:
-            body["changeTrackingOptions"] = {
-                "modes": ["git-diff", "json"],
-                **({"tag": monitor_tag} if monitor_tag else {}),
-            }
         return self._request_json("POST", "/scrape", payload=body)
 
     def map_urls(
@@ -2566,11 +2567,14 @@ class FirecrawlCloudAuthorClient:
             "provider": "firecrawl_cloud_monitor",
             "endpoint": f"{FIRECRAWL_CLOUD_API_BASE}/scrape",
             "url": target_url,
-            "formats": ["markdown", "changeTracking"],
-            "changeTrackingOptions": {
-                "modes": ["git-diff", "json"],
-                "tag": tag[:128],
-            },
+            "formats": [
+                "markdown",
+                {
+                    "type": "changeTracking",
+                    "modes": ["git-diff", "json"],
+                    "tag": tag[:128],
+                },
+            ],
             "schedule_hint": "daily",
         }
         if webhook_url.strip():
