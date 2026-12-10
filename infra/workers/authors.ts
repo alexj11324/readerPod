@@ -3023,9 +3023,19 @@ export async function fetchPublicXAuthorArticles(
         transportIncomplete = true;
         break;
       }
+      const nextCursor = typeof data.cursor?.bottom === "string" && data.cursor.bottom.trim() ? data.cursor.bottom : null;
       if (data.results.length === 0) {
-        observedTerminalPage = true;
-        break;
+        if (!nextCursor) {
+          observedTerminalPage = true;
+          break;
+        }
+        if (seenCursors.has(nextCursor)) {
+          transportIncomplete = true;
+          break;
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+        continue;
       }
 
       for (const status of data.results) {
@@ -3042,7 +3052,6 @@ export async function fetchPublicXAuthorArticles(
         if (statuses.length >= MAX_RESOLVED_ARTICLES) break;
       }
 
-      const nextCursor = typeof data.cursor?.bottom === "string" && data.cursor.bottom.trim() ? data.cursor.bottom : null;
       if (!nextCursor) {
         observedTerminalPage = true;
         break;
