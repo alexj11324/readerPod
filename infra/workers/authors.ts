@@ -255,6 +255,7 @@ const MAX_RESOLVED_ARTICLES = MAX_PERSISTED_AUTHOR_ARTICLES;
 const MIN_SUFFICIENT_ARTICLES = DEFAULT_AUTHOR_PAGE_SIZE;
 const MIN_COMPLETED_ARTICLES = 3;
 const INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const CONTINUATION_NEGATIVE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_INCREMENTAL_ARCHIVE_PAGES_PER_CALL = 3;
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 
@@ -3848,10 +3849,9 @@ async function enqueueIncompleteAuthorRevalidation(
       articleUrl: params?.articleUrl ?? null,
       handle: params?.handle ?? null,
       trigger: "incomplete_revalidate",
-      // Strategy-upgrade revalidation must bypass the ordinary negative-cache cooldown:
-      // an older exhaustive-looking terminal marker may otherwise suppress the one paid
-      // discovery pass needed to heal it. Cost remains bounded because the new record is
-      // written with the current discovery version.
+      // Strategy-upgrade revalidation uses a forced refresh when it runs, but still respects
+      // the incomplete-revalidation negative cache. Automatic paid discovery must never bypass
+      // cost dedup; only an explicit user-initiated refresh may do that.
       forceRefresh: legacyExhaustedStrategy || precisionHealRequired,
       dedupTtlMs: INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS,
     },
@@ -5565,7 +5565,7 @@ async function enrichMultiAuthorWriter(
             authorName: rawAuthor,
             archiveUrls: fc.sameAs.filter((archiveUrl) => extractArticleOwnDomain(archiveUrl, domain) !== domain),
             archiveHtmlByUrl: fc.archiveHtmlByUrl,
-            maxArchives: 2,
+            maxArchives: 4,
             maxArticlesPerArchive: MIN_SUFFICIENT_ARTICLES,
           },
           env
@@ -6610,13 +6610,22 @@ export async function handleAuthorArticlesPage(
     kind !== "podcast" &&
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES;
   const continuationKindAllowed = kind !== "podcast" && kind !== "video";
+  const canRunContinuationDiscovery = (catalogCount: number): boolean => {
+    const lastCount = record.bibliography_continuation_article_count;
+    if (typeof lastCount !== "number" || !Number.isFinite(lastCount)) return true;
+    if (catalogCount > lastCount) return true;
+    const lastAttemptMs = Date.parse(record.bibliography_continuation_attempted_at || "");
+    if (!Number.isFinite(lastAttemptMs)) return true;
+    return Date.now() - lastAttemptMs >= CONTINUATION_NEGATIVE_CACHE_TTL_MS;
+  };
   let shouldRunContinuationDiscovery =
     cachedFiltered.length < offset + limit &&
     initialLedgers.nextArchiveUrls.length === 0 &&
     continuationKindAllowed &&
     record.bibliography_exhausted !== true &&
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
-    isFirecrawlConfigured(env);
+    isFirecrawlConfigured(env) &&
+    canRunContinuationDiscovery(existingArticles.length);
 
   if (!needsMoreFromArchives && !shouldRunContinuationDiscovery) {
     const slice = cachedFiltered.slice(offset, offset + limit);
@@ -6732,9 +6741,32 @@ export async function handleAuthorArticlesPage(
     continuationKindAllowed &&
     record.bibliography_exhausted !== true &&
     archiveMerge.merged.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
-    isFirecrawlConfigured(env)
+    isFirecrawlConfigured(env) &&
+    canRunContinuationDiscovery(archiveMerge.merged.length)
   ) {
     shouldRunContinuationDiscovery = true;
+  }
+
+  if (shouldRunContinuationDiscovery && env?.CONTENT_BUCKET) {
+    // Mark the paid attempt before starting it. This is deliberately conservative: concurrent
+    // bottom-scroll requests must not each launch the same cross-web search while the first one
+    // is still in flight, and a crashed attempt must not immediately re-burn paid discovery.
+    try {
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: env.CONTENT_BUCKET },
+        {
+          ...record,
+          articles: archiveMerge.merged,
+          article_count: archiveMerge.merged.length,
+          fetched_page_urls: updatedLedgers.fetchedPageUrls,
+          next_archive_urls: updatedLedgers.nextArchiveUrls,
+          bibliography_continuation_article_count: archiveMerge.merged.length,
+          bibliography_continuation_attempted_at: new Date().toISOString(),
+        }
+      );
+    } catch {
+      shouldRunContinuationDiscovery = false;
+    }
   }
 
   let continuationDeepSearchSucceeded = false;
@@ -6799,6 +6831,12 @@ export async function handleAuthorArticlesPage(
       shouldRunContinuationDiscovery && continuationDeepSearchSucceeded
         ? AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION
         : (record.bibliography_discovery_version ?? 0),
+    ...(shouldRunContinuationDiscovery
+      ? {
+          bibliography_continuation_article_count: archiveMerge.merged.length,
+          bibliography_continuation_attempted_at: nowIso,
+        }
+      : {}),
     bibliography_exhausted:
       updatedLedgers.nextArchiveUrls.length === 0 &&
       shouldRunContinuationDiscovery &&
@@ -7025,6 +7063,7 @@ export async function handleAuthorEnrichRequest(
         handle: body.handle ?? null,
         trigger: "manual_enrich",
         forceRefresh: body.force_refresh !== false,
+        bypassDedup: body.force_refresh !== false,
       },
       ctx
     );

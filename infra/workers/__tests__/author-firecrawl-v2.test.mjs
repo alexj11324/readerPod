@@ -19,6 +19,7 @@ import {
   firecrawlMap,
   firecrawlScrapeAuthor,
   firecrawlSearch,
+  hasConflictingStructuredAuthorEvidence,
   hasExplicitAuthorAttribution,
   isCleanAuthorWorkItem,
   isFirecrawlConfigured,
@@ -601,7 +602,7 @@ describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Determin
                 {
                   title: "The other Post Office scandal – podcast",
                   url: "https://news-daily.example/news/audio/2026/sep/25/the-other-post-office-scandal-podcast",
-                  description: "Audio investigation episode.",
+                  description: "Audio investigation episode featuring Oliver Bullough.",
                 },
               ],
             },
@@ -658,6 +659,38 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       true,
       "podcast/interview context may count as explicit featuring evidence"
     );
+  });
+
+  it("does not treat a reviewed book citation as the review article byline", async () => {
+    const reasonCandidate = {
+      title: "This 1300-page anticapitalist history gets a few things wrong",
+      url: "https://reason.com/2025/12/29/this-1300-page-anticapitalist-history-gets-a-few-things-wrong/",
+      summary: "Capitalism: A Global History, by Sven Beckert, Penguin Press, 1,344 pages, $49. Adam Smith, widely considered the first major theorist of ...",
+    };
+    assert.equal(
+      hasExplicitAuthorAttribution(reasonCandidate, "Sven Beckert"),
+      false,
+      "a bibliographic citation in a review summary is not evidence that the review itself is by the target author"
+    );
+
+    const wrongAuthorEvidence = {
+      ...reasonCandidate,
+      page_evidence: [
+        "exact_author_name_found: yes",
+        "page_title: This 1300-page anticapitalist history gets a few things wrong",
+        "meta_author: Phillip W. Magness",
+        "meta_description: Capitalism: A Global History, by Sven Beckert, Penguin Press",
+      ].join("\n"),
+    };
+    assert.equal(hasConflictingStructuredAuthorEvidence(wrongAuthorEvidence, "Sven Beckert"), true);
+    const verified = await verifyCrossWebCandidatesWithJev(
+      {},
+      [wrongAuthorEvidence],
+      { authorName: "Sven Beckert", primaryDomain: "aeon.co" },
+      { fetchPageEvidence: false }
+    );
+    assert.equal(verified.accepted.length, 0);
+    assert.equal(verified.rejectedCount, 1);
   });
 
   it("refuses attribution evidence redirects into private or metadata destinations", async () => {
@@ -1030,6 +1063,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
   it("runs targeted bibliographic search and scrapes byline/publication-index sources for sparse bibliographies", async () => {
     const originalFetch = globalThis.fetch;
     const searchQueries = [];
+    const searchPayloads = [];
     const scrapedUrls = [];
     try {
       globalThis.fetch = async (input, init) => {
@@ -1037,6 +1071,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         const body = init?.body ? JSON.parse(String(init.body)) : null;
         if (url === "https://api.firecrawl.dev/v2/search") {
           searchQueries.push(body?.query);
+          searchPayloads.push(body);
           if (body?.query === '"Sven Beckert"') {
             return Response.json({
               success: true,
@@ -1186,6 +1221,13 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       );
       assert.ok(searchQueries.includes('"Sven Beckert" op-ed'));
       assert.ok(searchQueries.includes('"Sven Beckert" guest columnist'));
+      for (const query of ['"Sven Beckert" op-ed', '"Sven Beckert" guest columnist']) {
+        assert.equal(
+          searchPayloads.find((body) => body?.query === query)?.limit,
+          10,
+          "targeted facets must use the same limit=10 recall shape as the live Firecrawl matrix; Atlantic/Chronicle ranked positions 9–10 in production evidence"
+        );
+      }
       assert.equal(searchQueries.includes('"Sven Beckert" guest essay'), false, 'two strong editorial archives must cap lower-value facets');
       assert.equal(searchQueries.includes('"Sven Beckert" longform'), false);
       assert.equal(searchQueries.includes('"Sven Beckert" newspaper'), false);
@@ -1869,9 +1911,11 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         { authorName: "Claire Wu", primaryDomain: "profile-only.example" }
       );
       assert.equal(fallback.usedJev, false);
-      assert.equal(fallback.accepted.length, 1);
-      assert.equal(fallback.accepted[0].title, "Original Cross-Web Essay");
+      assert.equal(fallback.accepted.length, 0);
+      assert.equal(fallback.unevaluated.length, 1);
+      assert.equal(fallback.unevaluated[0].title, "Original Cross-Web Essay");
       assert.equal(fallback.rejectedCount, 1);
+      assert.equal(fallback.incomplete, true);
     } finally {
       globalThis.fetch = originalFetch;
     }
