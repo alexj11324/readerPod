@@ -486,6 +486,20 @@ def test_verified_replacement_feed_withdraws_deprecated_transport():
     assert deprecated.is_active is False
     assert deprecated.is_withdrawn is True
 
+    conversation = CURATED_SOURCES_BY_SLUG["the-conversation"]
+    us_edition = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="The Conversation",
+        site_domain="theconversation.com",
+        feed_url="https://theconversation.com/us/articles.atom",
+        is_active=True,
+    )
+    seed_curated_sources(sources=[conversation])
+    us_edition.refresh_from_db()
+    assert DiscoverySource.objects.get(feed_url="https://theconversation.com/global/articles.atom").is_active is True
+    assert us_edition.is_active is False
+    assert us_edition.is_withdrawn is True
+
 
 def test_live_sync_never_fetches_inactive_or_withdrawn_sources():
     curated = CURATED_SOURCES_BY_SLUG["dan-luu"]
