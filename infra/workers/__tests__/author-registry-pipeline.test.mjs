@@ -2524,6 +2524,84 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     );
   });
 
+  it("does not mark continuation exhausted from historical Firecrawl provenance after transport failure", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "legacy-sparse.example",
+      authorName: "Sparse Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 2,
+        author_id: authorId,
+        domain: "legacy-sparse.example",
+        display_name: "Sparse Writer",
+        normalized_name: "sparse writer",
+        is_personal_site: false,
+        avatar_source_url: "https://legacy-sparse.example/portrait.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://legacy-sparse.example/authors/sparse-writer",
+        bio: "Writer.",
+        same_as: [],
+        articles: Array.from({ length: 6 }, (_, i) => ({
+          title: `Sparse work ${i + 1}`,
+          url: `https://legacy-sparse.example/work-${i + 1}`,
+          source_domain: "legacy-sparse.example",
+          content_kind: "article",
+        })),
+        article_count: 6,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://legacy-sparse.example/authors/sparse-writer"],
+        next_archive_urls: [],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          return new Response("firecrawl transport failure", { status: 500 });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const resp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=6&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-failure-test" }
+      );
+      assert.equal(resp.status, 200);
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(
+        persisted.record?.bibliography_exhausted,
+        false,
+        "historical Firecrawl provenance must not replace current-run completion evidence"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("bottom-scroll continuation searches beyond the initial 20-work page and exhausts only after a duplicate-free deep search", async () => {
     const bucket = createMemoryR2();
     const authorId = await computeDeterministicAuthorId({

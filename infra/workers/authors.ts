@@ -6731,9 +6731,9 @@ export async function handleAuthorArticlesPage(
         : (record.bibliography_discovery_version ?? 0),
     bibliography_exhausted:
       updatedLedgers.nextArchiveUrls.length === 0 &&
-      ((shouldRunContinuationDiscovery && continuationDeepSearchSucceeded && continuationAddedCount === 0) ||
-        (countEditorialBibliographyWorks(mergedArticles) < MIN_SUFFICIENT_ARTICLES &&
-          ((record.enrichment_layer || "").includes("firecrawl") || continuationDeepSearchSucceeded))) &&
+      shouldRunContinuationDiscovery &&
+      continuationDeepSearchSucceeded &&
+      continuationAddedCount === 0 &&
       mergedArticles.some((article) => {
         const kind = normalizeAuthorContentKind(article.content_kind, {
           url: article.url,
