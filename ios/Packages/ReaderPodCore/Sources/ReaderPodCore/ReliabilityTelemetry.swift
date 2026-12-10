@@ -10,6 +10,7 @@ public enum ReliabilityTelemetryEventName: String, CaseIterable, Sendable {
     case readerContentReady = "reader_content_ready"
     case readerLoadFailed = "reader_load_failed"
     case readerOpenCancelled = "reader_open_cancelled"
+    case readerUnexpectedContentReplace = "reader_unexpected_content_replace"
     case feedRefreshCompleted = "feed_refresh_completed"
     case articleImageLoadCompleted = "article_image_load_completed"
     case articleImageLoadFailed = "article_image_load_failed"
@@ -57,6 +58,16 @@ public enum ReliabilityBodyCompleteness: String, CaseIterable, Sendable {
     case placeholder
     case partial
     case empty
+
+    public init(bodyCompleteness: BodyCompleteness) {
+        switch bodyCompleteness {
+        case .full: self = .full
+        case .summaryOnly: self = .summaryOnly
+        case .partial: self = .partial
+        case .empty: self = .empty
+        case .unknown: self = .placeholder
+        }
+    }
 }
 
 public enum ReliabilityCacheHit: String, CaseIterable, Sendable {
@@ -79,11 +90,16 @@ public enum ReliabilityErrorCategory: String, CaseIterable, Sendable {
     case none
     case offline
     case timeout
+    case http401 = "http_401"
+    case http403 = "http_403"
+    case http404 = "http_404"
+    case http429 = "http_429"
     case http4xx = "http_4xx"
     case http5xx = "http_5xx"
     case network
     case parseFailed = "parse_failed"
     case decodeFailed = "decode_failed"
+    case invalidMIME = "invalid_mime"
     case paywall
     case extractionEmpty = "extraction_empty"
     case invalidInput = "invalid_input"
@@ -128,13 +144,49 @@ public enum ReliabilityErrorCategory: String, CaseIterable, Sendable {
     }
 
     public static func fromHTTPStatus(_ statusCode: Int) -> ReliabilityErrorCategory {
-        if (400...499).contains(statusCode) {
-            return .http4xx
+        switch statusCode {
+        case 401: return .http401
+        case 403: return .http403
+        case 404, 410: return .http404
+        case 429: return .http429
+        case 400...499: return .http4xx
+        case 500...599: return .http5xx
+        default: return .unknown
         }
-        if (500...599).contains(statusCode) {
-            return .http5xx
+    }
+
+    public static func fromFeedCategory(_ category: FeedRefreshErrorCategory) -> ReliabilityErrorCategory {
+        switch category {
+        case .offline: return .offline
+        case .timeout: return .timeout
+        case .http401: return .http401
+        case .http403: return .http403
+        case .http404: return .http404
+        case .http429: return .http429
+        case .http5xx: return .http5xx
+        case .httpOther: return .http4xx
+        case .parseFailed, .noFeedFound: return .parseFailed
+        case .decodeFailed: return .decodeFailed
+        case .invalidMIME: return .invalidMIME
+        case .invalidURL, .unsafeURL, .payloadTooLarge: return .invalidInput
+        case .cancelled: return .cancelled
+        case .unknown: return .unknown
         }
-        return .unknown
+    }
+
+    public static func httpStatusBucket(for statusCode: Int?) -> String {
+        guard let statusCode else { return "none" }
+        switch statusCode {
+        case 200...299: return "2xx"
+        case 304: return "304"
+        case 401: return "401"
+        case 403: return "403"
+        case 404, 410: return "404"
+        case 429: return "429"
+        case 400...499: return "4xx"
+        case 500...599: return "5xx"
+        default: return "none"
+        }
     }
 }
 
@@ -276,14 +328,21 @@ public enum ReliabilityPrivacySanitizer {
     public static let allowedPropertyKeys: Set<String> = [
         "schema_version",
         "operation_id",
+        "request_id",
         "source_type",
         "body_completeness",
+        "previous_completeness",
         "ready_stage",
         "cache_hit",
         "result",
         "error_category",
+        "http_status_bucket",
         "network_state",
         "duration_ms",
+        "network_ms",
+        "parse_ms",
+        "layout_ms",
+        "decode_ms",
         "app_version",
         "app_build",
         "os_version",
@@ -291,12 +350,25 @@ public enum ReliabilityPrivacySanitizer {
         "environment",
         "sample_rate",
         "block_count",
+        "previous_block_count",
+        "content_version",
+        "fetch_count",
         "feed_count",
         "failed_count",
         "items_added",
+        "full_entry_count",
+        "summary_only_count",
         "http_status",
         "image_surface",
         "avatar_source",
+        "parser_path",
+        "trigger",
+        "stage",
+        "used_article_referer",
+        "retried_with_referer",
+        "is_retry",
+        "preserved_scroll_anchor",
+        "blocked_downgrade",
         "granularity",
         "sample_count"
     ]
@@ -324,7 +396,13 @@ public enum ReliabilityPrivacySanitizer {
             switch value {
             case .string(let str):
                 let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty && isSafeStringValue(trimmed) {
+                if key == "request_id" {
+                    if let validID = sanitizeRequestID(trimmed) {
+                        clean[key] = .string(validID)
+                    } else {
+                        rejectedValueKeys.append(key)
+                    }
+                } else if !trimmed.isEmpty && isSafeStringValue(trimmed) {
                     clean[key] = .string(trimmed)
                 } else {
                     rejectedValueKeys.append(key)
@@ -347,6 +425,17 @@ public enum ReliabilityPrivacySanitizer {
             droppedKeys: droppedKeys,
             rejectedValueKeys: rejectedValueKeys
         )
+    }
+
+    /// Validates an opaque Edge `X-Request-Id` (`^[A-Za-z0-9_-]{8,64}$`, never JWTs or URLs).
+    public static func sanitizeRequestID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.count >= 8, trimmed.count <= 64,
+              !trimmed.hasPrefix("eyJ"),
+              trimmed.wholeMatch(of: #/^[A-Za-z0-9_-]{8,64}$/#) != nil else {
+            return nil
+        }
+        return trimmed
     }
 
     /// Returns `true` only when `value` contains no URLs, query strings, email addresses,
@@ -397,9 +486,10 @@ public enum ReliabilityPrivacySanitizer {
         return true
     }
 
-    /// Sanitizes an optional MetricKit termination reason into a short, privacy-safe token
-    /// with URLs, emails, paths, and memory addresses stripped.
+    /// Maps an arbitrary MetricKit termination reason or error string strictly into a closed
+    /// privacy-safe enum token — NEVER falls back to emitting raw free-form error substrings.
     public static func sanitizeDiagnosticSummary(_ raw: String?, maxLength: Int = 64) -> String {
+        _ = maxLength
         guard let raw else { return "unknown" }
         let singleLine = raw
             .replacingOccurrences(of: "\r", with: " ")
@@ -422,16 +512,37 @@ public enum ReliabilityPrivacySanitizer {
         if lower.contains("disk") || lower.contains("write") {
             return "disk_write_limit"
         }
-        let redacted = singleLine
-            .replacing(#/https?://\S+/#, with: "[redacted_url]")
-            .replacing(#/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/#, with: "[redacted_email]")
-            .replacing(#/0x[0-9A-Fa-f]{4,}/#, with: "[addr]")
-            .replacing(#/(?:/[A-Za-z0-9._\-]+){2,}/#, with: "[path]")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if redacted.isEmpty || !isSafeStringValue(String(redacted.prefix(maxLength))) {
-            return "redacted_diagnostic"
+        if lower.contains("cancel") {
+            return "cancelled"
         }
-        return String(redacted.prefix(maxLength))
+        if lower.contains("offline") || lower.contains("not connected") || lower.contains("-1009") {
+            return "offline"
+        }
+        if lower.contains("timed out") || lower.contains("timeout") || lower.contains("-1001") {
+            return "timeout"
+        }
+        if lower.contains("401") || lower.contains("unauthorized") {
+            return "http_401"
+        }
+        if lower.contains("403") || lower.contains("forbidden") {
+            return "http_403"
+        }
+        if lower.contains("404") || lower.contains("not found") {
+            return "http_404"
+        }
+        if lower.contains("429") || lower.contains("rate limit") {
+            return "http_429"
+        }
+        if lower.contains("500") || lower.contains("502") || lower.contains("503") || lower.contains("504") {
+            return "http_5xx"
+        }
+        if lower.contains("parse") || lower.contains("xml") {
+            return "parse_failed"
+        }
+        if lower.contains("decode") {
+            return "decode_failed"
+        }
+        return "redacted_diagnostic"
     }
 }
 
@@ -815,6 +926,41 @@ public final class ReliabilityTelemetryEmitter: Sendable {
     }
 
     @discardableResult
+    public func recordReaderUnexpectedContentReplace(
+        operationID: String,
+        sourceType: ReliabilitySourceType,
+        previousCompleteness: BodyCompleteness,
+        newCompleteness: BodyCompleteness,
+        previousBlockCount: Int,
+        newBlockCount: Int,
+        contentVersion: Int,
+        preservedScrollAnchor: Bool,
+        blockedDowngrade: Bool,
+        networkState: ReliabilityNetworkState,
+        requestID: String? = nil
+    ) -> Bool {
+        var props: [String: ReliabilityPropertyValue] = [
+            "source_type": .string(sourceType.rawValue),
+            "previous_completeness": .string(previousCompleteness.rawValue),
+            "body_completeness": .string(newCompleteness.rawValue),
+            "previous_block_count": .int(max(0, previousBlockCount)),
+            "block_count": .int(max(0, newBlockCount)),
+            "content_version": .int(max(1, contentVersion)),
+            "preserved_scroll_anchor": .bool(preservedScrollAnchor),
+            "blocked_downgrade": .bool(blockedDowngrade),
+            "network_state": .string(networkState.rawValue)
+        ]
+        if let safeID = ReliabilityPrivacySanitizer.sanitizeRequestID(requestID) {
+            props["request_id"] = .string(safeID)
+        }
+        return capture(
+            .readerUnexpectedContentReplace,
+            operationID: operationID,
+            properties: props
+        )
+    }
+
+    @discardableResult
     public func recordFeedRefreshCompleted(
         operationID: String,
         sourceType: ReliabilitySourceType = .rss,
@@ -825,22 +971,39 @@ public final class ReliabilityTelemetryEmitter: Sendable {
         failedCount: Int,
         itemsAdded: Int,
         cacheHit: ReliabilityCacheHit = .network,
-        networkState: ReliabilityNetworkState
+        networkState: ReliabilityNetworkState,
+        parserPath: String? = nil,
+        trigger: String? = nil,
+        httpStatusBucket: String? = nil,
+        fullEntryCount: Int? = nil,
+        summaryOnlyCount: Int? = nil,
+        isRetry: Bool? = nil,
+        requestID: String? = nil
     ) -> Bool {
-        capture(
+        var props: [String: ReliabilityPropertyValue] = [
+            "source_type": .string(sourceType.rawValue),
+            "result": .string(result.rawValue),
+            "error_category": .string(errorCategory.rawValue),
+            "duration_ms": .int(max(0, durationMS)),
+            "feed_count": .int(max(0, feedCount)),
+            "failed_count": .int(max(0, failedCount)),
+            "items_added": .int(max(0, itemsAdded)),
+            "cache_hit": .string(cacheHit.rawValue),
+            "network_state": .string(networkState.rawValue)
+        ]
+        if let parserPath { props["parser_path"] = .string(parserPath) }
+        if let trigger { props["trigger"] = .string(trigger) }
+        if let httpStatusBucket { props["http_status_bucket"] = .string(httpStatusBucket) }
+        if let fullEntryCount { props["full_entry_count"] = .int(max(0, fullEntryCount)) }
+        if let summaryOnlyCount { props["summary_only_count"] = .int(max(0, summaryOnlyCount)) }
+        if let isRetry { props["is_retry"] = .bool(isRetry) }
+        if let safeID = ReliabilityPrivacySanitizer.sanitizeRequestID(requestID) {
+            props["request_id"] = .string(safeID)
+        }
+        return capture(
             .feedRefreshCompleted,
             operationID: operationID,
-            properties: [
-                "source_type": .string(sourceType.rawValue),
-                "result": .string(result.rawValue),
-                "error_category": .string(errorCategory.rawValue),
-                "duration_ms": .int(max(0, durationMS)),
-                "feed_count": .int(max(0, feedCount)),
-                "failed_count": .int(max(0, failedCount)),
-                "items_added": .int(max(0, itemsAdded)),
-                "cache_hit": .string(cacheHit.rawValue),
-                "network_state": .string(networkState.rawValue)
-            ]
+            properties: props
         )
     }
 
@@ -855,9 +1018,13 @@ public final class ReliabilityTelemetryEmitter: Sendable {
         cacheHit: ReliabilityCacheHit,
         errorCategory: ReliabilityErrorCategory = .none,
         durationMS: Int,
-        networkState: ReliabilityNetworkState
+        networkState: ReliabilityNetworkState,
+        httpStatusBucket: String? = nil,
+        usedArticleReferer: Bool? = nil,
+        retriedWithReferer: Bool? = nil,
+        isRetry: Bool? = nil
     ) -> Bool {
-        let baseProps: [String: ReliabilityPropertyValue] = [
+        var baseProps: [String: ReliabilityPropertyValue] = [
             "image_surface": .string(surface.rawValue),
             "result": .string(result.rawValue),
             "cache_hit": .string(cacheHit.rawValue),
@@ -865,6 +1032,10 @@ public final class ReliabilityTelemetryEmitter: Sendable {
             "duration_ms": .int(max(0, durationMS)),
             "network_state": .string(networkState.rawValue)
         ]
+        if let httpStatusBucket { baseProps["http_status_bucket"] = .string(httpStatusBucket) }
+        if let usedArticleReferer { baseProps["used_article_referer"] = .bool(usedArticleReferer) }
+        if let retriedWithReferer { baseProps["retried_with_referer"] = .bool(retriedWithReferer) }
+        if let isRetry { baseProps["is_retry"] = .bool(isRetry) }
         let completedEmitted = capture(
             .articleImageLoadCompleted,
             operationID: operationID,

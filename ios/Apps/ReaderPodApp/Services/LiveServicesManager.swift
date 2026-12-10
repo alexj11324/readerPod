@@ -12,9 +12,7 @@ import UIKit
 
 private struct PostHogReliabilityTelemetrySink: ReliabilityTelemetrySink {
     func capture(event: String, properties: [String: ReliabilityPropertyValue]) {
-        Task { @MainActor in
-            LiveServicesManager.captureReliabilityEvent(event, properties: properties)
-        }
+        LiveServicesManager.enqueuePostHogCapture(event: event, properties: properties)
     }
 }
 
@@ -28,6 +26,17 @@ public enum LiveServicesManager {
     private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
     private static let accountEmailDefaultsKey = "readerpod.account.email"
     private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
+
+    /// Thread-safe gate + serial `.default`-QoS queue so `PostHogSDK.shared.capture` NEVER runs
+    /// synchronously on `@MainActor` (User-interactive QoS) and cannot trigger QoS priority inversions
+    /// against PostHog's internal `.default`-QoS storage/flush queues.
+    private nonisolated static let postHogCaptureGate = OSAllocatedUnfairLock<(configured: Bool, enabled: Bool)>(
+        initialState: (false, true)
+    )
+    private nonisolated static let postHogDispatchQueue = DispatchQueue(
+        label: "app.readerpod.telemetry.posthog",
+        qos: .default
+    )
 
     /// Privacy-safe, bounded, monotonic-clock reliability telemetry emitter reusing the existing PostHog SDK.
     /// High-frequency image events use a lower 25% deterministic sample rate and isolated 40/min bucket
@@ -46,17 +55,20 @@ public enum LiveServicesManager {
         )
     )
 
-    static func captureReliabilityEvent(
-        _ event: String,
+    nonisolated static func enqueuePostHogCapture(
+        event: String,
         properties: [String: ReliabilityPropertyValue]
     ) {
-        guard isPostHogConfigured, isTelemetryEnabled else { return }
-        var bridged: [String: Any] = [:]
-        bridged.reserveCapacity(properties.count)
-        for (key, value) in properties {
-            bridged[key] = value.rawFoundationValue
+        let allowed = postHogCaptureGate.withLock { $0.configured && $0.enabled }
+        guard allowed else { return }
+        postHogDispatchQueue.async {
+            var bridged: [String: Any] = [:]
+            bridged.reserveCapacity(properties.count)
+            for (key, value) in properties {
+                bridged[key] = value.rawFoundationValue
+            }
+            PostHogSDK.shared.capture(event, properties: bridged)
         }
-        PostHogSDK.shared.capture(event, properties: bridged)
     }
 
     public enum ProPurchaseError: LocalizedError {
@@ -144,11 +156,14 @@ public enum LiveServicesManager {
     public static func setTelemetryEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(!enabled, forKey: telemetryOptOutDefaultsKey)
         reliabilityTelemetry.setEnabled(enabled)
+        postHogCaptureGate.withLock { $0.enabled = enabled }
         guard isPostHogConfigured else { return }
-        if enabled {
-            PostHogSDK.shared.optIn()
-        } else {
-            PostHogSDK.shared.optOut()
+        postHogDispatchQueue.async {
+            if enabled {
+                PostHogSDK.shared.optIn()
+            } else {
+                PostHogSDK.shared.optOut()
+            }
         }
     }
 
@@ -196,6 +211,7 @@ public enum LiveServicesManager {
         let telemetryEnabled = isTelemetryEnabled
         reliabilityTelemetry.updateContext(buildTelemetryContext())
         reliabilityTelemetry.setEnabled(telemetryEnabled)
+        postHogCaptureGate.withLock { $0.enabled = telemetryEnabled }
 
         if let clerkKey = Bundle.main.object(forInfoDictionaryKey: "CLERK_PUBLISHABLE_KEY") as? String,
            !clerkKey.isEmpty
@@ -217,6 +233,9 @@ public enum LiveServicesManager {
                 .flatMap { $0.isEmpty ? nil : $0 } ?? "https://us.i.posthog.com"
             let config = PostHogConfig(projectToken: phToken, host: phHost)
             config.errorTrackingConfig.autoCapture = true
+            // Explicit controlled-enum telemetry only (Issue #30): disable swizzled UIViewController
+            // screen autocapture to prevent raw hosting controller names and MainActor PostHog lock waits.
+            config.captureScreenViews = false
             // Session replay stays disabled by default for private reading, newsletters, and Folio (Issue #30).
             #if os(iOS)
             config.sessionReplay = false
@@ -224,6 +243,7 @@ public enum LiveServicesManager {
             config.optOut = !telemetryEnabled
             PostHogSDK.shared.setup(config)
             isPostHogConfigured = true
+            postHogCaptureGate.withLock { $0.configured = true }
         }
     }
 
@@ -256,13 +276,49 @@ public enum LiveServicesManager {
     /// Triggers an asynchronous PostHog feature flag refresh when PostHog is configured.
     public static func reloadFeatureFlags() {
         guard isPostHogConfigured else { return }
-        PostHogSDK.shared.reloadFeatureFlags()
+        postHogDispatchQueue.async {
+            PostHogSDK.shared.reloadFeatureFlags()
+        }
     }
 
-    /// Captures structured critical-path telemetry (extraction, transcript waterfall, translation, Folio, audio) into PostHog.
+    private static let forbiddenLegacyTelemetryKeys: Set<String> = [
+        "url", "raw_url", "canonical_url", "feed_url", "image_url", "avatar_url",
+        "title", "article_title", "body", "content", "markdown", "html",
+        "summary", "excerpt", "quote", "quoted_text", "selection",
+        "note", "note_body", "prompt", "folio_prompt",
+        "email", "sender", "sender_email", "author", "author_name",
+        "token", "authorization", "cookie", "api_key", "password",
+        "error", "error_message", "raw_error", "stack", "stack_trace",
+        "path", "file_path", "query_string"
+    ]
+
+    /// Captures structured privacy-sanitized telemetry into PostHog off MainActor.
+    /// Rejects forbidden keys and raw URLs/emails/tokens/stack traces even on legacy call sites.
     public static func track(_ event: String, properties: [String: Any] = [:]) {
         guard isPostHogConfigured, isTelemetryEnabled else { return }
-        PostHogSDK.shared.capture(event, properties: properties)
+        var sanitized: [String: ReliabilityPropertyValue] = [:]
+        sanitized.reserveCapacity(properties.count)
+        for (key, value) in properties {
+            let lowerKey = key.lowercased()
+            if forbiddenLegacyTelemetryKeys.contains(lowerKey) {
+                continue
+            }
+            if let str = value as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if lowerKey == "reason" || lowerKey == "termination_reason" {
+                    sanitized[key] = .string(ReliabilityPrivacySanitizer.sanitizeDiagnosticSummary(trimmed))
+                } else if ReliabilityPrivacySanitizer.isSafeStringValue(trimmed) {
+                    sanitized[key] = .string(trimmed)
+                }
+            } else if let num = value as? Int {
+                sanitized[key] = .int(num)
+            } else if let dbl = value as? Double, dbl.isFinite {
+                sanitized[key] = .double(dbl)
+            } else if let flag = value as? Bool {
+                sanitized[key] = .bool(flag)
+            }
+        }
+        enqueuePostHogCapture(event: event, properties: sanitized)
     }
 
     /// Captures privacy-sanitized author feed/profile resolution failures into PostHog without leaking raw error text or PII.

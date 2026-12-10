@@ -120,6 +120,29 @@ struct DatabaseMigrationAndStressTests {
         #expect(migratedItem.progressRatio == 0.45)
         #expect(migratedItem.detectedLanguage == "en")
         #expect(migratedItem.importStatus == "ready")
+        #expect(!migratedItem.bodyCompleteness.isEmpty)
+        var summaryRecord = LocalLibraryRecord(
+            id: "rss-sspai-120244",
+            articleID: "art-rss-sspai-120244",
+            sourceType: "web",
+            canonicalURL: "https://sspai.com/post/120244",
+            sourceDomain: "sspai.com",
+            title: "Apple at Work",
+            savedVia: "rss",
+            importStatus: "queued",
+            wordCount: 35,
+            bodyCompleteness: BodyCompleteness.summaryOnly.rawValue
+        )
+        try upgraded.upsert(summaryRecord)
+        let fetchedSummary = try #require(try upgraded.fetchItem(id: "rss-sspai-120244"))
+        #expect(fetchedSummary.bodyCompleteness == BodyCompleteness.summaryOnly.rawValue)
+        summaryRecord.bodyCompleteness = BodyCompleteness.full.rawValue
+        summaryRecord.importStatus = "ready"
+        summaryRecord.contentVersion = 2
+        try upgraded.upsert(summaryRecord)
+        let fetchedFull = try #require(try upgraded.fetchItem(id: "rss-sspai-120244"))
+        #expect(fetchedFull.bodyCompleteness == BodyCompleteness.full.rawValue)
+        #expect(fetchedFull.contentVersion == 2)
 
         // 4. Verify legacy pending import row survived with v4 flags defaulted cleanly.
         let pending = try upgraded.fetchPendingImports()
