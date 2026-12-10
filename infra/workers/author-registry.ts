@@ -306,7 +306,7 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
     // Normalize twitter.com -> x.com so identical handles unify cleanly
     const canonicalHost = host === "twitter.com" ? "x.com" : host;
     const path = parsed.pathname.replace(/\/+$/, "").toLowerCase();
-    const trackingParams = new Set(["fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "source", "spm"]);
+    const trackingParams = new Set(["fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "source", "spm", "lang", "locale", "hl"]);
     const semanticParams = new URLSearchParams();
     Array.from(parsed.searchParams.keys()).sort().forEach((key) => {
       const lower = key.toLowerCase();
@@ -872,9 +872,17 @@ function filterCanonicalSameAsUrls(
   for (const raw of sameAs) {
     const canon = canonicalizeIdentityUrl(raw);
     if (!canon) continue;
-    // Never treat a multi-author publisher's bare homepage as an individual writer's canonical same_as
-    if (!isPersonalSite && canon === `https://${cleanDomain}`) {
-      continue;
+    // Never treat a multi-author publisher's bare homepage as an individual writer's canonical same_as.
+    // Locale/share query parameters do not turn that homepage into person-specific evidence.
+    if (!isPersonalSite) {
+      try {
+        const parsed = new URL(canon);
+        if (parsed.hostname === cleanDomain && !parsed.pathname.replace(/\/+$/, "")) {
+          continue;
+        }
+      } catch {
+        // canonicalizeIdentityUrl has already validated the URL shape.
+      }
     }
     out.add(canon);
   }

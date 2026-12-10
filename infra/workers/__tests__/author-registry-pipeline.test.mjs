@@ -28,6 +28,7 @@ import {
   authorRegistryByIdKey,
   authorRegistryPersonalSiteKey,
   canonicalizeArticleUrlForDedup,
+  canonicalizeIdentityUrl,
   computeDeterministicAuthorId,
   deduplicateAndMergeArticles,
   detectImageMagicBytes,
@@ -3298,6 +3299,48 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         domain: "wikidata.org",
         bio: null,
         sameAs: ["https://x.com/SvenBeckertAlt", "https://svenbeckert.com"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("strips locale query noise while preserving identity-bearing query parameters", async () => {
+    assert.equal(canonicalizeIdentityUrl("https://x.com/jane_smith?lang=en"), "https://x.com/jane_smith");
+    assert.equal(
+      canonicalizeIdentityUrl("https://profiles.example/author?id=123&utm_source=share"),
+      "https://profiles.example/author?id=123"
+    );
+
+    const withHomepageQuery = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://publisher.example/?lang=en"],
+    });
+    const withoutHomepageEvidence = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [],
+    });
+    assert.equal(withHomepageQuery, withoutHomepageEvidence);
+  });
+
+  it("matches X identity links regardless of locale query parameters", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jane Smith",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://x.com/jane_smith?lang=en"],
+      },
+      {
+        displayName: "Jane Smith",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://x.com/jane_smith"],
       },
       {}
     );
