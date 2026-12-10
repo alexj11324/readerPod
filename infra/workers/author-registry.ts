@@ -367,7 +367,7 @@ function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
           ? "i"
           : first.toLowerCase();
       const matchTitle = first && foldedFirst !== first ? `${foldedFirst}${title.slice(1)}` : title;
-      return `${parsed.origin}/wiki/${matchTitle}${parsed.search}`;
+      return `${parsed.origin}/wiki/${encodeURIComponent(matchTitle)}${parsed.search}`;
     }
     return canonical;
   } catch {
@@ -1065,6 +1065,22 @@ function filterDeterministicIdentitySeedUrls(
   });
 }
 
+
+function identitySeedPriority(matchKey: string): number {
+  try {
+    const parsed = new URL(matchKey);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const path = parsed.pathname.replace(/\/+$/, "");
+    if (host === "wikidata.org" && /^\/wiki\/Q[1-9]\d*$/i.test(path)) return 0;
+    if (host.endsWith(".wikipedia.org") && path.startsWith("/wiki/")) return 1;
+    if ((host === "x.com" || host === "twitter.com") && /^\/[A-Za-z0-9_]{1,15}$/.test(path)) return 2;
+    if (!path || path === "/") return 3;
+    return 4;
+  } catch {
+    return 4;
+  }
+}
+
 /**
  * Computes a deterministic RFC-4122 UUID v5-style `author_id`.
  *
@@ -1096,7 +1112,10 @@ export async function computeDeterministicAuthorId(
 
   let seed: string;
   if (identitySeedUrls.length > 0) {
-    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${identitySeedUrls[0]}`;
+    const stableSeedUrl = identitySeedUrls
+      .map((url) => ({ url, priority: identitySeedPriority(url) }))
+      .sort((a, b) => a.priority - b.priority || a.url.localeCompare(b.url))[0].url;
+    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${stableSeedUrl}`;
   } else if (slugName) {
     seed = `${UUID_V5_NAMESPACE_PREFIX}writer:${cleanDomain}::${slugName}`;
   } else if (cleanHandle) {
