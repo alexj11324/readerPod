@@ -82,6 +82,24 @@ def _strip_html(raw: str) -> str:
     return _WHITESPACE_RE.sub(" ", without_tags).strip()
 
 
+def _expand_compound_byline_name(name: str) -> list[str]:
+    """Split publisher compound bylines without treating organizations as people."""
+    clean = " ".join((name or "").split()).strip()
+    if not clean or "," not in clean:
+        return [clean] if clean else []
+    parts = [part.strip() for part in re.split(r"\s*,\s*", clean) if part.strip()]
+    if len(parts) < 2:
+        return [clean]
+    organization_markers = ("staff", "editorial", "newsroom", "magazine", "press", "associated")
+    plausible_people = all(
+        2 <= len(part.replace(".", "").split()) <= 5
+        and any(ch.isalpha() for ch in part)
+        and not any(marker in part.casefold() for marker in organization_markers)
+        for part in parts
+    )
+    return parts if plausible_people else [clean]
+
+
 def _normalize_entry_authors(entry: Any, fallback_author: str = "") -> list[dict[str, str]]:
     raw_names: list[str] = []
     entry_authors = entry.get("authors")
@@ -99,9 +117,15 @@ def _normalize_entry_authors(entry: Any, fallback_author: str = "") -> list[dict
     if not raw_names and fallback_author.strip():
         raw_names.append(fallback_author.strip())
 
+    expanded_names: list[str] = []
+    for raw_name in raw_names:
+        for expanded in _expand_compound_byline_name(raw_name):
+            if expanded and expanded not in expanded_names:
+                expanded_names.append(expanded)
+
     result: list[dict[str, str]] = []
     seen_slugs: set[str] = set()
-    for name in raw_names:
+    for name in expanded_names:
         slug = _slugify(name)
         if slug not in seen_slugs:
             seen_slugs.add(slug)
@@ -334,9 +358,11 @@ def ingest_curated_feed(
     fetcher = http_get or default_fetch_feed
     safe_timeout = min(max(float(timeout), 0.5), MAX_FEED_TIMEOUT_SECONDS)
 
-    # 1. Source-level Paywall Allowlist / Blocklist check (ADR 0004)
+    # 1. Explicit admin blocklists suppress even public feed metadata. Known-paywalled
+    # sources are still ingestible as Zone A metadata/preview rows: reading the publisher's
+    # public RSS feed is not article-body extraction or paywall bypassing.
     source_policy = evaluate_extraction_policy(curated.domain)
-    if not source_policy.should_scrape:
+    if source_policy.decision == "blocklisted":
         stats.feeds_skipped_policy += 1
         return []
 
@@ -376,9 +402,10 @@ def ingest_curated_feed(
             continue
         seen_hashes_in_feed.add(url_hash)
 
-        # Entry-level Paywall Allowlist / Blocklist enforcement
+        # Entry-level explicit blocklist enforcement. Paywall-handoff publishers remain
+        # catalogable as metadata/preview evidence; only full-text extraction is handed off.
         entry_policy = evaluate_extraction_policy(canonical_url)
-        if not entry_policy.should_scrape:
+        if entry_policy.decision == "blocklisted":
             stats.items_skipped_policy += 1
             continue
 
@@ -391,6 +418,11 @@ def ingest_curated_feed(
         authors = _normalize_entry_authors(entry, fallback_author=curated.author_name)
         published_at = _extract_entry_published_at(entry)
         cover_image_url = _extract_entry_cover_image(entry)
+        article_access_state = (
+            CanonicalArticle.AccessState.PAYWALL_PREVIEW
+            if entry_policy.decision == "paywall_handoff"
+            else CanonicalArticle.AccessState.PUBLIC_FULL
+        )
 
         with transaction.atomic():
             article, _ = CanonicalArticle.objects.get_or_create(
@@ -404,11 +436,15 @@ def ingest_curated_feed(
                     "authors": [a["name"] for a in authors],
                     "published_at": published_at,
                     "detected_language": curated.language or "en",
-                    "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
+                    "access_state": article_access_state,
                     "word_count": estimated_words,
                 },
             )
-            if article.access_state != CanonicalArticle.AccessState.PUBLIC_FULL:
+            if article.access_state not in {
+                CanonicalArticle.AccessState.PUBLIC_FULL,
+                CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+                CanonicalArticle.AccessState.METADATA_ONLY,
+            }:
                 stats.items_skipped_policy += 1
                 continue
 

@@ -16,6 +16,7 @@ from apps.discovery.catalog_seed import (
 )
 from apps.discovery.management.commands.sync_discovery_supply import (
     MAX_FEED_TIMEOUT_SECONDS,
+    _normalize_entry_authors,
     seed_curated_sources,
     sync_discovery_supply,
 )
@@ -101,6 +102,23 @@ SAMPLE_SIMON_ATOM = """<?xml version="1.0" encoding="utf-8"?>
     <summary type="html">&lt;p&gt;Practical notes on fast, offline-capable LLM workflows.&lt;/p&gt;</summary>
   </entry>
 </feed>
+"""
+
+
+SAMPLE_STRATECHERY_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Stratechery</title>
+    <link>https://stratechery.com</link>
+    <item>
+      <title>Platforms and AI Distribution</title>
+      <link>https://stratechery.com/2026/platforms-ai-distribution/</link>
+      <author>Ben Thompson</author>
+      <pubDate>Thu, 04 Dec 2026 09:00:00 GMT</pubDate>
+      <description>Public feed excerpt for a paywalled analysis article.</description>
+    </item>
+  </channel>
+</rss>
 """
 
 SAMPLE_NYTIMES_RSS = """<?xml version="1.0" encoding="UTF-8"?>
@@ -313,13 +331,14 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
     selected_sources = [
         CURATED_SOURCES_BY_SLUG["aeon"],
         CURATED_SOURCES_BY_SLUG["simon-willison"],
-        CURATED_SOURCES_BY_SLUG["stratechery"],  # handoff_paywall -> must skip
+        CURATED_SOURCES_BY_SLUG["stratechery"],  # handoff_paywall -> metadata/preview catalog row
         CURATED_SOURCES_BY_SLUG["the-new-york-times"],  # allowlisted_paywall -> allowed
     ]
     feed_map = {
         CURATED_SOURCES_BY_SLUG["aeon"].feed_url: SAMPLE_AEON_RSS,
         CURATED_SOURCES_BY_SLUG["simon-willison"].feed_url: SAMPLE_SIMON_ATOM,
         CURATED_SOURCES_BY_SLUG["the-new-york-times"].feed_url: SAMPLE_NYTIMES_RSS,
+        CURATED_SOURCES_BY_SLUG["stratechery"].feed_url: SAMPLE_STRATECHERY_RSS,
     }
     recorded_calls: list[tuple[str, float]] = []
 
@@ -337,26 +356,32 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
         http_get=fake_fetch,
     )
 
-    # Stratechery must never be fetched (handoff_paywall)
+    # Paywall-handoff feeds are fetched only for public RSS metadata/preview rows; no article body
+    # extraction or managed scraping provider is invoked here.
     fetched_urls = [url for url, _ in recorded_calls]
-    assert CURATED_SOURCES_BY_SLUG["stratechery"].feed_url not in fetched_urls
-    assert len(recorded_calls) == 3
+    assert CURATED_SOURCES_BY_SLUG["stratechery"].feed_url in fetched_urls
+    assert len(recorded_calls) == 4
     assert all(timeout <= MAX_FEED_TIMEOUT_SECONDS for _, timeout in recorded_calls)
 
     assert summary.sources_seeded == 4
-    assert summary.feeds_fetched == 3
-    assert summary.feeds_skipped_policy == 1
+    assert summary.feeds_fetched == 4
+    assert summary.feeds_skipped_policy == 0
     assert summary.feeds_failed == 0
-    # 1 from Aeon (1 dup deduped, 1 WSJ link skipped by policy) + 1 from Simon + 1 from NYT
-    assert summary.items_ingested == 3
-    assert summary.items_created == 3
+    # 2 from Aeon (1 duplicate deduped; the WSJ outbound item is a paywall preview) +
+    # 1 Simon + 1 NYT + 1 Stratechery preview.
+    assert summary.items_ingested == 5
+    assert summary.items_created == 5
     assert summary.items_deduplicated == 1
-    assert summary.items_skipped_policy == 1
-    assert CatalogItem.objects.count() == 3
+    assert summary.items_skipped_policy == 0
+    assert CatalogItem.objects.count() == 5
     assert CanonicalArticle.objects.filter(
         visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
         access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
     ).count() == 3
+    assert CanonicalArticle.objects.filter(
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+    ).count() == 2
 
     aeon_item = CatalogItem.objects.get(source_domain="aeon.co")
     assert aeon_item.title == "How Deep Reading Shapes Attention"
@@ -380,8 +405,8 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
         http_get=fake_fetch,
     )
     assert second_summary.items_created == 0
-    assert second_summary.items_updated == 3
-    assert CatalogItem.objects.count() == 3
+    assert second_summary.items_updated == 5
+    assert CatalogItem.objects.count() == 5
 
 
 def test_feed_fetch_failure_is_isolated_and_increments_failures():
@@ -424,8 +449,8 @@ def test_management_command_live_mode_with_mocked_fetcher():
         call_command("sync_discovery_supply", "--limit", "1", stdout=out)
 
     assert mock_fetch.call_count == 1
-    assert CatalogItem.objects.count() == 1
-    assert "items_ingested=1" in out.getvalue()
+    assert CatalogItem.objects.count() == 2
+    assert "items_ingested=2" in out.getvalue()
 
 
 def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
@@ -440,4 +465,17 @@ def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
     seed_curated_sources(sources=[curated])
     source.refresh_from_db()
     assert source.is_active is False
+
+
+def test_compound_feed_bylines_are_preserved_as_multiple_authors():
+    entry = {"author": "Brian Barrett, Zoë Schiffer, Manisha Krishnan"}
+
+    assert _normalize_entry_authors(entry) == [
+        {"name": "Brian Barrett", "slug": "brian-barrett"},
+        {"name": "Zoë Schiffer", "slug": "zo-schiffer"},
+        {"name": "Manisha Krishnan", "slug": "manisha-krishnan"},
+    ]
+    assert _normalize_entry_authors({"author": "WSJ Staff"}) == [
+        {"name": "WSJ Staff", "slug": "wsj-staff"}
+    ]
 
