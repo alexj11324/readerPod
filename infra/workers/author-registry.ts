@@ -53,7 +53,8 @@ const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
 ]);
 
 export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 2 as const;
-export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 1 as const;
+// v2 revalidates registries that may have been healed by the fail-open v1 attribution pass.
+export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 2 as const;
 
 export type AuthorContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
@@ -101,6 +102,10 @@ export interface RegistryAuthorArticle {
    * reposts, and event notices must be purged instead of being treated as bibliography.
    */
   x_article_verified?: boolean;
+  /** Precision-strategy version at which this work's attribution was positively verified. */
+  author_attribution_precision_version?: number;
+  /** Precision-strategy version whose evidence pass last failed to fetch this work's page. */
+  author_attribution_evidence_attempted_version?: number;
 }
 
 export interface AuthorRegistryRecord {
@@ -503,6 +508,12 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     }),
     audio_url: cleanAudioUrl,
     ...(article.x_article_verified === true ? { x_article_verified: true } : {}),
+    ...(typeof article.author_attribution_precision_version === "number"
+      ? { author_attribution_precision_version: article.author_attribution_precision_version }
+      : {}),
+    ...(typeof article.author_attribution_evidence_attempted_version === "number"
+      ? { author_attribution_evidence_attempted_version: article.author_attribution_evidence_attempted_version }
+      : {}),
   };
 }
 
@@ -763,6 +774,13 @@ export async function deduplicateAndMergeArticles(
         audio_url: mergedAudioUrl,
         content_kind: mergedKind,
         x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
+        author_attribution_precision_version:
+          Math.max(prev.author_attribution_precision_version ?? 0, norm.author_attribution_precision_version ?? 0) || undefined,
+        author_attribution_evidence_attempted_version:
+          Math.max(
+            prev.author_attribution_evidence_attempted_version ?? 0,
+            norm.author_attribution_evidence_attempted_version ?? 0
+          ) || undefined,
       };
       continue;
     }

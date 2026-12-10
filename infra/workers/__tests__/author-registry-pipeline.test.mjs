@@ -903,7 +903,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: idOliver,
         domain: "multi-outlet.example",
         display_name: "Oliver Bullough",
@@ -934,7 +934,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: idHannah,
         domain: "multi-outlet.example",
         display_name: "Hannah Wohl",
@@ -1014,7 +1014,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: freshId,
         domain: "writer-cache.example",
         display_name: "Ada Lovelace",
@@ -1049,7 +1049,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: staleId,
         domain: "writer-cache.example",
         display_name: "Grace Hopper",
@@ -1145,7 +1145,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const nowIso = new Date().toISOString();
     const baseRecord = {
       schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
       author_id: authorId,
       domain: "partial-outlet.example",
       display_name: "Sparse Writer",
@@ -1275,6 +1275,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       article_count: 20,
       bibliography_exhausted: true,
       bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+      bibliography_precision_version: 1,
       source: "firecrawl_scrape",
       enrichment_layer: "firecrawl",
       enrichment_status: "completed",
@@ -1289,13 +1290,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const firstResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
-    assert.equal(queue.sent.length, 1, "missing precision version must force one attribution-heal revalidation even at count=20");
+    assert.equal(queue.sent.length, 1, "legacy v1 precision version must force one attribution-heal revalidation even at count=20");
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, true);
 
     await saveAuthorRegistryRecord(
       { CONTENT_BUCKET: bucket },
-      { ...record, bibliography_precision_version: 1 }
+      { ...record, bibliography_precision_version: 2 }
     );
     const secondResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
@@ -1317,7 +1318,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "aeon.example",
         display_name: "Sparse Essayist",
@@ -1414,7 +1415,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "aeon.example",
         display_name: "Sparse Essayist",
@@ -1525,7 +1526,19 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             },
           },
         ],
-        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-test-deep-check" },
+        {
+          CONTENT_BUCKET: bucket,
+          FIRECRAWL_API_KEY: "fc-test-deep-check",
+          AI: {
+            async run(model, inputs) {
+              const answers = {};
+              for (const questionKey of Object.keys(inputs.questions || {})) {
+                answers[questionKey] = { type: "noul", noul: 0.95 };
+              }
+              return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+            },
+          },
+        },
         createWaitUntilCtx()
       );
       assert.equal(result.succeeded, 1);
@@ -1604,7 +1617,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         { CONTENT_BUCKET: bucket },
         {
           schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
           author_id: failedAuthorId,
           domain: "aeon.example",
           display_name: "Missing Essayist",
@@ -1730,20 +1743,6 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             source_domain: "pbs.org",
             content_kind: "article",
           },
-          ...negativePbs.map((url, index) => ({
-            title: [
-              "Explore More from My Station",
-              "Senate turns down resolution to reject Trump's nuclear deal with Saudi Arabia",
-              "Shamed for slow election results, California sped up vote counting this year. Here's how",
-              "Syria faces multiple crises and slow progress two years after Assad's regime ended",
-              "Lawsuit says ChatGPT helped Canada school shooter avoid detection as she plotted killings",
-              "NYPD and National Guard increase subway presence after fatal attack on Chinese chef",
-            ][index],
-            url,
-            published_at: nowIso,
-            source_domain: "pbs.org",
-            content_kind: "article",
-          })),
           {
             title: "Empire of Cotton",
             url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
@@ -1766,26 +1765,40 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             content_kind: "article",
           },
           {
-            title: "Empire of Cotton",
+            title: "Empire of cotton : a global history : Beckert, Sven : Free Download ...",
             url: "https://archive.org/details/empireofcottongl0000beck",
             published_at: null,
             source_domain: "archive.org",
             content_kind: "article",
           },
           {
-            title: "More Info",
+            title: "More Info | Mysite - Sven Beckert",
             url: "https://www.svenbeckert.com/more-info",
             published_at: null,
             source_domain: "svenbeckert.com",
             content_kind: "article",
           },
           {
-            title: "Book Talk: Capitalism. A Global History",
+            title: "Book Talk: Capitalism: A Global History",
             url: "https://www.hist.uzh.ch/en/aktuelles/news/Book_talk_Capitalism_A_Global_History.html",
             published_at: null,
             source_domain: "hist.uzh.ch",
             content_kind: "article",
           },
+          ...negativePbs.map((url, index) => ({
+            title: [
+              "Explore More from My Station",
+              "Senate turns down resolution to reject Trump's nuclear deal with Saudi Arabia",
+              "Shamed for slow election results, California sped up vote counting this year. Here's how",
+              "Syria faces multiple crises and slow progress two years after Assad's regime ended",
+              "Lawsuit says ChatGPT helped Canada school shooter avoid detection as she plotted killings",
+              "NYPD and National Guard increase subway presence after fatal attack on Chinese chef",
+            ][index],
+            url,
+            published_at: nowIso,
+            source_domain: "pbs.org",
+            content_kind: "article",
+          })),
         ],
         article_count: 32,
         bibliography_exhausted: true,
@@ -1917,7 +1930,323 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       ]) {
         assert.equal(urls.has(forbidden), false, `metadata/event notice must be healed out of the registry: ${forbidden}`);
       }
-      assert.equal(persisted.record?.bibliography_precision_version, 1);
+      assert.equal(persisted.record?.bibliography_precision_version, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("preserves unevaluated legacy rows when a Jev batch fails or the evidence budget is exceeded", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = new Date().toISOString();
+    const authorId = "sven-partial-jev-heal-test";
+    const legacyArticles = Array.from({ length: 31 }, (_, index) => {
+      const n = index + 1;
+      const isTrue = [1, 10, 11, 20, 21, 30, 31].includes(n);
+      return {
+        title: `Capitalism archive item ${n}`,
+        url: `https://archive.example/sven/${isTrue ? "true" : "false"}-${n}`,
+        published_at: nowIso,
+        source_domain: "archive.example",
+        content_kind: "article",
+      };
+    });
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 0,
+        author_id: authorId,
+        domain: "aeon.example",
+        display_name: "Sven Beckert",
+        normalized_name: "sven beckert",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.aeon.example/sven.jpg",
+        avatar_r2_key: `authors/avatars/${"e".repeat(64)}.jpg`,
+        avatar_source: "rsshub_feed",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://aeon.example/users/sven-beckert",
+        rsshub_route: null,
+        bio: "Harvard historian and author of Empire of Cotton.",
+        same_as: [],
+        articles: legacyArticles,
+        article_count: legacyArticles.length,
+        bibliography_exhausted: true,
+        bibliography_discovery_version: 2,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let jevCallCount = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.includes("itunes.apple.com/search")) {
+          return Response.json({ resultCount: 0, results: [] });
+        }
+        if (url.includes("/false-")) {
+          return new Response("<html><head><title>Unrelated archive item</title></head><body>No author byline here.</body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const secondPassCandidateUrls = [];
+      const env = {
+        CONTENT_BUCKET: bucket,
+        AI: {
+          async run(model, inputs) {
+            jevCallCount += 1;
+            if (jevCallCount === 2) {
+              throw new Error("simulated TypeSafe batch outage");
+            }
+            if (jevCallCount >= 4) {
+              for (const candidate of Object.values(inputs.state?.candidates || {})) {
+                secondPassCandidateUrls.push(candidate.url);
+              }
+            }
+            const answers = {};
+            for (const questionKey of Object.keys(inputs.questions || {})) {
+              const candidateKey = questionKey.replace("_authored_or_featured", "");
+              const candidate = inputs.state.candidates[candidateKey];
+              const isTrue = String(candidate?.url || "").includes("/true-");
+              answers[questionKey] = { type: "noul", noul: isTrue ? 0.95 : 0.05 };
+            }
+            return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+          },
+        },
+      };
+      const result = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-partial-jev-heal",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId,
+              domain: "aeon.example",
+              authorName: "Sven Beckert",
+              trigger: "incomplete_revalidate",
+              forceRefresh: true,
+              idempotencyKey: "test-partial-jev-heal",
+              enqueuedAt: nowIso,
+            },
+            ack() {},
+            retry() {
+              assert.fail("partial Jev failure must fail closed without retrying the whole queue item");
+            },
+          },
+        ],
+        env,
+        createWaitUntilCtx()
+      );
+      assert.equal(result.succeeded, 1);
+      assert.equal(jevCallCount, 3, "thirty evidence-budgeted rows must be evaluated in three batches");
+
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      const urls = new Set((persisted.record?.articles || []).map((article) => article.url));
+      for (const n of [1, 10, 21, 30]) {
+        assert.ok(urls.has(`https://archive.example/sven/true-${n}`), `successful-batch true row ${n} must be preserved`);
+      }
+      for (const n of [11, 20, 31]) {
+        assert.ok(urls.has(`https://archive.example/sven/true-${n}`), `unevaluated true row ${n} must not be deleted`);
+      }
+      for (const n of [12, 19]) {
+        assert.ok(urls.has(`https://archive.example/sven/false-${n}`), `unevaluated false row ${n} must fail closed and remain for a later pass`);
+      }
+      assert.equal(
+        urls.has("https://archive.example/sven/false-2"),
+        false,
+        "rows explicitly rejected in a successful batch may be deleted"
+      );
+      assert.equal(
+        persisted.record?.bibliography_precision_version ?? 0,
+        0,
+        "partial/outstanding attribution verification must not stamp the record as precision-current"
+      );
+      const verifiedFirstPassRow = persisted.record?.articles.find((article) => article.url.endsWith("/true-1"));
+      assert.equal(
+        verifiedFirstPassRow?.author_attribution_precision_version,
+        2,
+        "accepted rows must persist their attribution-verification version so later passes do not reconsume the evidence prefix"
+      );
+
+      const secondResult = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-partial-jev-heal-second-pass",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId,
+              domain: "aeon.example",
+              authorName: "Sven Beckert",
+              trigger: "incomplete_revalidate",
+              forceRefresh: true,
+              idempotencyKey: "test-partial-jev-heal-second-pass",
+              enqueuedAt: nowIso,
+            },
+            ack() {},
+            retry() {
+              assert.fail("second healing pass should complete without queue retry");
+            },
+          },
+        ],
+        env,
+        createWaitUntilCtx()
+      );
+      assert.equal(secondResult.succeeded, 1);
+      assert.equal(
+        secondPassCandidateUrls.some((url) => String(url).endsWith("/true-1")),
+        false,
+        "rows already verified in an earlier pass must not consume the next pass's evidence prefix"
+      );
+      assert.ok(
+        secondPassCandidateUrls.some((url) => String(url).endsWith("/true-31")),
+        "the overflow row must advance into the next pass after verified prefix rows are skipped"
+      );
+      const finalLookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      const finalUrls = new Set((finalLookup.record?.articles || []).map((article) => article.url));
+      assert.equal(finalLookup.record?.bibliography_precision_version, 2, "a complete second pass must stamp precision-current");
+      assert.equal(finalUrls.has("https://archive.example/sven/true-31"), true);
+      assert.equal(finalUrls.has("https://archive.example/sven/false-12"), false);
+      assert.equal(finalUrls.has("https://archive.example/sven/false-19"), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rotates previously failed evidence rows behind never-attempted legacy rows", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = new Date().toISOString();
+    const authorId = "sven-unavailable-evidence-rotation-test";
+    const legacyArticles = Array.from({ length: 35 }, (_, index) => {
+      const n = index + 1;
+      return {
+        title: `Capitalism archive item ${n}`,
+        url: `https://archive.example/sven/unknown-${n}`,
+        published_at: nowIso,
+        source_domain: "archive.example",
+        content_kind: "article",
+      };
+    });
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 0,
+        author_id: authorId,
+        domain: "aeon.example",
+        display_name: "Sven Beckert",
+        normalized_name: "sven beckert",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.aeon.example/sven.jpg",
+        avatar_r2_key: `authors/avatars/${"e".repeat(64)}.jpg`,
+        avatar_source: "rsshub_feed",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://aeon.example/users/sven-beckert",
+        rsshub_route: null,
+        bio: "Harvard historian and author of Empire of Cotton.",
+        same_as: [],
+        articles: legacyArticles,
+        article_count: legacyArticles.length,
+        bibliography_exhausted: true,
+        bibliography_discovery_version: 2,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let jevCallCount = 0;
+    const secondPassFirstBatchUrls = [];
+    const enqueuePass = (pass) => ({
+      id: `msg-unavailable-evidence-rotation-${pass}`,
+      timestamp: new Date(),
+      attempts: 1,
+      body: {
+        kind: "author_enrich",
+        authorId,
+        domain: "aeon.example",
+        authorName: "Sven Beckert",
+        trigger: "incomplete_revalidate",
+        forceRefresh: true,
+        idempotencyKey: `test-unavailable-evidence-rotation-${pass}`,
+        enqueuedAt: nowIso,
+      },
+      ack() {},
+      retry() {
+        assert.fail("unavailable evidence should fail closed without queue retry");
+      },
+    });
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.includes("itunes.apple.com/search")) {
+          return Response.json({ resultCount: 0, results: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const env = {
+        CONTENT_BUCKET: bucket,
+        AI: {
+          async run(model, inputs) {
+            jevCallCount += 1;
+            if (jevCallCount === 4) {
+              for (const questionKey of Object.keys(inputs.questions || {})) {
+                const candidateKey = questionKey.replace("_authored_or_featured", "");
+                secondPassFirstBatchUrls.push(inputs.state.candidates[candidateKey]?.url);
+              }
+            }
+            const answers = {};
+            for (const questionKey of Object.keys(inputs.questions || {})) {
+              answers[questionKey] = { type: "noul", noul: 0.05 };
+            }
+            return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+          },
+        },
+      };
+
+      const first = await handleAuthorEnrichQueue([enqueuePass(1)], env, createWaitUntilCtx());
+      assert.equal(first.succeeded, 1);
+      assert.equal(jevCallCount, 3, "the first pass still evaluates only the bounded first thirty rows");
+      const firstLookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      const firstRows = firstLookup.record?.articles || [];
+      assert.equal(
+        firstRows.find((article) => article.url.endsWith("/unknown-1"))?.author_attribution_evidence_attempted_version,
+        2,
+        "first-prefix rows whose evidence is unavailable must record their attempt"
+      );
+      assert.equal(
+        firstRows.find((article) => article.url.endsWith("/unknown-31"))?.author_attribution_evidence_attempted_version,
+        undefined,
+        "overflow rows must remain fresh rather than being marked attempted before their first evidence fetch"
+      );
+
+      const second = await handleAuthorEnrichQueue([enqueuePass(2)], env, createWaitUntilCtx());
+      assert.equal(second.succeeded, 1);
+      assert.deepEqual(
+        secondPassFirstBatchUrls.slice(0, 5),
+        [31, 32, 33, 34, 35].map((n) => `https://archive.example/sven/unknown-${n}`),
+        "never-attempted overflow rows must enter the next evidence prefix before retrying failed rows"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1935,7 +2264,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "legacy-writer.example",
         display_name: "Legacy Sparse Writer",
@@ -2010,7 +2339,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "writer-cache.example",
         display_name: "Ada Lovelace",
@@ -2425,7 +2754,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: knownAuthorId,
         domain: "essay-pub.example",
         display_name: "Clara Bell",
@@ -2626,7 +2955,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "longform-demo.example",
         display_name: "Elena Vance",
@@ -2715,7 +3044,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     const nowIso = new Date().toISOString();
     const poisonedRecord = {
       schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
       author_id: authorId,
       domain: "aeon.example",
       display_name: "Sven Beckert",
