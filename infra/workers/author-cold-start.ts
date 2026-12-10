@@ -245,6 +245,7 @@ export interface ColdStartManifest {
   initial_quota_counts: Record<string, number>;
   eligible_supply_counts: Record<string, number>;
   quota_gaps: Record<string, number>;
+  supply_quota_gaps: Record<string, number>;
   redistributed_count: number;
   input_counts: Record<string, number>;
   input_errors: string[];
@@ -2136,6 +2137,12 @@ export async function runColdStartAuthorSelection(
   const quotaGaps = Object.fromEntries(
     CATEGORY_ORDER.map((category) => [
       category,
+      Math.max(0, (selection.quota_targets[category] || 0) - (categoryCounts[category] || 0)),
+    ])
+  );
+  const supplyQuotaGaps = Object.fromEntries(
+    CATEGORY_ORDER.map((category) => [
+      category,
       Math.max(0, (selection.quota_targets[category] || 0) - (selection.initial_quota_counts[category] || 0)),
     ])
   );
@@ -2164,6 +2171,7 @@ export async function runColdStartAuthorSelection(
     initial_quota_counts: selection.initial_quota_counts,
     eligible_supply_counts: selection.eligible_supply_counts,
     quota_gaps: quotaGaps,
+    supply_quota_gaps: supplyQuotaGaps,
     redistributed_count: selection.redistributed_count,
     input_counts: inputCounts,
     input_errors: inputErrors,

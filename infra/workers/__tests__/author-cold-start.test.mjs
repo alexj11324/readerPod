@@ -337,6 +337,34 @@ describe("author cold-start selection", () => {
 
 
 
+
+  it("reports final quota gaps when selected candidates fail instead of counting initial picks", async () => {
+    const mock = sharedPublicationMockFetch([
+      { name: "Failed Publication", baseUrl: "https://failed.substack.com" },
+    ]);
+    const manifest = await runColdStartAuthorSelection(
+      { CONTENT_BUCKET: createMemoryR2() },
+      {
+        maxSelections: 1,
+        quotas: { traditional_media: 0, substack: 1, medium: 0, independent_blog: 0, x_articles: 0 },
+        substackMaxCategories: 1,
+        substackMaxPagesPerCategory: 1,
+        substackMinIntervalMs: 0,
+        includeMedium: false,
+        includeTraditionalSitemaps: false,
+        includeXWorkMind: false,
+        includeKagiSmallWeb: false,
+        fetchImpl: mock.fetch,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      }
+    );
+    assert.equal(manifest.selected_count, 0);
+    assert.equal(manifest.queue_failed_count, 1);
+    assert.equal(manifest.initial_quota_counts.substack, 1);
+    assert.equal(manifest.supply_quota_gaps.substack, 0);
+    assert.equal(manifest.quota_gaps.substack, 1);
+  });
+
   it("extracts auditable traditional-media authors from public contributor sitemaps and profiles", async () => {
     const source = {
       sourceName: "Example Review",
