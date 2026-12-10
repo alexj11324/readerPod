@@ -3140,7 +3140,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         );
       }
       const filteredResp = await handleAuthorArticlesPage(
-        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=0&limit=1&kind=podcast`),
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=0&limit=1&kind=book`),
         authorId,
         createWaitUntilCtx(),
         { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" }
@@ -3148,8 +3148,23 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(filteredResp.status, 200);
       const filteredPage = await filteredResp.json();
       assert.equal(filteredPage.articles.length, 0);
-      assert.equal(filteredPage.has_more, false);
-      assert.equal(filteredPage.next_cursor, null, "a filtered empty page must not repeat the same cursor when continuation only adds other kinds");
+      assert.equal(filteredPage.has_more, true);
+      assert.match(
+        filteredPage.next_cursor,
+        /^v2:0:\d+$/,
+        "a filtered empty continuation page must carry a catalog watermark instead of repeating the same cursor"
+      );
+
+      const repeatedResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=${encodeURIComponent(filteredPage.next_cursor)}&limit=1&kind=book`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" }
+      );
+      assert.equal(repeatedResp.status, 200);
+      const repeatedPage = await repeatedResp.json();
+      assert.equal(repeatedPage.has_more, false, "the same catalog watermark must not rediscover or loop forever");
+      assert.equal(repeatedPage.next_cursor, null);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -3283,6 +3298,34 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     });
     assert.equal(jevUncertain.decision, "uncertain_keep_separate");
     assert.equal(jevUncertain.identityConflict, true);
+  });
+
+
+  it("deduplicates legacy X status rows when continuation rediscovers the canonical article", async () => {
+    const legacy = {
+      title: "Verified X article",
+      url: "https://x.com/xwriter/status/2128880064855204219",
+      content_kind: "x_article",
+      x_article_verified: true,
+    };
+    const canonical = {
+      title: "Verified X article",
+      url: "https://x.com/xwriter/article/2128880064855204219",
+      content_kind: "x_article",
+      x_article_verified: true,
+      x_article_id: "2128880064855204220",
+      x_source_post_id: "2128880064855204219",
+    };
+
+    const rediscovered = await deduplicateAndMergeArticles([legacy], [canonical]);
+    assert.equal(rediscovered.merged.length, 1);
+    assert.equal(rediscovered.addedCount, 0);
+    assert.equal(rediscovered.merged[0].url, canonical.url);
+    assert.equal(rediscovered.merged[0].x_article_id, canonical.x_article_id);
+
+    const alreadyPersisted = await deduplicateAndMergeArticles([legacy, canonical], []);
+    assert.equal(alreadyPersisted.merged.length, 1);
+    assert.equal(alreadyPersisted.merged[0].url, canonical.url);
   });
 
   it("handles POST /v1/authors/enrich (async 202) and worker.queue() kind='author_enrich' consumer + Django upsert sync", async () => {

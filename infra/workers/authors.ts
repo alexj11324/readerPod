@@ -6747,13 +6747,15 @@ export async function handleAuthorArticlesPage(
 
   const reqUrl = new URL(request.url);
   const rawCursor = (reqUrl.searchParams.get("cursor") || "0").trim() || "0";
-  if (!/^\d+$/.test(rawCursor)) {
+  const continuationCursorMatch = /^v2:(\d+):(\d+)$/.exec(rawCursor);
+  if (!/^\d+$/.test(rawCursor) && !continuationCursorMatch) {
     return Response.json(
       { code: "INVALID_CURSOR", message: "cursor must be a non-negative integer offset." },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
-  const offset = Number.parseInt(rawCursor, 10);
+  const offset = Number.parseInt(continuationCursorMatch ? continuationCursorMatch[1] : rawCursor, 10);
+  const cursorCatalogWatermark = continuationCursorMatch ? Number.parseInt(continuationCursorMatch[2], 10) : null;
 
   const rawLimit = reqUrl.searchParams.get("limit");
   let limit = DEFAULT_AUTHOR_PAGE_SIZE;
@@ -6812,6 +6814,8 @@ export async function handleAuthorArticlesPage(
         );
 
   const cachedFiltered = filterByKind(existingArticles);
+  const continuationCursorExhausted =
+    cursorCatalogWatermark !== null && existingArticles.length <= cursorCatalogWatermark;
 
   // 1. Fast R2 Cache Hit Path (<100ms, ZERO external requests!)
   const needsMoreFromArchives =
@@ -6835,6 +6839,7 @@ export async function handleAuthorArticlesPage(
     record.bibliography_exhausted !== true &&
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
     isFirecrawlConfigured(env) &&
+    !continuationCursorExhausted &&
     canRunContinuationDiscovery(existingArticles.length);
 
   if (!needsMoreFromArchives && !shouldRunContinuationDiscovery) {
@@ -6852,7 +6857,8 @@ export async function handleAuthorArticlesPage(
       continuationKindAllowed &&
       record.bibliography_exhausted !== true &&
       existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
-      isFirecrawlConfigured(env);
+      isFirecrawlConfigured(env) &&
+      !continuationCursorExhausted;
     const hasMore = hasMoreInCache || hasUnseenArchives || shouldProbePastExactCacheFrontier;
     const nextCursor = hasMore ? String(offset + slice.length) : null;
     const { contentKinds, sourceDomains } = computeAuthorArticleFacets(existingArticles);
@@ -7088,17 +7094,23 @@ export async function handleAuthorArticlesPage(
 
   const updatedFiltered = filterByKind(mergedArticles);
   const slice = updatedFiltered.slice(offset, offset + limit);
+  const catalogAdvanced = mergedArticles.length > existingArticles.length;
   const continuationHasMore =
     shouldRunContinuationDiscovery &&
     continuationAddedCount > 0 &&
-    updatedFiltered.length > cachedFiltered.length &&
+    catalogAdvanced &&
     updatedRecord.bibliography_exhausted !== true;
   const hasMore =
     updatedFiltered.length > offset + slice.length ||
     continuationHasMore ||
     (updatedLedgers.nextArchiveUrls.length > 0 &&
       mergedArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES);
-  const nextCursor = hasMore ? String(offset + slice.length) : null;
+  const advancedFilteredCursor = String(offset + slice.length);
+  const nextCursor = hasMore
+    ? slice.length === 0 && continuationHasMore && updatedFiltered.length <= offset
+      ? `v2:${offset}:${mergedArticles.length}`
+      : advancedFilteredCursor
+    : null;
   const { contentKinds, sourceDomains } = computeAuthorArticleFacets(mergedArticles);
 
   const payload: AuthorArticlesPagePayload = {
