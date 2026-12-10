@@ -62,6 +62,7 @@ class SyncSupplySummary:
     feeds_fetched: int = 0
     feeds_failed: int = 0
     feeds_skipped_policy: int = 0
+    feeds_skipped_inactive: int = 0
     items_ingested: int = 0
     items_created: int = 0
     items_updated: int = 0
@@ -358,7 +359,14 @@ def ingest_curated_feed(
     fetcher = http_get or default_fetch_feed
     safe_timeout = min(max(float(timeout), 0.5), MAX_FEED_TIMEOUT_SECONDS)
 
-    # 1. Explicit admin blocklists suppress even public feed metadata. Known-paywalled
+    # 1. Lifecycle state is authoritative before any network polling. A seed row that has
+    # been validated inactive/withdrawn must remain visible in the directory, but live sync
+    # must not fetch or republish its feed entries.
+    if not discovery_source.is_active or discovery_source.is_withdrawn:
+        stats.feeds_skipped_inactive += 1
+        return []
+
+    # 2. Explicit admin blocklists suppress even public feed metadata. Known-paywalled
     # sources are still ingestible as Zone A metadata/preview rows: reading the publisher's
     # public RSS feed is not article-body extraction or paywall bypassing.
     source_policy = evaluate_extraction_policy(curated.domain)
@@ -366,7 +374,7 @@ def ingest_curated_feed(
         stats.feeds_skipped_policy += 1
         return []
 
-    # 2. SSRF guard & bounded-timeout HTTP fetch
+    # 3. SSRF guard & bounded-timeout HTTP fetch
     try:
         assert_safe_public_url(discovery_source.feed_url)
         raw_xml = fetcher(discovery_source.feed_url, safe_timeout)
@@ -609,6 +617,7 @@ class Command(BaseCommand):
                 f"authors={summary.authors_upserted}, "
                 f"feeds_fetched={summary.feeds_fetched}, "
                 f"feeds_skipped_policy={summary.feeds_skipped_policy}, "
+                f"feeds_skipped_inactive={summary.feeds_skipped_inactive}, "
                 f"feeds_failed={summary.feeds_failed}, "
                 f"items_ingested={summary.items_ingested} "
                 f"(created={summary.items_created}, updated={summary.items_updated}, "

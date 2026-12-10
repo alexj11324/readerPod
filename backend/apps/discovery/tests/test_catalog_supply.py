@@ -467,6 +467,22 @@ def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
     assert source.is_active is False
 
 
+def test_live_sync_never_fetches_inactive_or_withdrawn_sources():
+    curated = CURATED_SOURCES_BY_SLUG["dan-luu"]
+    fetched_urls: list[str] = []
+
+    def fetcher(url: str, timeout: float) -> str:
+        fetched_urls.append(url)
+        return SAMPLE_AEON_RSS
+
+    summary = sync_discovery_supply(sources=[curated], http_get=fetcher)
+
+    assert fetched_urls == []
+    assert summary.feeds_fetched == 0
+    assert summary.feeds_skipped_inactive == 1
+    assert CatalogItem.objects.count() == 0
+
+
 def test_compound_feed_bylines_are_preserved_as_multiple_authors():
     entry = {"author": "Brian Barrett, Zoë Schiffer, Manisha Krishnan"}
 
