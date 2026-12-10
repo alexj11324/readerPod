@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
   catalogCandidateToColdStart,
+  fetchHackerBlogPostsCandidates,
   fetchMediumTagCandidates,
   fetchSubstackLeaderboardCandidates,
   fetchTraditionalMediaSitemapCandidates,
@@ -470,6 +471,27 @@ describe("author cold-start selection", () => {
     assert.deepEqual(queue.sent[0]?.seedFeedUrls, ["https://casey.substack.com/feed"]);
   });
 
+  it("extracts ranked personal-blog candidates from Hacker Blog Posts without inventing feeds", async () => {
+    const html = `<html><body><table><tbody>
+      <tr><td class="num rank">1</td><td><a class="blog-cell" href="/blog/krebsonsecurity.com"><span><strong>Krebs on Security</strong><small>krebsonsecurity.com</small></span></a></td><td class="hide-sm top-post"><a href="/p/one">Post</a></td><td class="num">10</td><td class="num">1,000</td></tr>
+      <tr><td class="num rank">2</td><td><a class="blog-cell" href="/blog/paulgraham.com"><span><strong>Paul Graham</strong><small>paulgraham.com</small></span></a></td><td class="hide-sm top-post"><a href="/p/two">Post</a></td><td class="num">9</td><td class="num">900</td></tr>
+    </tbody></table></body></html>`;
+    const result = await fetchHackerBlogPostsCandidates({
+      maxEntries: 2,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async () => new Response(html, { status: 200 }),
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 2);
+    assert.equal(result.candidates[1]?.author_name, "Paul Graham");
+    assert.equal(result.candidates[1]?.primary_domain, "paulgraham.com");
+    assert.equal(result.candidates[1]?.homepage_url, "https://paulgraham.com/");
+    assert.equal(result.candidates[1]?.feed_url, undefined);
+    assert.equal(result.candidates[1]?.evidence[0]?.kind, "curated_blog_ranking");
+    assert.equal(result.candidates[1]?.evidence[0]?.original_rank, 2);
+  });
+
   it("extracts auditable Medium authors only when the article exposes a verified Medium handle", async () => {
     const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Medium Technology</title>
       <item><title>Real Essay</title><link>https://medium.com/@janewriter/real-essay-abcdef123456?source=rss------technology-5</link><dc:creator><![CDATA[Jane Writer]]></dc:creator><pubDate>Thu, 10 Dec 2026 00:00:00 GMT</pubDate></item>
@@ -515,6 +537,23 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[0]?.author_name, "Jane Writer");
   });
 
+
+  it("opens a bounded Medium origin circuit after consecutive rate-limited tags", async () => {
+    let calls = 0;
+    const result = await fetchMediumTagCandidates({
+      tags: ["technology", "culture", "science"],
+      minIntervalMs: 1,
+      maxConsecutiveRateLimitedTags: 1,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response("rate limited", { status: 429 });
+      },
+    });
+    assert.equal(calls, 2, "one tag gets a bounded retry, then the origin circuit stops the remaining tags");
+    assert.ok(result.errors.some((error) => error === "medium_origin_rate_limit_circuit_open"));
+    assert.equal(result.candidates.length, 0);
+  });
 
   it("does not keep applying a consumed Medium Retry-After cooldown after success", async () => {
     const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
@@ -858,6 +897,7 @@ describe("author cold-start selection", () => {
           include_medium: false,
           include_traditional_sitemaps: false,
           include_xworkmind: false,
+          include_hacker_blog_posts: false,
           include_kagi_small_web: false,
         }),
       }),

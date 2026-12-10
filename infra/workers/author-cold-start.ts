@@ -44,11 +44,15 @@ export interface ColdStartRunOptions {
   traditionalMinIntervalMs?: number;
   includeXWorkMind?: boolean;
   xworkmindMaxEntriesPerSort?: number;
+  includeHackerBlogPosts?: boolean;
+  hackerBlogPostsMaxEntries?: number;
+  hackerBlogPostsMinIntervalMs?: number;
   includeKagiSmallWeb?: boolean;
   kagiMaxEntries?: number;
   kagiMaxAuthors?: number;
   mediumMaxTags?: number;
   mediumMinIntervalMs?: number;
+  mediumMaxDurationMs?: number;
   quotas?: Partial<Record<string, number>>;
 }
 
@@ -155,7 +159,7 @@ interface CatalogCandidatesResponse {
 }
 
 export interface ColdStartEvidence {
-  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile" | "author_archive" | "xworkmind_article";
+  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile" | "author_archive" | "xworkmind_article" | "curated_blog_ranking";
   url: string;
   title?: string | null;
   source_name?: string | null;
@@ -1506,6 +1510,94 @@ async function readXmlFeedPrefix(
   }
 }
 
+
+function decodeHtmlEntities(value: string): string {
+  const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " " };
+  return value.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (match, entity) => {
+    const key = String(entity).toLowerCase();
+    if (key[0] === "#") {
+      const hex = key[1] === "x";
+      const code = Number.parseInt(key.slice(hex ? 2 : 1), hex ? 16 : 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+    }
+    return named[key] ?? match;
+  });
+}
+
+function stripHtmlTags(value: string): string {
+  return decodeHtmlEntities(value.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+}
+
+export async function fetchHackerBlogPostsCandidates(options: {
+  maxEntries?: number;
+  minIntervalMs?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const maxEntries = Math.max(1, Math.min(150, options.maxEntries ?? 150));
+  const nowIso = options.nowIso || new Date().toISOString();
+  const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 100) };
+  const candidates: ColdStartCandidate[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  const errors: string[] = [];
+  const pageCount = Math.ceil(maxEntries / 50);
+
+  for (let page = 1; page <= pageCount && candidates.length < maxEntries; page += 1) {
+    const url = `https://hackerblogposts.com/blogs?kind=personal${page > 1 ? `&page=${page}` : ""}`;
+    if (options.requestCounts) options.requestCounts.hacker_blog_posts = (options.requestCounts.hacker_blog_posts || 0) + 1;
+    try {
+      const { status, text } = await fetchTextWithThrottle(url, fetchImpl, throttleState, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1");
+      if (status !== 200) {
+        errors.push(`page${page}:hacker_blog_posts_http_${status}`);
+        continue;
+      }
+      for (const row of text.split("<tr>").slice(1)) {
+        if (candidates.length >= maxEntries) break;
+        const rank = Number.parseInt((row.match(/<td class="num rank">(\d+)<\/td>/) || [])[1] || "", 10);
+        const blogMatch = row.match(/<a class="blog-cell" href="\/blog\/([^"]+)"[\s\S]*?<span><strong>([\s\S]*?)<\/strong><small>([\s\S]*?)<\/small><\/span><\/a>/);
+        if (!Number.isFinite(rank) || !blogMatch) continue;
+        const authorName = stripHtmlTags(blogMatch[2] || "");
+        const domain = normalizeHost(stripHtmlTags(blogMatch[3] || ""));
+        const detailUrl = `https://hackerblogposts.com/blog/${blogMatch[1]}`;
+        if (!authorName || !domain) {
+          rejected.push({
+            seed_key: `hacker-blog-posts:${domain || rank}`,
+            author_name: authorName,
+            primary_domain: domain,
+            reason: "missing_identity_or_domain",
+            discovery_channel: "hacker_blog_posts_personal_ranking",
+          });
+          continue;
+        }
+        candidates.push({
+          seed_key: `hacker-blog-posts:${domain}`,
+          author_name: authorName,
+          primary_domain: domain,
+          primary_category: "independent_blog",
+          discovery_channel: "hacker_blog_posts_personal_ranking",
+          homepage_url: `https://${domain}/`,
+          original_rank: rank,
+          observed_at: nowIso,
+          evidence: [{
+            kind: "curated_blog_ranking",
+            url: detailUrl,
+            title: authorName,
+            source_name: "Hacker Blog Posts personal blogs ranked by HN points",
+            original_rank: rank,
+            observed_at: nowIso,
+          }],
+          input_priority: 14_000 + rank,
+        });
+      }
+    } catch (err) {
+      errors.push(`page${page}:${err instanceof Error ? err.message : "fetch_failed"}`);
+    }
+  }
+  return { candidates, rejected, errors };
+}
+
 export const KAGI_SMALL_WEB_FEED_URL = "https://kagi.com/smallweb/feed";
 
 function cleanIndependentBlogByline(rawName: string): string {
@@ -1743,6 +1835,8 @@ export async function fetchMediumTagCandidates(options: {
   tags?: readonly string[];
   maxTags?: number;
   minIntervalMs?: number;
+  maxDurationMs?: number;
+  maxConsecutiveRateLimitedTags?: number;
   fetchImpl?: FetchLike;
   requestCounts?: Record<string, number>;
   nowIso?: string;
@@ -1758,17 +1852,34 @@ export async function fetchMediumTagCandidates(options: {
   const rejected: ColdStartCandidateRejection[] = [];
   const byHandle = new Map<string, ColdStartCandidate>();
   let inputPriority = 20_000;
+  const startedAtMs = Date.now();
+  const maxDurationMs = Math.max(1000, options.maxDurationMs ?? 120_000);
+  const maxConsecutiveRateLimitedTags = Math.max(1, options.maxConsecutiveRateLimitedTags ?? 3);
+  let consecutiveRateLimitedTags = 0;
 
   for (let tagIndex = 0; tagIndex < tagQueue.length && tagIndex < maxTags; tagIndex += 1) {
+    if (Date.now() - startedAtMs >= maxDurationMs) {
+      errors.push("medium_time_budget_exhausted");
+      break;
+    }
     const tag = tagQueue[tagIndex];
     const feedUrl = `https://medium.com/feed/tag/${encodeURIComponent(tag)}`;
     let xml = "";
     try {
       xml = await fetchMediumRssText(feedUrl, fetchImpl, requestCounts, throttleState);
     } catch (err) {
-      errors.push(`${tag}:${err instanceof Error ? err.message : "fetch_failed"}`);
+      const message = err instanceof Error ? err.message : "fetch_failed";
+      errors.push(`${tag}:${message}`);
+      if (/medium_http_(429|5\d\d)/.test(message)) {
+        consecutiveRateLimitedTags += 1;
+        if (consecutiveRateLimitedTags >= maxConsecutiveRateLimitedTags) {
+          errors.push("medium_origin_rate_limit_circuit_open");
+          break;
+        }
+      }
       continue;
     }
+    consecutiveRateLimitedTags = 0;
     const parsed = parseCanonicalFeed(xml, feedUrl, { maxEntries: 25 });
     if (!parsed) {
       errors.push(`${tag}:invalid_feed`);
@@ -1962,6 +2073,15 @@ export async function runColdStartAuthorSelection(
         nowIso,
       }))
     : Promise.resolve(emptyHarvest);
+  const hackerBlogPostsTask = options.includeHackerBlogPosts !== false
+    ? timedHarvest("hacker_blog_posts", fetchHackerBlogPostsCandidates({
+        maxEntries: options.hackerBlogPostsMaxEntries,
+        minIntervalMs: options.hackerBlogPostsMinIntervalMs,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      }))
+    : Promise.resolve(emptyHarvest);
   const kagiTask = options.includeKagiSmallWeb !== false
     ? timedHarvest("kagi_small_web", fetchKagiSmallWebCandidates({
         maxEntries: options.kagiMaxEntries,
@@ -1975,21 +2095,23 @@ export async function runColdStartAuthorSelection(
     ? timedHarvest("medium_tag_rss", fetchMediumTagCandidates({
         maxTags: options.mediumMaxTags,
         minIntervalMs: options.mediumMinIntervalMs,
+        maxDurationMs: options.mediumMaxDurationMs,
         fetchImpl: options.fetchImpl,
         requestCounts,
         nowIso,
       }))
     : Promise.resolve(emptyHarvest);
 
-  const [catalogResult, traditional, xworkmind, substack, kagi, medium] = await Promise.all([
+  const [catalogResult, traditional, xworkmind, substack, hackerBlogPosts, kagi, medium] = await Promise.all([
     catalogTask,
     traditionalTask,
     xworkmindTask,
     substackTask,
+    hackerBlogPostsTask,
     kagiTask,
     mediumTask,
   ]);
-  for (const name of ["existing_catalog", "traditional_media_sitemaps", "xworkmind", "substack_leaderboard", "kagi_small_web", "medium_tag_rss"]) {
+  for (const name of ["existing_catalog", "traditional_media_sitemaps", "xworkmind", "substack_leaderboard", "hacker_blog_posts", "kagi_small_web", "medium_tag_rss"]) {
     sourceDurationMs[name] = sourceDurationMs[name] || 0;
   }
 
@@ -2018,6 +2140,11 @@ export async function runColdStartAuthorSelection(
   rawCandidates.push(...substack.candidates);
   rejectedInputs.push(...substack.rejected);
   inputErrors.push(...substack.errors.map((error) => `substack:${error}`));
+
+  inputCounts.hacker_blog_posts = hackerBlogPosts.candidates.length;
+  rawCandidates.push(...hackerBlogPosts.candidates);
+  rejectedInputs.push(...hackerBlogPosts.rejected);
+  inputErrors.push(...hackerBlogPosts.errors.map((error) => `hacker_blog_posts:${error}`));
 
   inputCounts.kagi_small_web = kagi.candidates.length;
   rawCandidates.push(...kagi.candidates);
@@ -2282,11 +2409,15 @@ function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL)
     traditionalMinIntervalMs: numeric(body.traditional_min_interval_ms ?? url.searchParams.get("traditional_min_interval_ms")),
     includeXWorkMind: flag(body.include_xworkmind, "include_xworkmind"),
     xworkmindMaxEntriesPerSort: numeric(body.xworkmind_max_entries_per_sort ?? url.searchParams.get("xworkmind_max_entries_per_sort")),
+    includeHackerBlogPosts: flag(body.include_hacker_blog_posts, "include_hacker_blog_posts"),
+    hackerBlogPostsMaxEntries: numeric(body.hacker_blog_posts_max_entries ?? url.searchParams.get("hacker_blog_posts_max_entries")),
+    hackerBlogPostsMinIntervalMs: numeric(body.hacker_blog_posts_min_interval_ms ?? url.searchParams.get("hacker_blog_posts_min_interval_ms")),
     includeKagiSmallWeb: flag(body.include_kagi_small_web, "include_kagi_small_web"),
     kagiMaxEntries: numeric(body.kagi_max_entries ?? url.searchParams.get("kagi_max_entries")),
     kagiMaxAuthors: numeric(body.kagi_max_authors ?? url.searchParams.get("kagi_max_authors")),
     mediumMaxTags: numeric(body.medium_max_tags ?? url.searchParams.get("medium_max_tags")),
     mediumMinIntervalMs: numeric(body.medium_min_interval_ms ?? url.searchParams.get("medium_min_interval_ms")),
+    mediumMaxDurationMs: numeric(body.medium_max_duration_ms ?? url.searchParams.get("medium_max_duration_ms")),
     quotas,
   };
 }
