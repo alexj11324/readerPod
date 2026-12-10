@@ -806,7 +806,7 @@ export async function deduplicateAndMergeArticles(
     const urlHash = await sha256Hex(canonUrl);
     if (indexByHash.has(urlHash)) continue;
     indexByHash.set(urlHash, merged.length);
-    seenTitleKeys.add(`${norm.content_kind}:${norm.title.toLowerCase()}`);
+    if (norm.x_article_verified !== true) seenTitleKeys.add(`${norm.content_kind}:${norm.title.toLowerCase()}`);
     merged.push(norm);
   }
 
@@ -857,11 +857,11 @@ export async function deduplicateAndMergeArticles(
     }
 
     const titleKey = `${norm.content_kind}:${norm.title.toLowerCase()}`;
-    if (seenTitleKeys.has(titleKey)) continue;
+    if (norm.x_article_verified !== true && seenTitleKeys.has(titleKey)) continue;
     if (merged.length >= cap) break;
 
     indexByHash.set(urlHash, merged.length);
-    seenTitleKeys.add(titleKey);
+    if (norm.x_article_verified !== true) seenTitleKeys.add(titleKey);
     merged.push(norm);
     addedCount += 1;
   }
