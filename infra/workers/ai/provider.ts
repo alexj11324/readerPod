@@ -4,6 +4,7 @@ import {
   type CostGuardEnv,
   type EdgeLiveAdmissionHandle,
 } from "../cost-budget-guard";
+import { edgeAIGatewayMetadata, type EdgeVertexAIGatewayTrigger } from "./gateway-metadata";
 
 export interface ReaderPodAIEnv extends CostGuardEnv {
   CF_ACCOUNT_ID?: string;
@@ -15,7 +16,7 @@ export interface ReaderPodAIEnv extends CostGuardEnv {
   AI_GATEWAY_MODEL?: string;
 }
 
-export type ReaderPodAITrigger = "user_tap_translate" | "user_tap_folio" | "user_tap_summary";
+export type ReaderPodAITrigger = EdgeVertexAIGatewayTrigger;
 
 export interface ReaderPodAIRequestOptions {
   action: string;
@@ -115,11 +116,7 @@ export function createReaderPodAIProvider(env: ReaderPodAIEnv, opts: ReaderPodAI
     throw new Error("CF_AIG_TOKEN is not configured");
   }
 
-  const metadata = {
-    action: opts.action,
-    trigger: opts.trigger,
-    ...(opts.metadata || {}),
-  };
+  const metadata = opts.metadata || {};
 
   return createOpenAICompatible({
     name: "cloudflare-ai-gateway",
@@ -134,7 +131,7 @@ export function createReaderPodAIProvider(env: ReaderPodAIEnv, opts: ReaderPodAI
       "cf-aig-retry-delay": "400",
       "cf-aig-backoff": "exponential",
       "cf-aig-request-timeout": "20000",
-      "cf-aig-metadata": JSON.stringify(metadata),
+      "cf-aig-metadata": edgeAIGatewayMetadata(opts.action, opts.trigger, metadata),
     },
     fetch: createGateDFetch(env, opts),
   });

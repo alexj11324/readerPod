@@ -444,9 +444,8 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
     assert.ok(k2.includes("zone_c:user:user-bob"));
   });
 
-  it("Live Edge entrypoints (index.ts, folio-stream.ts, extract.ts, jev.ts) actively enforce COST_KILL_SWITCH with 0 outbound fetches", async () => {
+  it("Live Edge entrypoints (index.ts, extract.ts, jev.ts) actively enforce COST_KILL_SWITCH with 0 outbound fetches", async () => {
     const { handleLiveBlockTranslation, handleLiveCoReaderAsk } = await import("../index.ts");
-    const { handleFolioSseStream } = await import("../folio-stream.ts");
     const { handleWebExtract } = await import("../extract.ts");
     const { callJevSystemOne } = await import("../jev.ts");
 
@@ -500,6 +499,28 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       const folioJson = await folioResp.json();
       assert.equal(folioJson.code, "KILL_SWITCH_ACTIVE");
 
+      // 2a. Vercel UI Message Stream Q&A negotiation also fails closed before any /compat outbound fetch
+      const folioUiResp = await handleLiveCoReaderAsk(
+        new Request("https://api.getreaderpod.app/v1/co-reader/co-reader/ask", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            "X-ReaderPod-AI-Protocol": "vercel-ui-v1",
+          },
+          body: JSON.stringify({
+            article_title: "Test",
+            question: "What is the thesis?",
+            blocks: [{ locator_id: "b1", plain_text: "Thesis text." }],
+          }),
+        }),
+        { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" },
+        false
+      );
+      assert.equal(folioUiResp.status, 503);
+      const folioUiJson = await folioUiResp.json();
+      assert.equal(folioUiJson.code, "KILL_SWITCH_ACTIVE");
+
       // 2b. AI SDK structured Folio Summary SSE also fails closed before any /compat outbound fetch
       const summaryResp = await handleLiveCoReaderAsk(
         new Request("https://api.getreaderpod.app/v1/co-reader/co-reader/summary", {
@@ -516,21 +537,6 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       assert.equal(summaryResp.status, 503);
       const summaryJson = await summaryResp.json();
       assert.equal(summaryJson.code, "KILL_SWITCH_ACTIVE");
-
-      // 3. Live Folio SSE stream fails closed with HTTP 503 on kill-switch (unless serving 0-cost R2 cache hit)
-      const sseBlocked = await handleFolioSseStream({
-        env: { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" },
-        isSummaryMode: false,
-        systemInstruction: "sys",
-        userPrompt: "user",
-        enableGoogleSearch: false,
-        vertexModel: "gemini-3.8-flash",
-        blockTextById: new Map([["b1", "text"]]),
-        validIds: new Set(["b1"]),
-        extractInlineLocatorCitations: (md) => ({ cleanedMarkdown: md, citations: [] }),
-        extractSuggestedFollowUps: (md) => ({ cleanedMarkdown: md, followUps: [] }),
-      });
-      assert.equal(sseBlocked.status, 503);
 
       // 4. Live extract Stage 3 paid fallback blocked by COST_KILL_SWITCH even with ALLOW_PAID_EXTRACTION_FALLBACK=true
       const extResp = await handleWebExtract(
