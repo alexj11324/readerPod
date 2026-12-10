@@ -212,32 +212,67 @@ async function readResponsePrefix(response: Response, maxBytes: number): Promise
   return text;
 }
 
-function looksLikeFeedDocument(prefix: string): boolean {
-  let leading = prefix.slice(0, 4096).trimStart().toLowerCase();
-  for (let index = 0; index < 8; index += 1) {
-    if (leading.startsWith("<?xml")) {
-      const end = leading.indexOf("?>", 5);
-      if (end < 0) return false;
-      leading = leading.slice(end + 2).trimStart();
+function findXmlDoctypeEnd(text: string, startIndex: number): number {
+  let quote: string | null = null;
+  let subsetDepth = 0;
+  for (let index = startIndex + "<!doctype".length; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote) {
+      if (char === quote) quote = null;
       continue;
     }
-    if (leading.startsWith("<!--")) {
-      const end = leading.indexOf("-->", 4);
-      if (end < 0) return false;
-      leading = leading.slice(end + 3).trimStart();
+    if (char === '"' || char === "'") {
+      quote = char;
       continue;
     }
-    if (leading.startsWith("<!doctype")) {
-      const end = leading.indexOf(">", 9);
-      if (end < 0) return false;
-      leading = leading.slice(end + 1).trimStart();
+    if (char === "[") {
+      subsetDepth += 1;
+      continue;
+    }
+    if (char === "]" && subsetDepth > 0) {
+      subsetDepth -= 1;
+      continue;
+    }
+    if (char === ">" && subsetDepth === 0) {
+      return index + 1;
+    }
+  }
+  return -1;
+}
+
+function xmlRootTagName(prefix: string): string | null {
+  const text = prefix.slice(0, 4096);
+  let index = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  for (let prologParts = 0; prologParts < 24; prologParts += 1) {
+    while (/\s/.test(text[index] ?? "")) index += 1;
+    if (text.startsWith("<?", index)) {
+      const end = text.indexOf("?>", index + 2);
+      if (end < 0) return null;
+      index = end + 2;
+      continue;
+    }
+    if (text.startsWith("<!--", index)) {
+      const end = text.indexOf("-->", index + 4);
+      if (end < 0) return null;
+      index = end + 3;
+      continue;
+    }
+    if (text.slice(index, index + "<!doctype".length).toLowerCase() === "<!doctype") {
+      const end = findXmlDoctypeEnd(text, index);
+      if (end < 0) return null;
+      index = end;
       continue;
     }
     break;
   }
-  const rootMatch = /^<([a-z][a-z0-9:._-]*)[\s>/]/.exec(leading);
-  const root = rootMatch?.[1] ?? "";
-  return root === "rss" || root === "feed" || root === "rdf:rdf";
+  while (/\s/.test(text[index] ?? "")) index += 1;
+  const rootMatch = /^<([A-Za-z_][A-Za-z0-9:._-]*)(?=[\s/>])/.exec(text.slice(index, index + 512));
+  return rootMatch?.[1] ?? null;
+}
+
+function looksLikeFeedDocument(prefix: string): boolean {
+  const root = xmlRootTagName(prefix);
+  return root === "rss" || root === "feed" || root === "rdf:RDF";
 }
 
 async function verifyFeedUrlCandidate(rawUrl: string, baseUrl: string): Promise<string | null> {
