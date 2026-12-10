@@ -113,9 +113,27 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
     public let nextCursor: String?
     public let contentKinds: [String]?
     public let sourceDomains: [String]?
+    public let bibliographyExhausted: Bool?
 
     public var resolvedArticleCount: Int {
         max(articleCount ?? 0, articles.count)
+    }
+
+    /// Textual bibliography works (articles, newsletters, and verified long-form X Articles).
+    /// Podcast/video appearances are useful supplemental works but must not satisfy the initial
+    /// article-discovery target.
+    public var writtenWorkCount: Int {
+        articles.reduce(0) { count, article in
+            ["article", "newsletter", "x_article"].contains(article.normalizedContentKind) ? count + 1 : count
+        }
+    }
+
+    /// Counts works hosted on the author's canonical registry domain, excluding cross-platform
+    /// posts that happen to be merged into the same verified identity record.
+    public var primaryDomainWorkCount: Int {
+        let normalizedProfileDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
+        guard !normalizedProfileDomain.isEmpty else { return 0 }
+        return articles.filter { $0.resolvedSourceDomain == normalizedProfileDomain }.count
     }
 
     public var resolvedContentKinds: [String] {
@@ -177,7 +195,8 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         hasMore: Bool? = nil,
         nextCursor: String? = nil,
         contentKinds: [String]? = nil,
-        sourceDomains: [String]? = nil
+        sourceDomains: [String]? = nil,
+        bibliographyExhausted: Bool? = nil
     ) {
         self.authorID = authorID
         self.domain = domain
@@ -198,6 +217,7 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         self.nextCursor = nextCursor
         self.contentKinds = contentKinds
         self.sourceDomains = sourceDomains
+        self.bibliographyExhausted = bibliographyExhausted
     }
 
     enum CodingKeys: String, CodingKey {
@@ -220,6 +240,7 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         case nextCursor
         case contentKinds
         case sourceDomains
+        case bibliographyExhausted
     }
 
     public init(from decoder: any Decoder) throws {
@@ -243,6 +264,7 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
         contentKinds = try container.decodeIfPresent([String].self, forKey: .contentKinds)
         sourceDomains = try container.decodeIfPresent([String].self, forKey: .sourceDomains)
+        bibliographyExhausted = try container.decodeIfPresent(Bool.self, forKey: .bibliographyExhausted)
     }
 }
 
@@ -272,6 +294,7 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
     public let nextCursor: String?
     public let contentKinds: [String]?
     public let sourceDomains: [String]?
+    public let bibliographyExhausted: Bool?
 
     enum CodingKeys: String, CodingKey {
         case authorID = "author_id"
@@ -297,6 +320,7 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
         case nextCursor = "next_cursor"
         case contentKinds = "content_kinds"
         case sourceDomains = "source_domains"
+        case bibliographyExhausted = "bibliography_exhausted"
     }
 
     public var hasVerifiedPersonalPortrait: Bool {
@@ -382,7 +406,8 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
             hasMore: hasMore,
             nextCursor: cleanedNextCursor,
             contentKinds: cleanedKinds,
-            sourceDomains: cleanedDomains
+            sourceDomains: cleanedDomains,
+            bibliographyExhausted: bibliographyExhausted
         )
     }
 }
@@ -607,11 +632,31 @@ public final class AuthorRegistryCacheStore: Sendable {
             return exactWriter
         }
 
-        // 3. Exact normalized displayName match in cache (preferring same domain, never matching a different person)
+        // 3. Exact normalized displayName match in cache (strictly rejecting conflicting authorIDs
+        //    or unrelated domains not verified in resolvedSourceDomains / sameAs)
         if !normAuthor.isEmpty {
+            let requestedIDLower = authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
             let matchingCached = entries.values
                 .map(\.profile)
-                .filter { AuthorIdentityMatcher.normalizedAuthorName($0.displayName) == normAuthor }
+                .filter { candidate in
+                    guard AuthorIdentityMatcher.normalizedAuthorName(candidate.displayName) == normAuthor else {
+                        return false
+                    }
+                    if !requestedIDLower.isEmpty,
+                       let candID = candidate.authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !candID.isEmpty,
+                       candID != requestedIDLower {
+                        return false
+                    }
+                    if !cleanDomain.isEmpty {
+                        let candidateDomains = Set(candidate.resolvedSourceDomains)
+                        let sameAsDomains = Set(candidate.sameAs.map(AuthorIdentityMatcher.normalizedDomain(from:)).filter { !$0.isEmpty })
+                        if !candidateDomains.contains(cleanDomain) && !sameAsDomains.contains(cleanDomain) {
+                            return false
+                        }
+                    }
+                    return true
+                }
                 .sorted { lhs, rhs in
                     let lhsDomainMatch = !cleanDomain.isEmpty && AuthorIdentityMatcher.normalizedDomain(from: lhs.domain) == cleanDomain
                     let rhsDomainMatch = !cleanDomain.isEmpty && AuthorIdentityMatcher.normalizedDomain(from: rhs.domain) == cleanDomain
@@ -623,9 +668,18 @@ public final class AuthorRegistryCacheStore: Sendable {
                 return bestCached
             }
 
-            // Exact normalized displayName match in curated seeds (supports opening a publication like "The Atlantic" by name)
+            // Exact normalized displayName match in curated seeds (scoped by domain when provided)
             let matchingSeed = curatedSeeds.values
-                .filter { AuthorIdentityMatcher.normalizedAuthorName($0.displayName) == normAuthor }
+                .filter { seed in
+                    guard AuthorIdentityMatcher.normalizedAuthorName(seed.displayName) == normAuthor else {
+                        return false
+                    }
+                    if !cleanDomain.isEmpty {
+                        let seedDomain = AuthorIdentityMatcher.normalizedDomain(from: seed.domain)
+                        return seedDomain == cleanDomain
+                    }
+                    return true
+                }
                 .sorted { lhs, rhs in
                     let lhsDomainMatch = !cleanDomain.isEmpty && AuthorIdentityMatcher.normalizedDomain(from: lhs.domain) == cleanDomain
                     let rhsDomainMatch = !cleanDomain.isEmpty && AuthorIdentityMatcher.normalizedDomain(from: rhs.domain) == cleanDomain
@@ -698,6 +752,7 @@ public final class AuthorRegistryCacheStore: Sendable {
         nextCursor: String? = nil,
         contentKinds: [String]? = nil,
         sourceDomains: [String]? = nil,
+        bibliographyExhausted: Bool? = nil,
         now: Date = Date()
     ) {
         guard isPersonalSite else { return }
@@ -768,6 +823,7 @@ public final class AuthorRegistryCacheStore: Sendable {
                 incoming: sourceDomains,
                 articles: resolvedArticles
             )
+            let resolvedBibliographyExhausted = bibliographyExhausted ?? existing?.bibliographyExhausted
 
             guard resolvedAuthorID != nil
                 || resolvedDisplayName != nil
@@ -796,7 +852,8 @@ public final class AuthorRegistryCacheStore: Sendable {
                 hasMore: resolvedHasMore,
                 nextCursor: resolvedNextCursor,
                 contentKinds: resolvedContentKinds,
-                sourceDomains: resolvedSourceDomains
+                sourceDomains: resolvedSourceDomains,
+                bibliographyExhausted: resolvedBibliographyExhausted
             )
 
             var didChange = false
@@ -1040,7 +1097,8 @@ public final class AuthorRegistryCacheStore: Sendable {
                 hasMore: resolvedHasMore,
                 nextCursor: resolvedNextCursor,
                 contentKinds: resolvedContentKinds,
-                sourceDomains: resolvedSourceDomains
+                sourceDomains: resolvedSourceDomains,
+                bibliographyExhausted: existing?.bibliographyExhausted
             )
 
             var didChange = false
@@ -1322,7 +1380,8 @@ public final class AuthorRegistryCacheStore: Sendable {
             hasMore: cached.hasMore ?? seed.hasMore,
             nextCursor: cached.nextCursor ?? seed.nextCursor,
             contentKinds: cached.contentKinds ?? seed.contentKinds,
-            sourceDomains: cached.sourceDomains ?? seed.sourceDomains
+            sourceDomains: cached.sourceDomains ?? seed.sourceDomains,
+            bibliographyExhausted: cached.bibliographyExhausted ?? seed.bibliographyExhausted
         )
     }
 
@@ -1366,6 +1425,7 @@ public final class AuthorRegistryCacheStore: Sendable {
             incoming: incoming.sourceDomains,
             articles: resolvedArticles
         )
+        let resolvedBibliographyExhausted = incoming.bibliographyExhausted ?? existing?.bibliographyExhausted
 
         return AuthorEntityProfile(
             authorID: effectiveAuthorID ?? existing?.authorID,
@@ -1386,7 +1446,8 @@ public final class AuthorRegistryCacheStore: Sendable {
             hasMore: resolvedHasMore,
             nextCursor: resolvedNextCursor,
             contentKinds: resolvedContentKinds,
-            sourceDomains: resolvedSourceDomains
+            sourceDomains: resolvedSourceDomains,
+            bibliographyExhausted: resolvedBibliographyExhausted
         )
     }
 
@@ -1523,37 +1584,140 @@ public final class AuthorRegistryCacheStore: Sendable {
     }
 }
 
-// MARK: - Scoped Frame-0 Author Avatar Cache Store
+// MARK: - Scoped Frame-0 Author Avatar Cache Store (Positive + Negative TTL, Strict Identity Isolation)
+
+public enum AuthorAvatarLookupStatus: Sendable, Equatable {
+    case hit(URL)
+    case negativeCacheHit
+    case miss
+}
 
 /// Thread-safe, author-ID and composite-writer-key scoped avatar URL store for Frame-0 rendering
-/// across Discover cards, Queue/Inbox rows, Reader header, and Author Detail screens.
+/// across Discover cards, Queue/Inbox rows, Reader header, Discover Writers, Following, and Author Detail screens.
+///
+/// Isolation & Caching Guarantees (Issue #12):
+/// 1. When `authorID` or `domain` is provided, lookup strictly checks `"author_id:<id>"` ->
+///    `"writer:<domain>:<normalized_name>"` -> `"id:<itemID>"` and NEVER falls back to an ambiguous
+///    bare `"author:<name>"` key (eliminating same-name distinct-author portrait bleed).
+/// 2. Positive hits expire after `positiveTTLSeconds` (default 24h).
+/// 3. Confirmed-missing portraits are negatively cached for `negativeTTLSeconds` (default 6h) so
+///    scrolling or reopening screens never triggers repeated upstream lookups.
+/// 4. The v2 schema intentionally discards legacy v1 positives because pre-isolation publisher-logo
+///    cache entries cannot be distinguished from verified portraits.
 public final class AuthorAvatarCacheStore: Sendable {
-    public static let defaultStorageKey = "readerpod.author_avatar_cache.v1"
+    public static let defaultStorageKey = "readerpod.author_avatar_cache.v2"
+    private static let legacyStorageKeys = ["readerpod.author_avatar_cache.v1"]
+    private static let missingPrefix = "__missing__@"
+    private static let positivePrefix = "__ts__@"
+
+    private struct Entry: Sendable, Equatable {
+        let urlString: String?
+        let storedAt: TimeInterval
+
+        var isMissing: Bool { urlString == nil }
+    }
 
     private let storageKey: String?
     private let maxEntries: Int
-    private let cacheLock = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
+    private let positiveTTLSeconds: TimeInterval
+    private let negativeTTLSeconds: TimeInterval
+    private let cacheLock = OSAllocatedUnfairLock<[String: Entry]?>(initialState: nil)
 
-    public init(storageKey: String? = defaultStorageKey, maxEntries: Int = 300) {
+    public init(
+        storageKey: String? = defaultStorageKey,
+        maxEntries: Int = 300,
+        positiveTTLSeconds: TimeInterval = 24 * 60 * 60,
+        negativeTTLSeconds: TimeInterval = 6 * 60 * 60
+    ) {
+        if storageKey == Self.defaultStorageKey {
+            for legacyKey in Self.legacyStorageKeys {
+                UserDefaults.standard.removeObject(forKey: legacyKey)
+            }
+        }
         self.storageKey = storageKey
         self.maxEntries = maxEntries
+        self.positiveTTLSeconds = positiveTTLSeconds
+        self.negativeTTLSeconds = negativeTTLSeconds
     }
 
     private static func normalizedKey(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private func loadLocked(_ state: inout [String: String]?) -> [String: String] {
+    private static func encodeEntry(_ entry: Entry) -> String {
+        let ts = Int(entry.storedAt)
+        if let urlString = entry.urlString {
+            return "\(positivePrefix)\(ts)|\(urlString)"
+        }
+        return "\(missingPrefix)\(ts)"
+    }
+
+    private static func decodeEntry(_ raw: String, fallbackNow: TimeInterval) -> Entry? {
+        if raw.hasPrefix(missingPrefix) {
+            let tsString = String(raw.dropFirst(missingPrefix.count))
+            let ts = TimeInterval(tsString) ?? fallbackNow
+            return Entry(urlString: nil, storedAt: ts)
+        }
+        if raw.hasPrefix(positivePrefix) {
+            let remainder = raw.dropFirst(positivePrefix.count)
+            guard let pipeIdx = remainder.firstIndex(of: "|") else { return nil }
+            let ts = TimeInterval(String(remainder[..<pipeIdx])) ?? fallbackNow
+            let urlStr = String(remainder[remainder.index(after: pipeIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !urlStr.isEmpty else { return nil }
+            return Entry(urlString: urlStr, storedAt: ts)
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return Entry(urlString: trimmed, storedAt: fallbackNow)
+    }
+
+    private func isFresh(_ entry: Entry, now: TimeInterval) -> Bool {
+        let ttl = entry.isMissing ? negativeTTLSeconds : positiveTTLSeconds
+        return (now - entry.storedAt) <= ttl
+    }
+
+    private func loadLocked(_ state: inout [String: Entry]?, now: TimeInterval) -> [String: Entry] {
         if let cached = state {
             return cached
         }
+        var loaded: [String: Entry] = [:]
         if let storageKey,
-           let loaded = UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String] {
-            state = loaded
-            return loaded
+           let rawDict = UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String] {
+            loaded.reserveCapacity(rawDict.count)
+            for (k, rawVal) in rawDict {
+                if let entry = Self.decodeEntry(rawVal, fallbackNow: now), isFresh(entry, now: now) {
+                    loaded[k] = entry
+                }
+            }
         }
-        state = [:]
-        return [:]
+        state = loaded
+        return loaded
+    }
+
+    private func persistDict(_ dict: [String: Entry]) {
+        guard let storageKey else { return }
+        var encoded: [String: String] = [:]
+        encoded.reserveCapacity(dict.count)
+        for (k, entry) in dict {
+            encoded[k] = Self.encodeEntry(entry)
+        }
+        UserDefaults.standard.set(encoded, forKey: storageKey)
+    }
+
+    private func pruneLocked(_ dict: inout [String: Entry], now: TimeInterval) {
+        dict = dict.filter { isFresh($0.value, now: now) }
+        if dict.count > maxEntries {
+            let sorted = dict.sorted { lhs, rhs in
+                if lhs.value.storedAt != rhs.value.storedAt {
+                    return lhs.value.storedAt < rhs.value.storedAt
+                }
+                return lhs.key < rhs.key
+            }
+            let excess = dict.count - maxEntries
+            for (key, _) in sorted.prefix(excess) {
+                dict.removeValue(forKey: key)
+            }
+        }
     }
 
     public func store(
@@ -1561,80 +1725,185 @@ public final class AuthorAvatarCacheStore: Sendable {
         authorID: String? = nil,
         itemID: String = "",
         authorName: String = "",
-        domain: String? = nil
+        domain: String? = nil,
+        now: Date = Date()
     ) {
         let value = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
+        let nowTS = now.timeIntervalSince1970
+        let entry = Entry(urlString: value, storedAt: nowTS)
 
-        let updated = cacheLock.withLock { state -> [String: String] in
-            var dict = loadLocked(&state)
-            if let rawID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
-                dict["author_id:\(rawID.lowercased())"] = value
-            }
+        let updated = cacheLock.withLock { state -> [String: Entry] in
+            var dict = loadLocked(&state, now: nowTS)
+            let cleanID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
             let normAuthor = AuthorIdentityMatcher.normalizedAuthorName(authorName)
             let cleanDomain = domain.map(AuthorIdentityMatcher.normalizedDomain(from:)) ?? ""
+
+            if !cleanID.isEmpty {
+                dict["author_id:\(cleanID)"] = entry
+            }
             if !cleanDomain.isEmpty, !normAuthor.isEmpty {
-                dict["writer:\(cleanDomain):\(normAuthor)"] = value
+                dict["writer:\(cleanDomain):\(normAuthor)"] = entry
             }
             if !itemID.isEmpty {
-                dict["id:\(itemID)"] = value
+                dict["id:\(itemID)"] = entry
             }
-            let rawNormAuthor = Self.normalizedKey(authorName)
-            if !rawNormAuthor.isEmpty && !rawNormAuthor.contains(".") {
-                dict["author:\(rawNormAuthor)"] = value
-            }
-            if !normAuthor.isEmpty && !normAuthor.contains(".") {
-                dict["author:\(normAuthor)"] = value
-            }
-            if dict.count > maxEntries {
-                let excess = dict.count - maxEntries
-                for key in dict.keys.sorted().prefix(excess) {
-                    dict.removeValue(forKey: key)
+            // Only populate unscoped bare-name fallback when neither canonical authorID nor domain was supplied.
+            if cleanID.isEmpty && cleanDomain.isEmpty {
+                let rawNormAuthor = Self.normalizedKey(authorName)
+                if !rawNormAuthor.isEmpty && !rawNormAuthor.contains(".") {
+                    dict["author:\(rawNormAuthor)"] = entry
+                }
+                if !normAuthor.isEmpty && !normAuthor.contains(".") {
+                    dict["author:\(normAuthor)"] = entry
                 }
             }
+            pruneLocked(&dict, now: nowTS)
             state = dict
             return dict
         }
 
-        if let storageKey {
-            UserDefaults.standard.set(updated, forKey: storageKey)
+        persistDict(updated)
+    }
+
+    /// Records a bounded negative-cache tombstone for a writer confirmed to have no verified portrait.
+    /// Scoped strictly to `author_id:<id>` and `writer:<domain>:<name>` — never poisons bare names.
+    public func recordMissing(
+        authorID: String? = nil,
+        authorName: String = "",
+        domain: String? = nil,
+        now: Date = Date()
+    ) {
+        let nowTS = now.timeIntervalSince1970
+        let tombstone = Entry(urlString: nil, storedAt: nowTS)
+
+        let updated = cacheLock.withLock { state -> [String: Entry]? in
+            var dict = loadLocked(&state, now: nowTS)
+            let cleanID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let normAuthor = AuthorIdentityMatcher.normalizedAuthorName(authorName)
+            let cleanDomain = domain.map(AuthorIdentityMatcher.normalizedDomain(from:)) ?? ""
+            var wrote = false
+
+            if !cleanID.isEmpty {
+                dict["author_id:\(cleanID)"] = tombstone
+                wrote = true
+            }
+            if !cleanDomain.isEmpty, !normAuthor.isEmpty {
+                dict["writer:\(cleanDomain):\(normAuthor)"] = tombstone
+                wrote = true
+            }
+            guard wrote else { return nil }
+            pruneLocked(&dict, now: nowTS)
+            state = dict
+            return dict
         }
+
+        if let updated {
+            persistDict(updated)
+        }
+    }
+
+    public func invalidate(
+        authorID: String? = nil,
+        authorName: String = "",
+        domain: String? = nil,
+        itemID: String = ""
+    ) {
+        let nowTS = Date().timeIntervalSince1970
+        let updated = cacheLock.withLock { state -> [String: Entry] in
+            var dict = loadLocked(&state, now: nowTS)
+            if let rawID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
+                dict.removeValue(forKey: "author_id:\(rawID.lowercased())")
+            }
+            let normAuthor = AuthorIdentityMatcher.normalizedAuthorName(authorName)
+            let cleanDomain = domain.map(AuthorIdentityMatcher.normalizedDomain(from:)) ?? ""
+            if !cleanDomain.isEmpty, !normAuthor.isEmpty {
+                dict.removeValue(forKey: "writer:\(cleanDomain):\(normAuthor)")
+            }
+            if !itemID.isEmpty {
+                dict.removeValue(forKey: "id:\(itemID)")
+            }
+            state = dict
+            return dict
+        }
+        persistDict(updated)
+    }
+
+    public func status(
+        authorID: String? = nil,
+        itemID: String = "",
+        authorName: String = "",
+        domain: String? = nil,
+        now: Date = Date()
+    ) -> AuthorAvatarLookupStatus {
+        let nowTS = now.timeIntervalSince1970
+        let dict = cacheLock.withLock { state in
+            loadLocked(&state, now: nowTS)
+        }
+
+        let cleanID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let normAuthor = AuthorIdentityMatcher.normalizedAuthorName(authorName)
+        let cleanDomain = domain.map(AuthorIdentityMatcher.normalizedDomain(from:)) ?? ""
+
+        var scopedCandidates: [String] = []
+        if !cleanID.isEmpty {
+            scopedCandidates.append("author_id:\(cleanID)")
+        }
+        if !cleanDomain.isEmpty, !normAuthor.isEmpty {
+            scopedCandidates.append("writer:\(cleanDomain):\(normAuthor)")
+        }
+        if !itemID.isEmpty {
+            scopedCandidates.append("id:\(itemID)")
+        }
+
+        var sawFreshNegative = false
+        for key in scopedCandidates {
+            guard let entry = dict[key], isFresh(entry, now: nowTS) else { continue }
+            if let raw = entry.urlString, let url = URL(string: raw) {
+                return .hit(url)
+            }
+            sawFreshNegative = true
+        }
+        if sawFreshNegative {
+            return .negativeCacheHit
+        }
+
+        // Strict same-name isolation: NEVER consult unscoped bare `author:<name>` when caller supplied authorID or domain.
+        if cleanID.isEmpty && cleanDomain.isEmpty {
+            var bareCandidates: [String] = []
+            let rawNormAuthor = Self.normalizedKey(authorName)
+            if !rawNormAuthor.isEmpty && !rawNormAuthor.contains(".") {
+                bareCandidates.append("author:\(rawNormAuthor)")
+            }
+            if !normAuthor.isEmpty && !normAuthor.contains(".") && normAuthor != rawNormAuthor {
+                bareCandidates.append("author:\(normAuthor)")
+            }
+            for key in bareCandidates {
+                guard let entry = dict[key], isFresh(entry, now: nowTS) else { continue }
+                if let raw = entry.urlString, let url = URL(string: raw) {
+                    return .hit(url)
+                }
+            }
+        }
+
+        return .miss
     }
 
     public func url(
         authorID: String? = nil,
         itemID: String = "",
         authorName: String = "",
-        domain: String? = nil
+        domain: String? = nil,
+        now: Date = Date()
     ) -> URL? {
-        let dict = cacheLock.withLock { state in
-            loadLocked(&state)
-        }
-
-        var candidates: [String] = []
-        if let rawID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
-            candidates.append("author_id:\(rawID.lowercased())")
-        }
-        let normAuthor = AuthorIdentityMatcher.normalizedAuthorName(authorName)
-        let cleanDomain = domain.map(AuthorIdentityMatcher.normalizedDomain(from:)) ?? ""
-        if !cleanDomain.isEmpty, !normAuthor.isEmpty {
-            candidates.append("writer:\(cleanDomain):\(normAuthor)")
-        }
-        if !itemID.isEmpty {
-            candidates.append("id:\(itemID)")
-        }
-        let rawNormAuthor = Self.normalizedKey(authorName)
-        if !rawNormAuthor.isEmpty && !rawNormAuthor.contains(".") {
-            candidates.append("author:\(rawNormAuthor)")
-        }
-        if !normAuthor.isEmpty && !normAuthor.contains(".") && normAuthor != rawNormAuthor {
-            candidates.append("author:\(normAuthor)")
-        }
-
-        for key in candidates {
-            if let raw = dict[key], let url = URL(string: raw) {
-                return url
-            }
+        if case .hit(let resolvedURL) = status(
+            authorID: authorID,
+            itemID: itemID,
+            authorName: authorName,
+            domain: domain,
+            now: now
+        ) {
+            return resolvedURL
         }
         return nil
     }
@@ -1648,3 +1917,4 @@ public final class AuthorAvatarCacheStore: Sendable {
         }
     }
 }
+

@@ -322,15 +322,33 @@ public struct DiscoverEditorialCardView: View {
                             authorName: card.primaryAuthor,
                             domain: card.sourceDomain
                         )
-                    SourceFaviconView(
-                        domain: card.sourceDomain,
-                        fallbackTitle: compactSourceLabel,
-                        artworkURL: resolvedCardAvatarURL,
-                        size: 16,
-                        cornerRadius: 4,
-                        isCircular: resolvedCardAvatarURL != nil
-                    )
-                    .padding(.trailing, 2)
+                    let isIndividualWriterByline = resolvedCardAvatarURL != nil
+                        || (!card.primaryAuthor.isEmpty
+                            && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: card.primaryAuthor, domain: card.sourceDomain)
+                            && compactSourceLabel.caseInsensitiveCompare(card.primaryAuthor) == .orderedSame)
+                    if isIndividualWriterByline {
+                        AuthorPortraitAvatarView(
+                            authorName: card.primaryAuthor,
+                            domain: card.sourceDomain,
+                            avatarURL: resolvedCardAvatarURL,
+                            authorID: card.primaryAuthorID,
+                            size: 16,
+                            cornerRadius: 8,
+                            isCircular: true
+                        )
+                        .padding(.trailing, 2)
+                    } else {
+                        SourceFaviconView(
+                            domain: card.sourceDomain,
+                            fallbackTitle: compactSourceLabel,
+                            artworkURL: nil,
+                            size: 16,
+                            cornerRadius: 4,
+                            isCircular: false,
+                            preferSiteIconOnly: true
+                        )
+                        .padding(.trailing, 2)
+                    }
 
                     Text(compactSourceLabel)
                         .font(.caption)
