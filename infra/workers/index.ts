@@ -3887,7 +3887,24 @@ export default {
       return handleDiscoverSectionPage(request, slug, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
-      return handleDiscoverSignals(request, env, ctx);
+      const replicationRequest = request.clone();
+      const edgeResp = await handleDiscoverSignals(request, env, ctx);
+      const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
+      if (edgeResp.status < 300 && hasUserCredential && (env.DJANGO_BACKEND || containerFetchOverride)) {
+        const replication = fetchDjangoContainer(
+          env,
+          buildContainerForwardRequest(replicationRequest, {
+            verifiedApiUserId,
+            workerSecret: getConfiguredWorkerSecret(env),
+          })
+        ).catch(() => null);
+        if (ctx?.waitUntil) {
+          ctx.waitUntil(replication);
+        } else {
+          await replication;
+        }
+      }
+      return edgeResp;
     }
     if (request.method === "GET" && url.pathname === "/v1/discover/related") {
       return handleDiscoverRelated(request, env, ctx);

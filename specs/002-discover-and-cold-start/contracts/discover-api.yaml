@@ -272,6 +272,37 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /discover/signals:
+    post:
+      operationId: recordDiscoverUrlSignal
+      summary: Replicate an Edge Discover open/save/feedback interaction by canonical URL
+      description: >
+        Authenticated user interaction replication endpoint used by the Cloudflare Edge gateway.
+        The Edge serving layer stores low-latency interaction state in R2, while PostgreSQL remains
+        the authoritative long-term personalization store. The backend resolves item_url to the
+        canonical Zone A catalog item, records positive open/save/thumbs_up activity as deduplicated
+        engagement evidence, and records thumbs_down/dismiss as immediate article suppression.
+        user_id in the payload is ignored; the authenticated Bearer/worker-forwarded identity is authoritative.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiscoverUrlSignalRequest'
+      responses:
+        '202':
+          description: Signal accepted or ignored idempotently when the canonical catalog item is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverUrlSignalResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /discover/events:
     post:
       operationId: recordDiscoverEngagementEvent
@@ -492,6 +523,42 @@ components:
           format: uuid
           nullable: true
           description: Set when reason_type is because_you_read
+
+    DiscoverUrlSignalRequest:
+      type: object
+      required: [item_url, signal]
+      properties:
+        item_url:
+          type: string
+          format: uri
+        signal:
+          type: string
+          enum: [open, save, thumbs_up, thumbs_down, dismiss]
+        section:
+          type: string
+          nullable: true
+        topics:
+          type: array
+          nullable: true
+          items:
+            type: string
+        source_domain:
+          type: string
+          nullable: true
+        user_id:
+          type: string
+          nullable: true
+          description: Legacy Edge payload field; ignored in favor of the authenticated identity.
+        timestamp:
+          type: string
+          nullable: true
+
+    DiscoverUrlSignalResponse:
+      type: object
+      required: [accepted]
+      properties:
+        accepted:
+          type: boolean
 
     DiscoverFeedbackRequest:
       type: object

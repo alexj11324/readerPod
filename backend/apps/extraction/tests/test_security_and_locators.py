@@ -24,6 +24,11 @@ def test_canonicalize_url_strips_tracking_params():
     assert u1 == u2
     assert h1 == h2
 
+    dotted, _ = canonicalize_url("HTTPS://Example.COM:443/a/../post/hello/?z=2&id=42&utm_source=x#top")
+    assert dotted == "https://example.com/post/hello?id=42&z=2"
+    blank_filtered, _ = canonicalize_url("https://example.com/post/hello?z=2&empty=&id=42")
+    assert blank_filtered == "https://example.com/post/hello?id=42&z=2"
+
 
 @pytest.mark.parametrize(
     "bad_url",

@@ -480,9 +480,14 @@ def record_engagement_event(
     except CatalogItem.DoesNotExist:
         return False
 
+    allowed_access_states = {
+        CanonicalArticle.AccessState.PUBLIC_FULL,
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        CanonicalArticle.AccessState.METADATA_ONLY,
+    }
     if (
         item.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC
-        or item.article.access_state != CanonicalArticle.AccessState.PUBLIC_FULL
+        or item.article.access_state not in allowed_access_states
     ):
         return False
 
@@ -508,6 +513,64 @@ def record_engagement_event(
             _invalidate_user_snapshots(user)
 
     return not is_anomaly
+
+
+_POSITIVE_URL_SIGNAL_EVENT_TYPES: dict[str, str] = {
+    "open": UserSignal.EventType.VALID_READ,
+    "save": UserSignal.EventType.FAVORITE,
+    "thumbs_up": UserSignal.EventType.FAVORITE,
+}
+_NEGATIVE_URL_SIGNALS = {"thumbs_down", "dismiss"}
+
+
+def record_discover_url_signal(
+    *,
+    user: UserProfile,
+    item_url: str,
+    signal: str,
+    dwell_seconds: int | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """Record an Edge Discover URL signal against the canonical PostgreSQL catalog item."""
+    normalized_signal = signal.strip().lower()
+    if (
+        normalized_signal not in _POSITIVE_URL_SIGNAL_EVENT_TYPES
+        and normalized_signal not in _NEGATIVE_URL_SIGNALS
+    ):
+        return False
+    try:
+        canonical_url = assert_safe_public_url(item_url, resolve_dns=False)
+        _, url_hash = canonicalize_url(canonical_url)
+    except UnsafeURLError:
+        return False
+
+    item = (
+        CatalogItem.objects.select_related("article")
+        .filter(
+            article__url_hash=url_hash,
+            is_dead_link=False,
+            is_suppressed=False,
+        )
+        .first()
+    )
+    if item is None:
+        return False
+
+    if normalized_signal in _NEGATIVE_URL_SIGNALS:
+        return submit_feedback(
+            user=user,
+            action="not_interested",
+            target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+            target_value=str(item.id),
+        )
+
+    return record_engagement_event(
+        user=user,
+        catalog_item_id=item.id,
+        event_type=_POSITIVE_URL_SIGNAL_EVENT_TYPES[normalized_signal],
+        dwell_seconds=dwell_seconds,
+        now=now,
+    )
 
 
 def get_or_create_preferences(user: UserProfile) -> UserPreference:

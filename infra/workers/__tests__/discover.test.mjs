@@ -524,6 +524,48 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(badSig.status, 400);
   });
 
+  it("authenticated POST /v1/discover/signals replicates canonical URL activity to Django PostgreSQL", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const replicationSeen = [];
+    try {
+      setContainerFetchForTests(async (request) => {
+        replicationSeen.push({
+          path: new URL(request.url).pathname,
+          authorization: request.headers.get("Authorization"),
+          body: await request.text(),
+        });
+        return Response.json({ accepted: true }, { status: 202 });
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer clerk-test-token",
+          },
+          body: JSON.stringify({
+            user_id: "clerk-user-1",
+            item_url: "https://example.com/evergreen-ai-classic?utm_source=readerpod",
+            signal: "open",
+            section: "for_you",
+          }),
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 202);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(replicationSeen.length, 1);
+      assert.equal(replicationSeen[0].path, "/v1/discover/signals");
+      assert.equal(replicationSeen[0].authorization, "Bearer clerk-test-token");
+      const replicatedBody = JSON.parse(replicationSeen[0].body);
+      assert.equal(replicatedBody.signal, "open");
+      assert.match(replicatedBody.item_url, /evergreen-ai-classic/);
+    } finally {
+      setContainerFetchForTests(null);
+    }
+  });
+
   it("GET /v1/discover/related ranks related articles by lexical/topic overlap and excludes the anchor URL", async () => {
     const bucket = makeMemoryR2Bucket();
     const snapshot = buildSyntheticSnapshot();

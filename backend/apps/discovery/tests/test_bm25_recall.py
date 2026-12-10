@@ -2,16 +2,22 @@ from datetime import timedelta
 
 import pytest
 from django.utils import timezone
+from ninja import NinjaAPI
+from ninja.testing import TestClient
 
 import apps.discovery.service as service_module
-from apps.discovery.models import CatalogItem, UserPreference
+from apps.accounts.auth import ClerkBearerAuth
+from apps.discovery.api import router as discovery_router
+from apps.discovery.models import CatalogItem, UserDiscoveryFeedback, UserPreference, UserSignal
 from apps.discovery.service import (
     BM25RecallHit,
     _bm25_candidate_recall,
     _build_tinql_query,
     _ordered_lexical_query_terms,
     build_discover_feed,
+    record_discover_url_signal,
 )
+from apps.extraction.security import canonicalize_url
 from apps.library.models import CanonicalArticle, UserProfile
 
 
@@ -54,6 +60,106 @@ def _make_item(
         published_at=published_at,
         quality_score=quality_score,
     )
+
+
+def _align_item_url_hash(item: CatalogItem) -> CatalogItem:
+    canonical_url, url_hash = canonicalize_url(item.canonical_url)
+    item.article.canonical_url = canonical_url
+    item.article.url_hash = url_hash
+    item.article.save(update_fields=["canonical_url", "url_hash"])
+    item.canonical_url = canonical_url
+    item.url_hash = url_hash
+    item.save(update_fields=["canonical_url", "url_hash"])
+    return item
+
+
+@pytest.mark.django_db
+def test_edge_url_open_signal_is_recorded_for_metadata_only_catalog_item() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user", email="signal@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="metadata-only-classic",
+            title="Metadata Only Classic",
+            domain="signals.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+    item.article.access_state = CanonicalArticle.AccessState.METADATA_ONLY
+    item.article.save(update_fields=["access_state"])
+
+    accepted = record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="open",
+        now=now,
+    )
+
+    assert accepted is True
+    signal = UserSignal.objects.get(user=user, catalog_item=item)
+    assert signal.event_type == UserSignal.EventType.VALID_READ
+
+
+@pytest.mark.django_db
+def test_edge_url_negative_signal_suppresses_resolved_catalog_item() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user_negative", email="negative@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="negative-classic",
+            title="Negative Classic",
+            domain="negative.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    accepted = record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        now=now,
+    )
+
+    assert accepted is True
+    feedback = UserDiscoveryFeedback.objects.get(user=user)
+    assert feedback.target_type == UserDiscoveryFeedback.TargetType.ARTICLE
+    assert feedback.target_value == str(item.id)
+
+
+@pytest.mark.django_db
+def test_url_signal_endpoint_accepts_authenticated_edge_replication(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="endpoint_signal_user", email="endpoint@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="endpoint-classic",
+            title="Endpoint Classic",
+            domain="endpoint.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    monkeypatch.setattr(
+        ClerkBearerAuth,
+        "authenticate",
+        lambda self, request, token: user if token == "tok-endpoint" else None,
+    )
+    test_api = NinjaAPI(auth=ClerkBearerAuth(), urls_namespace="test_bm25_url_signal_api")
+    test_api.add_router("/discover", discovery_router)
+    client = TestClient(test_api)
+
+    response = client.post(
+        "/discover/signals",
+        json={"item_url": item.canonical_url, "signal": "open", "section": "for_you"},
+        headers={"Authorization": "Bearer tok-endpoint"},
+    )
+
+    assert response.status_code == 202
+    assert response.json()["accepted"] is True
+    assert UserSignal.objects.filter(user=user, catalog_item=item).exists()
 
 
 def test_tinql_query_terms_are_bounded_deduped_and_operator_safe() -> None:

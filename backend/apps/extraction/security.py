@@ -1,7 +1,7 @@
 import hashlib
 import ipaddress
 import socket
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from apps.extraction.policy import (
     DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS,
@@ -23,6 +23,8 @@ TRACKING_PARAMS = {
     "mc_cid",
     "mc_eid",
     "ref",
+    "src",
+    "source",
     "ref_src",
     "s",
     "si",
@@ -46,6 +48,9 @@ def canonicalize_url(raw_url: str) -> tuple[str, str]:
     host = parsed.hostname.lower()
     port = f":{parsed.port}" if parsed.port and not ((scheme == "http" and parsed.port == 80) or (scheme == "https" and parsed.port == 443)) else ""
     path = parsed.path or "/"
+    # Match WHATWG/Edge canonicalization for dot segments so identical articles cannot split
+    # across Edge/PostgreSQL URL hashes merely because a publisher used relative path segments.
+    path = urlsplit(urljoin(f"{scheme}://{host}", path)).path or "/"
     if path != "/" and path.endswith("/"):
         path = path.rstrip("/")
 

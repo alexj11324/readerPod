@@ -15,6 +15,7 @@ from apps.discovery.service import (
     get_dismissed_counts,
     get_or_create_preferences,
     get_related_catalog_items,
+    record_discover_url_signal,
     record_engagement_event,
     reset_personalization,
     submit_feedback,
@@ -186,6 +187,23 @@ class DiscoverPreferencesUpdateRequestSchema(Schema):
 
 class ResetPersonalizationRequestSchema(Schema):
     scope: ResetScopeLiteral
+
+
+UrlSignalTypeLiteral = Literal["open", "save", "thumbs_up", "thumbs_down", "dismiss"]
+
+
+class DiscoverUrlSignalRequestSchema(Schema):
+    item_url: str
+    signal: UrlSignalTypeLiteral
+    section: str | None = None
+    topics: list[str] | None = None
+    source_domain: str | None = None
+    user_id: str | None = None
+    timestamp: str | None = None
+
+
+class DiscoverUrlSignalResponseSchema(Schema):
+    accepted: bool
 
 
 class EngagementEventRequestSchema(Schema):
@@ -403,6 +421,21 @@ def get_discover_related(
             items=cards,
         ),
     )
+
+
+@router.post(
+    "/signals",
+    response={202: DiscoverUrlSignalResponseSchema},
+    operation_id="recordDiscoverUrlSignal",
+)
+def record_discover_url_signal_endpoint(request: Any, payload: DiscoverUrlSignalRequestSchema):
+    user = _get_required_user(request)
+    accepted = record_discover_url_signal(
+        user=user,
+        item_url=payload.item_url,
+        signal=payload.signal,
+    )
+    return Status(202, DiscoverUrlSignalResponseSchema(accepted=accepted))
 
 
 @router.post(
