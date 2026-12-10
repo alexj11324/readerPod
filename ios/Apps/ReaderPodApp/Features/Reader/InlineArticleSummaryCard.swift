@@ -246,7 +246,8 @@ struct InlineArticleSummaryCard: View {
                         : "Could not generate summary right now."
                 }
             case .failure(let error):
-                if error != .cancelled, (summaryText == nil || summaryText?.isEmpty == true) {
+                if error != .cancelled {
+                    summaryText = nil
                     errorMessage = error.userFacingMessage(isChineseUI: chinese)
                 }
             }
