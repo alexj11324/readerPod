@@ -153,6 +153,7 @@ def test_catalog_source_directory_projects_postgres_sources_with_author_metadata
         display_name="Example Writer",
         normalized_name="example writer",
         primary_domain="newsletter.example.com",
+        feed_url="https://newsletter.example.com/feed",
     )
 
     response = catalog_sync_client.get(
@@ -170,6 +171,59 @@ def test_catalog_source_directory_projects_postgres_sources_with_author_metadata
     assert row["daily_candidate_budget"] == 12
     assert row["is_active"] is False
     assert row["is_withdrawn"] is True
+
+
+def test_catalog_source_directory_does_not_invent_publisher_default_bylines(catalog_sync_client):
+    source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.TRADITIONAL_MEDIA,
+        name="WIRED",
+        feed_url="https://www.wired.com/feed/rss",
+        site_domain="wired.com",
+    )
+    AuthorProfile.objects.create(
+        display_name="First Writer",
+        normalized_name="first writer",
+        primary_domain="wired.com",
+    )
+
+    response = catalog_sync_client.get(
+        "/discover/catalog/source-directory",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+
+    assert response.status_code == 200
+    row = next(row for row in response.json()["sources"] if row["feed_url"] == source.feed_url)
+    assert row["default_author"] is None
+    assert row["kind"] == "publisher"
+
+
+def test_catalog_source_directory_preserves_hn_algolia_adapter_and_hides_urn_feeds(catalog_sync_client):
+    DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.HN_API,
+        source_category=DiscoverySource.SourceCategory.TECH_COMMUNITY,
+        name="Hacker News Historical Best",
+        feed_url="https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=25",
+        site_domain="news.ycombinator.com",
+    )
+    DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Author Bibliography Provenance",
+        feed_url="urn:readerpod:author-bibliography:example",
+        site_domain="example.com",
+    )
+
+    response = catalog_sync_client.get(
+        "/discover/catalog/source-directory",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+
+    assert response.status_code == 200
+    rows = response.json()["sources"]
+    hn = next(row for row in rows if row["name"] == "Hacker News Historical Best")
+    assert hn["adapter"] == "hn_algolia"
+    assert all(not row["feed_url"].startswith("urn:") for row in rows)
 
 
 def test_catalog_sync_does_not_overwrite_operator_curated_source_metadata(catalog_sync_client):

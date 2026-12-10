@@ -6,6 +6,7 @@ import hashlib
 import logging
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from django.db import transaction
 from django.utils import timezone
@@ -15,7 +16,7 @@ from pydantic import Field
 
 from apps.discovery.author_api import worker_secret_auth
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
-from apps.discovery.models import AuthorProfile, CatalogItem, DiscoverySource
+from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.registry import normalize_domain
 from apps.discovery.service import _upsert_public_catalog_item
 from apps.discovery.slugs import author_slug
@@ -227,14 +228,35 @@ def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
     return DiscoverySource.SourceKind.RSS
 
 
-def _adapter_for_source_kind(source_kind: str) -> str:
-    if source_kind == DiscoverySource.SourceKind.HN_API:
-        return "hn_api"
-    if source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
+def _adapter_for_source(source: DiscoverySource) -> str:
+    if source.source_kind == DiscoverySource.SourceKind.HN_API:
+        host = urlsplit(source.feed_url).hostname or ""
+        return "hn_algolia" if host.lower() == "hn.algolia.com" else "hn_api"
+    if source.source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
         return "apple_podcasts_episodes"
-    if source_kind == DiscoverySource.SourceKind.X_RANKING_FEED:
+    if source.source_kind == DiscoverySource.SourceKind.X_RANKING_FEED:
         return "xworkmind_ranking"
     return "rss"
+
+
+def _feed_identity_key(raw_url: str) -> str:
+    try:
+        parsed = urlsplit((raw_url or "").strip())
+    except ValueError:
+        return ""
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return ""
+    host = parsed.hostname.lower().removeprefix("www.")
+    path = parsed.path.rstrip("/").lower()
+    return f"{host}{path}"
+
+
+def _is_pollable_feed_url(raw_url: str) -> bool:
+    try:
+        parsed = urlsplit((raw_url or "").strip())
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
 
 
 @router.get(
@@ -245,9 +267,22 @@ def _adapter_for_source_kind(source_kind: str) -> str:
 )
 def get_discover_catalog_source_directory(request: Any):
     """Expose PostgreSQL's operator-controlled source directory as the Edge polling projection."""
-    authors_by_domain: dict[str, AuthorProfile] = {}
-    for author in AuthorProfile.objects.exclude(primary_domain="").only("display_name", "primary_domain"):
-        authors_by_domain.setdefault(normalize_domain(author.primary_domain), author)
+    authors_by_domain_feed: dict[str, dict[str, AuthorProfile]] = {}
+
+    def remember_author_feed(author: AuthorProfile, feed_url: str) -> None:
+        domain = normalize_domain(author.primary_domain)
+        feed_key = _feed_identity_key(feed_url)
+        if domain and feed_key:
+            authors_by_domain_feed.setdefault(domain, {}).setdefault(feed_key, author)
+
+    authors = list(AuthorProfile.objects.exclude(primary_domain="").only("id", "display_name", "primary_domain", "feed_url"))
+    for author in authors:
+        remember_author_feed(author, author.feed_url)
+    author_ids = [author.id for author in authors]
+    for identity in AuthorIdentity.objects.filter(author_id__in=author_ids).exclude(feed_url="").only("author_id", "feed_url"):
+        author = next((candidate for candidate in authors if candidate.id == identity.author_id), None)
+        if author:
+            remember_author_feed(author, identity.feed_url)
 
     entries: list[DiscoverCatalogSourceDirectoryEntrySchema] = []
     used_slugs: set[str] = set()
@@ -256,6 +291,8 @@ def get_discover_catalog_source_directory(request: Any):
         grouped_sources.setdefault(row.feed_url, []).append(row)
 
     for feed_url, duplicates in grouped_sources.items():
+        if not _is_pollable_feed_url(feed_url):
+            continue
         edge_projection = next(
             (row for row in duplicates if row.discovery_method == "edge_discover_v2"), None
         )
@@ -263,7 +300,7 @@ def get_discover_catalog_source_directory(request: Any):
         lifecycle_is_active = all(row.is_active for row in duplicates)
         lifecycle_is_withdrawn = any(row.is_withdrawn for row in duplicates)
         domain = normalize_domain(source.site_domain)
-        author = authors_by_domain.get(domain)
+        author = authors_by_domain_feed.get(domain, {}).get(_feed_identity_key(source.feed_url))
         base_slug = slugify(f"{source.name}-{domain}") or slugify(domain) or "source"
         slug = base_slug
         if slug in used_slugs:
@@ -284,7 +321,7 @@ def get_discover_catalog_source_directory(request: Any):
                 name=source.name,
                 domain=domain,
                 feed_url=source.feed_url,
-                adapter=_adapter_for_source_kind(source.source_kind),
+                adapter=_adapter_for_source(source),
                 source_category=source.source_category,
                 topics=list(source.default_topics or []),
                 default_author=author.display_name if author else None,
