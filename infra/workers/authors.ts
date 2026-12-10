@@ -29,6 +29,7 @@ import {
   type FirecrawlEnv,
 } from "./author-firecrawl";
 import {
+  AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   DEFAULT_AUTHOR_PAGE_SIZE,
   MAX_AUTHOR_PAGE_SIZE,
   MAX_PERSISTED_AUTHOR_ARTICLES,
@@ -3701,13 +3702,20 @@ function countEditorialBibliographyWorks(
 
 function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
   if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
-  if (record.bibliography_exhausted === true) return false;
   const editorialWorkCount = countEditorialBibliographyWorks(record.articles);
   const missingPortrait = !record.avatar_r2_key && !record.avatar_source_url;
+  const needsBackfill = editorialWorkCount < MIN_SUFFICIENT_ARTICLES || missingPortrait;
+  if (!needsBackfill) return false;
+  if (record.bibliography_exhausted === true) {
+    // Exhaustion is only terminal for records written by the current discovery strategy.
+    // Older registries may have been marked exhausted before targeted byline/publication-index
+    // discovery existed; those sparse records must be revalidated once instead of staying frozen.
+    return (record.bibliography_discovery_version ?? 0) < AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION;
+  }
   // Revalidate until the textual bibliography reaches the documented initial target (20)
   // or a legitimate terminal exhausted marker exists. Podcast/video appearances are useful
   // supplemental works, but they must not satisfy the requirement to find the author's articles.
-  return editorialWorkCount < MIN_SUFFICIENT_ARTICLES || missingPortrait;
+  return true;
 }
 
 function didFetchPrimaryBibliographySource(params: {
@@ -3750,6 +3758,9 @@ async function enqueueIncompleteAuthorRevalidation(
   params?: { articleUrl?: string | null; handle?: string | null }
 ): Promise<void> {
   if (!shouldRevalidateIncompleteAuthorRecord(record)) return;
+  const legacyExhaustedStrategy =
+    record.bibliography_exhausted === true &&
+    (record.bibliography_discovery_version ?? 0) < AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION;
   const enqueuePromise = enqueueAuthorEnrichJob(
     env,
     {
@@ -3759,7 +3770,11 @@ async function enqueueIncompleteAuthorRevalidation(
       articleUrl: params?.articleUrl ?? null,
       handle: params?.handle ?? null,
       trigger: "incomplete_revalidate",
-      forceRefresh: false,
+      // Strategy-upgrade revalidation must bypass the ordinary negative-cache cooldown:
+      // an older exhaustive-looking terminal marker may otherwise suppress the one paid
+      // discovery pass needed to heal it. Cost remains bounded because the new record is
+      // written with the current discovery version.
+      forceRefresh: legacyExhaustedStrategy,
       dedupTtlMs: INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS,
     },
     ctx
@@ -4069,6 +4084,7 @@ async function finalizeAndPersistAuthorRecord(
     article_count: persistedArticles.length,
     fetched_page_urls: mergedLedgers.fetchedPageUrls,
     next_archive_urls: mergedLedgers.nextArchiveUrls,
+    bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
     bibliography_exhausted:
       mergedLedgers.nextArchiveUrls.length === 0 &&
       countEditorialBibliographyWorks(persistedArticles) < MIN_SUFFICIENT_ARTICLES &&
@@ -6301,6 +6317,7 @@ export async function handleAuthorArticlesPage(
     article_count: mergedArticles.length,
     fetched_page_urls: updatedLedgers.fetchedPageUrls,
     next_archive_urls: updatedLedgers.nextArchiveUrls,
+    bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
     bibliography_exhausted:
       updatedLedgers.nextArchiveUrls.length === 0 &&
       ((shouldRunContinuationDiscovery && continuationDeepSearchSucceeded && continuationAddedCount === 0) ||
@@ -6570,8 +6587,10 @@ export async function handleAuthorEnrichQueue(
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
   return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx) => {
     const resolveEnv = regEnv as AuthorResolveEnv;
-    // Skip redundant re-enrichment when a fresh (<24h) Registry record already exists and forceRefresh is false
-    if (!msg.forceRefresh && resolveEnv.CONTENT_BUCKET) {
+    // Skip redundant re-enrichment when a fresh (<24h) Registry record already exists.
+    // Manual force-refresh jobs bypass this check, but strategy-upgrade incomplete revalidation
+    // must still stop if a concurrent run has already written a current-version terminal record.
+    if ((!msg.forceRefresh || msg.trigger === "incomplete_revalidate") && resolveEnv.CONTENT_BUCKET) {
       const existing = await lookupAuthorRegistry(resolveEnv, {
         authorId: msg.authorId,
         domain: msg.domain,
@@ -6584,13 +6603,13 @@ export async function handleAuthorEnrichQueue(
           if (!needsIncompleteBackfill) {
             return;
           }
-        } else if (
-          existing.record.bibliography_exhausted === true ||
-          (!needsIncompleteBackfill &&
-            existing.record.avatar_r2_key &&
-            existing.record.articles.length >= MIN_SUFFICIENT_ARTICLES)
-        ) {
-          return;
+        } else if (!needsIncompleteBackfill) {
+          if (
+            existing.record.bibliography_exhausted === true ||
+            (existing.record.avatar_r2_key && existing.record.articles.length >= MIN_SUFFICIENT_ARTICLES)
+          ) {
+            return;
+          }
         }
       }
     }

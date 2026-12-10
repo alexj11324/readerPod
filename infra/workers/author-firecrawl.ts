@@ -45,6 +45,7 @@ export const FIRECRAWL_TRIGGER_MIN_ARTICLES = 20 as const;
 export const TARGET_INITIAL_ARTICLES = 20 as const;
 export const MAX_FIRECRAWL_SEARCH_LIMIT = 10 as const;
 export const MAX_DISCOVERED_PROFILE_SCRAPES = 4 as const;
+export const MAX_TARGETED_BIBLIOGRAPHY_EXTRA_PROFILE_SCRAPES = 2 as const;
 
 export type FirecrawlEndpointName =
   | "search"
@@ -1657,6 +1658,16 @@ export function isCleanAuthorWorkItem(
   return true;
 }
 
+function hasDatedOrExplicitWorkPath(url: string): boolean {
+  if (hasDatedArticleUrl(url)) return true;
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, "");
+    return ACADEMIC_WORK_URL_PATH_RE.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
 function hasGenuineMultiAuthorWorkSignal(input: {
   title: string;
   url: string;
@@ -1673,7 +1684,7 @@ function hasGenuineMultiAuthorWorkSignal(input: {
     return true;
   }
   if (isPureTaxonomyLabel(input.title)) {
-    return hasDatedArticleUrl(input.url);
+    return hasDatedOrExplicitWorkPath(input.url);
   }
   if (input.summary !== null) return true;
   if (hasDescriptiveHeadline(input.title)) return true;
@@ -3142,6 +3153,20 @@ function isProfilePageCandidate(url: string, authorName: string, title?: string 
   if (PROFILE_URL_SEGMENT_RE.test(url)) {
     return matchesAuthorToken;
   }
+  // University/author bibliography index pages are authoritative discovery sources even
+  // though they are not conventional `/author/<name>` profiles. Require an author-name
+  // match in the page title or URL so generic publication directories do not qualify.
+  try {
+    const pathname = new URL(url).pathname.toLowerCase();
+    if (
+      matchesAuthorToken &&
+      /(?:^|\/)(?:publications|bibliography|writing|articles)\/?$/i.test(pathname)
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
   const slug = authorName
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -3675,49 +3700,53 @@ export async function enrichAuthorViaFirecrawl(
     const discoveredProfileUrls: string[] = [];
     const rawSearchCandidates: FirecrawlAuthorArticle[] = [];
 
-    for (const r of searchRes.results) {
-      const normalizedProfile = !isX ? normalizeProfileCandidateUrl(r.url) : null;
-      if (
-        !isX &&
-        normalizedProfile &&
-        isProfilePageCandidate(normalizedProfile.profileUrl, cleanAuthor, r.title)
-      ) {
-        if (!feedUrl && normalizedProfile.discoveredFeedUrl) {
-          feedUrl = normalizedProfile.discoveredFeedUrl;
-        }
-        const candidateProfileUrl = normalizedProfile.profileUrl;
-        const canonP = canonicalizeFirecrawlUrl(candidateProfileUrl);
+    const ingestSearchResults = (results: FirecrawlSearchResultItem[]) => {
+      for (const r of results) {
+        const normalizedProfile = !isX ? normalizeProfileCandidateUrl(r.url) : null;
         if (
-          canonP &&
-          !discoveredProfileUrls.some((u) => canonicalizeFirecrawlUrl(u) === canonP)
+          !isX &&
+          normalizedProfile &&
+          isProfilePageCandidate(normalizedProfile.profileUrl, cleanAuthor, r.title)
         ) {
-          // Prefer profiles on primary domain first
-          const pHost = extractDomainFromUrl(candidateProfileUrl);
-          if (pHost === cleanDomain) {
-            discoveredProfileUrls.unshift(candidateProfileUrl);
-          } else {
-            discoveredProfileUrls.push(candidateProfileUrl);
+          if (!feedUrl && normalizedProfile.discoveredFeedUrl) {
+            feedUrl = normalizedProfile.discoveredFeedUrl;
           }
+          const candidateProfileUrl = normalizedProfile.profileUrl;
+          const canonP = canonicalizeFirecrawlUrl(candidateProfileUrl);
+          if (
+            canonP &&
+            !discoveredProfileUrls.some((u) => canonicalizeFirecrawlUrl(u) === canonP)
+          ) {
+            // Prefer profiles on primary domain first
+            const pHost = extractDomainFromUrl(candidateProfileUrl);
+            if (pHost === cleanDomain) {
+              discoveredProfileUrls.unshift(candidateProfileUrl);
+            } else {
+              discoveredProfileUrls.push(candidateProfileUrl);
+            }
+          }
+          continue;
         }
-        continue;
-      }
 
-      const itemDomain = extractDomainFromUrl(r.url) || cleanDomain;
-      const audioUrl = AUDIO_EXT_RE.test(r.url) ? r.url : null;
-      const contentKind = classifyFirecrawlContentKind(r.url, r.title, r.description, audioUrl);
-      rawSearchCandidates.push({
-        title: r.title,
-        url: r.url,
-        published_at: r.publishedAt,
-        summary: r.description,
-        source_name: itemDomain,
-        source_domain: itemDomain,
-        cover_image_url: r.imageUrl,
-        author_name: r.author,
-        content_kind: contentKind,
-        audio_url: audioUrl,
-      });
-    }
+        const itemDomain = extractDomainFromUrl(r.url) || cleanDomain;
+        const audioUrl = AUDIO_EXT_RE.test(r.url) ? r.url : null;
+        const contentKind = classifyFirecrawlContentKind(r.url, r.title, r.description, audioUrl);
+        rawSearchCandidates.push({
+          title: r.title,
+          url: r.url,
+          published_at: r.publishedAt,
+          summary: r.description,
+          source_name: itemDomain,
+          source_domain: itemDomain,
+          cover_image_url: r.imageUrl,
+          author_name: r.author,
+          content_kind: contentKind,
+          audio_url: audioUrl,
+        });
+      }
+    };
+
+    ingestSearchResults(searchRes.results);
 
     // Primary-domain profile discovery: when cross-web Search didn't return a profile URL on
     // `cleanDomain`, try ONE lightweight `/v2/map` (1 credit) on `https://<cleanDomain>` so the
@@ -3781,23 +3810,7 @@ export async function enrichAuthorViaFirecrawl(
         limit: 5,
       });
       if (podRes.ok) {
-        for (const r of podRes.results) {
-          const itemDomain = extractDomainFromUrl(r.url) || cleanDomain;
-          const audioUrl = AUDIO_EXT_RE.test(r.url) ? r.url : null;
-          const contentKind = classifyFirecrawlContentKind(r.url, r.title, r.description, audioUrl);
-          rawSearchCandidates.push({
-            title: r.title,
-            url: r.url,
-            published_at: r.publishedAt,
-            summary: r.description,
-            source_name: itemDomain,
-            source_domain: itemDomain,
-            cover_image_url: r.imageUrl,
-            author_name: r.author,
-            content_kind: contentKind,
-            audio_url: audioUrl,
-          });
-        }
+        ingestSearchResults(podRes.results);
       }
     }
 
@@ -3807,28 +3820,81 @@ export async function enrichAuthorViaFirecrawl(
     // authoritative profiles (primary publication, personal site, other publications/archives).
     // The 4-profile cap is a cost bound, not a completeness signal.
     let discoveredProfileScrapeCount = 0;
-    for (const candidateProfileUrl of discoveredProfileUrls) {
-      if (discoveredProfileScrapeCount >= MAX_DISCOVERED_PROFILE_SCRAPES) break;
-      if (
-        discoveredProfileScrapeCount > 0 &&
-        existingCount + countTextualFirecrawlWorks(articles) >= TARGET_INITIAL_ARTICLES
-      ) {
-        break;
+    const sortDiscoveredProfiles = () => {
+      discoveredProfileUrls.sort(
+        (a, b) =>
+          scoreDiscoveredProfileUrl(b, cleanDomain, cleanAuthor) -
+          scoreDiscoveredProfileUrl(a, cleanDomain, cleanAuthor)
+      );
+    };
+    const scrapeDiscoveredProfiles = async (scrapeLimit: number = MAX_DISCOVERED_PROFILE_SCRAPES) => {
+      sortDiscoveredProfiles();
+      for (const candidateProfileUrl of discoveredProfileUrls) {
+        if (discoveredProfileScrapeCount >= scrapeLimit) break;
+        if (
+          discoveredProfileScrapeCount > 0 &&
+          existingCount + countTextualFirecrawlWorks(articles) >= TARGET_INITIAL_ARTICLES
+        ) {
+          break;
+        }
+        const candidateHost = extractDomainFromUrl(candidateProfileUrl);
+        if (!candidateHost || scrapedProfileDomains.has(candidateHost)) continue;
+        if (!profileUrl) profileUrl = candidateProfileUrl;
+        sameAs.add(candidateProfileUrl);
+        if (isUrlInCanonicalSet(candidateProfileUrl, fetchedLedger)) continue;
+        endpointsUsed.add("scrape");
+        const profileScraped = await firecrawlScrapeAuthor(env, candidateProfileUrl, {
+          authorName: cleanAuthor,
+          isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) => candidateHost.endsWith(s)),
+          fetchedPageUrls: fetchedLedger,
+          timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
+        });
+        discoveredProfileScrapeCount += 1;
+        mergeScrapePage(profileScraped, candidateProfileUrl);
       }
-      const candidateHost = extractDomainFromUrl(candidateProfileUrl);
-      if (!candidateHost || scrapedProfileDomains.has(candidateHost)) continue;
-      if (!profileUrl) profileUrl = candidateProfileUrl;
-      sameAs.add(candidateProfileUrl);
-      if (isUrlInCanonicalSet(candidateProfileUrl, fetchedLedger)) continue;
-      endpointsUsed.add("scrape");
-      const profileScraped = await firecrawlScrapeAuthor(env, candidateProfileUrl, {
-        authorName: cleanAuthor,
-        isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) => candidateHost.endsWith(s)),
-        fetchedPageUrls: fetchedLedger,
-        timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
+    };
+
+    await scrapeDiscoveredProfiles();
+
+    // Broad entity search is intentionally not enough for sparse bibliographies: its top results
+    // are often podcasts, bookstore pages, and third-party reviews. When the textual target is
+    // still unmet, run one targeted bibliographic query shaped the way humans search for an
+    // author's works. This surfaces author archive pages and exact-byline essays that the broad
+    // entity query misses, without hardcoding any publisher domains.
+    const runTargetedBibliographicSearch = async (query: string) => {
+      const bibliographicRes = await firecrawlSearch(env, {
+        query,
+        // Keep all 10 slots in the long-tail web index instead of splitting 5/5 with recency-biased
+        // news results; older essays, author archive pages, and publication bibliographies are the
+        // exact evidence needed for sparse author entities.
+        sources: [{ type: "web" }],
+        limit: MAX_FIRECRAWL_SEARCH_LIMIT,
       });
-      discoveredProfileScrapeCount += 1;
-      mergeScrapePage(profileScraped, candidateProfileUrl);
+      if (!bibliographicRes.ok && bibliographicRes.error) {
+        errors.push(`search:${bibliographicRes.error}`);
+      }
+      ingestSearchResults(bibliographicRes.results);
+      // Reserve a small additional bounded scrape budget for high-precision bibliographic
+      // profiles; otherwise four broad-search directory/storefront profiles can consume the
+      // entire budget before the NYT/Atlantic-style author archives are even discovered.
+      await scrapeDiscoveredProfiles(
+        MAX_DISCOVERED_PROFILE_SCRAPES + MAX_TARGETED_BIBLIOGRAPHY_EXTRA_PROFILE_SCRAPES
+      );
+    };
+
+    const needsTargetedBibliography = () =>
+      !isX &&
+      Boolean(cleanAuthor) &&
+      existingCount + countTextualFirecrawlWorks(articles) < TARGET_INITIAL_ARTICLES;
+
+    if (needsTargetedBibliography()) {
+      await runTargetedBibliographicSearch(`"${cleanAuthor}" author articles essays`);
+    }
+    if (needsTargetedBibliography()) {
+      // Exact-byline search is the second human-shaped query facet: it is especially good at
+      // recovering books, essays, and older works whose pages do not contain the words
+      // "author articles essays" prominently enough to appear in the first targeted pass.
+      await runTargetedBibliographicSearch(`"${cleanAuthor}" "by ${cleanAuthor}"`);
     }
 
     // Step 2b: Partition search candidates into trusted (0 Jev calls) vs uncertain cross-web (1 batched Jev call)

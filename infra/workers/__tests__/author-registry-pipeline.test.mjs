@@ -21,6 +21,7 @@ import {
 } from "../author-firecrawl.ts";
 import {
   AUTHOR_AVATAR_CACHE_CONTROL,
+  AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_AVATAR_MAX_BYTES,
   authorRegistryByCompositeKey,
   authorRegistryByIdKey,
@@ -1165,11 +1166,29 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         { CONTENT_BUCKET: bucket },
         { ...baseRecord, bibliography_exhausted: true }
       );
+      const legacyExhaustedResp = await worker.fetch(new Request(url), env, ctx);
+      await ctx.flush();
+      const legacyExhaustedData = await legacyExhaustedResp.json();
+      assert.equal(legacyExhaustedData.bibliography_exhausted, true);
+      assert.equal(
+        queue.sent.length,
+        2,
+        "legacy exhausted sparse bibliographies written before targeted bibliographic discovery must revalidate once"
+      );
+
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        {
+          ...baseRecord,
+          bibliography_exhausted: true,
+          bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+        }
+      );
       const exhaustedResp = await worker.fetch(new Request(url), env, ctx);
       await ctx.flush();
       const exhaustedData = await exhaustedResp.json();
       assert.equal(exhaustedData.bibliography_exhausted, true);
-      assert.equal(queue.sent.length, 1, "legitimately exhausted sparse bibliographies must terminate without requeueing");
+      assert.equal(queue.sent.length, 2, "current-version legitimately exhausted sparse bibliographies must terminate without requeueing");
       assert.equal(externalFetchCount, 0);
     } finally {
       globalThis.fetch = originalFetch;

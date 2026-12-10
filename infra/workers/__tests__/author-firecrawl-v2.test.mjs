@@ -822,6 +822,146 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     }
   });
 
+  it("runs targeted bibliographic search and scrapes byline/publication-index sources for sparse bibliographies", async () => {
+    const originalFetch = globalThis.fetch;
+    const searchQueries = [];
+    const scrapedUrls = [];
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchQueries.push(body?.query);
+          if (body?.query === '"Sven Beckert"') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  {
+                    title: "Sven Beckert on How Capitalism Won",
+                    url: "https://podcasts.apple.com/us/podcast/sven-beckert-on-how-capitalism-won/id1693218758?i=1000746683830",
+                    description: "Podcast appearance",
+                  },
+                ],
+                news: [],
+              },
+            });
+          }
+          if (body?.query === '"Sven Beckert" author articles essays') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  { title: "Sven Beckert - The New York Times", url: "https://www.nytimes.com/by/sven-beckert" },
+                  { title: "Publications | Sven Beckert", url: "https://sbeckert.scholars.harvard.edu/publications" },
+                  {
+                    title: "Empire of Cotton",
+                    url: "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+                    description: "By Sven Beckert",
+                    author: "Sven Beckert",
+                  },
+                  {
+                    title: "Slavery and Capitalism",
+                    url: "https://www.chronicle.com/article/slavery-and-capitalism/",
+                    description: "By Sven Beckert",
+                    author: "Sven Beckert",
+                  },
+                ],
+                news: [],
+              },
+            });
+          }
+          if (body?.query === '"Sven Beckert" "by Sven Beckert"') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  {
+                    title: "Empire of Cotton by Sven Beckert",
+                    url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+                    description: "By Sven Beckert",
+                    author: "Sven Beckert",
+                  },
+                ],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          scrapedUrls.push(body?.url);
+          if (body?.url === "https://www.nytimes.com/by/sven-beckert") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: [
+                  "# Sven Beckert - The New York Times",
+                  "",
+                  "## [The Old Order Is Dead. Do Not Resuscitate.](https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html)",
+                  "Nov. 4, 2025 — Guest essay by Sven Beckert.",
+                  "",
+                  "## [How Sweet It Is. And How Malignant.](https://www.nytimes.com/2018/07/23/books/review/james-walvin-sugar.html)",
+                  "July 23, 2018 — Nonfiction review by Sven Beckert.",
+                ].join("\n"),
+                links: [],
+                metadata: { sourceURL: body.url, author: "Sven Beckert" },
+              },
+            });
+          }
+          if (body?.url === "https://sbeckert.scholars.harvard.edu/publications") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: [
+                  "# Publications | Sven Beckert",
+                  "",
+                  "[From Tuskegee to Togo](https://www.jstor.org/stable/3659276?seq=1)",
+                ].join("\n"),
+                links: [],
+                metadata: { sourceURL: body.url },
+              },
+            });
+          }
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+        },
+        { FIRECRAWL_API_KEY: "fc-targeted-bibliography-test" }
+      );
+
+      assert.ok(searchQueries.includes('"Sven Beckert" author articles essays'));
+      assert.ok(searchQueries.includes('"Sven Beckert" "by Sven Beckert"'));
+      assert.ok(scrapedUrls.includes("https://www.nytimes.com/by/sven-beckert"));
+      assert.ok(scrapedUrls.includes("https://sbeckert.scholars.harvard.edu/publications"));
+      for (const expected of [
+        "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html",
+        "https://www.nytimes.com/2018/07/23/books/review/james-walvin-sugar.html",
+        "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+        "https://www.chronicle.com/article/slavery-and-capitalism/",
+        "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+      ]) {
+        assert.ok(
+          res.articles.some((article) => article.url === expected),
+          `targeted bibliographic discovery must include ${expected}`
+        );
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("makes 0 Jev calls when all articles come from an official scraped profile page, and falls back deterministically when Jev is unconfigured", async () => {
     const originalFetch = globalThis.fetch;
     let jevCalled = 0;
