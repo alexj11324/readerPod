@@ -354,6 +354,92 @@ paths:
         '204':
           description: Unsubscribed cleanly
 
+  /internal/feeds/due:
+    get:
+      operationId: listDueInternalFeeds
+      summary: List at most 100 shared FeedSource records due for polling (Cloudflare Worker service-only)
+      security:
+        - workerSecret: []
+      responses:
+        '200':
+          description: Due feeds bounded for one 15-minute workflow tick
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [feeds]
+                properties:
+                  feeds:
+                    type: array
+                    maxItems: 100
+                    items:
+                      $ref: '#/components/schemas/InternalDueFeed'
+
+  /internal/feeds/{feed_id}/poll:
+    post:
+      operationId: pollInternalFeed
+      summary: Poll one RSS/Atom feed through the mature backend feedparser ingestion service
+      security:
+        - workerSecret: []
+      parameters:
+        - name: feed_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Feed polled idempotently with ETag/Last-Modified/backoff semantics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalPollFeedResponse'
+        '404':
+          description: Feed source not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Stale workflow snapshot conflicts with authoritative feed identity
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /internal/imports/process:
+    post:
+      operationId: processInternalImportJob
+      summary: Process one queued extraction ImportJob idempotently for Cloudflare import-job queue redelivery
+      security:
+        - workerSecret: []
+      responses:
+        '200':
+          description: Import extraction completed, fell back, failed terminally, or was already deduplicated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalImportProcessResponse'
+        '404':
+          description: Import job or associated library item not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Queue payload conflicts with the authoritative ImportJob user or URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Another queue delivery currently holds the short processing lease; caller must retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
 components:
   securitySchemes:
     clerkBearerAuth:
@@ -361,8 +447,69 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: Clerk-issued JWT verified via Clerk JWKS
+    workerSecret:
+      type: apiKey
+      in: header
+      name: X-Worker-Secret
+      description: Cloudflare Worker service-to-service shared secret (never user-forwarded)
 
   schemas:
+
+    InternalDueFeed:
+      type: object
+      required: [id, canonical_feed_url]
+      properties:
+        id:
+          type: string
+          format: uuid
+        canonical_feed_url:
+          type: string
+          format: uri
+        etag:
+          type: string
+        last_modified:
+          type: string
+
+    InternalPollFeedResponse:
+      type: object
+      required: [feed_id, status, entries_created, entries_skipped, new_import_jobs]
+      properties:
+        feed_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [ok, not_modified, error]
+        entries_created:
+          type: integer
+          minimum: 0
+        entries_skipped:
+          type: integer
+          minimum: 0
+        new_import_jobs:
+          type: array
+          items:
+            type: object
+        error_code:
+          type: string
+          nullable: true
+
+    InternalImportProcessResponse:
+      type: object
+      required: [job_id, status, deduplicated]
+      properties:
+        job_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [queued, fetching, parsing, completed, fallback, failed]
+        deduplicated:
+          type: boolean
+        error_category:
+          type: string
+          nullable: true
+
     ImportResponse:
       type: object
       required: [deduplicated, library_item]
