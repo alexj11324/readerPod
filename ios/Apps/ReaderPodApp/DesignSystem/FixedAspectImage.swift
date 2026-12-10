@@ -74,6 +74,7 @@ public final class RemoteImageCache: @unchecked Sendable {
     public static let defaultMaxPixelSize = 1600
 
     private let lock = OSAllocatedUnfairLock()
+    private let diskMetaLock = OSAllocatedUnfairLock()
     private let memoryCache = NSCache<CacheKeyBox, UIImage>()
     private var inFlightTasks: [String: InFlightEntry] = [:]
     private var diskWriteCount: Int = 0
@@ -528,12 +529,12 @@ public final class RemoteImageCache: @unchecked Sendable {
     }
 
     private func ensureDiskDirectoryIfNeeded() {
-        lock.lock()
+        diskMetaLock.lock()
         let alreadyEnsured = didEnsureDiskDirectory
         if !alreadyEnsured {
             didEnsureDiskDirectory = true
         }
-        lock.unlock()
+        diskMetaLock.unlock()
         if !alreadyEnsured {
             try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
         }
@@ -545,10 +546,10 @@ public final class RemoteImageCache: @unchecked Sendable {
         let fileURL = diskDirectory.appendingPathComponent(diskKey)
         try? data.write(to: fileURL, options: .atomic)
 
-        lock.lock()
+        diskMetaLock.lock()
         diskWriteCount += 1
         let shouldPrune = diskWriteCount.isMultiple(of: 25)
-        lock.unlock()
+        diskMetaLock.unlock()
 
         if shouldPrune {
             let dir = diskDirectory

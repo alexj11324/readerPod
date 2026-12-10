@@ -250,10 +250,8 @@ public struct ArticleReaderView: View {
                 let previewTextBlocks = blocks.filter { $0.blockType != "image" && $0.blockType != "video" }
                 let articleRefererURL = ImageRefererPolicy.originReferer(forArticleURLString: currentItem.canonicalURL)
                 let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
-                    accessState: currentItem.accessState,
-                    bodyCompleteness: currentItem.bodyCompleteness,
-                    importStatus: currentItem.importStatus,
-                    proseBlockCount: previewTextBlocks.count,
+                    accessState: currentItem.accessState, bodyCompleteness: currentItem.bodyCompleteness,
+                    importStatus: currentItem.importStatus, proseBlockCount: previewTextBlocks.count,
                     isTranscriptOrMedia: currentItem.isTranscriptItem
                 )
                 let isPaywallHandoff = openAction == .showPaywallHandoff
@@ -346,9 +344,11 @@ public struct ArticleReaderView: View {
                                     )
                                 }
 
-                                let hasSubstantialBody = currentItem.bodyCompleteness == .full && previewTextBlocks.count >= 5
+                                let isVerifiedOrLegacyFull = currentItem.bodyCompleteness == .full
+                                    || (currentItem.bodyCompleteness == .unknown && currentItem.importStatus == "ready" && previewTextBlocks.count >= 2)
+                                let hasSubstantialBody = isVerifiedOrLegacyFull && previewTextBlocks.count >= 5
                                 let showsAccessBanner = !currentItem.isTranscriptItem && !hasSubstantialBody
-                                    && (currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull || currentItem.bodyCompleteness != .full)
+                                    && (currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull || !isVerifiedOrLegacyFull)
                                 if showsAccessBanner {
                                     AccessStateBannerView(
                                         accessState: currentItem.accessState,
