@@ -21,7 +21,16 @@ interface R2HTTPMetadata {
   cacheExpiry?: Date;
 }
 
+interface R2Conditional {
+  etagMatches?: string;
+  etagDoesNotMatch?: string;
+  uploadedBefore?: Date;
+  uploadedAfter?: Date;
+  secondsGranularity?: boolean;
+}
+
 interface R2PutOptions {
+  onlyIf?: R2Conditional | Headers;
   httpMetadata?: R2HTTPMetadata;
   customMetadata?: Record<string, string>;
 }
@@ -29,6 +38,8 @@ interface R2PutOptions {
 interface R2ObjectBody {
   readonly key: string;
   readonly size: number;
+  readonly etag?: string;
+  readonly httpEtag?: string;
   readonly body: ReadableStream | null;
   readonly httpMetadata?: R2HTTPMetadata;
   readonly customMetadata?: Record<string, string>;

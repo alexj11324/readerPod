@@ -461,7 +461,10 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         let parsedDate = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(publishedAt))
             ?? (try? Date.ISO8601FormatStyle().parse(publishedAt))
             ?? Date()
-        let resolvedAuthors = authors.isEmpty ? [sourceName] : authors
+        // `authors` is semantic attribution evidence only. Presentation may still fall back to
+        // `primaryAuthor`/`sourceName`, but a discovery channel must never become an implicit author
+        // that can be muted across unrelated publishers.
+        let resolvedAuthors = authors
         let fallbackTopic = topics.first?.capitalized ?? sourceName
         let resolvedReasonKind: DiscoverReasonKind = {
             if let reasonType, let parsed = DiscoverReasonKind(rawValue: reasonType) {

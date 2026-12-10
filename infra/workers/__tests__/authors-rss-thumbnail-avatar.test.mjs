@@ -12,6 +12,7 @@ import {
 } from "../author-rsshub.ts";
 import {
   backfillMissingArticleCovers,
+  extractArticlesFromHtml,
   extractAuthorPortraitImgFromHtml,
   extractProfileBioFromHtml,
   handleAuthorResolve,
@@ -90,6 +91,51 @@ function createCatalogBucket(items) {
 }
 
 describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", () => {
+  it("extracts editorial headlines from complex article cards without concatenating metadata, summaries, or bylines", () => {
+    const html = `<!doctype html><html><body><main>
+      <a href="/essays/we-need-to-rethink-global-capitalism-to-see-asias-role">
+        <div class="card">
+          <div><img alt="Medieval painting of traders" src="cover.jpg" /></div>
+          <button><span>Save</span></button>
+          <p><span>essay</span><span>Global history</span></p>
+          <p class="font-serif">The whole of capitalism</p>
+          <p>The economic order that made the modern world is as much Asian as European. Only its full history can explain the present</p>
+          <p>Sven Beckert</p>
+        </div>
+      </a>
+      <a href="/essays/the-capitalist-transformations-of-the-countryside">
+        <div class="card">
+          <p><span>essay</span><span>Global history</span></p>
+          <p class="font-serif">Ever more land and labour</p>
+          <p>Centuries of capitalism saw the global countryside ruthlessly converted into cheap commodities. But at what cost?</p>
+          <p>Sven Beckert &amp; Ulbe Bosma</p>
+        </div>
+      </a>
+    </main></body></html>`;
+
+    const articles = extractArticlesFromHtml(
+      html,
+      "https://aeon.example/users/sven-beckert",
+      "aeon.example",
+      "aeon.example",
+      { isPersonalSite: false }
+    );
+
+    assert.deepEqual(
+      articles.map((a) => ({ title: a.title, url: a.url })),
+      [
+        {
+          title: "The whole of capitalism",
+          url: "https://aeon.example/essays/we-need-to-rethink-global-capitalism-to-see-asias-role",
+        },
+        {
+          title: "Ever more land and labour",
+          url: "https://aeon.example/essays/the-capitalist-transformations-of-the-countryside",
+        },
+      ]
+    );
+  });
+
   it("builds accent-safe slugs, CMS feed candidates, and parent profile URLs generically", () => {
     assert.equal(buildAuthorSlug("Erica Klarreich"), "erica-klarreich");
     assert.equal(buildAuthorSlug("José Álvarez"), "jose-alvarez");
@@ -184,6 +230,21 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         }
 
         if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/?paged=4") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Erica Klarreich – Science Journal",
+              items: Array.from({ length: 6 }, (_, i) => ({
+                title: `Mathematics Story ${i + 19}`,
+                url: `https://www.science-journal.example/2026/math-story-${i + 19}/`,
+                pubDate: `Tue, 0${6 - i} Sep 2026 10:00:00 GMT`,
+                coverUrl: `https://cdn.science-journal.example/covers/math-${i + 19}.jpg`,
+              })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+
+        if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/?paged=5") {
           return new Response("Not Found", { status: 404 });
         }
 
@@ -254,7 +315,8 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         data.bio && data.bio.includes("journalist and mathematician"),
         `Expected real profile bio (not boilerplate), got: ${data.bio}`
       );
-      assert.equal(data.articles.length, 18, "Should paginate 3 pages x 6 items = 18 articles");
+      assert.equal(data.articles.length, 20, "Resolve payload should return the first 20-item page");
+      assert.equal(data.article_count, 24, "Registry should persist all 4 pages x 6 items = 24 articles");
       assert.equal(
         data.articles.every((a) => Boolean(a.cover_image_url && a.published_at)),
         true,

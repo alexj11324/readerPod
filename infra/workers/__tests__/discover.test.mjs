@@ -27,6 +27,7 @@ import {
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
 } from "../discover.ts";
+import { buildCompleteDiscoverSourceAccessRegistry } from "../discover-source-registry.ts";
 import {
   extractXPostOrArticleViaFxTwitter,
   handleWebExtract,
@@ -174,6 +175,45 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
+
+  it("registers every active free entrance and explicitly excludes paid/unverified discovery paths", () => {
+    const registry = buildCompleteDiscoverSourceAccessRegistry(CURATED_DISCOVER_SOURCES);
+    const bySlug = new Map(registry.map((entry) => [entry.slug, entry]));
+    for (const source of CURATED_DISCOVER_SOURCES) {
+      const entry = bySlug.get(source.slug);
+      assert.ok(entry, `Missing access audit for active source ${source.slug}`);
+      assert.equal(entry.entrance_url, source.feedUrl);
+      assert.equal(entry.observed_request_cost_usd, 0);
+      assert.ok(entry.public_fields.includes("canonical_url"));
+      assert.ok(entry.reuse_condition.includes("no paywall bypass"));
+    }
+
+    for (const slug of [
+      "nytimes-homepage",
+      "bbc-news-top",
+      "medium-topic-technology",
+      "mediagazer",
+      "sunday-long-read",
+      "hacker-news-algolia-evergreen",
+    ]) {
+      assert.equal(bySlug.get(slug)?.status, "active_validated_free_public", `${slug} should carry live free-entry validation state`);
+    }
+
+    for (const slug of [
+      "mediumapi",
+      "letterstats",
+      "longreads-weekly-top-5",
+      "xworkmind-paid-api",
+      "firecrawl-cloud-discovery",
+      "paid-search-apify-exa-alexandria",
+      "the-browser-sample",
+    ]) {
+      assert.equal(bySlug.get(slug)?.status, "excluded_paid_or_membership", `${slug} must remain excluded`);
+    }
+    assert.equal(bySlug.get("the-electric-typewriter")?.status, "candidate_unverified");
+    assert.equal(bySlug.get("scour-public-curation")?.status, "candidate_unverified");
+  });
+
   it("parseRssOrAtomFeed parses RSS 2.0 & Atom 1.0, strips tracking params, extracts cover images, and deduplicates", () => {
     const quantaSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine");
     const simonSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "simon-willison");
@@ -234,6 +274,70 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.ok(bucket.store.has("discover/catalog_v1.json"));
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("daily refresh carries forward recovered origin metadata for recurring sparse feed entries", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = makeMemoryR2Bucket();
+    const canonicalUrl = "https://www.quantamagazine.org/recovered-origin-story-20261209";
+    const priorItem = {
+      id: "prior-1",
+      canonical_url: canonicalUrl,
+      title: "Recovered Origin Title",
+      summary: "Recovered publisher description from the origin page.",
+      author_name: "Jane Reporter",
+      author_slug: "jane-reporter",
+      source_slug: "quanta-magazine",
+      source_name: "Quanta Magazine",
+      source_domain: "quantamagazine.org",
+      cover_image_url: "https://www.quantamagazine.org/images/recovered.jpg",
+      cover_image_width: 1200,
+      cover_image_height: 675,
+      cover_image_aspect_ratio: 1.778,
+      cover_image_probed: true,
+      metadata_enrichment_state: "succeeded",
+      metadata_enriched_at: "2026-12-09T05:00:00.000Z",
+      metadata_next_retry_at: "2027-01-08T05:00:00.000Z",
+      detected_language: "en",
+      topics: ["science"],
+      reading_time_minutes: 9,
+      word_count: 2025,
+      published_at: "2026-12-08T10:00:00.000Z",
+      curation_at: "2026-12-09T04:00:00.000Z",
+      discovered_at: "2026-12-09T04:00:00.000Z",
+      quality_weight: 0.93,
+      content_kind: "article",
+      rights_state: "metadata_only",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ version: 1, generated_at: "2026-12-09T04:00:00.000Z", items: [priorItem] }));
+    const source = {
+      ...CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine"),
+      feedUrl: "https://www.quantamagazine.org/test-feed.xml",
+    };
+    const sparseFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Quanta</title>
+      <item><title>Feed title without origin metadata</title><link>${canonicalUrl}</link><description></description></item>
+      </channel></rss>`;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(sparseFeed, { status: 200, headers: { "content-type": "application/rss+xml" } });
+    try {
+      const snapshot = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket },
+        undefined,
+        [source],
+        { dailyRunDate: "2026-12-10", force: true, enrichCovers: false }
+      );
+      assert.equal(snapshot.item_count, 1);
+      const item = snapshot.items[0];
+      assert.equal(item.summary, priorItem.summary);
+      assert.equal(item.author_name, priorItem.author_name);
+      assert.equal(item.published_at, priorItem.published_at);
+      assert.equal(item.curation_at, priorItem.curation_at);
+      assert.equal(item.metadata_enrichment_state, "succeeded");
+      assert.equal(item.cover_image_url, priorItem.cover_image_url);
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
     }
   });
 
@@ -874,7 +978,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(alItems[0].source_domain, "evankindley.substack.com");
   });
 
-  it("upgrades Guardian 140px RSS thumbnails to 1200px clean master URLs, unwraps broken Longreads Jetpack CDN, and excludes no-image articles from Discover", () => {
+  it("upgrades Guardian 140px RSS thumbnails to 1200px clean master URLs, unwraps broken Longreads Jetpack CDN, while keeping no-cover articles eligible as text cards", () => {
     const guardianBlock = `
       <media:content width="140" url="https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=140&amp;quality=85&amp;auto=format&amp;fit=max&amp;s=833f" />
       <media:content width="460" url="https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=460&amp;quality=85&amp;auto=format&amp;fit=max&amp;s=999a" />
@@ -906,7 +1010,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     pngHeader.set([0x00, 0x00, 0x04, 0xb0, 0x00, 0x00, 0x01, 0xe0], 16);
     assert.deepEqual(parseImageDimensionsFromBytes(pngHeader), { width: 1200, height: 480 });
 
-    // Strict visual gate excludes plain-text (no-cover) essays when >= 4 illustrated items exist
+    // Cover absence is not an article-quality gate: text cards stay eligible, while qualified covers only receive a ranking bonus.
     const nowMs = Date.now();
     const mixedCatalog = [
       ...buildSyntheticSnapshot().items.slice(0, 6),
@@ -937,8 +1041,13 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     });
     assert.equal(
       ranked.some((r) => r.item.canonical_url === "https://paulgraham.com/ace.html"),
+      true,
+      "Articles without qualified high-res cover images must remain eligible as text cards"
+    );
+    assert.equal(
+      ranked[0].item.canonical_url === "https://paulgraham.com/ace.html",
       false,
-      "Articles without qualified high-res cover images must be excluded from Discover visual sections"
+      "Qualified illustrated articles should outrank otherwise comparable no-cover articles"
     );
   });
 
@@ -1336,4 +1445,141 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("unwraps Mediagazer headline links and Longreads editor picks to original publisher articles", () => {
+    const mediagazerSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "mediagazer");
+    assert.ok(mediagazerSource);
+    const mediagazerXml = `<?xml version="1.0"?><rss version="2.0"><channel><item>
+      <title>OpenAI expands its Axios deal to fund 14 new local markets (Sara Fischer/Axios)</title>
+      <link>https://mediagazer.com/261209/p23#a261209p23</link>
+      <description><![CDATA[<A HREF="https://www.axios.com/2026/12/09/openai-axios-local-expansion-14-new-markets"><IMG SRC="http://mediagazer.com/261209/i23.jpg"></A>
+      <P>Sara Fischer / <A HREF="https://www.axios.com/">Axios</A>:<BR><SPAN><B><A HREF="https://www.axios.com/2026/12/09/openai-axios-local-expansion-14-new-markets">OpenAI expands its Axios deal</A></B></SPAN> &mdash; OpenAI is funding the launch.</P>]]></description>
+      <pubDate>Wed, 09 Dec 2026 19:55:01 -0500</pubDate>
+    </item></channel></rss>`;
+    const mediaItems = parseRssOrAtomFeed(mediagazerXml, mediagazerSource);
+    assert.equal(mediaItems.length, 1);
+    assert.equal(mediaItems[0].canonical_url, "https://www.axios.com/2026/12/09/openai-axios-local-expansion-14-new-markets");
+    assert.equal(mediaItems[0].source_domain, "axios.com");
+    assert.equal(mediaItems[0].author_name, "Sara Fischer");
+    assert.equal(mediaItems[0].source_name, "Axios");
+
+    const longreadsSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "longreads");
+    assert.ok(longreadsSource);
+    const longreadsXml = `<?xml version="1.0"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><item>
+      <title>What Can We Learn From the Absurdity of Boltzmann Brains?</title>
+      <link>https://longreads.com/2026/12/09/boltzmann-brains-quanta/</link>
+      <dc:creator><![CDATA[Peter Rubin]]></dc:creator>
+      <pubDate>Wed, 09 Dec 2026 13:00:00 +0000</pubDate>
+      <description><![CDATA[“Statistical mechanics suggests that we could be disembodied brains at the end of the universe.”]]></description>
+      <content:encoded><![CDATA[<p>Curator note about the article.</p><div><a class="wp-block-button__link" href="https://www.quantamagazine.org/what-can-we-learn-from-the-absurdity-of-boltzmann-brains-20261207/?src=longreads">Read the story</a></div>]]></content:encoded>
+    </item></channel></rss>`;
+    const longreadItems = parseRssOrAtomFeed(longreadsXml, longreadsSource);
+    assert.equal(longreadItems.length, 1);
+    assert.equal(longreadItems[0].canonical_url, "https://www.quantamagazine.org/what-can-we-learn-from-the-absurdity-of-boltzmann-brains-20261207");
+    assert.equal(longreadItems[0].source_domain, "quantamagazine.org");
+    assert.equal(longreadItems[0].published_at, null);
+    assert.equal(longreadItems[0].curation_at, "2026-12-09T13:00:00.000Z");
+    assert.notEqual(longreadItems[0].author_name, "Peter Rubin", "Curator byline must not be misrepresented as original author");
+  });
+
+  it("hydrates HN Algolia historical best articles as free evergreen supply", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const hnSource = {
+      slug: "hn-algolia-test",
+      name: "HN Algolia Test",
+      domain: "news.ycombinator.com",
+      feedUrl: "https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=2&numericFilters=points%3E500",
+      topics: ["tech"],
+      kind: "curator",
+      qualityWeight: 0.9,
+      typicalReadMinutes: 7,
+      adapter: "hn_algolia",
+      sourceCategory: "tech_community",
+      isActive: true,
+      isLinkAggregator: true,
+      dailyCandidateBudget: 2,
+    };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      assert.ok(String(url).startsWith("https://hn.algolia.com/api/v1/search"));
+      return new Response(JSON.stringify({
+        hits: [
+          {
+            objectID: "16582136",
+            title: "Stephen Hawking has died",
+            url: "https://www.bbc.com/news/uk-43396008?utm_source=hn",
+            author: "Cogito",
+            points: 6015,
+            created_at_i: 1520999430,
+          },
+        ],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    try {
+      const snapshot = await refreshDiscoverCatalog({ CONTENT_BUCKET: bucket }, undefined, [hnSource], { enrichCovers: false });
+      assert.equal(snapshot.item_count, 1);
+      assert.equal(snapshot.items[0].canonical_url, "https://www.bbc.com/news/uk-43396008");
+      assert.equal(snapshot.items[0].source_domain, "bbc.com");
+      assert.equal(snapshot.items[0].external_guid, "hn:16582136");
+      assert.equal(snapshot.items[0].external_bookmarks, 6015);
+      assert.equal(snapshot.items[0].published_at, null);
+      assert.equal(snapshot.items[0].curation_at, "2018-03-14T03:50:30.000Z");
+      assert.equal(snapshot.items[0].author_name, "", "HN submitters must not be presented as publisher bylines");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("prevents cross-section duplicate articles when the catalog has enough distinct qualified candidates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const now = Date.now();
+    const items = [];
+    for (let i = 0; i < 72; i += 1) {
+      const minutes = i % 2 === 0 ? 14 + (i % 5) : 3 + (i % 3);
+      items.push({
+        id: `dedup-${i}`,
+        canonical_url: `https://publisher-${i}.example.com/articles/story-${i}`,
+        title: `Distinct high quality public essay number ${i}`,
+        summary: `Detailed reporting and analysis for essay ${i}.`,
+        author_name: `Author ${i}`,
+        author_slug: `author-${i}`,
+        source_slug: `source-${i}`,
+        source_name: `Publisher ${i}`,
+        source_domain: `publisher-${i}.example.com`,
+        cover_image_url: `https://publisher-${i}.example.com/cover-${i}.jpg`,
+        cover_image_width: 1200,
+        cover_image_height: 675,
+        cover_image_probed: true,
+        detected_language: "en",
+        topics: [i % 3 === 0 ? "ai" : i % 3 === 1 ? "science" : "culture"],
+        reading_time_minutes: minutes,
+        word_count: minutes * 225,
+        published_at: new Date(now - (i + 1) * 3_600_000).toISOString(),
+        quality_weight: 0.95,
+      });
+    }
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: new Date(now).toISOString(),
+      items,
+    }));
+    const response = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/feed"),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    const seen = new Map();
+    for (const section of body.sections) {
+      for (const card of section.cards) {
+        assert.equal(
+          seen.has(card.canonical_url),
+          false,
+          `${card.canonical_url} duplicated in ${seen.get(card.canonical_url)} and ${section.slug}`
+        );
+        seen.set(card.canonical_url, section.slug);
+      }
+    }
+  });
+
 });

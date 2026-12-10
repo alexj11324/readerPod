@@ -33,7 +33,7 @@ import {
   mirrorAuthorAvatarToR2,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import { handleAuthorResolve } from "../authors.ts";
+import { handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
 import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
 import { handleWebExtract } from "../extract.ts";
 import worker from "../index.ts";
@@ -693,7 +693,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
     }
   });
 
-  it("skips Layer 2 Firecrawl Cloud completely when Layer 1 already returns avatar and >= 5 articles", async () => {
+  it("skips Layer 2 Firecrawl Cloud completely when Layer 1 already returns avatar and >= 20 textual articles", async () => {
     const originalFetch = globalThis.fetch;
     let firecrawlCalls = 0;
     try {
@@ -718,11 +718,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
           return new Response(
             `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
               <title>Sora Patel</title>
-              <item><title>Post One</title><link>https://complete-blog.example/p1</link><dc:creator>Sora Patel</dc:creator></item>
-              <item><title>Post Two</title><link>https://complete-blog.example/p2</link><dc:creator>Sora Patel</dc:creator></item>
-              <item><title>Post Three</title><link>https://complete-blog.example/p3</link><dc:creator>Sora Patel</dc:creator></item>
-              <item><title>Post Four</title><link>https://complete-blog.example/p4</link><dc:creator>Sora Patel</dc:creator></item>
-              <item><title>Post Five</title><link>https://complete-blog.example/p5</link><dc:creator>Sora Patel</dc:creator></item>
+              ${Array.from({ length: 20 }, (_, i) => `<item><title>Post ${i + 1}</title><link>https://complete-blog.example/p${i + 1}</link><dc:creator>Sora Patel</dc:creator></item>`).join("\n")}
             </channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
@@ -739,10 +735,10 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
       );
       assert.equal(resp.status, 200);
       const data = await resp.json();
-      assert.equal(firecrawlCalls, 0, "Firecrawl must NOT run when Layer 1 already delivered avatar + >= 5 articles");
+      assert.equal(firecrawlCalls, 0, "Firecrawl must NOT run when Layer 1 already delivered avatar + >= 20 textual articles");
       assert.equal(data.enrichment_layer, "native_rss");
       assert.equal(data.enrichment_status, "completed");
-      assert.equal(data.articles.length, 5);
+      assert.equal(data.articles.length, 20);
       assert.equal(data.avatar_url, "https://complete-blog.example/sora.png");
     } finally {
       globalThis.fetch = originalFetch;
@@ -990,8 +986,12 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         rsshub_route: null,
         bio: "Mathematician.",
         same_as: [],
-        articles: [{ title: "Notes on Engine", url: "https://writer-cache.example/notes" }],
-        article_count: 1,
+        articles: Array.from({ length: 20 }, (_, i) => ({
+          title: `Ada bibliography work ${i + 1}`,
+          url: `https://writer-cache.example/ada-work-${i + 1}`,
+          content_kind: "article",
+        })),
+        article_count: 20,
         source: "json_ld_author_image",
         enrichment_layer: "native_rss",
         enrichment_status: "completed",
@@ -1020,8 +1020,12 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         rsshub_route: null,
         bio: "Compiler pioneer.",
         same_as: [],
-        articles: [{ title: "FLOW-MATIC", url: "https://writer-cache.example/flowmatic" }],
-        article_count: 1,
+        articles: [
+          { title: "FLOW-MATIC", url: "https://writer-cache.example/flowmatic" },
+          { title: "COBOL Notes", url: "https://writer-cache.example/cobol-notes" },
+          { title: "Compilers and Machines", url: "https://writer-cache.example/compilers-machines" },
+        ],
+        article_count: 3,
         source: "firecrawl_scrape",
         enrichment_layer: "firecrawl",
         enrichment_status: "completed",
@@ -1079,6 +1083,621 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(queue.sent[0].authorId, staleId);
       assert.equal(queue.sent[0].trigger, "stale_revalidate");
       assert.equal(externalFetchCount, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("fresh partial cache HIT schedules bounded incomplete bibliography revalidation with dedup cooldown and exhausts cleanly", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "partial-outlet.example",
+      authorName: "Sparse Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    const baseRecord = {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "partial-outlet.example",
+      display_name: "Sparse Writer",
+      normalized_name: "sparse writer",
+      is_personal_site: false,
+      avatar_source_url: "https://cdn.partial-outlet.example/sparse.jpg",
+      avatar_r2_key: null,
+      avatar_source: "json_ld_author_image",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://partial-outlet.example/users/sparse-writer",
+      rsshub_route: null,
+      bio: "Contributing writer.",
+      same_as: [],
+      articles: [
+        {
+          title: "A substantial reported essay",
+          url: "https://partial-outlet.example/2026/01/02/a-substantial-reported-essay",
+          published_at: "2026-01-02T10:00:00Z",
+        },
+      ],
+      article_count: 1,
+      source: "json_ld_author_image",
+      enrichment_layer: "native_signals",
+      enrichment_status: "partial",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, baseRecord);
+
+    const originalFetch = globalThis.fetch;
+    let externalFetchCount = 0;
+    try {
+      globalThis.fetch = async () => {
+        externalFetchCount += 1;
+        throw new Error("fresh partial Registry HIT must remain R2/queue-only and never scrape upstream inline");
+      };
+      const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+      const url = "https://api.readerpod.app/v1/authors/resolve?domain=partial-outlet.example&author=Sparse%20Writer";
+
+      const firstResp = await worker.fetch(new Request(url), env, ctx);
+      await ctx.flush();
+      assert.equal(firstResp.status, 200);
+      assert.equal(firstResp.headers.get("X-ReaderPod-Author-Cache"), "HIT");
+      const firstData = await firstResp.json();
+      assert.equal(firstData.bibliography_exhausted, false);
+      assert.equal(queue.sent.length, 1);
+      assert.equal(queue.sent[0].kind, "author_enrich");
+      assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+      assert.equal(queue.sent[0].forceRefresh, undefined);
+      assert.equal(queue.sent[0].authorId, authorId);
+
+      const secondResp = await worker.fetch(new Request(url), env, ctx);
+      await ctx.flush();
+      assert.equal(secondResp.status, 200);
+      assert.equal(queue.sent.length, 1, "R2 negative-cache dedup cooldown must prevent repeated paid re-enrichment");
+
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        { ...baseRecord, bibliography_exhausted: true }
+      );
+      const exhaustedResp = await worker.fetch(new Request(url), env, ctx);
+      await ctx.flush();
+      const exhaustedData = await exhaustedResp.json();
+      assert.equal(exhaustedData.bibliography_exhausted, true);
+      assert.equal(queue.sent.length, 1, "legitimately exhausted sparse bibliographies must terminate without requeueing");
+      assert.equal(externalFetchCount, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("completed cross-platform records still revalidate when the primary publisher bibliography is sparse", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "aeon.example",
+      authorName: "Sparse Essayist",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "aeon.example",
+        display_name: "Sparse Essayist",
+        normalized_name: "sparse essayist",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.aeon.example/portrait.jpg",
+        avatar_r2_key: null,
+        avatar_source: "rsshub_feed",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://aeon.example/users/sparse-essayist",
+        rsshub_route: null,
+        bio: null,
+        same_as: ["https://x.com/sparseessayist"],
+        articles: [
+          {
+            title: "The whole of capitalism",
+            url: "https://aeon.example/essays/the-whole-of-capitalism",
+            published_at: "2026-01-02T10:00:00Z",
+            source_domain: "aeon.example",
+            content_kind: "article",
+          },
+          {
+            title: "A short status update",
+            url: "https://x.com/sparseessayist/status/123",
+            published_at: "2026-01-03T10:00:00Z",
+            source_domain: "x.com",
+            content_kind: "x_article",
+          },
+          {
+            title: "Another short status update",
+            url: "https://x.com/sparseessayist/status/124",
+            published_at: "2026-01-04T10:00:00Z",
+            source_domain: "x.com",
+            content_kind: "x_article",
+          },
+        ],
+        article_count: 3,
+        source: "rsshub_feed",
+        enrichment_layer: "rsshub",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const resp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/authors/resolve?domain=aeon.example&author=Sparse%20Essayist"),
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      ctx
+    );
+    await ctx.flush();
+    assert.equal(resp.status, 200);
+    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+    assert.equal(queue.sent[0].authorId, authorId);
+  });
+
+  it("queue consumer does not mistake abundant cross-platform posts for a complete primary bibliography", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "aeon.example",
+      authorName: "Sparse Essayist",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    const xPosts = [
+      ...Array.from({ length: 20 }, (_, index) => ({
+        title: `Status update ${index + 1}`,
+        url: `https://x.com/sparseessayist/status/${200 + index}`,
+        published_at: nowIso,
+        source_domain: "x.com",
+        content_kind: "x_article",
+      })),
+      {
+        title: "Foreign structural X article must not be attributed here",
+        url: "https://x.com/otherwriter/article/999",
+        published_at: nowIso,
+        source_domain: "x.com",
+        content_kind: "x_article",
+      },
+      {
+        title: "Foreign verified X status must not be attributed here",
+        url: "https://x.com/otherwriter/status/999",
+        published_at: nowIso,
+        source_domain: "x.com",
+        content_kind: "x_article",
+        x_article_verified: true,
+      },
+    ];
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "aeon.example",
+        display_name: "Sparse Essayist",
+        normalized_name: "sparse essayist",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.aeon.example/portrait.jpg",
+        avatar_r2_key: `authors/avatars/${"b".repeat(64)}.jpg`,
+        avatar_source: "rsshub_feed",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://aeon.example/users/sparse-essayist",
+        rsshub_route: null,
+        bio: null,
+        same_as: ["https://x.com/sparseessayist"],
+        articles: [
+          {
+            title: "The whole of capitalism",
+            url: "https://aeon.example/essays/the-whole-of-capitalism",
+            published_at: nowIso,
+            source_domain: "aeon.example",
+            content_kind: "article",
+          },
+          ...xPosts,
+        ],
+        article_count: 21,
+        source: "rsshub_feed",
+        enrichment_layer: "rsshub",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    await bucket.put(
+      "discover/catalog_v1.json",
+      JSON.stringify({
+        items: [
+          {
+            canonical_url: "https://aeon.example/essays/the-whole-of-capitalism",
+            title: "The whole of capitalism",
+            author_name: "Sparse Essayist",
+            source_domain: "aeon.example",
+          },
+          {
+            canonical_url: "https://aeon.example/essays/another-writer-piece",
+            title: "Another writer piece",
+            author_name: "Other Writer",
+            source_domain: "aeon.example",
+          },
+        ],
+      })
+    );
+
+    const originalFetch = globalThis.fetch;
+    let upstreamFetchCount = 0;
+    let acked = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        upstreamFetchCount += 1;
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://aeon.example/users/sparse-essayist") {
+          return new Response(
+            `<!doctype html><html><body>
+              <a href="/essays/the-whole-of-capitalism"><h2>The whole of capitalism</h2></a>
+              <a href="/essays/the-capitalist-transformations-of-the-countryside"><h2>Ever more land and labour</h2></a>
+            </body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          return Response.json({ success: true, data: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const originalSparseRecord = (
+        await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId })
+      ).record;
+      assert.ok(originalSparseRecord);
+
+      const result = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-incomplete-cross-platform",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId,
+              domain: "aeon.example",
+              authorName: "Sparse Essayist",
+              trigger: "incomplete_revalidate",
+              idempotencyKey: "test-incomplete",
+              enqueuedAt: nowIso,
+            },
+            ack() {
+              acked += 1;
+            },
+            retry() {
+              assert.fail("404-only upstream should fail closed without throwing");
+            },
+          },
+        ],
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-test-deep-check" },
+        createWaitUntilCtx()
+      );
+      assert.equal(result.succeeded, 1);
+      assert.equal(acked, 1);
+      assert.ok(
+        upstreamFetchCount > 0,
+        "21 x.com posts must not satisfy the primary aeon.example bibliography completeness check"
+      );
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persisted.record?.profile_url, "https://aeon.example/users/sparse-essayist");
+      assert.equal(persisted.record?.avatar_source_url, "https://cdn.aeon.example/portrait.jpg");
+      assert.ok(persisted.record?.same_as.includes("https://x.com/sparseessayist"));
+      assert.ok(
+        persisted.record?.articles.some(
+          (article) =>
+            article.title === "Ever more land and labour" &&
+            article.url === "https://aeon.example/essays/the-capitalist-transformations-of-the-countryside"
+        ),
+        "seeded registry profile_url must drive incomplete bibliography backfill"
+      );
+      assert.equal(
+        persisted.record?.articles.some((article) => {
+          try {
+            return new URL(article.url).hostname.endsWith("x.com");
+          } catch {
+            return false;
+          }
+        }),
+        false,
+        "legacy unverified X timeline posts must be deleted rather than counted as bibliography works"
+      );
+      assert.equal(
+        persisted.record?.bibliography_exhausted,
+        true,
+        "a fetched single-page primary bibliography plus a bounded cross-web deep check with no further results is a legitimate terminal state"
+      );
+
+      await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, originalSparseRecord);
+      upstreamFetchCount = 0;
+      const extractTriggerResult = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-extract-cross-platform",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId,
+              domain: "aeon.example",
+              authorName: "Sparse Essayist",
+              trigger: "extract",
+              idempotencyKey: "test-extract-cross-platform",
+              enqueuedAt: nowIso,
+            },
+            ack() {},
+            retry() {
+              assert.fail("extract-triggered sparse backfill should fail closed without throwing");
+            },
+          },
+        ],
+        { CONTENT_BUCKET: bucket },
+        createWaitUntilCtx()
+      );
+      assert.equal(extractTriggerResult.succeeded, 1);
+      assert.ok(
+        upstreamFetchCount > 0,
+        "ordinary extract/discover triggers must not use abundant cross-platform posts to skip sparse primary bibliography backfill"
+      );
+
+      const failedAuthorId = await computeDeterministicAuthorId({
+        domain: "aeon.example",
+        authorName: "Missing Essayist",
+        isPersonalSite: false,
+      });
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        {
+          schema_version: 2,
+          author_id: failedAuthorId,
+          domain: "aeon.example",
+          display_name: "Missing Essayist",
+          normalized_name: "missing essayist",
+          is_personal_site: false,
+          avatar_source_url: "https://cdn.aeon.example/missing.jpg",
+          avatar_r2_key: null,
+          avatar_source: "rsshub_feed",
+          feed_url: null,
+          profile_url: "https://aeon.example/users/missing-essayist",
+          bio: null,
+          same_as: [],
+          articles: [
+            {
+              title: "The only known essay",
+              url: "https://aeon.example/essays/the-only-known-essay",
+              published_at: "2026-01-02T10:00:00Z",
+              source_domain: "aeon.example",
+              content_kind: "article",
+            },
+          ],
+          article_count: 1,
+          source: "rsshub_feed",
+          enrichment_layer: "rsshub",
+          enrichment_status: "partial",
+          identity_conflict: false,
+          cached_at: nowIso,
+          updated_at: nowIso,
+        }
+      );
+      const failedResult = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-incomplete-fetch-failure",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId: failedAuthorId,
+              domain: "aeon.example",
+              authorName: "Missing Essayist",
+              trigger: "incomplete_revalidate",
+              idempotencyKey: "test-incomplete-fetch-failure",
+              enqueuedAt: nowIso,
+            },
+            ack() {},
+            retry() {
+              assert.fail("404-only upstream should fail closed without throwing");
+            },
+          },
+        ],
+        { CONTENT_BUCKET: bucket },
+        createWaitUntilCtx()
+      );
+      assert.equal(failedResult.succeeded, 1);
+      const failedPersisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId: failedAuthorId });
+      assert.notEqual(
+        failedPersisted.record?.bibliography_exhausted,
+        true,
+        "failed bibliography discovery must not be mislabeled as legitimate exhaustion"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("bottom-scroll continuation searches beyond the initial 20-work page and exhausts only after a duplicate-free deep search", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "writer-cache.example",
+      authorName: "Ada Lovelace",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "writer-cache.example",
+        display_name: "Ada Lovelace",
+        normalized_name: "ada lovelace",
+        is_personal_site: false,
+        avatar_source_url: "https://writer-cache.example/ada.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://writer-cache.example/authors/ada-lovelace",
+        bio: "Mathematician.",
+        same_as: [],
+        articles: Array.from({ length: 40 }, (_, i) => ({
+          title: `Ada bibliography work ${i + 1}`,
+          url: `https://writer-cache.example/ada-work-${i + 1}`,
+          source_domain: "writer-cache.example",
+          content_kind: "article",
+        })),
+        article_count: 40,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://writer-cache.example/authors/ada-lovelace"],
+        next_archive_urls: ["https://writer-cache.example/authors/ada-lovelace/page/2"],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let searchCalls = 0;
+    let archiveFetchCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchCalls += 1;
+          return Response.json({
+            success: true,
+            data: searchCalls === 1
+              ? [
+                  {
+                    title: "Ada bibliography work 41",
+                    url: "https://writer-cache.example/ada-work-41",
+                    author: "Ada Lovelace",
+                    publishedDate: "2026-12-01T10:00:00.000Z",
+                  },
+                  {
+                    title: "Ada bibliography work 1",
+                    url: "https://writer-cache.example/ada-work-1",
+                    author: "Ada Lovelace",
+                  },
+                ]
+              : [],
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          throw new Error("Continuation must not re-scrape a profile already present in fetched_page_urls");
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const env = { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" };
+      const duplicateOnlyArchiveFetcher = async (pageUrl) => {
+        archiveFetchCalls += 1;
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          discoveredNextUrls: [],
+          articles: [
+            {
+              title: "Ada bibliography work 1",
+              url: "https://writer-cache.example/ada-work-1",
+              source_domain: "writer-cache.example",
+              content_kind: "article",
+            },
+          ],
+        };
+      };
+      const firstResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env,
+        { pageFetcher: duplicateOnlyArchiveFetcher }
+      );
+      assert.equal(firstResp.status, 200);
+      const first = await firstResp.json();
+      assert.equal(first.served_from_cache, true);
+      assert.equal(archiveFetchCalls, 0, "the exact-boundary cached page must not block on archive discovery");
+      assert.equal(searchCalls, 0, "the exact-boundary cached page must not block on deep search");
+      assert.deepEqual(
+        first.articles.map((a) => a.url),
+        Array.from({ length: 20 }, (_, i) => `https://writer-cache.example/ada-work-${i + 21}`),
+        "the exact-boundary second page must first serve cached works 21–40"
+      );
+      assert.equal(first.fetched_new_count, 0);
+      assert.equal(first.has_more, true, "the exact cached frontier must keep one continuation probe alive");
+      assert.equal(first.next_cursor, "40");
+
+      const persistedAfterFirst = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persistedAfterFirst.record?.article_count, 40);
+      assert.equal(persistedAfterFirst.record?.bibliography_exhausted, false);
+
+      const secondResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=40&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env,
+        { pageFetcher: duplicateOnlyArchiveFetcher }
+      );
+      assert.equal(secondResp.status, 200);
+      assert.equal(archiveFetchCalls, 1);
+      assert.equal(searchCalls, 1, "the post-frontier cursor must run continuation after duplicate-only archive exhaustion");
+      const second = await secondResp.json();
+      assert.deepEqual(second.articles.map((a) => a.url), ["https://writer-cache.example/ada-work-41"]);
+      assert.equal(second.fetched_new_count, 1);
+      assert.equal(second.has_more, true);
+      assert.equal(second.next_cursor, "41");
+
+      const persistedAfterSecond = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persistedAfterSecond.record?.article_count, 41);
+      assert.equal(persistedAfterSecond.record?.bibliography_exhausted, false);
+
+      const thirdResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=41&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env,
+        { pageFetcher: duplicateOnlyArchiveFetcher }
+      );
+      assert.equal(thirdResp.status, 200);
+      assert.equal(archiveFetchCalls, 1, "Consumed archive ledgers must never be re-fetched on the following cursor");
+      assert.equal(searchCalls, 2);
+      const third = await thirdResp.json();
+      assert.equal(third.articles.length, 0);
+      assert.equal(third.has_more, false);
+      assert.equal(third.next_cursor, null);
+      const persistedAfterThird = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persistedAfterThird.record?.bibliography_exhausted, true);
     } finally {
       globalThis.fetch = originalFetch;
     }

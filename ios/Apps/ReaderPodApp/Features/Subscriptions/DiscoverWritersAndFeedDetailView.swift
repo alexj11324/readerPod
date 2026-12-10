@@ -64,12 +64,11 @@ struct DiscoverWritersView: View {
 
     var body: some View {
         let followedFeedURLs = Set(store.subscriptions.map { FeedURLMatcher.normalize($0.feedURL) })
-        let followedTitles = Set(store.subscriptions.map { $0.title.lowercased() })
+        let followedAuthorIDs = Set(store.subscriptions.compactMap { $0.authorID?.lowercased() })
         ZStack(alignment: .bottom) {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 22) {
                     if let candidate = resolvedURLCandidate {
-                        // Inline URL Feed Search Result (Figma 32:2077)
                         urlResultRow(domain: candidate.domain, feedURL: candidate.feedURL)
                             .padding(.horizontal, 16)
                     }
@@ -83,7 +82,7 @@ struct DiscoverWritersView: View {
                                         isFollowed: isFollowed(
                                             writer,
                                             followedFeedURLs: followedFeedURLs,
-                                            followedTitles: followedTitles
+                                            followedAuthorIDs: followedAuthorIDs
                                         )
                                     )
                                 }
@@ -97,12 +96,11 @@ struct DiscoverWritersView: View {
                                 .padding(.top, 12)
                         }
                     } else {
-                        // Horizontal category carousels (Figma 32:1454)
                         ForEach(WriterCategory.allCases) { category in
                             categoryCarousel(
                                 for: category,
                                 followedFeedURLs: followedFeedURLs,
-                                followedTitles: followedTitles
+                                followedAuthorIDs: followedAuthorIDs
                             )
                         }
                     }
@@ -145,16 +143,20 @@ struct DiscoverWritersView: View {
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .toolbarVisibility(.hidden, for: .tabBar)
+        .task(id: trimmedQuery.isEmpty ? "catalog" : "search:\(trimmedQuery.lowercased())") {
+            if !trimmedQuery.isEmpty {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+            }
+            let candidates = (trimmedQuery.isEmpty ? DiscoverWritersCatalog.all : matchingWriters).prefix(25).map(\.batchLookupItem)
+            guard !candidates.isEmpty else { return }
+            _ = await AuthorDirectory.hydrateWritersBatch(Array(candidates))
+        }
         .alert(
             "Unable to Follow Feed",
-            isPresented: Binding(
-                get: { feedErrorAlertMessage != nil },
-                set: { if !$0 { feedErrorAlertMessage = nil } }
-            )
+            isPresented: Binding(get: { feedErrorAlertMessage != nil }, set: { if !$0 { feedErrorAlertMessage = nil } })
         ) {
-            Button("OK", role: .cancel) {
-                feedErrorAlertMessage = nil
-            }
+            Button("OK", role: .cancel) { feedErrorAlertMessage = nil }
         } message: {
             Text(feedErrorAlertMessage ?? "")
         }
@@ -163,7 +165,7 @@ struct DiscoverWritersView: View {
     private func categoryCarousel(
         for category: WriterCategory,
         followedFeedURLs: Set<String>,
-        followedTitles: Set<String>
+        followedAuthorIDs: Set<String>
     ) -> some View {
         let writers = DiscoverWritersCatalog.writers(in: category)
         return VStack(alignment: .leading, spacing: 12) {
@@ -196,38 +198,18 @@ struct DiscoverWritersView: View {
                         let followed = isFollowed(
                             writer,
                             followedFeedURLs: followedFeedURLs,
-                            followedTitles: followedTitles
+                            followedAuthorIDs: followedAuthorIDs
                         )
                         VStack(spacing: 8) {
                             NavigationLink {
-                                FeedDetailView(
-                                    store: store,
-                                    target: .suggested(writer),
-                                    usesSplitDetailSelection: usesSplitDetailSelection,
-                                    onToast: onToast
-                                )
+                                AuthorDetailView(authorName: writer.name, sourceDomain: writer.domain, authorID: writer.canonicalAuthorID, feedURLHint: writer.feedURL, store: store)
                             } label: {
                                 VStack(spacing: 6) {
-                                    SourceFaviconView(
-                                        domain: writer.domain,
-                                        fallbackTitle: writer.name,
-                                        size: 96,
-                                        cornerRadius: 20,
-                                        isCircular: true
-                                    )
+                                    AuthorPortraitAvatarView(authorName: writer.name, domain: writer.domain, authorID: writer.canonicalAuthorID, size: 96, cornerRadius: 48, isCircular: true)
 
                                     VStack(spacing: 2) {
-                                        Text(writer.name)
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                            .multilineTextAlignment(.center)
-
-                                        Text(cleanedDomainSubtitle(for: writer))
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
+                                        Text(writer.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary).lineLimit(1).multilineTextAlignment(.center)
+                                        Text(cleanedDomainSubtitle(for: writer)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                                     }
                                     .frame(width: 96, height: 34, alignment: .top)
                                 }
@@ -272,25 +254,11 @@ struct DiscoverWritersView: View {
         let isResolving = resolvingCustomURL == feedURL
         return HStack(spacing: 12) {
             NavigationLink {
-                FeedDetailView(
-                    store: store,
-                    target: .customURL(domain: domain, feedURL: effectiveFeedURL),
-                    usesSplitDetailSelection: usesSplitDetailSelection,
-                    onToast: onToast
-                )
+                FeedDetailView(store: store, target: .customURL(domain: domain, feedURL: effectiveFeedURL), usesSplitDetailSelection: usesSplitDetailSelection, onToast: onToast)
             } label: {
                 HStack(spacing: 12) {
-                    SourceFaviconView(
-                        domain: domain,
-                        fallbackTitle: domain,
-                        size: 44,
-                        cornerRadius: 10
-                    )
-
-                    Text(domain)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+                    SourceFaviconView(domain: domain, fallbackTitle: domain, size: 44, cornerRadius: 10, preferSiteIconOnly: true)
+                    Text(domain).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary).lineLimit(1)
                 }
             }
             .buttonStyle(.plain)
@@ -302,9 +270,7 @@ struct DiscoverWritersView: View {
                     store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
                     showLocalToast("Unfollowed \(domain)") { store.restoreSubscription(existing) }
                 } else {
-                    Task { @MainActor in
-                        await followCustomURL(domain: domain, inputURL: feedURL)
-                    }
+                    Task { @MainActor in await followCustomURL(domain: domain, inputURL: feedURL) }
                 }
             } label: {
                 SoftBlueFollowPill(isFollowing: existing != nil, isLoading: isResolving)
@@ -333,15 +299,10 @@ struct DiscoverWritersView: View {
     private func writerListRow(_ writer: SuggestedWriter, isFollowed followed: Bool) -> some View {
         HStack(spacing: 12) {
             NavigationLink {
-                FeedDetailView(
-                    store: store,
-                    target: .suggested(writer),
-                    usesSplitDetailSelection: usesSplitDetailSelection,
-                    onToast: onToast
-                )
+                AuthorDetailView(authorName: writer.name, sourceDomain: writer.domain, authorID: writer.canonicalAuthorID, feedURLHint: writer.feedURL, store: store)
             } label: {
                 HStack(spacing: 12) {
-                    SourceFaviconView(domain: writer.domain, fallbackTitle: writer.name, size: 44, cornerRadius: 11, isCircular: true)
+                    AuthorPortraitAvatarView(authorName: writer.name, domain: writer.domain, authorID: writer.canonicalAuthorID, size: 44, cornerRadius: 22, isCircular: true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(writer.name).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary).lineLimit(1)
                         Text(writer.domain).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
@@ -358,36 +319,28 @@ struct DiscoverWritersView: View {
     }
 
     private func cleanedDomainSubtitle(for writer: SuggestedWriter) -> String {
-        let domain = writer.domain
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "www.", with: "")
+        let domain = writer.domain.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "www.", with: "")
         if !domain.isEmpty { return domain }
-        return (URL(string: writer.feedURL)?.host ?? "")
-            .replacingOccurrences(of: "www.", with: "")
+        return (URL(string: writer.feedURL)?.host ?? "").replacingOccurrences(of: "www.", with: "")
     }
 
     private func matchingSubscription(for writer: SuggestedWriter) -> FeedSubscriptionItem? {
+        let targetID = writer.canonicalAuthorID.lowercased()
         let normalizedFeed = FeedURLMatcher.normalize(writer.feedURL)
-        if let byFeedURL = store.subscriptions.first(where: { FeedURLMatcher.normalize($0.feedURL) == normalizedFeed }) {
-            return byFeedURL
+        return store.subscriptions.first { sub in
+            sub.authorID?.lowercased() == targetID || FeedURLMatcher.normalize(sub.feedURL) == normalizedFeed
         }
-        return store.subscriptions.first { $0.title.caseInsensitiveCompare(writer.name) == .orderedSame }
     }
 
-    private func isFollowed(
-        _ writer: SuggestedWriter,
-        followedFeedURLs: Set<String>,
-        followedTitles: Set<String>
-    ) -> Bool {
-        followedFeedURLs.contains(FeedURLMatcher.normalize(writer.feedURL))
-            || followedTitles.contains(writer.name.lowercased())
+    private func isFollowed(_ writer: SuggestedWriter, followedFeedURLs: Set<String>, followedAuthorIDs: Set<String>) -> Bool {
+        followedAuthorIDs.contains(writer.canonicalAuthorID.lowercased()) || followedFeedURLs.contains(FeedURLMatcher.normalize(writer.feedURL))
     }
 
     private func toggleFollow(_ writer: SuggestedWriter) {
         if let existing = matchingSubscription(for: writer) {
             store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
             showLocalToast("Unfollowed \(writer.name)") { store.restoreSubscription(existing) }
-        } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name) {
+        } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name, sourceKind: .writer, authorID: writer.canonicalAuthorID, authorAvatarURL: AuthorAvatarCache.url(authorID: writer.canonicalAuthorID, authorName: writer.name, domain: writer.domain)?.absoluteString) {
             showLocalToast("Following \(writer.name)")
         } else {
             feedErrorAlertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
@@ -427,13 +380,7 @@ struct WriterCategoryListView: View {
     @State private var localToastUndoAction: (() -> Void)?
     @State private var localToastDismissTask: Task<Void, Never>?
 
-    init(
-        category: WriterCategory,
-        writers: [SuggestedWriter],
-        store: ReaderPodAppStore,
-        usesSplitDetailSelection: Bool = false,
-        onToast: @escaping (String) -> Void
-    ) {
+    init(category: WriterCategory, writers: [SuggestedWriter], store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false, onToast: @escaping (String) -> Void) {
         self.category = category
         self.writers = writers
         self.store = store
@@ -446,39 +393,21 @@ struct WriterCategoryListView: View {
             ScrollView(.vertical) {
                 LazyVStack(spacing: 16) {
                     ForEach(writers) { writer in
+                        let targetID = writer.canonicalAuthorID.lowercased()
                         let normalizedFeed = FeedURLMatcher.normalize(writer.feedURL)
                         let existing = store.subscriptions.first {
-                            FeedURLMatcher.normalize($0.feedURL) == normalizedFeed
-                        } ?? store.subscriptions.first {
-                            $0.title.caseInsensitiveCompare(writer.name) == .orderedSame
+                            $0.authorID?.lowercased() == targetID || FeedURLMatcher.normalize($0.feedURL) == normalizedFeed
                         }
 
                         HStack(spacing: 12) {
                             NavigationLink {
-                                FeedDetailView(
-                                    store: store,
-                                    target: .suggested(writer),
-                                    usesSplitDetailSelection: usesSplitDetailSelection,
-                                    onToast: onToast
-                                )
+                                AuthorDetailView(authorName: writer.name, sourceDomain: writer.domain, authorID: writer.canonicalAuthorID, feedURLHint: writer.feedURL, store: store)
                             } label: {
                                 HStack(spacing: 12) {
-                                    SourceFaviconView(
-                                        domain: writer.domain,
-                                        fallbackTitle: writer.name,
-                                        size: 44,
-                                        cornerRadius: 11,
-                                        isCircular: AuthorDirectory.curatedSeedProfile(forDomain: writer.domain)?.isPersonalSite == true
-                                    )
+                                    AuthorPortraitAvatarView(authorName: writer.name, domain: writer.domain, authorID: writer.canonicalAuthorID, size: 44, cornerRadius: 22, isCircular: true)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(writer.name)
-                                            .font(.system(size: 16, weight: .semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Text(writer.domain)
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
+                                        Text(writer.name).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary).lineLimit(1)
+                                        Text(writer.domain).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
                                     }
                                 }
                             }
@@ -490,7 +419,7 @@ struct WriterCategoryListView: View {
                                 if let existing {
                                     store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
                                     showLocalToast("Unfollowed \(writer.name)") { store.restoreSubscription(existing) }
-                                } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name) {
+                                } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name, sourceKind: .writer, authorID: writer.canonicalAuthorID, authorAvatarURL: AuthorAvatarCache.url(authorID: writer.canonicalAuthorID, authorName: writer.name, domain: writer.domain)?.absoluteString) {
                                     showLocalToast("Following \(writer.name)")
                                 } else {
                                     feedErrorAlertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
@@ -532,16 +461,14 @@ struct WriterCategoryListView: View {
         .navigationTitle(category.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarVisibility(.hidden, for: .tabBar)
+        .task(id: category.id) {
+            _ = await AuthorDirectory.hydrateWritersBatch(writers.prefix(25).map(\.batchLookupItem))
+        }
         .alert(
             "Unable to Follow Feed",
-            isPresented: Binding(
-                get: { feedErrorAlertMessage != nil },
-                set: { if !$0 { feedErrorAlertMessage = nil } }
-            )
+            isPresented: Binding(get: { feedErrorAlertMessage != nil }, set: { if !$0 { feedErrorAlertMessage = nil } })
         ) {
-            Button("OK", role: .cancel) {
-                feedErrorAlertMessage = nil
-            }
+            Button("OK", role: .cancel) { feedErrorAlertMessage = nil }
         } message: {
             Text(feedErrorAlertMessage ?? "")
         }
@@ -641,7 +568,8 @@ struct FeedDetailView: View {
         case .subscription(let sub):
             return store.subscriptions.first { $0.id == sub.id }
         case .suggested(let writer):
-            return store.subscriptions.first { $0.title.caseInsensitiveCompare(writer.name) == .orderedSame }
+            let targetID = writer.canonicalAuthorID.lowercased()
+            return store.subscriptions.first { $0.authorID?.lowercased() == targetID }
         case .customURL(let domain, _):
             let cleanDomain = FeedURLMatcher.normalizeDomain(domain)
             guard !cleanDomain.isEmpty, !AuthorIdentityMatcher.isSharedHostingDomain(cleanDomain) else { return nil }
@@ -689,25 +617,32 @@ struct FeedDetailView: View {
         derivedSnapshot = computeDerivedSnapshot(for: key)
     }
 
-    /// Computes matched library items and deduplicated preview rows in a single pass.
+    /// Computes matched library items and deduplicated preview rows in a single pass using canonical author_id / domain isolation (zero slug-substring false positives).
     private func computeDerivedSnapshot(for key: DerivedFeedKey) -> DerivedFeedSnapshot {
         let targetDomain = FeedURLMatcher.normalizeDomain(target.domain)
         let targetTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let isMultiAuthor = FeedURLMatcher.isMultiAuthorSource(domain: target.domain, feedURL: target.feedURL, title: targetTitle)
-        let slug = FeedURLMatcher.authorSlug(from: target.feedURL)
         let targetNames: Set<String> = targetTitle.isEmpty ? [] : [targetTitle]
+        let knownDomains: Set<String> = targetDomain.isEmpty ? [] : [targetDomain]
+        let targetAuthorID: String? = switch target {
+        case .suggested(let writer): writer.canonicalAuthorID
+        case .subscription(let sub): sub.authorID
+        case .customURL: nil
+        }
 
         let matched = store.items.filter { item in
-            let itemCanonical = item.canonicalURL.lowercased()
-            if let slug, !itemCanonical.isEmpty, itemCanonical.contains(slug) { return true }
-            return AuthorIdentityMatcher.matchesArticle(
+            AuthorIdentityMatcher.matchesArticle(
                 targetAuthorNames: targetNames,
                 targetDomain: targetDomain,
                 isMultiAuthorHost: isMultiAuthor,
                 itemAuthors: item.authors,
                 itemAuthorsDisplay: item.authorsDisplay,
                 itemDomain: item.sourceDomain,
-                itemCanonicalURL: item.canonicalURL
+                itemCanonicalURL: item.canonicalURL,
+                targetAuthorID: targetAuthorID,
+                itemAuthorID: item.authorID,
+                knownTargetDomains: knownDomains,
+                requireDomainScopeWhenIDMissing: !knownDomains.isEmpty
             )
         }
         .sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
@@ -749,6 +684,20 @@ struct FeedDetailView: View {
         return code
     }
 
+    @ViewBuilder
+    private var feedHeaderIcon: some View {
+        switch target {
+        case .suggested(let writer):
+            AuthorPortraitAvatarView(authorName: writer.name, domain: writer.domain, authorID: writer.canonicalAuthorID, size: 88, cornerRadius: 44, isCircular: true)
+        case .subscription(let sub) where sub.sourceKind == .writer:
+            AuthorPortraitAvatarView(authorName: sub.title, domain: sub.siteDomain, avatarURL: sub.authorAvatarURL.flatMap(URL.init(string:)), authorID: sub.authorID, size: 88, cornerRadius: 44, isCircular: true)
+        case .subscription(let sub) where sub.sourceKind == .newsletter:
+            NewsletterSenderBadgeView(senderName: sub.title, domain: sub.siteDomain, size: 88, cornerRadius: 22)
+        default:
+            SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 88, cornerRadius: 22, isCircular: false, preferSiteIconOnly: true)
+        }
+    }
+
     var body: some View {
         let snapshot = resolvedDerivedSnapshot
         let matchedItems = snapshot.matchingItems
@@ -757,8 +706,7 @@ struct FeedDetailView: View {
         ZStack(alignment: .bottom) {
             ScrollView(.vertical) {
                 VStack(spacing: 18) {
-                    let isPersonalSite = AuthorDirectory.curatedSeedProfile(forDomain: target.domain)?.isPersonalSite == true
-                    SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 88, cornerRadius: 22, isCircular: isPersonalSite)
+                    feedHeaderIcon
                         .padding(.top, 24)
 
                     VStack(spacing: 4) {
@@ -868,7 +816,7 @@ struct FeedDetailView: View {
                                     HStack(alignment: .top, spacing: 8) {
                                         Button { openPreviewEntry(entry, index: row.index) } label: {
                                             HStack(alignment: .top, spacing: 12) {
-                                                SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 40, cornerRadius: 10, isCircular: isPersonalSite)
+                                                SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 40, cornerRadius: 10, isCircular: false, preferSiteIconOnly: true)
                                                 VStack(alignment: .leading, spacing: 4) {
                                                     Text(entry.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
                                                     if !entry.summary.isEmpty {

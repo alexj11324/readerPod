@@ -16,6 +16,7 @@ import { handleEntityResolve } from "./entity-resolver";
 import {
   handleAuthorArticlesPage,
   handleAuthorAvatarServe,
+  handleAuthorBatchLookup,
   handleAuthorById,
   handleAuthorEnrichQueue,
   handleAuthorEnrichRequest,
@@ -58,6 +59,7 @@ import {
   handleDiscoverRelated,
   handleDiscoverSectionPage,
   handleDiscoverSignals,
+  CURATED_DISCOVER_SOURCES,
   isDailyDiscoverRunDue,
   refreshDiscoverCatalog,
 } from "./discover";
@@ -66,6 +68,14 @@ import {
   drainLegacyPrewarmMessages,
   type DiscoverPrewarmQueueMessage,
 } from "./discover-prewarm";
+import {
+  handleDiscoverMetadataEnrichQueue,
+  type DiscoverMetadataEnrichQueueMessage,
+} from "./discover-metadata";
+import {
+  handleDiscoverCatalogPgSyncQueue,
+  type DiscoverCatalogPgSyncQueueMessage,
+} from "./discover-catalog-sync";
 import type { AiBindingLike } from "./jev";
 import {
   admitEdgeFishTtsCall,
@@ -99,7 +109,11 @@ export interface Env
     Omit<IntegrationsEnv, "CONTENT_BUCKET">,
     CostGuardEnv {
   IMPORT_QUEUE: Queue<
-    ImportJobQueueMessage | AuthorEnrichQueueMessage | PublisherBrandEnrichQueueMessage
+    | ImportJobQueueMessage
+    | AuthorEnrichQueueMessage
+    | PublisherBrandEnrichQueueMessage
+    | DiscoverMetadataEnrichQueueMessage
+    | DiscoverCatalogPgSyncQueueMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RSSHUB_CONTAINER?: DurableObjectNamespace<RssHubContainer>;
@@ -3767,6 +3781,11 @@ export default {
       const avatarKey = url.pathname.slice("/v1/authors/avatar/".length).replace(/\/+$/, "");
       return handleAuthorAvatarServe(request, avatarKey, env);
     }
+    if (request.method === "POST" && url.pathname === "/v1/authors/batch") {
+      const limited = checkEdgeRateLimit(request, env, "authors");
+      if (limited) return limited;
+      return handleAuthorBatchLookup(request, env);
+    }
     if (request.method === "POST" && url.pathname === "/v1/authors/enrich") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
@@ -3783,6 +3802,7 @@ export default {
           !authorId.includes("/") &&
           authorId !== "resolve" &&
           authorId !== "enrich" &&
+          authorId !== "batch" &&
           authorId !== "upsert" &&
           authorId !== "avatar"
         ) {
@@ -3794,6 +3814,7 @@ export default {
         !subPath.includes("/") &&
         subPath !== "resolve" &&
         subPath !== "enrich" &&
+        subPath !== "batch" &&
         subPath !== "upsert" &&
         subPath !== "avatar"
       ) {
@@ -3957,6 +3978,8 @@ export default {
       | DiscoverPrewarmQueueMessage
       | AuthorEnrichQueueMessage
       | PublisherBrandEnrichQueueMessage
+      | DiscoverMetadataEnrichQueueMessage
+      | DiscoverCatalogPgSyncQueueMessage
     >,
     env: Env,
     ctx: ExecutionContext
@@ -3964,6 +3987,8 @@ export default {
     const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
     const authorEnrichMessages: Message<AuthorEnrichQueueMessage>[] = [];
     const publisherBrandEnrichMessages: Message<PublisherBrandEnrichQueueMessage>[] = [];
+    const discoverMetadataMessages: Message<DiscoverMetadataEnrichQueueMessage>[] = [];
+    const discoverCatalogSyncMessages: Message<DiscoverCatalogPgSyncQueueMessage>[] = [];
     const ingestionMessages: Message<IngestionQueueMessage>[] = [];
 
     for (const message of batch.messages) {
@@ -3974,6 +3999,10 @@ export default {
         authorEnrichMessages.push(message as Message<AuthorEnrichQueueMessage>);
       } else if (body && body.kind === "publisher_brand_enrich") {
         publisherBrandEnrichMessages.push(message as Message<PublisherBrandEnrichQueueMessage>);
+      } else if (body && body.kind === "discover_metadata_enrich") {
+        discoverMetadataMessages.push(message as Message<DiscoverMetadataEnrichQueueMessage>);
+      } else if (body && body.kind === "discover_catalog_pg_sync") {
+        discoverCatalogSyncMessages.push(message as Message<DiscoverCatalogPgSyncQueueMessage>);
       } else {
         ingestionMessages.push(message as Message<IngestionQueueMessage>);
       }
@@ -4004,6 +4033,19 @@ export default {
     // Publisher Brand Registry V2 async logo/SVG/brand-color enrichment (`kind: "publisher_brand_enrich"`).
     if (publisherBrandEnrichMessages.length > 0) {
       await handlePublisherBrandEnrichQueue(publisherBrandEnrichMessages, env, ctx);
+    }
+
+    // Discover V2 persistent origin metadata/cover completion (`kind: "discover_metadata_enrich"`).
+    // Uses deterministic task keys, R2 conditional leases/CAS catalog patches, bounded per-domain
+    // serial processing, exponential retry/backoff, and the existing queue DLQ.
+    if (discoverMetadataMessages.length > 0) {
+      await handleDiscoverMetadataEnrichQueue(discoverMetadataMessages, env, ctx);
+    }
+
+    // Replicate the public Edge catalog projection into PostgreSQL without coupling serving latency
+    // to Django/container availability. Upserts are idempotent, so queue duplicates are safe.
+    if (discoverCatalogSyncMessages.length > 0) {
+      await handleDiscoverCatalogPgSyncQueue(discoverCatalogSyncMessages, env, CURATED_DISCOVER_SOURCES);
     }
 
     if (ingestionMessages.length > 0) {

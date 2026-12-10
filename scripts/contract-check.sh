@@ -89,7 +89,7 @@ import path from "node:path";
 
 import { handleWebExtract } from "./workers/extract.ts";
 import { handleFeedFetch } from "./workers/feed-fetch.ts";
-import { handleAuthorResolve } from "./workers/authors.ts";
+import { handleAuthorBatchLookup, handleAuthorResolve } from "./workers/authors.ts";
 import {
   handlePublisherAssetServe,
   handlePublisherBrandGet,
@@ -195,6 +195,41 @@ function assertKeys(obj, keys, label) {
   } finally {
     globalThis.fetch = originalFetch;
   }
+}
+
+// 2b. POST /v1/authors/batch contract (read-only R2 batch lookup)
+{
+  const req = new Request("https://api.readerpod.app/v1/authors/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      authors: [{ key: "k1", domain: "theatlantic.com", author_name: "Annie Lowrey" }],
+    }),
+  });
+  const resp = await handleAuthorBatchLookup(req, {});
+  assert.equal(resp.status, 200);
+  const data = await resp.json();
+  assertKeys(data, ["results", "checked_count", "hit_count", "read_only"], "POST /v1/authors/batch");
+  assert.equal(data.read_only, true);
+  assert.equal(data.checked_count, 1);
+  assertKeys(
+    data.results[0],
+    [
+      "key",
+      "author_id",
+      "found",
+      "domain",
+      "display_name",
+      "is_personal_site",
+      "avatar_url",
+      "avatar_source",
+      "feed_url",
+      "stale_while_revalidate",
+      "cached_at",
+    ],
+    "POST /v1/authors/batch results[0]"
+  );
+  console.log("  ✔ POST /v1/authors/batch contract verified");
 }
 
 // 3. POST /v1/translations/blocks contract

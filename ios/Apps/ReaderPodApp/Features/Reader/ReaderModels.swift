@@ -1552,6 +1552,7 @@ public final class LiveTranslationCache {
 
     public static func isTranslatableBlock(_ block: ContentBlock) -> Bool {
         block.blockType != "code"
+            && block.blockType != "table"
             && block.blockType != "formula"
             && block.blockType != "divider"
             && block.blockType != "image"
@@ -1575,7 +1576,7 @@ public final class LiveTranslationCache {
     }
 
     public func translatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
-        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" { return nil }
+        if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" { return nil }
         let key = cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)
         return translations[key] ?? streamingTranslations[key]
     }
@@ -1583,7 +1584,7 @@ public final class LiveTranslationCache {
     /// Returns only finalized, committed translations (never partial streaming deltas),
     /// suitable for TTS playback and persisted lookups.
     public func committedTranslatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
-        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" { return nil }
+        if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" { return nil }
         return translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
     }
 
@@ -2309,7 +2310,7 @@ public enum ArticleTranslationHelper {
         for block: ContentBlock,
         targetLanguage: SupportedLanguage
     ) -> String {
-        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" {
+        if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" {
             return block.plainText
         }
         if targetLanguage == .zhHans, let curated = curatedZhHansBlocks[block.plainText] {

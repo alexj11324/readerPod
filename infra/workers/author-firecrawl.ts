@@ -2,7 +2,7 @@
  * Author Registry V2 — Layer 2: Firecrawl Cloud v2 Unified Acquisition Provider (Strategy A)
  *
  * Fallback ONLY when Layer 1 (Serverless RSSHub / RSSHub Radar / Native RSS / free podcasts) is
- * unsupported or returns insufficient data (missing avatar OR fewer than FIRECRAWL_TRIGGER_MIN_ARTICLES=5
+ * unsupported or returns insufficient data (missing avatar OR fewer than FIRECRAWL_TRIGGER_MIN_ARTICLES=20
  * works). Once triggered, backfills up to TARGET_INITIAL_ARTICLES=20+ cross-platform works.
  *
  * Strategy A upgrades (ADR-0020 Addendum & AGENTS.md D9):
@@ -41,9 +41,10 @@ import {
 export const FIRECRAWL_CLOUD_BASE_URL = "https://api.firecrawl.dev/v2" as const;
 export const DEFAULT_CF_AIG_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace" as const;
 export const DEFAULT_CF_AIG_GATEWAY_ID = "readerpod-ai-gateway" as const;
-export const FIRECRAWL_TRIGGER_MIN_ARTICLES = 5 as const;
+export const FIRECRAWL_TRIGGER_MIN_ARTICLES = 20 as const;
 export const TARGET_INITIAL_ARTICLES = 20 as const;
 export const MAX_FIRECRAWL_SEARCH_LIMIT = 10 as const;
+export const MAX_DISCOVERED_PROFILE_SCRAPES = 4 as const;
 
 export type FirecrawlEndpointName =
   | "search"
@@ -75,6 +76,17 @@ export interface FirecrawlEnv extends JevEnv {
   FIRECRAWL_API_KEY?: string;
 }
 
+function countTextualFirecrawlWorks(
+  articles: ReadonlyArray<Pick<FirecrawlAuthorArticle, "title" | "url" | "summary" | "audio_url" | "content_kind">>
+): number {
+  return articles.filter((article) => {
+    const kind =
+      article.content_kind ||
+      classifyFirecrawlContentKind(article.url, article.title, article.summary, article.audio_url);
+    return kind === "article" || kind === "newsletter" || kind === "x_article";
+  }).length;
+}
+
 export interface FirecrawlAuthorArticle {
   title: string;
   url: string;
@@ -86,6 +98,7 @@ export interface FirecrawlAuthorArticle {
   author_name?: string | null;
   content_kind?: FirecrawlContentKind;
   audio_url?: string | null;
+  x_article_verified?: boolean;
 }
 
 export type FirecrawlSearchSourceType = "web" | "news" | "images";
@@ -253,6 +266,8 @@ export interface FirecrawlAuthorEnrichmentInput {
   skipCrossWebSearch?: boolean;
   includePodcastSearch?: boolean;
   forceTrigger?: boolean;
+  /** Bottom-scroll continuation mode: run cross-web/archive discovery even after the initial 20-work target. */
+  forceCrossWebSearch?: boolean;
   maxArticles?: number;
 }
 
@@ -747,8 +762,8 @@ export function isFirecrawlConfigured(env?: FirecrawlEnv): boolean {
 /**
  * Cost-saving Layer 2 trigger gate:
  *   - Returns `false` (0 Firecrawl credits!) when Layer 1 (RSSHub / Native RSS / free podcasts /
- *     R2 catalog) ALREADY returned an avatar AND >= FIRECRAWL_TRIGGER_MIN_ARTICLES (5) works.
- *   - Returns `true` ONLY when Layer 1 returned < 5 works OR no avatar, triggering Firecrawl v2
+ *     R2 catalog) ALREADY returned an avatar AND >= FIRECRAWL_TRIGGER_MIN_ARTICLES (20) works.
+ *   - Returns `true` ONLY when Layer 1 returned < 20 textual works OR no avatar, triggering Firecrawl v2
  *     to backfill up to TARGET_INITIAL_ARTICLES (20+) cross-platform works.
  */
 export function shouldTriggerFirecrawlFallback(input: {
@@ -3463,10 +3478,8 @@ export async function enrichAuthorViaFirecrawl(
     return empty;
   }
 
-  const initialExistingCount = Math.max(
-    input.existingArticlesCount ?? 0,
-    input.existingArticleUrls?.length ?? 0
-  );
+  const initialExistingCount =
+    input.existingArticlesCount ?? input.existingArticleUrls?.length ?? 0;
   if (
     !input.forceTrigger &&
     !shouldTriggerFirecrawlFallback({
@@ -3586,10 +3599,8 @@ export async function enrichAuthorViaFirecrawl(
     }
   };
 
-  const existingCount = Math.max(
-    input.existingArticlesCount ?? 0,
-    input.existingArticleUrls?.length ?? 0
-  );
+  const existingCount =
+    input.existingArticlesCount ?? input.existingArticleUrls?.length ?? 0;
 
   // Step 1: If we already have a profile URL (or verified personal site homepage) NOT in fetchedPageUrls,
   // scrape it directly via `/v2/scrape` (`formats: ["markdown", "links"]`, 1 credit, 0 Jev calls!).
@@ -3609,8 +3620,9 @@ export async function enrichAuthorViaFirecrawl(
   // Step 2: Cross-Web Multi-Platform + Podcast Discovery via `/v2/search` (limit <= 10 = 2 credits max!)
   // NOTE: NO `[cleanDomain]` single-site lock for non-X authors!
   const needsMoreForTarget =
+    input.forceCrossWebSearch === true ||
     !avatarUrl ||
-    existingCount + articles.length < TARGET_INITIAL_ARTICLES ||
+    existingCount + countTextualFirecrawlWorks(articles) < TARGET_INITIAL_ARTICLES ||
     (!profileUrl && !input.isPersonalSite);
 
   if (!input.skipCrossWebSearch && needsMoreForTarget) {
@@ -3763,46 +3775,34 @@ export async function enrichAuthorViaFirecrawl(
       }
     }
 
-    // Step 2a: ALWAYS scrape discovered official author profile page FIRST via `/v2/scrape`
-    // (`markdown+links`, 1 credit, 0 Jev calls!) so verified author works take top priority.
-    const primaryDiscoveredProfile = discoveredProfileUrls[0] || null;
-    if (primaryDiscoveredProfile) {
-      if (!profileUrl) profileUrl = primaryDiscoveredProfile;
-      sameAs.add(primaryDiscoveredProfile);
-      if (!isUrlInCanonicalSet(primaryDiscoveredProfile, fetchedLedger)) {
-        endpointsUsed.add("scrape");
-        const profileScraped = await firecrawlScrapeAuthor(env, primaryDiscoveredProfile, {
-          authorName: cleanAuthor,
-          isPersonalSite: false,
-          fetchedPageUrls: fetchedLedger,
-          timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
-        });
-        mergeScrapePage(profileScraped, primaryDiscoveredProfile);
+    // Step 2a: Scrape discovered official author profile pages before uncertain keyword hits.
+    // Do not stop at an arbitrary first/second profile while the textual bibliography is still
+    // below target: mature author discovery follows the entity across a bounded set of distinct
+    // authoritative profiles (primary publication, personal site, other publications/archives).
+    // The 4-profile cap is a cost bound, not a completeness signal.
+    let discoveredProfileScrapeCount = 0;
+    for (const candidateProfileUrl of discoveredProfileUrls) {
+      if (discoveredProfileScrapeCount >= MAX_DISCOVERED_PROFILE_SCRAPES) break;
+      if (
+        discoveredProfileScrapeCount > 0 &&
+        existingCount + countTextualFirecrawlWorks(articles) >= TARGET_INITIAL_ARTICLES
+      ) {
+        break;
       }
-    }
-
-    // Optional second cross-platform official profile (e.g., author's Substack or second publication)
-    // ONLY if still below TARGET_INITIAL_ARTICLES and on a distinct unseen domain
-    const secondaryProfile = discoveredProfileUrls.find((u) => {
-      const host = extractDomainFromUrl(u);
-      return (
-        host &&
-        !scrapedProfileDomains.has(host) &&
-        !isUrlInCanonicalSet(u, fetchedLedger)
-      );
-    });
-    if (secondaryProfile && existingCount + articles.length < TARGET_INITIAL_ARTICLES) {
-      sameAs.add(secondaryProfile);
+      const candidateHost = extractDomainFromUrl(candidateProfileUrl);
+      if (!candidateHost || scrapedProfileDomains.has(candidateHost)) continue;
+      if (!profileUrl) profileUrl = candidateProfileUrl;
+      sameAs.add(candidateProfileUrl);
+      if (isUrlInCanonicalSet(candidateProfileUrl, fetchedLedger)) continue;
       endpointsUsed.add("scrape");
-      const secondaryScraped = await firecrawlScrapeAuthor(env, secondaryProfile, {
+      const profileScraped = await firecrawlScrapeAuthor(env, candidateProfileUrl, {
         authorName: cleanAuthor,
-        isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) =>
-          (extractDomainFromUrl(secondaryProfile) || "").endsWith(s)
-        ),
+        isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) => candidateHost.endsWith(s)),
         fetchedPageUrls: fetchedLedger,
         timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
       });
-      mergeScrapePage(secondaryScraped, secondaryProfile);
+      discoveredProfileScrapeCount += 1;
+      mergeScrapePage(profileScraped, candidateProfileUrl);
     }
 
     // Step 2b: Partition search candidates into trusted (0 Jev calls) vs uncertain cross-web (1 batched Jev call)
@@ -3867,10 +3867,14 @@ export async function enrichAuthorViaFirecrawl(
     }
   }
 
-  // Step 3: If we still have < TARGET_INITIAL_ARTICLES, check unseen pagination links first
-  // (discovered free from `/v2/scrape` markdown+links!), or call `/v2/map` if none found yet.
+  // Step 3: If we still have < TARGET_INITIAL_ARTICLES — or this is an explicit bottom-scroll
+  // continuation — check unseen pagination links first, or call `/v2/map` if none found yet.
   const mapRoot = profileUrl || (input.isPersonalSite && !isX ? `https://${cleanDomain}/` : null);
-  if (mapRoot && existingCount + articles.length < TARGET_INITIAL_ARTICLES) {
+  if (
+    mapRoot &&
+    (input.forceCrossWebSearch === true ||
+      existingCount + countTextualFirecrawlWorks(articles) < TARGET_INITIAL_ARTICLES)
+  ) {
     if (nextArchiveMap.size === 0) {
       endpointsUsed.add("map");
       const mapRes = await firecrawlMap(env, mapRoot, {

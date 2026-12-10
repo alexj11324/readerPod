@@ -53,7 +53,7 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
         case .primary(let dest): return dest.title
         case .notebook: return "Notebook"
         case .archive: return "Archive"
-        case .subscriptions: return "Subscriptions"
+        case .subscriptions: return "Following"
         }
     }
 
@@ -462,6 +462,10 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
     public var lastErrorCode: String?
     public var consecutiveFailures: Int
     public var unreadInboxCount: Int
+    public var sourceKind: FollowedSourceKind
+    public var authorID: String?
+    public var feedID: String
+    public var authorAvatarURL: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -471,7 +475,11 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
         status: FeedSubscriptionStatus = .active,
         lastErrorCode: String? = nil,
         consecutiveFailures: Int = 0,
-        unreadInboxCount: Int = 0
+        unreadInboxCount: Int = 0,
+        sourceKind: FollowedSourceKind? = nil,
+        authorID: String? = nil,
+        feedID: String? = nil,
+        authorAvatarURL: String? = nil
     ) {
         self.id = id
         self.feedURL = feedURL
@@ -481,6 +489,19 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
         self.lastErrorCode = lastErrorCode
         self.consecutiveFailures = consecutiveFailures
         self.unreadInboxCount = unreadInboxCount
+        let cleanAuthorID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.authorID = (cleanAuthorID?.isEmpty == false) ? cleanAuthorID : nil
+        let cleanFeedID = feedID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.feedID = cleanFeedID.flatMap { $0.isEmpty ? nil : $0 }
+            ?? AuthorIdentityMatcher.canonicalFeedID(for: feedURL)
+        self.sourceKind = sourceKind ?? AuthorIdentityMatcher.inferSourceKind(
+            feedURL: feedURL,
+            siteDomain: siteDomain,
+            title: title,
+            authorID: self.authorID
+        )
+        let cleanAvatar = authorAvatarURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.authorAvatarURL = (cleanAvatar?.isEmpty == false) ? cleanAvatar : nil
     }
 }
 

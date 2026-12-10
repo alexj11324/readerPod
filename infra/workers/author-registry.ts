@@ -85,6 +85,12 @@ export interface RegistryAuthorArticle {
   source_name?: string | null;
   content_kind?: AuthorContentKind;
   audio_url?: string | null;
+  /**
+   * True only when an X/Twitter work was positively verified as a long-form X Article.
+   * Legacy registry rows do not carry this marker; ordinary `/status/` posts, replies,
+   * reposts, and event notices must be purged instead of being treated as bibliography.
+   */
+  x_article_verified?: boolean;
 }
 
 export interface AuthorRegistryRecord {
@@ -108,6 +114,7 @@ export interface AuthorRegistryRecord {
   article_count: number;
   fetched_page_urls?: string[];
   next_archive_urls?: string[];
+  bibliography_exhausted?: boolean;
   source: string;
   enrichment_layer: AuthorEnrichmentLayer;
   enrichment_status: AuthorEnrichmentStatus;
@@ -148,7 +155,8 @@ export interface AuthorEnrichQueueMessage {
     | "discover_refresh"
     | "discover_feed"
     | "extract"
-    | "manual_enrich";
+    | "manual_enrich"
+    | "incomplete_revalidate";
   forceRefresh?: boolean;
   idempotencyKey: string;
   enqueuedAt: string;
@@ -441,7 +449,59 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
       audioUrl: cleanAudioUrl,
     }),
     audio_url: cleanAudioUrl,
+    ...(article.x_article_verified === true ? { x_article_verified: true } : {}),
   };
+}
+
+function isLegacyUnverifiedXRegistryWork(article: RegistryAuthorArticle): boolean {
+  try {
+    const host = new URL(article.url).hostname.toLowerCase().replace(/^(?:www|mobile)\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return false;
+  } catch {
+    return false;
+  }
+  const kind = normalizeAuthorContentKind(article.content_kind, {
+    url: article.url,
+    title: article.title,
+    audioUrl: article.audio_url,
+  });
+  if (kind !== "x_article" || article.x_article_verified === true) return false;
+  try {
+    return !/\/article\//.test(new URL(article.url).pathname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+
+function extractXHandleFromRegistryUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^(?:www|mobile)\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return null;
+    const first = parsed.pathname.split("/").filter(Boolean)[0] || "";
+    const clean = first.replace(/^@/, "").trim().toLowerCase();
+    return /^[a-z0-9_]{1,15}$/.test(clean) ? clean : null;
+  } catch {
+    return null;
+  }
+}
+
+function isXWorkMismatchedToRecordIdentity(
+  article: RegistryAuthorArticle,
+  expectedHandle: string | null
+): boolean {
+  const urlHandle = extractXHandleFromRegistryUrl(article.url);
+  if (!urlHandle) return false;
+  const kind = normalizeAuthorContentKind(article.content_kind, {
+    url: article.url,
+    title: article.title,
+    audioUrl: article.audio_url,
+  });
+  if (kind !== "x_article") return false;
+  // X bibliography entries must be attributable to this exact author identity. A structural
+  // `/article/` URL proves long-form type, but not authorship unless its embedded handle matches.
+  return !expectedHandle || urlHandle.toLowerCase() !== expectedHandle.toLowerCase();
 }
 
 /**
@@ -458,6 +518,9 @@ export function healAuthorRegistryRecord(
     authorName: record.display_name || record.normalized_name || null,
     isPersonalSite: Boolean(record.is_personal_site),
   };
+  const expectedXHandle = [record.profile_url, ...(record.same_as || [])]
+    .map((url) => (url ? extractXHandleFromRegistryUrl(url) : null))
+    .find((handle): handle is string => Boolean(handle)) || null;
 
   const healedArticles: RegistryAuthorArticle[] = [];
   let droppedCount = 0;
@@ -473,7 +536,11 @@ export function healAuthorRegistryRecord(
       droppedCount += 1;
       continue;
     }
-    if (!isCleanAuthorWorkItem(raw, cleanOptions)) {
+    if (
+      isLegacyUnverifiedXRegistryWork(raw) ||
+      isXWorkMismatchedToRecordIdentity(raw, expectedXHandle) ||
+      !isCleanAuthorWorkItem(raw, cleanOptions)
+    ) {
       droppedCount += 1;
       continue;
     }
@@ -494,10 +561,10 @@ export function healAuthorRegistryRecord(
     typeof record.article_count === "number" && Number.isFinite(record.article_count)
       ? record.article_count
       : rawArticles.length;
-  const adjustedCount =
-    droppedCount > 0
-      ? Math.max(cappedArticles.length, rawArticleCount - droppedCount)
-      : Math.max(rawArticleCount, cappedArticles.length);
+  // `articles` is the authoritative persisted bibliography. When poisoned rows are
+  // purged, the count MUST shrink with them; retaining the old inflated count would
+  // keep deleted X posts visible in clients even though the rows are gone.
+  const adjustedCount = cappedArticles.length;
 
   const didHeal =
     droppedCount > 0 || reclassifiedCount > 0 || adjustedCount !== rawArticleCount;
@@ -635,6 +702,7 @@ export async function deduplicateAndMergeArticles(
         reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
         audio_url: mergedAudioUrl,
         content_kind: mergedKind,
+        x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
       };
       continue;
     }
@@ -1677,6 +1745,7 @@ export async function enqueueAuthorEnrichJob(
     handle?: string | null;
     trigger: AuthorEnrichQueueMessage["trigger"];
     forceRefresh?: boolean;
+    dedupTtlMs?: number;
   },
   ctx?: ExecutionContext
 ): Promise<{ enqueued: boolean; reason: string; idempotencyKey?: string }> {
@@ -1699,7 +1768,7 @@ export async function enqueueAuthorEnrichJob(
         const parsed = (await existing.json()) as { enqueued_at?: number };
         if (
           typeof parsed.enqueued_at === "number" &&
-          Date.now() - parsed.enqueued_at < AUTHOR_ENRICH_DEDUP_TTL_MS
+          Date.now() - parsed.enqueued_at < (job.dedupTtlMs ?? AUTHOR_ENRICH_DEDUP_TTL_MS)
         ) {
           return { enqueued: false, reason: "dedup_cooldown" };
         }

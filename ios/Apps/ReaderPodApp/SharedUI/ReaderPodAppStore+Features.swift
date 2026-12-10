@@ -1293,6 +1293,47 @@ public extension ReaderPodAppStore {
             let firstParagraph = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText
             let summary = cleanSnippet.isEmpty ? (firstParagraph ?? blocks.first?.plainText ?? "") : cleanSnippet
             let resolvedTitle = cleanTitle.isEmpty ? "Untitled Newsletter" : cleanTitle
+            let resolvedAuthor = cleanSender.isEmpty ? sourceDomain : cleanSender
+
+            // Zone B/C private dedup: authorized email newsletter takes precedence over an unread public RSS duplicate in Inbox,
+            // while never overwriting user-curated Queue/Archive items.
+            let existingDedupPool: [InboxDedupCandidate] = items.map { existing in
+                InboxDedupCandidate(
+                    id: existing.id,
+                    title: existing.title,
+                    sourceDomain: existing.sourceDomain,
+                    authors: existing.authors,
+                    publishedAt: existing.publishedAt ?? existing.savedAt,
+                    isAuthorizedNewsletter: Self.isEmailNewsletterItem(existing),
+                    isUnreadInboxOnly: existing.state == .inbox && existing.progressRatio == 0 && existing.note.isEmpty
+                )
+            }
+            let incomingCandidate = InboxDedupCandidate(
+                id: articleID,
+                title: resolvedTitle,
+                sourceDomain: sourceDomain,
+                authors: [resolvedAuthor],
+                publishedAt: receivedDate,
+                isAuthorizedNewsletter: true,
+                isUnreadInboxOnly: true
+            )
+            var inheritedTags: [String] = ["Newsletter"]
+            var inheritedFavorite = false
+            switch InboxNewsletterDeduplicator.resolveIncomingNewsletter(incomingCandidate, existingItems: existingDedupPool) {
+            case .skipAlreadyPresent:
+                continue
+            case .supersedePublicInboxItem(let existingID):
+                if let dupIdx = items.firstIndex(where: { $0.id == existingID }) {
+                    let dupItem = items.remove(at: dupIdx)
+                    inheritedFavorite = dupItem.isFavorite
+                    for tag in dupItem.tags where !inheritedTags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                        inheritedTags.append(tag)
+                    }
+                    deletePersistedItem(id: dupItem.id)
+                }
+            case .insertFresh:
+                break
+            }
 
             if let heroRaw = dto.heroImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
                let heroURL = URL(string: heroRaw),
@@ -1313,13 +1354,13 @@ public extension ReaderPodAppStore {
                 canonicalURL: canonicalURL,
                 sourceDomain: sourceDomain,
                 title: resolvedTitle,
-                authors: [cleanSender.isEmpty ? sourceDomain : cleanSender],
+                authors: [resolvedAuthor],
                 summary: summary,
                 state: .inbox,
                 queueOrder: 0,
                 isPinned: false,
-                isFavorite: false,
-                tags: ["Newsletter"],
+                isFavorite: inheritedFavorite,
+                tags: inheritedTags,
                 note: "",
                 accessState: .publicFull,
                 fallbackReason: nil,
