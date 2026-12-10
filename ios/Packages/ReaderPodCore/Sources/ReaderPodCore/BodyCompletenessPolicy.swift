@@ -231,7 +231,7 @@ public enum BodyCompletenessPolicy {
         blocks: [ContentBlock],
         savedVia: String = ""
     ) -> BodyCompleteness {
-        if accessState == .paywallPreview {
+        if accessState == .paywallPreview || accessState == .partialExtraction {
             return .partial
         }
         let nonMediaBlocks = blocks.filter {
