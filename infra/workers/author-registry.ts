@@ -2051,7 +2051,14 @@ export function scheduleDjangoAuthorSync(
     feed_url: healedRecord.feed_url,
     profile_url: healedRecord.profile_url,
     rsshub_route: healedRecord.rsshub_route,
-    source_feeds: Array.isArray(healedRecord.source_feeds) ? healedRecord.source_feeds : [],
+    source_feeds: (Array.isArray(healedRecord.source_feeds) ? healedRecord.source_feeds : [])
+      .filter((sourceFeed) => typeof sourceFeed.sourceUrl === "string" && sourceFeed.sourceUrl.trim())
+      .map((sourceFeed) => ({
+        source_url: sourceFeed.sourceUrl,
+        feed_url: sourceFeed.feedUrl || null,
+        rsshub_route: sourceFeed.rsshubRoute || null,
+        rsshub_route_source_url: sourceFeed.rsshubRouteSourceUrl || null,
+      })),
     bio: healedRecord.bio,
     same_as: healedRecord.same_as,
     articles: normalizedArticles,

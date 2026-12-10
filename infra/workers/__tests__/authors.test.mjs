@@ -1368,8 +1368,11 @@ describe("primary bibliography source provenance", () => {
           );
         }
         if (url === "https://medium.com/feed/@mtaibbi") {
+          const mediumItems = Array.from({ length: 30 }, (_, index) =>
+            `<item><title>Medium essay ${index + 1}</title><link>https://medium.com/@mtaibbi/medium-essay-${index + 1}</link><dc:creator>Matt Taibbi</dc:creator></item>`
+          ).join("");
           return new Response(
-            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Matt Taibbi on Medium</title><item><title>Medium essay</title><link>https://medium.com/@mtaibbi/medium-essay</link><dc:creator>Matt Taibbi</dc:creator></item></channel></rss>`,
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Matt Taibbi on Medium</title>${mediumItems}</channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
         }
@@ -1405,14 +1408,60 @@ describe("primary bibliography source provenance", () => {
 
       const urls = result.articles.map((article) => article.url);
       assert.ok(urls.includes("https://x.com/mtaibbi/status/123"));
-      assert.ok(urls.includes("https://medium.com/@mtaibbi/medium-essay"));
-      assert.ok(urls.includes("https://www.racket.news/p/substack-essay"));
+      assert.ok(urls.includes("https://medium.com/@mtaibbi/medium-essay-1"));
+      assert.ok(urls.includes("https://www.racket.news/p/substack-essay"), "a full primary feed must not starve secondary identity feeds");
       assert.equal(result.layer, "native_rss");
       assert.ok(result.feedUrl, "a verified non-social feed should become the canonical primary feed");
       assert.ok(!result.feedUrl.includes("/twitter/user/"));
       assert.ok((result.sourceFeeds || []).some((source) => source.rsshubRoute === "/twitter/user/mtaibbi"));
       assert.ok((result.sourceFeeds || []).some((source) => source.feedUrl === "https://medium.com/feed/@mtaibbi"));
       assert.ok((result.sourceFeeds || []).some((source) => source.feedUrl === "https://www.racket.news/feed"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps verified newsletter works linked from an X profile instead of only recording their feeds", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/mtaibbi") {
+          return Response.json({
+            code: 200,
+            user: {
+              screen_name: "mtaibbi",
+              name: "Matt Taibbi",
+              description: "Writer",
+              avatar_url: "https://pbs.twimg.com/avatar.jpg",
+              website: { url: "https://medium.com/@mtaibbi", display_url: "medium.com/@mtaibbi" },
+            },
+          });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/mtaibbi/articles") {
+          return Response.json({ code: 200, results: [], cursor: { bottom: "" } });
+        }
+        if (url === "https://medium.com/feed/@mtaibbi") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Matt Taibbi on Medium</title><item><title>Medium linked essay</title><link>https://medium.com/@mtaibbi/medium-linked-essay</link><dc:creator>Matt Taibbi</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const response = await handleAuthorResolve(
+        new Request("https://api.readerpod.internal/v1/authors/resolve?domain=x.com&author=Matt%20Taibbi&handle=mtaibbi&refresh=1"),
+        undefined,
+        {}
+      );
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.equal(payload.feed_url, "https://medium.com/feed/@mtaibbi");
+      assert.ok(
+        payload.articles.some((article) => article.url === "https://medium.com/@mtaibbi/medium-linked-essay"),
+        "a feed linked from the verified X identity must contribute works, not only source-feed metadata"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

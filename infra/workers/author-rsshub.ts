@@ -125,6 +125,9 @@ export interface Layer1AuthorDiscoveryResult {
   /** Exact RSSHub transport feed used as discovery evidence; unlike feedUrl this is never exposed as the canonical author subscription feed. */
   discoveryFeedUrl?: string | null;
   discoverySourceUrl?: string | null;
+  /** Exact RSSHub route used as discovery evidence, even when it is a social timeline ineligible as a subscription feed. */
+  discoveryRsshubRoute?: string | null;
+  discoveryRsshubRouteSourceUrl?: string | null;
   profileUrl: string | null;
   avatarUrl: string | null;
   bio: string | null;
@@ -644,7 +647,7 @@ function layer1ArticleMatchesTargetByline(
   input: { authorName?: string | null; isPersonalSite: boolean }
 ): boolean {
   const target = (input.authorName || "").trim();
-  if (input.isPersonalSite || !target) return true;
+  if (!target) return true;
   const explicitBylines = (article.byline_authors || []).filter((name) => Boolean(name && name.trim()));
   // Missing bylines are not negative evidence. Explicit conflicting bylines are.
   if (explicitBylines.length === 0) return true;
@@ -1646,6 +1649,8 @@ async function discoverAuthorViaLayer1FirstHit(
           feedUrl: xTimelineRoute ? null : reportedFeedUrl,
           discoveryFeedUrl: reportedFeedUrl,
           discoverySourceUrl: routeMatch.sourceUrl,
+          discoveryRsshubRoute: routeMatch.route,
+          discoveryRsshubRouteSourceUrl: routeMatch.sourceUrl,
           rsshubRoute: xTimelineRoute ? null : routeMatch.route,
           rsshubRouteSourceUrl: xTimelineRoute ? null : routeMatch.sourceUrl,
           profileUrl,
@@ -2202,13 +2207,13 @@ function layer1SourceFeedForResult(
   result: Layer1AuthorDiscoveryResult,
   fallbackSourceUrl?: string | null
 ): Layer1AuthorSourceFeed | null {
-  if (result.layer === "none" || (!result.feedUrl && !result.rsshubRoute)) return null;
+  if (result.layer === "none" || (!result.feedUrl && !result.rsshubRoute && !result.discoveryRsshubRoute)) return null;
   return {
     layer: result.layer,
     sourceUrl: fallbackSourceUrl || result.rsshubRouteSourceUrl || result.profileUrl || null,
     feedUrl: result.feedUrl,
-    rsshubRoute: result.rsshubRoute,
-    rsshubRouteSourceUrl: result.rsshubRouteSourceUrl || null,
+    rsshubRoute: result.rsshubRoute || result.discoveryRsshubRoute || null,
+    rsshubRouteSourceUrl: result.rsshubRouteSourceUrl || result.discoveryRsshubRouteSourceUrl || result.discoverySourceUrl || null,
   };
 }
 
@@ -2244,15 +2249,23 @@ function mergeLayer1DiscoveryResults(
 
   const seenArticles = new Set<string>();
   const mergedArticles: Layer1Article[] = [];
-  for (const entry of orderedEntries) {
-    for (const article of entry.result.articles) {
-      const key = normalizeLayer1ArticleDedupeKey(article.url);
-      if (!key || seenArticles.has(key)) continue;
-      seenArticles.add(key);
-      mergedArticles.push(article);
-      if (mergedArticles.length >= maxArticles) break;
+  const articleIndexes = orderedEntries.map(() => 0);
+  while (mergedArticles.length < maxArticles) {
+    let progressed = false;
+    for (let entryIndex = 0; entryIndex < orderedEntries.length && mergedArticles.length < maxArticles; entryIndex += 1) {
+      const articles = orderedEntries[entryIndex].result.articles;
+      while (articleIndexes[entryIndex] < articles.length) {
+        const article = articles[articleIndexes[entryIndex]];
+        articleIndexes[entryIndex] += 1;
+        const key = normalizeLayer1ArticleDedupeKey(article.url);
+        if (!key || seenArticles.has(key)) continue;
+        seenArticles.add(key);
+        mergedArticles.push(article);
+        progressed = true;
+        break;
+      }
     }
-    if (mergedArticles.length >= maxArticles) break;
+    if (!progressed) break;
   }
 
   const sourceFeeds: Layer1AuthorSourceFeed[] = [];

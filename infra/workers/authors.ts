@@ -4884,14 +4884,14 @@ async function enrichXAuthor(
     layer1SourceFeeds = l1X.sourceFeeds || [];
     xArticleEnumerationComplete = publicXResult.enumerationComplete;
 
-    if (l1X.layer === "rsshub") {
-      layer1Kind = "rsshub";
+    if (l1X.layer !== "none") {
+      layer1Kind = l1X.layer;
       rsshubRoute = l1X.rsshubRoute;
       if (!feedUrl && l1X.feedUrl) feedUrl = l1X.feedUrl;
       if (l1X.feedUrl) fetchedPageUrls.push(l1X.feedUrl);
       if (!avatarUrl && l1X.avatarUrl) {
         avatarUrl = l1X.avatarUrl;
-        source = "rsshub_feed";
+        source = l1X.layer === "rsshub" ? "rsshub_feed" : "native_rss_feed";
       }
       if (!bio && l1X.bio) bio = l1X.bio;
     }
@@ -4904,6 +4904,22 @@ async function enrichXAuthor(
       const host = normalizeDomain(null, a.url);
       return host ? isXHost(host) : false;
     });
+    for (const article of l1X.articles) {
+      const host = normalizeDomain(null, article.url);
+      if (!host || isXHost(host)) continue;
+      if (
+        isArticleStrictlyForXAuthor(
+          article.url,
+          article.title,
+          article.author_name || displayName,
+          handle,
+          displayName,
+          personalDomain
+        )
+      ) {
+        appendArticle(article);
+      }
+    }
     const verifiedTimelineOrCatalogXArticles = await verifyXArticleCandidates(
       unverifiedXCandidates,
       handle

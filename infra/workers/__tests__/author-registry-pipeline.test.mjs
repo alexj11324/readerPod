@@ -3796,7 +3796,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(djangoUpserts[0].article_count, 3);
       assert.ok(djangoUpserts[0].avatar_r2_key?.startsWith("authors/avatars/"));
       assert.ok(
-        djangoUpserts[0].source_feeds?.some((source) => source.feedUrl === "https://indie-author.example/feed.xml"),
+        djangoUpserts[0].source_feeds?.some((source) => source.feed_url === "https://indie-author.example/feed.xml"),
         "Django sync must persist every discovered author source feed, not only the singular primary feed_url"
       );
 

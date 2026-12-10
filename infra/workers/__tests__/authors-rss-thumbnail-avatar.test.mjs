@@ -518,6 +518,27 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
   });
 
 
+  it("filters explicit coauthors even when the primary identity is a personal site", async () => {
+    const parsed = parseFeedDocument(
+      buildRssPageXml({
+        channelTitle: "Shared External Feed",
+        items: [
+          { title: "Bob's external essay", url: "https://shared.example/p/bob-essay", author: "Bob Smith" },
+          { title: "Alice's external essay", url: "https://shared.example/p/alice-essay", author: "Alice Chen" },
+        ],
+      }),
+      "https://shared.example/feed",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: true }
+    );
+    assert.deepEqual(
+      parsed?.articles.map((article) => article.url),
+      ["https://shared.example/p/alice-essay"],
+      "a personal-site identity must not turn a shared external feed into unfiltered bibliography ownership"
+    );
+  });
+
   it("validates feed ownership by target-bearing entries, not raw collaborator mention counts", async () => {
     const rss = buildRssPageXml({
       channelTitle: "Collaborative Essays",
