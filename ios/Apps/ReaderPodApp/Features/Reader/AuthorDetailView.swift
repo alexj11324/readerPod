@@ -570,6 +570,7 @@ public struct AuthorDetailView: View {
                         .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.74))
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
+                        .accessibilityLabel(headerSubtitleText.contains(" ") ? headerSubtitleText : "Published on \(headerSubtitleText.replacingOccurrences(of: ".", with: " dot "))")
                         .accessibilityIdentifier("author.header.subtitle")
                 }
 
