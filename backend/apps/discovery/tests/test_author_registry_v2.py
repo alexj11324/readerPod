@@ -614,6 +614,7 @@ def test_author_catalog_backfill_migration_merges_coauthors_in_batches():
     from apps.extraction.security import canonicalize_url
 
     migration = importlib.import_module("apps.discovery.migrations.0013_backfill_author_catalog")
+    assert migration.Migration.atomic is False
     first = resolve_or_upsert_author(
         display_name="First Writer",
         primary_domain="first.example",
