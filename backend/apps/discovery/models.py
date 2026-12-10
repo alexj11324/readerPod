@@ -191,6 +191,7 @@ class CatalogItem(models.Model):
             allowed_access = {
                 CanonicalArticle.AccessState.PUBLIC_FULL,
                 CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+                CanonicalArticle.AccessState.METADATA_ONLY,
             }
             if self.article.access_state not in allowed_access:
                 raise ValueError(

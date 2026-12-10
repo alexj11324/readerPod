@@ -16,8 +16,29 @@ import {
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
 import { parseCanonicalFeed } from "./feed-parser";
-import { validateSafePublicHttpUrl } from "./url-resolver";
-import { fetchOriginMetadata, isBlocklistedDomain } from "./extract";
+import {
+  BROWSER_USER_AGENT,
+  decodeHtmlEntities,
+  isLowResOrRejectedCoverUrl,
+  normalizeCoverImageUrl,
+  parseUrlDimensionHints,
+} from "./discover-media";
+export {
+  BROWSER_USER_AGENT,
+  decodeHtmlEntities,
+  isLowResOrRejectedCoverUrl,
+  normalizeCoverImageUrl,
+  parseImageDimensionsFromBytes,
+  parseUrlDimensionHints,
+  probeCoverImageDimensions,
+} from "./discover-media";
+import { isBlocklistedDomain } from "./extract";
+import {
+  DISCOVER_CATALOG_R2_KEY,
+  prepareDiscoverMetadataTasks,
+  type DiscoverMetadataEnrichmentState,
+} from "./discover-metadata";
+import { enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
 import {
   DISCOVER_CONTRACT,
   assertDiscoverCandidateBudget,
@@ -42,6 +63,10 @@ import {
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
   CONTENT_BUCKET?: R2Bucket;
   IMPORT_QUEUE?: Queue<unknown>;
+  DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
+  BACKEND_ORIGIN?: string;
+  WORKER_SHARED_SECRET?: string;
+  INTERNAL_WORKER_SECRET?: string;
   PUBLIC_API_ORIGIN?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
   CF_AIG_FIRECRAWL_PROVIDER?: string;
@@ -74,6 +99,7 @@ export type RankingEngineName = "jev_system_one" | "sql_rules_hybrid";
 export type DiscoverSourceAdapter =
   | "rss"
   | "hn_api"
+  | "hn_algolia"
   | "apple_podcasts_episodes"
   | "xworkmind_ranking";
 
@@ -106,6 +132,7 @@ export interface DiscoverSourceDef {
     | "podcast_episodes";
   isActive?: boolean;
   isLinkAggregator?: boolean;
+  dailyCandidateBudget?: number;
   termsUrl?: string;
   blockerNote?: string;
 }
@@ -134,11 +161,18 @@ export interface DiscoverCatalogArticle {
   cover_image_height?: number | null;
   cover_image_aspect_ratio?: number | null;
   cover_image_probed?: boolean;
+  metadata_enrichment_state?: DiscoverMetadataEnrichmentState;
+  metadata_enriched_at?: string;
+  metadata_next_retry_at?: string | null;
+  metadata_failure_reason?: string | null;
   detected_language: string;
   topics: string[];
   reading_time_minutes: number;
   word_count: number;
   published_at: string | null;
+  // Observation/curation timestamp supplied by the discovery channel. This is evidence timing,
+  // never a substitute for the original publisher publication date.
+  curation_at?: string | null;
   discovered_at?: string;
   quality_weight: number;
   content_kind?: DiscoverContentKind;
@@ -250,7 +284,7 @@ export interface UserSignalProfile {
   recent_signals: UserSignalRecord[];
 }
 
-const CATALOG_R2_KEY = "discover/catalog_v1.json";
+const CATALOG_R2_KEY = DISCOVER_CATALOG_R2_KEY;
 const SOURCE_STATE_R2_KEY = "discover/source-state/v1.json";
 export const DISCOVER_CADENCE_HOURS = 24 as const;
 const CATALOG_TTL_MS = DISCOVER_CADENCE_HOURS * 60 * 60 * 1000; // 24 hours (Issue #11)
@@ -367,6 +401,121 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     kind: "publisher",
     qualityWeight: 0.96,
     typicalReadMinutes: 18,
+  },
+  {
+    slug: "nytimes-homepage",
+    name: "The New York Times",
+    domain: "nytimes.com",
+    feedUrl: "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
+    topics: ["news", "culture", "society"],
+    kind: "publisher",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "bbc-news-top",
+    name: "BBC News",
+    domain: "bbc.com",
+    feedUrl: "https://feeds.bbci.co.uk/news/rss.xml",
+    topics: ["news", "society", "science"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 6,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "npr-top-news",
+    name: "NPR",
+    domain: "npr.org",
+    feedUrl: "https://feeds.npr.org/1001/rss.xml",
+    topics: ["news", "culture", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 6,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 15,
+  },
+  {
+    slug: "new-yorker-everything",
+    name: "The New Yorker",
+    domain: "newyorker.com",
+    feedUrl: "https://www.newyorker.com/feed/everything",
+    topics: ["culture", "society", "politics"],
+    kind: "publisher",
+    qualityWeight: 0.96,
+    typicalReadMinutes: 14,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "the-atlantic-all",
+    name: "The Atlantic",
+    domain: "theatlantic.com",
+    feedUrl: "https://www.theatlantic.com/feed/all/",
+    topics: ["culture", "society", "politics"],
+    kind: "publisher",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "medium-topic-technology",
+    name: "Medium — Technology",
+    domain: "medium.com",
+    feedUrl: "https://medium.com/feed/tag/technology",
+    topics: ["tech", "ai", "engineering"],
+    kind: "curator",
+    qualityWeight: 0.86,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "medium",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "medium-topic-science",
+    name: "Medium — Science",
+    domain: "medium.com",
+    feedUrl: "https://medium.com/feed/tag/science",
+    topics: ["science", "ai", "health"],
+    kind: "curator",
+    qualityWeight: 0.85,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "medium",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 15,
+  },
+  {
+    slug: "medium-topic-culture",
+    name: "Medium — Culture",
+    domain: "medium.com",
+    feedUrl: "https://medium.com/feed/tag/culture",
+    topics: ["culture", "society", "psychology"],
+    kind: "curator",
+    qualityWeight: 0.84,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "medium",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 15,
   },
   {
     slug: "simon-willison",
@@ -601,6 +750,8 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     adapter: "rss",
     sourceCategory: "cross_media_curated",
     isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 25,
   },
   {
     slug: "arts-and-letters-daily",
@@ -631,6 +782,35 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     isLinkAggregator: true,
   },
   {
+    slug: "mediagazer",
+    name: "Mediagazer",
+    domain: "mediagazer.com",
+    feedUrl: "https://www.mediagazer.com/feed.xml",
+    topics: ["media", "culture", "business"],
+    kind: "curator",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 25,
+  },
+  {
+    slug: "sunday-long-read",
+    name: "The Sunday Long Read",
+    domain: "sundaylongread.com",
+    feedUrl: "https://sundaylongread.com/feed/",
+    topics: ["culture", "society", "history"],
+    kind: "curator",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 15,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    isActive: true,
+    dailyCandidateBudget: 15,
+  },
+  {
     slug: "lobsters",
     name: "Lobsters",
     domain: "lobste.rs",
@@ -657,6 +837,21 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     sourceCategory: "tech_community",
     isActive: true,
     isLinkAggregator: true,
+  },
+  {
+    slug: "hacker-news-algolia-evergreen",
+    name: "Hacker News Historical Best",
+    domain: "news.ycombinator.com",
+    feedUrl: "https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=25&numericFilters=points%3E500",
+    topics: ["tech", "engineering", "classic-longform"],
+    kind: "curator",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "hn_algolia",
+    sourceCategory: "tech_community",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 25,
   },
   {
     slug: "apple-podcasts-top-episodes",
@@ -693,6 +888,8 @@ const TRACKING_QUERY_PARAMS = new Set([
   "utm_term",
   "utm_content",
   "ref",
+  "src",
+  "ref_src",
   "source",
   "fbclid",
   "gclid",
@@ -853,31 +1050,6 @@ export function stableArticleId(canonicalUrl: string): string {
   return `${full.slice(0, 8)}-${full.slice(8, 12)}-4${full.slice(13, 16)}-8${full.slice(17, 20)}-${full.slice(20, 32)}`;
 }
 
-export function decodeHtmlEntities(input: string): string {
-  if (!input) return "";
-  return input
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&apos;|&#39;/gi, "'")
-    .replace(/&mdash;/gi, "—")
-    .replace(/&ndash;/gi, "–")
-    .replace(/&hellip;/gi, "…")
-    .replace(/&rsquo;|&lsquo;/gi, "'")
-    .replace(/&rdquo;|&ldquo;/gi, '"');
-}
-
 function stripHtmlTags(raw: string): string {
   const decoded = decodeHtmlEntities(raw);
   return decoded
@@ -886,246 +1058,6 @@ function stripHtmlTags(raw: string): string {
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-const MIN_DISCOVER_COVER_WIDTH = 320;
-const MIN_DISCOVER_COVER_HEIGHT = 180;
-const TECHMEME_TINY_THUMB_RE = /^https?:\/\/(?:www\.)?techmeme\.com\/\d{6}\/i\d+\.(?:jpg|jpeg|png|gif)(?:[?#].*)?$/i;
-
-function parseUrlDimensionHints(urlStr: string): { width: number | null; height: number | null } {
-  try {
-    const parsed = new URL(urlStr);
-    let width: number | null = null;
-    let height: number | null = null;
-    const wParam = parsed.searchParams.get("cropWidth") || parsed.searchParams.get("width") || parsed.searchParams.get("w");
-    const hParam = parsed.searchParams.get("cropHeight") || parsed.searchParams.get("height") || parsed.searchParams.get("h");
-    if (wParam && /^\d+$/.test(wParam)) width = Number.parseInt(wParam, 10);
-    if (hParam && /^\d+$/.test(hParam)) height = Number.parseInt(hParam, 10);
-
-    // Guardian crop path encodes exact natural aspect dimensions: `/94_0_4018_3214/master/4018.jpg`
-    const guimCropMatch = /\/\d+_\d+_(\d{3,5})_(\d{3,5})\/master\//i.exec(parsed.pathname);
-    if (guimCropMatch) {
-      const cw = Number.parseInt(guimCropMatch[1], 10);
-      const ch = Number.parseInt(guimCropMatch[2], 10);
-      if (cw > 0 && ch > 0) {
-        if (width && !height) {
-          height = Math.round((width * ch) / cw);
-        } else {
-          width = width ?? cw;
-          height = height ?? ch;
-        }
-      }
-    }
-
-    const resizeOrFit = parsed.searchParams.get("resize") || parsed.searchParams.get("fit");
-    if (resizeOrFit) {
-      const m = /^(\d+)[,x](\d+)$/i.exec(resizeOrFit.trim());
-      if (m) {
-        width = width ?? Number.parseInt(m[1], 10);
-        height = height ?? Number.parseInt(m[2], 10);
-      }
-    }
-
-    // Match filename hints such as `_2000x1260.jpeg`, `-1024x632.png`, `/600x600bb.png`
-    const pathMatch = /(?:[_/-])(\d{2,4})x(\d{2,4})(?:[a-z]*)\.(?:jpe?g|png|webp|gif)$/i.exec(parsed.pathname);
-    if (pathMatch) {
-      width = width ?? Number.parseInt(pathMatch[1], 10);
-      height = height ?? Number.parseInt(pathMatch[2], 10);
-    }
-
-    return { width, height };
-  } catch {
-    return { width: null, height: null };
-  }
-}
-
-export function normalizeCoverImageUrl(rawUrl: string | null | undefined): string | null {
-  if (!rawUrl) return null;
-  let candidate = decodeHtmlEntities(rawUrl).trim();
-  if (!candidate) return null;
-  if (candidate.startsWith("//")) {
-    candidate = `https:${candidate}`;
-  }
-  if (candidate.startsWith("http://")) {
-    candidate = `https://${candidate.slice("http://".length)}`;
-  }
-  if (!candidate.startsWith("https://")) return null;
-
-  try {
-    const parsed = new URL(candidate);
-    const host = parsed.hostname.toLowerCase();
-
-    // The Guardian RSS serves signed 140px thumbnails first (`?width=140...&s=...`).
-    // Guardian's i.guim.co.uk master image CDN serves crisp 1200px clean artwork with `width=1200&dpr=1&s=none&crop=none`.
-    if (host === "i.guim.co.uk" && parsed.pathname.includes("/img/media/")) {
-      const clean = new URL(`${parsed.origin}${parsed.pathname}`);
-      clean.searchParams.set("width", "1200");
-      clean.searchParams.set("dpr", "1");
-      clean.searchParams.set("s", "none");
-      clean.searchParams.set("crop", "none");
-      return clean.toString();
-    }
-
-    // Generic WordPress Jetpack Photon CDN proxy (`i[0-2].wp.com/<origin-domain>/<path>`) — unwrap to
-    // the canonical origin asset for ANY publisher (zero single-site hardcoding) unless query params
-    // already indicate a tiny low-res badge/logo that should remain rejectable.
-    if (/^i[0-2]\.wp\.com$/i.test(host)) {
-      const hints = parseUrlDimensionHints(parsed.toString());
-      const isTinyHint =
-        (hints.width !== null && hints.width < MIN_DISCOVER_COVER_WIDTH) ||
-        (hints.height !== null && hints.height < MIN_DISCOVER_COVER_HEIGHT);
-      const segments = parsed.pathname.split("/").filter(Boolean);
-      const originHost = segments[0] || "";
-      if (!isTinyHint && segments.length >= 2 && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(originHost)) {
-        return `https://${segments.join("/")}`;
-      }
-    }
-
-    // X / Twitter media: ensure crisp large format rather than `:thumb` or `name=small`
-    if (host === "pbs.twimg.com" && parsed.pathname.startsWith("/media/")) {
-      parsed.pathname = parsed.pathname.replace(/:(thumb|small|medium)$/i, "");
-      if (!parsed.searchParams.get("name") || /^(thumb|small)$/i.test(parsed.searchParams.get("name") || "")) {
-        parsed.searchParams.set("name", "large");
-      }
-      return parsed.toString();
-    }
-
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-
-export function isLowResOrRejectedCoverUrl(
-  rawUrl: string | null | undefined,
-  declaredWidth?: number | null,
-  declaredHeight?: number | null
-): boolean {
-  if (!rawUrl) return true;
-  const candidate = rawUrl.trim();
-  if (!candidate.startsWith("http://") && !candidate.startsWith("https://")) return true;
-  const lower = candidate.toLowerCase();
-  if (
-    lower.includes("pixel") ||
-    lower.includes("tracker") ||
-    lower.includes("1x1") ||
-    lower.includes("favicon") ||
-    lower.includes("doubleclick") ||
-    lower.includes("/img/pml") ||
-    lower.endsWith("pml.png") ||
-    lower.endsWith(".ico") ||
-    lower.endsWith(".svg") ||
-    lower.includes("gravatar.com/avatar") ||
-    TECHMEME_TINY_THUMB_RE.test(candidate)
-  ) {
-    return true;
-  }
-
-  const hinted = parseUrlDimensionHints(candidate);
-  const effectiveW = declaredWidth ?? hinted.width;
-  const effectiveH = declaredHeight ?? hinted.height;
-  if (effectiveW !== null && effectiveW > 0 && effectiveW < MIN_DISCOVER_COVER_WIDTH) {
-    return true;
-  }
-  if (effectiveH !== null && effectiveH > 0 && effectiveH < MIN_DISCOVER_COVER_HEIGHT) {
-    return true;
-  }
-  return false;
-}
-
-export function parseImageDimensionsFromBytes(bytes: Uint8Array): { width: number; height: number } | null {
-  if (!bytes || bytes.length < 24) return null;
-
-  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at bytes 16..24
-  if (
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    const width = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
-    const height = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
-    if (width > 0 && height > 0 && width < 20000 && height < 20000) {
-      return { width, height };
-    }
-    return null;
-  }
-
-  // GIF: GIF87a / GIF89a
-  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
-    const width = bytes[6] | (bytes[7] << 8);
-    const height = bytes[8] | (bytes[9] << 8);
-    if (width > 0 && height > 0) return { width, height };
-    return null;
-  }
-
-  // WEBP: RIFF....WEBP
-  if (
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
-    if (chunk === "VP8X" && bytes.length >= 30) {
-      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
-      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
-      if (width > 0 && height > 0) return { width, height };
-    } else if (chunk === "VP8 " && bytes.length >= 30) {
-      const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
-      const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
-      if (width > 0 && height > 0) return { width, height };
-    } else if (chunk === "VP8L" && bytes.length >= 25) {
-      const b0 = bytes[21];
-      const b1 = bytes[22];
-      const b2 = bytes[23];
-      const b3 = bytes[24];
-      const width = 1 + (((b1 & 0x3f) << 8) | b0);
-      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
-      if (width > 0 && height > 0) return { width, height };
-    }
-    return null;
-  }
-
-  // JPEG: FF D8 ... SOF0/SOF1/SOF2
-  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    let i = 2;
-    while (i + 9 < bytes.length) {
-      if (bytes[i] !== 0xff) break;
-      while (i < bytes.length && bytes[i] === 0xff) i += 1;
-      if (i >= bytes.length) break;
-      const marker = bytes[i];
-      i += 1;
-      if (marker === 0xd9 || marker === 0xda) break;
-      if (i + 1 >= bytes.length) break;
-      const segLen = (bytes[i] << 8) | bytes[i + 1];
-      if (segLen < 2 || i + segLen > bytes.length) break;
-      if (
-        (marker >= 0xc0 && marker <= 0xc3) ||
-        (marker >= 0xc5 && marker <= 0xc7) ||
-        (marker >= 0xc9 && marker <= 0xcb) ||
-        (marker >= 0xcd && marker <= 0xcf)
-      ) {
-        if (i + 7 < bytes.length) {
-          const height = (bytes[i + 3] << 8) | bytes[i + 4];
-          const width = (bytes[i + 5] << 8) | bytes[i + 6];
-          if (width > 0 && height > 0) return { width, height };
-        }
-        break;
-      }
-      i += segLen;
-    }
-  }
-
-  return null;
 }
 
 export function extractImageUrl(block: string, htmlBodies: string[]): string | null {
@@ -1205,104 +1137,25 @@ export function hasQualifiedDiscoverCover(item: DiscoverCatalogArticle): boolean
   return true;
 }
 
-async function fetchOgImageFromArticlePage(
-  articleUrl: string,
-  env: DiscoverEnv,
-  ctx?: ExecutionContext
-): Promise<{ url: string; width: number | null; height: number | null } | null> {
-  const metadata = await fetchOriginMetadata(articleUrl, env, ctx, {
-    timeoutMs: 3_000,
-    maxBytes: 96 * 1024,
-  });
-  if (metadata.extraction_status === "failed" || !metadata.cover) return null;
-  if (metadata.cover.kind === "publisher_logo" || metadata.cover.kind === "author_portrait") {
-    return null;
-  }
-  const normalized = normalizeCoverImageUrl(metadata.cover.url);
-  if (!normalized) return null;
-  const width = metadata.cover.width;
-  const height = metadata.cover.height;
-  if (isLowResOrRejectedCoverUrl(normalized, width, height)) return null;
-  return { url: normalized, width, height };
+function escapeRegExpLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-async function probeCoverImageDimensions(
-  imageUrl: string
-): Promise<{ ok: boolean; width: number | null; height: number | null }> {
-  const safeImageUrl = validateSafePublicHttpUrl(imageUrl);
-  if (!safeImageUrl.ok) {
-    return { ok: false, width: null, height: null };
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2_500);
-  try {
-    const resp = await fetch(safeImageUrl.url.toString(), {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": BROWSER_USER_AGENT,
-        Accept: "image/*,*/*;q=0.8",
-        Range: "bytes=0-65535",
-      },
-    });
-    if (!resp.ok && resp.status !== 206) {
-      await resp.body?.cancel().catch(() => {});
-      return { ok: false, width: null, height: null };
-    }
-    const ct = (resp.headers.get("content-type") || "").toLowerCase();
-    if (ct && !ct.startsWith("image/")) {
-      await resp.body?.cancel().catch(() => {});
-      return { ok: false, width: null, height: null };
-    }
-    const reader = resp.body?.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    if (reader) {
-      while (total < 65_536) {
-        const { done, value } = await reader.read();
-        if (done || !value) break;
-        chunks.push(value);
-        total += value.byteLength;
-      }
-      await reader.cancel().catch(() => {});
-    } else {
-      const buf = new Uint8Array(await resp.arrayBuffer());
-      chunks.push(buf.slice(0, 65_536));
-      total = chunks[0].byteLength;
-    }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
-    }
-    const dims = parseImageDimensionsFromBytes(merged);
-    if (dims && (dims.width < MIN_DISCOVER_COVER_WIDTH || dims.height < MIN_DISCOVER_COVER_HEIGHT)) {
-      return { ok: false, width: dims.width, height: dims.height };
-    }
-    return { ok: true, width: dims?.width ?? null, height: dims?.height ?? null };
-  } catch {
-    return { ok: true, width: null, height: null };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function extractTechmemeTargetFromHtml(rawDesc: string): {
+function extractCuratedTargetFromHtml(rawDesc: string, aggregatorHost: string): {
   targetUrl: string | null;
   publisherName: string | null;
   cleanSummary: string | null;
 } {
   if (!rawDesc) return { targetUrl: null, publisherName: null, cleanSummary: null };
   const decoded = decodeHtmlEntities(rawDesc);
+  const aggregatorHostRe = new RegExp(`//(?:www\\.)?${escapeRegExpLiteral(aggregatorHost)}\\b`, "i");
 
-  // 1. Techmeme's canonical headline anchor: <SPAN ...><B><A HREF="https://...">Headline</A></B></SPAN>
+  // 1. Techmeme/Mediagazer canonical headline anchor: <SPAN ...><B><A HREF="https://...">Headline</A></B></SPAN>
   const headlineMatch = /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/i.exec(decoded);
   let targetUrl: string | null = null;
   if (headlineMatch?.[1]) {
     const candidate = decodeHtmlEntities(headlineMatch[1]).trim();
-    if (/^https?:\/\//i.test(candidate) && !/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) {
+    if (/^https?:\/\//i.test(candidate) && !aggregatorHostRe.test(candidate)) {
       targetUrl = candidate;
     }
   }
@@ -1315,7 +1168,7 @@ function extractTechmemeTargetFromHtml(rawDesc: string): {
     while ((m = anchorRegex.exec(decoded)) !== null) {
       const candidate = decodeHtmlEntities(m[1]).trim();
       if (!/^https?:\/\//i.test(candidate)) continue;
-      if (/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) continue;
+      if (aggregatorHostRe.test(candidate)) continue;
       try {
         const parsed = new URL(candidate);
         if (parsed.pathname && parsed.pathname !== "/" && parsed.pathname.length > 2) {
@@ -1343,7 +1196,7 @@ function extractTechmemeTargetFromHtml(rawDesc: string): {
 
   // 4. Optional publisher name before the first colon in Techmeme's lead line (e.g. "Alexander Martin / The Record:")
   let publisherName: string | null = null;
-  const leadMatch = /^([^:]{2,90}):/.exec(plainDesc);
+  const leadMatch = aggregatorHost === "longreads.com" ? null : /^([^:]{2,90}):/.exec(plainDesc);
   if (leadMatch?.[1]) {
     const parts = leadMatch[1].split("/").map((p) => p.trim()).filter(Boolean);
     if (parts.length >= 2) {
@@ -1638,8 +1491,9 @@ export function parseRssOrAtomFeed(
 ): DiscoverCatalogArticle[] {
   if (!xml || xml.length < 40) return [];
 
+  const sourceItemBudget = Math.max(1, Math.min(MAX_ITEMS_PER_SOURCE, source.dailyCandidateBudget ?? MAX_ITEMS_PER_SOURCE));
   const canonical = parseCanonicalFeed(xml, source.feedUrl || `https://${source.domain}/feed`, {
-    maxEntries: MAX_ITEMS_PER_SOURCE * 2,
+    maxEntries: sourceItemBudget * 2,
   });
   if (!canonical) return [];
 
@@ -1647,7 +1501,7 @@ export function parseRssOrAtomFeed(
   const seenUrls = new Set<string>();
 
   for (const entry of canonical.entries) {
-    if (results.length >= MAX_ITEMS_PER_SOURCE) break;
+    if (results.length >= sourceItemBudget) break;
 
     let title = entry.title;
     if (!title || title.length < 4) continue;
@@ -1656,22 +1510,41 @@ export function parseRssOrAtomFeed(
     const rawDesc = entry.summary_html || entry.summary_text || "";
     const rawContent = entry.content_html || entry.content_text || "";
 
-    // Aggregator unwrapping: Techmeme RSS `<link>` points to Techmeme's homepage permalink
-    // (`techmeme.com/YYMMDD/pN`), NOT the actual article. Unwrap the real destination URL from `<description>`.
+    // Aggregator unwrapping: Techmeme/Mediagazer RSS links point to curator permalinks, and
+    // Longreads editor picks often wrap the original publisher URL inside the curated story body.
+    // Resolve the real destination before identity, domain, metadata completion, and dedup.
     let resolvedSourceName = source.name;
     let techmemeAuthor: string | null = null;
     let techmemeCleanSummary: string | null = null;
-    if (source.slug === "techmeme" || /\/\/(?:www\.)?techmeme\.com\/\d{6}\/p\d+/i.test(rawLink)) {
-      const unwrapped = extractTechmemeTargetFromHtml(rawDesc);
-      if (!unwrapped.targetUrl) {
+    let usedCuratedUnwrap = false;
+    let rawLinkHost = "";
+    try {
+      rawLinkHost = new URL(rawLink).hostname.replace(/^www\./, "").toLowerCase();
+    } catch {
+      rawLinkHost = "";
+    }
+    const curatedAggregatorHost = [source.domain, rawLinkHost].find((host) =>
+      ["techmeme.com", "mediagazer.com", "longreads.com"].includes(host)
+    );
+    if (curatedAggregatorHost) {
+      const unwrapped = extractCuratedTargetFromHtml(`${rawContent}\n${rawDesc}`, curatedAggregatorHost);
+      if (unwrapped.targetUrl) {
+        rawLink = unwrapped.targetUrl;
+        usedCuratedUnwrap = true;
+        techmemeCleanSummary = curatedAggregatorHost === "longreads.com" ? null : unwrapped.cleanSummary;
+        const attr = parseTechmemeTitleAttribution(title);
+        title = attr.cleanTitle;
+        techmemeAuthor = attr.authorName;
+        let targetPublisherHost: string | null = null;
+        try {
+          targetPublisherHost = new URL(unwrapped.targetUrl).hostname.replace(/^www\./, "").toLowerCase();
+        } catch {
+          targetPublisherHost = null;
+        }
+        resolvedSourceName = attr.publisherName || unwrapped.publisherName || targetPublisherHost || source.name;
+      } else if (curatedAggregatorHost === "techmeme.com" || curatedAggregatorHost === "mediagazer.com") {
         continue;
       }
-      rawLink = unwrapped.targetUrl;
-      techmemeCleanSummary = unwrapped.cleanSummary;
-      const attr = parseTechmemeTitleAttribution(title);
-      title = attr.cleanTitle;
-      techmemeAuthor = attr.authorName;
-      resolvedSourceName = attr.publisherName || unwrapped.publisherName || source.name;
     }
 
     const canonicalUrl = canonicalizeUrl(rawLink);
@@ -1715,7 +1588,7 @@ export function parseRssOrAtomFeed(
 
     const authorName =
       techmemeAuthor ||
-      entry.primary_author ||
+      (!usedCuratedUnwrap ? entry.primary_author : "") ||
       (resolvedSourceName !== source.name ? resolvedSourceName : "") ||
       source.defaultAuthor ||
       source.name;
@@ -1755,7 +1628,8 @@ export function parseRssOrAtomFeed(
       topics,
       reading_time_minutes: readingTimeMinutes,
       word_count: wordCount,
-      published_at: entry.published_at,
+      published_at: usedCuratedUnwrap ? null : entry.published_at,
+      curation_at: usedCuratedUnwrap ? entry.published_at : null,
       discovered_at: nowIso,
       quality_weight: source.qualityWeight,
       content_kind: "article",
@@ -1765,9 +1639,6 @@ export function parseRssOrAtomFeed(
 
   return results;
 }
-
-const BROWSER_USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /**
  * Parse XWorkMind overseas bookmarks ranking page (Next.js SSR + RSC payload) into up to 100
@@ -1896,6 +1767,75 @@ export async function isDailyDiscoverRunDue(
   }
 }
 
+interface HnStoryLike {
+  id?: number;
+  objectID?: string;
+  title?: string;
+  url?: string;
+  by?: string;
+  author?: string;
+  score?: number;
+  points?: number;
+  time?: number;
+  created_at_i?: number;
+}
+
+function buildHnCatalogItem(
+  story: HnStoryLike,
+  source: DiscoverSourceDef,
+  nowIso: string
+): DiscoverCatalogArticle | null {
+  if (!story.url || !story.title) return null;
+  const canonical = canonicalizeUrl(story.url);
+  if (!canonical) return null;
+  let domain = source.domain;
+  try {
+    domain = new URL(canonical).hostname.replace(/^www\./, "").toLowerCase();
+  } catch {
+    // fallback to source domain
+  }
+  const cleanTitle = stripHtmlTags(story.title);
+  if (
+    isNonEssayDiscoverCandidate({
+      title: cleanTitle,
+      canonical_url: canonical,
+      content_kind: "article",
+    })
+  ) {
+    return null;
+  }
+  const submitter = story.by || story.author || "Hacker News";
+  const unixSeconds = typeof story.time === "number" ? story.time : typeof story.created_at_i === "number" ? story.created_at_i : null;
+  const storyId = story.id ?? (story.objectID ? Number.parseInt(story.objectID, 10) : null);
+  return {
+    id: stableArticleId(canonical),
+    canonical_url: canonical,
+    title: cleanTitle,
+    summary: "",
+    author_name: submitter,
+    author_slug: slugify(submitter),
+    source_slug: source.slug,
+    source_name: source.name,
+    source_domain: domain,
+    cover_image_url: null,
+    detected_language: "en",
+    topics: [...source.topics],
+    reading_time_minutes: source.typicalReadMinutes,
+    word_count: source.typicalReadMinutes * 225,
+    // HN's `time`/`created_at_i` is the submission/observation time, not the linked article's
+    // original publication date. Keep it as curation evidence and let #9 metadata completion fill
+    // the honest publisher date asynchronously.
+    published_at: null,
+    curation_at: unixSeconds ? new Date(unixSeconds * 1000).toISOString() : null,
+    discovered_at: nowIso,
+    quality_weight: source.qualityWeight,
+    content_kind: "article",
+    rights_state: "metadata_only",
+    external_guid: storyId ? `hn:${storyId}` : null,
+    external_bookmarks: typeof story.points === "number" ? story.points : typeof story.score === "number" ? story.score : null,
+  };
+}
+
 async function fetchHackerNewsTopSource(
   source: DiscoverSourceDef,
   nowIso: string
@@ -1914,7 +1854,7 @@ async function fetchHackerNewsTopSource(
     }
     const ids = (await resp.json()) as number[];
     if (!Array.isArray(ids) || ids.length === 0) return { source, items: [], ok: false };
-    const topIds = ids.slice(0, 20);
+    const topIds = ids.slice(0, source.dailyCandidateBudget ?? 20);
     const stories = await Promise.all(
       topIds.map(async (id) => {
         try {
@@ -1923,64 +1863,45 @@ async function fetchHackerNewsTopSource(
             { signal: AbortSignal.timeout(3_500), headers: { "User-Agent": USER_AGENT } }
           );
           if (!itemResp.ok) return null;
-          return (await itemResp.json()) as {
-            id?: number;
-            title?: string;
-            url?: string;
-            by?: string;
-            score?: number;
-            time?: number;
-          };
+          return (await itemResp.json()) as HnStoryLike;
         } catch {
           return null;
         }
       })
     );
-    const items: DiscoverCatalogArticle[] = [];
-    for (const st of stories) {
-      if (!st?.url || !st.title) continue;
-      const canonical = canonicalizeUrl(st.url);
-      if (!canonical) continue;
-      let domain = source.domain;
-      try {
-        domain = new URL(canonical).hostname.replace(/^www\./, "").toLowerCase();
-      } catch {
-        // fallback to source domain
-      }
-      const cleanTitle = stripHtmlTags(st.title);
-      if (
-        isNonEssayDiscoverCandidate({
-          title: cleanTitle,
-          canonical_url: canonical,
-          content_kind: "article",
-        })
-      ) {
-        continue;
-      }
-      items.push({
-        id: stableArticleId(canonical),
-        canonical_url: canonical,
-        title: cleanTitle,
-        summary: "",
-        author_name: st.by || "Hacker News",
-        author_slug: slugify(st.by || "hacker-news"),
-        source_slug: source.slug,
-        source_name: source.name,
-        source_domain: domain,
-        cover_image_url: null,
-        detected_language: "en",
-        topics: [...source.topics],
-        reading_time_minutes: source.typicalReadMinutes,
-        word_count: source.typicalReadMinutes * 225,
-        published_at:
-          typeof st.time === "number" ? new Date(st.time * 1000).toISOString() : null,
-        discovered_at: nowIso,
-        quality_weight: source.qualityWeight,
-        content_kind: "article",
-        rights_state: "metadata_only",
-        external_guid: st.id ? `hn:${st.id}` : null,
-      });
+    const items = stories
+      .map((story) => (story ? buildHnCatalogItem(story, source, nowIso) : null))
+      .filter((item): item is DiscoverCatalogArticle => Boolean(item));
+    return { source, items, ok: items.length > 0 };
+  } catch {
+    return { source, items: [], ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchHackerNewsAlgoliaSource(
+  source: DiscoverSourceDef,
+  nowIso: string
+): Promise<{ source: DiscoverSourceDef; items: DiscoverCatalogArticle[]; ok: boolean }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FEED_FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetch(source.feedUrl, {
+      method: "GET",
+      signal: controller.signal,
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return { source, items: [], ok: false };
     }
+    const payload = (await resp.json()) as { hits?: HnStoryLike[] };
+    const hits = Array.isArray(payload.hits) ? payload.hits : [];
+    const items = hits
+      .slice(0, source.dailyCandidateBudget ?? 25)
+      .map((hit) => buildHnCatalogItem(hit, source, nowIso))
+      .filter((item): item is DiscoverCatalogArticle => Boolean(item));
     return { source, items, ok: items.length > 0 };
   } catch {
     return { source, items: [], ok: false };
@@ -2006,6 +1927,9 @@ async function fetchSingleFeed(
   }
   if (source.adapter === "hn_api") {
     return fetchHackerNewsTopSource(source, nowIso);
+  }
+  if (source.adapter === "hn_algolia") {
+    return fetchHackerNewsAlgoliaSource(source, nowIso);
   }
 
   const controller = new AbortController();
@@ -2193,11 +2117,38 @@ export async function refreshDiscoverCatalog(
               cover_image_probed: priorAssessed?.cover_image_probed ?? false,
             }
           : {};
+        const metadataEnrichmentCarry = priorAssessed
+          ? {
+              metadata_enrichment_state: priorAssessed.metadata_enrichment_state,
+              metadata_enriched_at: priorAssessed.metadata_enriched_at,
+              metadata_next_retry_at: priorAssessed.metadata_next_retry_at ?? null,
+              metadata_failure_reason: priorAssessed.metadata_failure_reason ?? null,
+            }
+          : {};
+        // A recurring feed entry is only new discovery evidence, not authority to erase metadata
+        // recovered asynchronously from the original article. Prefer fresh feed fields when present,
+        // otherwise carry forward truthful recovered metadata alongside the enrichment state.
+        const recoveredMetadataCarry = priorAssessed
+          ? {
+              summary: item.summary || priorAssessed.summary,
+              author_name:
+                item.author_name && item.author_name !== item.source_name
+                  ? item.author_name
+                  : priorAssessed.author_name || item.author_name,
+              published_at: item.published_at || priorAssessed.published_at,
+              curation_at: item.curation_at || priorAssessed.curation_at || null,
+              detected_language: item.detected_language || priorAssessed.detected_language,
+              reading_time_minutes: item.reading_time_minutes || priorAssessed.reading_time_minutes,
+              word_count: item.word_count || priorAssessed.word_count,
+            }
+          : {};
         const mergedItem: DiscoverCatalogArticle = canReusePriorJev && priorAssessed
           ? {
               ...item,
               cover_image_url: retainedCover,
               ...coverDimensions,
+              ...metadataEnrichmentCarry,
+              ...recoveredMetadataCarry,
               topics: priorAssessed.topics.length > 0 ? priorAssessed.topics : item.topics,
               jev_assessed: true,
               jev_intel_version: priorAssessed.jev_intel_version,
@@ -2210,6 +2161,8 @@ export async function refreshDiscoverCatalog(
               ...item,
               cover_image_url: retainedCover,
               ...coverDimensions,
+              ...metadataEnrichmentCarry,
+              ...recoveredMetadataCarry,
             };
         const existing = byUrl.get(item.canonical_url);
         if (!existing || mergedItem.quality_weight > existing.quality_weight) {
@@ -2225,58 +2178,18 @@ export async function refreshDiscoverCatalog(
       .sort((a, b) => sortTimestamp(b) - sortTimestamp(a))
       .slice(0, MAX_CATALOG_ITEMS);
 
-    // Bounded cover enrichment & dimension probing on full catalog refreshes (skipped for small synthetic test subsets)
-    const shouldEnrichCovers =
+    // Persistent origin metadata/cover enrichment. The daily refresh NEVER performs a bounded
+    // inline rescue/probe subset (the old 18/150-per-run backlog behavior). Instead every incomplete
+    // catalog item is placed onto the existing shared IMPORT_QUEUE in deterministic domain-grouped
+    // tasks; queue consumers use shared #9 origin extraction, conditional R2 leases/CAS catalog
+    // patches, exponential retry/backoff, and the existing ingestion DLQ.
+    const shouldEnrichMetadata =
       options?.enrichCovers === true ||
       (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && activeSources.length >= 4);
-    if (shouldEnrichCovers && items.length > 0) {
-      // Phase A: Rescue missing high-res og:image for up to 18 recent items (e.g. unwrapped Techmeme / HN / Longreads)
-      const missingCoverPool = items
-        .filter((it) => !it.cover_image_url && !it.cover_image_probed && it.content_kind !== "podcast_episode")
-        .slice(0, 18);
-      for (let i = 0; i < missingCoverPool.length; i += 6) {
-        const batch = missingCoverPool.slice(i, i + 6);
-        const ogResults = await Promise.all(batch.map((it) => fetchOgImageFromArticlePage(it.canonical_url, env, ctx)));
-        for (let j = 0; j < batch.length; j += 1) {
-          const og = ogResults[j];
-          if (og?.url) {
-            batch[j].cover_image_url = og.url;
-            if (og.width && og.height) {
-              batch[j].cover_image_width = og.width;
-              batch[j].cover_image_height = og.height;
-              batch[j].cover_image_aspect_ratio = Number((og.width / og.height).toFixed(3));
-            }
-          } else {
-            batch[j].cover_image_probed = true;
-          }
-        }
-      }
-
-      // Phase B: Verify reachability & natural pixel dimensions for up to 150 unprobed covers lacking exact dimensions
-      const probePool = items
-        .filter((it) => Boolean(it.cover_image_url) && !it.cover_image_probed)
-        .slice(0, 150);
-      for (let i = 0; i < probePool.length; i += 10) {
-        const batch = probePool.slice(i, i + 10);
-        const probeResults = await Promise.all(
-          batch.map((it) => probeCoverImageDimensions(it.cover_image_url!))
-        );
-        for (let j = 0; j < batch.length; j += 1) {
-          const probed = probeResults[j];
-          batch[j].cover_image_probed = true;
-          if (!probed.ok) {
-            batch[j].cover_image_url = null;
-            batch[j].cover_image_width = null;
-            batch[j].cover_image_height = null;
-            batch[j].cover_image_aspect_ratio = null;
-          } else if (probed.width && probed.height) {
-            batch[j].cover_image_width = probed.width;
-            batch[j].cover_image_height = probed.height;
-            batch[j].cover_image_aspect_ratio = Number((probed.width / probed.height).toFixed(3));
-          }
-        }
-      }
-    }
+    const preparedMetadataTasks =
+      shouldEnrichMetadata && items.length > 0
+        ? await prepareDiscoverMetadataTasks(env, items, runDateUtc, ctx)
+        : null;
 
     // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.
     // Audits 100% of unassessed items (ZERO 24-item cap!) packing up to 10 articles per single Jev call
@@ -2578,6 +2491,22 @@ export async function refreshDiscoverCatalog(
             { httpMetadata: { contentType: "application/json; charset=utf-8" } }
           ).catch(() => {}),
         ]);
+
+        // Publish the refreshed snapshot before releasing metadata tasks. Otherwise a zero-delay first
+        // batch can CAS-patch the old catalog and then have that completed enrichment overwritten by
+        // this refresh's unconditional catalog publication.
+        if (preparedMetadataTasks) {
+          await preparedMetadataTasks.send();
+        }
+
+        // PostgreSQL is the long-term searchable Zone A catalog; R2 is only the bounded serving snapshot.
+        // Queue replication instead of inline POSTs so interactive/cron latency stays bounded and
+        // at-least-once queue retries can recover transient Django/container failures. Upserts are
+        // idempotently keyed by canonical URL hash, making duplicate delivery safe.
+        await enqueueDiscoverCatalogPgSync(env, {
+          sync_key: `full:${runDateUtc}`,
+          run_date: runDateUtc,
+        });
       }
     }
 
@@ -2738,9 +2667,10 @@ export function applySignalToProfile(
 export function applyPublisherDiversityCap<T extends { source_domain: string }>(
   ranked: T[],
   limit: number,
-  maxPerPublisher: number = PUBLISHER_DIVERSITY_CAP
+  maxPerPublisher: number = PUBLISHER_DIVERSITY_CAP,
+  initialCounts?: Map<string, number>
 ): T[] {
-  const counts = new Map<string, number>();
+  const counts = new Map<string, number>(initialCounts || []);
   const selected: T[] = [];
   for (const item of ranked) {
     if (selected.length >= limit) break;
@@ -3119,10 +3049,11 @@ export function buildSectionItems(
   );
   const auditGated = jevAuditedEligible.length >= 10 ? jevAuditedEligible : baseEligible;
 
-  // Strict Discover visual-quality gate: exclude articles with missing, broken, or tiny (<320px) cover images
-  // whenever the catalog has sufficient illustrated editorial candidates.
-  const illustratedEligible = auditGated.filter((item) => hasQualifiedDiscoverCover(item));
-  const eligible = illustratedEligible.length >= 4 ? illustratedEligible : auditGated;
+  // Cover quality is a presentation enhancement, not an article-quality gate. Issue #11's production
+  // regression showed this filter silently excluded NYT/WSJ/Bloomberg/Reuters originals merely because
+  // asynchronous metadata completion had not recovered their real covers yet. Text cards remain eligible;
+  // image-first layouts may independently prefer illustrated cards without suppressing the article.
+  const eligible = auditGated;
 
   let filtered: DiscoverCatalogArticle[] = eligible;
   let halfLifeDays = 10;
@@ -3202,6 +3133,9 @@ export function buildSectionItems(
   return filtered
     .map((item) => {
       let score = scoreArticleHybrid(item, options.nowMs, options.preferredTopics, options.profile, halfLifeDays);
+      if (hasQualifiedDiscoverCover(item)) {
+        score += 0.08;
+      }
       if (section === "deep_reads" && item.reading_time_minutes >= 10) {
         score += 0.15;
       } else if (section === "five_min_reads" && item.reading_time_minutes <= 6) {
@@ -3430,16 +3364,21 @@ export async function handleDiscoverFeed(
   }
 
   const sections: DiscoverSectionPayload[] = [];
-  const usedInTopPicks = new Set<string>();
+  const usedInFeed = new Set<string>();
 
   for (const slug of VALID_DISCOVER_SECTIONS) {
     const meta = SECTION_METADATA[slug];
-    const scoredRaw = buildSectionItems(slug, snapshot.items, {
+    const scoredPool = buildSectionItems(slug, snapshot.items, {
       nowMs,
       preferredTopics,
       profile,
-      excludeUrls: slug === "for_you" || slug === "rising" ? usedInTopPicks : undefined,
     });
+    // Prevent the same article from recurring across multiple sections whenever the catalog has
+    // enough distinct qualified alternatives. Keep the unfiltered pool for sparse-catalog backfill.
+    const scoredRaw =
+      slug === "top_picks"
+        ? scoredPool
+        : scoredPool.filter((entry) => !usedInFeed.has(entry.item.canonical_url));
     const scoredWithExploration =
       refreshSeed !== null
         ? scoredRaw
@@ -3473,16 +3412,37 @@ export async function handleDiscoverFeed(
         : scoredWithExploration;
 
     const domainCap = slug === "top_picks" ? 1 : PUBLISHER_DIVERSITY_CAP;
-    const diversified = applyPublisherDiversityCap(
+    let diversified = applyPublisherDiversityCap(
       scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
       limitPerSection,
       domainCap
     );
 
-    if (slug === "top_picks") {
-      for (const entry of diversified.slice(0, 4)) {
-        usedInTopPicks.add(entry.item.canonical_url);
+    // Cross-section dedupe is strict whenever the catalog has enough distinct qualified items.
+    // In small/bootstrapping catalogs, backfill only up to the minimum visible row size so a
+    // section does not disappear solely because earlier sections consumed the entire corpus.
+    // Production-scale catalogs keep their long tail and therefore normally emit zero duplicates.
+    const minimumVisibleCards = Math.min(4, limitPerSection);
+    if (diversified.length < minimumVisibleCards) {
+      const alreadyInSection = new Set(diversified.map((entry) => entry.item.canonical_url));
+      const initialDomainCounts = new Map<string, number>();
+      for (const entry of diversified) {
+        const domain = entry.item.source_domain.toLowerCase();
+        initialDomainCounts.set(domain, (initialDomainCounts.get(domain) ?? 0) + 1);
       }
+      const backfill = applyPublisherDiversityCap(
+        scoredPool
+          .filter((entry) => !alreadyInSection.has(entry.item.canonical_url) && !jevRejectedUrls?.has(entry.item.canonical_url))
+          .map((entry) => ({ ...entry, source_domain: entry.item.source_domain })),
+        minimumVisibleCards - diversified.length,
+        domainCap,
+        initialDomainCounts
+      );
+      diversified = [...diversified, ...backfill];
+    }
+
+    for (const entry of diversified) {
+      usedInFeed.add(entry.item.canonical_url);
     }
 
     sections.push({
