@@ -282,6 +282,57 @@ function assertKeys(obj, keys, label) {
   globalThis.fetch = async (input, init) => {
     const body = JSON.parse(String(init?.body || "{}"));
     if (Array.isArray(body.messages)) {
+      const schemaName = body.response_format?.json_schema?.name;
+      const payload =
+        schemaName === "folio_chat_response"
+          ? {
+              answerMarkdown: "Edge caching cuts p95 latency to 42ms.",
+              citedBlockIds: ["b1"],
+              suggestedFollowUps: [
+                "Which workloads benefit most from edge caching?",
+                "How should latency budgets guide rollout?",
+              ],
+            }
+          : {
+              bullets: [
+                "Edge caching cuts p95 latency to 42ms.",
+                "Edge inference reduces repeated origin work.",
+                "Cache placement determines tail-latency improvements.",
+                "Measured latency budgets should guide rollout decisions.",
+              ],
+            };
+      if (body.stream === true) {
+        const serialized = JSON.stringify(payload);
+        const pieceSize = Math.max(1, Math.ceil(serialized.length / 3));
+        const frames = [];
+        for (let index = 0; index < serialized.length; index += pieceSize) {
+          const content = serialized.slice(index, index + pieceSize);
+          frames.push(
+            `data: ${JSON.stringify({
+              id: "chatcmpl-contract",
+              object: "chat.completion.chunk",
+              created: 0,
+              model: "google-vertex-ai/google/gemini-3.8-flash",
+              choices: [{ index: 0, delta: { content }, finish_reason: null }],
+            })}\n\n`
+          );
+        }
+        frames.push(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-contract",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "google-vertex-ai/google/gemini-3.8-flash",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          })}\n\n`
+        );
+        frames.push("data: [DONE]\n\n");
+        return new Response(frames.join(""), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
       return Response.json({
         id: "chatcmpl-contract",
         object: "chat.completion",
@@ -292,33 +343,12 @@ function assertKeys(obj, keys, label) {
             index: 0,
             message: {
               role: "assistant",
-              content: JSON.stringify({
-                bullets: [
-                  "Edge caching cuts p95 latency to 42ms.",
-                  "Edge inference reduces repeated origin work.",
-                  "Cache placement determines tail-latency improvements.",
-                  "Measured latency budgets should guide rollout decisions.",
-                ],
-              }),
+              content: JSON.stringify(payload),
             },
             finish_reason: "stop",
           },
         ],
         usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
-      });
-    }
-    const isSearch = Array.isArray(body.tools);
-    if (isSearch) {
-      return Response.json({
-        candidates: [
-          {
-            content: { parts: [{ text: "Edge caching cuts p95 latency to 42ms [[b1]]." }] },
-            groundingMetadata: {
-              webSearchQueries: ["edge caching latency"],
-              groundingChunks: [{ web: { uri: "https://example.org/edge", title: "Edge Caching" } }],
-            },
-          },
-        ],
       });
     }
     return Response.json({
@@ -376,6 +406,39 @@ function assertKeys(obj, keys, label) {
       "POST /v1/co-reader/co-reader/summary"
     );
     assert.equal(sumData.mode, "summary");
+
+    const uiAskReq = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "X-ReaderPod-AI-Protocol": "vercel-ui-v1",
+      },
+      body: JSON.stringify({
+        article_title: "Edge Caching",
+        question: "How much does edge caching cut latency?",
+        blocks: [{ locator_id: "b1", plain_text: "Edge caching cuts p95 latency to 42ms." }],
+      }),
+    });
+    const uiAskResp = await handleLiveCoReaderAsk(uiAskReq, { CF_AIG_TOKEN: "contract-test-token" }, false);
+    assert.equal(uiAskResp.status, 200);
+    assert.equal(uiAskResp.headers.get("x-vercel-ai-ui-message-stream"), "v1");
+    const uiRaw = await uiAskResp.text();
+    const uiTypes = uiRaw
+      .split(/\r?\n\r?\n/)
+      .map((frame) => frame.trim())
+      .filter(Boolean)
+      .map((frame) => {
+        const payload = frame
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trim())
+          .join("\n");
+        return payload === "[DONE]" ? "[DONE]" : JSON.parse(payload).type;
+      });
+    for (const type of ["start", "text-start", "text-delta", "text-end", "data-citations", "data-follow-ups", "finish", "[DONE]"]) {
+      assert.ok(uiTypes.includes(type), `missing UI Message Stream part ${type}`);
+    }
     console.log("  ✔ POST /v1/co-reader/* (ask & summary) contracts verified");
   } finally {
     globalThis.fetch = originalFetch;

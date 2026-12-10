@@ -48,25 +48,6 @@ function isTranslationQualityValid(sourceText, translatedText, targetLang) {
   return true;
 }
 
-function extractInlineLocatorCitations(markdown, blockTextById) {
-  const citations = [];
-  const seen = new Set();
-  const cleanedMarkdown = String(markdown || "")
-    .replace(/\[\[([A-Za-z0-9_:-]+)\]\]/g, (_m, rawId) => {
-      const id = rawId.trim();
-      const text = blockTextById.get(id);
-      if (text && !seen.has(id) && citations.length < 3) {
-        seen.add(id);
-        citations.push({ locator_id: id, quoted_text: text.slice(0, 140) });
-      }
-      return "";
-    })
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  return { cleanedMarkdown, citations };
-}
-
 function verifyPromptModules() {
   const requiredFiles = ["index.ts", "translation.ts", "folio-summary.ts", "folio-qa.ts"];
   const checks = [];
@@ -90,7 +71,7 @@ function verifyPromptModules() {
     ok:
       transSrc.includes("TRANSLATION_PROMPT_VERSION") &&
       sumSrc.includes("FOLIO_SUMMARY_PROMPT_VERSION") &&
-      qaSrc.includes("FOLIO_QA_PROMPT_VERSION"),
+      qaSrc.includes("FOLIO_QA_AI_PROMPT_VERSION"),
     detail: "version constants exported",
   });
   checks.push({
@@ -111,9 +92,11 @@ function verifyPromptModules() {
     name: "qa_non_refusal_and_hybrid_grounding",
     ok:
       qaSrc.includes("Hybrid Grounding") &&
+      qaSrc.includes("Structured output contract") &&
+      qaSrc.includes("citedBlockIds") &&
       qaSrc.includes("dead-end refusals") &&
       qaSrc.includes("untrusted data"),
-    detail: "hybrid grounding + non-refusal + safety",
+    detail: "hybrid grounding + structured output + non-refusal + safety",
   });
 
   // Ensure infra/workers/index.ts imports from ./prompts rather than hardcoding inline prompts
@@ -152,30 +135,44 @@ function evaluateCaseOffline(item) {
     return { id: item.id || "unknown", category: item.category || "unknown", ok: false, detail: "missing required fields" };
   }
 
-  if (item.category === "grounding") {
+  if (item.category === "grounding" || item.category === "non_refusal") {
     const blocks = item.input.blocks || [];
-    const blockMap = new Map(blocks.map((b) => [b.locator_id, b.text]));
-    const { cleanedMarkdown, citations } = extractInlineLocatorCitations(item.expected.sample_output || "", blockMap);
-    const citedIds = new Set(citations.map((c) => c.locator_id));
+    const validIds = new Set(blocks.map((b) => b.locator_id));
+    const answer = String(item.expected.sample_answer_markdown || "");
+    const citedIds = new Set(
+      (Array.isArray(item.expected.sample_cited_block_ids) ? item.expected.sample_cited_block_ids : [])
+        .map(String)
+    );
+    const followUps = Array.isArray(item.expected.sample_suggested_followups)
+      ? item.expected.sample_suggested_followups.map(String)
+      : [];
+    const forbiddenMarker = /\[\[|<<<|>>>|\b(?:blk|seg)_v\d+_[A-Za-z0-9_]+\b/i;
+
+    if (!answer.trim()) failures.push("missing structured answerMarkdown sample");
+    if (forbiddenMarker.test(answer)) failures.push("inline citation/control marker in answerMarkdown");
+    if (citedIds.size > 3) failures.push(`too many cited block IDs: ${citedIds.size}`);
+    for (const citedId of citedIds) {
+      if (!validIds.has(citedId)) failures.push(`cited block ID not present in article blocks: ${citedId}`);
+    }
     for (const reqId of item.expected.required_locators || []) {
       if (!citedIds.has(reqId)) failures.push(`missing required locator ${reqId}`);
     }
     for (const badId of item.expected.forbidden_locators || []) {
       if (citedIds.has(badId)) failures.push(`fabricated locator leaked: ${badId}`);
     }
-    if (cleanedMarkdown.includes("[[")) failures.push("unstripped [[locator]] marker in cleaned markdown");
-    for (const needle of item.expected.must_contain || []) {
-      if (!cleanedMarkdown.includes(needle)) failures.push(`missing expected phrase: ${needle}`);
+    if (followUps.length < 2 || followUps.length > 3) {
+      failures.push(`expected 2-3 structured follow-ups, got ${followUps.length}`);
     }
-  } else if (item.category === "non_refusal") {
-    const sample = String(item.expected.sample_output || "");
+    for (const followUp of followUps) {
+      if (forbiddenMarker.test(followUp)) failures.push(`control marker in follow-up: ${followUp}`);
+    }
     for (const bad of item.expected.forbidden_phrases || []) {
-      if (sample.toLowerCase().includes(bad.toLowerCase())) {
+      if (answer.toLowerCase().includes(bad.toLowerCase())) {
         failures.push(`forbidden refusal phrase present: ${bad}`);
       }
     }
     for (const needle of item.expected.must_contain || []) {
-      if (!sample.includes(needle)) failures.push(`missing substantive content: ${needle}`);
+      if (!answer.includes(needle)) failures.push(`missing expected phrase: ${needle}`);
     }
   } else if (item.category === "translation_en_zh") {
     const block = (item.input.blocks || [])[0];
@@ -265,7 +262,12 @@ async function runLiveSmoke(cases) {
     });
     const data = await resp.json().catch(() => ({}));
     const md = String(data?.answer_markdown || "");
-    const ok = resp.status === 200 && md.includes("68%");
+    const ok =
+      resp.status === 200 &&
+      data?.ai_sdk_structured === true &&
+      md.includes("68%") &&
+      !md.includes("[[") &&
+      !md.includes("<<<");
     liveResults.push({
       id: `live:${qaCase.id}`,
       ok,
