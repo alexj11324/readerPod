@@ -3916,7 +3916,8 @@ export default {
             return Response.json(merged, {
               status: 200,
               headers: {
-                "Cache-Control": edgeResp.headers.get("Cache-Control") || "private, max-age=60",
+                "Cache-Control": "private, max-age=60",
+                Vary: "Authorization",
                 "X-Discover-Cache": edgeResp.headers.get("X-Discover-Cache") || "hybrid",
                 "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
               },

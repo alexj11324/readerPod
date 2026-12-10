@@ -428,6 +428,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         { waitUntil() {} }
       );
       assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("Cache-Control"), "private, max-age=60");
+      assert.equal(resp.headers.get("Vary"), "Authorization");
       const merged = await resp.json();
       assert.equal(merged.personalization_state, "personalized");
       assert.equal(merged.ranking_engine, "postgres_bm25_sql_hybrid");
