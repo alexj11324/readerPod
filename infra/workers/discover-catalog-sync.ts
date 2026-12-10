@@ -277,10 +277,14 @@ export async function reconcileDiscoverCatalogPgSync(
   await drainDiscoverCatalogPgSyncOutbox(env);
   if (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) return "outbox_pending";
 
-  const sent = await enqueueDiscoverCatalogPgSync(env, {
-    sync_key: syncKey,
-    run_date: runDate,
-  });
+  const sent = await enqueueDiscoverCatalogPgSync(
+    env,
+    {
+      sync_key: syncKey,
+      run_date: runDate,
+    },
+    { capturedItems: items }
+  );
   if (sent) return "queued";
   return (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) ? "outbox_pending" : "outbox_write_failed";
 }

@@ -588,6 +588,38 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(queue.messages.length, 1);
   });
 
+  it("captures the exact snapshot version being reconciled even if the serving snapshot rotates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    const replacementItem = {
+      ...catalogItem,
+      canonical_url: "https://www.bbc.com/news/articles/next-day-item",
+      title: "Next day article",
+    };
+    const originalGet = bucket.get;
+    let catalogReads = 0;
+    bucket.get = async (key) => {
+      if (key !== "discover/catalog_v1.json") return originalGet(key);
+      catalogReads += 1;
+      const items = catalogReads === 1 ? [catalogItem] : [replacementItem];
+      const text = JSON.stringify({
+        generated_at: "2026-12-10T05:00:46.104Z",
+        daily_run_date: "2026-12-10",
+        items,
+      });
+      return { key, async json() { return JSON.parse(text); }, async text() { return text; } };
+    };
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "queued");
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    const outbox = JSON.parse(bucket.store.get(outboxKey));
+    assert.deepEqual(outbox.captured_items.map((item) => item.canonical_url), [catalogItem.canonical_url]);
+  });
+
   it("republishes a stale unreconciled outbox without depending on user traffic", async () => {
     const bucket = makeMemoryR2Bucket();
     const queue = makeQueue();
