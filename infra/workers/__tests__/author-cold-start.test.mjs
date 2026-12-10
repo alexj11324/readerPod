@@ -15,6 +15,7 @@ import {
   fetchTraditionalMediaSitemapCandidates,
   fetchKagiSmallWebCandidates,
   fetchXWorkMindArticleCandidates,
+  buildColdStartAdmissionReport,
   handleAuthorColdStartRun,
   parseXWorkMindArticleRankingEntries,
   processAuthorColdStartQueueMessage,
@@ -191,6 +192,107 @@ async function saveColdStartRegistryRecord(bucket, overrides = {}) {
   );
   return authorId;
 }
+
+describe("author cold-start admission report", () => {
+  it("derives truthful admitted, podcast-only, missing, and rejected counts from the registry", async () => {
+    const bucket = createMemoryR2();
+    const admittedId = "11111111-1111-5111-8111-111111111111";
+    const podcastOnlyId = "22222222-2222-5222-8222-222222222222";
+    const missingId = "33333333-3333-5333-8333-333333333333";
+    await saveColdStartRegistryRecord(bucket, {
+      author_id: admittedId,
+      display_name: "Admitted Writer",
+      normalized_name: "admitted writer",
+      enrichment_status: "completed",
+      feed_url: "https://one.substack.com/feed",
+      source_feeds: [{ layer: "native_rss", sourceUrl: "https://one.substack.com", feedUrl: "https://one.substack.com/feed", rsshubRoute: null }],
+      articles: [{
+        title: "A real essay",
+        url: "https://one.substack.com/p/a-real-essay",
+        published_at: "2026-12-01T00:00:00.000Z",
+        summary: "A real essay",
+        cover_image_url: null,
+        reading_time_minutes: null,
+        source_domain: "one.substack.com",
+        source_name: "One",
+        content_kind: "article",
+        audio_url: null,
+      }],
+      article_count: 1,
+    });
+    await saveColdStartRegistryRecord(bucket, {
+      author_id: podcastOnlyId,
+      display_name: "Podcast Guest",
+      normalized_name: "podcast guest",
+      articles: [{
+        title: "Podcast Guest on a Show",
+        url: "https://podcasts.apple.com/us/podcast/example/id1?i=1",
+        published_at: "2026-12-01T00:00:00.000Z",
+        summary: "Guest appearance",
+        cover_image_url: null,
+        reading_time_minutes: 30,
+        source_domain: "podcasts.apple.com",
+        source_name: "Show",
+        content_kind: "podcast",
+        audio_url: "https://example.com/audio.mp3",
+      }],
+      article_count: 1,
+    });
+    const manifest = {
+      schema_version: 1,
+      run_id: "run-test",
+      generated_at: "2026-12-10T00:00:00.000Z",
+      target_total: 1000,
+      quota_targets: { traditional_media: 350, substack: 250, medium: 200, independent_blog: 150, x_articles: 50 },
+      selected_count: 3,
+      entries: [
+        {
+          seed_key: "admitted", author_name: "Admitted Writer", primary_domain: "one.substack.com", primary_category: "substack",
+          discovery_channel: "test", evidence: [{ kind: "author_feed", url: "https://one.substack.com/feed" }], input_priority: 1,
+          state: "queued", canonical_author_id: admittedId, missing_fields: [],
+        },
+        {
+          seed_key: "podcast", author_name: "Podcast Guest", primary_domain: "example.com", primary_category: "traditional_media",
+          discovery_channel: "test", evidence: [], input_priority: 2,
+          state: "queued", canonical_author_id: podcastOnlyId, missing_fields: [],
+        },
+        {
+          seed_key: "missing", author_name: "Missing Writer", primary_domain: "missing.example", primary_category: "medium",
+          discovery_channel: "test", evidence: [], input_priority: 3,
+          state: "queued", canonical_author_id: missingId, missing_fields: [],
+        },
+        {
+          seed_key: "rejected", author_name: "Rejected Writer", primary_domain: "rejected.example", primary_category: "uncategorized",
+          discovery_channel: "test", evidence: [], input_priority: 4,
+          state: "rejected", canonical_author_id: null, missing_fields: [],
+        },
+      ],
+      rejected_candidates: [],
+    };
+    await bucket.put(`${AUTHOR_COLD_START_MANIFEST_PREFIX}runs/run-test.json`, JSON.stringify(manifest));
+
+    const report = await buildColdStartAdmissionReport({ CONTENT_BUCKET: bucket }, "run-test");
+    assert.equal(report.admitted_author_count, 1);
+    assert.equal(report.podcast_only_count, 1);
+    assert.equal(report.missing_registry_record_count, 1);
+    assert.equal(report.rejected_seed_count, 1);
+    assert.equal(report.admitted_category_counts.substack, 1);
+    assert.equal(report.admitted_quota_gaps.medium, 200);
+    const admittedRow = report.rows.find((row) => row.seed_key === "admitted");
+    assert.equal(admittedRow.admission_state, "admitted");
+    assert.equal(admittedRow.editorial_work_count, 1);
+    assert.equal(admittedRow.verified_sources[0].feed_url, "https://one.substack.com/feed");
+
+    const response = await handleAuthorColdStartRun(
+      new Request("https://api.readerpod.internal/v1/authors/cold-start/run?run_id=run-test&admission=1"),
+      undefined,
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.admitted_author_count, 1);
+  });
+});
 
 describe("author cold-start selection", () => {
   it("extracts verified natural-person owners from Substack leaderboards without treating publications as people", async () => {

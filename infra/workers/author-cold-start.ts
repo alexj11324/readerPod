@@ -3308,6 +3308,245 @@ export async function handleAuthorColdStartQueue(
   }
 }
 
+export interface ColdStartAdmissionRow {
+  seed_key: string;
+  author_name: string;
+  primary_domain: string;
+  primary_category: string;
+  discovery_channel: string;
+  original_rank: number | null;
+  input_priority: number;
+  canonical_author_id: string | null;
+  registry_author_id: string | null;
+  canonical_id_matches: boolean;
+  duplicate_admitted_identity: boolean;
+  admission_state: "admitted" | "incomplete" | "missing_registry_record" | "rejected_seed";
+  identity_verification_state: string;
+  enrichment_status: string | null;
+  editorial_work_count: number;
+  podcast_media_count: number;
+  total_work_count: number;
+  verified_sources: Array<{
+    layer?: string | null;
+    source_url: string | null;
+    feed_url: string | null;
+    rsshub_route: string | null;
+  }>;
+  source_feed_count: number;
+  x_timeline_source_feed_count: number;
+  unresolved_direct_article_url: string | null;
+  missing_fields: string[];
+  discovery_evidence: ColdStartEvidence[];
+}
+
+export interface ColdStartAdmissionReport {
+  schema_version: 1;
+  run_id: string;
+  generated_at: string;
+  manifest_generated_at: string;
+  target_total: number;
+  quota_targets: Record<string, number>;
+  seed_selected_count: number;
+  admitted_author_count: number;
+  admitted_row_count: number;
+  duplicate_admitted_identity_count: number;
+  incomplete_count: number;
+  missing_registry_record_count: number;
+  rejected_seed_count: number;
+  podcast_only_count: number;
+  x_timeline_source_feed_violation_count: number;
+  unresolved_direct_input_count: number;
+  canonical_id_mismatch_count: number;
+  cross_platform_admitted_count: number;
+  admitted_category_counts: Record<string, number>;
+  admitted_quota_gaps: Record<string, number>;
+  rows: ColdStartAdmissionRow[];
+}
+
+function coldStartEvidenceUrlHost(rawUrl: string | null | undefined): string {
+  if (!rawUrl) return "";
+  try {
+    return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+function isXTimelineColdStartSourceFeed(sourceFeed: { feedUrl?: string | null; rsshubRoute?: string | null }): boolean {
+  return (sourceFeed.rsshubRoute || "").startsWith("/twitter/user/") || (sourceFeed.feedUrl || "").includes("/twitter/user/");
+}
+
+async function readColdStartManifest(bucket: R2Bucket, runId?: string): Promise<ColdStartManifest | null> {
+  const key = runId
+    ? `${AUTHOR_COLD_START_MANIFEST_PREFIX}runs/${runId}.json`
+    : `${AUTHOR_COLD_START_MANIFEST_PREFIX}latest.json`;
+  const object = await bucket.get(key);
+  if (!object) return null;
+  const manifest = (await object.json()) as ColdStartManifest;
+  return manifest && Array.isArray(manifest.entries) ? manifest : null;
+}
+
+/**
+ * Derives the authoritative admission report from the immutable seed manifest plus the
+ * current Author Registry. This intentionally avoids a second mutable admission truth:
+ * queue completion order cannot corrupt the report, and retry/healing is reflected on read.
+ */
+export async function buildColdStartAdmissionReport(
+  env: AuthorRegistryEnv,
+  runId?: string
+): Promise<ColdStartAdmissionReport | null> {
+  const bucket = env.CONTENT_BUCKET;
+  if (!bucket) return null;
+  const manifest = await readColdStartManifest(bucket, runId);
+  if (!manifest) return null;
+
+  const rows = await mapWithConcurrency(manifest.entries, 12, async (entry): Promise<ColdStartAdmissionRow> => {
+    const canonicalAuthorId = entry.canonical_author_id || null;
+    const baseMissing = Array.isArray(entry.missing_fields) ? entry.missing_fields : [];
+    if (entry.state === "rejected") {
+      return {
+        seed_key: entry.seed_key,
+        author_name: entry.author_name,
+        primary_domain: entry.primary_domain,
+        primary_category: entry.primary_category,
+        discovery_channel: entry.discovery_channel,
+        original_rank: entry.original_rank ?? null,
+        input_priority: entry.input_priority,
+        canonical_author_id: canonicalAuthorId,
+        registry_author_id: null,
+        canonical_id_matches: false,
+        duplicate_admitted_identity: false,
+        admission_state: "rejected_seed",
+        identity_verification_state: entry.identity_verification_state || "rejected",
+        enrichment_status: null,
+        editorial_work_count: 0,
+        podcast_media_count: 0,
+        total_work_count: 0,
+        verified_sources: [],
+        source_feed_count: 0,
+        x_timeline_source_feed_count: 0,
+        unresolved_direct_article_url: null,
+        missing_fields: baseMissing,
+        discovery_evidence: entry.evidence || [],
+      };
+    }
+
+    const lookup = canonicalAuthorId
+      ? await lookupAuthorRegistry(env, { authorId: canonicalAuthorId })
+      : { hit: false, record: null };
+    const record = lookup.hit ? lookup.record : null;
+    const articles = Array.isArray(record?.articles) ? record.articles : [];
+    const editorialWorkCount = countEditorialBibliographyWorks(articles);
+    const podcastMediaCount = articles.filter((article) => article.content_kind === "podcast" || article.content_kind === "video").length;
+    const sourceFeeds = Array.isArray(record?.source_feeds) ? record.source_feeds : [];
+    const verifiedSources = sourceFeeds.map((sourceFeed) => ({
+      layer: String(sourceFeed.layer || "") || null,
+      source_url: sourceFeed.sourceUrl || null,
+      feed_url: sourceFeed.feedUrl || null,
+      rsshub_route: sourceFeed.rsshubRoute || null,
+    }));
+    if (record?.feed_url && !verifiedSources.some((source) => source.feed_url === record.feed_url)) {
+      verifiedSources.push({ layer: String(record.enrichment_layer || "") || null, source_url: record.profile_url || null, feed_url: record.feed_url, rsshub_route: record.rsshub_route || null });
+    }
+    const admissionState: ColdStartAdmissionRow["admission_state"] = !record
+      ? "missing_registry_record"
+      : editorialWorkCount > 0
+        ? "admitted"
+        : "incomplete";
+    return {
+      seed_key: entry.seed_key,
+      author_name: entry.author_name,
+      primary_domain: entry.primary_domain,
+      primary_category: entry.primary_category,
+      discovery_channel: entry.discovery_channel,
+      original_rank: entry.original_rank ?? null,
+      input_priority: entry.input_priority,
+      canonical_author_id: canonicalAuthorId,
+      registry_author_id: record?.author_id || null,
+      canonical_id_matches: Boolean(record && canonicalAuthorId && record.author_id === canonicalAuthorId),
+      duplicate_admitted_identity: false,
+      admission_state: admissionState,
+      identity_verification_state: record?.identity_conflict
+        ? "identity_conflict"
+        : editorialWorkCount > 0
+          ? "verified_textual_works"
+          : record
+            ? "incomplete_no_textual_works"
+            : "missing_registry_record",
+      enrichment_status: record?.enrichment_status || null,
+      editorial_work_count: editorialWorkCount,
+      podcast_media_count: podcastMediaCount,
+      total_work_count: articles.length,
+      verified_sources: verifiedSources,
+      source_feed_count: sourceFeeds.length,
+      x_timeline_source_feed_count: sourceFeeds.filter(isXTimelineColdStartSourceFeed).length,
+      unresolved_direct_article_url: record?.unresolved_direct_article_url || null,
+      missing_fields: baseMissing,
+      discovery_evidence: entry.evidence || [],
+    };
+  });
+
+  const admittedCategoryCounts: Record<string, number> = {};
+  const seenAdmittedAuthorIds = new Set<string>();
+  let admittedRowCount = 0;
+  let duplicateAdmittedIdentityCount = 0;
+  let crossPlatformAdmittedCount = 0;
+  for (const row of rows) {
+    if (row.admission_state !== "admitted") continue;
+    admittedRowCount += 1;
+    const dedupeId = row.registry_author_id || row.canonical_author_id || row.seed_key;
+    if (seenAdmittedAuthorIds.has(dedupeId)) {
+      row.duplicate_admitted_identity = true;
+      duplicateAdmittedIdentityCount += 1;
+      continue;
+    }
+    seenAdmittedAuthorIds.add(dedupeId);
+    admittedCategoryCounts[row.primary_category] = (admittedCategoryCounts[row.primary_category] || 0) + 1;
+    const evidenceHosts = new Set<string>();
+    for (const evidence of row.discovery_evidence) {
+      const host = coldStartEvidenceUrlHost(evidence.canonical_url || evidence.url);
+      if (host) evidenceHosts.add(host);
+    }
+    for (const source of row.verified_sources) {
+      for (const url of [source.source_url, source.feed_url]) {
+        const host = coldStartEvidenceUrlHost(url);
+        if (host) evidenceHosts.add(host);
+      }
+    }
+    if (evidenceHosts.size > 1) crossPlatformAdmittedCount += 1;
+  }
+
+  const admittedQuotaGaps = Object.fromEntries(
+    CATEGORY_ORDER.map((category) => [
+      category,
+      Math.max(0, (manifest.quota_targets?.[category] || 0) - (admittedCategoryCounts[category] || 0)),
+    ])
+  );
+  return {
+    schema_version: 1,
+    run_id: manifest.run_id,
+    generated_at: new Date().toISOString(),
+    manifest_generated_at: manifest.generated_at,
+    target_total: manifest.target_total,
+    quota_targets: manifest.quota_targets || {},
+    seed_selected_count: manifest.selected_count,
+    admitted_author_count: seenAdmittedAuthorIds.size,
+    admitted_row_count: admittedRowCount,
+    duplicate_admitted_identity_count: duplicateAdmittedIdentityCount,
+    incomplete_count: rows.filter((row) => row.admission_state === "incomplete").length,
+    missing_registry_record_count: rows.filter((row) => row.admission_state === "missing_registry_record").length,
+    rejected_seed_count: rows.filter((row) => row.admission_state === "rejected_seed").length,
+    podcast_only_count: rows.filter((row) => row.admission_state === "incomplete" && row.editorial_work_count === 0 && row.podcast_media_count > 0).length,
+    x_timeline_source_feed_violation_count: rows.filter((row) => row.x_timeline_source_feed_count > 0).length,
+    unresolved_direct_input_count: rows.filter((row) => Boolean(row.unresolved_direct_article_url)).length,
+    canonical_id_mismatch_count: rows.filter((row) => row.registry_author_id && row.canonical_author_id && row.registry_author_id !== row.canonical_author_id).length,
+    cross_platform_admitted_count: crossPlatformAdmittedCount,
+    admitted_category_counts: admittedCategoryCounts,
+    admitted_quota_gaps: admittedQuotaGaps,
+    rows,
+  };
+}
+
 export async function handleAuthorColdStartRun(
   request: Request,
   _ctx: ExecutionContext | undefined,
@@ -3318,6 +3557,13 @@ export async function handleAuthorColdStartRun(
     const runId = (url.searchParams.get("run_id") || "").trim();
     if (!env.CONTENT_BUCKET) {
       return Response.json({ code: "COLD_START_STORAGE_UNAVAILABLE", message: "R2 content bucket is not configured" }, { status: 503 });
+    }
+    if (url.searchParams.get("admission") === "1" || url.searchParams.get("admission") === "true") {
+      const report = await buildColdStartAdmissionReport(env, runId || undefined);
+      if (!report) {
+        return Response.json({ code: "COLD_START_MANIFEST_NOT_FOUND", message: "No cold-start manifest has completed" }, { status: 404 });
+      }
+      return Response.json(report, { headers: { "Cache-Control": "no-store" } });
     }
     if (runId) {
       const statusObject = await env.CONTENT_BUCKET.get(coldStartRunStatusKey(runId));
