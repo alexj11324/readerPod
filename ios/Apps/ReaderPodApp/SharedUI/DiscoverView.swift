@@ -290,7 +290,7 @@ public struct DiscoverView: View {
                 .lineLimit(2)
                 .accessibilityAddTraits(.isHeader)
 
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
+            LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
                 ForEach(rows) { row in
                     switch row {
                     case .wideFeature(let card, let aspectRatio, let isLeadHero):
