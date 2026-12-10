@@ -30,6 +30,8 @@ def test_canonicalize_url_strips_tracking_params():
     assert blank_filtered == "https://example.com/post/hello?id=42&z=2"
     double_slash, _ = canonicalize_url("https://example.com//foo/../bar")
     assert double_slash == "https://example.com//bar"
+    interior_double_slash, _ = canonicalize_url("https://example.com/news//story")
+    assert interior_double_slash == "https://example.com/news//story"
     retained_source, _ = canonicalize_url("https://example.com/post/hello?source=archive&src=print&id=42")
     assert retained_source == "https://example.com/post/hello?id=42&source=archive&src=print"
 
