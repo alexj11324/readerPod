@@ -3628,6 +3628,20 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     });
     assert.equal(escapedParen, literalParen, "escaped and literal punctuation must share one Wikipedia identity");
 
+    const escapedQuestionTitle = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Question Title",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Foo%3Fbar"],
+    });
+    const queryVariant = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Query Variant",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Foo?bar"],
+    });
+    assert.notEqual(escapedQuestionTitle, queryVariant, "escaped title punctuation must not collide with query strings");
+
     const wikiAliasOrderA = await computeDeterministicAuthorId({
       domain: "publisher.example",
       authorName: "Jane Smith",

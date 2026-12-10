@@ -358,7 +358,7 @@ function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
           ? "i"
           : first.toLowerCase();
       const matchTitle = first && foldedFirst !== first ? `${foldedFirst}${title.slice(1)}` : title;
-      return `${parsed.origin}/wiki/${matchTitle}${parsed.search}`;
+      return `${parsed.origin}/wiki/${encodeURIComponent(matchTitle)}${parsed.search}`;
     }
     return canonical;
   } catch {
