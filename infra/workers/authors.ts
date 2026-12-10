@@ -189,6 +189,7 @@ export interface AuthorResolvePayload {
   cached_at: string | null;
   identity_conflict: boolean;
   bibliography_exhausted?: boolean;
+  unresolved_direct_article_url?: string | null;
 }
 
 export interface AuthorArticlesPagePayload {
@@ -4086,6 +4087,7 @@ function formatRegistryRecordAsPayload(
     cached_at: record.cached_at ?? null,
     identity_conflict: Boolean(record.identity_conflict),
     bibliography_exhausted: record.bibliography_exhausted === true,
+    unresolved_direct_article_url: record.unresolved_direct_article_url ?? null,
   };
 }
 
@@ -4834,6 +4836,7 @@ async function finalizeAndPersistAuthorRecord(
     enrichmentStatus: AuthorEnrichmentStatus;
     identityConflict: boolean;
     existingAuthorId?: string | null;
+    directArticleUrl?: string | null;
     persistToRegistry: boolean;
   },
   env: AuthorResolveEnv | undefined,
@@ -4993,6 +4996,13 @@ async function finalizeAndPersistAuthorRecord(
       )
     : await deduplicateAndMergeArticles([], cleanIncomingArticles, MAX_PERSISTED_AUTHOR_ARTICLES);
   const persistedArticles = mergedArticlesResult.merged;
+  const unresolvedDirectArticleUrl = (() => {
+    const directUrl = (params.directArticleUrl || "").trim();
+    if (!directUrl) return null;
+    const directKey = canonicalArticleMatchKey(directUrl);
+    if (!directKey) return null;
+    return persistedArticles.some((article) => canonicalArticleMatchKey(article.url) === directKey) ? null : directUrl;
+  })();
 
   const mergedLedgers = mergePaginationLedgers({
     existingFetched: existingRecord?.fetched_page_urls,
@@ -5087,6 +5097,7 @@ async function finalizeAndPersistAuthorRecord(
     ...(params.xArticleEnumerationComplete !== undefined
       ? { x_articles_enumeration_complete: params.xArticleEnumerationComplete }
       : {}),
+    ...(unresolvedDirectArticleUrl ? { unresolved_direct_article_url: unresolvedDirectArticleUrl } : {}),
     bibliography_exhausted:
       mergedLedgers.nextArchiveUrls.length === 0 &&
       countEditorialBibliographyWorks(persistedArticles) < MIN_SUFFICIENT_ARTICLES &&
@@ -5644,6 +5655,7 @@ async function enrichXAuthor(
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false),
       identityConflict: false,
       existingAuthorId: params.existingAuthorId,
+      directArticleUrl: params.rawArticleUrl,
       persistToRegistry: true,
     },
     env,
@@ -6805,6 +6817,7 @@ async function enrichMultiAuthorWriter(
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict: wikiLookup.disambiguationCandidates.length > 0 || wikidataIdentity?.ambiguous === true,
       existingAuthorId: params.existingAuthorId,
+      directArticleUrl: safeArticleUrl,
       persistToRegistry: true,
     },
     env,
@@ -7200,6 +7213,7 @@ async function enrichPersonalSiteAuthor(
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict,
       existingAuthorId: params.existingAuthorId,
+      directArticleUrl: safeArticleUrl,
       persistToRegistry: true,
     },
     env,

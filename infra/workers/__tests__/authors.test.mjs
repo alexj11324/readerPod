@@ -659,6 +659,25 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
+  it("preserves an unverifiable direct article as explicit incomplete state", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+      const inputUrl = "https://publisher.example/articles/blocked-direct-input";
+      const response = await handleAuthorResolve(
+        new Request(`https://api.readerpod.internal/v1/authors/resolve?domain=publisher.example&author=Jane%20Doe&url=${encodeURIComponent(inputUrl)}&refresh=1`),
+        undefined,
+        {}
+      );
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.equal(payload.unresolved_direct_article_url, inputUrl);
+      assert.ok(payload.articles.every((article) => article.url !== inputUrl));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("uses X timeline links only as verified external article candidates", async () => {
     const originalFetch = globalThis.fetch;
     try {

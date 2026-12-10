@@ -164,6 +164,8 @@ export interface AuthorRegistryRecord {
   bibliography_continuation_attempted_at?: string;
   /** Whether the current X articles-only enumeration reached a successful terminal page. */
   x_articles_enumeration_complete?: boolean;
+  /** User-supplied direct article input preserved as incomplete because authorship could not yet be verified. */
+  unresolved_direct_article_url?: string;
   source: string;
   enrichment_layer: AuthorEnrichmentLayer;
   enrichment_status: AuthorEnrichmentStatus;
