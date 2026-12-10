@@ -822,6 +822,50 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     }
   });
 
+  it("aggregates multiple verified RSSHub platform routes instead of stopping at the first match", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        const itemFeed = (title, link) => `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+          <title>Alice Chen</title>
+          <item><title>${title}</title><link>${link}</link><dc:creator>Alice Chen</dc:creator></item>
+        </channel></rss>`;
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(itemFeed("X Longform", "https://x.com/alicechen/article/1"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (url === "https://rsshub.test/medium/user/alicechen") {
+          return new Response(itemFeed("Medium Essay", "https://medium.com/@alicechen/medium-essay"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen", "https://medium.com/@alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "rsshub");
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["X Longform", "Medium Essay"]);
+      assert.deepEqual(
+        discovered.articles.map((article) => article.evidence_url),
+        ["https://rsshub.test/twitter/user/alicechen", "https://rsshub.test/medium/user/alicechen"]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("prefers a valid publisher native feed over a non-empty social RSSHub route", async () => {
     const originalFetch = globalThis.fetch;
     try {
@@ -858,7 +902,7 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         { RSSHUB_BASE_URL: "https://rsshub.test" }
       );
       assert.equal(discovered.layer, "native_rss");
-      assert.deepEqual(discovered.articles.map((article) => article.title), ["Publisher Essay"]);
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["Publisher Essay", "Social Essay"]);
     } finally {
       globalThis.fetch = originalFetch;
     }
