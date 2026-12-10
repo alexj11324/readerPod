@@ -11,7 +11,10 @@ export class Container {
     this.envVars = {};
   }
 }
-export function getContainer() {
+export function getContainer(namespace) {
+  if (namespace && typeof namespace.__fetch === "function") {
+    return { fetch: namespace.__fetch.bind(namespace) };
+  }
   return {
     async fetch() {
       return new Response(JSON.stringify({ code: "CONTAINER_STUB" }), {
