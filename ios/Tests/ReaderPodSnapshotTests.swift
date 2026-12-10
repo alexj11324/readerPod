@@ -722,6 +722,103 @@ final class ReaderPodSnapshotTests: XCTestCase {
         return Double(diffPixels) / Double(totalPixels)
     }
 
+    // MARK: - Table Block Skip & Indexed Annotation Count Regressions
+
+    func testTableBlocksAreSkippedByTTSAndTranslationAndLanguageDetection() {
+        let proseBlock = ContentBlock(
+            locatorID: "blk_prose_1",
+            position: 0,
+            blockType: "paragraph",
+            plainText: "Apple Silicon unified memory reduces copy overhead between CPU and GPU."
+        )
+        let tableBlock = ContentBlock(
+            locatorID: "blk_table_1",
+            position: 1,
+            blockType: "table",
+            plainText: "| 模型名称 | 吞吐性能 | 平均延迟 | 综合评分 |\n| --- | ---: | ---: | ---: |\n| 统一内存架构方案一 | 每秒处理两百个样本 | 十四毫秒 | 非常优秀 |\n| 统一内存架构方案二 | 每秒处理三百个样本 | 九毫秒 | 极其出色 |"
+        )
+        let blocks = [proseBlock, tableBlock]
+
+        // 1. TTS spokenBlocks must exclude table blocks so pipe markup is never read aloud.
+        let spoken = AudioPlayerController.filterSpokenBlocks(blocks)
+        XCTAssertEqual(spoken.map(\.locatorID), ["blk_prose_1"])
+
+        // 2. Translation eligibility & passthrough helpers must skip table blocks.
+        XCTAssertTrue(LiveTranslationCache.isTranslatableBlock(proseBlock))
+        XCTAssertFalse(LiveTranslationCache.isTranslatableBlock(tableBlock))
+        XCTAssertNil(LiveTranslationCache.shared.translatedText(for: tableBlock, targetLanguage: .zhHans))
+        XCTAssertNil(LiveTranslationCache.shared.committedTranslatedText(for: tableBlock, targetLanguage: .zhHans))
+        XCTAssertEqual(
+            ArticleTranslationHelper.translatedText(for: tableBlock, targetLanguage: .zhHans),
+            tableBlock.plainText
+        )
+
+        // 3. Offline language detection must ignore table blocks when sampling prose.
+        let detected = LanguagePreferences.detectArticleLanguage(
+            title: "",
+            blocks: [tableBlock, proseBlock]
+        )
+        XCTAssertEqual(detected, "en")
+    }
+
+    func testStoreAnnotationCountIndexMatchesItemAndArticleIDs() throws {
+        let item = makeSampleLibraryItem(
+            id: "item-indexed-count-1",
+            canonicalURL: "https://example.com/indexed-annotations",
+            sourceDomain: "example.com",
+            title: "Indexed Annotation Count Test",
+            authors: ["Alex"],
+            accessState: .publicFull,
+            blocks: [
+                ContentBlock(
+                    locatorID: "blk_1",
+                    position: 0,
+                    blockType: "paragraph",
+                    plainText: "Testing O(1) annotation counts for Queue and Archive rows."
+                )
+            ]
+        )
+        // Warm up UserDefaults seed version like an earlier test in the same process would,
+        // proving explicit `seedItems` are never silently dropped on subsequent in-memory stores.
+        _ = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(),
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        let database = try ReaderPodDatabase.inMemory()
+        let store = ReaderPodAppStore(
+            database: database,
+            seedItems: [item],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        XCTAssertEqual(store.items.count, 1)
+        store.annotations = [
+            ReaderAnnotation(
+                id: "ann-by-item",
+                itemID: item.id,
+                articleID: item.articleID,
+                articleTitle: item.title,
+                sourceDomain: item.sourceDomain,
+                locatorID: "blk_1",
+                quotedText: "Testing O(1)"
+            ),
+            ReaderAnnotation(
+                id: "ann-by-article",
+                itemID: "legacy-other-item-id",
+                articleID: item.articleID,
+                articleTitle: item.title,
+                sourceDomain: item.sourceDomain,
+                locatorID: "blk_1",
+                quotedText: "Queue and Archive"
+            )
+        ]
+
+        XCTAssertEqual(store.annotationCount(for: item.id), 2)
+        XCTAssertEqual(store.annotationCount(for: "non-existent-item"), 0)
+    }
+
     // MARK: - Paywall HIG, Publisher Identity & Preview Contract Regressions
 
     func testAppleNewsWSJResolvesRealPublisherAndFiltersInterstitialBoilerplate() throws {
