@@ -107,20 +107,50 @@ def _canonical_author_entry(entry: Any) -> dict[str, str] | None:
 def _merge_author_entries(
     existing: list[Any] | None,
     incoming: list[dict[str, str]],
+    *,
+    placeholder_names: list[str] | None = None,
 ) -> list[dict[str, str]]:
-    """Union catalog bylines without letting snapshot replication erase merged coauthors."""
+    """Union catalog bylines while allowing a real byline to replace a publisher placeholder."""
+    placeholder_keys = {
+        _author_name_key(name)
+        for name in (placeholder_names or [])
+        if _author_name_key(name)
+    }
+    incoming_entries = [
+        entry for entry in (_canonical_author_entry(raw) for raw in incoming) if entry is not None
+    ]
+    incoming_has_real_byline = any(
+        _author_name_key(entry["name"]) not in placeholder_keys for entry in incoming_entries
+    )
+
     merged: list[dict[str, str]] = []
     seen_names: set[str] = set()
-    for raw in [*(existing or []), *incoming]:
-        entry = _canonical_author_entry(raw)
-        if entry is None:
-            continue
+    existing_entries = [
+        entry for entry in (_canonical_author_entry(raw) for raw in (existing or [])) if entry is not None
+    ]
+    existing_has_real_byline = any(
+        _author_name_key(entry["name"]) not in placeholder_keys for entry in existing_entries
+    )
+    if incoming_has_real_byline:
+        existing_entries = [
+            entry
+            for entry in existing_entries
+            if _author_name_key(entry["name"]) not in placeholder_keys
+        ]
+    elif existing_has_real_byline:
+        incoming_entries = [
+            entry
+            for entry in incoming_entries
+            if _author_name_key(entry["name"]) not in placeholder_keys
+        ]
+    for entry in [*existing_entries, *incoming_entries]:
         key = _author_name_key(entry["name"])
         if key in seen_names:
             continue
         seen_names.add(key)
         merged.append(entry)
     return merged
+
 
 def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
     raw = (catalog_item.ranking_features or {}).get("edge_metadata_enriched_at")
@@ -259,6 +289,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                         catalog_item.authors = _merge_author_entries(
                             catalog_item.authors,
                             [{"name": item_payload.author_name, "slug": author_slug(item_payload.author_name)}],
+                            placeholder_names=[item_payload.source_name, catalog_item.source_name],
                         )
                     catalog_item.source = source_by_slug.get(item_payload.source_slug)
                     catalog_item.source_name = item_payload.source_name[:255]

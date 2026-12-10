@@ -183,6 +183,32 @@ def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog
     )
 
 
+def test_catalog_sync_real_byline_replaces_publisher_placeholder_and_placeholder_replay_is_ignored(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/byline-correction"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    placeholder = _payload(url)
+    placeholder["items"][0]["author_name"] = "BBC News"
+    placeholder["items"][0]["source_name"] = "BBC News"
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=placeholder)
+    assert first.status_code == 200, first.content
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.authors == [{"name": "BBC News", "slug": "bbc-news"}]
+
+    corrected = _payload(url)
+    corrected["items"][0]["author_name"] = "Real Byline"
+    corrected["items"][0]["source_name"] = "BBC News"
+    second = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=corrected)
+    assert second.status_code == 200, second.content
+    item.refresh_from_db()
+    assert item.authors == [{"name": "Real Byline", "slug": "real-byline"}]
+
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=placeholder)
+    assert replay.status_code == 200, replay.content
+    item.refresh_from_db()
+    assert item.authors == [{"name": "Real Byline", "slug": "real-byline"}]
+
+
 def test_catalog_sync_replay_preserves_merged_coauthors(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/sync-coauthors"
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
