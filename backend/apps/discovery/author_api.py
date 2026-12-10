@@ -437,6 +437,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 rsshub_route=clean_rsshub_route,
                 feed_url=clean_feed_url,
                 verified_at=payload.verified_at,
+                authoritative_snapshot=True,
             )
             authoritative_identity_ids.add(identity_row.id)
         except ValueError:
@@ -455,6 +456,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 profile_slug=identity_slug,
                 platform=identity_platform,
                 verified_at=payload.verified_at,
+                authoritative_snapshot=True,
             )
             authoritative_identity_ids.add(identity_row.id)
         except ValueError:
@@ -475,6 +477,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 rsshub_route=(source_feed.rsshub_route or "").strip(),
                 feed_url=(source_feed.feed_url or "").strip(),
                 verified_at=payload.verified_at,
+                authoritative_snapshot=True,
             )
             authoritative_identity_ids.add(identity_row.id)
         except ValueError:
@@ -484,13 +487,12 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     # bibliography rows absent from the snapshot are stale healed state, not additive hints.
     author.identities.exclude(id__in=authoritative_identity_ids).delete()
 
-    if payload.articles:
-        upsert_author_articles(
-            author,
-            [a.model_dump() for a in payload.articles],
-            acquisition_layer=payload.enrichment_layer.strip() or "edge_sync",
-            reconcile_snapshot=True,
-        )
+    upsert_author_articles(
+        author,
+        [a.model_dump() for a in payload.articles],
+        acquisition_layer=payload.enrichment_layer.strip() or "edge_sync",
+        reconcile_snapshot=True,
+    )
 
     response_payload = get_author_registry_payload(author, domain=norm_domain)
     assert response_payload is not None

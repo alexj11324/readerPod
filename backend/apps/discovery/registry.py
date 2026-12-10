@@ -741,6 +741,7 @@ def upsert_author_identity(
     rsshub_route: str = "",
     feed_url: str = "",
     verified_at: datetime | None = None,
+    authoritative_snapshot: bool = False,
 ) -> tuple[AuthorIdentity, bool]:
     """Create or update an AuthorIdentity row with unique (domain, profile_url_hash) safety."""
     norm_domain = normalize_domain(domain or profile_url)
@@ -801,7 +802,7 @@ def upsert_author_identity(
         ("rsshub_route", clean_route),
         ("feed_url", clean_feed),
     ):
-        if incoming_val and getattr(existing, field_name) != incoming_val:
+        if (incoming_val or (authoritative_snapshot and field_name in {"feed_url", "rsshub_route"})) and getattr(existing, field_name) != incoming_val:
             setattr(existing, field_name, incoming_val)
             changed = True
     if verified_at is not None and existing.verified_at != verified_at:
@@ -1115,6 +1116,11 @@ def upsert_author_articles(
         )
 
     if not normalized_entries:
+        if reconcile_snapshot:
+            AuthorArticle.objects.filter(author=author).delete()
+            if author.article_count != 0:
+                author.article_count = 0
+                author.save(update_fields=["article_count", "updated_at"])
         return []
 
     url_hashes = [e["url_hash"] for e in normalized_entries]
@@ -1193,7 +1199,10 @@ def upsert_author_articles(
         # Edge/backend enrichment sends an authoritative bibliography snapshot, not a
         # pagination slice. Rows absent from that snapshot are stale healed noise and must not
         # survive forever in PostgreSQL. Incremental callers leave reconcile_snapshot=False.
-        AuthorArticle.objects.filter(author=author).exclude(url_hash__in=seen_hashes).delete()
+        snapshot_rows = AuthorArticle.objects.filter(author=author)
+        if seen_hashes:
+            snapshot_rows = snapshot_rows.exclude(url_hash__in=seen_hashes)
+        snapshot_rows.delete()
 
     total_count = AuthorArticle.objects.filter(author=author).count()
     if author.article_count != total_count:

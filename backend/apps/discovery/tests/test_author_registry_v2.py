@@ -1563,6 +1563,24 @@ def test_authors_api_worker_snapshot_reconciles_stale_articles_and_identities(au
         "https://www.wikidata.org/wiki/Q7651945",
         "https://x.com/Sven_Beckert",
     ]
+    atlantic_identity = AuthorIdentity.objects.get(
+        author_id=author_id,
+        profile_url="https://theatlantic.com/author/sven-beckert",
+    )
+    assert atlantic_identity.feed_url == "https://www.theatlantic.com/author/sven-beckert/rss.xml"
+
+    no_feed_payload = dict(cleaned_payload)
+    no_feed_payload.update({"feed_url": "", "articles": []})
+    emptied = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=no_feed_payload,
+    )
+    assert emptied.status_code == 200
+    assert emptied.json()["article_count"] == 0
+    atlantic_identity.refresh_from_db()
+    assert atlantic_identity.feed_url == ""
+    assert not AuthorArticle.objects.filter(author_id=author_id).exists()
 
 
 def test_author_identity_conflict_does_not_block_bibliography_sync(author_api_client):
