@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, it } from "node:test";
 
-import worker from "../index.ts";
+import worker, { setContainerFetchForTests } from "../index.ts";
 import {
   CURATED_DISCOVER_SOURCES,
   DISCOVER_CADENCE_HOURS,
@@ -338,6 +338,70 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     } finally {
       globalThis.fetch = originalFetch;
       resetDiscoverCacheForTests();
+    }
+  });
+
+  it("authenticated GET /v1/discover/feed uses Django PostgreSQL recall and falls back when unavailable", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const djangoPayload = {
+      personalization_state: "personalized",
+      generated_at: "2026-12-10T00:00:00Z",
+      sections: [
+        {
+          section_key: "for_you",
+          title: "For You",
+          subtitle: "PostgreSQL BM25 recall",
+          layout: "carousel_standard",
+          has_more: false,
+          cards: [],
+        },
+      ],
+    };
+    const seen = [];
+    try {
+      setContainerFetchForTests(async (request) => {
+        seen.push({
+          path: new URL(request.url).pathname,
+          authorization: request.headers.get("Authorization"),
+        });
+        return Response.json(djangoPayload);
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 200);
+      assert.deepEqual(await resp.json(), djangoPayload);
+      assert.equal(seen[0]?.path, "/v1/discover/feed");
+      assert.equal(seen[0]?.authorization, "Bearer clerk-test-token");
+
+      const sectionResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/sections/for_you?topics=ai", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(sectionResp.status, 200);
+      assert.equal(seen[1]?.path, "/v1/discover/sections/for_you");
+
+      setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
+      const fallbackResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(fallbackResp.status, 200);
+      const fallbackPayload = await fallbackResp.json();
+      assert.equal(fallbackPayload.ranking_engine, "sql_rules_hybrid");
+    } finally {
+      setContainerFetchForTests(null);
     }
   });
 

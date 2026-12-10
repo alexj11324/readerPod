@@ -44,6 +44,13 @@ paths:
             minimum: 4
             maximum: 20
             default: 10
+        - name: topics
+          in: query
+          required: false
+          description: Comma-separated explicit cold-start interest topics used only for this request
+          schema:
+            type: string
+            example: ai,science
       responses:
         '200':
           description: Populated Discover sections with truthful recommendation reasons
@@ -123,6 +130,13 @@ paths:
             minimum: 1
             maximum: 50
             default: 20
+        - name: topics
+          in: query
+          required: false
+          description: Comma-separated explicit cold-start interest topics used only for this request
+          schema:
+            type: string
+            example: ai,science
       responses:
         '200':
           description: Paginated cards for the requested section

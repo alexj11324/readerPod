@@ -237,12 +237,14 @@ def get_discover_feed(
     request: Any,
     preferred_lang: str | None = Query(default=None),
     limit_per_section: int = Query(default=10, ge=4, le=20),
+    topics: str | None = Query(default=None),
 ):
     user = _get_optional_user(request)
     payload = build_discover_feed(
         user=user,
         preferred_lang=preferred_lang,
         limit_per_section=limit_per_section,
+        query_topics=[part for part in (topics or "").split(",") if part.strip()],
     )
     return Status(200, DiscoverFeedResponseSchema(**payload))
 
@@ -263,6 +265,7 @@ def get_discover_section_detail(
     preferred_lang: str | None = Query(default=None),
     cursor: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=50),
+    topics: str | None = Query(default=None),
 ):
     if section_key not in VALID_SECTION_KEYS:
         return Status(
@@ -277,6 +280,7 @@ def get_discover_section_detail(
             preferred_lang=preferred_lang,
             cursor=cursor,
             limit=limit,
+            query_topics=[part for part in (topics or "").split(",") if part.strip()],
         )
     except ValueError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))

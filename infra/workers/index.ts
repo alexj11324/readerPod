@@ -3859,10 +3859,30 @@ export default {
     if (request.method === "POST" && url.pathname === "/v1/discovery/search") {
       return handleDiscoverySearch(request, env);
     }
-    if (request.method === "GET" && url.pathname === "/v1/discover/feed") {
-      return handleDiscoverFeed(request, env, ctx);
-    }
-    if (request.method === "GET" && url.pathname.startsWith("/v1/discover/sections/")) {
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/v1/discover/feed" || url.pathname.startsWith("/v1/discover/sections/"))
+    ) {
+      const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
+      if (hasUserCredential && (env.DJANGO_BACKEND || containerFetchOverride)) {
+        try {
+          const backendResp = await fetchDjangoContainer(
+            env,
+            buildContainerForwardRequest(request, {
+              verifiedApiUserId,
+              workerSecret: getConfiguredWorkerSecret(env),
+            })
+          );
+          if (backendResp.status !== 404 && backendResp.status < 500) {
+            return backendResp;
+          }
+        } catch {
+          // Fall back to the bounded R2 snapshot when the Django container is unavailable.
+        }
+      }
+      if (url.pathname === "/v1/discover/feed") {
+        return handleDiscoverFeed(request, env, ctx);
+      }
       const slug = decodeURIComponent(url.pathname.slice("/v1/discover/sections/".length)).replace(/\/+$/, "");
       return handleDiscoverSectionPage(request, slug, env, ctx);
     }

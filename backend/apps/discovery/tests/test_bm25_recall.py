@@ -149,6 +149,37 @@ def test_bm25_channel_recalls_evergreen_catalog_item_beyond_recent_sql_window(mo
 
 
 @pytest.mark.django_db
+def test_explicit_query_topics_seed_cold_start_for_you_without_persisted_preferences(monkeypatch) -> None:
+    now = timezone.now()
+    evergreen = _make_item(
+        slug="anonymous-evergreen-systems",
+        title="Durable Systems Classic",
+        domain="anonclassic.example.org",
+        topics=["history"],
+        published_at=now - timedelta(days=1500),
+        summary="A durable systems evergreen essay with lasting relevance.",
+    )
+
+    def fake_bm25_recall(**kwargs):
+        if "durable-systems" not in kwargs["query_texts"]:
+            return []
+        return [BM25RecallHit(item=evergreen, relative_score=0.91, evidence="bm25_title_summary")]
+
+    monkeypatch.setattr(service_module, "_bm25_candidate_recall", fake_bm25_recall)
+    feed = build_discover_feed(
+        user=None,
+        limit_per_section=10,
+        now=now,
+        query_topics=["durable-systems"],
+    )
+
+    assert feed["personalization_state"] == "personalized"
+    sections = {section["section_key"]: section for section in feed["sections"]}
+    cards = sections["for_you"]["cards"]
+    assert any(card["catalog_item_id"] == evergreen.id for card in cards)
+
+
+@pytest.mark.django_db
 def test_bm25_channel_recalls_historical_related_item_for_because_you_read(monkeypatch) -> None:
     now = timezone.now()
     user = UserProfile.objects.create(clerk_user_id="bm25_related_user", email="bm25r@example.com")

@@ -1094,6 +1094,7 @@ def _assemble_section_candidates(
     suppression: _SuppressionFilter,
     now: datetime,
     jev_client: JevDecisionClient | None = None,
+    preferred_topics_override: list[str] | None = None,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
     """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
     base_qs = _active_discover_base_qs()
@@ -1216,14 +1217,17 @@ def _assemble_section_candidates(
                 )
         return candidates, None
 
-    # Personalized sections require authenticated user with personalization_enabled=True
-    if user is None or pref is None or not pref.personalization_enabled:
+    # Personalized history sections require an authenticated user, while explicit query topics
+    # may seed For You for cold-start/anonymous callers just as the Edge serving layer did.
+    personalization_allowed = pref is None or pref.personalization_enabled
+    explicit_topics = set(normalize_topics(preferred_topics_override)) if personalization_allowed else set()
+    if (user is None or pref is None or not pref.personalization_enabled) and not explicit_topics:
         return [], None
 
     read_item_ids = {sig.catalog_item_id for sig in recent_signals}
 
     if section_key == "for_you":
-        preferred_topics = set(normalize_topics(pref.preferred_topics))
+        preferred_topics = explicit_topics or set(normalize_topics(pref.preferred_topics if pref else []))
         if not recent_signals and not preferred_topics:
             return [], None
 
@@ -1483,6 +1487,7 @@ def build_discover_feed(
     now: datetime | None = None,
     jev_client: JevDecisionClient | None = None,
     include_cached_translations: bool = False,
+    query_topics: list[str] | None = None,
 ) -> dict[str, Any]:
     """Assemble the Discover V2 feed using SQL-bounded recall + TypeSafe Jev (ZERO embeddings / Google Ranking / auto-translation)."""
     ts = now or timezone.now()
@@ -1490,6 +1495,8 @@ def build_discover_feed(
     recent_signals = _get_user_recent_signals(user, pref) if (user and pref) else []
     suppression = _load_suppression_filter(user)
     personalization_state = determine_personalization_state(user, pref, recent_signals)
+    if query_topics and personalization_state.startswith("cold_start"):
+        personalization_state = "personalized"
 
     saved_article_ids: set[UUID] = set()
     if user is not None:
@@ -1509,6 +1516,7 @@ def build_discover_feed(
             suppression=suppression,
             now=ts,
             jev_client=jev_client,
+            preferred_topics_override=query_topics,
         )
         capped = _apply_diversity_cap(
             candidates,
@@ -1619,6 +1627,7 @@ def get_discover_section_page(
     now: datetime | None = None,
     jev_client: JevDecisionClient | None = None,
     include_cached_translations: bool = False,
+    query_topics: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return a paginated 'See All' list for a single Discover section with diversity cap."""
     if section_key not in SECTION_META:
@@ -1637,6 +1646,7 @@ def get_discover_section_page(
         suppression=suppression,
         now=ts,
         jev_client=jev_client,
+        preferred_topics_override=query_topics,
     )
     capped_candidates = _apply_diversity_cap(
         candidates,
