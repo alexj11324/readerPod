@@ -8308,7 +8308,7 @@ export async function handleAuthorArticlesPage(
     const hasMore = hasMoreInCache || hasUnseenArchives || shouldProbePastExactCacheFrontier;
     const retryCursor = `v2:${offset}:${cursorCatalogWatermark ?? existingArticles.length}`;
     const nextCursor = hasMore
-      ? continuationRetryable && !hasMoreInCache && !hasUnseenArchives
+      ? continuationRetryable && slice.length === 0 && !hasMoreInCache && !hasUnseenArchives
         ? retryCursor
         : String(offset + slice.length)
       : null;

@@ -3105,6 +3105,24 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.ok(first.next_cursor?.startsWith("v2:20:"));
       assert.equal(first.continuation_incomplete, true);
       assert.ok(first.retry_after_seconds > 0);
+
+      const cachedFirstPageResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=0&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env
+      );
+      assert.equal(cachedFirstPageResp.status, 200);
+      const cachedFirstPage = await cachedFirstPageResp.json();
+      assert.equal(cachedFirstPage.articles.length, 20);
+      assert.equal(cachedFirstPage.has_more, true);
+      assert.equal(
+        cachedFirstPage.next_cursor,
+        "20",
+        "a cached page consumed during incomplete discovery must advance to the frontier instead of replaying the same works"
+      );
+      assert.equal(cachedFirstPage.continuation_incomplete, true);
+
       const persistedAfterFailure = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
       assert.equal(
         persistedAfterFailure.record?.bibliography_exhausted,
