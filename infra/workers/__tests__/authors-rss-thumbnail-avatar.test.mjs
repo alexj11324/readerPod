@@ -652,6 +652,31 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     }
   });
 
+  it("accepts exact non-Latin channel titles for author-scoped feeds", () => {
+    for (const authorName of ["Анна Смирнова", "ليلى حسن"]) {
+      const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
+        <title>${authorName}</title>
+        <item>
+          <title>Archive Essay</title>
+          <link>https://mixed.example/essays/archive-essay</link>
+          <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+        </item>
+      </channel></rss>`;
+      const parsed = parseFeedDocument(
+        rss,
+        "https://mixed.example/authors/profile/rss",
+        "application/rss+xml",
+        30,
+        { authorName, isPersonalSite: false }
+      );
+      assert.equal(
+        isFeedAuthoredByTarget(parsed, authorName, { profileScopedFeedUrl: true }),
+        true,
+        `${authorName} must survive Unicode channel-title normalization`
+      );
+    }
+  });
+
   it("uses inherited Atom and JSON Feed default authors as ownership evidence", () => {
     const atom = `<?xml version="1.0" encoding="utf-8"?>
       <feed xmlns="http://www.w3.org/2005/Atom">

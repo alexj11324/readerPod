@@ -511,7 +511,7 @@ function authorNameTokens(rawName: string): string[] {
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff\s]+/g, " ")
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
     .split(/\s+/)
     .filter((t) => t.length >= 3);
 }
@@ -522,7 +522,7 @@ function authorChannelTitleMatchesTarget(targetAuthor: string, channelTitle: str
       .normalize("NFKD")
       .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase()
-      .replace(/[^a-z0-9\u4e00-\u9fff\s]+/g, " ")
+      .replace(/[^\p{L}\p{N}\s]+/gu, " ")
       .split(/\s+/)
       .filter(Boolean);
   const targetTokens = normalizeTokens(targetAuthor);

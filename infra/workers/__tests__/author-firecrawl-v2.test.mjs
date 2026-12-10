@@ -863,6 +863,18 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     assert.equal(
       hasExplicitAuthorAttribution(
         {
+          title: "Trailing photo-credit archive card article",
+          url: "https://news.example/2025/01/04/trailing-photo-credit-archive-card-article",
+          summary: "Byline: Jane Doe (photo credit)",
+        },
+        "Jane Doe"
+      ),
+      false,
+      "a photo-credit role qualifier after the name is not writer evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
           title: "Editor-credit writer archive card article",
           url: "https://news.example/2025/01/04/editor-credit-writer-archive-card-article",
           summary: "Byline: Written by Jane Doe and edited by John Smith",
