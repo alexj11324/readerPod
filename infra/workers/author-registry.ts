@@ -928,7 +928,7 @@ export async function computeCompositeAuthorId(
 }
 
 function accentInsensitiveAuthorKeyName(name: string): string {
-  return normalizeAuthorKeyName(name)
+  return normalizeAuthorKeyName(name.normalize("NFC"))
     .normalize("NFKD")
     .replace(/i̇/g, "i")
     .replace(/[̀-ͯ]/g, "")

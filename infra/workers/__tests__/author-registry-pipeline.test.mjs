@@ -3193,6 +3193,26 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "same_as_overlap");
   });
 
+  it("accepts decomposed accents inside byline words", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose A\u0301lvarez",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {
+        displayName: "Jose Álvarez",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
   it("accepts reordered and canonically equivalent accented byline names", async () => {
     const reordered = await disambiguateAuthorIdentityWithJev(
       {
