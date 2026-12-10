@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  discoverOfficialArchiveFeedArticles,
+  didFetchPrimaryBibliographySource,
   extractArticlesFromHtml,
   handleAuthorResolve,
   isArticleStrictlyForXAuthor,
   isXHost,
+  layer1DiscoveryRecoveredWorks,
+  layer1RecoveredWorksForProfile,
   parsePublicXArticlesHtml,
 } from "../authors.ts";
+import { discoverAuthorViaLayer1, fetchAndParseFeed } from "../author-rsshub.ts";
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("isArticleStrictlyForXAuthor rejects foreign X authors (Thariq, OpenAI Developers) for dominik kundel", () => {
@@ -632,7 +637,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(resp.status, 200);
       const data = await resp.json();
 
-      assert.equal(firecrawlCalls, 4);
+      assert.equal(firecrawlCalls, 7);
       assert.equal(data.display_name, "Ada Essayist");
       assert.equal(data.avatar_url, "https://media.mas.to/accounts/avatars/ada.jpeg");
       assert.equal(data.avatar_source, "rel_me_mastodon");
@@ -722,11 +727,623 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       const data = await resp.json();
 
       assert.equal(wikiRequestedSlugs[0], "Ada_Lovelace", "rawAuthor must be tried BEFORE brand ogSiteName in Wikipedia lookup");
-      assert.equal(firecrawlCalls, 4);
+      assert.equal(firecrawlCalls, 7);
       assert.equal(data.avatar_url, "https://upload.wikimedia.org/wikipedia/commons/a/a4/Ada_Lovelace_portrait.jpg");
       assert.equal(data.enrichment_layer, "rsshub_and_firecrawl");
       assert.equal(data.enrichment_status, "completed");
       assert.equal(data.articles.length, 5);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("primary bibliography source provenance", () => {
+  it("accepts successful same-publisher RSSHub route provenance without requiring HTTP feed ledger evidence", () => {
+    assert.equal(
+      didFetchPrimaryBibliographySource({
+        domain: "nytimes.com",
+        profileUrl: "https://www.nytimes.com/by/sven-beckert",
+        feedUrl: null,
+        rsshubRoute: "/nytimes/author/sven-beckert",
+        rsshubRouteSourceUrl: "https://www.nytimes.com/by/sven-beckert",
+        fetchedPageUrls: [],
+      }),
+      true,
+      "container transport has no public feed URL to ledger, but a successful route result is itself fetch evidence"
+    );
+  });
+
+  it("carries Radar source provenance independently of RSSHub transport", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://www.nytimes.com/by/sven-beckert";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              www: [{ title: "New York Times author", source: ["/by/:byline"], target: "/nytimes/author/:byline" }],
+            },
+          });
+        }
+        if (url === "https://rsshub.test/nytimes/author/sven-beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>NYT</title><item><title>Article</title><link>https://www.nytimes.com/article</link><dc:creator>Sven Beckert</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await discoverAuthorViaLayer1(
+        {
+          domain: "nytimes.com",
+          authorName: "Sven Beckert",
+          isPersonalSite: false,
+          profileUrl: archiveUrl,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(result.rsshubRoute, "/nytimes/author/sven-beckert");
+      assert.equal(result.rsshubRouteSourceUrl, archiveUrl);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat metadata-only Layer 1 feeds as recovered archive works", () => {
+    assert.equal(layer1DiscoveryRecoveredWorks({ layer: "rsshub", articles: [] }), false);
+    assert.equal(layer1DiscoveryRecoveredWorks({ layer: "rsshub", articles: [{}] }), true);
+    assert.equal(layer1DiscoveryRecoveredWorks({ layer: "none", articles: [{}] }), false);
+  });
+
+  it("keeps external sameAs fallback route provenance on the external platform", async () => {
+    const originalFetch = globalThis.fetch;
+    const mediumUrl = "https://medium.com/@svenbeckert";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/medium/user/svenbeckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Medium</title><item><title>Essay</title><link>https://medium.com/@svenbeckert/essay</link><dc:creator>Sven Beckert</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await discoverAuthorViaLayer1(
+        {
+          domain: "aeon.co",
+          authorName: "Sven Beckert",
+          isPersonalSite: false,
+          profileUrl: "https://aeon.co/users/sven-beckert",
+          sameAs: [mediumUrl],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(result.rsshubRoute, "/medium/user/svenbeckert");
+      assert.equal(result.rsshubRouteSourceUrl, mediumUrl);
+      assert.equal(
+        didFetchPrimaryBibliographySource({
+          domain: "aeon.co",
+          profileUrl: "https://aeon.co/users/sven-beckert",
+          feedUrl: null,
+          rsshubRoute: result.rsshubRoute,
+          rsshubRouteSourceUrl: result.rsshubRouteSourceUrl,
+          fetchedPageUrls: [],
+        }),
+        false,
+        "an external Medium route must not satisfy the primary publisher bibliography-source requirement"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps sameAs X route provenance off the primary publisher even when timeline entries exist", async () => {
+    const originalFetch = globalThis.fetch;
+    const xUrl = "https://x.com/svenbeckert";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/svenbeckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>X</title><item><title>Post</title><link>https://x.com/svenbeckert/status/1</link><dc:creator>Sven Beckert</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await discoverAuthorViaLayer1(
+        {
+          domain: "aeon.co",
+          authorName: "Sven Beckert",
+          isPersonalSite: false,
+          profileUrl: "https://aeon.co/users/sven-beckert",
+          sameAs: [xUrl],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(result.rsshubRoute, "/twitter/user/svenbeckert");
+      assert.equal(result.rsshubRouteSourceUrl, xUrl);
+      assert.ok(result.articles.length > 0, "the regression requires route items so metadata-only filtering is not the reason for rejection");
+      assert.equal(
+        didFetchPrimaryBibliographySource({
+          domain: "aeon.co",
+          profileUrl: "https://aeon.co/users/sven-beckert",
+          feedUrl: null,
+          rsshubRoute: result.rsshubRoute,
+          rsshubRouteSourceUrl: result.rsshubRouteSourceUrl,
+          fetchedPageUrls: [],
+        }),
+        false
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not let an external RSSHub timeline resolve an unrelated editorial archive failure", () => {
+    const layer1 = {
+      layer: "rsshub",
+      articles: [{ url: "https://x.com/svenbeckert/status/1" }],
+      rsshubRouteSourceUrl: "https://x.com/svenbeckert",
+    };
+    assert.equal(
+      layer1RecoveredWorksForProfile(layer1, ["https://www.nytimes.com/by/sven-beckert"]),
+      false
+    );
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        { ...layer1, rsshubRouteSourceUrl: "https://www.nytimes.com/by/sven-beckert" },
+        ["https://www.nytimes.com/by/sven-beckert"]
+      ),
+      true,
+      "same-archive official-route provenance remains able to resolve a bot-blocked archive"
+    );
+  });
+
+  it("rejects secondary-publisher RSSHub route provenance as primary-source evidence", () => {
+    assert.equal(
+      didFetchPrimaryBibliographySource({
+        domain: "aeon.co",
+        profileUrl: "https://aeon.co/users/sven-beckert",
+        feedUrl: null,
+        rsshubRoute: "/nytimes/author/sven-beckert",
+        rsshubRouteSourceUrl: "https://www.nytimes.com/by/sven-beckert",
+        fetchedPageUrls: [],
+      }),
+      false
+    );
+  });
+});
+
+describe("cross-publication official archive feed discovery", () => {
+  it("uses archive head rel-alternate feeds before falling back to RSSHub", async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
+    const archiveUrl = "https://www.nytimes.com/by/sven-beckert";
+    const feedUrl = "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/by/sven-beckert/rss.xml";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
+        if (url === feedUrl) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Sven Beckert - The New York Times</title>
+              <item>
+                <title>The Old Order Is Dead</title>
+                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <dc:creator>Sven Beckert</dc:creator>
+                <pubDate>Tue, 04 Nov 2025 12:00:00 GMT</pubDate>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [archiveUrl],
+          archiveHtmlByUrl: {
+            [archiveUrl]: `<html><head><link rel="alternate" type="application/rss+xml" href="${feedUrl}"></head><body></body></html>`,
+          },
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.deepEqual(result.layers, ["native_rss"]);
+      assert.deepEqual(result.feedUrls, [feedUrl]);
+      assert.equal(result.articles[0]?.url, "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html");
+      assert.ok(fetchedUrls.includes(feedUrl), "publisher-declared head alternate feed must be fetched");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("resolves relative archive feed links against the redirected archive URL", async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
+    const originalArchiveUrl = "https://nytimes.com/by/sven-beckert";
+    const finalArchiveUrl = "https://www.nytimes.com/by/sven-beckert";
+    const finalFeedUrl = "https://www.nytimes.com/by/sven-beckert/rss.xml";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
+        if (url === finalFeedUrl) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Sven Beckert</title>
+              <item>
+                <title>The Old Order Is Dead</title>
+                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <dc:creator>Sven Beckert</dc:creator>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [originalArchiveUrl],
+          archiveHtmlByUrl: {
+            [originalArchiveUrl]: {
+              finalUrl: finalArchiveUrl,
+              html: '<html><head><link rel="alternate" type="application/rss+xml" href="/by/sven-beckert/rss.xml"></head><body></body></html>',
+            },
+          },
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.deepEqual(result.layers, ["native_rss"]);
+      assert.deepEqual(result.feedUrls, [finalFeedUrl]);
+      assert.ok(fetchedUrls.includes(finalFeedUrl));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rejects an author feed that redirects to a site-wide feed URL", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://news.example/author/sven-beckert";
+    const authorFeedUrl = "https://news.example/author/sven-beckert/rss.xml";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === authorFeedUrl) {
+          return new Response(null, { status: 302, headers: { Location: "/rss.xml" } });
+        }
+        if (url === "https://news.example/rss.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Site-wide News</title>
+              <item>
+                <title>Sven essay syndicated in a site-wide feed</title>
+                <link>https://news.example/articles/sven-essay</link>
+                <dc:creator>Sven Beckert</dc:creator>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [archiveUrl],
+          archiveHtmlByUrl: {
+            [archiveUrl]: `<html><head><link rel="alternate" type="application/rss+xml" href="${authorFeedUrl}"></head><body></body></html>`,
+          },
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.equal(result.articles.length, 0, "a redirect to a non-author-scoped final feed must not contaminate the writer bibliography");
+      assert.deepEqual(result.layers, []);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("blocks feed redirects to private or metadata destinations", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://feeds.example/author.xml") {
+          return new Response(null, { status: 302, headers: { Location: "http://127.0.0.1/latest/meta-data" } });
+        }
+        return new Response("unexpected", { status: 200 });
+      };
+      const parsed = await fetchAndParseFeed("https://feeds.example/author.xml");
+      assert.equal(parsed, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not follow direct archive HTML redirects into private or metadata destinations", async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
+    const archiveUrl = "https://news.example/author/sven-beckert";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
+        if (url === archiveUrl) {
+          return new Response(null, { status: 302, headers: { Location: "http://169.254.169.254/latest/meta-data" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [archiveUrl],
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.equal(result.articles.length, 0);
+      assert.equal(
+        fetchedUrls.some((url) => url.includes("169.254.169.254")),
+        false,
+        "archive HTML fallback must validate every redirect destination before following it"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("allows private RSSHub redirects only when they stay on the trusted RSSHub origin", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "http://rsshub.internal/author-feed") {
+          return new Response(null, { status: 302, headers: { Location: "/feeds/author.xml" } });
+        }
+        if (url === "http://rsshub.internal/feeds/author.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel><title>Author feed</title><item><title>One</title><link>https://news.example/one</link></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      };
+      const parsed = await fetchAndParseFeed("http://rsshub.internal/author-feed", { allowPrivateInitialUrl: true });
+      assert.ok(parsed, "same-origin redirects inside the configured RSSHub service must not be dropped");
+      assert.equal(parsed.feedUrl, "http://rsshub.internal/feeds/author.xml");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses the adapter-level NYT author feed transform when no rel-alternate feed exists", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://www.nytimes.com/by/sven-beckert";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              www: [
+                {
+                  title: "New York Times author",
+                  source: ["/by/:byline"],
+                  target: "/nytimes/author/:byline",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "https://rsshub.test/nytimes/author/sven-beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>NYT &gt; Sven Beckert</title>
+              <item>
+                <title>The Old Order Is Dead</title>
+                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <dc:creator>Sven Beckert</dc:creator>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [archiveUrl],
+          archiveHtmlByUrl: {
+            [archiveUrl]: "<html><head></head><body>Archive shell without feed discovery</body></html>",
+          },
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.deepEqual(result.layers, ["rsshub"]);
+      assert.deepEqual(result.rsshubRoutes, ["/nytimes/author/sven-beckert"]);
+      assert.equal(result.articles[0]?.url, "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat a bot-blocked archive as incomplete when its official author feed succeeds", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://www.nytimes.com/by/sven-beckert";
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          if (body?.query === '"Sven Beckert"' || body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [{ title: "Sven Beckert - The New York Times", url: archiveUrl }],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          if (body?.url === archiveUrl) {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "# Access denied",
+                links: [],
+                metadata: { sourceURL: body.url, statusCode: 403 },
+              },
+            });
+          }
+          return Response.json({ success: true, data: { markdown: "", links: [], metadata: { sourceURL: body?.url, statusCode: 200 } } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              www: [
+                {
+                  title: "New York Times author",
+                  source: ["/by/:byline"],
+                  target: "/nytimes/author/:byline",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "https://rsshub.test/nytimes/author/sven-beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>NYT &gt; Sven Beckert</title>
+              <item>
+                <title>The Old Order Is Dead</title>
+                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <dc:creator>Sven Beckert</dc:creator>
+                <pubDate>Tue, 04 Nov 2025 12:00:00 GMT</pubDate>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === archiveUrl || url === "https://www.nytimes.com/by/sven-beckert") {
+          return new Response("DataDome challenge", { status: 403, headers: { "Content-Type": "text/html" } });
+        }
+        if (url === "https://nytimes.com/" || url === "https://www.nytimes.com/") {
+          return new Response("<html><head><title>The New York Times</title></head><body></body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=nytimes.com&author=Sven%20Beckert&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, {
+        FIRECRAWL_API_KEY: "fc-official-feed-resolves-blocked-archive-test",
+        RSSHUB_BASE_URL: "https://rsshub.test",
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.articles.length, 1);
+      assert.equal(
+        data.bibliography_exhausted,
+        true,
+        "successful official author-feed recall must not stay permanently incomplete solely because Firecrawl could not scrape the archive HTML"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses RSSHub Radar author-archive routes for high-precision editorial profiles", async () => {
+    // Shape follows RSSHub's real `/theatlantic/author/:id` route and API-emitted namespaced target.
+    const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "theatlantic.com": {
+              www: [
+                {
+                  title: "The Atlantic author",
+                  source: ["/author/:id"],
+                  target: "/theatlantic/author/:id",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "https://rsshub.test/theatlantic/author/sven-beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Sven Beckert - The Atlantic</title>
+              <item>
+                <title>Empire of Cotton</title>
+                <link>https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/</link>
+                <dc:creator>Sven Beckert</dc:creator>
+                <pubDate>Tue, 04 Nov 2025 12:00:00 GMT</pubDate>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [
+            "https://catalog-books.example/authors/47124/sven-beckert/",
+            "https://www.theatlantic.com/author/sven-beckert/",
+          ],
+          maxArchives: 2,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.deepEqual(result.archiveUrls, ["https://www.theatlantic.com/author/sven-beckert/"]);
+      assert.deepEqual(result.rsshubRoutes, ["/theatlantic/author/sven-beckert"]);
+      assert.equal(result.articles.length, 1);
+      assert.equal(result.articles[0]?.url, "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/");
+      assert.ok(
+        !fetchedUrls.some((url) => url.includes("catalog-books.example")),
+        "bookstore/catalog author directories must not consume official-feed probes"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

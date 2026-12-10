@@ -30,6 +30,9 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKERS_DIR = path.resolve(__dirname, "..");
+const SVEN_FIRECRAWL_QUERY_MATRIX = JSON.parse(
+  fs.readFileSync(path.join(__dirname, "fixtures", "firecrawl-sven-query-matrix.json"), "utf8")
+);
 
 function buildSampleArchiveMarkdown(pageNum, count, domain = "example-daily.org", slug = "oliver-bullough") {
   const displayName = slug.split("-").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ");
@@ -1048,12 +1051,18 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
                     url: "https://podcasts.apple.com/us/podcast/sven-beckert-on-how-capitalism-won/id1693218758?i=1000746683830",
                     description: "Podcast appearance",
                   },
+                  {
+                    title: "Empire of Cotton by Sven Beckert",
+                    url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+                    description: "By Sven Beckert",
+                    author: "Sven Beckert",
+                  },
                 ],
                 news: [],
               },
             });
           }
-          if (body?.query === '"Sven Beckert" author articles essays') {
+          if (body?.query === '"Sven Beckert" op-ed') {
             return Response.json({
               success: true,
               data: {
@@ -1063,12 +1072,6 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
                   { title: "Publications | John Beckert", url: "https://jbeckert.scholars.harvard.edu/publications" },
                   { title: "Publications", url: "https://svenbeckert.com/publications" },
                   { title: "Publications", url: "https://scholars.example/people/beckert/publications" },
-                  {
-                    title: "Empire of Cotton",
-                    url: "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
-                    description: "By Sven Beckert",
-                    author: "Sven Beckert",
-                  },
                   {
                     title: "Slavery and Capitalism",
                     url: "https://www.chronicle.com/article/slavery-and-capitalism/",
@@ -1080,17 +1083,12 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
               },
             });
           }
-          if (body?.query === '"Sven Beckert" "by Sven Beckert"') {
+          if (body?.query === '"Sven Beckert" guest columnist') {
             return Response.json({
               success: true,
               data: {
                 web: [
-                  {
-                    title: "Empire of Cotton by Sven Beckert",
-                    url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
-                    description: "By Sven Beckert",
-                    author: "Sven Beckert",
-                  },
+                  { title: "Sven Beckert, The Atlantic", url: "https://www.theatlantic.com/author/sven-beckert/" },
                 ],
                 news: [],
               },
@@ -1112,6 +1110,23 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
                   "",
                   "## [How Sweet It Is. And How Malignant.](https://www.nytimes.com/2018/07/23/books/review/james-walvin-sugar.html)",
                   "July 23, 2018 — Nonfiction review by Sven Beckert.",
+                ].join("\n"),
+                links: [],
+                metadata: { sourceURL: body.url, author: "Sven Beckert" },
+              },
+            });
+          }
+          if (body?.url === "https://www.theatlantic.com/author/sven-beckert/") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: [
+                  "# Sven Beckert, The Atlantic",
+                  "",
+                  "## [Empire of Cotton](https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/)",
+                  "Cotton is so ubiquitous as to be almost invisible.",
+                  "Sven Beckert",
+                  "December 12, 2014",
                 ].join("\n"),
                 links: [],
                 metadata: { sourceURL: body.url, author: "Sven Beckert" },
@@ -1160,9 +1175,23 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         { FIRECRAWL_API_KEY: "fc-targeted-bibliography-test" }
       );
 
-      assert.ok(searchQueries.includes('"Sven Beckert" author articles essays'));
-      assert.ok(searchQueries.includes('"Sven Beckert" "by Sven Beckert"'));
+      assert.deepEqual(
+        SVEN_FIRECRAWL_QUERY_MATRIX.queries['"Sven Beckert" op-ed'].positive_hit_shapes,
+        ["nytimes_byline_archive", "nytimes_2025_article", "chronicle_article"],
+        "contract fixture must retain the live Firecrawl matrix evidence behind the op-ed facet"
+      );
+      assert.ok(
+        SVEN_FIRECRAWL_QUERY_MATRIX.queries['"Sven Beckert" guest columnist'].positive_hit_shapes.includes("atlantic_author_archive"),
+        "contract fixture must retain the live Firecrawl matrix evidence behind the guest-columnist facet"
+      );
+      assert.ok(searchQueries.includes('"Sven Beckert" op-ed'));
+      assert.ok(searchQueries.includes('"Sven Beckert" guest columnist'));
+      assert.equal(searchQueries.includes('"Sven Beckert" guest essay'), false, 'two strong editorial archives must cap lower-value facets');
+      assert.equal(searchQueries.includes('"Sven Beckert" longform'), false);
+      assert.equal(searchQueries.includes('"Sven Beckert" newspaper'), false);
+      assert.equal(searchQueries.some((query) => typeof query === "string" && query.includes("inurl:")), false, 'real Firecrawl matrix invalidated inurl-only recall');
       assert.ok(scrapedUrls.includes("https://www.nytimes.com/by/sven-beckert"));
+      assert.ok(scrapedUrls.includes("https://www.theatlantic.com/author/sven-beckert/"));
       assert.ok(scrapedUrls.includes("https://sbeckert.scholars.harvard.edu/people/sven-beckert"));
       assert.ok(
         scrapedUrls.includes("https://sbeckert.scholars.harvard.edu/publications"),
@@ -1185,6 +1214,16 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         "book",
         "publisher book-product pages must be preserved as books rather than counted as articles"
       );
+      assert.equal(
+        res.articles.find((article) => article.url === "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html")?.author_name,
+        "Sven Beckert",
+        "immediate archive-card byline text must become exact per-item attribution evidence"
+      );
+      assert.equal(
+        res.articles.find((article) => article.url === "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/")?.author_name,
+        "Sven Beckert",
+        "a standalone exact-name archive-card line is deterministic byline evidence"
+      );
       for (const expected of [
         "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html",
         "https://www.nytimes.com/2018/07/23/books/review/james-walvin-sugar.html",
@@ -1197,6 +1236,469 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
           `targeted bibliographic discovery must include ${expected}`
         );
       }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("fetches bounded page evidence for uncertain search candidates and keeps blocked evidence incomplete", async () => {
+    const originalFetch = globalThis.fetch;
+    const directEvidenceFetches = [];
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          if (body?.query === '"Sven Beckert"') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  {
+                    title: "Slavery and Capitalism",
+                    url: "https://chronicle.example/article/slavery-and-capitalism/",
+                    description: null,
+                  },
+                  {
+                    title: "A blocked public essay",
+                    url: "https://blocked.example/article/blocked-public-essay",
+                    description: null,
+                  },
+                ],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://chronicle.example/article/slavery-and-capitalism/") {
+          directEvidenceFetches.push(url);
+          return new Response('<html><head><meta name="parsely-author" content="Sven Beckert"></head><body>Article</body></html>', {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        if (url === "https://blocked.example/article/blocked-public-essay") {
+          directEvidenceFetches.push(url);
+          return new Response("blocked", { status: 403 });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+        },
+        {
+          FIRECRAWL_API_KEY: "fc-targeted-evidence-test",
+          AI: {
+            async run() {
+              return {
+                model: "jev-1.14.0",
+                answers: {
+                  c0_authored_or_featured: { type: "noul", noul: 0.05 },
+                },
+                usage: { input_tokens: 1, output_tokens: 0 },
+              };
+            },
+          },
+        }
+      );
+
+      assert.deepEqual(directEvidenceFetches.sort(), [
+        "https://blocked.example/article/blocked-public-essay",
+        "https://chronicle.example/article/slavery-and-capitalism/",
+      ]);
+      const chronicle = res.articles.find((article) => article.url === "https://chronicle.example/article/slavery-and-capitalism/");
+      assert.ok(chronicle, "exact metadata evidence must accept the public Chronicle-shaped work");
+      assert.match(chronicle.page_evidence || "", /meta_author: Sven Beckert/i);
+      assert.equal(
+        res.articles.some((article) => article.url === "https://blocked.example/article/blocked-public-essay"),
+        false,
+        "a blocked candidate without evidence must not be accepted merely because search returned it"
+      );
+      assert.equal(res.attributionIncomplete, true, "blocked evidence must prevent terminal bibliographic exhaustion");
+      assert.equal(res.targetedBibliographySearchCompleted, true, "successful empty targeted query facets still count as executed");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat an already fetched targeted archive as an unattempted archive failure", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          if (body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [{ title: "Sven Beckert - The New York Times", url: "https://www.nytimes.com/by/sven-beckert" }],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          throw new Error("already fetched archive must not consume another scrape credit");
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+          fetchedPageUrls: ["https://www.nytimes.com/by/sven-beckert"],
+        },
+        { FIRECRAWL_API_KEY: "fc-already-fetched-archive-test" }
+      );
+
+      assert.equal(res.targetedBibliographySearchCompleted, true);
+      assert.deepEqual(res.targetedEditorialArchiveFailures, []);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not let duplicate or foreign-bylined hits suppress fallback bibliography facets", async () => {
+    const originalFetch = globalThis.fetch;
+    const searchQueries = [];
+    const duplicateUrl = "https://opinion.example/essays/existing-sven-essay";
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchQueries.push(body?.query);
+          if (body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [{ title: "Existing essay by Sven Beckert", url: duplicateUrl }],
+                news: [],
+              },
+            });
+          }
+          if (body?.query === '"Sven Beckert" guest columnist') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  {
+                    title: "Markets and cotton",
+                    url: "https://opinion.example/essays/markets-and-cotton",
+                    description: "By Jane Smith",
+                  },
+                ],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+          existingArticleUrls: [duplicateUrl],
+        },
+        { FIRECRAWL_API_KEY: "fc-fallback-hit-quality-test" }
+      );
+
+      assert.ok(
+        searchQueries.includes('"Sven Beckert" guest essay'),
+        "duplicate or foreign-bylined hits must not count as useful editorial recall that suppresses fallback facets"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not retry a failed archive scrape in later targeted facets", async () => {
+    const originalFetch = globalThis.fetch;
+    const scrapeCounts = new Map();
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          if (body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  { title: "Sven Beckert - The New York Times", url: "https://www.nytimes.com/by/sven-beckert" },
+                  { title: "Sven Beckert, The Atlantic", url: "https://www.theatlantic.com/author/sven-beckert/" },
+                ],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          scrapeCounts.set(body?.url, (scrapeCounts.get(body?.url) || 0) + 1);
+          if (body?.url === "https://www.nytimes.com/by/sven-beckert") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "# Access denied",
+                links: [],
+                metadata: { sourceURL: body.url, statusCode: 403 },
+              },
+            });
+          }
+          if (body?.url === "https://www.theatlantic.com/author/sven-beckert/") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "## [Empire of Cotton](https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/)",
+                links: ["https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/"],
+                metadata: { sourceURL: body.url, statusCode: 200 },
+              },
+            });
+          }
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+        },
+        { FIRECRAWL_API_KEY: "fc-no-duplicate-archive-attempt-test" }
+      );
+
+      assert.equal(scrapeCounts.get("https://www.nytimes.com/by/sven-beckert"), 1);
+      assert.equal(scrapeCounts.get("https://www.theatlantic.com/author/sven-beckert/"), 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("marks a broad-search profile failure incomplete when targeted facets rediscover it", async () => {
+    const originalFetch = globalThis.fetch;
+    const scrapeCounts = new Map();
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          if (body?.query === '"Sven Beckert"' || body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  {
+                    title: "Sven Beckert, Contributor",
+                    url: "https://magazine.example/contributors/sven-beckert",
+                  },
+                ],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          scrapeCounts.set(body?.url, (scrapeCounts.get(body?.url) || 0) + 1);
+          if (body?.url === "https://magazine.example/contributors/sven-beckert") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "# Access denied",
+                links: [],
+                metadata: { sourceURL: body.url, statusCode: 403 },
+              },
+            });
+          }
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+        },
+        { FIRECRAWL_API_KEY: "fc-rediscovered-blocked-profile-test" }
+      );
+
+      assert.equal(scrapeCounts.get("https://magazine.example/contributors/sven-beckert"), 1);
+      assert.equal(
+        result.targetedBibliographySearchCompleted,
+        false,
+        "a previously failed broad-search profile must become incomplete evidence once targeted search identifies it as bibliographic"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat a failed targeted author-archive scrape as completed deep search", async () => {
+    const originalFetch = globalThis.fetch;
+    const searchQueries = [];
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchQueries.push(body?.query);
+          if (body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [{ title: "Sven Beckert - The New York Times", url: "https://www.nytimes.com/by/sven-beckert" }],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          if (body?.url === "https://www.nytimes.com/by/sven-beckert") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "# Access denied\\n\\nPlease verify you are human.",
+                links: [],
+                metadata: { sourceURL: body.url, statusCode: 403 },
+              },
+            });
+          }
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+        },
+        { FIRECRAWL_API_KEY: "fc-targeted-scrape-failure-test" }
+      );
+
+      assert.deepEqual(
+        searchQueries.filter((query) =>
+          [
+            '"Sven Beckert" op-ed',
+            '"Sven Beckert" guest columnist',
+            '"Sven Beckert" guest essay',
+            '"Sven Beckert" longform',
+            '"Sven Beckert" newspaper',
+          ].includes(query)
+        ),
+        [
+          '"Sven Beckert" op-ed',
+          '"Sven Beckert" guest columnist',
+        ],
+        "once the complementary default facets surface an editorial hit, redundant fallback facets must not burn credits"
+      );
+      assert.equal(res.targetedBibliographySearchCompleted, false);
+      assert.deepEqual(res.targetedEditorialArchiveFailures, ["https://www.nytimes.com/by/sven-beckert"]);
+      assert.ok(
+        res.errors.some((error) => error.includes("target_status_403")),
+        "target-page 403 metadata must surface as a scrape failure rather than a successful empty bibliography"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not count duplicate search hits toward the targeted bibliography target", async () => {
+    const originalFetch = globalThis.fetch;
+    const searchQueries = [];
+    const duplicateUrl = "https://opinion.example/essays/existing-sven-essay";
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchQueries.push(body?.query);
+          if (body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [{ title: "Existing essay by Sven Beckert", url: duplicateUrl }],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          forceTrigger: true,
+          existingArticlesCount: 19,
+          existingArticleUrls: [duplicateUrl],
+        },
+        { FIRECRAWL_API_KEY: "fc-duplicate-target-test" }
+      );
+
+      assert.ok(
+        searchQueries.includes('"Sven Beckert" guest columnist'),
+        "a duplicate hit already present in the bibliography must not satisfy the target and suppress the next facet"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1709,6 +2211,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
   it("deprioritizes storefront /contributor/ and academic .edu /people/ profiles behind journalism /author/ profiles when primary /v2/map yields no match", async () => {
     const originalFetch = globalThis.fetch;
     const scrapeCalls = [];
+    const scrapeRequests = [];
     try {
       globalThis.fetch = async (input, init) => {
         const url = typeof input === "string" ? input : input.url;
@@ -1719,6 +2222,14 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
             success: true,
             data: {
               web: [
+                {
+                  title: "Elena Vance | Book Catalog",
+                  url: "https://catalog-books.example/authors/47124/elena-vance/",
+                },
+                {
+                  title: "Elena Vance | Reader Metadata",
+                  url: "https://reader-metadata.example/author/list/97917.Elena_Vance",
+                },
                 {
                   title: "Elena Vance | Book Storefront",
                   url: "https://books-store.example/contributor/elena-vance/",
@@ -1742,10 +2253,12 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
 
         if (url === "https://api.firecrawl.dev/v2/scrape") {
           scrapeCalls.push(body.url);
+          scrapeRequests.push(body);
           return Response.json({
             success: true,
             data: {
               markdown: buildSampleArchiveMarkdown(1, 20, "independent-journal.example", "elena-vance"),
+              rawHtml: '<html><head><link rel="alternate" type="application/rss+xml" href="https://independent-journal.example/author/elena-vance/rss.xml"></head><body></body></html>',
               metadata: { sourceURL: body.url, author: "Elena Vance" },
             },
           });
@@ -1766,6 +2279,16 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
 
       assert.equal(res.profileUrl, "https://independent-journal.example/author/elena-vance");
       assert.deepEqual(scrapeCalls, ["https://independent-journal.example/author/elena-vance"]);
+      assert.deepEqual(
+        scrapeRequests[0]?.formats,
+        ["markdown", "links", "rawHtml"],
+        "high-precision editorial author archives must request rawHtml for head-level feed discovery"
+      );
+      assert.match(
+        res.archiveHtmlByUrl?.["https://independent-journal.example/author/elena-vance"]?.html || "",
+        /rel="alternate"/,
+        "archive rawHtml must be returned for Layer 1 native-feed discovery"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -2100,6 +2623,398 @@ describe("Attribution verification fail-closed hardening", () => {
       assert.equal(result.accepted.length, 1, "explicit evidence inside the bounded prefix remains positive proof");
       assert.equal(result.unevaluated.length, 0);
       assert.equal(result.rejectedCount, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses selective Firecrawl scrape evidence when publisher HTML blocks direct fetches", async () => {
+    const originalFetch = globalThis.fetch;
+    const firecrawlScrapes = [];
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          firecrawlScrapes.push(body?.url);
+          return Response.json({
+            success: true,
+            data: {
+              markdown: "# The Old Order Is Dead\n\nBy Sven Beckert",
+              rawHtml: '<html><head><meta name="parsely-author" content="Sven Beckert"></head><body>Article</body></html>',
+              metadata: { statusCode: 200, author: "Sven Beckert" },
+            },
+          });
+        }
+        return new Response("Forbidden", { status: 403 });
+      };
+      const result = await verifyCrossWebCandidatesWithJev(
+        { FIRECRAWL_API_KEY: "fc-evidence-test" },
+        [
+          {
+            title: "The Old Order Is Dead",
+            url: "https://nyt-like.example/opinion/the-old-order-is-dead",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.deepEqual(firecrawlScrapes, ["https://nyt-like.example/opinion/the-old-order-is-dead"]);
+      assert.equal(result.accepted.length, 1, "selective Firecrawl extraction must recover publisher-blocked byline evidence");
+      assert.match(result.accepted[0]?.page_evidence || "", /meta_author: Sven Beckert/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat a byline-free Firecrawl preview as negative attribution evidence", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({
+            success: true,
+            data: {
+              markdown: "# The Old Order Is Dead\\n\\nCapitalism is changing.",
+              metadata: { statusCode: 200 },
+            },
+          });
+        }
+        return new Response("Forbidden", { status: 403 });
+      };
+      const result = await verifyCrossWebCandidatesWithJev(
+        {
+          FIRECRAWL_API_KEY: "fc-evidence-test",
+          AI: {
+            async run() {
+              return {
+                model: "jev-1.14.0",
+                answers: { c0_authored_or_featured: { type: "noul", noul: 0.05 } },
+                usage: { input_tokens: 1, output_tokens: 0 },
+              };
+            },
+          },
+        },
+        [
+          {
+            title: "The Old Order Is Dead",
+            url: "https://nyt-like.example/opinion/the-old-order-is-dead",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0);
+      assert.equal(result.rejectedCount, 0, "a partial markdown preview without a byline must not become destructive negative evidence");
+      assert.equal(result.unevaluated.length, 1);
+      assert.equal(result.incomplete, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("accepts structured JSON-LD article author evidence", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@type": "NewsArticle",
+        headline: "Slavery and Capitalism",
+        author: [{ "@type": "Person", name: "Sven Beckert", url: "https://example.com/author/sven-beckert" }],
+      })}</script></head><body>Article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Slavery and Capitalism",
+            url: "https://chronicle.example/article/slavery-and-capitalism/",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 1, "schema.org NewsArticle author is deterministic attribution evidence");
+      assert.match(result.accepted[0]?.page_evidence || "", /jsonld_author: Sven Beckert/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat a reviewed book's JSON-LD author as the article writer", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          { "@type": "NewsArticle", headline: "Review of Empire of Cotton" },
+          { "@type": "Book", name: "Empire of Cotton", author: { "@type": "Person", name: "Sven Beckert" } },
+        ],
+      })}</script></head><body>Review</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "A review of a cotton history book",
+            url: "https://review.example/books/cotton-history-review",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0, "Book authorship inside a reviewed-work graph is not article byline evidence");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses a byline from a split JSON-LD article node when the first node has none", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const candidateUrl = "https://news.example/articles/split-metadata-essay";
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "NewsArticle",
+            headline: "Split metadata essay",
+            url: candidateUrl,
+          },
+          {
+            "@type": "NewsArticle",
+            headline: "Split metadata essay",
+            author: { "@type": "Person", name: "Sven Beckert" },
+          },
+        ],
+      })}</script></head><body>Article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Split metadata essay",
+            url: candidateUrl,
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 1, "split JSON-LD article metadata must not discard the sibling byline");
+      assert.match(result.accepted[0]?.page_evidence || "", /jsonld_author: Sven Beckert/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("accepts JSON-LD bylines when a print URL identifies its canonical article URL", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const candidateUrl = "https://news.example/print/articles/canonical-essay";
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@type": "NewsArticle",
+        headline: "Canonical essay",
+        url: "https://news.example/articles/canonical-essay",
+        author: { "@type": "Person", name: "Sven Beckert" },
+      })}</script></head><body>Print article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Canonical essay",
+            url: candidateUrl,
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 1, "print/amp article variants must not lose the canonical article byline");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("prefers an exact candidate JSON-LD identity over a conflicting print-variant byline", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const candidateUrl = "https://news.example/articles/canonical-essay";
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "NewsArticle",
+            headline: "Canonical essay",
+            url: candidateUrl,
+            author: { "@type": "Person", name: "Other Writer" },
+          },
+          {
+            "@type": "NewsArticle",
+            headline: "Canonical essay print",
+            url: "https://news.example/print/articles/canonical-essay",
+            author: { "@type": "Person", name: "Sven Beckert" },
+          },
+        ],
+      })}</script></head><body>Article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Canonical essay",
+            url: candidateUrl,
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0, "an exact candidate byline must not be merged with a conflicting print-variant byline");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not borrow a sibling JSON-LD byline when that sibling identifies a different article", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const candidateUrl = "https://news.example/articles/candidate-no-byline";
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "NewsArticle",
+            headline: "Candidate essay",
+            url: candidateUrl,
+          },
+          {
+            "@type": "NewsArticle",
+            headline: "Related essay",
+            url: "https://news.example/articles/related-essay",
+            author: { "@type": "Person", name: "Sven Beckert" },
+          },
+        ],
+      })}</script></head><body>Article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Candidate essay",
+            url: candidateUrl,
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0, "an explicitly different related article URL must not donate its byline");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not borrow a byline from a related JSON-LD article", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const candidateUrl = "https://news.example/articles/candidate-essay";
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "NewsArticle",
+            headline: "Related essay",
+            url: "https://news.example/articles/related-essay",
+            author: { "@type": "Person", name: "Sven Beckert" },
+          },
+          {
+            "@type": "NewsArticle",
+            headline: "Candidate essay",
+            url: candidateUrl,
+            author: { "@type": "Person", name: "Other Writer" },
+          },
+        ],
+      })}</script></head><body>Article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Candidate essay",
+            url: candidateUrl,
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0, "a related article's author must not become the candidate byline");
+      assert.equal(result.unevaluated.length, 0, "complete wrong-author evidence may reject the candidate");
     } finally {
       globalThis.fetch = originalFetch;
     }
