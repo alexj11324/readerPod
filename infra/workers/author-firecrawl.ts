@@ -1883,10 +1883,14 @@ function extractImmediateItemAuthorByline(
       const escapedAuthor = escapeRegExpText(cleanAuthor);
       const completeNameMatch = new RegExp(`(^|[^\\p{L}\\p{N}])${escapedAuthor}(?![\\p{L}\\p{N}])`, "iu").exec(bylineBody);
       const targetIndex = completeNameMatch ? completeNameMatch.index + completeNameMatch[1].length : -1;
+      const beforeTarget = bylineBody.slice(0, targetIndex);
+      const sentenceBoundaryEvidence = beforeTarget.replace(/\b\p{L}\./gu, "");
       if (
         targetIndex >= 0 &&
         targetIndex <= 140 &&
-        !mediaCreditBeforeNameRe.test(bylineBody.slice(0, targetIndex))
+        !/[.;!?]/.test(sentenceBoundaryEvidence) &&
+        !/\bby\b/i.test(beforeTarget) &&
+        !mediaCreditBeforeNameRe.test(beforeTarget)
       ) {
         return cleanAuthor;
       }
@@ -3354,6 +3358,15 @@ function structuredAuthorEvidenceContainsName(evidenceText: string, authorName: 
   return false;
 }
 
+function summaryContainsStandaloneBylineLabel(summary: string | null | undefined, authorName: string): boolean {
+  if (!summary) return false;
+  for (const line of summary.split(/\r?\n/)) {
+    const match = /^\s*byline:\s*([^.;!?]+)\s*$/i.exec(line.trim());
+    if (match?.[1] && normalizedTextContainsCompleteName(match[1], authorName)) return true;
+  }
+  return false;
+}
+
 export function hasExplicitAuthorAttribution(
   article: Pick<FirecrawlAuthorArticle, "title" | "url" | "summary" | "author_name" | "page_evidence">,
   authorName: string
@@ -3382,6 +3395,7 @@ export function hasExplicitAuthorAttribution(
   // often describe the reviewed book rather than the page byline, so they are not enough.
   if (
     structuredAuthorEvidenceContainsName(structuredEvidenceText, cleanAuthor) ||
+    summaryContainsStandaloneBylineLabel(article.summary, cleanAuthor) ||
     normalizedStructuredEvidence.includes(`meta author ${normalizedName}`) ||
     normalizedStructuredEvidence.includes(`meta author: ${normalizedName}`) ||
     normalizedStructuredEvidence.includes(`jsonld author ${normalizedName}`) ||

@@ -754,6 +754,21 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       null,
       "John Smithson must not satisfy John Smith's complete-name byline boundary"
     );
+
+    const reviewObjectCitation = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://news.example/author/phillip-w-magness",
+      markdown: [
+        "[Book review object citation](https://news.example/2025/01/05/book-review-object-citation)",
+        "By Phillip W. Magness. Capitalism: A Global History, by Sven Beckert",
+      ].join("\n"),
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+    });
+    assert.equal(
+      reviewObjectCitation.articles.find((article) => article.title === "Book review object citation")?.author_name ?? null,
+      null,
+      "a reviewed book citation after the real writer's sentence must not become the target author's byline"
+    );
   });
 
   it("recognizes target authors after earlier coauthors in structured metadata", async () => {
@@ -781,6 +796,18 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       ),
       false,
       "a search excerpt beginning with 'Byline:' is not structured page evidence and must not turn a later photo credit into deterministic authorship"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Archive card explicit byline article",
+          url: "https://news.example/2025/01/04/archive-card-explicit-byline-article",
+          summary: "Byline: Sven Beckert",
+        },
+        "Sven Beckert"
+      ),
+      true,
+      "a standalone publisher archive-card byline label remains deterministic authorship evidence"
     );
 
     const originalFetch = globalThis.fetch;

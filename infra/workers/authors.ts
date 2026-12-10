@@ -5047,10 +5047,10 @@ async function enrichMultiAuthorWriter(
   }
 
   const safeArticleUrl = normalizeSafeArticleUrl(rawArticleUrl, domain);
-  const hasArticleInput =
-    params.preFetchedArticlePage !== undefined
-      ? Boolean(params.preFetchedArticlePage)
-      : Boolean(safeArticleUrl);
+  // Article input is still meaningful even when the publisher blocks the direct HTML fetch
+  // (for example DataDome returns no article page): the original URL may itself be an author
+  // archive/profile candidate for RSSHub Radar. Do not let a null prefetched page erase it.
+  const hasArticleInput = Boolean(safeArticleUrl);
 
   let earlyProfilePagePromise: Promise<{ html: string; finalUrl: string } | null> | null = null;
   let earlyProfileTargetUrl: string | null = null;
