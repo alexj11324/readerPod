@@ -1804,7 +1804,9 @@ function buildHnCatalogItem(
   ) {
     return null;
   }
-  const submitter = story.by || story.author || "Hacker News";
+  // HN's `by`/`author` is only the submitting community member, not the linked article's
+  // publisher byline. Leave authorship unknown rather than fabricating a byline; asynchronous
+  // origin metadata completion owns truthful author recovery.
   const unixSeconds = typeof story.time === "number" ? story.time : typeof story.created_at_i === "number" ? story.created_at_i : null;
   const storyId = story.id ?? (story.objectID ? Number.parseInt(story.objectID, 10) : null);
   return {
@@ -1812,8 +1814,8 @@ function buildHnCatalogItem(
     canonical_url: canonical,
     title: cleanTitle,
     summary: "",
-    author_name: submitter,
-    author_slug: slugify(submitter),
+    author_name: "",
+    author_slug: "",
     source_slug: source.slug,
     source_name: source.name,
     source_domain: domain,

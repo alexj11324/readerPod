@@ -1524,6 +1524,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(snapshot.items[0].external_bookmarks, 6015);
       assert.equal(snapshot.items[0].published_at, null);
       assert.equal(snapshot.items[0].curation_at, "2018-03-14T03:50:30.000Z");
+      assert.equal(snapshot.items[0].author_name, "", "HN submitters must not be presented as publisher bylines");
     } finally {
       globalThis.fetch = originalFetch;
     }
