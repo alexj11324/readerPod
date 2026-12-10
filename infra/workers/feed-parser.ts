@@ -47,6 +47,8 @@ export interface CanonicalFeedEntry {
   updated_at: string | null;
   authors: string[];
   primary_author: string | null;
+  /** True when the item declares authorship even if the declaration has no displayable name. */
+  has_explicit_authorship?: boolean;
   summary_html: string | null;
   summary_text: string | null;
   content_html: string | null;
@@ -481,8 +483,10 @@ export function parseCanonicalFeed(
           a && typeof a === "object" ? normalizeAuthorLabel((a as { name?: string }).name) : null
         )
       );
-      // JSON Feed top-level authors are the default item authors when an item omits them.
-      const authors = explicitAuthors.length > 0 ? explicitAuthors : [...feedAuthorNames];
+      // JSON Feed top-level authors are defaults only when the item omits authorship entirely.
+      // A URL-only item author is still explicit authorship and must not be replaced by feed authors.
+      const hasExplicitAuthorship = itemAuthorsRaw.length > 0;
+      const authors = explicitAuthors.length > 0 ? explicitAuthors : hasExplicitAuthorship ? [] : [...feedAuthorNames];
       for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
       if (entries.length >= maxEntries) continue;
 
@@ -531,7 +535,8 @@ export function parseCanonicalFeed(
         published_at: normalizeIsoDate(item.date_published || item.date_modified),
         updated_at: normalizeIsoDate(item.date_modified),
         authors,
-        primary_author: authors[0] || authorName,
+        primary_author: authors[0] || null,
+        has_explicit_authorship: hasExplicitAuthorship,
         summary_html: null,
         summary_text: summaryText,
         content_html: contentHtml,
@@ -586,12 +591,23 @@ export function parseCanonicalFeed(
 
       const entryAuthorsRaw = Array.isArray(entry.authors) ? (entry.authors as Array<Record<string, unknown>>) : [];
       const dc = entry.dc as { creators?: string[]; dates?: string[] } | undefined;
+      const source = entry.source as { authors?: Array<Record<string, unknown>> } | undefined;
+      const sourceAuthors = dedupeStrings(
+        (Array.isArray(source?.authors) ? source.authors : []).map((a) => normalizeAuthorLabel(a?.name))
+      );
       const explicitAuthors = dedupeStrings([
         ...entryAuthorsRaw.map((a) => normalizeAuthorLabel(a?.name)),
         ...(Array.isArray(dc?.creators) ? dc.creators.map((c) => normalizeAuthorLabel(c)) : []),
       ]);
-      // Atom feed-level authors are inherited by entries that do not override them.
-      const authors = explicitAuthors.length > 0 ? explicitAuthors : [...feedAuthorNames];
+      // Syndicated Atom entries use their source feed byline before the enclosing feed default.
+      const hasExplicitAuthorship =
+        entryAuthorsRaw.length > 0 || (Array.isArray(dc?.creators) && dc.creators.length > 0) || sourceAuthors.length > 0;
+      const authors =
+        explicitAuthors.length > 0
+          ? explicitAuthors
+          : sourceAuthors.length > 0
+            ? sourceAuthors
+            : [...feedAuthorNames];
       for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
       if (entries.length >= maxEntries) continue;
 
@@ -660,7 +676,8 @@ export function parseCanonicalFeed(
         published_at: normalizeIsoDate(entry.published || entry.updated || dc?.dates?.[0]),
         updated_at: normalizeIsoDate(entry.updated),
         authors,
-        primary_author: authors[0] || authorName,
+        primary_author: authors[0] || null,
+        has_explicit_authorship: hasExplicitAuthorship,
         summary_html: summaryHtml,
         summary_text: summaryText,
         content_html: contentHtml,
@@ -843,6 +860,9 @@ export function parseCanonicalFeed(
         )
       : [];
 
+    const hasExplicitAuthorship =
+      itemAuthorsRaw.length > 0 || (Array.isArray(dc?.creators) && dc.creators.length > 0) || Boolean(normalizeAuthorLabel(itunes?.author));
+
     entries.push({
       guid: guidValue || rdfAbout || null,
       url: entryUrl,
@@ -851,6 +871,7 @@ export function parseCanonicalFeed(
       updated_at: null,
       authors,
       primary_author: authors[0] || authorName,
+      has_explicit_authorship: hasExplicitAuthorship,
       summary_html: summaryHtml,
       summary_text: summaryText,
       content_html: contentHtml,

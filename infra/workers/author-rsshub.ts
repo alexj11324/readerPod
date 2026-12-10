@@ -635,7 +635,7 @@ export function parseFeedDocument(
       summary: cleanExcerpt(entry.summary_text || entry.content_text || entry.summary_html || entry.content_html),
       source_name: entry.source_name || canonical.title,
       cover_image_url: filterAvatar(entry.cover_image_url),
-      author_name: entry.primary_author || canonical.author_name,
+      author_name: entry.primary_author || (entry.has_explicit_authorship ? null : canonical.author_name),
       content_kind: audioUrl ? "podcast" : hasVideoAttachment ? "video" : undefined,
       audio_url: audioUrl,
       byline_authors: entry.authors.length > 0 ? [...entry.authors] : undefined,

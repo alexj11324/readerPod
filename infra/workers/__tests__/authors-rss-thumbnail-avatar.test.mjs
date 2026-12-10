@@ -658,6 +658,58 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     assert.equal(isFeedAuthoredByTarget(overrideParsed, "Alice Chen"), true);
   });
 
+  it("uses Atom source bylines before enclosing feed defaults for syndicated entries", () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Aggregate Feed</title>
+        <author><name>Bob Smith</name></author>
+        <entry>
+          <title>Syndicated Alice Essay</title>
+          <link href="https://aggregate.example/syndicated-alice-essay"/>
+          <updated>2026-01-01T00:00:00Z</updated>
+          <source>
+            <title>Alice Chen Essays</title>
+            <author><name>Alice Chen</name></author>
+          </source>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(
+      atom,
+      "https://aggregate.example/feed.atom",
+      "application/atom+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 1, "source byline must not be replaced by the enclosing feed default");
+    assert.equal(parsed?.articles[0].author_name, "Alice Chen");
+    assert.deepEqual(parsed?.articles[0].byline_authors, ["Alice Chen"]);
+  });
+
+  it("does not replace URL-only JSON item authorship with feed default names", () => {
+    const jsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Mixed Essays",
+      authors: [{ name: "Bob Smith" }],
+      items: [{
+        id: "https://mixed.example/alice/url-only-author",
+        url: "https://mixed.example/alice/url-only-author",
+        title: "URL-only Author Essay",
+        date_published: "2026-01-01T00:00:00Z",
+        authors: [{ url: "https://alice.example/about" }],
+      }],
+    });
+    const parsed = parseFeedDocument(
+      jsonFeed,
+      "https://mixed.example/feed.json",
+      "application/feed+json",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 1, "unreadable explicit authorship must remain neutral rather than become Bob Smith");
+    assert.equal(parsed?.articles[0].author_name, null, "feed default must not be displayed as the item writer");
+    assert.equal(parsed?.articles[0].byline_authors, undefined);
+  });
+
   it("preserves Media RSS audio playback links without an enclosure", () => {
     const rss = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
