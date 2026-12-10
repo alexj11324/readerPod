@@ -1969,6 +1969,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
   it("deprioritizes storefront /contributor/ and academic .edu /people/ profiles behind journalism /author/ profiles when primary /v2/map yields no match", async () => {
     const originalFetch = globalThis.fetch;
     const scrapeCalls = [];
+    const scrapeRequests = [];
     try {
       globalThis.fetch = async (input, init) => {
         const url = typeof input === "string" ? input : input.url;
@@ -2010,10 +2011,12 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
 
         if (url === "https://api.firecrawl.dev/v2/scrape") {
           scrapeCalls.push(body.url);
+          scrapeRequests.push(body);
           return Response.json({
             success: true,
             data: {
               markdown: buildSampleArchiveMarkdown(1, 20, "independent-journal.example", "elena-vance"),
+              rawHtml: '<html><head><link rel="alternate" type="application/rss+xml" href="https://independent-journal.example/author/elena-vance/rss.xml"></head><body></body></html>',
               metadata: { sourceURL: body.url, author: "Elena Vance" },
             },
           });
@@ -2034,6 +2037,16 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
 
       assert.equal(res.profileUrl, "https://independent-journal.example/author/elena-vance");
       assert.deepEqual(scrapeCalls, ["https://independent-journal.example/author/elena-vance"]);
+      assert.deepEqual(
+        scrapeRequests[0]?.formats,
+        ["markdown", "links", "rawHtml"],
+        "high-precision editorial author archives must request rawHtml for head-level feed discovery"
+      );
+      assert.match(
+        res.archiveHtmlByUrl?.["https://independent-journal.example/author/elena-vance"] || "",
+        /rel="alternate"/,
+        "archive rawHtml must be returned for Layer 1 native-feed discovery"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

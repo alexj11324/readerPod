@@ -153,6 +153,8 @@ export interface FirecrawlScrapeAuthorOptions {
   isPersonalSite?: boolean;
   fetchedPageUrls?: Iterable<string>;
   useJsonMode?: boolean;
+  /** Include the scrape response's raw HTML so caller code can inspect head-level feed discovery links. */
+  includeRawHtml?: boolean;
   timeoutMs?: number;
 }
 
@@ -166,6 +168,8 @@ export interface FirecrawlScrapeAuthorResult {
   same_as: string[];
   articles: FirecrawlAuthorArticle[];
   next_archive_urls?: string[];
+  /** Bounded raw HTML used for head-level `<link rel="alternate">` feed discovery; not persisted. */
+  rawHtml?: string | null;
   skippedAlreadyFetched?: boolean;
   httpStatus?: number;
   /** Target-page HTTP status reported by Firecrawl (`metadata.statusCode`), distinct from the Firecrawl API status. */
@@ -299,6 +303,8 @@ export interface FirecrawlAuthorEnrichmentResult {
   attributionIncomplete?: boolean;
   /** True when the targeted bibliographic query facets either ran successfully or were unnecessary. */
   targetedBibliographySearchCompleted?: boolean;
+  /** Bounded raw HTML for high-precision targeted editorial archives, keyed by the exact archive URL scraped. */
+  archiveHtmlByUrl?: Record<string, string>;
   monitorPayload: FirecrawlMonitorRequestPayload | null;
   errors: string[];
 }
@@ -2305,6 +2311,7 @@ function parseScrapeDataObject(
   const metadata = (dataObj?.metadata || {}) as Record<string, unknown>;
   const rawPageStatus = Number(metadata.statusCode ?? metadata.status_code ?? metadata.status);
   const pageStatusCode = Number.isFinite(rawPageStatus) && rawPageStatus > 0 ? Math.trunc(rawPageStatus) : undefined;
+  const rawHtml = typeof dataObj?.rawHtml === "string" ? dataObj.rawHtml.slice(0, 256 * 1024) : null;
   const resolvedUrl =
     sanitizeHttpUrl(metadata.sourceURL ?? metadata.url ?? dataObj?.url) || fallbackUrl;
   const jsonBlock = (dataObj?.json ?? dataObj?.extract ?? {}) as Record<string, unknown>;
@@ -2385,6 +2392,7 @@ function parseScrapeDataObject(
     same_as: Array.from(sameAsSet).slice(0, 20),
     articles: mergedArticles,
     next_archive_urls: parsedMd?.nextArchiveUrls || [],
+    rawHtml,
     pageStatusCode,
     error: targetPageFailed ? `target_status_${pageStatusCode}` : undefined,
   };
@@ -2646,7 +2654,9 @@ export async function firecrawlScrapeAuthor(
     };
   }
 
-  let formats: Array<string | Record<string, unknown>> = ["markdown", "links"];
+  let formats: Array<string | Record<string, unknown>> = options.includeRawHtml === true
+    ? ["markdown", "links", "rawHtml"]
+    : ["markdown", "links"];
   if (options.useJsonMode === true) {
     const authorFocus = options.authorName?.trim()
       ? ` specifically for author "${options.authorName.trim()}"`
@@ -2658,6 +2668,7 @@ export async function firecrawlScrapeAuthor(
     formats = [
       "markdown",
       "links",
+      ...(options.includeRawHtml === true ? ["rawHtml"] : []),
       {
         type: "json",
         schema: AUTHOR_PROFILE_JSON_SCHEMA,
@@ -4320,6 +4331,7 @@ export async function enrichAuthorViaFirecrawl(
   const nextArchiveMap = new Map<string, string>();
   const scrapedProfileDomains = new Set<string>();
   const trustedSameAsDomains = new Set<string>();
+  const archiveHtmlByUrl: Record<string, string> = {};
 
   let displayName: string | null = null;
   let bio: string | null = input.bio?.trim() || null;
@@ -4653,14 +4665,23 @@ export async function enrichAuthorViaFirecrawl(
         sameAs.add(candidateProfileUrl);
         if (isUrlInCanonicalSet(candidateProfileUrl, fetchedLedger)) continue;
         endpointsUsed.add("scrape");
+        const provisionalCanon = canonicalizeFirecrawlUrl(candidateProfileUrl);
+        const isHighPrecisionEditorialArchive = Boolean(
+          (provisionalCanon && targetedEditorialArchiveKeys.has(provisionalCanon)) ||
+            isHighPrecisionEditorialArchiveUrl(candidateProfileUrl, cleanAuthor)
+        );
         const profileScraped = await firecrawlScrapeAuthor(env, candidateProfileUrl, {
           authorName: cleanAuthor,
           isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) => candidateHost.endsWith(s)),
           fetchedPageUrls: fetchedLedger,
+          includeRawHtml: isHighPrecisionEditorialArchive,
           timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
         });
         discoveredProfileScrapeCount += 1;
         const candidateCanon = canonicalizeFirecrawlUrl(candidateProfileUrl);
+        if (isHighPrecisionEditorialArchive && profileScraped?.rawHtml) {
+          archiveHtmlByUrl[candidateProfileUrl] = profileScraped.rawHtml;
+        }
         if (
           candidateCanon &&
           targetedBibliographyProfileKeys.has(candidateCanon) &&
@@ -4936,6 +4957,7 @@ export async function enrichAuthorViaFirecrawl(
     jevVerifiedCount,
     attributionIncomplete,
     targetedBibliographySearchCompleted,
+    archiveHtmlByUrl: Object.keys(archiveHtmlByUrl).length > 0 ? archiveHtmlByUrl : undefined,
     monitorPayload,
     errors,
   };

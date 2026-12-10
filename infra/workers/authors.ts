@@ -3878,6 +3878,8 @@ export async function discoverOfficialArchiveFeedArticles(
   input: {
     authorName: string;
     archiveUrls: ReadonlyArray<string>;
+    /** Bounded archive HTML already fetched by upstream discovery, keyed by exact archive URL. */
+    archiveHtmlByUrl?: Readonly<Record<string, string>>;
     maxArchives?: number;
     maxArticlesPerArchive?: number;
   },
@@ -3925,6 +3927,7 @@ export async function discoverOfficialArchiveFeedArticles(
           authorName: input.authorName,
           isPersonalSite: false,
           profileUrl: rawArchiveUrl,
+          profileHtml: input.archiveHtmlByUrl?.[rawArchiveUrl] ?? null,
           maxArticles: maxArticlesPerArchive,
         },
         env
@@ -5468,6 +5471,7 @@ async function enrichMultiAuthorWriter(
           {
             authorName: rawAuthor,
             archiveUrls: fc.sameAs.filter((archiveUrl) => extractArticleOwnDomain(archiveUrl, domain) !== domain),
+            archiveHtmlByUrl: fc.archiveHtmlByUrl,
             maxArchives: 2,
             maxArticlesPerArchive: MIN_SUFFICIENT_ARTICLES,
           },
