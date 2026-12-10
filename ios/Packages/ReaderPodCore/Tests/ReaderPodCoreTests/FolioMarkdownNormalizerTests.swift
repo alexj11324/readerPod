@@ -30,4 +30,9 @@ struct FolioMarkdownNormalizerTests {
         let normalized = FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(raw)
         #expect(normalized == raw)
     }
+
+    @Test func preservesLegitimateLocatorLikeProse() {
+        let raw = "The migration note mentions blk_v1_00025_b494f877 and seg_v1_00002_abcd1234 as literal documentation tokens."
+        #expect(FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(raw) == raw)
+    }
 }
