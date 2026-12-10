@@ -2600,6 +2600,52 @@ describe("Attribution verification fail-closed hardening", () => {
     }
   });
 
+  it("does not borrow a sibling JSON-LD byline when that sibling identifies a different article", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const candidateUrl = "https://news.example/articles/candidate-no-byline";
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "NewsArticle",
+            headline: "Candidate essay",
+            url: candidateUrl,
+          },
+          {
+            "@type": "NewsArticle",
+            headline: "Related essay",
+            url: "https://news.example/articles/related-essay",
+            author: { "@type": "Person", name: "Sven Beckert" },
+          },
+        ],
+      })}</script></head><body>Article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Candidate essay",
+            url: candidateUrl,
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0, "an explicitly different related article URL must not donate its byline");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not borrow a byline from a related JSON-LD article", async () => {
     const originalFetch = globalThis.fetch;
     try {

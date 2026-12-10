@@ -3660,10 +3660,15 @@ function extractJsonLdAuthorNames(html: string, pageUrl?: string): string[] {
   if (mergedMatchingAuthors.length > 0) return mergedMatchingAuthors.slice(0, 4);
 
   // Publishers sometimes split one article across adjacent JSON-LD nodes: one carries the page
-  // identity and another carries the byline. Prefer the first editorial node that actually has
-  // authors rather than discarding the evidence merely because an earlier metadata-only node
-  // had none. `itemListElement` related-article lists are still excluded above.
-  return (entities.find((entity) => entity.authors.length > 0)?.authors || []).slice(0, 4);
+  // identity and another carries the byline. A sibling byline is usable only when that sibling
+  // does not identify a different article URL; otherwise a related/recommended article's writer
+  // would become proof of authorship for this page.
+  const compatibleBylineEntity = entities.find((entity) => {
+    if (entity.authors.length === 0) return false;
+    if (!targetKey || entity.identityUrls.length === 0) return true;
+    return entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === targetKey);
+  });
+  return (compatibleBylineEntity?.authors || []).slice(0, 4);
 }
 
 function extractAttributionEvidenceFromHtml(html: string, authorName: string, pageUrl?: string): string {
