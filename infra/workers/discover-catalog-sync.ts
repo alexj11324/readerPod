@@ -2,7 +2,8 @@ import { getContainer } from "@cloudflare/containers";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSourceDef } from "./discover";
 import { sha256Hex } from "./r2-cache";
 
-const DJANGO_SYNC_TIMEOUT_MS = 6_000;
+export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 60_000;
+const DJANGO_SIGNAL_SYNC_TIMEOUT_MS = 6_000;
 const DJANGO_SYNC_BATCH_SIZE = 100;
 
 export interface DiscoverCatalogPgSyncEnv {
@@ -367,14 +368,15 @@ async function postBatchToDjango(
   payload: Record<string, unknown>
 ): Promise<void> {
   const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (!workerSecret) throw new Error("missing_worker_secret");
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "application/json",
   };
-  if (workerSecret) headers["X-Worker-Secret"] = workerSecret;
+  headers["X-Worker-Secret"] = workerSecret;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DJANGO_SYNC_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), DJANGO_CATALOG_SYNC_TIMEOUT_MS);
   try {
     let resp: Response;
     const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
@@ -463,7 +465,7 @@ async function postUserSignalToDjango(
   };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DJANGO_SYNC_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), DJANGO_SIGNAL_SYNC_TIMEOUT_MS);
   try {
     let resp: Response;
     const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
