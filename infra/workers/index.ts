@@ -79,6 +79,7 @@ import {
   normalizeBackendDiscoverSectionPayload,
   CURATED_DISCOVER_SOURCES,
   isDailyDiscoverRunDue,
+  mergeDiscoverSourceDirectories,
   refreshDiscoverCatalog,
 } from "./discover";
 import {
@@ -92,6 +93,7 @@ import {
 } from "./discover-metadata";
 import {
   enqueueDiscoverUserSignal,
+  fetchDiscoverCatalogSourceDirectory,
   handleDiscoverCatalogPgSyncQueue,
   handleDiscoverUserSignalQueue,
   reconcileDiscoverCatalogPgSync,
@@ -3543,7 +3545,12 @@ export default {
     }
 
     if (discoverCatalogSyncMessages.length > 0) {
-      await handleDiscoverCatalogPgSyncQueue(discoverCatalogSyncMessages, env, CURATED_DISCOVER_SOURCES);
+      // Database-only sources are part of the polling directory, so PostgreSQL replication must use
+      // the same merged source set. Passing only embedded fallback rows would erase feed provenance
+      // for operator/backend-only sources during catalog upsert.
+      const postgresDirectory = await fetchDiscoverCatalogSourceDirectory(env);
+      const syncSources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, postgresDirectory);
+      await handleDiscoverCatalogPgSyncQueue(discoverCatalogSyncMessages, env, syncSources);
     }
 
     if (ingestionMessages.length > 0) {

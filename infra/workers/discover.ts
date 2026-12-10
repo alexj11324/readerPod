@@ -3911,7 +3911,10 @@ export function mergeDiscoverSourceDirectories(
       typicalReadMinutes: fallback?.typicalReadMinutes ?? row.typical_read_minutes ?? 10,
       adapter: discoverDirectoryAdapter(row.adapter || fallback?.adapter),
       sourceCategory: discoverDirectoryCategory(row.source_category) || fallback?.sourceCategory,
-      isActive: row.is_active !== false && row.is_withdrawn !== true,
+      // PostgreSQL lifecycle can pause or retire a source, but it must not reactivate an embedded
+      // source that failed validation. Reactivating a blocked fallback requires refreshing the
+      // validated source contract, not merely mirroring an Edge-created database row.
+      isActive: row.is_active !== false && row.is_withdrawn !== true && fallback?.isActive !== false,
       isLinkAggregator: fallback?.isLinkAggregator,
       dailyCandidateBudget: row.daily_candidate_budget || fallback?.dailyCandidateBudget,
       validationProvenance: fallback?.validationProvenance,

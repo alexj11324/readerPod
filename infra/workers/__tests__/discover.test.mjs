@@ -422,6 +422,37 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(backendOnly.isActive, false);
   });
 
+  it("does not let an Edge-created PostgreSQL row reactivate an embedded invalidated source", () => {
+    const fallback = [{
+      slug: "blocked-personal-feed",
+      name: "Blocked Personal Feed",
+      domain: "blocked.example.com",
+      feedUrl: "https://blocked.example.com/feed",
+      topics: ["essays"],
+      kind: "author",
+      qualityWeight: 0.9,
+      typicalReadMinutes: 12,
+      adapter: "rss",
+      sourceCategory: "independent_blog",
+      isActive: false,
+    }];
+    const merged = mergeDiscoverSourceDirectories(fallback, [{
+      slug: "blocked-personal-feed-db",
+      name: "Blocked Personal Feed",
+      domain: "blocked.example.com",
+      feed_url: "https://blocked.example.com/feed",
+      adapter: "rss",
+      source_category: "independent_blog",
+      topics: ["essays"],
+      kind: "author",
+      is_active: true,
+      is_withdrawn: false,
+    }]);
+
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].isActive, false);
+  });
+
   it("refreshDiscoverCatalog hydrates from mocked RSS/Atom feeds and persists snapshot into R2", async () => {
     const bucket = makeMemoryR2Bucket();
     const originalFetch = globalThis.fetch;
