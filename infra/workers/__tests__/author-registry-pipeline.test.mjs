@@ -3019,6 +3019,23 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(registryMerge.merged[0].x_discovery_cursor, "cursor-1");
     assert.equal(registryMerge.merged[0].x_source_post_id, "2128880064855204219");
     assert.equal(registryMerge.merged[0].x_article_id, "2128880064855204220");
+
+    appender.append({
+      title: "Verified X article",
+      url: "https://x.com/xwriter/article/2128880064855204999",
+      content_kind: "x_article",
+      x_article_verified: true,
+      x_article_id: "2128880064855204998",
+      x_source_post_id: "2128880064855204999",
+      x_discovery_endpoint: "https://api.fxtwitter.com/2/profile/xwriter/articles",
+      x_discovery_cursor: "cursor-2",
+    });
+    assert.equal(appender.articles.length, 2, "distinct verified X articles must not merge merely because they share a title");
+    assert.equal(appender.articles[0].x_discovery_cursor, "cursor-1");
+    assert.equal(appender.articles[1].x_discovery_cursor, "cursor-2");
+
+    const registryDistinct = await deduplicateAndMergeArticles([], appender.articles);
+    assert.equal(registryDistinct.merged.length, 2, "registry title fallback must not drop a distinct verified X article");
   });
 
   it("does not exhaust an X bibliography while articles-only enumeration is incomplete", async () => {
@@ -3071,16 +3088,18 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     );
 
     const originalFetch = globalThis.fetch;
+    let searchCalls = 0;
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input.url;
         if (url === "https://api.firecrawl.dev/v2/search") {
+          searchCalls += 1;
           return Response.json({
             success: true,
             data: [
               {
-                title: "X Writer editorial article",
-                url: "https://publisher.example/x-writer-editorial",
+                title: searchCalls === 1 ? "X Writer editorial article" : "X Writer second editorial article",
+                url: searchCalls === 1 ? "https://publisher.example/x-writer-editorial" : "https://publisher.example/x-writer-editorial-2",
                 author: "X Writer",
                 publishedDate: "2026-12-01T10:00:00.000Z",
               },
@@ -3114,6 +3133,24 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         false,
         "a failed/incomplete X articles-only scan must not let an empty cross-web continuation terminalize the bibliography"
       );
+
+      if (persisted.record) {
+        await saveAuthorRegistryRecord(
+          { CONTENT_BUCKET: bucket },
+          { ...persisted.record, bibliography_continuation_article_count: 0 }
+        );
+      }
+      const filteredResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=0&limit=1&kind=podcast`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" }
+      );
+      assert.equal(filteredResp.status, 200);
+      const filteredPage = await filteredResp.json();
+      assert.equal(filteredPage.articles.length, 0);
+      assert.equal(filteredPage.has_more, false);
+      assert.equal(filteredPage.next_cursor, null, "a filtered empty page must not repeat the same cursor when continuation only adds other kinds");
     } finally {
       globalThis.fetch = originalFetch;
     }
