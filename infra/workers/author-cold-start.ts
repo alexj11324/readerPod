@@ -6,6 +6,7 @@ import {
   lookupAuthorRegistry,
   type AuthorRegistryEnv,
 } from "./author-registry";
+import { parseCanonicalFeed } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
 
 export const AUTHOR_COLD_START_MANIFEST_PREFIX = "authors/cold-start/v1/";
@@ -75,6 +76,7 @@ interface CatalogEvidence {
   title?: string;
   source_feed_url?: string | null;
   source_category?: string | null;
+  content_kind?: string | null;
   source_name?: string | null;
   published_at?: string | null;
   discovered_at?: string | null;
@@ -110,6 +112,7 @@ export interface ColdStartEvidence {
   observed_at?: string | null;
   canonical_url?: string | null;
   source_feed_url?: string | null;
+  content_kind?: string | null;
 }
 
 export interface ColdStartCandidate {
@@ -279,20 +282,27 @@ function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPriority:
     title: item.title || null,
     source_name: item.source_name || null,
     source_category: item.source_category || null,
+    content_kind: item.content_kind || null,
     observed_at: item.published_at || item.discovered_at || null,
     source_feed_url: item.source_feed_url || null,
   }));
   const sourceFeedUrl = (candidate.evidence || [])
     .map((item) => (item.source_feed_url || "").trim())
     .find((url) => /^https?:\/\//i.test(url)) || null;
+  const primaryCategory = catalogPrimaryCategory(candidate);
+  const xHandle = primaryCategory === "x_articles"
+    ? candidate.author_name.trim().replace(/^@+/, "") || null
+    : null;
   return {
     seed_key: candidate.seed_key,
     author_name: candidate.author_name,
     primary_domain: candidate.primary_domain,
-    primary_category: catalogPrimaryCategory(candidate),
+    primary_category: primaryCategory,
     discovery_channel: "existing_catalog_byline",
     article_url: candidate.evidence?.[0]?.canonical_url || null,
+    profile_url: xHandle ? `https://x.com/${encodeURIComponent(xHandle)}` : null,
     feed_url: sourceFeedUrl,
+    handle: xHandle,
     observed_at: candidate.latest_published_at || null,
     evidence,
     input_priority: inputPriority,
@@ -509,6 +519,18 @@ function rejectCandidate(candidate: ColdStartCandidate, reason: string): ColdSta
   };
 }
 
+
+function hasVerifiedXArticleSeedEvidence(candidate: ColdStartCandidate): boolean {
+  if (candidate.primary_category !== "x_articles") return false;
+  const handle = (candidate.handle || candidate.author_name.replace(/^@+/, "")).trim();
+  if (!handle) return false;
+  return (candidate.evidence || []).some((evidence) => {
+    if (evidence.content_kind !== "x_article") return false;
+    const host = coldStartEvidenceHost(evidence.canonical_url || evidence.url);
+    return host === "x.com" || host === "twitter.com";
+  });
+}
+
 export function selectColdStartCandidates(
   candidates: ColdStartCandidate[],
   quotas: Record<string, number> = { ...AUTHOR_COLD_START_QUOTAS },
@@ -532,7 +554,10 @@ export function selectColdStartCandidates(
       rejected.push(rejectCandidate(candidate, "uncategorized_discovery_evidence"));
       continue;
     }
-    if (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain)) {
+    if (
+      !hasVerifiedXArticleSeedEvidence(candidate) &&
+      looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain)
+    ) {
       rejected.push(rejectCandidate(candidate, "organization_or_publication_not_natural_person"));
       continue;
     }
@@ -609,6 +634,153 @@ function isCrossPlatformColdStartCandidate(candidate: ColdStartCandidate): boole
   return hosts.size > 1;
 }
 
+
+export const MEDIUM_COLD_START_TAGS = [
+  "technology",
+  "culture",
+  "politics",
+  "science",
+  "business",
+  "writing",
+  "books",
+  "history",
+  "health",
+  "education",
+] as const;
+
+function mediumHandleFromArticleUrl(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl);
+    if (url.hostname.toLowerCase() !== "medium.com") return null;
+    const match = /^\/@([^/]+)\//i.exec(url.pathname);
+    return match?.[1] || null;
+  } catch {
+    return null;
+  }
+}
+
+function canonicalMediumArticleUrl(rawUrl: string): string {
+  try {
+    const url = new URL(rawUrl);
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+export async function fetchMediumTagCandidates(options: {
+  tags?: readonly string[];
+  minIntervalMs?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}): Promise<{ candidates: ColdStartCandidate[]; rejected: ColdStartCandidateRejection[]; errors: string[] }> {
+  const fetchImpl = options.fetchImpl || fetch;
+  const requestCounts = options.requestCounts || {};
+  const observedAt = options.nowIso || new Date().toISOString();
+  const tags = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, 20);
+  const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 200) };
+  const errors: string[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  const byHandle = new Map<string, ColdStartCandidate>();
+  let inputPriority = 20_000;
+
+  for (const tag of tags) {
+    const feedUrl = `https://medium.com/feed/tag/${encodeURIComponent(tag)}`;
+    if (throttleState.minIntervalMs > 0) {
+      const waitMs = Math.max(0, throttleState.nextAt - Date.now());
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
+    }
+    requestCounts.medium_rss = (requestCounts.medium_rss || 0) + 1;
+    let xml = "";
+    try {
+      const resp = await fetchImpl(feedUrl, {
+        headers: {
+          Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
+          "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+        },
+      } as RequestInit);
+      if (!resp.ok) throw new Error(`medium_http_${resp.status}`);
+      xml = await resp.text();
+    } catch (err) {
+      errors.push(`${tag}:${err instanceof Error ? err.message : "fetch_failed"}`);
+      continue;
+    }
+    const parsed = parseCanonicalFeed(xml, feedUrl, { maxEntries: 25 });
+    if (!parsed) {
+      errors.push(`${tag}:invalid_feed`);
+      continue;
+    }
+    for (const [index, entry] of parsed.entries.entries()) {
+      const authorName = (entry.primary_author || entry.authors[0] || "").trim();
+      const handle = mediumHandleFromArticleUrl(entry.url);
+      const articleUrl = canonicalMediumArticleUrl(entry.url);
+      const seedKey = `medium:${handle || "unknown"}:${normalizeNameKey(authorName)}`;
+      if (!authorName || !handle) {
+        rejected.push({
+          seed_key: seedKey,
+          author_name: authorName || entry.title,
+          primary_domain: "medium.com",
+          reason: "missing_verified_medium_profile_or_byline",
+          discovery_channel: "medium_tag_rss",
+        });
+        continue;
+      }
+      const profileUrl = `https://medium.com/@${encodeURIComponent(handle)}`;
+      const rank = index + 1;
+      const candidate: ColdStartCandidate = {
+        seed_key: seedKey,
+        author_name: authorName,
+        primary_domain: "medium.com",
+        primary_category: "medium",
+        discovery_channel: "medium_tag_rss",
+        article_url: articleUrl,
+        profile_url: profileUrl,
+        feed_url: `https://medium.com/feed/@${encodeURIComponent(handle)}`,
+        handle,
+        original_rank: rank,
+        topic: tag,
+        observed_at: observedAt,
+        evidence: [
+          {
+            kind: "catalog_article",
+            url: articleUrl,
+            canonical_url: articleUrl,
+            title: entry.title,
+            source_name: `Medium ${tag} tag RSS`,
+            original_rank: rank,
+            topic: tag,
+            observed_at: entry.published_at || observedAt,
+            source_feed_url: feedUrl,
+          },
+          {
+            kind: "author_feed",
+            url: `https://medium.com/feed/@${encodeURIComponent(handle)}`,
+            title: authorName,
+          },
+        ],
+        input_priority: inputPriority,
+      };
+      inputPriority += 1;
+      const existing = byHandle.get(handle.toLowerCase());
+      if (!existing) {
+        byHandle.set(handle.toLowerCase(), candidate);
+      } else {
+        existing.evidence.push(...candidate.evidence);
+        if ((candidate.original_rank || 999) < (existing.original_rank || 999)) {
+          existing.original_rank = candidate.original_rank;
+          existing.topic = candidate.topic;
+          existing.article_url = candidate.article_url;
+        }
+      }
+    }
+  }
+  return { candidates: Array.from(byHandle.values()), rejected, errors };
+}
+
 async function writeManifest(bucket: R2Bucket, manifest: ColdStartManifest): Promise<void> {
   const body = JSON.stringify(manifest);
   const httpMetadata = { contentType: "application/json; charset=utf-8" };
@@ -625,6 +797,9 @@ export async function runColdStartAuthorSelection(
     substackMaxPagesPerCategory?: number;
     substackMinIntervalMs?: number;
     includeSubstack?: boolean;
+    includeMedium?: boolean;
+    mediumMaxTags?: number;
+    mediumMinIntervalMs?: number;
     fetchImpl?: FetchLike;
     nowIso?: string;
   } = {}
@@ -668,6 +843,22 @@ export async function runColdStartAuthorSelection(
     inputErrors.push(...substack.errors.map((error) => `substack:${error}`));
   } else {
     inputCounts.substack_leaderboard = 0;
+  }
+
+  if (options.includeMedium !== false) {
+    const medium = await fetchMediumTagCandidates({
+      tags: options.mediumMaxTags ? MEDIUM_COLD_START_TAGS.slice(0, options.mediumMaxTags) : MEDIUM_COLD_START_TAGS,
+      minIntervalMs: options.mediumMinIntervalMs,
+      fetchImpl: options.fetchImpl,
+      requestCounts,
+      nowIso,
+    });
+    inputCounts.medium_tag_rss = medium.candidates.length;
+    rawCandidates.push(...medium.candidates);
+    rejectedInputs.push(...medium.rejected);
+    inputErrors.push(...medium.errors.map((error) => `medium:${error}`));
+  } else {
+    inputCounts.medium_tag_rss = 0;
   }
 
   const maxSelections = Math.max(1, Math.min(AUTHOR_COLD_START_TARGET, options.maxSelections ?? AUTHOR_COLD_START_TARGET));
@@ -814,7 +1005,7 @@ export async function runColdStartAuthorSelection(
     quota_targets: { ...AUTHOR_COLD_START_QUOTAS },
     max_selections: maxSelections,
     candidate_count: rawCandidates.length,
-    selected_count: selection.selected.length,
+    selected_count: effectiveSelections,
     queued_count: queuedCount,
     admitted_existing_count: admittedExisting,
     already_registered_incomplete_count: alreadyIncomplete,
@@ -824,7 +1015,7 @@ export async function runColdStartAuthorSelection(
     deduplicated_candidate_count: selection.rejected.concat(rejectedInputs).filter((entry) => entry.reason === "duplicate_seed_identity").length,
     cross_platform_candidate_count: crossPlatformCandidateCount,
     category_counts: categoryCounts,
-    quota_counts: selection.quota_counts,
+    quota_counts: categoryCounts,
     quota_gaps: quotaGaps,
     redistributed_count: selection.redistributed_count,
     input_counts: inputCounts,
@@ -862,6 +1053,8 @@ export async function handleAuthorColdStartRun(
     substackMaxCategories: numeric(body.substack_max_categories ?? url.searchParams.get("substack_max_categories")),
     substackMaxPagesPerCategory: numeric(body.substack_max_pages ?? url.searchParams.get("substack_max_pages")),
     includeSubstack: body.include_substack !== false && url.searchParams.get("include_substack") !== "false",
+    includeMedium: body.include_medium !== false && url.searchParams.get("include_medium") !== "false",
+    mediumMaxTags: numeric(body.medium_max_tags ?? url.searchParams.get("medium_max_tags")),
   });
   return Response.json(manifest, {
     status: 200,

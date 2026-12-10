@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
+  fetchMediumTagCandidates,
   fetchSubstackLeaderboardCandidates,
   runColdStartAuthorSelection,
   selectColdStartCandidates,
@@ -268,6 +269,7 @@ describe("author cold-start selection", () => {
         substackMaxCategories: 1,
         substackMaxPagesPerCategory: 1,
         substackMinIntervalMs: 0,
+        includeMedium: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }
@@ -293,6 +295,54 @@ describe("author cold-start selection", () => {
     assert.equal(persisted.estimated_paid_cost_usd, 0);
   });
 
+
+  it("extracts auditable Medium authors only when the article exposes a verified Medium handle", async () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Medium Technology</title>
+      <item><title>Real Essay</title><link>https://medium.com/@janewriter/real-essay-abcdef123456?source=rss------technology-5</link><dc:creator><![CDATA[Jane Writer]]></dc:creator><pubDate>Thu, 10 Dec 2026 00:00:00 GMT</pubDate></item>
+      <item><title>Publication Essay</title><link>https://medium.com/publication/publication-essay-abcdef123457</link><dc:creator><![CDATA[No Handle]]></dc:creator><pubDate>Thu, 10 Dec 2026 00:00:00 GMT</pubDate></item>
+    </channel></rss>`;
+    const result = await fetchMediumTagCandidates({
+      tags: ["technology"],
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async () => new Response(rss, { status: 200, headers: { "Content-Type": "application/rss+xml" } }),
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    const candidate = result.candidates[0];
+    assert.equal(candidate.author_name, "Jane Writer");
+    assert.equal(candidate.handle, "janewriter");
+    assert.equal(candidate.profile_url, "https://medium.com/@janewriter");
+    assert.equal(candidate.feed_url, "https://medium.com/feed/@janewriter");
+    assert.equal(candidate.article_url, "https://medium.com/@janewriter/real-essay-abcdef123456");
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0]?.reason, "missing_verified_medium_profile_or_byline");
+  });
+
+  it("admits catalog X long-form accounts as X-category seeds without treating ordinary handles as natural names", () => {
+    const result = selectColdStartCandidates([
+      {
+        seed_key: "catalog:x.com:writerhandle",
+        author_name: "@writerhandle",
+        primary_domain: "x.com",
+        primary_category: "x_articles",
+        discovery_channel: "existing_catalog_byline",
+        article_url: "https://x.com/writerhandle/status/123",
+        profile_url: "https://x.com/writerhandle",
+        handle: "writerhandle",
+        evidence: [{
+          kind: "catalog_article",
+          url: "https://x.com/writerhandle/status/123",
+          canonical_url: "https://x.com/writerhandle/status/123",
+          content_kind: "x_article",
+        }],
+        input_priority: 1,
+      },
+    ], { traditional_media: 0, substack: 0, medium: 0, independent_blog: 0, x_articles: 1 }, 1);
+    assert.equal(result.selected.length, 1);
+    assert.equal(result.selected[0]?.handle, "writerhandle");
+  });
+
   it("does not spend multiple cold-start slots on publications that resolve to the same registered author", async () => {
     const bucket = createMemoryR2();
     const queue = createMemoryQueue();
@@ -316,6 +366,7 @@ describe("author cold-start selection", () => {
         substackMaxCategories: 1,
         substackMaxPagesPerCategory: 1,
         substackMinIntervalMs: 0,
+        includeMedium: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }
@@ -341,6 +392,7 @@ describe("author cold-start selection", () => {
         substackMaxCategories: 1,
         substackMaxPagesPerCategory: 1,
         substackMinIntervalMs: 0,
+        includeMedium: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }

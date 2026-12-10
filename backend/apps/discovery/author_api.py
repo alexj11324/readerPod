@@ -154,6 +154,7 @@ class AuthorColdStartEvidenceSchema(Schema):
     title: str
     source_feed_url: str | None = None
     source_category: str | None = None
+    content_kind: str | None = None
     source_name: str | None = None
     published_at: datetime | None = None
     curation_at: datetime | None = None
@@ -375,6 +376,7 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
             "canonical_url",
             "title",
             "authors",
+            "content_kind",
             "source_name",
             "source_domain",
             "published_at",
@@ -436,6 +438,7 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
                         "title": str(row["title"] or ""),
                         "source_feed_url": row["source__feed_url"],
                         "source_category": category or None,
+                        "content_kind": row["content_kind"],
                         "source_name": row["source_name"] or row["source__name"],
                         "published_at": row["published_at"],
                         "curation_at": None,
