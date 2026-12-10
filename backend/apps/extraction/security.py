@@ -24,8 +24,6 @@ TRACKING_PARAMS = {
     "mc_cid",
     "mc_eid",
     "ref",
-    "src",
-    "source",
     "ref_src",
     "s",
     "si",
