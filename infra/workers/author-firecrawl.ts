@@ -4228,13 +4228,9 @@ export async function verifyCrossWebCandidatesWithJev(
         unevaluated.push(c);
         continue;
       }
-      if (
-        options?.unattributedFallback === "reject" &&
-        !hasExplicitAuthorAttribution(c, context.authorName)
-      ) {
-        rejected += 1;
-        continue;
-      }
+      // `unattributedFallback: "reject"` is not permission to invent a negative verdict when
+      // Jev is unavailable. Only deterministic conflicts above may reject without the model;
+      // missing/blocked evidence remains unevaluated so a later configured Jev pass can decide.
       if (options?.unattributedFallback !== "keep" && !hasExplicitAuthorAttribution(c, context.authorName)) {
         unevaluated.push(c);
         continue;

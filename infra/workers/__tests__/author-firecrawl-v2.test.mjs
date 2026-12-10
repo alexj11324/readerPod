@@ -1025,6 +1025,35 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     }
   });
 
+  it("keeps blocked ambiguous evidence unevaluated when Jev is absent even in reject-fallback mode", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("Forbidden", { status: 403 });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Ambiguous capitalism essay",
+            url: "https://publisher.example/ambiguous-capitalism-essay",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.co" },
+        { unattributedFallback: "reject", fetchPageEvidence: true }
+      );
+      assert.equal(result.accepted.length, 0);
+      assert.equal(result.rejectedCount, 0, "Jev absence plus blocked evidence must not become a negative verdict");
+      assert.equal(result.unevaluated.length, 1);
+      assert.equal(result.unevaluated[0]?.page_evidence_fetch_failed, true);
+      assert.equal(result.incomplete, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("caps /v2/search strictly at <= 10 total results (2 credits max) and splits per-source limit across v2 sources", async () => {
     const originalFetch = globalThis.fetch;
     const bodies = [];
