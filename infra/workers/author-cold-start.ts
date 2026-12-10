@@ -1632,6 +1632,17 @@ function canonicalMediumArticleUrl(rawUrl: string): string {
 }
 
 
+
+function parseRetryAfterMs(headerValue: string | null): number {
+  const raw = (headerValue || "").trim();
+  if (!raw) return 0;
+  const seconds = Number.parseFloat(raw);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) return Math.max(0, dateMs - Date.now());
+  return 0;
+}
+
 async function fetchMediumRssText(
   feedUrl: string,
   fetchImpl: FetchLike,
@@ -1663,12 +1674,14 @@ async function fetchMediumRssText(
       return resp.text();
     }
     lastError = new Error(`medium_http_${resp.status}`);
+    if (resp.status === 429 || resp.status >= 500) {
+      const retryAfterMs = parseRetryAfterMs(resp.headers.get("retry-after"));
+      const minimumRetryMs = throttleState.baseIntervalMs ? Math.max(250, throttleState.baseIntervalMs * 2) : 1000;
+      const exponentialRetryMs = Math.min(5000, Math.max(throttleState.minIntervalMs * 2, minimumRetryMs));
+      throttleState.minIntervalMs = Math.max(exponentialRetryMs, retryAfterMs);
+      throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
+    }
     if ((resp.status !== 429 && resp.status < 500) || attempt === 1) break;
-    const retryAfterSeconds = Number.parseFloat(resp.headers.get("retry-after") || "");
-    const retryAfterMs = Number.isFinite(retryAfterSeconds) ? retryAfterSeconds * 1000 : 0;
-    const minimumRetryMs = throttleState.baseIntervalMs ? Math.max(250, throttleState.baseIntervalMs * 2) : 1000;
-    throttleState.minIntervalMs = Math.min(5000, Math.max(throttleState.minIntervalMs * 2, retryAfterMs, minimumRetryMs));
-    throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
   }
   throw lastError || new Error("medium_fetch_failed");
 }
