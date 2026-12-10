@@ -6114,14 +6114,17 @@ export async function handleAuthorEnrichQueue(
         authorName: msg.authorName,
         handle: msg.handle,
       });
-      if (
-        existing.hit &&
-        existing.isFresh &&
-        existing.record &&
-        existing.record.avatar_r2_key &&
-        existing.record.articles.length >= MIN_SUFFICIENT_ARTICLES
-      ) {
-        return;
+      if (existing.hit && existing.isFresh && existing.record) {
+        if (msg.trigger === "incomplete_revalidate") {
+          if (!shouldRevalidateIncompleteAuthorRecord(existing.record)) {
+            return;
+          }
+        } else if (
+          existing.record.avatar_r2_key &&
+          existing.record.articles.length >= MIN_SUFFICIENT_ARTICLES
+        ) {
+          return;
+        }
       }
     }
 

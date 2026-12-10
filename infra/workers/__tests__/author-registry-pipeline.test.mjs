@@ -33,7 +33,7 @@ import {
   mirrorAuthorAvatarToR2,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import { handleAuthorResolve } from "../authors.ts";
+import { handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
 import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
 import { handleWebExtract } from "../extract.ts";
 import worker from "../index.ts";
@@ -1250,6 +1250,105 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(queue.sent.length, 1);
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].authorId, authorId);
+  });
+
+  it("queue consumer does not mistake abundant cross-platform posts for a complete primary bibliography", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "aeon.example",
+      authorName: "Sparse Essayist",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    const xPosts = Array.from({ length: 20 }, (_, index) => ({
+      title: `Status update ${index + 1}`,
+      url: `https://x.com/sparseessayist/status/${200 + index}`,
+      published_at: nowIso,
+      source_domain: "x.com",
+      content_kind: "x_article",
+    }));
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "aeon.example",
+        display_name: "Sparse Essayist",
+        normalized_name: "sparse essayist",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.aeon.example/portrait.jpg",
+        avatar_r2_key: `authors/avatars/${"b".repeat(64)}.jpg`,
+        avatar_source: "rsshub_feed",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://aeon.example/users/sparse-essayist",
+        rsshub_route: null,
+        bio: null,
+        same_as: ["https://x.com/sparseessayist"],
+        articles: [
+          {
+            title: "The whole of capitalism",
+            url: "https://aeon.example/essays/the-whole-of-capitalism",
+            published_at: nowIso,
+            source_domain: "aeon.example",
+            content_kind: "article",
+          },
+          ...xPosts,
+        ],
+        article_count: 21,
+        source: "rsshub_feed",
+        enrichment_layer: "rsshub",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let upstreamFetchCount = 0;
+    let acked = 0;
+    try {
+      globalThis.fetch = async () => {
+        upstreamFetchCount += 1;
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-incomplete-cross-platform",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId,
+              domain: "aeon.example",
+              authorName: "Sparse Essayist",
+              trigger: "incomplete_revalidate",
+              idempotencyKey: "test-incomplete",
+              enqueuedAt: nowIso,
+            },
+            ack() {
+              acked += 1;
+            },
+            retry() {
+              assert.fail("404-only upstream should fail closed without throwing");
+            },
+          },
+        ],
+        { CONTENT_BUCKET: bucket },
+        createWaitUntilCtx()
+      );
+      assert.equal(result.succeeded, 1);
+      assert.equal(acked, 1);
+      assert.ok(
+        upstreamFetchCount > 0,
+        "21 x.com posts must not satisfy the primary aeon.example bibliography completeness check"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("mirrors valid raster portraits to R2 (magic bytes + <=2MB), rejects spoofed/oversized payloads, and serves GET/HEAD /v1/authors/avatar/:key with immutable headers", async () => {
