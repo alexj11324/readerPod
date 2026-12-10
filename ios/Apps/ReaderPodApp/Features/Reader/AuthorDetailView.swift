@@ -1114,7 +1114,7 @@ public struct AuthorDetailView: View {
         let advancedCursor = (nextCursorValue != nil && nextCursorValue != cursor)
         let retryableContinuation = page.continuationIncomplete == true
         let effectiveHasMore = page.hasMore && (appendedCount > 0 || advancedCursor || retryableContinuation)
-        if retryableContinuation && appendedCount == 0 && !advancedCursor {
+        if retryableContinuation && appendedCount == 0 && page.articles.isEmpty {
             paginationRetryAt = Date().addingTimeInterval(TimeInterval(max(page.retryAfterSeconds ?? 60, 1)))
             schedulePaginationRetry()
         } else {
