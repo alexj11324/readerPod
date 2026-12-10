@@ -1469,6 +1469,49 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
     assert author_api_client.get("/authors/resolve?author_id=not-a-uuid").status_code == 400
 
 
+def test_author_identity_conflict_does_not_block_bibliography_sync(author_api_client):
+    owner_id = uuid.uuid4()
+    owner = AuthorProfile.objects.create(
+        id=owner_id,
+        display_name="Hannah Wohl",
+        normalized_name="hannah wohl",
+        primary_domain="news-hub.example",
+    )
+    upsert_author_identity(
+        author=owner,
+        domain="x.com",
+        profile_url="https://x.com/hannahwohl",
+        profile_slug="hannahwohl",
+        platform="x",
+    )
+
+    incoming_id = uuid.uuid4()
+    resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(incoming_id),
+            "display_name": "Hannah Wohl",
+            "domain": "other-outlet.example",
+            "same_as": ["https://x.com/hannahwohl"],
+            "articles": [
+                {
+                    "title": "Independent Essay",
+                    "url": "https://other-outlet.example/independent-essay",
+                }
+            ],
+        },
+    )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["author_id"] == str(incoming_id)
+    assert data["article_count"] == 1
+    assert data["identity_conflict"] is True
+    assert AuthorArticle.objects.filter(author_id=incoming_id, title="Independent Essay").exists()
+    assert AuthorIdentity.objects.get(domain="x.com", profile_slug="hannahwohl").author_id == owner_id
+
+
 def test_authors_api_enrich_endpoint_with_clerk_auth_and_idempotency(author_api_client, monkeypatch):
     # Requires auth
     unauth = author_api_client.post(

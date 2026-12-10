@@ -383,6 +383,11 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     )
     author = resolution.author
 
+    def record_identity_conflict() -> None:
+        if not author.identity_conflict:
+            author.identity_conflict = True
+            author.save(update_fields=["identity_conflict", "updated_at"])
+
     if norm_domain and (
         clean_profile_url or clean_profile_slug or clean_rsshub_route or clean_feed_url
     ):
@@ -397,11 +402,8 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 feed_url=clean_feed_url,
                 verified_at=payload.verified_at,
             )
-        except ValueError as exc:
-            return Status(
-                400,
-                ErrorResponseSchema(code="author_identity_conflict", message=str(exc)),
-            )
+        except ValueError:
+            record_identity_conflict()
 
     for identity_url in payload.same_as[:25]:
         clean_identity_url = (identity_url or "").strip()
@@ -417,11 +419,8 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 platform=identity_platform,
                 verified_at=payload.verified_at,
             )
-        except ValueError as exc:
-            return Status(
-                400,
-                ErrorResponseSchema(code="author_identity_conflict", message=str(exc)),
-            )
+        except ValueError:
+            record_identity_conflict()
 
     if payload.articles:
         upsert_author_articles(
