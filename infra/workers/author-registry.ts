@@ -360,16 +360,14 @@ function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
       }
       const first = title.charAt(0);
       const wikiLanguage = parsed.hostname.split(".")[0].toLowerCase();
-      const usesDotlessI = new Set(["az", "ba", "crh", "gag", "kk", "ky", "sah", "tr", "tt", "tk", "ug", "uz"]).has(wikiLanguage);
+      const usesDotlessI = new Set(["az", "ba", "crh", "gag", "kk", "ky", "sah", "tr", "tt", "tk", "ug"]).has(wikiLanguage);
       const foldedFirst = usesDotlessI && first === "I"
         ? "ı"
         : usesDotlessI && first === "İ"
           ? "i"
           : first.toLowerCase();
-      if (first && foldedFirst !== first) {
-        parsed.pathname = `/wiki/${foldedFirst}${title.slice(1)}`;
-        return parsed.toString().replace(/\/+$/, "");
-      }
+      const matchTitle = first && foldedFirst !== first ? `${foldedFirst}${title.slice(1)}` : title;
+      return `${parsed.origin}/wiki/${matchTitle}${parsed.search}`;
     }
     return canonical;
   } catch {

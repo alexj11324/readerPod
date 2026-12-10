@@ -3600,6 +3600,34 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     });
     assert.equal(trDottedUpper, trLowerI, "Turkish dotted İ is the uppercase alias of lowercase i");
 
+    const uzUpper = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Uzbek Writer",
+      isPersonalSite: false,
+      sameAs: ["https://uz.wikipedia.org/wiki/Inson"],
+    });
+    const uzLower = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Uzbek Writer",
+      isPersonalSite: false,
+      sameAs: ["https://uz.wikipedia.org/wiki/inson"],
+    });
+    assert.equal(uzUpper, uzLower, "Uzbek Latin I/i first-letter aliases must share one identity");
+
+    const escapedParen = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Jane_Smith_%28writer%29"],
+    });
+    const literalParen = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Jane_Smith_(writer)"],
+    });
+    assert.equal(escapedParen, literalParen, "escaped and literal punctuation must share one Wikipedia identity");
+
     const wikiAliasOrderA = await computeDeterministicAuthorId({
       domain: "publisher.example",
       authorName: "Jane Smith",
