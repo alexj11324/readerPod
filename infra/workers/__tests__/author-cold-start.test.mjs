@@ -199,6 +199,7 @@ describe("author cold-start admission report", () => {
     const admittedId = "11111111-1111-5111-8111-111111111111";
     const podcastOnlyId = "22222222-2222-5222-8222-222222222222";
     const missingId = "33333333-3333-5333-8333-333333333333";
+    const conflictedId = "44444444-4444-5444-8444-444444444444";
     await saveColdStartRegistryRecord(bucket, {
       author_id: admittedId,
       display_name: "Admitted Writer",
@@ -238,13 +239,32 @@ describe("author cold-start admission report", () => {
       }],
       article_count: 1,
     });
+    await saveColdStartRegistryRecord(bucket, {
+      author_id: conflictedId,
+      display_name: "Conflicted Writer",
+      normalized_name: "conflicted writer",
+      identity_conflict: true,
+      articles: [{
+        title: "A real essay with unresolved identity conflict",
+        url: "https://conflicted.example/p/a-real-essay",
+        published_at: "2026-12-01T00:00:00.000Z",
+        summary: "A real essay",
+        cover_image_url: null,
+        reading_time_minutes: null,
+        source_domain: "conflicted.example",
+        source_name: "Conflicted",
+        content_kind: "article",
+        audio_url: null,
+      }],
+      article_count: 1,
+    });
     const manifest = {
       schema_version: 1,
       run_id: "run-test",
       generated_at: "2026-12-10T00:00:00.000Z",
       target_total: 1000,
       quota_targets: { traditional_media: 350, substack: 250, medium: 200, independent_blog: 150, x_articles: 50 },
-      selected_count: 3,
+      selected_count: 4,
       entries: [
         {
           seed_key: "admitted", author_name: "Admitted Writer", primary_domain: "one.substack.com", primary_category: "substack",
@@ -262,6 +282,11 @@ describe("author cold-start admission report", () => {
           state: "queued", canonical_author_id: missingId, missing_fields: [],
         },
         {
+          seed_key: "conflicted", author_name: "Conflicted Writer", primary_domain: "conflicted.example", primary_category: "independent_blog",
+          discovery_channel: "test", evidence: [], input_priority: 4,
+          state: "queued", canonical_author_id: conflictedId, missing_fields: [],
+        },
+        {
           seed_key: "rejected", author_name: "Rejected Writer", primary_domain: "rejected.example", primary_category: "uncategorized",
           discovery_channel: "test", evidence: [], input_priority: 4,
           state: "rejected", canonical_author_id: null, missing_fields: [],
@@ -276,12 +301,17 @@ describe("author cold-start admission report", () => {
     assert.equal(report.podcast_only_count, 1);
     assert.equal(report.missing_registry_record_count, 1);
     assert.equal(report.rejected_seed_count, 1);
+    assert.equal(report.incomplete_count, 2);
     assert.equal(report.admitted_category_counts.substack, 1);
     assert.equal(report.admitted_quota_gaps.medium, 200);
     const admittedRow = report.rows.find((row) => row.seed_key === "admitted");
     assert.equal(admittedRow.admission_state, "admitted");
     assert.equal(admittedRow.editorial_work_count, 1);
     assert.equal(admittedRow.verified_sources[0].feed_url, "https://one.substack.com/feed");
+    const conflictedRow = report.rows.find((row) => row.seed_key === "conflicted");
+    assert.equal(conflictedRow.admission_state, "incomplete");
+    assert.equal(conflictedRow.identity_verification_state, "identity_conflict");
+    assert.equal(conflictedRow.editorial_work_count, 1);
 
     const response = await handleAuthorColdStartRun(
       new Request("https://api.readerpod.internal/v1/authors/cold-start/run?run_id=run-test&admission=1"),

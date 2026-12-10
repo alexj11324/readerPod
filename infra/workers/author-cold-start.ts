@@ -3527,9 +3527,11 @@ export async function buildColdStartAdmissionReport(
     }
     const admissionState: ColdStartAdmissionRow["admission_state"] = !record
       ? "missing_registry_record"
-      : editorialWorkCount > 0
-        ? "admitted"
-        : "incomplete";
+      : record.identity_conflict
+        ? "incomplete"
+        : editorialWorkCount > 0
+          ? "admitted"
+          : "incomplete";
     return {
       seed_key: entry.seed_key,
       author_name: entry.author_name,
