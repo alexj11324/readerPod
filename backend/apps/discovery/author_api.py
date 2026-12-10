@@ -17,7 +17,7 @@ from apps.accounts.auth import ClerkBearerAuth, _extract_header, _get_worker_sha
 from apps.accounts.models import UserProfile
 from apps.discovery.api import optional_clerk_auth
 from apps.discovery.author_enrichment import enrich_author
-from apps.discovery.models import AuthorProfile, CatalogItem
+from apps.discovery.models import ArticleDiscoveryEvidence, AuthorProfile, CatalogItem
 from apps.discovery.registry import (
     DEFAULT_AUTHOR_PAGE_SIZE,
     MAX_AUTHOR_PAGE_SIZE,
@@ -385,6 +385,7 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
             "source__name",
         )
     )
+    article_candidate_keys: dict[str, set[tuple[str, str]]] = {}
     for row in rows.iterator():
         host = _canonical_url_host(str(row["canonical_url"] or "")) or str(row["source_domain"] or "")
         if not host:
@@ -418,7 +419,9 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
                 candidate["categories"].add(category)
             if row["source__feed_url"]:
                 candidate["source_feed_urls"].add(str(row["source__feed_url"]))
-            candidate["article_urls"].add(str(row["canonical_url"]))
+            canonical_url_key = str(row["canonical_url"])
+            candidate["article_urls"].add(canonical_url_key)
+            article_candidate_keys.setdefault(canonical_url_key, set()).add(key)
             observed_at = row["published_at"] or row["discovered_at"] or row["created_at"]
             if observed_at and (
                 candidate["latest_published_at"] is None or observed_at > candidate["latest_published_at"]
@@ -439,6 +442,31 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
                         "discovered_at": row["discovered_at"],
                     }
                 )
+
+    evidence_rows = (
+        ArticleDiscoveryEvidence.objects.select_related("catalog_item", "source")
+        .order_by("-captured_at")
+        .values(
+            "catalog_item__canonical_url",
+            "source__feed_url",
+            "source__source_category",
+        )
+        .iterator()
+    )
+    for evidence_row in evidence_rows:
+        keys = article_candidate_keys.get(str(evidence_row["catalog_item__canonical_url"] or ""))
+        if not keys:
+            continue
+        feed_url = str(evidence_row["source__feed_url"] or "")
+        category = str(evidence_row["source__source_category"] or "")
+        for key in keys:
+            candidate = grouped.get(key)
+            if not candidate:
+                continue
+            if feed_url:
+                candidate["source_feed_urls"].add(feed_url)
+            if category:
+                candidate["categories"].add(category)
 
     candidates: list[dict[str, Any]] = []
     category_counts: dict[str, int] = {}

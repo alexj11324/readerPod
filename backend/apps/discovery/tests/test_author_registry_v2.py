@@ -1743,6 +1743,13 @@ def test_author_cold_start_catalog_candidates_worker_only_and_auditable(author_a
         feed_url="https://medium.com/feed/tag/technology",
         site_domain="medium.com",
     )
+    traditional = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.CURATED_LIST,
+        source_category=DiscoverySource.SourceCategory.TRADITIONAL_MEDIA,
+        name="Traditional Review",
+        feed_url="https://traditional.example/feed.xml",
+        site_domain="traditional.example",
+    )
 
     def add_item(url, title, author_names, source, content_kind=CatalogItem.ContentKind.ARTICLE):
         canonical_url, url_hash = canonicalize_url(url)
@@ -1771,11 +1778,18 @@ def test_author_cold_start_catalog_candidates_worker_only_and_auditable(author_a
             content_kind=content_kind,
         )
 
-    add_item(
+    essay_one = add_item(
         "https://essays.example/posts/one",
         "Essay One",
         ["Ada Writer"],
         longreads,
+    )
+    ArticleDiscoveryEvidence.objects.create(
+        catalog_item=essay_one,
+        source=traditional,
+        daily_run_date="2026-12-10",
+        source_rank=1,
+        evidence_url="https://traditional.example/reviews/essay-one",
     )
     add_item(
         "https://essays.example/posts/two",
@@ -1812,8 +1826,8 @@ def test_author_cold_start_catalog_candidates_worker_only_and_auditable(author_a
     assert candidate["primary_domain"] == "essays.example"
     assert candidate["seed_key"] == "catalog:essays.example:ada-writer"
     assert candidate["distinct_article_count"] == 2
-    assert candidate["independent_source_count"] == 2
-    assert sorted(candidate["categories"]) == ["independent_blog", "medium"]
+    assert candidate["independent_source_count"] == 3
+    assert sorted(candidate["categories"]) == ["independent_blog", "medium", "traditional_media"]
     assert len(candidate["evidence"]) == 2
     assert {row["title"] for row in candidate["evidence"]} == {"Essay One", "Essay Two"}
     assert all(row["canonical_url"].startswith("https://essays.example/") for row in candidate["evidence"])
@@ -1821,7 +1835,7 @@ def test_author_cold_start_catalog_candidates_worker_only_and_auditable(author_a
         "https://longreads.com/feed/",
         "https://medium.com/feed/tag/technology",
     }
-    assert body["category_counts"] == {"independent_blog": 1, "medium": 1}
+    assert body["category_counts"] == {"independent_blog": 1, "medium": 1, "traditional_media": 1}
 
 
 # ---------------------------------------------------------------------------
