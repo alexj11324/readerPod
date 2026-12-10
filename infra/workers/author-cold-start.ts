@@ -1943,10 +1943,6 @@ export async function fetchHackerBlogPostsCandidates(options: {
       }
       const discoveredFeedUrl = homepageHtml ? discoverFeedLinkFromHtml(homepageHtml, finalHomepageUrl) : null;
       const feedCandidates = Array.from(new Set([detailFeedUrl, discoveredFeedUrl].filter((url): url is string => Boolean(url))));
-      if (!feedCandidates.length) {
-        return { rejection: { ...entry, domain: canonicalDomain, reason: "hacker_blog_feed_undocumented" } };
-      }
-
       const rankedKey = normalizeNameKey(entry.authorName);
       const rankedTitleIsNatural = (
         looksLikePersonStyledTitle(entry.authorName) ||
@@ -1956,7 +1952,7 @@ export async function fetchHackerBlogPostsCandidates(options: {
       let verifiedName: string | null = null;
       let verifiedFeedUrl: string | null = null;
       let parsedVerifiedFeed: ReturnType<typeof parseCanonicalFeed> = null;
-      let lastFeedFailure = "hacker_blog_feed_author_unverified";
+      let lastFeedFailure = feedCandidates.length ? "hacker_blog_feed_author_unverified" : "hacker_blog_feed_undocumented";
       for (const candidateFeedUrl of feedCandidates) {
         if (options.requestCounts) options.requestCounts.hacker_blog_feeds = (options.requestCounts.hacker_blog_feeds || 0) + 1;
         try {
@@ -2005,10 +2001,24 @@ export async function fetchHackerBlogPostsCandidates(options: {
           lastFeedFailure = "hacker_blog_feed_fetch_failed";
         }
       }
-      if (!verifiedName || !verifiedFeedUrl || !parsedVerifiedFeed) {
+      const feedVerificationFailed = !verifiedName || !verifiedFeedUrl || !parsedVerifiedFeed;
+      if (feedVerificationFailed) {
+        // The ranking itself is a personal-blog recall channel. A correct natural-person label plus
+        // the documented homepage/article remains a valid bounded seed for runtime verification;
+        // it is not admitted yet and must not be marked as having a verified subscription feed.
+        // Publication/studio titles and pseudonyms do not get this fallback because they lack
+        // natural-person evidence.
+        const fallbackNaturalPerson = rankedTitleIsNatural && !looksLikePersonalPseudonym(entry.authorName, canonicalDomain);
+        if (!fallbackNaturalPerson) {
+          return { rejection: { ...entry, domain: canonicalDomain, reason: lastFeedFailure } };
+        }
+        verifiedName = entry.authorName;
+        verifiedFeedUrl = null;
+      }
+      if (!verifiedName) {
         return { rejection: { ...entry, domain: canonicalDomain, reason: lastFeedFailure } };
       }
-      const feedUrl = verifiedFeedUrl;
+      const feedUrl: string | null = verifiedFeedUrl;
 
       return { candidate: {
         seed_key: entry.seedKey,
@@ -2017,6 +2027,7 @@ export async function fetchHackerBlogPostsCandidates(options: {
         primary_category: "independent_blog" as const,
         discovery_channel: "hacker_blog_posts_personal_ranking",
         homepage_url: finalHomepageUrl,
+        article_url: postHostMatch?.[1] || null,
         feed_url: feedUrl,
         original_rank: entry.rank,
         observed_at: nowIso,
@@ -2029,13 +2040,13 @@ export async function fetchHackerBlogPostsCandidates(options: {
             original_rank: entry.rank,
             observed_at: nowIso,
           },
-          {
+          ...(feedUrl ? [{
             kind: "author_feed" as const,
             url: feedUrl,
             title: verifiedName,
             source_name: "Hacker Blog Posts documented site feed author verification",
             observed_at: nowIso,
-          },
+          }] : []),
           ...(homepageProvesRankedPerson ? [{
             kind: "author_profile" as const,
             url: finalHomepageUrl,
