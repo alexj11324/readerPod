@@ -347,6 +347,26 @@ describe("author cold-start selection", () => {
     assert.equal(result.selected[0]?.handle, "writerhandle");
   });
 
+  it("rejects brand-shaped publication accounts even when the name is syntactically capitalized", () => {
+    const candidate = (name) => ({
+      seed_key: `medium:medium.com:${name.toLowerCase().replaceAll(" ", "-")}`,
+      author_name: name,
+      primary_domain: "medium.com",
+      primary_category: "medium",
+      discovery_channel: "medium_tag_rss",
+      feed_url: "https://medium.com/feed/@example",
+      evidence: [{ kind: "author_feed", url: "https://medium.com/feed/@example" }],
+      input_priority: 1,
+    });
+    const result = selectColdStartCandidates(
+      [candidate("Khasm Labs"), candidate("Fathom News"), candidate("Nextora Studio"), candidate("Jane Writer")],
+      { traditional_media: 0, substack: 0, medium: 4, independent_blog: 0, x_articles: 0 },
+      4
+    );
+    assert.deepEqual(result.selected.map((entry) => entry.author_name), ["Jane Writer"]);
+    assert.equal(result.rejected.length, 3);
+  });
+
 
   it("uses the canonical by-id record instead of a stale cross-domain composite snapshot", async () => {
     const bucket = createMemoryR2();

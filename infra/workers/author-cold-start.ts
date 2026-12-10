@@ -164,6 +164,7 @@ export interface ColdStartManifestEntry extends ColdStartCandidate {
   idempotency_key?: string | null;
   rejection_reason?: string | null;
   identity_verification_state?: "verified_existing" | "incomplete_existing" | "queued_for_verification" | "rejected" | "queue_failed" | null;
+  missing_fields?: string[];
 }
 
 export interface ColdStartManifest {
@@ -181,7 +182,9 @@ export interface ColdStartManifest {
   queue_failed_count: number;
   rejected_count: number;
   deduplicated_registered_author_count: number;
+  deduplicated_seed_author_count: number;
   deduplicated_candidate_count: number;
+  verification_pending_count: number;
   cross_platform_candidate_count: number;
   category_counts: Record<string, number>;
   quota_counts: Record<string, number>;
@@ -238,6 +241,32 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "bbc news",
   ];
   if (orgMarkers.some((marker) => clean.includes(marker))) return true;
+  const organizationTokens = new Set([
+    "agency",
+    "capital",
+    "center",
+    "centre",
+    "collective",
+    "company",
+    "corp",
+    "corporation",
+    "daily",
+    "institute",
+    "lab",
+    "labs",
+    "media",
+    "news",
+    "press",
+    "repair",
+    "research",
+    "service",
+    "services",
+    "stories",
+    "studio",
+    "team",
+    "ventures",
+  ]);
+  if (clean.split(/\s+/).some((token) => organizationTokens.has(token))) return true;
   if (/\band\b|^&|\s&\s/.test(clean)) return true;
   return !looksLikeNaturalPersonName(name);
 }
@@ -274,7 +303,7 @@ function catalogPrimaryCategory(candidate: CatalogCandidate): ColdStartCategory 
   return "uncategorized";
 }
 
-function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPriority: number): ColdStartCandidate {
+export function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPriority: number): ColdStartCandidate {
   const evidence = (candidate.evidence || []).map((item) => ({
     kind: "catalog_article" as const,
     url: item.canonical_url,
@@ -800,6 +829,27 @@ async function writeManifest(bucket: R2Bucket, manifest: ColdStartManifest): Pro
   await bucket.put(`${AUTHOR_COLD_START_MANIFEST_PREFIX}latest.json`, body, { httpMetadata });
 }
 
+
+function coldStartMissingFields(entry: {
+  primary_category?: string;
+  article_url?: string | null;
+  profile_url?: string | null;
+  homepage_url?: string | null;
+  feed_url?: string | null;
+  canonical_author_id?: string | null;
+  identity_verification_state?: string | null;
+}): string[] {
+  const missing: string[] = [];
+  if (!entry.article_url && !entry.feed_url && !entry.profile_url && !entry.homepage_url) missing.push("work_source");
+  if (!entry.profile_url && !entry.homepage_url) missing.push("author_profile_or_homepage");
+  if (!entry.feed_url) missing.push("subscription_feed_or_route");
+  if (!entry.canonical_author_id) missing.push("canonical_author_id");
+  if (!entry.identity_verification_state || entry.identity_verification_state !== "verified_existing") {
+    missing.push("verified_identity");
+  }
+  return missing;
+}
+
 export async function runColdStartAuthorSelection(
   env: AuthorRegistryEnv,
   options: {
@@ -1012,6 +1062,15 @@ export async function runColdStartAuthorSelection(
     });
   }
 
+  for (const entry of entries) {
+    entry.missing_fields = coldStartMissingFields(entry);
+  }
+  const verificationPendingCount = entries.filter((entry) => entry.state === "queued").length;
+  const deduplicatedSeedAuthorIds = new Set(
+    entries
+      .filter((entry) => entry.state !== "rejected" && entry.canonical_author_id)
+      .map((entry) => entry.canonical_author_id)
+  );
   const crossPlatformCandidateCount = entries.filter(
     (entry) => entry.state !== "rejected" && isCrossPlatformColdStartCandidate(entry)
   ).length;
@@ -1027,7 +1086,7 @@ export async function runColdStartAuthorSelection(
     run_id: `${nowIso.slice(0, 10)}-${runHash.slice(0, 12)}`,
     generated_at: nowIso,
     target_total: AUTHOR_COLD_START_TARGET,
-    quota_targets: { ...AUTHOR_COLD_START_QUOTAS },
+    quota_targets: { ...selection.quota_targets },
     max_selections: maxSelections,
     candidate_count: rawCandidates.length,
     selected_count: effectiveSelections,
@@ -1037,7 +1096,9 @@ export async function runColdStartAuthorSelection(
     queue_failed_count: queueFailed,
     rejected_count: selection.rejected.length + rejectedInputs.length,
     deduplicated_registered_author_count: dedupedAuthorIds.size,
+    deduplicated_seed_author_count: deduplicatedSeedAuthorIds.size,
     deduplicated_candidate_count: selection.rejected.concat(rejectedInputs).filter((entry) => entry.reason === "duplicate_seed_identity").length,
+    verification_pending_count: verificationPendingCount,
     cross_platform_candidate_count: crossPlatformCandidateCount,
     category_counts: categoryCounts,
     quota_counts: categoryCounts,
