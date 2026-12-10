@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -562,6 +564,36 @@ SAMPLE_APPLE_PODCASTS = json.dumps(
 )
 
 
+def test_license_and_vector_contract_migration_is_state_only_expand_phase() -> None:
+    migration = importlib.import_module(
+        "apps.discovery.migrations.0008_remove_discover_source_license_gate"
+    ).Migration
+    operation = migration.operations[0]
+    assert len(operation.database_operations) == 3
+    assert all(type(op).__name__ == "AlterField" for op in operation.database_operations)
+    assert CatalogItem._meta.get_field("rights_basis").db_column == "license_basis"
+    assert (
+        DiscoverDailyRunLedger._meta.get_field("sources_skipped_inactive").db_column
+        == "sources_skipped_license"
+    )
+
+
+def test_legacy_embedding_and_google_ranking_runtime_paths_are_removed() -> None:
+    """Prevent future agents from reviving the retired dual-track ranking stack."""
+    assert importlib.util.find_spec("apps.discovery.embeddings") is None
+
+    from apps.discovery import reranker, service
+
+    assert not hasattr(reranker, "GoogleRankingAPIClient")
+    assert not hasattr(service, "_stage1_vector_recall")
+    catalog_field_names = {field.name for field in CatalogItem._meta.fields}
+    preference_field_names = {field.name for field in UserPreference._meta.fields}
+    assert "embedding" not in catalog_field_names
+    assert "embedding_model" not in catalog_field_names
+    assert "embedding_updated_at" not in catalog_field_names
+    assert "interest_embedding" not in preference_field_names
+
+
 SAMPLE_XWORKMIND_HTML = """<!doctype html><html><body>
 <li data-card="article"><a title="How to get dangerously good with AI agents" href="/en/rankings/articles/overseas/2128546860163879229">Title</a>
 <img src="https://pbs.twimg.com/media/HYodiixXkAAIgGf?format=jpg&amp;name=small"/>
@@ -578,7 +610,7 @@ def test_daily_supply_24h_idempotency_xworkmind_podcasts_etag_and_zero_ai() -> N
 
     xworkmind = DiscoverySource.objects.get(site_domain="xworkmind.com")
     assert xworkmind.is_active is True
-    assert xworkmind.is_collection_permitted is True
+    assert not hasattr(xworkmind, "license_status")
 
     kagi = by_slug["Kagi Small Web"]
     hn = by_slug["Hacker News"]
@@ -650,7 +682,7 @@ def test_daily_supply_24h_idempotency_xworkmind_podcasts_etag_and_zero_ai() -> N
         jev_client=jev_client,
     )
     assert ledger1.status == "completed"
-    assert ledger1.sources_skipped_license == 0
+    assert ledger1.sources_skipped_inactive == 0
     assert ledger1.sources_synced == 4
     assert ledger1.raw_candidates == 7  # 2 Kagi + 2 HN + 1 Podcast + 2 XWorkMind
     assert ledger1.items_created == 6  # HN 102 exact URL-deduped against 101
@@ -737,7 +769,7 @@ def test_sql_bounded_recall_snapshot_invalidation_and_zero_embedding_writes() ->
         for idx in range(18)
     ]
 
-    # Engagement event MUST NOT write interest_embedding (zero embedding dependency)
+    # Engagement events must not depend on any embedding state.
     recorded = record_engagement_event(
         user=user,
         catalog_item_id=items[0].id,
@@ -746,7 +778,7 @@ def test_sql_bounded_recall_snapshot_invalidation_and_zero_embedding_writes() ->
     )
     assert recorded is True
     pref.refresh_from_db()
-    assert pref.interest_embedding is None
+    assert not hasattr(pref, "interest_embedding")
 
     # Verify build_discover_feed executes bounded SQL queries with LIMIT (no full-table CatalogItem scan)
     with CaptureQueriesContext(connection) as ctx:
@@ -873,7 +905,6 @@ def test_seven_day_production_equivalent_zero_background_ai_gate() -> None:
         site_domain="public-essays.example.org",
         source_kind=DiscoverySource.SourceKind.RSS,
         source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
-        license_status=DiscoverySource.LicenseStatus.VERIFIED_PUBLIC_FEED,
         is_active=True,
         poll_interval_minutes=1440,
         daily_candidate_budget=20,

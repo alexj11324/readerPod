@@ -6,7 +6,7 @@
 
 ## Summary (2026-12-09 Discover V2 Revision)
 
-Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Editorial Layout** within the strict 4-entrypoint primary navigation (`Discover`, `Inbox`, `Queue`, `Search`). On the backend and edge, run a **once-per-24h free-first content supply pipeline** (RSS/Atom, Kagi Small Web, HN API, Lobsters, Techmeme, Longreads, AL Daily, flagship publishers, curated Substack/Medium, Apple Podcasts Top Episodes, and free FxTwitter for X Articles; XWorkMind disabled pending commercial license) retaining all qualified metadata (`420–700` raw daily candidate budget, `Top Picks` separated from `For You`), powered by **bounded SQL candidate recall** + **TypeSafe Jev** (`typesafe-sdk`, `jev-1.14.0`, `$5/mo` hard cap, SQL rule fallback) for classification, anti-slop triage, semantic dedup, related recommendations, and optional selective personalized reranking. **Zero background generative AI** (zero Discover translation, summary, TTS, STT, embedding, Google Ranking API, or paid search).
+Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Editorial Layout** within the strict 4-entrypoint primary navigation (`Discover`, `Inbox`, `Queue`, `Search`). On the backend and edge, run a **once-per-24h free-first content supply pipeline** (RSS/Atom, Kagi Small Web, HN API, Lobsters, Techmeme, Longreads, AL Daily, flagship publishers, curated Substack/Medium, Apple Podcasts Top Episodes, and free FxTwitter for X Articles; XWorkMind always enabled without license metadata/gates) retaining all qualified metadata (`420–700` raw daily candidate budget, `Top Picks` separated from `For You`), powered by **bounded SQL candidate recall** + **TypeSafe Jev** (`typesafe-sdk`, `jev-1.14.0`, `$5/mo` hard cap, SQL rule fallback) for classification, anti-slop triage, semantic dedup, related recommendations, and optional selective personalized reranking. **Zero background generative AI** (zero Discover translation, summary, TTS, STT, embedding, Google Ranking API, or paid search).
 
 ## Technical Context
 
@@ -24,11 +24,11 @@ Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Edit
 
 **Target Platform**: Native iOS & iPadOS (single shared Swift project); Cloudflare-first backend (zero AWS).
 
-**Performance Goals**: Measure real baselines (`SC-005`) for `GET /v1/discover/feed` p50/p95 latency (cold-start KV hit vs. personalized `pgvector` query), catalog freshness (median age), domain diversity (<= 25% per carousel), and 60/120fps carousel scrolling on real iPhone & iPad devices before locking hard production SLAs.
+**Performance Goals**: Measure real baselines (`SC-005`) for `GET /v1/discover/feed` p50/p95 latency (cold-start KV hit vs. personalized bounded SQL query), catalog freshness (median age), domain diversity (<= 25% per carousel), and 60/120fps carousel scrolling on real iPhone & iPad devices before locking hard production SLAs.
 
-**Constraints**: Strict 4-tab IA; zero fabricated ranks/reasons/scores; zero Zone B/C private leakage into Zone A; zero AWS services; no always-on polling daemons; graceful degradation when embedding provider or external APIs fail.
+**Constraints**: Strict 4-tab IA; zero fabricated ranks/reasons/scores; zero Zone B/C private leakage into Zone A; zero AWS services; no always-on polling daemons; graceful degradation when Jev or external APIs fail.
 
-**Scale/Scope**: P0 MVP supporting 0 -> 10,000 active users with catalog size of 5,000–50,000 active Zone A public articles, bounded embedding cost via Cloudflare AI Gateway caching and on-ingest-only embedding for quality-passing Zone A items.
+**Scale/Scope**: P0 MVP supporting 0 -> 10,000 active users with catalog size of 5,000–50,000 active Zone A public articles, bounded TypeSafe Jev cost via Cloudflare AI Gateway and once-per-version persisted decisions.
 
 ## Constitution Check
 
@@ -41,7 +41,7 @@ Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Edit
 | **III. Stable Locator, Cross-Lang & Transcript Integrity** | PASS | Discover cards reference canonical `article_id` and `detected_language`, ready for `003` translated titles/summaries and one-tap original reveal without altering locator semantics. |
 | **IV. Privacy, Copyright, Security & Tenant Isolation** | PASS | Strict Zone A public-only catalog (`visibility_zone = 'public'`, `access_state = 'public_full'`); Zone B user preferences/feedback isolated per `user_id`; zero paywalled/private leakage; SSRF guards reused from `001`. |
 | **V. Offline, Parsing Quality, A11y & Honest Metrics** | PASS | `GRDB.swift` offline Discover snapshot; dead-link + extraction completeness gating (`HTTP 200` != completeness); truthful reason labels with honest external/editorial fallback; Dynamic Type, VoiceOver, Dark/Light, Reduce Motion; baselines measured before SLAs. |
-| **VI. Decided Stack vs. Candidates (CF-First, Zero AWS)** | PASS | Uses Django + Django Ninja + Django Admin, PlanetScale Postgres (`pgvector`), Cloudflare Containers/Workers/R2/KV/Queues/Workflows/Cron/AI Gateway, Clerk, PostHog, GRDB.swift; zero AWS; Google Ranking API kept strictly out of P0. |
+| **VI. Decided Stack vs. Candidates (CF-First, Zero AWS)** | PASS | Uses Django + Django Ninja + Django Admin, PlanetScale Postgres (bounded SQL indexes), Cloudflare Containers/Workers/R2/KV/Queues/Workflows/Cron/AI Gateway, Clerk, PostHog, GRDB.swift; zero AWS; Google Ranking API kept strictly out of P0. |
 
 ## Project Structure
 
@@ -51,7 +51,7 @@ Deliver ReaderPod's P0 **Discover V2** experience using the **Section-based Edit
 specs/002-discover-and-cold-start/
 ├── spec.md                       # Feature specification
 ├── plan.md                       # This file (aligned with Constitution v1.1.0 & ADRs 0001-0005)
-├── data-model.md                 # PlanetScale Postgres (pgvector) + KV + GRDB.swift schema
+├── data-model.md                 # PlanetScale Postgres bounded SQL + KV + GRDB.swift schema
 ├── contracts/
 │   └── discover-api.yaml         # OpenAPI 3.1 REST contract (Django Ninja)
 └── tasks.md                      # Phased user-story-sliced tasks
@@ -76,12 +76,11 @@ ios/
 backend/
 └── apps/
     ├── discovery/
-    │   ├── models.py             # DiscoverySource, DiscoveryCatalogItem (pgvector), EditorialPick, ExternalTrendSignal, PlatformEngagementSignal, UserDiscoveryPreference, UserDiscoveryFeedback
+    │   ├── models.py             # DiscoverySource, DiscoveryCatalogItem, EditorialPick, ExternalTrendSignal, PlatformEngagementSignal, UserDiscoveryPreference, UserDiscoveryFeedback
     │   ├── admin.py              # Django Admin curation UI (sources, editorial picks, timeless classics, dead-link suppression)
     │   ├── ingestion.py          # Cold-start RSS + Hacker News API ingestion, dedup, quality & dead-link checks
-    │   ├── embeddings.py         # Cloudflare AI Gateway (/compat) embedding client with graceful fallback
     │   ├── trending.py           # Privacy-respecting unique-user engagement rollup, time decay & bot filtering
-    │   ├── ranking.py            # Section assembly, rule-based + pgvector recall, diversity/freshness rerank, honest reason labeling
+    │   ├── ranking.py            # Section assembly, rule-based + bounded SQL recall, diversity/freshness rerank, honest reason labeling
     │   ├── api.py                # Django Ninja router (/v1/discover/*)
     │   └── tests/                # Contract, cold-start, Zone A isolation, trending, feedback & reset tests
     └── ingestion/                # Reuses 001 canonicalizer, SSRF guard, and Fetcher/Parser pipeline
@@ -94,4 +93,4 @@ infra/
 
 ## Complexity Tracking
 
-No Constitution violations requiring exception justification. Personalization intentionally uses PlanetScale Postgres `pgvector` + deterministic rule-based reranking (diversity, freshness, topic/author affinity) rather than introducing a bespoke ML training pipeline or unverified third-party ranking vendor at P0.
+No Constitution violations requiring exception justification. Personalization intentionally uses PlanetScale Postgres bounded SQL + TypeSafe Jev + deterministic rule-based reranking (diversity, freshness, topic/author affinity) rather than introducing a bespoke ML training pipeline or unverified third-party ranking vendor at P0.

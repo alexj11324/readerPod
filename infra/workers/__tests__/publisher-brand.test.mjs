@@ -768,7 +768,6 @@ RGB: 226, 18, 33
             kind: "publisher",
             qualityWeight: 0.95,
             typicalReadMinutes: 12,
-            licenseStatus: "verified_public_feed",
             isActive: true,
           },
           {
@@ -780,7 +779,6 @@ RGB: 226, 18, 33
             kind: "publisher",
             qualityWeight: 0.95,
             typicalReadMinutes: 12,
-            licenseStatus: "verified_public_feed",
             isActive: true,
           },
           {
@@ -792,7 +790,6 @@ RGB: 226, 18, 33
             kind: "publisher",
             qualityWeight: 0.5,
             typicalReadMinutes: 2,
-            licenseStatus: "verified_public_feed",
             isActive: true,
           },
         ],
