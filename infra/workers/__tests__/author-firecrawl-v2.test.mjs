@@ -1333,6 +1333,51 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     }
   });
 
+  it("does not treat an already fetched targeted archive as an unattempted archive failure", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          if (body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [{ title: "Sven Beckert - The New York Times", url: "https://www.nytimes.com/by/sven-beckert" }],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          throw new Error("already fetched archive must not consume another scrape credit");
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+          fetchedPageUrls: ["https://www.nytimes.com/by/sven-beckert"],
+        },
+        { FIRECRAWL_API_KEY: "fc-already-fetched-archive-test" }
+      );
+
+      assert.equal(res.targetedBibliographySearchCompleted, true);
+      assert.deepEqual(res.targetedEditorialArchiveFailures, []);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not treat a failed targeted author-archive scrape as completed deep search", async () => {
     const originalFetch = globalThis.fetch;
     const searchQueries = [];

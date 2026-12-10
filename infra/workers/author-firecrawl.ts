@@ -4436,13 +4436,13 @@ export async function enrichAuthorViaFirecrawl(
   };
 
   const mergeScrapePage = (page: FirecrawlScrapeAuthorResult | null, requestedUrl?: string) => {
-    if (requestedUrl) markFetched(requestedUrl);
     if (!page) return;
-    if (page.url) markFetched(page.url);
     if (!page.ok) {
       if (page.error) errors.push(`scrape:${page.error}`);
       return;
     }
+    if (requestedUrl) markFetched(requestedUrl);
+    if (page.url) markFetched(page.url);
     const pageHost = extractDomainFromUrl(page.url);
     if (pageHost) scrapedProfileDomains.add(pageHost);
     if (!displayName && page.display_name) displayName = page.display_name;
@@ -4807,26 +4807,33 @@ export async function enrichAuthorViaFirecrawl(
     // Real Firecrawl `/v2/search` matrix evidence showed documented `inurl:` facets do not
     // reliably surface NYT/Atlantic-style archives and are dominated by bookstore metadata.
     // Human-shaped editorial genre facets perform better without hardcoding publisher domains.
-    // Run the two strongest facets first, then use the remaining facets only when they have not
-    // produced at least two distinct high-precision author archives.
+    // Cost governance: the two strongest complementary facets are the default 4-credit targeted
+    // pass. Extra facets are true fallbacks only when those searches transport-fail or surface
+    // no high-precision archive/direct editorial hit at all; they are not a fixed 10-credit path.
+    const targetedRuns: Array<Awaited<ReturnType<typeof runTargetedBibliographicSearch>>> = [];
     if (needsTargetedBibliography()) {
-      await runTargetedBibliographicSearch(`"${cleanAuthor}" op-ed`, 5);
+      targetedRuns.push(await runTargetedBibliographicSearch(`"${cleanAuthor}" op-ed`, 5));
     }
     if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2) {
-      await runTargetedBibliographicSearch(`"${cleanAuthor}" guest columnist`, 5);
+      targetedRuns.push(await runTargetedBibliographicSearch(`"${cleanAuthor}" guest columnist`, 5));
     }
-    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2) {
+    const defaultFacetsUseful = targetedRuns.some(
+      (run) => run.archiveHitCount > 0 || run.directEditorialHitCount > 0
+    );
+    const defaultFacetsTransportFailed = targetedRuns.length > 0 && targetedRuns.every((run) => run.ok !== true);
+    const shouldRunFallbackFacets = defaultFacetsTransportFailed || !defaultFacetsUseful;
+    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2 && shouldRunFallbackFacets) {
       await runTargetedBibliographicSearch(`"${cleanAuthor}" guest essay`, 5);
     }
-    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2) {
+    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2 && shouldRunFallbackFacets) {
       await runTargetedBibliographicSearch(`"${cleanAuthor}" longform`, 5);
     }
-    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2) {
+    if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2 && shouldRunFallbackFacets) {
       await runTargetedBibliographicSearch(`"${cleanAuthor}" newspaper`, 5);
     }
 
     for (const archiveKey of targetedEditorialArchiveKeys) {
-      if (!attemptedEditorialArchiveKeys.has(archiveKey)) {
+      if (!attemptedEditorialArchiveKeys.has(archiveKey) && !fetchedLedger.has(archiveKey)) {
         targetedBibliographySearchCompleted = false;
         const rawArchiveUrl = discoveredProfileUrls.find((url) => canonicalizeFirecrawlUrl(url) === archiveKey);
         if (rawArchiveUrl) targetedEditorialArchiveFailureUrls.add(rawArchiveUrl);
