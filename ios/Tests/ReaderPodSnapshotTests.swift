@@ -869,3 +869,25 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertTrue(pgArtwork.isCircular, "Personal author portrait must remain circular.")
     }
 }
+
+final class DiscoverBylineSemanticsTests: XCTestCase {
+    func testUnknownBylineDoesNotBecomeMutableAuthor() {
+        let card = LiveDiscoverCard(
+            catalogItemID: "catalog-hn-1",
+            articleID: "article-hn-1",
+            canonicalURL: "https://www.bbc.com/news/articles/example",
+            title: "Recovered original article",
+            summary: "",
+            authors: [],
+            sourceName: "Hacker News",
+            sourceDomain: "bbc.com",
+            topics: ["tech"],
+            publishedAt: "2026-12-10T00:00:00Z"
+        )
+
+        let item = card.toDiscoverCardItem(index: 0)
+
+        XCTAssertTrue(item.authors.isEmpty, "unknown authorship must stay empty instead of using the discovery channel as a mutable author")
+        XCTAssertEqual(item.primaryAuthor, "Hacker News", "presentation may still use the source label as display fallback")
+    }
+}

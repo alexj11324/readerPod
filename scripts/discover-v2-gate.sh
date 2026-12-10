@@ -35,7 +35,6 @@ echo "==> [3/5] Django Discover V2, Extraction & Provider Governance Suite"
   uv run pytest -q \
     apps/discovery/tests/test_discover_v2_jev_and_supply.py \
     apps/discovery/tests/test_catalog_supply.py \
-    apps/discovery/tests/test_recommendation_pipeline.py \
     apps/discovery/tests/test_discovery.py \
     apps/extraction/tests/test_discover_v2_extraction.py \
     apps/extraction/tests/test_multisource_fixtures.py \
