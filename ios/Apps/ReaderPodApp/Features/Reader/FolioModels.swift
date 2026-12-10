@@ -334,6 +334,9 @@ public enum FolioLiveClient {
         }
 
         if Task.isCancelled { return .failure(.cancelled) }
+        if mode == "summary" {
+            return .failure(edgeError)
+        }
         guard UUID(uuidString: item.id) != nil else {
             return .failure(edgeError)
         }
