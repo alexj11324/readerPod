@@ -367,6 +367,7 @@ function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
     jev_content_format: item.jev_content_format || null,
     jev_standalone_prob: item.jev_standalone_prob ?? null,
     jev_timeliness_type: item.jev_timeliness_type || null,
+    jev_assessed_at: item.jev_assessed_at || null,
     jev_composite_score: item.jev_composite_score ?? null,
     jev_triage_action: item.jev_triage_action || null,
   };

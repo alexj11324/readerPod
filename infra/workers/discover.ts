@@ -193,6 +193,7 @@ export interface DiscoverCatalogArticle {
   jev_content_format?: JevContentFormat;
   jev_standalone_prob?: number | null;
   jev_timeliness_type?: "breaking_news" | "timely_discussion" | "evergreen_deep" | null;
+  jev_assessed_at?: string | null;
   jev_composite_score?: number | null;
   jev_triage_action?: JevTriageAction;
 }
@@ -3967,6 +3968,7 @@ export async function refreshDiscoverCatalog(
               jev_content_format: priorAssessed.jev_content_format,
               jev_standalone_prob: priorAssessed.jev_standalone_prob ?? null,
               jev_timeliness_type: priorAssessed.jev_timeliness_type ?? null,
+              jev_assessed_at: priorAssessed.jev_assessed_at ?? null,
               jev_composite_score: priorAssessed.jev_composite_score,
               jev_triage_action: priorAssessed.jev_triage_action,
             }
@@ -4077,6 +4079,7 @@ export async function refreshDiscoverCatalog(
           item.jev_content_format = decision.contentFormat;
           item.jev_standalone_prob = decision.standaloneProbability ?? null;
           item.jev_timeliness_type = decision.timelinessType ?? null;
+          item.jev_assessed_at = new Date().toISOString();
           item.jev_composite_score = decision.compositeScore ?? null;
           item.jev_triage_action = decision.triageAction;
           if (decision.primaryTopic) {

@@ -1748,6 +1748,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     );
   });
 
+
   it("Layer 1 deterministically drops Open Thread 463, Hidden Open Threads, AMAs, Classifieds, Housekeeping, and Link Stubs without false positives on real essays", () => {
     // 1. Placeholder RSS descriptions ("...", "Comments") must be recognized so <content:encoded> is used
     assert.equal(isPlaceholderRssDescription("..."), true);

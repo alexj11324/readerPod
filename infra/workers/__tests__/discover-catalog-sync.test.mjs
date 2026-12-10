@@ -87,6 +87,7 @@ const catalogItem = {
   jev_content_format: "standalone_essay_or_report",
   jev_standalone_prob: 0.94,
   jev_timeliness_type: "evergreen_deep",
+  jev_assessed_at: "2026-12-10T01:06:00.000Z",
   jev_composite_score: 0.86,
   jev_triage_action: "pass",
   content_kind: "article",
@@ -636,6 +637,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(calls[0].body.items[0].external_bookmarks, 321);
     assert.equal(calls[0].body.items[0].jev_intel_version, "article_intel_v2");
     assert.equal(calls[0].body.items[0].jev_timeliness_type, "evergreen_deep");
+    assert.equal(calls[0].body.items[0].jev_assessed_at, "2026-12-10T01:06:00.000Z");
     assert.equal(calls[0].body.items[0].jev_composite_score, 0.86);
     assert.equal(calls[0].body.items[0].jev_triage_action, "pass");
   });
