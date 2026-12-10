@@ -36,6 +36,7 @@ export type UrlResolutionProvider =
   | "html_rewriter"
   | "domain_adapter_apple_news"
   | "domain_adapter_techmeme"
+  | "domain_adapter_google_news"
   | "firecrawl_fallback"
   | "none";
 
@@ -111,7 +112,7 @@ export interface UrlResolverAdapter {
   /** Optional pre-fetch resolution (e.g. Techmeme RSS feed lookup). */
   resolveBeforeFetch?(url: URL, fetchFn: typeof fetch): Promise<AdapterMatch | null>;
   /** Deterministic extraction from HTTP 200 interstitial HTML (no script execution, no title guessing). */
-  extractFromHtml?(html: string, url: URL): Promise<AdapterMatch | null>;
+  extractFromHtml?(html: string, url: URL, fetchFn?: typeof fetch): Promise<AdapterMatch | null>;
 }
 
 interface CachedUrlResolution {
@@ -650,14 +651,91 @@ export const techmemeAdapter: UrlResolverAdapter = {
   },
 };
 
+
+export const googleNewsAdapter: UrlResolverAdapter = {
+  name: "google_news",
+  providerLabel: "domain_adapter_google_news",
+
+  matches(url: URL): boolean {
+    const host = url.hostname.toLowerCase();
+    return host === "news.google.com" && /^\/(?:rss\/)?(?:articles|read)\/[^/]+/i.test(url.pathname);
+  },
+
+  async extractFromHtml(html: string, url: URL, fetchFn: typeof fetch = globalThis.fetch): Promise<AdapterMatch | null> {
+    const dataMatch = /<c-wiz\b[^>]*\bdata-p=["']([^"']+)["']/i.exec(html);
+    if (!dataMatch) return { targetUrl: null, interstitialDetected: true, reason: "google_news_missing_decoding_params" };
+    let requestParts: unknown[];
+    try {
+      const encoded = decodeBasicHtmlEntities(dataMatch[1]).replace(/%\.@\./, '["garturlreq",');
+      const parsed = JSON.parse(encoded) as unknown;
+      if (!Array.isArray(parsed) || parsed.length < 8) {
+        return { targetUrl: null, interstitialDetected: true, reason: "google_news_invalid_decoding_params" };
+      }
+      requestParts = [...parsed.slice(0, -6), ...parsed.slice(-2)];
+    } catch {
+      return { targetUrl: null, interstitialDetected: true, reason: "google_news_invalid_decoding_params" };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    try {
+      const payload = JSON.stringify([[
+        ["Fbv4je", JSON.stringify(requestParts), "null", "generic"],
+      ]]);
+      const resp = await fetchFn("https://news.google.com/_/DotsSplashUi/data/batchexecute", {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": RESOLVER_DESKTOP_USER_AGENT,
+          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+          Accept: "*/*",
+        },
+        body: `f.req=${encodeURIComponent(payload)}`,
+      });
+      if (!resp.ok) {
+        return { targetUrl: null, interstitialDetected: true, reason: `google_news_decode_http_${resp.status}` };
+      }
+      const text = await resp.text();
+      const jsonStart = text.indexOf("[");
+      if (jsonStart < 0) {
+        return { targetUrl: null, interstitialDetected: true, reason: "google_news_decode_invalid_response" };
+      }
+      const rows = JSON.parse(text.slice(jsonStart)) as unknown;
+      const inner = Array.isArray(rows) ? rows[0]?.[2] : null;
+      if (typeof inner !== "string") {
+        return { targetUrl: null, interstitialDetected: true, reason: "google_news_decode_invalid_response" };
+      }
+      const decoded = JSON.parse(inner) as unknown;
+      const target = Array.isArray(decoded) && decoded[0] === "garturlres" && typeof decoded[1] === "string"
+        ? decoded[1]
+        : null;
+      if (!target) {
+        return { targetUrl: null, interstitialDetected: true, reason: "google_news_decode_missing_target" };
+      }
+      const validated = validateSafePublicHttpUrl(target, url.toString());
+      if (!validated.ok || validated.url.hostname.toLowerCase() === "news.google.com") {
+        return { targetUrl: null, interstitialDetected: true, reason: "google_news_decode_unsafe_target" };
+      }
+      return { targetUrl: validated.url.toString(), interstitialDetected: true };
+    } catch (err) {
+      return {
+        targetUrl: null,
+        interstitialDetected: true,
+        reason: err instanceof Error && err.name === "AbortError" ? "google_news_decode_timeout" : "google_news_decode_error",
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+};
+
 /**
  * Extensible registry of URL Resolver domain adapters.
- * Future adapters (Google News, URL shorteners, newsletter trackers) register here
- * once verified with real response fixtures.
  */
 export const URL_RESOLVER_ADAPTERS: readonly UrlResolverAdapter[] = [
   appleNewsAdapter,
   techmemeAdapter,
+  googleNewsAdapter,
 ];
 
 export function matchUrlResolverAdapter(url: URL): UrlResolverAdapter | null {
@@ -1124,7 +1202,7 @@ export async function resolveCanonicalUrl(
 
     // 3a. Domain adapter deterministic extraction (e.g. Apple News 200 interstitial)
     if (hopAdapter?.extractFromHtml) {
-      const match = await hopAdapter.extractFromHtml(html, currentUrl);
+      const match = await hopAdapter.extractFromHtml(html, currentUrl, fetchFn);
       if (match) {
         interstitialDetected = interstitialDetected || match.interstitialDetected;
         if (match.wrapperMeta) {
