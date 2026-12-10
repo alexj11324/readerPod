@@ -17,9 +17,14 @@
  */
 
 import "./dom-parser-shim";
-import Defuddle from "defuddle/full";
 import { parseHTML } from "linkedom/worker";
 import PostalMime, { type Attachment as PostalAttachment, type Email as PostalEmail } from "postal-mime";
+import {
+  convertLegacyBlocksToMarkdown,
+  htmlToCanonicalMarkdown,
+  parseMarkdownToCanonicalDocument,
+  type CanonicalMarkdownBlock,
+} from "./markdown-content";
 
 export const NEWSLETTER_PARSER_VERSION = "content_g_v1" as const;
 export const NEWSLETTER_CONTENT_FORMAT = "markdown_v1" as const;
@@ -36,6 +41,7 @@ export type NewsletterBlockType =
   | "image"
   | "code"
   | "table"
+  | "formula"
   | "divider";
 
 export type NewsletterRichSpanKind = "bold" | "italic" | "code" | "strike" | "link";
@@ -794,7 +800,16 @@ export function sanitizeNewsletterHtml(rawHtml: string): SanitizedNewsletterHtml
     // Layout table structural descendants (when parent layout table was unwrapped)
     if (tag === "thead" || tag === "tbody" || tag === "tfoot" || tag === "tr" || tag === "td" || tag === "th") {
       const inner = Array.from(el.childNodes).map(renderNode).join("");
-      return inner.trim() ? `<div>${inner}</div>` : "";
+      if (!inner.trim()) return "";
+      if (tag === "td" || tag === "th") {
+        const hasMedia = /<img\b/i.test(inner);
+        const hasBlockMarkup = /<(?:p|div|section|article|table|ul|ol|blockquote|h[1-6]|figure|pre)\b/i.test(inner);
+        const textOnly = cleanNewsletterText(el.textContent || "");
+        if (!hasMedia && !hasBlockMarkup && textOnly && isNoiseNewsletterParagraph(textOnly)) {
+          return "";
+        }
+      }
+      return `<div>${inner}</div>`;
     }
 
     const inner = Array.from(el.childNodes).map(renderNode).join("");
@@ -831,23 +846,39 @@ export function sanitizeNewsletterHtml(rawHtml: string): SanitizedNewsletterHtml
 }
 
 // ============================================================================
-// 4. Official Defuddle Markdown Conversion & Rich-Span Block Projection
+// 4. Canonical Markdown-First Conversion & Rich-Span Block Projection (ADR-0033)
 // ============================================================================
 
-type DefuddleWithMarkdownCtor = typeof Defuddle & {
-  createMarkdownContent?: (content: string, url: string) => string;
-};
+const ALLOWED_NEWSLETTER_BLOCK_TYPES = new Set<NewsletterBlockType>([
+  "heading",
+  "paragraph",
+  "blockquote",
+  "list_item",
+  "image",
+  "code",
+  "table",
+  "formula",
+  "divider",
+]);
 
-function convertSafeHtmlToMarkdown(safeHtml: string): string {
-  if (!safeHtml.trim()) return "";
-  const ctor = Defuddle as DefuddleWithMarkdownCtor;
-  if (typeof ctor.createMarkdownContent === "function") {
-    const md = ctor.createMarkdownContent(safeHtml, "https://newsletter.readerpod.invalid/");
-    if (md && !md.startsWith("Partial conversion completed with errors")) {
-      return md.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
-    }
-  }
-  return "";
+function mapCanonicalBlockToNewsletterRaw(block: CanonicalMarkdownBlock): RawBlockWithSpans {
+  const mappedType: NewsletterBlockType = ALLOWED_NEWSLETTER_BLOCK_TYPES.has(
+    block.block_type as NewsletterBlockType
+  )
+    ? (block.block_type as NewsletterBlockType)
+    : "paragraph";
+  return {
+    block_type: mappedType,
+    level: block.level,
+    plain_text: block.plain_text,
+    media_ref: block.media_ref,
+    rich_spans: block.rich_spans.map((s) => ({
+      start: s.start,
+      end: s.end,
+      kind: s.kind,
+      href: s.href,
+    })),
+  };
 }
 
 interface RawBlockWithSpans {
@@ -1357,9 +1388,42 @@ export async function normalizeNewsletterDocument(params: {
   malformedMime?: boolean;
   mimeFallbackReason?: string | null;
 }): Promise<NormalizedNewsletterDocument> {
+  const stripBoundaryDividerMarkdown = (md: string): string => {
+    const dividerLineRe = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
+    const lines = md.replace(/\r\n/g, "\n").split("\n");
+    let start = 0;
+    let end = lines.length;
+    while (start < end && (!lines[start].trim() || dividerLineRe.test(lines[start]))) start += 1;
+    while (end > start && (!lines[end - 1].trim() || dividerLineRe.test(lines[end - 1]))) end -= 1;
+    return lines.slice(start, end).join("\n").trim();
+  };
+
   const sanitized = sanitizeNewsletterHtml(params.html || "");
-  let rawBlocks = sanitized.safeHtml ? projectSafeHtmlToRawBlocks(sanitized.safeHtml) : [];
-  let markdownBody = sanitized.safeHtml ? convertSafeHtmlToMarkdown(sanitized.safeHtml) : "";
+  let rawBlocks: RawBlockWithSpans[] = [];
+  let markdownBody = "";
+  if (sanitized.safeHtml) {
+    // Unified ADR-0033 / Content G converter: single canonical HTML -> Markdown -> AST path
+    // so `markdown_body` and `blocks[]` achieve 100% locator & media round-trip parity.
+    const canonicalDoc = htmlToCanonicalMarkdown(
+      sanitized.safeHtml,
+      "https://newsletter.readerpod.invalid/",
+      { preserveLeadingH1: true }
+    );
+    markdownBody = stripBoundaryDividerMarkdown(canonicalDoc.markdown_body);
+    const trimmedDoc =
+      markdownBody !== canonicalDoc.markdown_body
+        ? parseMarkdownToCanonicalDocument(markdownBody, null, {
+            baseUrl: "https://newsletter.readerpod.invalid/",
+          })
+        : canonicalDoc;
+    rawBlocks = trimmedDoc.blocks.map(mapCanonicalBlockToNewsletterRaw);
+    if (rawBlocks.length === 0) {
+      rawBlocks = projectSafeHtmlToRawBlocks(sanitized.safeHtml);
+      if (rawBlocks.length > 0 && !markdownBody) {
+        markdownBody = convertLegacyBlocksToMarkdown(rawBlocks).markdown_body;
+      }
+    }
+  }
 
   let qualityStatus: NewsletterQualityStatus = "ready";
   let fallbackReason: string | null = params.mimeFallbackReason ?? null;
@@ -1368,8 +1432,12 @@ export async function normalizeNewsletterDocument(params: {
   if (!hasNonImageHtmlBlocks && (params.plain || "").trim()) {
     const plainFallback = parsePlainTextNewsletterFallback(params.plain);
     if (plainFallback.blocks.length > 0) {
+      const existingImageMd = rawBlocks
+        .filter((b) => b.block_type === "image" && b.media_ref)
+        .map((b) => `![${(b.plain_text || "").replace(/[\r\n]+/g, " ").trim()}](${b.media_ref})`)
+        .join("\n\n");
       rawBlocks = [...rawBlocks, ...plainFallback.blocks];
-      markdownBody = plainFallback.markdown;
+      markdownBody = [existingImageMd, plainFallback.markdown].filter(Boolean).join("\n\n").trim();
       qualityStatus = params.malformedMime ? "malformed_mime" : "degraded_plain_only";
       fallbackReason = fallbackReason || (params.html.trim() ? "html_yielded_no_readable_blocks" : "plain_only_email");
     }
