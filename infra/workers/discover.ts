@@ -4355,15 +4355,11 @@ async function loadCatalogSnapshot(
     if (age < CATALOG_TTL_MS && inMemoryCatalog.snapshot.items.length > 0) {
       return { snapshot: inMemoryCatalog.snapshot, cacheStatus: "HIT" };
     }
-    if (inMemoryCatalog.snapshot.items.length > 0) {
-      ctx?.waitUntil(refreshDiscoverCatalog(env, ctx).catch(() => {}));
-      return { snapshot: inMemoryCatalog.snapshot, cacheStatus: "STALE" };
-    }
   }
 
   // On user pull-to-refresh (`refresh=1`), bypass isolate memory and reload the latest R2 snapshot
-  // (~40ms) instead of blocking an interactive iOS pull-to-refresh on 31 upstream RSS scrapes (~15s).
-  // Full synchronous re-scrape is reserved for daily cron or explicit `?refresh=catalog` / `?force_sync=1`.
+  // (~40ms). Stale snapshots remain serve-only: interactive reads must never fan out into a full
+  // upstream catalog crawl or repeat Jev work outside the daily cron/authorized force-sync path.
   if (mode !== "force_sync" && env.CONTENT_BUCKET) {
     try {
       const obj = await env.CONTENT_BUCKET.get(CATALOG_R2_KEY);
@@ -4373,15 +4369,16 @@ async function loadCatalogSnapshot(
           const generatedMs = Date.parse(parsed.generated_at) || 0;
           inMemoryCatalog = { snapshot: parsed, loadedAt: generatedMs || now };
           const isFresh = now - generatedMs < CATALOG_TTL_MS;
-          if (!isFresh) {
-            ctx?.waitUntil(refreshDiscoverCatalog(env, ctx).catch(() => {}));
-          }
           return { snapshot: parsed, cacheStatus: isFresh ? "HIT" : "STALE" };
         }
       }
     } catch {
       // Fall through to live hydration
     }
+  }
+
+  if (mode !== "force_sync" && inMemoryCatalog && inMemoryCatalog.snapshot.items.length > 0) {
+    return { snapshot: inMemoryCatalog.snapshot, cacheStatus: "STALE" };
   }
 
   const fresh = await refreshDiscoverCatalog(env, ctx, CURATED_DISCOVER_SOURCES, {

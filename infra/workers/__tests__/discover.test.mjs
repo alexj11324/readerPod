@@ -786,6 +786,34 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   });
 
 
+
+  it("serves stale R2 snapshots without user-triggered upstream crawls", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const staleSnapshot = {
+      ...buildSyntheticSnapshot(),
+      generated_at: "2020-01-01T00:00:00.000Z",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(staleSnapshot));
+    const originalFetch = globalThis.fetch;
+    let upstreamCalls = 0;
+    globalThis.fetch = async () => {
+      upstreamCalls += 1;
+      return new Response("<rss />", { status: 200 });
+    };
+    try {
+      const response = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed"),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("X-Discover-Cache"), "STALE");
+      assert.equal(upstreamCalls, 0, "stale interactive reads must not trigger a background supply crawl");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("requires worker authorization for expensive Discover catalog force sync", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
