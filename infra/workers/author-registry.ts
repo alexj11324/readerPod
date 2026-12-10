@@ -1051,7 +1051,7 @@ function filterDeterministicIdentitySeedUrls(
   const cleanDomain = normalizeRegistryDomain(domain);
   const publisherDomains = new Set(!isPersonalSite && cleanDomain ? [cleanDomain] : []);
   return filterCanonicalSameAsUrls(sameAs, cleanDomain, isPersonalSite).filter((url) => {
-    if (isStrongPersonalIdentityUrl(url, publisherDomains)) return true;
+    if (isStrongPersonalIdentityUrl(url, publisherDomains, authorName)) return true;
     return isExactAuthorSlugIdentityUrl(url, authorName);
   });
 }
@@ -1277,15 +1277,24 @@ function strongIdentityConflict(
   return disjointNonEmptySets(a.wikidata, b.wikidata);
 }
 
-function isStrongPersonalIdentityUrl(url: string, publisherDomains: ReadonlySet<string> = new Set()): boolean {
+function isStrongPersonalIdentityUrl(
+  url: string,
+  publisherDomains: ReadonlySet<string> = new Set(),
+  authorName?: string | null
+): boolean {
   try {
     const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
     const path = parsed.pathname.replace(/\/+$/, "");
     const segments = path.split("/").filter(Boolean);
     if (xHandleFromCanonicalIdentityUrl(url) || wikidataIdFromCanonicalIdentityUrl(url)) return true;
     if ((host === "en.wikipedia.org" || host.endsWith(".wikipedia.org")) && path.startsWith("/wiki/")) return true;
-    if (!segments.length) return !publisherDomains.has(host);
+    if (!segments.length) {
+      if (publisherDomains.has(host)) return false;
+      const authorHostToken = accentInsensitiveAuthorKeyName(authorName || "").replace(/\s+/g, "");
+      const rootHostToken = (host.split(".")[0] || "").replace(/[^a-z0-9]/g, "");
+      return Boolean(authorHostToken && rootHostToken && rootHostToken === authorHostToken);
+    }
     if (segments[0].startsWith("@") && segments[0].length > 3) return true;
     return false;
   } catch {
@@ -1996,7 +2005,7 @@ export async function disambiguateAuthorIdentityWithJev(
   for (const canonB of sameAsB) {
     if (!sameAsA.has(canonB)) continue;
     hasOverlappingSameAs = true;
-    if (isStrongPersonalIdentityUrl(canonB, publisherDomains)) {
+    if (isStrongPersonalIdentityUrl(canonB, publisherDomains, candidateA.displayName)) {
       hasStrongOverlappingSameAs = true;
     }
   }
