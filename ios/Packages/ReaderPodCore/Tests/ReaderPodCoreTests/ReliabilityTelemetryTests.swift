@@ -467,4 +467,27 @@ struct ReliabilityTelemetryTests {
         #expect(sink.events[0].properties["blocked_downgrade"] == .bool(true))
         #expect(sink.events[0].properties["request_id"] == .string("req_sspai_120244"))
     }
+
+    @Test func asynchronousCaptureEventuallyEmitsWithoutSynchronousCallerDrain() async {
+        let sink = MockReliabilityTelemetrySink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            context: sampleContext,
+            configuration: ReliabilityTelemetryConfiguration(deliverSynchronously: false)
+        )
+
+        #expect(emitter.recordReaderOpen(
+            operationID: "op-async-1",
+            sourceType: .rss,
+            cacheHit: .memory,
+            networkState: .online
+        ) == true)
+
+        for _ in 0..<100 where sink.events.isEmpty {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(sink.events.map(\.event) == ["reader_open"])
+        #expect(sink.events.first?.properties["operation_id"] == .string("op-async-1"))
+    }
 }

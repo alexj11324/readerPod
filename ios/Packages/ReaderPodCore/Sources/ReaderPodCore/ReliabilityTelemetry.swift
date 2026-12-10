@@ -624,6 +624,9 @@ public final class ReliabilityTelemetryEmitter: Sendable {
     private static let maxDedupeKeys = 256
     private let sink: any ReliabilityTelemetrySink
     private let stateLock: OSAllocatedUnfairLock<EmitterState>
+    private let deliversSynchronously: Bool
+    private let asyncStateQueueKey = DispatchSpecificKey<UInt8>()
+    private let asyncStateQueue: DispatchQueue
 
     public init(
         sink: any ReliabilityTelemetrySink,
@@ -631,12 +634,28 @@ public final class ReliabilityTelemetryEmitter: Sendable {
         configuration: ReliabilityTelemetryConfiguration = ReliabilityTelemetryConfiguration()
     ) {
         self.sink = sink
+        self.deliversSynchronously = configuration.deliverSynchronously
+        self.asyncStateQueue = DispatchQueue(label: "app.readerpod.telemetry.emitter.state", qos: .utility)
+        self.asyncStateQueue.setSpecific(key: asyncStateQueueKey, value: 1)
         self.stateLock = OSAllocatedUnfairLock(
             initialState: EmitterState(config: configuration, context: context)
         )
     }
 
+    private var isOnAsyncStateQueue: Bool {
+        DispatchQueue.getSpecific(key: asyncStateQueueKey) != nil
+    }
+
+    private func enqueueAsyncStateMutation(_ mutation: @escaping @Sendable () -> Void) -> Bool {
+        guard !deliversSynchronously, !isOnAsyncStateQueue else { return false }
+        asyncStateQueue.async(execute: mutation)
+        return true
+    }
+
     public func setEnabled(_ enabled: Bool) {
+        if enqueueAsyncStateMutation({ [weak self] in self?.setEnabled(enabled) }) {
+            return
+        }
         stateLock.withLock { state in
             state.config.isEnabled = enabled
             if !enabled {
@@ -646,6 +665,9 @@ public final class ReliabilityTelemetryEmitter: Sendable {
     }
 
     public func updateContext(_ context: ReliabilityTelemetryContext) {
+        if enqueueAsyncStateMutation({ [weak self] in self?.updateContext(context) }) {
+            return
+        }
         stateLock.withLock { state in
             state.context = context
         }
@@ -653,6 +675,9 @@ public final class ReliabilityTelemetryEmitter: Sendable {
 
     /// Clears queued events and deduplication memory (e.g. on user sign-out or account deletion).
     public func reset() {
+        if enqueueAsyncStateMutation({ [weak self] in self?.reset() }) {
+            return
+        }
         stateLock.withLock { state in
             state.queue.removeAll(keepingCapacity: false)
             state.recentDedupeKeys.removeAll(keepingCapacity: false)
@@ -688,6 +713,9 @@ public final class ReliabilityTelemetryEmitter: Sendable {
 
     /// Generic privacy-sanitized capture entry point.
     /// Any forbidden key or unsafe string value (URL/email/token/stack trace) is stripped before dispatch.
+    /// In asynchronous production mode the event is admitted on a serial utility queue first;
+    /// the returned `true` means accepted for processing, while sampling/dedupe/rate-limit drops
+    /// are still applied deterministically inside that queue without blocking high-QoS callers.
     @discardableResult
     public func capture(
         _ event: ReliabilityTelemetryEventName,
@@ -697,6 +725,20 @@ public final class ReliabilityTelemetryEmitter: Sendable {
         sampleRateOverride: Double? = nil,
         now: ContinuousClock.Instant = ContinuousClock.now
     ) -> Bool {
+        if enqueueAsyncStateMutation({ [weak self] in
+            guard let self else { return }
+            _ = self.capture(
+                event,
+                operationID: operationID,
+                dedupeKeyOverride: dedupeKeyOverride,
+                properties: rawProperties,
+                sampleRateOverride: sampleRateOverride,
+                now: now
+            )
+        }) {
+            return true
+        }
+
         enum DispatchDecision {
             case dropped
             case deliverSync

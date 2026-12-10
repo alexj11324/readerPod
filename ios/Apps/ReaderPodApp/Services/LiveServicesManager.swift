@@ -60,9 +60,9 @@ public enum LiveServicesManager {
         event: String,
         properties: [String: ReliabilityPropertyValue]
     ) {
-        let allowed = postHogCaptureGate.withLock { $0.configured && $0.enabled }
-        guard allowed else { return }
         postHogDispatchQueue.async {
+            let allowed = postHogCaptureGate.withLock { $0.configured && $0.enabled }
+            guard allowed else { return }
             var bridged: [String: Any] = [:]
             bridged.reserveCapacity(properties.count)
             for (key, value) in properties {
@@ -157,7 +157,9 @@ public enum LiveServicesManager {
     public static func setTelemetryEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(!enabled, forKey: telemetryOptOutDefaultsKey)
         reliabilityTelemetry.setEnabled(enabled)
-        postHogCaptureGate.withLock { $0.enabled = enabled }
+        postHogDispatchQueue.async {
+            postHogCaptureGate.withLock { $0.enabled = enabled }
+        }
         guard isPostHogConfigured else { return }
         postHogDispatchQueue.async {
             if enabled {
@@ -212,7 +214,9 @@ public enum LiveServicesManager {
         let telemetryEnabled = isTelemetryEnabled
         reliabilityTelemetry.updateContext(buildTelemetryContext())
         reliabilityTelemetry.setEnabled(telemetryEnabled)
-        postHogCaptureGate.withLock { $0.enabled = telemetryEnabled }
+        postHogDispatchQueue.async {
+            postHogCaptureGate.withLock { $0.enabled = telemetryEnabled }
+        }
 
         if let clerkKey = Bundle.main.object(forInfoDictionaryKey: "CLERK_PUBLISHABLE_KEY") as? String,
            !clerkKey.isEmpty
@@ -244,7 +248,9 @@ public enum LiveServicesManager {
             config.optOut = !telemetryEnabled
             PostHogSDK.shared.setup(config)
             isPostHogConfigured = true
-            postHogCaptureGate.withLock { $0.configured = true }
+            postHogDispatchQueue.async {
+                postHogCaptureGate.withLock { $0.configured = true }
+            }
             _ = PostHogSDK.shared.onFeatureFlags { _ in
                 refreshPostHogFeatureFlagCache()
             }
