@@ -830,7 +830,9 @@ def test_editorial_book_metadata_event_classification_and_textual_count():
                 {"content_kind": "book"},
                 {"content_kind": "podcast"},
                 {"content_kind": "newsletter"},
-                {"content_kind": "x_article"},
+                {"content_kind": "x_article", "x_article_verified": True},
+                {"content_kind": "x_article", "url": "https://x.com/Sven_Beckert/status/123"},
+                {"url": publisher_book_url, "title": "Empire of Cotton"},
             ]
         )
         == 3

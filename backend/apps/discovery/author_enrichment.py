@@ -560,7 +560,7 @@ class AuthorAcquisitionResult:
     def needs_firecrawl_fallback(self) -> bool:
         return should_trigger_firecrawl_fallback(
             avatar_url=self.avatar_url,
-            articles_count=len(self.articles),
+            articles_count=_count_textual_author_articles(self.articles),
         )
 
 
@@ -1815,11 +1815,29 @@ def _is_non_media_event_notice(title: str, content_kind: str) -> bool:
 
 
 def _count_textual_author_articles(articles: list[dict[str, Any]]) -> int:
-    return sum(
-        1
-        for article in articles
-        if str(article.get("content_kind") or "article").strip().lower() in {"article", "newsletter", "x_article"}
-    )
+    textual_count = 0
+    for article in articles:
+        raw_kind = str(article.get("content_kind") or "").strip().lower()
+        if raw_kind in {"book", "podcast", "video"}:
+            continue
+        if raw_kind in {"newsletter", "x_article"}:
+            kind = raw_kind
+        else:
+            kind = classify_firecrawl_content_kind(
+                str(article.get("url") or ""),
+                title=str(article.get("title") or ""),
+                summary=str(article.get("summary") or ""),
+                audio_url=str(article.get("audio_url") or ""),
+            )
+        if kind == "x_article":
+            parsed = urlsplit(str(article.get("url") or ""))
+            host = (parsed.hostname or "").lower().removeprefix("www.")
+            structural_x_article = host in {"x.com", "twitter.com"} and bool(re.match(r"^/[^/]+/article/", parsed.path or "", re.IGNORECASE))
+            if article.get("x_article_verified") is not True and not structural_x_article:
+                continue
+        if kind in {"article", "newsletter", "x_article"}:
+            textual_count += 1
+    return textual_count
 
 
 def _has_genuine_article_work_signal(
