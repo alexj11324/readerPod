@@ -169,12 +169,21 @@ describe("author cold-start selection", () => {
 
 
   it("removes paid Firecrawl credentials from cold-start queue enrichment environments", () => {
-    const baseEnv = { FIRECRAWL_API_KEY: "fc-live-key", OTHER_SETTING: "preserved" };
+    const baseEnv = {
+      FIRECRAWL_API_KEY: "fc-live-key",
+      CF_AIG_TOKEN: "aig-token",
+      CF_AIG_FIRECRAWL_PROVIDER: "firecrawl",
+      OTHER_SETTING: "preserved",
+    };
     const coldStartEnv = authorResolveEnvironmentForQueueTrigger(baseEnv, "cold_start");
     assert.equal(coldStartEnv.FIRECRAWL_API_KEY, "");
+    assert.equal(coldStartEnv.CF_AIG_TOKEN, "");
+    assert.equal(coldStartEnv.CF_AIG_FIRECRAWL_PROVIDER, "");
     assert.equal(coldStartEnv.OTHER_SETTING, "preserved");
     assert.equal(baseEnv.FIRECRAWL_API_KEY, "fc-live-key", "the original queue environment must not be mutated");
-    assert.equal(authorResolveEnvironmentForQueueTrigger(baseEnv, "manual_enrich").FIRECRAWL_API_KEY, "fc-live-key");
+    const manualEnv = authorResolveEnvironmentForQueueTrigger(baseEnv, "manual_enrich");
+    assert.equal(manualEnv.FIRECRAWL_API_KEY, "fc-live-key");
+    assert.equal(manualEnv.CF_AIG_TOKEN, "aig-token");
   });
 
   it("writes an auditable manifest and enqueues cold-start registry jobs", async () => {
