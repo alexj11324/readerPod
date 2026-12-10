@@ -614,6 +614,8 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.deepEqual(requestedUrls, [
         "https://api.fxtwitter.com/2/profile/ryangrowthh/articles",
         "https://api.fxtwitter.com/2/profile/ryangrowthh/articles?cursor=cursor-empty-1",
+        "https://api.fxtwitter.com/2/profile/ryangrowthh/articles?cursor=cursor-empty-1",
+        "https://api.fxtwitter.com/2/profile/ryangrowthh/articles?cursor=cursor-empty-1",
       ]);
     } finally {
       globalThis.fetch = originalFetch;
@@ -652,6 +654,31 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       };
       const retried = await fetchPublicXAuthorArticles("ryangrowthh", "Ryan");
       assert.equal(firstPageAttempts, 2);
+      assert.equal(retried.articles.length, 1);
+      assert.equal(retried.enumerationComplete, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    try {
+      let secondPageAttempts = 0;
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
+          return Response.json({ code: 200, results: [status], cursor: { bottom: "cursor-2" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles?cursor=cursor-2") {
+          secondPageAttempts += 1;
+          if (secondPageAttempts === 1) return new Response("upstream unavailable", { status: 502 });
+          return Response.json({ code: 200, results: [], cursor: { bottom: "" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/status/2128880064855204219") {
+          return Response.json({ code: 200, status });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const retried = await fetchPublicXAuthorArticles("ryangrowthh", "Ryan");
+      assert.equal(secondPageAttempts, 2);
       assert.equal(retried.articles.length, 1);
       assert.equal(retried.enumerationComplete, true);
     } finally {
