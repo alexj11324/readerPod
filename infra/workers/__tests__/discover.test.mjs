@@ -261,6 +261,13 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(bySlug.get("scour-public-curation")?.status, "candidate_unverified");
   });
 
+  it("uses TLS for every active source entrance", () => {
+    const insecure = CURATED_DISCOVER_SOURCES.filter(
+      (source) => source.isActive !== false && !source.feedUrl.startsWith("https://")
+    ).map((source) => `${source.slug}:${source.feedUrl}`);
+    assert.deepEqual(insecure, []);
+  });
+
   it("parseRssOrAtomFeed parses RSS 2.0 & Atom 1.0, strips tracking params, extracts cover images, and deduplicates", () => {
     const quantaSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine");
     const simonSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "simon-willison");
