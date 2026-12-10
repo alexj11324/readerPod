@@ -2929,6 +2929,105 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     }
   });
 
+  it("uses verified Google News recall as free continuation beyond exact 20 without X or Firecrawl", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "writer-cache.example",
+      authorName: "Ada Lovelace",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    const newWorkUrl = "https://writer-cache.example/ada-work-21";
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        author_id: authorId,
+        domain: "writer-cache.example",
+        display_name: "Ada Lovelace",
+        normalized_name: "ada lovelace",
+        is_personal_site: false,
+        avatar_source_url: "https://writer-cache.example/ada.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://writer-cache.example/authors/ada-lovelace",
+        bio: "Mathematician.",
+        same_as: [],
+        articles: Array.from({ length: 20 }, (_, i) => ({
+          title: `Ada bibliography work ${i + 1}`,
+          url: `https://writer-cache.example/ada-work-${i + 1}`,
+          source_domain: "writer-cache.example",
+          content_kind: "article",
+        })),
+        article_count: 20,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://writer-cache.example/authors/ada-lovelace"],
+        next_archive_urls: [],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const googleRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><title>Google News</title>
+        <item>
+          <title>Ada continuation work - Writer Cache</title>
+          <link>${newWorkUrl}</link>
+          <pubDate>Mon, 01 Dec 2025 00:00:00 GMT</pubDate>
+          <source url="https://writer-cache.example">Writer Cache</source>
+        </item>
+      </channel></rss>`;
+    const originalFetch = globalThis.fetch;
+    let googleCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.startsWith("https://news.google.com/rss/search")) {
+          googleCalls += 1;
+          return new Response(googleRss, { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+        }
+        if (url === newWorkUrl) {
+          return new Response(
+            `<html><head><title>Ada continuation work</title><meta name="author" content="Ada Lovelace"></head><body>Article</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const initialResp = await handleAuthorById(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket }
+      );
+      const initial = await initialResp.json();
+      assert.equal(initial.has_more, true, "Google News continuation must keep the exact frontier open without X/Firecrawl");
+      assert.equal(initial.next_cursor, "20");
+
+      const pageResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(pageResp.status, 200);
+      const page = await pageResp.json();
+      assert.ok(googleCalls > 0);
+      assert.deepEqual(page.articles.map((article) => article.url), [newWorkUrl]);
+      assert.equal(page.fetched_new_count, 1);
+      assert.equal(page.has_more, true);
+      assert.equal(page.next_cursor, "21");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("bottom-scroll continuation searches beyond the initial 20-work page and exhausts only after a duplicate-free deep search", async () => {
     const bucket = createMemoryR2();
     const authorId = await computeDeterministicAuthorId({

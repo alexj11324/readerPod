@@ -2835,7 +2835,8 @@ async function fetchGoogleNewsRssArticles(
   authorName: string,
   publisherDomain?: string | null,
   shouldDecodeWrapper?: (title: string) => boolean,
-  queryModifier?: string | null
+  queryModifier?: string | null,
+  maxEntries: number = 60
 ): Promise<ResolvedAuthorArticle[]> {
   const trimmed = authorName.trim();
   if (!trimmed || trimmed.includes(".") || trimmed.split(/\s+/).length < 2) {
@@ -2862,7 +2863,7 @@ async function fetchGoogleNewsRssArticles(
     const parsedFeed = parseCanonicalFeed(xml, rssUrl, { maxEntries: 60 });
     if (!parsedFeed) return [];
     const items: ResolvedAuthorArticle[] = [];
-    const entries = parsedFeed.entries.slice(0, 60);
+    const entries = parsedFeed.entries.slice(0, Math.max(1, Math.min(60, maxEntries)));
     const decodedTargets = await Promise.all(
       entries.map((entry) => {
         if (!isGoogleNewsArticleUrl(entry.url)) return Promise.resolve({ targetUrl: null });
@@ -4156,7 +4157,7 @@ function registryRecordXHandle(record: AuthorRegistryRecord): string | null {
 }
 
 function registryContinuationChannelAvailable(record: AuthorRegistryRecord, env?: AuthorResolveEnv): boolean {
-  return Boolean(registryRecordXHandle(record)) || isFirecrawlConfigured(env);
+  return Boolean(registryRecordXHandle(record)) || isFirecrawlConfigured(env) || isGoogleNewsRecallEnabled(env);
 }
 
 function canRunRegistryContinuationDiscovery(record: AuthorRegistryRecord, catalogCount: number): boolean {
@@ -7934,6 +7935,7 @@ export async function handleAuthorArticlesPage(
   const canRunContinuationDiscovery = (catalogCount: number): boolean =>
     canRunRegistryContinuationDiscovery(record, catalogCount);
   let shouldRunContinuationDiscovery =
+    cachedFiltered.length <= offset &&
     cachedFiltered.length < offset + limit &&
     initialLedgers.nextArchiveUrls.length === 0 &&
     continuationKindAllowed &&
@@ -8113,9 +8115,18 @@ export async function handleAuthorArticlesPage(
           env
         )
       : Promise.resolve(null);
-    const [continuation, xContinuation] = await Promise.all([
+    const googleContinuationPromise = isGoogleNewsRecallEnabled(env)
+      ? Promise.all([
+          fetchGoogleNewsRssArticles(record.display_name, null, undefined, "articles", 12),
+          ...(isXHost(record.domain)
+            ? []
+            : [fetchGoogleNewsRssArticles(record.display_name, record.domain, undefined, null, 8)]),
+        ]).then((groups) => groups.flat())
+      : Promise.resolve([]);
+    const [continuation, xContinuation, googleContinuationCandidates] = await Promise.all([
       firecrawlContinuationPromise,
       recordXHandle ? fetchPublicXAuthorArticles(recordXHandle, record.display_name) : Promise.resolve(null),
+      googleContinuationPromise,
     ]);
     continuationDeepSearchSucceeded = continuation ? didFirecrawlDeepSearchSucceed(continuation) : false;
     if (recordXHandle) {
@@ -8133,6 +8144,37 @@ export async function handleAuthorArticlesPage(
       if (!isUnverifiedXWork(art) && isCleanAuthorWorkItem(art, pageCleanOptions)) {
         continuationIncomingArticles.push(art);
       }
+    }
+
+    const continuationKeys = new Set<string>();
+    for (const article of [...archiveMerge.merged, ...continuationIncomingArticles]) {
+      for (const url of [article.url, article.evidence_url, article.evidence_source_url]) {
+        if (typeof url === "string" && url.trim()) continuationKeys.add(canonicalArticleMatchKey(url));
+      }
+    }
+    const uniqueGoogleCandidates: ResolvedAuthorArticle[] = [];
+    const seenGoogleKeys = new Set<string>();
+    for (const candidate of googleContinuationCandidates) {
+      if (isGoogleNewsArticleUrl(candidate.url)) continue;
+      if (isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, record.display_name)) continue;
+      const key = canonicalArticleMatchKey(candidate.url);
+      if (!key || continuationKeys.has(key) || seenGoogleKeys.has(key)) continue;
+      seenGoogleKeys.add(key);
+      uniqueGoogleCandidates.push(candidate);
+      if (uniqueGoogleCandidates.length >= 16) break;
+    }
+    const verifiedGoogleContinuation = await verifyGoogleNewsRecallCandidates(
+      env,
+      uniqueGoogleCandidates,
+      {
+        authorName: record.display_name,
+        primaryDomain: record.domain,
+        bio: record.bio,
+        knownTitles: archiveMerge.merged.slice(0, 5).map((article) => article.title),
+      }
+    );
+    for (const article of verifiedGoogleContinuation.accepted) {
+      if (isCleanAuthorWorkItem(article, pageCleanOptions)) continuationIncomingArticles.push(article);
     }
   }
 
@@ -8203,9 +8245,19 @@ export async function handleAuthorArticlesPage(
     continuationAddedCount > 0 &&
     catalogAdvanced &&
     updatedRecord.bibliography_exhausted !== true;
+  const exactFrontierAfterFetch =
+    slice.length > 0 &&
+    updatedFiltered.length === offset + slice.length &&
+    continuationKindAllowed &&
+    continuationChannelAvailable &&
+    updatedRecord.bibliography_exhausted !== true &&
+    mergedArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
+    !continuationCursorExhausted &&
+    canRunContinuationDiscovery(mergedArticles.length);
   const hasMore =
     updatedFiltered.length > offset + slice.length ||
     continuationHasMore ||
+    exactFrontierAfterFetch ||
     (updatedLedgers.nextArchiveUrls.length > 0 &&
       mergedArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES);
   const advancedFilteredCursor = String(offset + slice.length);

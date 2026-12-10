@@ -293,8 +293,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       assert.equal(page3Resp.status, 200);
       const page3 = await page3Resp.json();
       assert.equal(page3.returned_count, 5);
-      assert.equal(page3.has_more, false);
-      assert.equal(page3.next_cursor, null);
+      assert.equal(page3.has_more, true, "the exact cached frontier must expose one continuation probe");
+      assert.equal(page3.next_cursor, "45");
       assert.equal(page3.served_from_cache, true);
       assert.ok(page3.articles.every((a) => a.content_kind === "podcast" && a.audio_url));
 
@@ -402,7 +402,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
           djangoUpserts.push(JSON.parse(String(init?.body || "{}")));
           return Response.json({ ok: true });
         }
-        fetchedArchiveUrls.push(url);
+        if (url.startsWith("https://archive-pub.example/")) fetchedArchiveUrls.push(url);
 
         if (url === "https://archive-pub.example/profile/maya-chen?page=2") {
           // Includes 2 duplicates of Page 1 (with utm_source tracking param!) + 10 brand new essays + rel="next" to page=3 + backlink to page=2
@@ -535,8 +535,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       assert.equal(p3.fetched_new_count, 6);
       assert.equal(p3.returned_count, 6);
       assert.equal(p3.article_count, 36);
-      assert.equal(p3.has_more, false);
-      assert.equal(p3.next_cursor, null);
+      assert.equal(p3.has_more, true, "archive exhaustion must expose one cross-web continuation probe at the exact frontier");
+      assert.equal(p3.next_cursor, "36");
 
       const storedAfterP3 = await lookupAuthorRegistry(env, { authorId });
       assert.deepEqual(storedAfterP3.record?.next_archive_urls, []);
@@ -546,7 +546,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
         )
       );
 
-      // 4. Requesting beyond exhausted cursor=36 makes 0 external fetches
+      // 4. The exact-frontier cursor runs one bounded cross-web probe; a repeated cursor is negative-cached.
       const exhaustedResp = await handleAuthorArticlesPage(
         new Request(
           `https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=36&limit=20&kind=all`
@@ -557,11 +557,27 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       );
       assert.equal(exhaustedResp.status, 200);
       const exhausted = await exhaustedResp.json();
-      assert.equal(exhausted.served_from_cache, true);
+      assert.equal(exhausted.served_from_cache, false);
       assert.equal(exhausted.returned_count, 0);
       assert.equal(exhausted.has_more, false);
       assert.equal(exhausted.next_cursor, null);
-      assert.equal(fetchedArchiveUrls.length, 2, "Exhausted pagination must trigger 0 extra fetches");
+      assert.equal(fetchedArchiveUrls.length, 2, "Cross-web continuation must never re-fetch stored archive pages");
+
+      const repeatedResp = await handleAuthorArticlesPage(
+        new Request(
+          `https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=36&limit=20&kind=all`
+        ),
+        authorId,
+        ctx,
+        env
+      );
+      assert.equal(repeatedResp.status, 200);
+      const repeated = await repeatedResp.json();
+      assert.equal(repeated.served_from_cache, true);
+      assert.equal(repeated.returned_count, 0);
+      assert.equal(repeated.has_more, false);
+      assert.equal(repeated.next_cursor, null);
+      assert.equal(fetchedArchiveUrls.length, 2, "Negative-cached continuation must not re-fetch archive pages");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1315,7 +1331,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     const resolveResp = await handleAuthorResolve(
       new Request("https://api.readerpod.app/v1/authors/resolve?domain=daily-paper.example&author=Oliver%20Bullough"),
       undefined,
-      { CONTENT_BUCKET: bucket }
+      { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" }
     );
     assert.equal(resolveResp.status, 200);
     assert.equal(resolveResp.headers.get("X-ReaderPod-Author-Cache"), "HIT");
@@ -1345,7 +1361,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20&kind=all`),
       authorId,
       undefined,
-      { CONTENT_BUCKET: bucket }
+      { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" }
     );
     assert.equal(page2Resp.status, 200);
     const page2Data = await page2Resp.json();
@@ -1495,7 +1511,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       assert.equal(p2Resp.status, 200);
       const p2 = await p2Resp.json();
       assert.equal(p2.returned_count, 2);
-      assert.equal(p2.has_more, false);
+      assert.equal(p2.has_more, true, "the exact post-heal frontier must expose one continuation probe");
+      assert.equal(p2.next_cursor, "22");
       assert.deepEqual(
         p2.articles.map((a) => ({ title: a.title, content_kind: a.content_kind })),
         [
