@@ -1714,8 +1714,8 @@ function decodeHtmlEntities(value: string): string {
 }
 
 function readHtmlAttribute(tag: string, name: string): string | null {
-  const match = tag.match(new RegExp(`${name}\\s*=\\s*(["'])(.*?)\\1`, "i"));
-  return match ? decodeHtmlEntities(match[2]) : null;
+  const match = tag.match(new RegExp(`${name}\\s*=\\s*(?:(["'])(.*?)\\1|([^\\s>]+))`, "i"));
+  return match ? decodeHtmlEntities(match[2] || match[3] || "") : null;
 }
 
 function discoverFeedLinkFromHtml(html: string, pageUrl: string): string | null {
@@ -1959,7 +1959,31 @@ export async function fetchHackerBlogPostsCandidates(options: {
       } catch {
         // A documented feed can still be verified even when the homepage itself is temporarily unreachable.
       }
-      const discoveredFeedUrl = homepageHtml ? discoverFeedLinkFromHtml(homepageHtml, finalHomepageUrl) : null;
+      let discoveredFeedUrl = homepageHtml ? discoverFeedLinkFromHtml(homepageHtml, finalHomepageUrl) : null;
+      if (!discoveredFeedUrl && postHostMatch) {
+        try {
+          const postUrl = new URL(postHostMatch[1]);
+          const firstPathSegment = postUrl.pathname.split("/").filter(Boolean)[0] || "";
+          if (firstPathSegment && !/\.(?:html?|xml|php)$/i.test(firstPathSegment)) {
+            const sectionUrl = `${postUrl.origin}/${firstPathSegment}/`;
+            if (sectionUrl !== finalHomepageUrl) {
+              if (options.requestCounts) options.requestCounts.hacker_blog_section_homepages = (options.requestCounts.hacker_blog_section_homepages || 0) + 1;
+              const sectionResponse = await fetchSafePublicHttp(fetchImpl, sectionUrl, {
+                headers: {
+                  Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+                  "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+                },
+                signal: AbortSignal.timeout(10000),
+              });
+              if (sectionResponse.status === 200) {
+                discoveredFeedUrl = discoverFeedLinkFromHtml(await sectionResponse.text(), sectionResponse.url || sectionUrl);
+              }
+            }
+          }
+        } catch {
+          // Section discovery is only a bounded feed-recall hint; feed evidence still decides.
+        }
+      }
       const explicitFeedCandidates = [detailFeedUrl, discoveredFeedUrl].filter((url): url is string => Boolean(url));
       const feedCandidates = Array.from(new Set([
         ...explicitFeedCandidates,
@@ -2001,9 +2025,11 @@ export async function fetchHackerBlogPostsCandidates(options: {
             for (const author of item.authors || []) addObservedName(observed, author);
           }
           const feedTitleMatchesRankedPerson = rankedTitleIsNatural && feedTitleProvesPersonalOwnership(parsed.title, entry.authorName);
+          const observedRankedPerson = observed.has(rankedKey) || Array.from(observed.keys()).some((key) => key.startsWith(`${rankedKey} (`));
+          const rankedEponymousDomainEvidence = rankedTitleIsNatural && personNameMatchesDomain(entry.authorName, canonicalDomain);
           if (
             rankedTitleIsNatural &&
-            (observed.has(rankedKey) || feedTitleMatchesRankedPerson || homepageProvesRankedPerson) &&
+            (observedRankedPerson || feedTitleMatchesRankedPerson || homepageProvesRankedPerson || rankedEponymousDomainEvidence) &&
             (!looksLikePersonalPseudonym(entry.authorName, canonicalDomain) || personNameMatchesDomain(entry.authorName, canonicalDomain) || homepageProvesRankedPerson)
           ) {
             verifiedName = entry.authorName;

@@ -393,6 +393,32 @@ export function classifyBodyCompleteness(
   return { hasFullContent: false, completeness: "empty" };
 }
 
+
+/**
+ * Returns a well-formed XML prefix ending at the latest complete RSS/Atom entry before
+ * `maxChars`. Feeds are reverse-chronological recall inputs: a bounded complete prefix is
+ * useful evidence, whereas slicing bytes mid-tag produces a malformed document and falsely
+ * looks like an empty/unparseable source.
+ */
+export function truncateXmlFeedAtCompleteEntry(rawText: string, maxChars: number): string | null {
+  if (!rawText || rawText.length <= maxChars) return rawText;
+  const limit = Math.max(0, Math.min(maxChars, rawText.length));
+  let endIndex = -1;
+  for (const closeTag of ["</item>", "</entry>"]) {
+    const closeIndex = rawText.lastIndexOf(closeTag, limit);
+    if (closeIndex >= 0) endIndex = Math.max(endIndex, closeIndex + closeTag.length);
+  }
+  if (endIndex <= 0) return null;
+  const rootMatch = rawText.match(/^\s*(?:<\?xml[^?]*\?>\s*)?<([A-Za-z_][\w:.-]*)(?:\s|>)/);
+  if (!rootMatch) return null;
+  const rootName = rootMatch[1];
+  let prefix = rawText.slice(0, endIndex);
+  if (/<channel[\s>]/i.test(prefix) && !/<\/channel>\s*$/i.test(prefix)) {
+    prefix += "\n</channel>";
+  }
+  return `${prefix}\n</${rootName}>`;
+}
+
 /**
  * Parse any RSS 2.0, RDF (RSS 1.0), Atom 1.0, or JSON Feed 1.0/1.1 document into
  * ReaderPod's canonical feed contract using `feedsmith`.
@@ -403,7 +429,11 @@ export function parseCanonicalFeed(
   options: ParseCanonicalFeedOptions = {}
 ): CanonicalFeedDocument | null {
   if (!rawText || typeof rawText !== "string") return null;
-  if (rawText.length > MAX_FEED_INPUT_CHARS) return null;
+  if (rawText.length > MAX_FEED_INPUT_CHARS) {
+    const bounded = truncateXmlFeedAtCompleteEntry(rawText, MAX_FEED_INPUT_CHARS);
+    if (!bounded) return null;
+    rawText = bounded;
+  }
 
   const trimmed = rawText.trimStart();
   if (!trimmed) return null;

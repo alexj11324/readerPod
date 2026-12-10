@@ -8,6 +8,7 @@ import {
   FEED_PARSER_VERSION,
   MAX_FEED_INPUT_CHARS,
   parseCanonicalFeed,
+  truncateXmlFeedAtCompleteEntry,
 } from "../feed-parser.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -188,6 +189,20 @@ describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
     // Reject oversized payloads
     const oversized = "x".repeat(MAX_FEED_INPUT_CHARS + 10);
     assert.equal(parseCanonicalFeed(oversized, "https://ex.com/feed"), null);
+  });
+
+  it("parses a bounded complete prefix of oversized XML feeds instead of malformed truncation", () => {
+    const smallRss = `<?xml version="1.0"?><rss version="2.0"><channel><title>Large feed</title><item><title>First</title><link>https://example.com/first</link></item><item><title>Second ${"x".repeat(1000)}</title><link>https://example.com/second</link></item></channel></rss>`;
+    const bounded = truncateXmlFeedAtCompleteEntry(smallRss, smallRss.indexOf("<item><title>Second"));
+    assert.ok(bounded?.endsWith("</rss>"));
+    const boundedDoc = parseCanonicalFeed(bounded || "", "https://example.com/feed");
+    assert.deepEqual(boundedDoc?.entries.map((entry) => entry.title), ["First"]);
+
+    const padding = "x".repeat(MAX_FEED_INPUT_CHARS);
+    const oversizedRss = `<?xml version="1.0"?><rss version="2.0"><channel><title>Large feed</title><item><title>First</title><link>https://example.com/first</link></item><item><title>Second</title><link>https://example.com/second</link><description>${padding}</description></item></channel></rss>`;
+    const doc = parseCanonicalFeed(oversizedRss, "https://example.com/feed");
+    assert.ok(doc);
+    assert.deepEqual(doc.entries.map((entry) => entry.title), ["First"]);
   });
 
   it("passes all cross-language conformance fixtures in evals/feed-newsletter-conformance.json", () => {
