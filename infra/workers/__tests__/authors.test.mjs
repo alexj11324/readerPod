@@ -521,9 +521,52 @@ ${framedRows}
         [
           "https://example.com/articles/batchone",
           "https://example.com/articles/batchtwo",
-          "https://news.google.com/rss/articles/reviewthree?oc=5",
         ]
       );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("does not let terminal rejected RSS repeats block historical retry candidates", async () => {
+    const originalFetch = globalThis.fetch;
+    const store = new Map();
+    const bucket = {
+      async get(key) {
+        const value = store.get(key);
+        if (value === undefined) return null;
+        return { async json() { return JSON.parse(value); } };
+      },
+      async put(key, value) { store.set(key, String(value)); },
+    };
+    const rejectedUrl = "https://news.google.com/rss/articles/rejectedrepeat?oc=5";
+    const retryUrl = "https://news.google.com/rss/articles/historicalretry?oc=5";
+    let rssCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://news.google.com/rss/search?")) {
+          rssCalls += 1;
+          const retryItem = rssCalls === 1
+            ? `<item><title>Historical Work - Example Source</title><link>${retryUrl}</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate></item>`
+            : "";
+          return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><item><title>Useful Book by Jane Doe review - Example Source</title><link>${rejectedUrl}</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate></item>${retryItem}</channel></rss>`, {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const budget = { remaining: 0, inFlightByUrl: new Map() };
+      await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 2, { CONTENT_BUCKET: bucket }, budget);
+      const second = await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 1, { CONTENT_BUCKET: bucket }, budget);
+      assert.equal(
+        second[0]?.evidence_url,
+        retryUrl,
+        "terminal rejected items still present in RSS must not consume the recall slots needed by historical retries"
+      );
+      assert.ok(!second.some((article) => article.evidence_url === rejectedUrl));
     } finally {
       globalThis.fetch = originalFetch;
     }

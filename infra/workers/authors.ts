@@ -3097,8 +3097,15 @@ async function prepareGoogleNewsCandidateEntries(
       .sort((a, b) => Date.parse(a.first_seen_at) - Date.parse(b.first_seen_at))
       .slice(0, GOOGLE_NEWS_LEDGER_HISTORICAL_BONUS_ENTRIES)
       .map(googleNewsLedgerEntryAsFeedEntry);
+    const isOpenRecallEntry = (feedEntry: CanonicalFeedEntry): boolean => {
+      const ledgerEntry = byKey.get(googleNewsCandidateLedgerKeyForUrl(feedEntry.url));
+      if (!ledgerEntry) return true;
+      return ledgerEntry.verification_state === "unresolved" || ledgerEntry.verification_state === "incomplete";
+    };
     return {
-      entries: [...currentEntries, ...historicalEntries].slice(0, maxEntries + GOOGLE_NEWS_LEDGER_HISTORICAL_BONUS_ENTRIES),
+      entries: [...currentEntries, ...historicalEntries]
+        .filter(isOpenRecallEntry)
+        .slice(0, maxEntries + GOOGLE_NEWS_LEDGER_HISTORICAL_BONUS_ENTRIES),
       ledgerKey,
     };
   });
@@ -3479,7 +3486,9 @@ async function fetchGoogleNewsRssArticlesDetailed(
     const maxEntryCount = Math.max(1, Math.min(60, maxEntries));
     const currentEntries = (parsedFeed?.entries || []).slice(0, maxEntryCount);
     const ledgerPreparation = await prepareGoogleNewsCandidateEntries(trimmed, currentEntries, maxEntryCount, env);
-    const entries = ledgerPreparation.entries;
+    const entries = ledgerPreparation.entries.filter(
+      (entry) => !isBookReviewAboutAuthor(entry.title || "", trimmed)
+    );
     const decodeInputs: Array<{ index: number; articleUrl: string }> = [];
     const decodedTargets: Array<GoogleNewsDecodeResult | undefined> = entries.map((entry, index) => {
       if (!isGoogleNewsArticleUrl(entry.url)) return { targetUrl: null };
