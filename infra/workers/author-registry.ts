@@ -350,10 +350,12 @@ function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
   if (!canonical) return null;
   try {
     const parsed = new URL(canonical);
-    if (parsed.hostname === "en.wikipedia.org" && parsed.pathname.startsWith("/wiki/")) {
+    if (parsed.hostname.endsWith(".wikipedia.org") && parsed.pathname.startsWith("/wiki/")) {
       const title = parsed.pathname.slice("/wiki/".length);
-      if (/^[A-Z]/.test(title)) {
-        parsed.pathname = `/wiki/${title[0].toLowerCase()}${title.slice(1)}`;
+      const first = title.charAt(0);
+      const foldedFirst = first.toLowerCase();
+      if (first && foldedFirst !== first) {
+        parsed.pathname = `/wiki/${foldedFirst}${title.slice(1)}`;
         return parsed.toString().replace(/\/+$/, "");
       }
     }
@@ -828,6 +830,68 @@ export function mergePaginationLedgers(input: {
  * (and normalized title), preserving existing item indices for cursor pagination stability
  * and appending genuinely new works up to `maxCount` (default 200).
  */
+function xSourcePostIdFromRegistryUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return null;
+    const match = /^\/[^/]+\/(?:status|article)\/(\d{6,25})\/?$/i.exec(parsed.pathname);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function registryArticleXSourcePostId(article: RegistryAuthorArticle): string | null {
+  return article.x_source_post_id || xSourcePostIdFromRegistryUrl(article.url);
+}
+
+function mergeRegistryArticlePair(
+  prev: RegistryAuthorArticle,
+  norm: RegistryAuthorArticle
+): RegistryAuthorArticle {
+  const mergedAudioUrl = prev.audio_url ?? norm.audio_url;
+  const mergedKind = normalizeAuthorContentKind(
+    prev.content_kind === "article" && norm.content_kind && norm.content_kind !== "article"
+      ? norm.content_kind
+      : prev.content_kind,
+    {
+      url: prev.url,
+      title: prev.title,
+      audioUrl: mergedAudioUrl,
+    }
+  );
+  const preferIncomingUrl =
+    norm.x_article_verified === true &&
+    /\/status\//i.test(prev.url) &&
+    /\/article\//i.test(norm.url);
+  return {
+    ...prev,
+    url: preferIncomingUrl ? norm.url : prev.url,
+    published_at: prev.published_at ?? norm.published_at,
+    summary: prev.summary ?? norm.summary,
+    cover_image_url: prev.cover_image_url ?? norm.cover_image_url,
+    reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
+    audio_url: mergedAudioUrl,
+    content_kind: mergedKind,
+    evidence_url: prev.evidence_url ?? norm.evidence_url,
+    evidence_source_url: prev.evidence_source_url ?? norm.evidence_source_url,
+    x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
+    x_article_id: prev.x_article_id ?? norm.x_article_id,
+    x_source_post_id: prev.x_source_post_id ?? norm.x_source_post_id,
+    x_discovery_endpoint: prev.x_discovery_endpoint ?? norm.x_discovery_endpoint,
+    x_discovery_cursor: prev.x_discovery_cursor ?? norm.x_discovery_cursor,
+    author_attribution_precision_version:
+      Math.max(prev.author_attribution_precision_version ?? 0, norm.author_attribution_precision_version ?? 0) || undefined,
+    author_attribution_evidence_attempted_version:
+      Math.max(
+        prev.author_attribution_evidence_attempted_version ?? 0,
+        norm.author_attribution_evidence_attempted_version ?? 0
+      ) || undefined,
+  };
+}
+
 export async function deduplicateAndMergeArticles(
   existing: ReadonlyArray<RegistryAuthorArticle>,
   incoming: ReadonlyArray<RegistryAuthorArticle>,
@@ -836,6 +900,7 @@ export async function deduplicateAndMergeArticles(
   const cap = Math.max(1, Math.min(MAX_PERSISTED_AUTHOR_ARTICLES, maxCount));
   const merged: RegistryAuthorArticle[] = [];
   const indexByHash = new Map<string, number>();
+  const indexByXSourcePostId = new Map<string, number>();
   const seenTitleKeys = new Set<string>();
 
   for (const raw of existing) {
@@ -844,8 +909,14 @@ export async function deduplicateAndMergeArticles(
     const canonUrl = canonicalizeArticleUrlForDedup(norm.url);
     if (!canonUrl || !norm.title) continue;
     const urlHash = await sha256Hex(canonUrl);
-    if (indexByHash.has(urlHash)) continue;
+    const xSourcePostId = registryArticleXSourcePostId(norm);
+    const duplicateIdx = indexByHash.get(urlHash) ?? (xSourcePostId ? indexByXSourcePostId.get(xSourcePostId) : undefined);
+    if (duplicateIdx !== undefined) {
+      merged[duplicateIdx] = mergeRegistryArticlePair(merged[duplicateIdx], norm);
+      continue;
+    }
     indexByHash.set(urlHash, merged.length);
+    if (xSourcePostId) indexByXSourcePostId.set(xSourcePostId, merged.length);
     if (norm.x_article_verified !== true) seenTitleKeys.add(`${norm.content_kind}:${norm.title.toLowerCase()}`);
     merged.push(norm);
   }
@@ -856,43 +927,10 @@ export async function deduplicateAndMergeArticles(
     const canonUrl = canonicalizeArticleUrlForDedup(norm.url);
     if (!canonUrl || !norm.title) continue;
     const urlHash = await sha256Hex(canonUrl);
-    const existingIdx = indexByHash.get(urlHash);
+    const xSourcePostId = registryArticleXSourcePostId(norm);
+    const existingIdx = indexByHash.get(urlHash) ?? (xSourcePostId ? indexByXSourcePostId.get(xSourcePostId) : undefined);
     if (existingIdx !== undefined) {
-      const prev = merged[existingIdx];
-      const mergedAudioUrl = prev.audio_url ?? norm.audio_url;
-      const mergedKind = normalizeAuthorContentKind(
-        prev.content_kind === "article" && norm.content_kind && norm.content_kind !== "article"
-          ? norm.content_kind
-          : prev.content_kind,
-        {
-          url: prev.url,
-          title: prev.title,
-          audioUrl: mergedAudioUrl,
-        }
-      );
-      merged[existingIdx] = {
-        ...prev,
-        published_at: prev.published_at ?? norm.published_at,
-        summary: prev.summary ?? norm.summary,
-        cover_image_url: prev.cover_image_url ?? norm.cover_image_url,
-        reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
-        audio_url: mergedAudioUrl,
-        content_kind: mergedKind,
-        evidence_url: prev.evidence_url ?? norm.evidence_url,
-        evidence_source_url: prev.evidence_source_url ?? norm.evidence_source_url,
-        x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
-        x_article_id: prev.x_article_id ?? norm.x_article_id,
-        x_source_post_id: prev.x_source_post_id ?? norm.x_source_post_id,
-        x_discovery_endpoint: prev.x_discovery_endpoint ?? norm.x_discovery_endpoint,
-        x_discovery_cursor: prev.x_discovery_cursor ?? norm.x_discovery_cursor,
-        author_attribution_precision_version:
-          Math.max(prev.author_attribution_precision_version ?? 0, norm.author_attribution_precision_version ?? 0) || undefined,
-        author_attribution_evidence_attempted_version:
-          Math.max(
-            prev.author_attribution_evidence_attempted_version ?? 0,
-            norm.author_attribution_evidence_attempted_version ?? 0
-          ) || undefined,
-      };
+      merged[existingIdx] = mergeRegistryArticlePair(merged[existingIdx], norm);
       continue;
     }
 
@@ -901,6 +939,7 @@ export async function deduplicateAndMergeArticles(
     if (merged.length >= cap) break;
 
     indexByHash.set(urlHash, merged.length);
+    if (xSourcePostId) indexByXSourcePostId.set(xSourcePostId, merged.length);
     if (norm.x_article_verified !== true) seenTitleKeys.add(titleKey);
     merged.push(norm);
     addedCount += 1;
@@ -1028,9 +1067,17 @@ export async function computeDeterministicAuthorId(
     input.authorName
   );
 
+  const identitySeedUrls = Array.from(
+    new Set(
+      canonicalSameAs
+        .map((url) => identityUrlMatchKey(url))
+        .filter((url): url is string => Boolean(url))
+    )
+  ).sort();
+
   let seed: string;
-  if (canonicalSameAs.length > 0) {
-    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${identityUrlMatchKey(canonicalSameAs[0]) || canonicalSameAs[0]}`;
+  if (identitySeedUrls.length > 0) {
+    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${identitySeedUrls[0]}`;
   } else if (slugName) {
     seed = `${UUID_V5_NAMESPACE_PREFIX}writer:${cleanDomain}::${slugName}`;
   } else if (cleanHandle) {
