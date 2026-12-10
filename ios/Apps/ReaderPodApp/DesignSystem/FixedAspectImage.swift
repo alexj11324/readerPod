@@ -2,6 +2,7 @@ import CryptoKit
 #if canImport(ImageIO)
 import ImageIO
 #endif
+import os
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -19,15 +20,27 @@ public final class RemoteImageCache: @unchecked Sendable {
         public let image: UIImage?
         public let cacheSource: ReliabilityCacheHit
         public let errorCategory: ReliabilityErrorCategory?
+        public let detailedErrorCategory: FeedRefreshErrorCategory?
+        public let httpStatus: Int?
+        public let usedArticleReferer: Bool
+        public let retriedWithReferer: Bool
 
         public init(
             image: UIImage?,
             cacheSource: ReliabilityCacheHit,
-            errorCategory: ReliabilityErrorCategory?
+            errorCategory: ReliabilityErrorCategory?,
+            detailedErrorCategory: FeedRefreshErrorCategory? = nil,
+            httpStatus: Int? = nil,
+            usedArticleReferer: Bool = false,
+            retriedWithReferer: Bool = false
         ) {
             self.image = image
             self.cacheSource = cacheSource
             self.errorCategory = errorCategory
+            self.detailedErrorCategory = detailedErrorCategory
+            self.httpStatus = httpStatus
+            self.usedArticleReferer = usedArticleReferer
+            self.retriedWithReferer = retriedWithReferer
         }
     }
 
@@ -49,15 +62,20 @@ public final class RemoteImageCache: @unchecked Sendable {
         }
     }
 
+    private struct InFlightEntry {
+        let task: Task<ImageLoadOutcome, Never>
+        var waiterCount: Int
+    }
+
     private let maxMemoryCount = 150
     private let maxMemoryBytes = 80 * 1024 * 1024 // 80 MB
     private let maxDiskBytes: Int64 = 250 * 1024 * 1024 // 250 MB
     private let diskPruneTargetBytes: Int64 = 200 * 1024 * 1024 // 200 MB
     public static let defaultMaxPixelSize = 1600
 
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private let memoryCache = NSCache<CacheKeyBox, UIImage>()
-    private var inFlightTasks: [String: Task<ImageLoadOutcome, Never>] = [:]
+    private var inFlightTasks: [String: InFlightEntry] = [:]
     private var diskWriteCount: Int = 0
     private var didEnsureDiskDirectory: Bool = false
 
@@ -140,53 +158,123 @@ public final class RemoteImageCache: @unchecked Sendable {
         memoryImage(for: url, maxPixelSize: maxPixelSize)
     }
 
-    /// Loads an image through Memory -> Disk -> Network with in-flight request deduplication
-    /// and off-MainActor ImageIO downsampling.
-    public func image(for url: URL, maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize) async -> UIImage? {
-        await loadImageOutcome(for: url, maxPixelSize: maxPixelSize).image
+    /// Loads an image through Memory -> Disk -> Network with waiter-aware cancellation,
+    /// signal-driven article-origin `Referer`, and off-MainActor ImageIO downsampling.
+    public func image(
+        for url: URL,
+        refererURL: URL? = nil,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize,
+        bypassCache: Bool = false
+    ) async -> UIImage? {
+        await loadImageOutcome(
+            for: url,
+            refererURL: refererURL,
+            maxPixelSize: maxPixelSize,
+            bypassCache: bypassCache
+        ).image
     }
 
-    /// Loads an image and returns structured cache-tier / error-category telemetry metadata.
+    /// Loads an image and returns structured cache-tier / honest error-category metadata.
     public func loadImageOutcome(
         for url: URL,
-        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+        refererURL: URL? = nil,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize,
+        bypassCache: Bool = false
     ) async -> ImageLoadOutcome {
-        if let mem = memoryImage(for: url, maxPixelSize: maxPixelSize) {
+        if !bypassCache, let mem = memoryImage(for: url, maxPixelSize: maxPixelSize) {
             return ImageLoadOutcome(image: mem, cacheSource: .memory, errorCategory: nil)
         }
 
         let diskKey = cacheKey(for: url)
         let memKey = memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
-        let task = deduplicatedTask(for: url, diskKey: diskKey, memoryKey: memKey, maxPixelSize: maxPixelSize)
-        return await task.value
+        let inFlightKey = bypassCache ? "\(memKey)#retry-\(UUID().uuidString)" : memKey
+        let task = acquireInFlightTask(
+            for: url,
+            refererURL: refererURL,
+            diskKey: diskKey,
+            memoryKey: memKey,
+            inFlightKey: inFlightKey,
+            maxPixelSize: maxPixelSize,
+            bypassCache: bypassCache
+        )
+        let releaseOnce = OSAllocatedUnfairLock<Bool>(initialState: false)
+        return await withTaskCancellationHandler {
+            defer {
+                if releaseOnce.withLock({ released in
+                    guard !released else { return false }
+                    released = true
+                    return true
+                }) {
+                    releaseWaiter(forKey: inFlightKey, cancelIfLast: false)
+                }
+            }
+            return await task.value
+        } onCancel: {
+            if releaseOnce.withLock({ released in
+                guard !released else { return false }
+                released = true
+                return true
+            }) {
+                releaseWaiter(forKey: inFlightKey, cancelIfLast: true)
+            }
+        }
     }
 
-    private func deduplicatedTask(
+    private func acquireInFlightTask(
         for url: URL,
+        refererURL: URL?,
         diskKey: String,
         memoryKey: String,
-        maxPixelSize: Int
+        inFlightKey: String,
+        maxPixelSize: Int,
+        bypassCache: Bool
     ) -> Task<ImageLoadOutcome, Never> {
         lock.lock()
         defer { lock.unlock() }
-        if let existing = inFlightTasks[memoryKey] {
-            return existing
+        if var existing = inFlightTasks[inFlightKey], !existing.task.isCancelled {
+            existing.waiterCount += 1
+            inFlightTasks[inFlightKey] = existing
+            return existing.task
         }
-        // detached-justification: offload disk cache read, network fetch, and ImageIO downsampling strictly off MainActor.
+        // detached-justification: offload disk cache read, network fetch, and ImageIO downsampling strictly off MainActor;
+        // cooperative cancellation is driven by `releaseWaiter(forKey:cancelIfLast:)` when the final waiter cancels.
         let newTask = Task.detached(priority: .userInitiated) { [weak self] () -> ImageLoadOutcome in
             guard let self else {
-                return ImageLoadOutcome(image: nil, cacheSource: .none, errorCategory: .cancelled)
+                return ImageLoadOutcome(
+                    image: nil,
+                    cacheSource: .none,
+                    errorCategory: .cancelled,
+                    detailedErrorCategory: .cancelled
+                )
             }
-            defer { self.clearInFlightTask(forKey: memoryKey) }
+            defer { self.clearInFlightTask(forKey: inFlightKey) }
             return await self.loadFromDiskOrNetwork(
                 url: url,
+                refererURL: refererURL,
                 diskKey: diskKey,
                 memoryKey: memoryKey,
-                maxPixelSize: maxPixelSize
+                maxPixelSize: maxPixelSize,
+                bypassCache: bypassCache
             )
         }
-        inFlightTasks[memoryKey] = newTask
+        inFlightTasks[inFlightKey] = InFlightEntry(task: newTask, waiterCount: 1)
         return newTask
+    }
+
+    private func releaseWaiter(forKey key: String, cancelIfLast: Bool) {
+        var taskToCancel: Task<ImageLoadOutcome, Never>?
+        lock.lock()
+        if var entry = inFlightTasks[key] {
+            entry.waiterCount = max(0, entry.waiterCount - 1)
+            if entry.waiterCount == 0 && cancelIfLast {
+                taskToCancel = entry.task
+                inFlightTasks.removeValue(forKey: key)
+            } else {
+                inFlightTasks[key] = entry
+            }
+        }
+        lock.unlock()
+        taskToCancel?.cancel()
     }
 
     private func clearInFlightTask(forKey key: String) {
@@ -195,16 +283,52 @@ public final class RemoteImageCache: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func makeImageRequest(
+        fetchURL: URL,
+        refererURL: URL?,
+        bypassCache: Bool
+    ) -> URLRequest {
+        let lowerHost = fetchURL.host?.lowercased() ?? ""
+        var request = URLRequest(
+            url: fetchURL,
+            cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad,
+            timeoutInterval: 15
+        )
+        request.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        if lowerHost.contains("wikimedia.org") || lowerHost.contains("wikipedia.org") {
+            request.setValue(
+                "ReaderPod/1.0 (https://getreaderpod.app; ios)",
+                forHTTPHeaderField: "User-Agent"
+            )
+        } else {
+            request.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+                forHTTPHeaderField: "User-Agent"
+            )
+        }
+        if let refererURL {
+            request.setValue(refererURL.absoluteString, forHTTPHeaderField: "Referer")
+        } else if lowerHost.contains("mmbiz.qpic.cn") || lowerHost.contains("qpic.cn") {
+            request.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
+        }
+        return request
+    }
+
     private func loadFromDiskOrNetwork(
         url: URL,
+        refererURL: URL?,
         diskKey: String,
         memoryKey: String,
-        maxPixelSize: Int
+        maxPixelSize: Int,
+        bypassCache: Bool
     ) async -> ImageLoadOutcome {
-        let lowerHost = url.host?.lowercased() ?? ""
+        if Task.isCancelled {
+            return ImageLoadOutcome(image: nil, cacheSource: .none, errorCategory: .cancelled, detailedErrorCategory: .cancelled)
+        }
 
         let fileURL = diskDirectory.appendingPathComponent(diskKey)
-        if let data = try? Data(contentsOf: fileURL),
+        if !bypassCache,
+           let data = try? Data(contentsOf: fileURL),
            let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) {
             storeInMemory(image, forKey: memoryKey)
             touchDiskFile(at: fileURL)
@@ -223,55 +347,136 @@ public final class RemoteImageCache: @unchecked Sendable {
             return url
         }()
 
-        var request = URLRequest(
-            url: fetchURL,
-            cachePolicy: .returnCacheDataElseLoad,
-            timeoutInterval: 15
+        var activeReferer = refererURL
+        var usedArticleReferer = (refererURL != nil)
+        var retriedWithReferer = false
+
+        for attempt in 0...1 {
+            if Task.isCancelled {
+                return ImageLoadOutcome(
+                    image: nil,
+                    cacheSource: .network,
+                    errorCategory: .cancelled,
+                    detailedErrorCategory: .cancelled,
+                    usedArticleReferer: usedArticleReferer,
+                    retriedWithReferer: retriedWithReferer
+                )
+            }
+            let request = makeImageRequest(
+                fetchURL: fetchURL,
+                refererURL: activeReferer,
+                bypassCache: bypassCache || attempt > 0
+            )
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                let relCat = ReliabilityErrorCategory.classify(error)
+                let detCat = FeedRefreshErrorCategory.classify(error)
+                return ImageLoadOutcome(
+                    image: nil,
+                    cacheSource: .network,
+                    errorCategory: relCat,
+                    detailedErrorCategory: detCat,
+                    usedArticleReferer: usedArticleReferer,
+                    retriedWithReferer: retriedWithReferer
+                )
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                return ImageLoadOutcome(
+                    image: nil,
+                    cacheSource: .network,
+                    errorCategory: .network,
+                    detailedErrorCategory: .unknown,
+                    usedArticleReferer: usedArticleReferer,
+                    retriedWithReferer: retriedWithReferer
+                )
+            }
+
+            if !(200...299).contains(http.statusCode) {
+                // Signal-driven hotlink recovery (e.g. cdnfile.sspai.com 403 -> retry once with origin Referer).
+                if attempt == 0,
+                   let retryRef = ImageRefererPolicy.retryRefererCandidate(
+                       httpStatus: http.statusCode,
+                       imageURL: fetchURL,
+                       articleReferer: refererURL,
+                       alreadySentReferer: activeReferer
+                   ) {
+                    activeReferer = retryRef
+                    usedArticleReferer = true
+                    retriedWithReferer = true
+                    continue
+                }
+                return ImageLoadOutcome(
+                    image: nil,
+                    cacheSource: .network,
+                    errorCategory: ReliabilityErrorCategory.fromHTTPStatus(http.statusCode),
+                    detailedErrorCategory: FeedRefreshErrorCategory.fromHTTPStatus(http.statusCode),
+                    httpStatus: http.statusCode,
+                    usedArticleReferer: usedArticleReferer,
+                    retriedWithReferer: retriedWithReferer
+                )
+            }
+
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")
+            guard ImageRefererPolicy.isAcceptableImageMIME(contentType) else {
+                return ImageLoadOutcome(
+                    image: nil,
+                    cacheSource: .network,
+                    errorCategory: .invalidMIME,
+                    detailedErrorCategory: .invalidMIME,
+                    httpStatus: http.statusCode,
+                    usedArticleReferer: usedArticleReferer,
+                    retriedWithReferer: retriedWithReferer
+                )
+            }
+
+            guard !Task.isCancelled else {
+                return ImageLoadOutcome(
+                    image: nil,
+                    cacheSource: .network,
+                    errorCategory: .cancelled,
+                    detailedErrorCategory: .cancelled,
+                    httpStatus: http.statusCode,
+                    usedArticleReferer: usedArticleReferer,
+                    retriedWithReferer: retriedWithReferer
+                )
+            }
+
+            guard let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) else {
+                return ImageLoadOutcome(
+                    image: nil,
+                    cacheSource: .network,
+                    errorCategory: .decodeFailed,
+                    detailedErrorCategory: .decodeFailed,
+                    httpStatus: http.statusCode,
+                    usedArticleReferer: usedArticleReferer,
+                    retriedWithReferer: retriedWithReferer
+                )
+            }
+
+            store(data, image: image, diskKey: diskKey, memoryKey: memoryKey)
+            return ImageLoadOutcome(
+                image: image,
+                cacheSource: .network,
+                errorCategory: nil,
+                detailedErrorCategory: nil,
+                httpStatus: http.statusCode,
+                usedArticleReferer: usedArticleReferer,
+                retriedWithReferer: retriedWithReferer
+            )
+        }
+
+        return ImageLoadOutcome(
+            image: nil,
+            cacheSource: .network,
+            errorCategory: .unknown,
+            detailedErrorCategory: .unknown,
+            usedArticleReferer: usedArticleReferer,
+            retriedWithReferer: retriedWithReferer
         )
-        request.setValue("image/*", forHTTPHeaderField: "Accept")
-        if lowerHost.contains("wikimedia.org") || lowerHost.contains("wikipedia.org") {
-            request.setValue(
-                "ReaderPod/1.0 (https://readerpod.app; ios)",
-                forHTTPHeaderField: "User-Agent"
-            )
-        } else {
-            request.setValue(
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
-                forHTTPHeaderField: "User-Agent"
-            )
-        }
-        if lowerHost.contains("mmbiz.qpic.cn") || lowerHost.contains("qpic.cn") {
-            request.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
-        }
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            return ImageLoadOutcome(
-                image: nil,
-                cacheSource: .network,
-                errorCategory: ReliabilityErrorCategory.classify(error)
-            )
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            return ImageLoadOutcome(image: nil, cacheSource: .network, errorCategory: .network)
-        }
-        guard (200...299).contains(http.statusCode) else {
-            return ImageLoadOutcome(
-                image: nil,
-                cacheSource: .network,
-                errorCategory: ReliabilityErrorCategory.fromHTTPStatus(http.statusCode)
-            )
-        }
-        guard let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) else {
-            return ImageLoadOutcome(image: nil, cacheSource: .network, errorCategory: .decodeFailed)
-        }
-
-        store(data, image: image, diskKey: diskKey, memoryKey: memoryKey)
-        return ImageLoadOutcome(image: image, cacheSource: .network, errorCategory: nil)
     }
 
     /// Off-MainActor ImageIO downsampling & immediate pixel buffer decode so Core Animation
@@ -403,11 +608,19 @@ public final class RemoteImageCache: @unchecked Sendable {
 /// Synchronously resolves memory-only (`NSCache`) hits in `init` and performs disk reads +
 /// ImageIO downsampling strictly off MainActor inside `.task(id:)`.
 public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>: View {
+    private struct LoadTaskID: Equatable {
+        let url: URL
+        let retryID: Int
+    }
+
     private let url: URL
+    private let refererURL: URL?
+    private let retryID: Int
     private let placeholderDelay: Duration?
     private let maxPixelSize: Int
     private let telemetrySurface: ReliabilityImageSurface?
     private let onFailure: (() -> Void)?
+    private let onOutcome: ((RemoteImageCache.ImageLoadOutcome) -> Void)?
     private let content: (Image) -> Content
     private let placeholder: () -> Placeholder
     private let failure: () -> Failure
@@ -419,24 +632,32 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
 
     public init(
         url: URL,
+        refererURL: URL? = nil,
+        retryID: Int = 0,
         placeholderDelay: Duration? = nil,
         maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize,
         telemetrySurface: ReliabilityImageSurface? = nil,
         onFailure: (() -> Void)? = nil,
+        onOutcome: ((RemoteImageCache.ImageLoadOutcome) -> Void)? = nil,
         @ViewBuilder content: @escaping (Image) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
         self.url = url
+        self.refererURL = refererURL
+        self.retryID = retryID
         self.placeholderDelay = placeholderDelay
         self.maxPixelSize = maxPixelSize
         self.telemetrySurface = telemetrySurface
         self.onFailure = onFailure
+        self.onOutcome = onOutcome
         self.content = content
         self.placeholder = placeholder
         self.failure = failure
         // Strictly memory-only (NSCache) lookup — zero disk I/O or decode on MainActor.
-        let initial = RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize)
+        let initial = retryID == 0
+            ? RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize)
+            : nil
         self._loadedImage = State(initialValue: initial)
         self._loadedURL = State(initialValue: initial != nil ? url : nil)
         self._showDelayedPlaceholder = State(initialValue: placeholderDelay == nil)
@@ -446,6 +667,7 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
         if loadedURL == url, let loadedImage {
             return loadedImage
         }
+        guard retryID == 0 else { return nil }
         return RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize)
     }
 
@@ -461,13 +683,15 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                 Color.clear
             }
         }
-        .task(id: url) {
+        .task(id: LoadTaskID(url: url, retryID: retryID)) {
+            let isManualRetry = retryID > 0
             // Do not re-emit telemetry on unchanged memory-cache hits during scroll/re-appearance.
-            if loadedURL == url && loadedImage != nil {
+            if !isManualRetry && loadedURL == url && loadedImage != nil {
                 didFail = false
                 return
             }
-            if let cached = RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize) {
+            if !isManualRetry,
+               let cached = RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize) {
                 loadedImage = cached
                 loadedURL = url
                 didFail = false
@@ -492,12 +716,16 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
 
             let outcome = await RemoteImageCache.shared.loadImageOutcome(
                 for: url,
-                maxPixelSize: maxPixelSize
+                refererURL: refererURL,
+                maxPixelSize: maxPixelSize,
+                bypassCache: isManualRetry
             )
             delayTask?.cancel()
             guard !Task.isCancelled else { return }
 
+            onOutcome?(outcome)
             let elapsedMS = timer.elapsedMilliseconds()
+            let statusBucket = ReliabilityErrorCategory.httpStatusBucket(for: outcome.httpStatus)
             if let fetched = outcome.image {
                 loadedImage = fetched
                 loadedURL = url
@@ -509,7 +737,11 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                         result: .success,
                         cacheHit: outcome.cacheSource,
                         durationMS: elapsedMS,
-                        networkState: .online
+                        networkState: .online,
+                        httpStatusBucket: statusBucket,
+                        usedArticleReferer: outcome.usedArticleReferer,
+                        retriedWithReferer: outcome.retriedWithReferer,
+                        isRetry: isManualRetry
                     )
                 }
             } else {
@@ -525,7 +757,11 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                         cacheHit: outcome.cacheSource,
                         errorCategory: errorCat,
                         durationMS: elapsedMS,
-                        networkState: networkState
+                        networkState: networkState,
+                        httpStatusBucket: statusBucket,
+                        usedArticleReferer: outcome.usedArticleReferer,
+                        retriedWithReferer: outcome.retriedWithReferer,
+                        isRetry: isManualRetry
                     )
                 }
             }
@@ -541,6 +777,7 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
 /// rendering `CachedRemoteImage` inside a clipped `Color.clear.overlay`.
 public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
     private let url: URL?
+    private let refererURL: URL?
     private let fixedHeight: CGFloat?
     private let aspectRatioValue: CGFloat?
     private let cornerRadius: CGFloat
@@ -557,6 +794,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
 
     public init(
         url: URL?,
+        refererURL: URL? = nil,
         height: CGFloat,
         cornerRadius: CGFloat = 0,
         contentMode: ContentMode = .fill,
@@ -568,6 +806,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         @ViewBuilder failure: @escaping () -> Failure
     ) {
         self.url = url
+        self.refererURL = refererURL
         self.fixedHeight = height
         self.aspectRatioValue = nil
         self.cornerRadius = cornerRadius
@@ -582,6 +821,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
 
     public init(
         url: URL?,
+        refererURL: URL? = nil,
         aspectRatio: CGFloat,
         cornerRadius: CGFloat = 0,
         contentMode: ContentMode = .fill,
@@ -593,6 +833,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         @ViewBuilder failure: @escaping () -> Failure
     ) {
         self.url = url
+        self.refererURL = refererURL
         self.fixedHeight = nil
         self.aspectRatioValue = aspectRatio
         self.cornerRadius = cornerRadius
@@ -609,6 +850,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
     /// size to expand or overflow parent bounds.
     public init(
         url: URL?,
+        refererURL: URL? = nil,
         fillsParentFrame: Bool,
         cornerRadius: CGFloat = 0,
         contentMode: ContentMode = .fill,
@@ -620,6 +862,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         @ViewBuilder failure: @escaping () -> Failure
     ) {
         self.url = url
+        self.refererURL = refererURL
         self.fixedHeight = nil
         self.aspectRatioValue = nil
         self.cornerRadius = cornerRadius
@@ -645,6 +888,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
                 if let url {
                     CachedRemoteImage(
                         url: url,
+                        refererURL: refererURL,
                         maxPixelSize: targetMaxPixelSize,
                         telemetrySurface: telemetrySurface,
                         onFailure: onFailure,
@@ -678,7 +922,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
                         isShowingFullScreen = true
                     }
                     .fullScreenCover(isPresented: $isShowingFullScreen) {
-                        FullScreenImageViewer(url: url)
+                        FullScreenImageViewer(url: url, refererURL: refererURL)
                             .navigationTransition(.zoom(sourceID: "zoom-\(url.absoluteString)", in: imageZoomNamespace))
                     }
             }
@@ -699,248 +943,5 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         } else {
             Color.clear
         }
-    }
-}
-
-/// Uncropped natural-aspect remote image for editorial charts, diagrams, and embedded tweet photos.
-/// Preserves 100% of the image without cropping top/bottom labels and opens `FullScreenImageViewer` on tap.
-public struct NaturalFitRemoteImage: View {
-    public let url: URL
-    public var cornerRadius: CGFloat = 10
-    public var maxHeight: CGFloat = 440
-    public var surfaceColor: Color = Color.secondary.opacity(0.12)
-    public var onOpenFullScreen: ((URL) -> Void)? = nil
-
-    @State private var isShowingFullScreen: Bool = false
-    @Namespace private var naturalZoomNamespace
-
-    public init(
-        url: URL,
-        cornerRadius: CGFloat = 10,
-        maxHeight: CGFloat = 440,
-        surfaceColor: Color = Color.secondary.opacity(0.12),
-        onOpenFullScreen: ((URL) -> Void)? = nil
-    ) {
-        self.url = url
-        self.cornerRadius = cornerRadius
-        self.maxHeight = maxHeight
-        self.surfaceColor = surfaceColor
-        self.onOpenFullScreen = onOpenFullScreen
-    }
-
-    public var body: some View {
-        let remoteImage = CachedRemoteImage(
-            url: url,
-            maxPixelSize: RemoteImageCache.defaultMaxPixelSize,
-            telemetrySurface: .articleInline,
-            content: { image in
-                image
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: maxHeight)
-                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        if let onOpenFullScreen {
-                            onOpenFullScreen(url)
-                        } else {
-                            isShowingFullScreen = true
-                        }
-                    }
-            },
-            placeholder: {
-                ZStack {
-                    surfaceColor
-                    DelayedProgressIndicator()
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 200)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            },
-            failure: {
-                ZStack {
-                    surfaceColor
-                    Label("Image unavailable offline", systemImage: "photo")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 160)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            }
-        )
-
-        if onOpenFullScreen != nil {
-            remoteImage
-        } else {
-            remoteImage
-                .matchedTransitionSource(id: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace)
-                .fullScreenCover(isPresented: $isShowingFullScreen) {
-                    FullScreenImageViewer(url: url)
-                        .navigationTransition(.zoom(sourceID: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace))
-                }
-        }
-    }
-}
-
-private struct DelayedProgressIndicator: View {
-    @State private var isVisible = false
-
-    var body: some View {
-        Group {
-            if isVisible {
-                ProgressView()
-            }
-        }
-        .task {
-            try? await Task.sleep(for: .milliseconds(150))
-            if !Task.isCancelled {
-                isVisible = true
-            }
-        }
-    }
-}
-
-/// Native full-screen zoomable lightbox viewer for article banners, inline diagrams, and tweet media.
-public struct FullScreenImageViewer: View {
-    public let url: URL
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var scale: CGFloat = 1.0
-    @State private var lastScale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
-    @State private var dismissDragY: CGFloat = 0
-
-    public init(url: URL) {
-        self.url = url
-    }
-
-    public var body: some View {
-        ZStack {
-            CachedRemoteImage(
-                url: url,
-                placeholderDelay: .milliseconds(150),
-                maxPixelSize: 2400,
-                telemetrySurface: .fullScreen,
-                content: { image in
-                    image
-                        .resizable()
-                        .scaledToFit()
-                        .scaleEffect(scale)
-                        .offset(x: offset.width, y: offset.height + dismissDragY)
-                        .gesture(
-                            MagnifyGesture()
-                                .onChanged { value in
-                                    let proposed = lastScale * value.magnification
-                                    scale = min(max(proposed, 1.0), 4.5)
-                                }
-                                .onEnded { _ in
-                                    if scale <= 1.02 {
-                                        withAnimation(.snappy(duration: 0.22)) {
-                                            scale = 1.0
-                                            lastScale = 1.0
-                                            offset = .zero
-                                            lastOffset = .zero
-                                        }
-                                    } else {
-                                        lastScale = scale
-                                    }
-                                }
-                        )
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 12)
-                                .onChanged { value in
-                                    if scale > 1.05 {
-                                        offset = CGSize(
-                                            width: lastOffset.width + value.translation.width,
-                                            height: lastOffset.height + value.translation.height
-                                        )
-                                    } else if abs(value.translation.height) > abs(value.translation.width) {
-                                        dismissDragY = value.translation.height
-                                    }
-                                }
-                                .onEnded { value in
-                                    if scale > 1.05 {
-                                        lastOffset = offset
-                                    } else if abs(value.translation.height) > 110 {
-                                        dismiss()
-                                    } else {
-                                        withAnimation(.snappy(duration: 0.22)) {
-                                            dismissDragY = 0
-                                        }
-                                    }
-                                }
-                        )
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            withAnimation(.snappy(duration: 0.24)) {
-                                if scale > 1.1 {
-                                    scale = 1.0
-                                    lastScale = 1.0
-                                    offset = .zero
-                                    lastOffset = .zero
-                                } else {
-                                    scale = 2.5
-                                    lastScale = 2.5
-                                }
-                            }
-                        }
-                },
-                placeholder: {
-                    ProgressView()
-                        .tint(.white)
-                },
-                failure: {
-                    VStack(spacing: 10) {
-                        Image(systemName: "photo")
-                            .font(.largeTitle)
-                            .foregroundStyle(.white.opacity(0.6))
-                        Text("Image unavailable")
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            HStack {
-                ShareLink(item: url) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
-                        .contentShape(Circle())
-                }
-                .accessibilityLabel("Share image")
-
-                Spacer()
-
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close image viewer")
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 8)
-        }
-        .background {
-            Color.black
-                .opacity(max(0.35, 1.0 - abs(dismissDragY) / 360.0))
-                .ignoresSafeArea()
-        }
-        .preferredColorScheme(.dark)
     }
 }

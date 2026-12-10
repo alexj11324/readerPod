@@ -321,3 +321,79 @@ def test_content_g_cross_language_feed_conformance(users):
         assert article.title == tc["expected"]["first_entry"]["title"]
         assert article.word_count >= tc["expected"]["first_entry"]["min_word_count"]
 
+
+@pytest.mark.django_db
+def test_sspai_summary_only_and_truncated_content_encoded_never_marked_ready(users):
+    """Issue #49: sspai.com real RSS feed & truncated content:encoded must queue for full extraction."""
+    from pathlib import Path
+
+    from apps.ingestion.service import classify_body_completeness
+    from apps.library.models import CanonicalArticle
+
+    # 1. Live-captured sspai.com/feed golden fixture -> all 10 entries summary_only -> QUEUED + PARTIAL_EXTRACTION
+    sspai_xml = (
+        Path(__file__).resolve().parents[4]
+        / "infra"
+        / "workers"
+        / "__tests__"
+        / "fixtures"
+        / "sspai-feed.xml"
+    ).read_text(encoding="utf-8")
+    feed = FeedSource.objects.create(canonical_feed_url="https://sspai.com/feed", title="少数派")
+    FeedSubscription.objects.create(user=users["alice"], feed=feed)
+    result = poll_feed_source(
+        feed,
+        fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=200, body=sspai_xml),
+    )
+    assert result.status == "ok"
+    assert result.entries_created == 10
+
+    apple_at_work = LibraryItem.objects.select_related("article").get(
+        user=users["alice"],
+        article__canonical_url="https://sspai.com/post/120244",
+    )
+    assert apple_at_work.import_status == LibraryItem.ImportStatus.QUEUED
+    assert apple_at_work.article.access_state == CanonicalArticle.AccessState.PARTIAL_EXTRACTION
+
+    # 2. Truncated content:encoded (> 120 chars with '...查看全文' or '... Read more') MUST NOT classify as full
+    has_full_zh, comp_zh = classify_body_completeness(
+        "<p>" + ("这是一段足够长但被截断的少数派文章内容预览，" * 8) + '...<a href="https://sspai.com/post/1">查看全文</a></p>',
+        ("这是一段足够长但被截断的少数派文章内容预览，" * 8) + "...查看全文",
+        "短摘要",
+    )
+    assert has_full_zh is False
+    assert comp_zh in ("summary_only", "partial")
+
+    has_full_en, comp_en = classify_body_completeness(
+        "<p>" + ("This long teaser looks substantial in length but ends with a link. " * 5) + '<a href="https://example.com/p">Read more</a></p>',
+        ("This long teaser looks substantial in length but ends with a link. " * 5) + "Read more",
+        "Short teaser",
+    )
+    assert has_full_en is False
+    assert comp_en in ("summary_only", "partial")
+
+    # 3. Genuine non-truncated full content:encoded -> full + READY
+    full_rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+      <channel>
+        <title>Full Essays</title>
+        <link>https://full.example.org</link>
+        <item>
+          <title>Complete Essay</title>
+          <link>https://full.example.org/complete</link>
+          <description>Short teaser.</description>
+          <content:encoded><![CDATA[<p>This is a complete multi-sentence essay delivered cleanly inside the feed without any truncation markers or read-more links, ensuring verified full body completeness across Edge, Django, and iOS clients.</p>]]></content:encoded>
+        </item>
+      </channel>
+    </rss>"""
+    full_feed = FeedSource.objects.create(canonical_feed_url="https://full.example.org/feed", title="Full")
+    FeedSubscription.objects.create(user=users["alice"], feed=full_feed)
+    poll_feed_source(full_feed, fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=200, body=full_rss))
+    full_item = LibraryItem.objects.select_related("article").get(
+        user=users["alice"],
+        article__canonical_url="https://full.example.org/complete",
+    )
+    assert full_item.import_status == LibraryItem.ImportStatus.READY
+    assert full_item.article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+
+

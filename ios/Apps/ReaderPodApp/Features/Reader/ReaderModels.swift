@@ -121,6 +121,8 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let publisherLogoDarkURL: String?
     public let publisherLogoSVGURL: String?
     public let publisherIconURL: String?
+    public let bodyCompleteness: BodyCompleteness
+    public let contentVersion: Int
 
     public init(
         id: String,
@@ -155,7 +157,9 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         publisherLogoURL: String? = nil,
         publisherLogoDarkURL: String? = nil,
         publisherLogoSVGURL: String? = nil,
-        publisherIconURL: String? = nil
+        publisherIconURL: String? = nil,
+        bodyCompleteness: BodyCompleteness? = nil,
+        contentVersion: Int = 1
     ) {
         self.id = id
         self.articleID = articleID
@@ -190,6 +194,19 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         self.publisherLogoDarkURL = publisherLogoDarkURL
         self.publisherLogoSVGURL = publisherLogoSVGURL
         self.publisherIconURL = publisherIconURL
+        if let bodyCompleteness {
+            self.bodyCompleteness = bodyCompleteness
+        } else {
+            let proseCount = blocks.filter { $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover" }.count
+            if proseCount >= 3 {
+                self.bodyCompleteness = .full
+            } else if !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.bodyCompleteness = .summaryOnly
+            } else {
+                self.bodyCompleteness = .empty
+            }
+        }
+        self.contentVersion = max(1, contentVersion)
     }
 
     public var primaryAuthor: String {
@@ -2454,6 +2471,28 @@ final class ReaderOpenTelemetryTracker {
         )
     }
 
+    func recordUnexpectedReplaceIfNeeded(
+        startedWithPlaceholder: Bool,
+        initialItem: LibraryItemViewModel,
+        updatedItem: LibraryItemViewModel,
+        preservedScrollAnchor: Bool,
+        isOffline: Bool
+    ) {
+        guard !startedWithPlaceholder, updatedItem.contentVersion != initialItem.contentVersion else { return }
+        LiveServicesManager.reliabilityTelemetry.recordReaderUnexpectedContentReplace(
+            operationID: UUID().uuidString.lowercased(),
+            sourceType: ReliabilitySourceType(sourceType: updatedItem.sourceType, isRSS: updatedItem.savedVia == .rss),
+            previousCompleteness: initialItem.bodyCompleteness,
+            newCompleteness: updatedItem.bodyCompleteness,
+            previousBlockCount: initialItem.blocks.count,
+            newBlockCount: updatedItem.blocks.count,
+            contentVersion: updatedItem.contentVersion,
+            preservedScrollAnchor: preservedScrollAnchor,
+            blockedDowngrade: false,
+            networkState: ReliabilityNetworkState(isOffline: isOffline)
+        )
+    }
+
     private func classifyBodyCompleteness(
         item: LibraryItemViewModel,
         blocks: [ContentBlock],
@@ -2461,6 +2500,9 @@ final class ReaderOpenTelemetryTracker {
     ) -> ReliabilityBodyCompleteness {
         if item.accessState == .paywallPreview {
             return .paywallPreview
+        }
+        if item.bodyCompleteness != .unknown {
+            return ReliabilityBodyCompleteness(bodyCompleteness: item.bodyCompleteness)
         }
         if blocks.isEmpty {
             return .empty
