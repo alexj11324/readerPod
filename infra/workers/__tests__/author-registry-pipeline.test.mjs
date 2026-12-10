@@ -3153,55 +3153,6 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "name_mismatch");
   });
 
-  it("finds records stored under legacy decomposed Unicode composite keys", async () => {
-    const bucket = createMemoryR2();
-    const decomposed = "Jose\u0301 Alvarez";
-    const legacySlug = decomposed
-      .trim()
-      .toLowerCase()
-      .replace(/^@+/, "")
-      .replace(/[^\p{L}\p{N}]+/gu, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .replace(/\s+/g, "-");
-    const nowIso = new Date().toISOString();
-    const record = {
-      schema_version: 2,
-      bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
-      author_id: "11111111-1111-5111-8111-111111111111",
-      domain: "editorial.example",
-      display_name: decomposed,
-      normalized_name: decomposed.toLowerCase(),
-      is_personal_site: false,
-      avatar_source_url: null,
-      avatar_r2_key: null,
-      avatar_source: "none",
-      avatar_license: null,
-      avatar_attribution: null,
-      feed_url: null,
-      profile_url: null,
-      rsshub_route: null,
-      bio: null,
-      same_as: [],
-      articles: [],
-      article_count: 0,
-      source: "none",
-      enrichment_layer: "none",
-      enrichment_status: "partial",
-      identity_conflict: false,
-      cached_at: nowIso,
-      updated_at: nowIso,
-    };
-    await bucket.put(`authors/by-key/editorial.example::${legacySlug}.json`, JSON.stringify(record));
-
-    const lookup = await lookupAuthorRegistry(
-      { CONTENT_BUCKET: bucket },
-      { domain: "editorial.example", authorName: "José Alvarez" }
-    );
-    assert.equal(lookup.hit, true);
-    assert.equal(lookup.record?.author_id, record.author_id);
-  });
-
   it("accepts reordered and canonically equivalent accented byline names", async () => {
     const reordered = await disambiguateAuthorIdentityWithJev(
       {

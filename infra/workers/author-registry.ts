@@ -276,7 +276,6 @@ export function normalizeRegistryDomain(raw: string | null | undefined): string 
 
 export function normalizeAuthorKeyName(name: string | null | undefined): string {
   return (name || "")
-    .normalize("NFC")
     .trim()
     .toLowerCase()
     .replace(/^@+/, "")
@@ -289,32 +288,6 @@ export function normalizeAuthorKeySlug(name: string | null | undefined): string 
   const norm = normalizeAuthorKeyName(name);
   if (!norm) return "";
   return norm.replace(/\s+/g, "-").slice(0, 120);
-}
-
-function normalizeLegacyAuthorKeySlug(name: string | null | undefined): string {
-  const norm = (name || "")
-    .trim()
-    .toLowerCase()
-    .replace(/^@+/, "")
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return norm ? norm.replace(/\s+/g, "-").slice(0, 120) : "";
-}
-
-function authorRegistryByLegacyCompositeKey(domain: string, authorName: string): string {
-  const cleanDomain = normalizeRegistryDomain(domain);
-  const slug = normalizeLegacyAuthorKeySlug(authorName);
-  return `authors/by-key/${cleanDomain}::${slug || "__site__"}.json`;
-}
-
-function authorRegistryLegacyCompositeKeys(domain: string, authorName: string): string[] {
-  const keys: string[] = [];
-  for (const variant of [authorName, authorName.normalize("NFC"), authorName.normalize("NFD")]) {
-    const key = authorRegistryByLegacyCompositeKey(domain, variant);
-    if (!keys.includes(key)) keys.push(key);
-  }
-  return keys;
 }
 
 export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): string | null {
@@ -1121,11 +1094,6 @@ export async function lookupAuthorRegistry(
     const compositeCandidates: string[] = [];
     if (cleanName) {
       compositeCandidates.push(authorRegistryByCompositeKey(cleanDomain, cleanName));
-      for (const legacyCompositeKey of authorRegistryLegacyCompositeKeys(cleanDomain, cleanName)) {
-        if (!compositeCandidates.includes(legacyCompositeKey)) {
-          compositeCandidates.push(legacyCompositeKey);
-        }
-      }
     }
     if (cleanHandle) {
       const handleKey = authorRegistryByCompositeKey(cleanDomain, cleanHandle);
@@ -1310,12 +1278,6 @@ export async function saveAuthorRegistryRecord(
   );
   const writtenCompositeKeys = new Set<string>([primaryCompositeKey]);
   writes.push(bucket.put(primaryCompositeKey, serialized, jsonMeta));
-  for (const legacyCompositeKey of authorRegistryLegacyCompositeKeys(record.domain, record.display_name)) {
-    if (!writtenCompositeKeys.has(legacyCompositeKey)) {
-      writtenCompositeKeys.add(legacyCompositeKey);
-      writes.push(bucket.put(legacyCompositeKey, serialized, jsonMeta));
-    }
-  }
 
   // 3. Extra composite keys (e.g. caller requested domain/name alias or X handle)
   for (const extra of options.extraCompositeKeys || []) {

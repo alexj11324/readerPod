@@ -1538,7 +1538,7 @@ export function extractTargetPersonIdentityLinksFromHtml(
   baseUrl: string,
   targetName: string
 ): { sameAs: string[]; authorUrl: string | null } {
-  const normalizedTarget = normalizeAuthorKeyName(targetName);
+  const normalizedTarget = normalizeAuthorKeyName(targetName.normalize("NFC"));
   if (!normalizedTarget) return { sameAs: [], authorUrl: null };
 
   const sameAsSet = new Set<string>();
@@ -1549,7 +1549,7 @@ export function extractTargetPersonIdentityLinksFromHtml(
     const node = value as Record<string, unknown>;
     if (requirePersonType && !isPersonType(node["@type"])) return;
     if (isOrganizationType(node["@type"]) && !isPersonType(node["@type"])) return;
-    if (typeof node.name !== "string" || normalizeAuthorKeyName(node.name) !== normalizedTarget) return;
+    if (typeof node.name !== "string" || normalizeAuthorKeyName(node.name.normalize("NFC")) !== normalizedTarget) return;
 
     if (!authorUrl && typeof node.url === "string") {
       const resolvedUrl = resolveAbsoluteHttpUrl(node.url, baseUrl);
