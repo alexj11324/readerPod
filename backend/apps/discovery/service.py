@@ -587,6 +587,31 @@ def get_or_create_preferences(user: UserProfile) -> UserPreference:
     return pref
 
 
+def get_dismissed_article_urls(user: UserProfile | None) -> list[str]:
+    """Resolve canonical URLs for article-level Discover dismissals stored as catalog/article UUIDs."""
+    if user is None:
+        return []
+    raw_values = list(
+        UserDiscoveryFeedback.objects.filter(
+            user=user,
+            target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+        ).values_list("target_value", flat=True)
+    )
+    uuid_values: list[UUID] = []
+    for raw in raw_values:
+        try:
+            uuid_values.append(UUID(str(raw)))
+        except (TypeError, ValueError):
+            continue
+    if not uuid_values:
+        return []
+    return list(
+        CatalogItem.objects.filter(Q(id__in=uuid_values) | Q(article_id__in=uuid_values)).values_list(
+            "canonical_url", flat=True
+        )
+    )
+
+
 def get_dismissed_counts(user: UserProfile) -> dict[str, int]:
     counts = {"articles": 0, "authors": 0, "sources": 0, "topics": 0}
     mapping = {
@@ -1645,6 +1670,7 @@ def build_discover_feed(
         "personalization_state": personalization_state,
         "generated_at": ts,
         "sections": sections_payload,
+        "dismissed_article_urls": get_dismissed_article_urls(user),
     }
 
     # Persist snapshot for active users / cold-start (invalidated immediately on feedback/preferences/reset)

@@ -15,6 +15,7 @@ from apps.discovery.service import (
     _build_tinql_query,
     _ordered_lexical_query_terms,
     build_discover_feed,
+    get_dismissed_article_urls,
     record_discover_url_signal,
 )
 from apps.extraction.security import canonicalize_url
@@ -126,6 +127,27 @@ def test_edge_url_negative_signal_suppresses_resolved_catalog_item() -> None:
     feedback = UserDiscoveryFeedback.objects.get(user=user)
     assert feedback.target_type == UserDiscoveryFeedback.TargetType.ARTICLE
     assert feedback.target_value == str(item.id)
+
+
+@pytest.mark.django_db
+def test_dismissed_article_urls_resolve_catalog_and_article_uuid_targets() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="dismissed_urls_user", email="dismissed-urls@example.com")
+    item = _make_item(
+        slug="hidden-classic",
+        title="Hidden Classic",
+        domain="hidden.example.org",
+        topics=["ai"],
+        published_at=now - timedelta(days=400),
+    )
+    UserDiscoveryFeedback.objects.create(
+        user=user,
+        target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+        target_value=str(item.id),
+        feedback_kind="not_interested",
+    )
+
+    assert get_dismissed_article_urls(user) == [item.canonical_url]
 
 
 @pytest.mark.django_db

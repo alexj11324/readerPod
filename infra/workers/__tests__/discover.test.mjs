@@ -378,6 +378,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const djangoFeedPayload = {
       personalization_state: "personalized",
       generated_at: "2026-12-10T00:00:00Z",
+      dismissed_article_urls: ["https://quantamagazine.org/articles/ai-models-1"],
       sections: [
         {
           section_key: "for_you",
@@ -443,6 +444,13 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(forYou.cards[0].catalog_item_id, backendStableId);
       assert.equal(forYou.cards[0].article_id, backendStableId);
       assert.ok(merged.sections.some((section) => section.section_key === "deep_reads"));
+      assert.equal(
+        merged.sections.some((section) =>
+          (section.cards || []).some((card) => card.canonical_url === "https://quantamagazine.org/articles/ai-models-1")
+        ),
+        false,
+        "PostgreSQL article dismissals must filter cards retained from Edge browsing sections"
+      );
       assert.equal(seen[0]?.path, "/v1/discover/feed");
       assert.equal(seen[0]?.authorization, "Bearer clerk-test-token");
 

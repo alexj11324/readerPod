@@ -145,6 +145,7 @@ class DiscoverFeedResponseSchema(Schema):
     personalization_state: PersonalizationStateLiteral
     generated_at: datetime
     sections: list[DiscoverSectionSchema]
+    dismissed_article_urls: list[str] = Field(default_factory=list)
 
 
 class DiscoverSectionPageResponseSchema(Schema):

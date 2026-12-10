@@ -1159,6 +1159,23 @@ export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, un
     }
   }
 
+  const backendDismissedCanonicalUrls = new Set<string>();
+  if (Array.isArray(backendPayload.dismissed_article_urls)) {
+    for (const rawUrl of backendPayload.dismissed_article_urls) {
+      if (typeof rawUrl !== "string") continue;
+      const canonical = canonicalizeUrl(rawUrl) || rawUrl.trim();
+      if (canonical) backendDismissedCanonicalUrls.add(canonical);
+    }
+  }
+  const isBackendDismissedCard = (card: unknown): boolean => {
+    if (!card || typeof card !== "object" || Array.isArray(card)) return false;
+    const rawCanonical = canonicalUrlFromApiCard(card as DiscoverApiCardPayload);
+    const canonical = canonicalizeUrl(rawCanonical) || rawCanonical;
+    return Boolean(canonical && backendDismissedCanonicalUrls.has(canonical));
+  };
+  const filterBackendDismissedCards = (cards: unknown[]): unknown[] =>
+    cards.filter((card) => !isBackendDismissedCard(card));
+
   const usedCanonicalUrls = new Set<string>();
   const mergedSections: DiscoverApiSectionPayload[] = [];
   const filterUnusedCards = (cards: unknown[]): unknown[] => {
@@ -1188,6 +1205,13 @@ export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, un
         : typeof edgeSection.slug === "string"
           ? edgeSection.slug
           : "";
+    const edgeCards = Array.isArray(edgeSection.cards) ? edgeSection.cards : [];
+    const visibleEdgeCards = filterBackendDismissedCards(edgeCards);
+    const visibleEdgeSection: DiscoverApiSectionPayload = {
+      ...edgeSection,
+      cards: visibleEdgeCards,
+      items: visibleEdgeCards,
+    };
     if (key === "for_you") {
       const backendForYou = backendByKey.get("for_you");
       const backendCards = backendForYou && Array.isArray(backendForYou.cards) ? backendForYou.cards : [];
@@ -1195,14 +1219,14 @@ export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, un
         const filteredCards = filterUnusedCards(backendCards);
         const cards = filteredCards.length > 0 ? filteredCards : backendCards;
         mergedSections.push({
-          ...edgeSection,
+          ...visibleEdgeSection,
           cards,
           items: cards,
           has_more: Boolean(backendForYou.has_more),
         });
       } else {
-        markEdgeSectionUsed(edgeSection);
-        mergedSections.push(edgeSection);
+        markEdgeSectionUsed(visibleEdgeSection);
+        mergedSections.push(visibleEdgeSection);
       }
 
       const becauseYouRead = backendByKey.get("because_you_read");
@@ -1219,8 +1243,10 @@ export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, un
       }
       continue;
     }
-    markEdgeSectionUsed(edgeSection);
-    mergedSections.push(edgeSection);
+    if (visibleEdgeCards.length > 0) {
+      markEdgeSectionUsed(visibleEdgeSection);
+      mergedSections.push(visibleEdgeSection);
+    }
   }
 
   return {

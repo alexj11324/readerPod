@@ -383,6 +383,12 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DiscoverSection'
+        dismissed_article_urls:
+          type: array
+          description: Canonical URLs hidden by the authenticated reader, used by hybrid Edge serving to suppress stale R2 browsing-section cards.
+          items:
+            type: string
+            format: uri
 
     DiscoverSection:
       type: object
