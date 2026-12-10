@@ -132,7 +132,7 @@ As a reader following independent writers and publications, I want to subscribe 
 - **TranscriptDocument**: Structured transcript attached to a video/podcast `CanonicalArticle` (`id`, `article_id`, `audio_language`, `transcript_language`, `source_kind`: `manual_caption|auto_caption|rss_transcript|authorized_provider|stt`, `audio_version_hash`, `segments`: ordered `[locator_id, start_ms, end_ms, speaker, text]`).
 - **LibraryItem**: Per-user library entry (`id`, `user_id`, `article_id`, `state`: `inbox|queue|archive`, `queue_order`, `is_pinned`, `is_favorite`, `tags`, `note`, `progress_locator_id`, `progress_ratio`, `saved_via`: `manual|share_extension|authorized_web|rss`, `import_status`: `queued|processing|ready|fallback|failed`, `saved_at`, `archived_at`).
 - **FeedSubscription**: Per-user subscription (`id`, `user_id`, `feed_id`, `status`: `active|paused|error`, `last_error_code`, `created_at`) linked to a shared `FeedSource` (`canonical_feed_url`, `etag`, `last_modified`, `next_poll_at`, `consecutive_failures`).
-- **ImportJob**: Idempotent async ingestion record (`id`, `idempotency_key`, `user_id`, `submitted_url`, `source_type`, `status`, `retry_count`, `error_category`, `cost_units`, `created_at`, `completed_at`).
+- **ImportJob**: Idempotent async ingestion record (`id`, `idempotency_key`, `user_id`, `submitted_url`, `source_type`, `status`, `retry_count`, `processing_started_at` short lease for safe queue redelivery/crash recovery, `error_category`, `cost_units`, `created_at`, `completed_at`).
 
 ## Success Criteria *(mandatory)*
 

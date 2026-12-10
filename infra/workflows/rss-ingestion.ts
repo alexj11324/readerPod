@@ -16,6 +16,7 @@ export interface IngestionEnv {
   RSS_INGESTION_WORKFLOW: Workflow<RssIngestionParams>;
   BACKEND_ORIGIN?: string;
   INTERNAL_WORKER_SECRET?: string;
+  WORKER_SHARED_SECRET?: string;
 }
 
 export interface RssPollQueueMessage {
@@ -59,23 +60,23 @@ export interface RssIngestionParams {
 
 interface DueFeedDescriptor {
   id: string;
-  canonicalFeedUrl: string;
+  canonical_feed_url: string;
   etag?: string;
-  lastModified?: string;
+  last_modified?: string;
 }
 
 interface PollFeedOutcome {
-  feedId: string;
+  feed_id: string;
   status: "ok" | "not_modified" | "error";
-  entriesCreated: number;
-  entriesSkipped: number;
-  newImportJobs?: Array<{
-    jobId: string;
+  entries_created: number;
+  entries_skipped: number;
+  new_import_jobs?: Array<{
+    job_id: string;
     url: string;
-    userId?: string;
-    sourceType?: string;
+    user_id?: string;
+    source_type?: string;
   }>;
-  errorCode?: string;
+  error_code?: string;
 }
 
 export interface RssWorkflowSummary {
@@ -159,8 +160,9 @@ function buildBackendHeaders(env: IngestionEnv, idempotencyKey: string): Headers
     Accept: "application/json",
     "Idempotency-Key": idempotencyKey,
   };
-  if (env.INTERNAL_WORKER_SECRET) {
-    headers["X-ReaderPod-Worker-Secret"] = env.INTERNAL_WORKER_SECRET;
+  const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (workerSecret) {
+    headers["X-Worker-Secret"] = workerSecret;
   }
   return headers;
 }
@@ -362,7 +364,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
           return [
             {
               id: params.feedId,
-              canonicalFeedUrl: params.feedUrl || "",
+              canonical_feed_url: params.feedUrl || "",
             },
           ];
         }
@@ -407,9 +409,9 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               `/v1/internal/feeds/${encodeURIComponent(feed.id)}/poll`,
               {
                 feed_id: feed.id,
-                canonical_feed_url: feed.canonicalFeedUrl,
+                canonical_feed_url: feed.canonical_feed_url,
                 etag: feed.etag,
-                last_modified: feed.lastModified,
+                last_modified: feed.last_modified,
                 triggered_at: params.triggeredAt,
               },
               feedIdempotencyKey
@@ -419,7 +421,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
 
         feedsSucceeded += 1;
 
-        if (outcome.newImportJobs && outcome.newImportJobs.length > 0) {
+        if (outcome.new_import_jobs && outcome.new_import_jobs.length > 0) {
           const enqueuedCount = await step.do(
             `enqueue-feed-imports-${feed.id}`,
             {
@@ -431,21 +433,23 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               timeout: "20 seconds",
             },
             async (): Promise<number> => {
-              const jobs = outcome.newImportJobs ?? [];
-              await this.env.IMPORT_QUEUE.sendBatch(
-                jobs.map((job) => ({
-                  body: {
-                    kind: "import_job" as const,
-                    jobId: job.jobId,
-                    url: job.url,
-                    userId: job.userId,
-                    sourceType: job.sourceType,
-                    idempotencyKey: `rss-import:${feed.id}:${job.jobId}`,
-                    enqueuedAt: new Date().toISOString(),
-                  },
-                  contentType: "json" as const,
-                }))
-              );
+              const jobs = outcome.new_import_jobs ?? [];
+              const messages = jobs.map((job) => ({
+                body: {
+                  kind: "import_job" as const,
+                  jobId: job.job_id,
+                  url: job.url,
+                  userId: job.user_id,
+                  sourceType: job.source_type,
+                  idempotencyKey: `rss-import:${feed.id}:${job.job_id}`,
+                  enqueuedAt: new Date().toISOString(),
+                },
+                contentType: "json" as const,
+              }));
+              // Cloudflare Queues sendBatch accepts at most 100 messages per batch.
+              for (let offset = 0; offset < messages.length; offset += 100) {
+                await this.env.IMPORT_QUEUE.sendBatch(messages.slice(offset, offset + 100));
+              }
               return jobs.length;
             }
           );
@@ -475,7 +479,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               failedAt: new Date().toISOString(),
               payload: {
                 feedId: feed.id,
-                canonicalFeedUrl: feed.canonicalFeedUrl,
+                canonical_feed_url: feed.canonical_feed_url,
                 triggeredAt: params.triggeredAt,
               },
             });
