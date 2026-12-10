@@ -3527,9 +3527,27 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     );
     assert.equal(
       canonicalizeIdentityUrl("https://en.wikipedia.org/wiki/sven_Beckert"),
-      "https://en.wikipedia.org/wiki/Sven_Beckert",
-      "MediaWiki treats the first title letter case-insensitively, so those links must share one identity key"
+      "https://en.wikipedia.org/wiki/sven_Beckert",
+      "canonical identity storage must preserve the exact case-sensitive target URL"
     );
+    assert.equal(
+      canonicalizeIdentityUrl("https://tr.wikipedia.org/wiki/istanbul"),
+      "https://tr.wikipedia.org/wiki/istanbul",
+      "non-English Wikipedia titles must not receive ASCII-only capitalization rewrites"
+    );
+    const enWikiLower = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/sven_Beckert"],
+    });
+    const enWikiUpper = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Sven_Beckert"],
+    });
+    assert.equal(enWikiLower, enWikiUpper, "English Wikipedia first-letter aliases must share one deterministic author identity");
     assert.equal(
       canonicalizeIdentityUrl("https://profiles.example/author?id=123&utm_source=share"),
       "https://profiles.example/author?id=123"
