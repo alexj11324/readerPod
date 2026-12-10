@@ -16,6 +16,7 @@ export interface IngestionEnv {
   RSS_INGESTION_WORKFLOW: Workflow<RssIngestionParams>;
   BACKEND_ORIGIN?: string;
   INTERNAL_WORKER_SECRET?: string;
+  WORKER_SHARED_SECRET?: string;
 }
 
 export interface RssPollQueueMessage {
@@ -159,8 +160,9 @@ function buildBackendHeaders(env: IngestionEnv, idempotencyKey: string): Headers
     Accept: "application/json",
     "Idempotency-Key": idempotencyKey,
   };
-  if (env.INTERNAL_WORKER_SECRET) {
-    headers["X-Worker-Secret"] = env.INTERNAL_WORKER_SECRET;
+  const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (workerSecret) {
+    headers["X-Worker-Secret"] = workerSecret;
   }
   return headers;
 }

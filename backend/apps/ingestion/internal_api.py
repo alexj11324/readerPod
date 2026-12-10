@@ -129,7 +129,7 @@ def poll_internal_feed(request: Any, feed_id: UUID, payload: InternalPollFeedReq
             ),
         )
 
-    result = poll_feed_source(feed)
+    result = poll_feed_source(feed, create_import_jobs=True)
     return Status(
         200,
         InternalPollFeedResponseSchema(
@@ -137,7 +137,7 @@ def poll_internal_feed(request: Any, feed_id: UUID, payload: InternalPollFeedReq
             status=result.status,
             entries_created=result.entries_created,
             entries_skipped=result.entries_skipped,
-            new_import_jobs=[],
+            new_import_jobs=[InternalImportJobSchema(**job) for job in (result.new_import_jobs or [])],
             error_code=result.error_code,
         ),
     )

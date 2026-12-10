@@ -26,7 +26,7 @@ test("legacy import-job queue messages use the backend worker-secret contract", 
     let acked = 0;
     const env = {
       BACKEND_ORIGIN: "https://backend.example.test",
-      INTERNAL_WORKER_SECRET: "worker-secret-test",
+      WORKER_SHARED_SECRET: "worker-secret-test",
       INGESTION_DLQ: { send: async () => undefined },
     };
     await handleIngestionQueue(
@@ -112,7 +112,7 @@ test("due-feed workflow consumes the snake_case internal API contract", async ()
     const sentBatches = [];
     const env = {
       BACKEND_ORIGIN: "https://backend.example.test",
-      INTERNAL_WORKER_SECRET: "worker-secret-test",
+      WORKER_SHARED_SECRET: "worker-secret-test",
       IMPORT_QUEUE: {
         sendBatch: async (messages) => { sentBatches.push(messages); },
       },

@@ -396,6 +396,8 @@ def test_sspai_summary_only_and_truncated_content_encoded_never_marked_ready(use
     )
     assert full_item.import_status == LibraryItem.ImportStatus.READY
     assert full_item.article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+    assert full_item.article.content_json or full_item.article.r2_markdown_key or full_item.article.r2_content_key
+    assert full_item.article.word_count > 20
 
 
 
@@ -440,8 +442,11 @@ def test_internal_due_feeds_and_poll_use_worker_secret_and_existing_ingestion_se
     body = polled.json()
     assert body["status"] == "ok"
     assert body["entries_created"] == 2
-    assert body["new_import_jobs"] == []
+    assert len(body["new_import_jobs"]) == 2
+    assert {job["source_type"] for job in body["new_import_jobs"]} == {"web"}
     assert LibraryItem.objects.filter(user=users["alice"], saved_via=LibraryItem.SavedVia.RSS).count() == 2
+    from apps.extraction.models import ImportJob
+    assert ImportJob.objects.filter(user=users["alice"], source_type="web").count() == 2
 
     mismatch = auth_client.post(
         f"/v1/internal/feeds/{feed.id}/poll",
@@ -620,3 +625,68 @@ def test_internal_due_feeds_includes_errored_subscriptions_for_recovery(monkeypa
     )
     assert response.status_code == 200
     assert [item["id"] for item in response.json()["feeds"]] == [str(feed.id)]
+
+
+def test_default_feed_fetcher_rejects_redirects_to_private_network(monkeypatch):
+    import socket
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "feed.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    real_client = ingestion_service.httpx.Client
+
+    def handler(request):
+        return ingestion_service.httpx.Response(
+            302,
+            headers={"location": "http://127.0.0.1/internal-feed.xml"},
+            request=request,
+        )
+
+    transport = ingestion_service.httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        ingestion_service.httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(*args, transport=transport, **kwargs),
+    )
+
+    with pytest.raises(FeedFetchError) as excinfo:
+        ingestion_service.default_feed_fetcher("https://feed.example/rss.xml")
+    assert excinfo.value.error_code == "unsafe_redirect"
+
+
+def test_default_feed_fetcher_enforces_response_byte_cap(monkeypatch):
+    import socket
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "feed.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    real_client = ingestion_service.httpx.Client
+
+    def handler(request):
+        return ingestion_service.httpx.Response(
+            200,
+            headers={"content-type": "application/rss+xml"},
+            content=b"x" * (ingestion_service.MAX_FEED_RESPONSE_BYTES + 1),
+            request=request,
+        )
+
+    transport = ingestion_service.httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        ingestion_service.httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(*args, transport=transport, **kwargs),
+    )
+
+    with pytest.raises(FeedFetchError) as excinfo:
+        ingestion_service.default_feed_fetcher("https://feed.example/rss.xml")
+    assert excinfo.value.error_code == "response_too_large"
