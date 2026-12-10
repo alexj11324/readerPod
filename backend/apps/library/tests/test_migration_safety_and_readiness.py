@@ -152,6 +152,25 @@ def test_migrate_content_markdown_apply_fails_closed_on_postgres_without_r2(monk
         assert applied["r2_enabled"] is False
 
 
+def test_author_catalog_backfill_migration_is_resumable_non_atomic():
+    migration_path = (
+        Path(__file__).resolve().parents[3]
+        / "apps"
+        / "discovery"
+        / "migrations"
+        / "0013_backfill_author_catalog.py"
+    )
+    spec = importlib.util.spec_from_file_location("author_catalog_backfill_migration", migration_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.Migration.atomic is False, (
+        "the production author-catalog backfill must commit row-level progress so a gate timeout "
+        "cannot roll back the entire migration or hold row locks for minutes"
+    )
+
+
 def test_django_migration_safety_guard_passes_repo_and_blocks_hazards(tmp_path):
     guard = _load_migration_safety_guard()
 
