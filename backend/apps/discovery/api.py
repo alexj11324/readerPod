@@ -189,7 +189,7 @@ class ResetPersonalizationRequestSchema(Schema):
     scope: ResetScopeLiteral
 
 
-UrlSignalTypeLiteral = Literal["open", "save", "thumbs_up", "thumbs_down", "dismiss"]
+UrlSignalTypeLiteral = Literal["open", "save", "thumbs_up", "thumbs_down", "dismiss", "undo_not_interested"]
 
 
 class DiscoverUrlSignalRequestSchema(Schema):

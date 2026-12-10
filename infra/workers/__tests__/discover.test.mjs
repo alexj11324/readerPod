@@ -9,6 +9,7 @@ import {
   DISCOVER_CADENCE_HOURS,
   VALID_DISCOVER_SECTIONS,
   applyPublisherDiversityCap,
+  applySignalToProfile,
   buildSectionItems,
   canonicalizeUrl,
   classifyNonEssayDiscoverReason,
@@ -590,6 +591,35 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       { waitUntil() {} }
     );
     assert.equal(badSig.status, 400);
+  });
+
+  it("undo_not_interested removes Edge dismissal and reverses the matching negative signal weight", () => {
+    const url = "https://example.com/evergreen-ai-classic";
+    const dismissed = applySignalToProfile(null, "user-1", {
+      item_url: url,
+      signal: "thumbs_down",
+      source_domain: "example.com",
+      topics: ["ai"],
+      recorded_at: "2026-12-10T00:00:00Z",
+    });
+    assert.deepEqual(dismissed.dismissed_urls, [url]);
+    assert.equal(dismissed.topic_weights.ai, -1.4);
+    assert.equal(dismissed.source_weights["example.com"], -0.84);
+
+    const restored = applySignalToProfile(dismissed, "user-1", {
+      item_url: url,
+      signal: "undo_not_interested",
+      source_domain: "example.com",
+      topics: ["ai"],
+      recorded_at: "2026-12-10T00:01:00Z",
+    });
+    assert.deepEqual(restored.dismissed_urls, []);
+    assert.equal(restored.topic_weights.ai, 0);
+    assert.equal(restored.source_weights["example.com"], 0);
+    assert.equal(
+      restored.recent_signals.some((record) => record.signal === "thumbs_down" && record.item_url === url),
+      false
+    );
   });
 
   it("authenticated POST /v1/discover/signals replicates canonical URL activity to Django PostgreSQL", async () => {

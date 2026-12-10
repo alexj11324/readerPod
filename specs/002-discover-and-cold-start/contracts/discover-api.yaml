@@ -281,7 +281,7 @@ paths:
         The Edge serving layer stores low-latency interaction state in R2, while PostgreSQL remains
         the authoritative long-term personalization store. The backend resolves item_url to the
         canonical Zone A catalog item, records positive open/save/thumbs_up activity as deduplicated
-        engagement evidence, and records thumbs_down/dismiss as immediate article suppression.
+        engagement evidence, records thumbs_down/dismiss as immediate article suppression, and undo_not_interested as idempotent article restoration.
         user_id in the payload is ignored; the authenticated Bearer/worker-forwarded identity is authoritative.
       requestBody:
         required: true
@@ -533,7 +533,7 @@ components:
           format: uri
         signal:
           type: string
-          enum: [open, save, thumbs_up, thumbs_down, dismiss]
+          enum: [open, save, thumbs_up, thumbs_down, dismiss, undo_not_interested]
         section:
           type: string
           nullable: true

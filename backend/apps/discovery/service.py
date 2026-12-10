@@ -521,6 +521,7 @@ _POSITIVE_URL_SIGNAL_EVENT_TYPES: dict[str, str] = {
     "thumbs_up": UserSignal.EventType.FAVORITE,
 }
 _NEGATIVE_URL_SIGNALS = {"thumbs_down", "dismiss"}
+_UNDO_URL_SIGNALS = {"undo_not_interested"}
 
 
 def record_discover_url_signal(
@@ -536,6 +537,7 @@ def record_discover_url_signal(
     if (
         normalized_signal not in _POSITIVE_URL_SIGNAL_EVENT_TYPES
         and normalized_signal not in _NEGATIVE_URL_SIGNALS
+        and normalized_signal not in _UNDO_URL_SIGNALS
     ):
         return False
     try:
@@ -560,6 +562,13 @@ def record_discover_url_signal(
         return submit_feedback(
             user=user,
             action="not_interested",
+            target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+            target_value=str(item.id),
+        )
+    if normalized_signal in _UNDO_URL_SIGNALS:
+        return submit_feedback(
+            user=user,
+            action="undo_not_interested",
             target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
             target_value=str(item.id),
         )

@@ -92,7 +92,8 @@ export type DiscoverSignalType =
   | "save"
   | "thumbs_up"
   | "thumbs_down"
-  | "dismiss";
+  | "dismiss"
+  | "undo_not_interested";
 
 export type RankingEngineName = "jev_system_one" | "sql_rules_hybrid";
 
@@ -2820,7 +2821,39 @@ export function applySignalToProfile(
     thumbs_up: 1.5,
     thumbs_down: -1.4,
     dismiss: -1.0,
+    undo_not_interested: 0,
   };
+  const applyDelta = (sourceRecord: UserSignalRecord, delta: number): void => {
+    for (const rawTopic of sourceRecord.topics || []) {
+      const topic = rawTopic.trim().toLowerCase();
+      if (!topic) continue;
+      const prev = profile.topic_weights[topic] ?? 0;
+      profile.topic_weights[topic] = Math.max(-5, Math.min(8, Number((prev + delta).toFixed(2))));
+    }
+    if (sourceRecord.source_domain) {
+      const dom = sourceRecord.source_domain.trim().toLowerCase();
+      const prev = profile.source_weights[dom] ?? 0;
+      profile.source_weights[dom] = Math.max(-4, Math.min(6, Number((prev + delta * 0.6).toFixed(2))));
+    }
+  };
+
+  if (record.signal === "undo_not_interested") {
+    profile.dismissed_urls = profile.dismissed_urls.filter((url) => url !== record.item_url);
+    const negativeIndex = profile.recent_signals.findIndex(
+      (candidate, index) =>
+        index > 0 &&
+        candidate.item_url === record.item_url &&
+        (candidate.signal === "dismiss" || candidate.signal === "thumbs_down")
+    );
+    const originalNegative = negativeIndex >= 0 ? profile.recent_signals[negativeIndex] : null;
+    if (negativeIndex >= 0) {
+      profile.recent_signals.splice(negativeIndex, 1);
+    }
+    const reversalRecord = originalNegative || { ...record, signal: "dismiss" as const };
+    applyDelta(reversalRecord, -(deltaBySignal[reversalRecord.signal] ?? 0));
+    return profile;
+  }
+
   const delta = deltaBySignal[record.signal] ?? 0;
 
   if (record.signal === "save" && !profile.saved_urls.includes(record.item_url)) {
@@ -2833,17 +2866,7 @@ export function applySignalToProfile(
     profile.dismissed_urls = [record.item_url, ...profile.dismissed_urls].slice(0, 200);
   }
 
-  for (const rawTopic of record.topics || []) {
-    const topic = rawTopic.trim().toLowerCase();
-    if (!topic) continue;
-    const prev = profile.topic_weights[topic] ?? 0;
-    profile.topic_weights[topic] = Math.max(-5, Math.min(8, Number((prev + delta).toFixed(2))));
-  }
-  if (record.source_domain) {
-    const dom = record.source_domain.trim().toLowerCase();
-    const prev = profile.source_weights[dom] ?? 0;
-    profile.source_weights[dom] = Math.max(-4, Math.min(6, Number((prev + delta * 0.6).toFixed(2))));
-  }
+  applyDelta(record, delta);
 
   return profile;
 }

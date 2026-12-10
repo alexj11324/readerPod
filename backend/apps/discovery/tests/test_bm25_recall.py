@@ -129,6 +129,31 @@ def test_edge_url_negative_signal_suppresses_resolved_catalog_item() -> None:
 
 
 @pytest.mark.django_db
+def test_edge_url_undo_signal_restores_suppressed_catalog_item() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user_undo", email="undo@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="undo-classic",
+            title="Undo Classic",
+            domain="undo.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    assert record_discover_url_signal(user=user, item_url=item.canonical_url, signal="dismiss", now=now)
+    assert UserDiscoveryFeedback.objects.filter(user=user).exists()
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="undo_not_interested",
+        now=now,
+    )
+    assert not UserDiscoveryFeedback.objects.filter(user=user).exists()
+
+
+@pytest.mark.django_db
 def test_url_signal_endpoint_accepts_authenticated_edge_replication(monkeypatch) -> None:
     now = timezone.now()
     user = UserProfile.objects.create(clerk_user_id="endpoint_signal_user", email="endpoint@example.com")

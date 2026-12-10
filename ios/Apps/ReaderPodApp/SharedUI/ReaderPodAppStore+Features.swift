@@ -684,6 +684,7 @@ public extension ReaderPodAppStore {
             dismissedDiscoverTargets.append(target)
         }
         lastDismissedTarget = target
+        lastDismissedItemURL = itemURL?.isEmpty == false ? itemURL : nil
         if let itemURL, !itemURL.isEmpty {
             let signal = if case .article = target { "thumbs_down" } else { "dismiss" }
             sendDiscoverSignal(itemURL: itemURL, signal: signal, section: section)
@@ -693,16 +694,22 @@ public extension ReaderPodAppStore {
     func undoLastNotInterested() {
         guard let last = lastDismissedTarget else { return }
         dismissedDiscoverTargets.removeAll { $0 == last }
+        if case .article = last, let itemURL = lastDismissedItemURL, !itemURL.isEmpty {
+            sendDiscoverSignal(itemURL: itemURL, signal: "undo_not_interested")
+        }
         lastDismissedTarget = nil
+        lastDismissedItemURL = nil
     }
 
     func dismissNotInterestedToast() {
         lastDismissedTarget = nil
+        lastDismissedItemURL = nil
     }
 
     func resetPersonalization() {
         dismissedDiscoverTargets.removeAll()
         lastDismissedTarget = nil
+        lastDismissedItemURL = nil
         bannerMessage = "Personalization history and dismissals reset."
     }
 

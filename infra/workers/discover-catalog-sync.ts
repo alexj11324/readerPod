@@ -27,7 +27,7 @@ export interface DiscoverUserSignalQueueMessage {
   queued_at: string;
   api_user_id: string;
   item_url: string;
-  signal: "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss";
+  signal: "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss" | "undo_not_interested";
   section?: string;
   topics?: string[];
   source_domain?: string;

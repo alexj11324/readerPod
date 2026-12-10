@@ -3971,13 +3971,13 @@ export default {
         const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
         const itemUrl = typeof replicationPayload?.item_url === "string" ? replicationPayload.item_url.trim() : "";
         const signal = typeof replicationPayload?.signal === "string" ? replicationPayload.signal.trim() : "";
-        const validSignals = new Set(["open", "save", "thumbs_up", "thumbs_down", "dismiss"]);
+        const validSignals = new Set(["open", "save", "thumbs_up", "thumbs_down", "dismiss", "undo_not_interested"]);
         const queued =
           signalUserId && itemUrl && validSignals.has(signal)
             ? await enqueueDiscoverUserSignal(env, {
                 api_user_id: signalUserId,
                 item_url: itemUrl,
-                signal: signal as "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss",
+                signal: signal as "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss" | "undo_not_interested",
                 section: typeof replicationPayload?.section === "string" ? replicationPayload.section : undefined,
                 topics: Array.isArray(replicationPayload?.topics)
                   ? replicationPayload.topics.filter((topic): topic is string => typeof topic === "string")
