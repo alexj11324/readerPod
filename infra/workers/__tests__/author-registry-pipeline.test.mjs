@@ -1346,6 +1346,10 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         upstreamFetchCount > 0,
         "21 x.com posts must not satisfy the primary aeon.example bibliography completeness check"
       );
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persisted.record?.profile_url, "https://aeon.example/users/sparse-essayist");
+      assert.equal(persisted.record?.avatar_source_url, "https://cdn.aeon.example/portrait.jpg");
+      assert.ok(persisted.record?.same_as.includes("https://x.com/sparseessayist"));
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -3818,10 +3818,39 @@ async function finalizeAndPersistAuthorRecord(
     incomingNext: params.nextArchiveUrls,
   });
 
+  const mergedSameAs = Array.from(
+    new Set([...(existingRecord?.same_as || []), ...params.sameAs].map((u) => u.trim()).filter(Boolean))
+  ).slice(0, 25);
+  const existingAvatarSource = (existingRecord?.avatar_source || existingRecord?.source || "")
+    .trim()
+    .toLowerCase();
+  const canReuseExistingAvatar = Boolean(
+    existingRecord?.avatar_source_url &&
+      !isLikelyLogoOrIconImageUrl(existingRecord.avatar_source_url, true) &&
+      existingAvatarSource !== "none" &&
+      existingAvatarSource !== "multi_author_publication" &&
+      (params.isPersonalSite ||
+        (existingAvatarSource !== "apple_touch_icon" && existingAvatarSource !== "unavatar_domain"))
+  );
+  const resolvedAvatarSourceUrl = params.avatarSourceUrl || (canReuseExistingAvatar ? existingRecord?.avatar_source_url || null : null);
+  const resolvedAvatarSource =
+    params.avatarSourceUrl || !canReuseExistingAvatar
+      ? params.avatarSource
+      : existingRecord?.avatar_source || params.avatarSource;
+  const resolvedAvatarLicense = params.avatarLicense ?? existingRecord?.avatar_license ?? null;
+  const resolvedAvatarAttribution = params.avatarAttribution ?? existingRecord?.avatar_attribution ?? null;
+  const resolvedFeedUrl = params.feedUrl ?? existingRecord?.feed_url ?? null;
+  const resolvedProfileUrl = params.profileUrl ?? existingRecord?.profile_url ?? null;
+  const resolvedRsshubRoute = params.rsshubRoute ?? existingRecord?.rsshub_route ?? null;
+  const resolvedBio = params.bio ?? existingRecord?.bio ?? null;
+
   // Mirror portrait to R2 (`authors/avatars/<sha256>.<ext>`) with magic-byte, Content-Type & <=2MB validation
-  let avatarR2Key: string | null = null;
-  if (params.avatarSourceUrl && env?.CONTENT_BUCKET) {
-    const mirrored = await mirrorAuthorAvatarToR2(env, params.avatarSourceUrl);
+  let avatarR2Key: string | null =
+    resolvedAvatarSourceUrl && existingRecord?.avatar_source_url === resolvedAvatarSourceUrl
+      ? existingRecord.avatar_r2_key || null
+      : null;
+  if (!avatarR2Key && resolvedAvatarSourceUrl && env?.CONTENT_BUCKET) {
+    const mirrored = await mirrorAuthorAvatarToR2(env, resolvedAvatarSourceUrl);
     if (mirrored.mirrored && mirrored.r2Key) {
       avatarR2Key = mirrored.r2Key;
     } else if (mirrored.reason && mirrored.reason !== "no_bucket") {
@@ -3831,7 +3860,7 @@ async function finalizeAndPersistAuthorRecord(
         {
           domain: params.domain,
           stage: "r2_avatar_mirror",
-          candidate_url: params.avatarSourceUrl,
+          candidate_url: resolvedAvatarSourceUrl,
           reason: mirrored.reason,
         },
         ctx
@@ -3846,22 +3875,22 @@ async function finalizeAndPersistAuthorRecord(
     display_name: params.displayName,
     normalized_name: normalizedName,
     is_personal_site: params.isPersonalSite,
-    avatar_source_url: params.avatarSourceUrl,
+    avatar_source_url: resolvedAvatarSourceUrl,
     avatar_r2_key: avatarR2Key,
-    avatar_source: params.avatarSource,
-    avatar_license: params.avatarLicense,
-    avatar_attribution: params.avatarAttribution,
-    feed_url: params.feedUrl,
-    profile_url: params.profileUrl,
-    rsshub_route: params.rsshubRoute,
-    bio: params.bio,
-    same_as: params.sameAs,
+    avatar_source: resolvedAvatarSource,
+    avatar_license: resolvedAvatarLicense,
+    avatar_attribution: resolvedAvatarAttribution,
+    feed_url: resolvedFeedUrl,
+    profile_url: resolvedProfileUrl,
+    rsshub_route: resolvedRsshubRoute,
+    bio: resolvedBio,
+    same_as: mergedSameAs,
     articles: persistedArticles,
     article_count: persistedArticles.length,
     fetched_page_urls: mergedLedgers.fetchedPageUrls,
     next_archive_urls: mergedLedgers.nextArchiveUrls,
     bibliography_exhausted: mergedLedgers.nextArchiveUrls.length === 0 && persistedArticles.length > 0,
-    source: params.avatarSource,
+    source: resolvedAvatarSource,
     enrichment_layer: params.enrichmentLayer,
     enrichment_status: params.enrichmentStatus,
     identity_conflict: identityConflict,
