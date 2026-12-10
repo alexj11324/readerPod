@@ -889,10 +889,13 @@ public enum LiveWebArticleExtractor {
     /// exact Draft.js paragraph/heading/list/code splits, and inline images + MP4 videos.
     private static func extractXPostOrArticle(url: URL) async -> ExtractedWebArticle? {
         let components = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
-        guard let statusIndex = components.firstIndex(where: {
+        let explicitStatusIndex = components.firstIndex(where: {
             let lower = $0.lowercased()
-            return lower == "status" || lower == "statuses" || lower == "article"
-        }), statusIndex + 1 < components.count else {
+            return lower == "status" || lower == "statuses"
+        })
+        let articleIndex = components.firstIndex(where: { $0.lowercased() == "article" })
+        guard let statusIndex = explicitStatusIndex ?? articleIndex,
+              statusIndex + 1 < components.count else {
             return nil
         }
         let marker = components[statusIndex].lowercased()

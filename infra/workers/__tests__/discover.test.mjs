@@ -1324,6 +1324,10 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       statusId: "2129225587289890865",
     });
     assert.equal(parseXStatusUrl("https://x.com/i/article/2128139610777645056"), null);
+    assert.deepEqual(parseXStatusUrl("https://x.com/article/status/2129225587289890865"), {
+      screenName: "article",
+      statusId: "2129225587289890865",
+    });
     assert.equal(isFirecrawlCloudEndpoint("https://api.firecrawl.dev/v1/scrape"), true);
     assert.equal(isFirecrawlCloudEndpoint("http://firecrawl-local:3002"), false);
 
