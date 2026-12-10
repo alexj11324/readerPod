@@ -758,7 +758,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     const originalFetch = globalThis.fetch;
     try {
       globalThis.fetch = async () => new Response("Not Found", { status: 404 });
-      const inputUrl = "https://publisher.example/articles/blocked-direct-input?share_token=private#frag";
+      const inputUrl = "https://publisher.example/articles/blocked-direct-input?pg=123&share_token=private&lang=en#frag";
       const response = await handleAuthorResolve(
         new Request(`https://api.readerpod.internal/v1/authors/resolve?domain=publisher.example&author=Jane%20Doe&url=${encodeURIComponent(inputUrl)}&refresh=1`),
         undefined,
@@ -766,7 +766,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       );
       assert.equal(response.status, 200);
       const payload = await response.json();
-      assert.equal(payload.unresolved_direct_article_url, "https://publisher.example/articles/blocked-direct-input");
+      assert.equal(payload.unresolved_direct_article_url, "https://publisher.example/articles/blocked-direct-input?pg=123&lang=en");
       assert.ok(payload.articles.every((article) => article.url !== inputUrl));
     } finally {
       globalThis.fetch = originalFetch;

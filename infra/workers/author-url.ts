@@ -1,0 +1,46 @@
+const ALWAYS_TRACKING_QUERY_PARAMS = new Set<string>([
+  "fbclid",
+  "gclid",
+  "mc_cid",
+  "mc_eid",
+  "ref",
+  "ref_src",
+  "ref_url",
+  "sfnsn",
+  "spm",
+]);
+
+const X_INTERFACE_QUERY_PARAMS = new Set<string>(["s", "lang", "locale", "hl", "source"]);
+
+const SENSITIVE_QUERY_KEY_RE =
+  /(?:token|signature|session|secret|password|passwd|credential|nonce|oauth|api[-_]?key|access[-_]?key|private[-_]?key|auth|expires?|(?:^|[_-])sig(?:$|[_-])|(?:^|[_-])key(?:$|[_-])|(?:^|[_-])code(?:$|[_-])|(?:^|[_-])state(?:$|[_-]))/i;
+
+export function shouldStripArticleQueryParam(key: string, hostname = ""): boolean {
+  const lowerKey = key.toLowerCase();
+  if (lowerKey.startsWith("utm_")) return true;
+  if (ALWAYS_TRACKING_QUERY_PARAMS.has(lowerKey)) return true;
+  if (SENSITIVE_QUERY_KEY_RE.test(lowerKey)) return true;
+  const host = hostname.toLowerCase().replace(/^www\./, "");
+  if ((host === "x.com" || host === "twitter.com") && X_INTERFACE_QUERY_PARAMS.has(lowerKey)) return true;
+  return false;
+}
+
+/** Removes credentials, fragments, tracking parameters, and secret-bearing query parameters.
+ * Content-selecting query parameters are preserved because many publishers address articles
+ * through them (for example `/article?pg=123` or localized `?lang=` variants). */
+export function sanitizeArticleUrlForPersistence(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    parsed.username = "";
+    parsed.password = "";
+    parsed.hash = "";
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (shouldStripArticleQueryParam(key, parsed.hostname)) parsed.searchParams.delete(key);
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}

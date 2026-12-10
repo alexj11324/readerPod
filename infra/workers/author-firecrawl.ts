@@ -38,6 +38,7 @@ import {
   type JevEnv,
   type JevQuestion,
 } from "./jev";
+import { shouldStripArticleQueryParam } from "./author-url";
 import { validateSafePublicHttpUrl } from "./url-safety";
 
 export const FIRECRAWL_CLOUD_BASE_URL = "https://api.firecrawl.dev/v2" as const;
@@ -401,28 +402,6 @@ const MAX_ENRICHED_ARTICLES = 40;
 const MAX_INITIAL_ARCHIVE_EXTRA_PAGES = 2;
 const MAX_JEV_BATCH_CANDIDATES = 10;
 const JEV_ATTRIBUTION_THRESHOLD = 0.7;
-
-const TRACKING_QUERY_PARAMS = new Set<string>([
-  "utm_source",
-  "utm_medium",
-  "utm_campaign",
-  "utm_term",
-  "utm_content",
-  "fbclid",
-  "gclid",
-  "mc_cid",
-  "mc_eid",
-  "ref",
-  "ref_src",
-  "ref_url",
-  "sfnsn",
-  "source",
-  "spm",
-  "lang",
-  "locale",
-  "hl",
-  "s",
-]);
 
 const PROFILE_URL_SEGMENT_RE =
   /\/(?:profile|profiles|author|authors|writer|writers|contributor|contributors|columnist|columnists|staff|people|journalist|journalists|by|user|users)\/[^/?#]+/i;
@@ -869,7 +848,7 @@ export function canonicalizeFirecrawlUrl(raw: unknown, baseUrl?: string): string
     const keptParams: Array<[string, string]> = [];
     for (const [k, v] of parsed.searchParams.entries()) {
       const lowerKey = k.toLowerCase();
-      if (TRACKING_QUERY_PARAMS.has(lowerKey) || lowerKey === "seq" || lowerKey === "redirectedfrom") continue;
+      if (shouldStripArticleQueryParam(lowerKey, parsed.hostname) || lowerKey === "seq" || lowerKey === "redirectedfrom") continue;
       keptParams.push([k, v]);
     }
     keptParams.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));

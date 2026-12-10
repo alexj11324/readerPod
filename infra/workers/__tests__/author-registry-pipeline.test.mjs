@@ -4655,12 +4655,27 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       canonicalizeArticleUrlForDedup("https://publisher.example/article?seq=2"),
       "query-addressed endpoints can use seq as the article identifier"
     );
+    assert.notEqual(
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?id=123&lang=en"),
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?id=123&lang=zh"),
+      "language query parameters can select distinct publisher content and must not be erased"
+    );
+    assert.notEqual(
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?id=123&source=print"),
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?id=123&source=web"),
+      "source query parameters can select distinct publisher content and must not be erased"
+    );
+    assert.equal(
+      canonicalizeArticleUrlForDedup("https://aeon.co/essays/real-work?sfnsn=mo"),
+      canonicalizeArticleUrlForDedup("https://aeon.co/essays/real-work"),
+      "sfnsn is share-tracking noise, not a content selector"
+    );
     assert.equal(
       normalizeRegistryArticle({
         title: "Canonical work",
-        url: "https://aeon.co/essays/real-work?fbclid=abc123&utm_source=facebook",
+        url: "https://aeon.co/essays/real-work?fbclid=abc123&utm_source=facebook&lang=en",
       }).url,
-      "https://aeon.co/essays/real-work"
+      "https://aeon.co/essays/real-work?lang=en"
     );
   });
 

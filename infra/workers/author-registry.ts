@@ -17,6 +17,7 @@
 
 import { getContainer } from "@cloudflare/containers";
 import { classifyFirecrawlContentKind, isCleanAuthorWorkItem } from "./author-firecrawl";
+import { sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
 import { callJevSystemOne, isJevConfigured, type JevEnv } from "./jev";
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
 
@@ -37,22 +38,6 @@ const ITUNES_PODCAST_SEARCH_TIMEOUT_MS = 3_500;
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 const VALID_AVATAR_KEY_RE = /^[a-f0-9]{64}\.(?:jpg|png|webp|gif|avif)$/;
 const UUID_V5_NAMESPACE_PREFIX = "readerpod:author:v2:";
-const TRACKING_QUERY_PARAMS = new Set<string>([
-  "fbclid",
-  "gclid",
-  "mc_cid",
-  "mc_eid",
-  "ref",
-  "ref_src",
-  "ref_url",
-  "sfnsn",
-  "source",
-  "spm",
-  "lang",
-  "locale",
-  "hl",
-  "s",
-]);
 const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
   "page",
   "pg",
@@ -490,7 +475,7 @@ export function normalizeArchivePageUrl(rawUrl: string | null | undefined): stri
     const keptParams: Array<[string, string]> = [];
     for (const [k, v] of parsed.searchParams.entries()) {
       const lowerKey = k.toLowerCase();
-      if (lowerKey.startsWith("utm_") || TRACKING_QUERY_PARAMS.has(lowerKey)) {
+      if (shouldStripArticleQueryParam(lowerKey, parsed.hostname)) {
         continue;
       }
       if (!v.trim()) continue;
@@ -553,19 +538,7 @@ export function canonicalizeArticleUrlForDedup(rawUrl: string | null | undefined
 
 function stripTrackingQueryParamsFromArticleUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return trimmed;
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      const lowerKey = key.toLowerCase();
-      if (lowerKey.startsWith("utm_") || TRACKING_QUERY_PARAMS.has(lowerKey)) {
-        parsed.searchParams.delete(key);
-      }
-    }
-    return parsed.toString();
-  } catch {
-    return trimmed;
-  }
+  return sanitizeArticleUrlForPersistence(trimmed) || trimmed;
 }
 
 export function normalizeRegistryArticle(article: RegistryAuthorArticle): RegistryAuthorArticle {

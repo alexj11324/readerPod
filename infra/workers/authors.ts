@@ -12,6 +12,7 @@
 
 import { parseHTML } from "linkedom/worker";
 import { parseCanonicalFeed } from "./feed-parser";
+import { sanitizeArticleUrlForPersistence } from "./author-url";
 import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
 import {
   buildAuthorSlug,
@@ -2305,19 +2306,10 @@ function directArticleUrlMatchesPersistedWork(article: ResolvedAuthorArticle, di
 }
 
 function publicUnresolvedDirectArticleUrl(rawUrl: string): string | null {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    parsed.username = "";
-    parsed.password = "";
-    // Unresolved author state is public. Query strings and fragments may carry private share
-    // tokens, so retain only the public locator needed to explain which input is incomplete.
-    parsed.search = "";
-    parsed.hash = "";
-    return parsed.toString();
-  } catch {
-    return null;
-  }
+  // Unresolved author state is public, so private share tokens and tracking parameters are
+  // stripped, but content-selecting query parameters must survive or revalidation retries
+  // would target a generic endpoint rather than the requested work.
+  return sanitizeArticleUrlForPersistence(rawUrl);
 }
 
 function attachArchiveCardAuthorEvidence(
