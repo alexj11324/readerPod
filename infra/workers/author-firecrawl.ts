@@ -4674,6 +4674,7 @@ export async function enrichAuthorViaFirecrawl(
     // authoritative profiles (primary publication, personal site, other publications/archives).
     // The 4-profile cap is a cost bound, not a completeness signal.
     let discoveredProfileScrapeCount = 0;
+    const attemptedProfileScrapeKeys = new Set<string>();
     const targetedProfileScore = (url: string): number => {
       const canon = canonicalizeFirecrawlUrl(url);
       return canon && targetedBibliographyProfileKeys.has(canon) ? 150 : 0;
@@ -4707,8 +4708,10 @@ export async function enrichAuthorViaFirecrawl(
         if (!profileUrl) profileUrl = candidateProfileUrl;
         sameAs.add(candidateProfileUrl);
         if (isUrlInCanonicalSet(candidateProfileUrl, fetchedLedger)) continue;
-        endpointsUsed.add("scrape");
         const provisionalCanon = canonicalizeFirecrawlUrl(candidateProfileUrl);
+        if (provisionalCanon && attemptedProfileScrapeKeys.has(provisionalCanon)) continue;
+        if (provisionalCanon) attemptedProfileScrapeKeys.add(provisionalCanon);
+        endpointsUsed.add("scrape");
         const isHighPrecisionEditorialArchive = Boolean(
           (provisionalCanon && targetedEditorialArchiveKeys.has(provisionalCanon)) ||
             isHighPrecisionEditorialArchiveUrl(candidateProfileUrl, cleanAuthor)
@@ -4783,7 +4786,18 @@ export async function enrichAuthorViaFirecrawl(
         const normalizedProfile = normalizeProfileCandidateUrl(result.url);
         if (!isProfilePageCandidate(normalizedProfile.profileUrl, cleanAuthor, result.title)) {
           const contentKind = classifyFirecrawlContentKind(result.url, result.title, result.description);
+          const resultKey = canonicalizeFirecrawlUrl(result.url);
           if (
+            resultKey &&
+            !seenArticleUrls.has(resultKey) &&
+            hasExplicitAuthorAttribution(
+              {
+                title: result.title,
+                url: result.url,
+                summary: result.description,
+              },
+              cleanAuthor
+            ) &&
             isCleanAuthorWorkItem(
               {
                 title: result.title,

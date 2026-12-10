@@ -1378,6 +1378,140 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     }
   });
 
+  it("does not let duplicate or foreign-bylined hits suppress fallback bibliography facets", async () => {
+    const originalFetch = globalThis.fetch;
+    const searchQueries = [];
+    const duplicateUrl = "https://opinion.example/essays/existing-sven-essay";
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchQueries.push(body?.query);
+          if (body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [{ title: "Existing essay by Sven Beckert", url: duplicateUrl }],
+                news: [],
+              },
+            });
+          }
+          if (body?.query === '"Sven Beckert" guest columnist') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  {
+                    title: "Markets and cotton",
+                    url: "https://opinion.example/essays/markets-and-cotton",
+                    description: "By Jane Smith",
+                  },
+                ],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+          existingArticleUrls: [duplicateUrl],
+        },
+        { FIRECRAWL_API_KEY: "fc-fallback-hit-quality-test" }
+      );
+
+      assert.ok(
+        searchQueries.includes('"Sven Beckert" guest essay'),
+        "duplicate or foreign-bylined hits must not count as useful editorial recall that suppresses fallback facets"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not retry a failed archive scrape in later targeted facets", async () => {
+    const originalFetch = globalThis.fetch;
+    const scrapeCounts = new Map();
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          if (body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  { title: "Sven Beckert - The New York Times", url: "https://www.nytimes.com/by/sven-beckert" },
+                  { title: "Sven Beckert, The Atlantic", url: "https://www.theatlantic.com/author/sven-beckert/" },
+                ],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          scrapeCounts.set(body?.url, (scrapeCounts.get(body?.url) || 0) + 1);
+          if (body?.url === "https://www.nytimes.com/by/sven-beckert") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "# Access denied",
+                links: [],
+                metadata: { sourceURL: body.url, statusCode: 403 },
+              },
+            });
+          }
+          if (body?.url === "https://www.theatlantic.com/author/sven-beckert/") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "## [Empire of Cotton](https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/)",
+                links: ["https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/"],
+                metadata: { sourceURL: body.url, statusCode: 200 },
+              },
+            });
+          }
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+        },
+        { FIRECRAWL_API_KEY: "fc-no-duplicate-archive-attempt-test" }
+      );
+
+      assert.equal(scrapeCounts.get("https://www.nytimes.com/by/sven-beckert"), 1);
+      assert.equal(scrapeCounts.get("https://www.theatlantic.com/author/sven-beckert/"), 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not treat a failed targeted author-archive scrape as completed deep search", async () => {
     const originalFetch = globalThis.fetch;
     const searchQueries = [];
