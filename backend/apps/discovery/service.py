@@ -924,9 +924,12 @@ def _ordered_lexical_query_terms(texts: list[str], max_terms: int = 8) -> list[s
 
 def _build_tinql_query(terms: list[str]) -> str:
     """Build a precision-conscious TINQL query from pre-sanitized lowercase terms."""
-    if len(terms) >= 3:
-        return f"AT LEAST 2 OF [{' '.join(terms)}]"
-    return " OR ".join(terms)
+    # Explicit ^1.0 boosts preserve dense-but-valid query terms in TIN scoring without changing
+    # their relative weights; unboosted dense terms are elided from tin.score by design.
+    boosted_terms = [f"{term}^1.0" for term in terms]
+    if len(boosted_terms) >= 3:
+        return f"AT LEAST 2 OF [{' '.join(boosted_terms)}]"
+    return " OR ".join(boosted_terms)
 
 
 def _tin_index_rows_ready(rows: list[tuple[str, bool, bool]]) -> bool:

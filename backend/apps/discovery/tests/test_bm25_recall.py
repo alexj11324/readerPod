@@ -70,8 +70,8 @@ def test_tinql_query_terms_are_bounded_deduped_and_operator_safe() -> None:
     assert terms == ["artificial", "intelligence", "software", "engineering", "ai"]
     assert all(term.islower() for term in terms)
     assert all(" " not in term and '"' not in term for term in terms)
-    assert _build_tinql_query(terms[:3]) == "AT LEAST 2 OF [artificial intelligence software]"
-    assert _build_tinql_query(terms[:2]) == "artificial OR intelligence"
+    assert _build_tinql_query(terms[:3]) == "AT LEAST 2 OF [artificial^1.0 intelligence^1.0 software^1.0]"
+    assert _build_tinql_query(terms[:2]) == "artificial^1.0 OR intelligence^1.0"
 
 
 def test_tin_index_readiness_requires_valid_and_ready_rows() -> None:
