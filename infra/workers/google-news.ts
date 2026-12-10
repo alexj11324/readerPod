@@ -247,10 +247,10 @@ export async function decodeGoogleNewsTargetsBatch(
     const orderedTargets = pairs.map((pair) => pair.targetUrl);
     return requests.map((_request, index) => {
       let target = byRequestId.get(String(index)) || null;
-      if (!target && byRequestId.size === 0 && orderedTargets.length > index) {
+      if (!target && byRequestId.size === 0 && orderedTargets.length === requests.length && orderedTargets.length > index) {
         target = orderedTargets[index];
       }
-      if (!target && requests.length === 1 && orderedTargets.length > 0) {
+      if (!target && requests.length === 1 && orderedTargets.length === 1) {
         target = orderedTargets[0];
       }
       if (!target) return { targetUrl: null, reason: "google_news_decode_missing_target" };

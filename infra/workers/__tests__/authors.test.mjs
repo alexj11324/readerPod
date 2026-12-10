@@ -25,6 +25,7 @@ import {
   computeDeterministicAuthorId,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
+import { decodeGoogleNewsTargetsBatch } from "../google-news.ts";
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("does not reduce non-root X bio links to shared publication homepages", () => {
@@ -425,6 +426,29 @@ ${JSON.stringify([["wrb.fr", "Fbv4je", inner, null, null, "generic"]])}`, {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+
+  it("does not shift partial batchexecute successes onto the wrong wrapper", async () => {
+    const requests = [
+      { articleUrl: "https://news.google.com/rss/articles/first?oc=5", requestPayload: ["first"] },
+      { articleUrl: "https://news.google.com/rss/articles/second?oc=5", requestPayload: ["second"] },
+    ];
+    const rows = [[
+      "wrb.fr",
+      "Fbv4je",
+      JSON.stringify(["garturlres", "https://example.com/articles/second"]),
+      null,
+      null,
+      "generic",
+    ]];
+    const framedRows = JSON.stringify(rows);
+    const results = await decodeGoogleNewsTargetsBatch(requests, "https://news.google.com/rss/articles/first?oc=5", async () =>
+      new Response(`')]}'\n\n${framedRows.length}\n${framedRows}\n0\n`, { status: 200 })
+    );
+    assert.equal(results[0]?.targetUrl, null, "a missing first response must not steal the second wrapper's target");
+    assert.equal(results[0]?.reason, "google_news_decode_missing_target");
+    assert.equal(results[1]?.targetUrl, null, "unnumbered partial responses are ambiguous and must fail closed");
   });
 
   it("decodes multiple Google wrappers through one ordered batchexecute request", async () => {
