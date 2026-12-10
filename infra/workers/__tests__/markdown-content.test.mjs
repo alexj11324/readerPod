@@ -38,6 +38,23 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, "fixtures");
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 
+function makeOpenAICompatibleJsonResponse(payload) {
+  return Response.json({
+    id: "chatcmpl-markdown-test",
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: "google-vertex-ai/google/gemini-3.8-flash",
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content: JSON.stringify(payload) },
+        finish_reason: "stop",
+      },
+    ],
+    usage: { prompt_tokens: 64, completion_tokens: 32, total_tokens: 96 },
+  });
+}
+
 function createInMemoryR2Bucket() {
   const store = new Map();
   const deletedKeys = [];
@@ -659,43 +676,19 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       if (callNum === 1) {
         // First batch: mdBlock returns degraded output (missing link URL) -> MUST NOT cache, triggers retry;
         // alreadyZh returns NO_TRANSLATION_NEEDED sentinel -> resolves to original Chinese text!
-        return Response.json({
-          candidates: [
-            {
-              content: {
-                parts: [
-                  {
-                    text: JSON.stringify({
-                      translations: [
-                        { locator_id: "b_md", translated_text: "阅读 **清晰** 并丢掉了链接。" },
-                        { locator_id: "b_zh", translated_text: NO_TRANSLATION_NEEDED_SENTINEL },
-                      ],
-                    }),
-                  },
-                ],
-              },
-            },
+        return makeOpenAICompatibleJsonResponse({
+          elements: [
+            { locator_id: "b_md", translated_text: "阅读 **清晰** 并丢掉了链接。" },
+            { locator_id: "b_zh", translated_text: NO_TRANSLATION_NEEDED_SENTINEL },
           ],
         });
       }
       // Single-block strict retry for b_md succeeds with intact Markdown markers
-      return Response.json({
-        candidates: [
+      return makeOpenAICompatibleJsonResponse({
+        elements: [
           {
-            content: {
-              parts: [
-                {
-                  text: JSON.stringify({
-                    translations: [
-                      {
-                        locator_id: "b_md",
-                        translated_text: "阅读 **清晰度** 与 [开放规范](https://example.org/spec)，配合 `fast AST`。",
-                      },
-                    ],
-                  }),
-                },
-              ],
-            },
+            locator_id: "b_md",
+            translated_text: "阅读 **清晰度** 与 [开放规范](https://example.org/spec)，配合 `fast AST`。",
           },
         ],
       });
