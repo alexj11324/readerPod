@@ -61,6 +61,8 @@ export interface Layer1Article {
   author_name?: string | null;
   content_kind?: "podcast" | "video";
   audio_url?: string | null;
+  /** Exact feed/archive entrance that surfaced this work; used for catalog provenance only. */
+  evidence_url?: string | null;
   /** Explicit per-entry bylines before feed-level fallback; used only for author isolation. */
   byline_authors?: string[];
 }
@@ -641,6 +643,7 @@ export function parseFeedDocument(
       author_name: entry.primary_author || (entry.has_explicit_authorship ? null : canonical.author_name),
       content_kind: audioUrl ? "podcast" : hasVideoAttachment ? "video" : undefined,
       audio_url: audioUrl,
+      evidence_url: feedUrl,
       byline_authors: entry.authors.length > 0 ? [...entry.authors] : undefined,
     };
     // Filter explicit wrong-author rows and noise before occupying the limited feed slots;
