@@ -238,6 +238,10 @@ async function postUserSignalToDjango(
       const body = await resp.text().catch(() => "");
       throw new Error(`django_user_signal_http_${resp.status}:${body.slice(0, 160)}`);
     }
+    const result = (await resp.json().catch(() => null)) as { accepted?: boolean } | null;
+    if (result?.accepted !== true) {
+      throw new Error("django_user_signal_not_accepted");
+    }
   } finally {
     clearTimeout(timer);
   }

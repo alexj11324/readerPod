@@ -758,6 +758,14 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(requests[0].init.headers["X-Worker-Secret"], "worker-secret");
       assert.equal(JSON.parse(requests[0].init.body).item_url, "https://example.com/evergreen-ai-classic");
 
+      globalThis.fetch = async () => Response.json({ accepted: false }, { status: 202 });
+      events.length = 0;
+      await handleDiscoverUserSignalQueue([message], {
+        BACKEND_ORIGIN: "https://django.internal",
+        WORKER_SHARED_SECRET: "worker-secret",
+      });
+      assert.deepEqual(events, ["retry"], "unsynced catalog items must be retried instead of acked");
+
       globalThis.fetch = async () => new Response("backend unavailable", { status: 503 });
       events.length = 0;
       await handleDiscoverUserSignalQueue([message], {
