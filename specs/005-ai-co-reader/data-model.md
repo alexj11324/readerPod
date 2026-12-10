@@ -95,7 +95,7 @@ Stored in the shared App Group container for offline read-only history:
   Compact Locator-Tagged Markdown AI Context (`[blk_v1_...] ...`) -> Cloudflare AI Gateway (/compat)
                │
                ▼
-  Server Citation Grounding Gate (`grounding.py` / Edge `folio-stream.ts`):
+  Server Citation Grounding Gate (`grounding.py` / Edge `ai/folio-chat.ts` structured-output normalization):
     1. Parse candidate citations -> resolve `locator_aliases` & verify `locator_id` in `valid_locator_set`
     2. Verify `quoted_snippet` fuzzy/substring overlap against target AST-projected plain text
     3. Strip invalid/hallucinated citation markers from `content_markdown`
