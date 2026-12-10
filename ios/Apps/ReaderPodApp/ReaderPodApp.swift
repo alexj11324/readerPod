@@ -128,6 +128,7 @@ struct ReaderPodApp: App {
                     } else if newPhase == .background {
                         Task { @MainActor in
                             await ReaderPodDailyReminderScheduler.rescheduleIfEnabled(store: store)
+                            _ = await store.flushSpotlightIndexing()
                         }
                     }
                 }
@@ -180,6 +181,10 @@ struct ReaderPodApp: App {
                         handleOAuthCallbackURL(url)
                         return
                     }
+                    if host == "article" {
+                        handleSpotlightDeepLinkURL(url)
+                        return
+                    }
                     guard host == "save",
                           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
                           let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
@@ -197,27 +202,7 @@ struct ReaderPodApp: App {
                     let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
                     let idempotencyKey = components.queryItems?.first(where: { $0.name == "idempotencyKey" })?.value
 
-                    invalidLinkAlertTask?.cancel()
-                    signInPresentationTask?.cancel()
-                    sheetWatchdogTask?.cancel()
-                    invalidLinkErrorMessage = nil
-                    isPendingInvalidLinkAlert = false
-                    pendingSheetAfterDismiss = nil
-                    pendingCoverAfterDismiss = nil
-                    pendingSheetAfterCoverDismiss = nil
-                    pendingCoverAfterSheetDismiss = nil
-                    shouldPresentProPaywallAfterOnboardingDismiss = false
-                    store.pendingPaywallNoticeItem = nil
-                    store.isPresentingProfileSheet = false
-                    store.isPresentingProPaywall = false
-                    store.isPresentingSubscriptions = false
-                    store.isPresentingSaveLinkSheet = false
-                    store.isPresentingOnboardingReplay = false
-                    store.isPresentingRootAudioSheet = false
-                    if activeSheet == nil { lastPresentedSheet = nil }
-                    if activeFullScreenCover == nil { lastPresentedCover = nil }
-                    activeSheet = nil
-                    activeFullScreenCover = nil
+                    dismissTransientOverlaysForNavigation()
                     store.selectedPrimaryTab = .queue
                     store.selectedSidebarDestination = .primary(.queue)
                     if let (saved, _) = store.saveURL(
@@ -244,6 +229,9 @@ struct ReaderPodApp: App {
                             store.bannerMessage = "Saved to your Queue — finish signing in to read."
                         }
                     }
+                }
+                .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
+                    handleSpotlightUserActivity(userActivity)
                 }
                 .alert("Save a link to your Queue", isPresented: $store.isPresentingSaveLinkSheet) {
                     TextField("Enter or paste a URL", text: $saveLinkInput)
@@ -699,6 +687,55 @@ struct ReaderPodApp: App {
         }
     }
 
+    private func dismissTransientOverlaysForNavigation() {
+        invalidLinkAlertTask?.cancel()
+        signInPresentationTask?.cancel()
+        sheetWatchdogTask?.cancel()
+        invalidLinkErrorMessage = nil
+        isPendingInvalidLinkAlert = false
+        pendingSheetAfterDismiss = nil
+        pendingCoverAfterDismiss = nil
+        pendingSheetAfterCoverDismiss = nil
+        pendingCoverAfterSheetDismiss = nil
+        shouldPresentProPaywallAfterOnboardingDismiss = false
+        store.pendingPaywallNoticeItem = nil
+        store.isPresentingProfileSheet = false
+        store.isPresentingProPaywall = false
+        store.isPresentingSubscriptions = false
+        store.isPresentingSaveLinkSheet = false
+        store.isPresentingOnboardingReplay = false
+        store.isPresentingRootAudioSheet = false
+        if activeSheet == nil { lastPresentedSheet = nil }
+        if activeFullScreenCover == nil { lastPresentedCover = nil }
+        activeSheet = nil
+        activeFullScreenCover = nil
+    }
+
+    private func handleSpotlightUserActivity(_ userActivity: NSUserActivity) {
+        // Extract Sendable identifier synchronously before entering async Task (Swift 6 strict concurrency).
+        guard let identifier = SpotlightActivityRouter.extractSpotlightIdentifier(from: userActivity) else {
+            store.bannerMessage = "Unsupported ReaderPod link."
+            return
+        }
+        store.reconcileAuthenticationState()
+        Task { @MainActor in
+            let resolution = await store.handleSpotlightIdentifier(identifier)
+            if case .openArticle = resolution {
+                dismissTransientOverlaysForNavigation()
+            }
+        }
+    }
+
+    private func handleSpotlightDeepLinkURL(_ url: URL) {
+        store.reconcileAuthenticationState()
+        Task { @MainActor in
+            let resolution = await store.handleSpotlightDeepLinkURL(url)
+            if case .openArticle = resolution {
+                dismissTransientOverlaysForNavigation()
+            }
+        }
+    }
+
     private func updateIdleTimer() {
         #if canImport(UIKit)
         UIApplication.shared.isIdleTimerDisabled = keepScreenAwake && store.activeReaderDepth > 0
@@ -958,6 +995,16 @@ private struct AdaptiveRootView: View {
                 }
                 .id(screen)
             }
+        case "reader_native_highlights":
+            let nativeSeedItem = store.items.first(where: { $0.id == ReaderNativeAcceptanceSeed.itemID })
+                ?? ReaderNativeAcceptanceSeed.makeSeedItem()
+            NavigationStack {
+                ArticleReaderView(item: nativeSeedItem, store: store, initialLanguageMode: .original)
+                    .onAppear {
+                        ReaderNativeAcceptanceSeed.prepareItem(in: store)
+                    }
+            }
+            .id(screen)
         case "reader_audio":
             if let firstItem {
                 NavigationStack {
@@ -1203,13 +1250,21 @@ private struct ReaderPodCommands: Commands {
 
             Divider()
 
-            Button("Find in Library") {
-                dismissModals()
-                store.selectedPrimaryTab = .search
-                store.selectedSidebarDestination = .primary(.search)
+            if store.activeReaderDepth > 0 {
+                Button("Find in Article") {
+                    NotificationCenter.default.post(name: .readerPodPresentNativeFind, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(commandsDisabled)
+            } else {
+                Button("Find in Library") {
+                    dismissModals()
+                    store.selectedPrimaryTab = .search
+                    store.selectedSidebarDestination = .primary(.search)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(commandsDisabled)
             }
-            .keyboardShortcut("f", modifiers: .command)
-            .disabled(commandsDisabled)
         }
     }
 }

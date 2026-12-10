@@ -170,17 +170,32 @@ struct DatabaseMigrationAndStressTests {
         let blockMatches = try upgraded.searchOffline(query: "frontier discovery")
         #expect(blockMatches.map(\.id) == ["legacy-item-1"])
 
-        // 6. Verify v2 tables (highlights, translations, sync cursor) work post-migration.
+        // 6. Verify v2 + v7_highlight_anchor_context tables work post-migration with UTF-16 anchor metadata.
         let highlight = HighlightRecord(
             id: "hl-1",
             libraryItemID: "legacy-item-1",
             articleID: "legacy-art-1",
+            contentVersion: 2,
             startLocatorID: "blk_v1_0000_abcd1234",
             endLocatorID: "blk_v1_0000_abcd1234",
-            quotedText: "Curiosity drives frontier discovery."
+            startOffset: 10,
+            endOffset: 26,
+            quotedText: "frontier discovery",
+            prefixContext: "Curiosity drives ",
+            suffixContext: ".",
+            track: .original,
+            presentationStyle: .underline
         )
         try upgraded.upsertHighlight(highlight)
-        #expect(try upgraded.fetchHighlights(libraryItemID: "legacy-item-1").count == 1)
+        let fetchedHighlights = try upgraded.fetchHighlights(libraryItemID: "legacy-item-1")
+        #expect(fetchedHighlights.count == 1)
+        #expect(fetchedHighlights[0].prefixContext == "Curiosity drives ")
+        #expect(fetchedHighlights[0].suffixContext == ".")
+        #expect(fetchedHighlights[0].highlightTrack == .original)
+        #expect(fetchedHighlights[0].highlightPresentationStyle == .underline)
+        let roundTrippedAnchor = fetchedHighlights[0].toHighlightAnchor()
+        #expect(roundTrippedAnchor.utf16Start == 10)
+        #expect(roundTrippedAnchor.utf16Length == 16)
 
         // 7. Verify v5 local_article_documents + richSpansJSON round-trip & legacy v1 backward read.
         let v1Blocks = try upgraded.fetchContentBlocks(articleID: "legacy-art-1")

@@ -401,6 +401,50 @@ def test_firecrawl_provider_adapter_parses_markdown_and_sends_bearer_token():
     client.close()
 
 
+def test_firecrawl_provider_uses_ai_gateway_byok_v2_transport(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = dict(request.headers)
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "# Gateway Title\n\nEnough public article prose for the provider adapter regression test. This paragraph contains enough words to pass the extraction quality checks.\n\nA second paragraph confirms the markdown path remains intact through the shared v2 transport.",
+                    "metadata": {"title": "Gateway Title", "sourceURL": "https://example.com/gateway-post", "statusCode": 200},
+                },
+            },
+        )
+
+    monkeypatch.setenv("CF_AIG_TOKEN", "aig-test-token")
+    monkeypatch.setenv("CF_AIG_FIRECRAWL_PROVIDER", "custom-firecrawl")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "direct-key-must-not-win")
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = FirecrawlProvider(client=client)
+    service = ContentExtractionService(
+        primary_fetcher=StubFetcher(responses={}),
+        firecrawl_provider=provider,
+        allow_paid_fallback=True,
+        context="reader",
+    )
+
+    result = service.extract("https://example.com/gateway-post")
+
+    assert captured["url"] == (
+        "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/"
+        "readerpod-ai-gateway/custom-firecrawl/v2/scrape"
+    )
+    headers = captured["headers"]
+    assert headers["cf-aig-authorization"] == "Bearer aig-test-token"
+    assert "authorization" not in headers
+    assert captured["body"]["formats"] == ["html", "markdown"]
+    assert result.provider_used == "firecrawl"
+    client.close()
+
+
 # ---------------------------------------------------------------------------
 # 3. Paywall 401/403, Authorized Capture, and Unsupported Formats
 # ---------------------------------------------------------------------------

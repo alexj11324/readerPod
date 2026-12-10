@@ -595,8 +595,9 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
         authorName: "Jane Reporter",
       });
       assert.ok(monitor);
-      assert.deepEqual(monitor.formats, ["markdown", "changeTracking"]);
-      assert.equal(monitor.changeTrackingOptions.tag, "author:uuid-1");
+      assert.equal(monitor.formats[0], "markdown");
+      assert.equal(monitor.formats[1].type, "changeTracking");
+      assert.equal(monitor.formats[1].tag, "author:uuid-1");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1496,7 +1497,6 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
             kind: "publisher",
             qualityWeight: 0.9,
             typicalReadMinutes: 10,
-            licenseStatus: "verified_public_feed",
             isActive: true,
           },
         ],
