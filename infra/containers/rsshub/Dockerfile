@@ -12,3 +12,8 @@ ENV NODE_ENV=production \
     DISALLOW_ROBOT=true
 
 EXPOSE 1200
+COPY adapter.mjs start.mjs /app/rsshub-adapter/
+
+WORKDIR /app/rsshub-adapter
+CMD ["node", "start.mjs"]
+

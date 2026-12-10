@@ -16,6 +16,7 @@ import {
   discoverAuthorViaLayer1,
   isAuthorScopedFeedUrl,
   parseFeedDocument,
+  type Layer1Article,
   type Layer1AuthorDiscoveryResult,
   type RssHubEnv,
 } from "./author-rsshub";
@@ -25,6 +26,7 @@ import {
   fetchNextAuthorArchivePagesViaFirecrawl,
   hasExplicitAuthorAttribution,
   isCleanAuthorWorkItem,
+  isHighPrecisionEditorialArchiveUrl,
   isFirecrawlConfigured,
   shouldTriggerFirecrawlFallback,
   verifyCrossWebCandidatesWithJev,
@@ -32,6 +34,7 @@ import {
   type FirecrawlEnv,
 } from "./author-firecrawl";
 import { isJevConfigured } from "./jev";
+import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
@@ -1833,33 +1836,49 @@ async function fetchHtmlWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(targetUrl, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
-      },
-    });
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
+    let currentUrl = targetUrl;
+    for (let hop = 0; hop < 4; hop += 1) {
+      const validated = validateSafePublicHttpUrl(currentUrl);
+      if (!validated.ok) return null;
+      currentUrl = validated.url.toString();
+      const resp = await fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": USER_AGENT,
+          Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        },
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get("location");
+        await resp.body?.cancel().catch(() => {});
+        if (!location) return null;
+        const redirected = validateSafePublicHttpUrl(location, currentUrl);
+        if (!redirected.ok) return null;
+        currentUrl = redirected.url.toString();
+        continue;
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      }
+      const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+      if (
+        contentType &&
+        !contentType.includes("text/html") &&
+        !contentType.includes("application/xhtml")
+      ) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      }
+      const text = await resp.text();
+      return {
+        html: text.slice(0, MAX_HTML_CHARS),
+        finalUrl: currentUrl,
+      };
     }
-    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
-    if (
-      contentType &&
-      !contentType.includes("text/html") &&
-      !contentType.includes("application/xhtml")
-    ) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
-    }
-    const text = await resp.text();
-    return {
-      html: text.slice(0, MAX_HTML_CHARS),
-      finalUrl: resp.url || targetUrl,
-    };
+    return null;
   } catch {
     return null;
   } finally {
@@ -3740,10 +3759,34 @@ function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): b
   return true;
 }
 
-function didFetchPrimaryBibliographySource(params: {
+export function layer1DiscoveryRecoveredWorks(layer1: { layer: "rsshub" | "native_rss" | "none"; articles: ReadonlyArray<unknown> }): boolean {
+  return layer1.layer !== "none" && layer1.articles.length > 0;
+}
+
+export function layer1RecoveredWorksForProfile(
+  layer1: {
+    layer: "rsshub" | "native_rss" | "none";
+    articles: ReadonlyArray<unknown>;
+    rsshubRouteSourceUrl?: string | null;
+  },
+  profileUrls: ReadonlyArray<string | null | undefined>
+): boolean {
+  if (!layer1DiscoveryRecoveredWorks(layer1)) return false;
+  if (layer1.layer !== "rsshub") return true;
+  const sourceKey = layer1.rsshubRouteSourceUrl ? canonicalizeArticleUrlForDedup(layer1.rsshubRouteSourceUrl) : null;
+  if (!sourceKey) return false;
+  return profileUrls.some((profileUrl) => {
+    const profileKey = profileUrl ? canonicalizeArticleUrlForDedup(profileUrl) : null;
+    return Boolean(profileKey && profileKey === sourceKey);
+  });
+}
+
+export function didFetchPrimaryBibliographySource(params: {
   domain: string;
   feedUrl: string | null;
   profileUrl: string | null;
+  rsshubRoute?: string | null;
+  rsshubRouteSourceUrl?: string | null;
   fetchedPageUrls?: string[];
 }): boolean {
   const recordDomain = normalizeRegistryDomain(params.domain);
@@ -3769,6 +3812,18 @@ function didFetchPrimaryBibliographySource(params: {
     if (!candidate || normalizeRegistryDomain(candidate) !== recordDomain) continue;
     const canonical = normalizeArchivePageUrl(candidate);
     if (canonical && fetched.has(canonical)) return true;
+  }
+  if (
+    params.rsshubRoute &&
+    params.profileUrl &&
+    normalizeRegistryDomain(params.profileUrl) === recordDomain &&
+    params.rsshubRouteSourceUrl &&
+    normalizeRegistryDomain(params.rsshubRouteSourceUrl) === recordDomain
+  ) {
+    // A successful RSSHub route result is itself proof that the route was fetched in both HTTP
+    // and container transports. Require primary-domain route provenance so a secondary publisher's
+    // successful cross-media route cannot masquerade as the primary bibliography source.
+    return true;
   }
   return false;
 }
@@ -3870,6 +3925,97 @@ export function createArticleAppender(
   };
 
   return { articles, append };
+}
+
+export async function discoverOfficialArchiveFeedArticles(
+  input: {
+    authorName: string;
+    archiveUrls: ReadonlyArray<string>;
+    /** Bounded archive HTML already fetched by upstream discovery, keyed by exact archive URL. */
+    archiveHtmlByUrl?: Readonly<Record<string, string | { html: string; finalUrl?: string }>>;
+    maxArchives?: number;
+    maxArticlesPerArchive?: number;
+  },
+  env?: RssHubEnv
+): Promise<{
+  articles: Layer1Article[];
+  feedUrls: string[];
+  rsshubRoutes: string[];
+  archiveUrls: string[];
+  layers: Array<"rsshub" | "native_rss">;
+}> {
+  const maxArchives = input.maxArchives ?? 2;
+  const maxArticlesPerArchive = input.maxArticlesPerArchive ?? 20;
+  const articles: Layer1Article[] = [];
+  const feedUrls: string[] = [];
+  const rsshubRoutes: string[] = [];
+  const archiveUrls: string[] = [];
+  const layers: Array<"rsshub" | "native_rss"> = [];
+  const seenArchiveKeys = new Set<string>();
+  const seenHosts = new Set<string>();
+  let probes = 0;
+
+  for (const rawArchiveUrl of input.archiveUrls) {
+    if (probes >= maxArchives) break;
+    let parsed: URL;
+    try {
+      parsed = new URL(rawArchiveUrl);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (!host || seenHosts.has(host)) continue;
+    if (!isHighPrecisionEditorialArchiveUrl(rawArchiveUrl, input.authorName)) continue;
+    const archiveKey = canonicalizeArticleUrlForDedup(rawArchiveUrl);
+    if (!archiveKey || seenArchiveKeys.has(archiveKey)) continue;
+    seenArchiveKeys.add(archiveKey);
+    seenHosts.add(host);
+    probes += 1;
+
+    try {
+      let archiveHtml: string | null = null;
+      let archiveFinalUrl = rawArchiveUrl;
+      const upstreamHtml = input.archiveHtmlByUrl?.[rawArchiveUrl];
+      if (typeof upstreamHtml === "string") {
+        archiveHtml = upstreamHtml;
+      } else if (upstreamHtml && typeof upstreamHtml === "object") {
+        archiveHtml = upstreamHtml.html;
+        if (typeof upstreamHtml.finalUrl === "string" && upstreamHtml.finalUrl.trim()) {
+          archiveFinalUrl = upstreamHtml.finalUrl;
+        }
+      }
+      if (!archiveHtml) {
+        const directArchivePage = await fetchHtmlWithTimeout(rawArchiveUrl, FAST_PROFILE_PROBE_TIMEOUT_MS);
+        if (directArchivePage) {
+          archiveHtml = directArchivePage.html;
+          archiveFinalUrl = directArchivePage.finalUrl || rawArchiveUrl;
+        }
+      }
+      const layer1 = await discoverAuthorViaLayer1(
+        {
+          domain: host,
+          authorName: input.authorName,
+          isPersonalSite: false,
+          profileUrl: archiveFinalUrl,
+          profileHtml: archiveHtml,
+          maxArticles: maxArticlesPerArchive,
+        },
+        env
+      );
+      if (layer1.layer === "none" || layer1.articles.length === 0) continue;
+      archiveUrls.push(rawArchiveUrl);
+      layers.push(layer1.layer);
+      if (layer1.feedUrl) feedUrls.push(layer1.feedUrl);
+      if (layer1.rsshubRoute) rsshubRoutes.push(layer1.rsshubRoute);
+      articles.push(...layer1.articles.slice(0, maxArticlesPerArchive));
+    } catch {
+      // Official-feed discovery is a supplemental recall path. A failing adapter on one
+      // publication must not prevent other archives or Firecrawl evidence from being used.
+    }
+  }
+
+  return { articles, feedUrls, rsshubRoutes, archiveUrls, layers };
 }
 
 function determineEnrichmentLayer(
@@ -4042,6 +4188,7 @@ async function finalizeAndPersistAuthorRecord(
     feedUrl: string | null;
     profileUrl: string | null;
     rsshubRoute: string | null;
+    rsshubRouteSourceUrl?: string | null;
     bio: string | null;
     sameAs: string[];
     articles: ResolvedAuthorArticle[];
@@ -4305,6 +4452,8 @@ async function finalizeAndPersistAuthorRecord(
         domain: params.domain,
         feedUrl: resolvedFeedUrl,
         profileUrl: resolvedProfileUrl,
+        rsshubRoute: resolvedRsshubRoute,
+        rsshubRouteSourceUrl: params.rsshubRouteSourceUrl,
         fetchedPageUrls: mergedLedgers.fetchedPageUrls,
       }),
     source: resolvedAvatarSource,
@@ -4361,8 +4510,12 @@ function didFirecrawlDeepSearchSucceed(fc: {
   endpointsUsed: ReadonlyArray<"search" | "scrape" | "map" | "batch_scrape" | "crawl" | "monitor">;
   errors: string[];
   attributionIncomplete?: boolean;
+  targetedBibliographySearchCompleted?: boolean;
+  targetedBibliographyQueriesCompleted?: boolean;
 }): boolean {
   if (fc.attributionIncomplete === true) return false;
+  if (fc.targetedBibliographyQueriesCompleted === false) return false;
+  if (fc.targetedBibliographySearchCompleted === false) return false;
   return fc.endpointsUsed.includes("search") && !fc.errors.some((error) => error.startsWith("search:"));
 }
 
@@ -4874,6 +5027,7 @@ async function enrichMultiAuthorWriter(
   let bio: string | null = null;
   let feedUrl: string | null = null;
   let rsshubRoute: string | null = null;
+  let rsshubRouteSourceUrl: string | null = null;
   let publisherAuthorProfileUrl: string | null = null;
   const knownPublisherLogos = new Set<string>();
   const sameAs = new Set<string>();
@@ -5142,7 +5296,10 @@ async function enrichMultiAuthorWriter(
 
   let effectiveLayer1Kind: "rsshub" | "native_rss" | "none" = layer1.layer;
 
-  if (layer1.rsshubRoute) rsshubRoute = layer1.rsshubRoute;
+  if (layer1.rsshubRoute) {
+    rsshubRoute = layer1.rsshubRoute;
+    rsshubRouteSourceUrl = layer1DiscoveryRecoveredWorks(layer1) ? layer1.rsshubRouteSourceUrl || null : null;
+  }
   if (
     layer1.feedUrl &&
     (layer1.layer === "rsshub" || isAuthorScopedFeedUrl(layer1.feedUrl, rawAuthor))
@@ -5252,6 +5409,7 @@ async function enrichMultiAuthorWriter(
   //    (Skipped completely at $0 cost when Layer 1 + profile HTML already succeeded.)
   let usedFirecrawl = false;
   let deepDiscoveryCompleted = false;
+  const layer1ResolvedProfileKeys = new Set<string>();
   if (
     shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: countEditorialBibliographyWorks(articles) }) &&
     isFirecrawlConfigured(env)
@@ -5339,8 +5497,20 @@ async function enrichMultiAuthorWriter(
         }
 
         if (postLayer1 && postLayer1.layer !== "none") {
+          const resolvedProfileUrls = [fc.profileUrl, postProfilePage?.finalUrl];
+          if (layer1RecoveredWorksForProfile(postLayer1, resolvedProfileUrls)) {
+            for (const resolvedProfileUrl of resolvedProfileUrls) {
+              const resolvedProfileKey = resolvedProfileUrl ? canonicalizeArticleUrlForDedup(resolvedProfileUrl) : null;
+              if (resolvedProfileKey) layer1ResolvedProfileKeys.add(resolvedProfileKey);
+            }
+          }
           effectiveLayer1Kind = postLayer1.layer;
-          if (postLayer1.rsshubRoute && !rsshubRoute) rsshubRoute = postLayer1.rsshubRoute;
+          if (postLayer1.rsshubRoute && !rsshubRoute) {
+            rsshubRoute = postLayer1.rsshubRoute;
+            rsshubRouteSourceUrl = layer1DiscoveryRecoveredWorks(postLayer1)
+              ? postLayer1.rsshubRouteSourceUrl || null
+              : null;
+          }
           if (
             postLayer1.feedUrl &&
             (postLayer1.layer === "rsshub" || isAuthorScopedFeedUrl(postLayer1.feedUrl, rawAuthor))
@@ -5384,6 +5554,72 @@ async function enrichMultiAuthorWriter(
         feedUrl = fc.feedUrl;
       }
       for (const a of fc.articles) appendArticle(a);
+
+      // Firecrawl discovers cross-publication author archives, but Layer 1 initially only knows
+      // the original publisher domain. Feed high-precision archive URLs back into RSSHub Radar /
+      // native author-feed discovery so official adapters such as author-byline routes can recall
+      // many dated works even when the archive HTML itself is bot-blocked.
+      if (countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
+        const officialArchiveFeeds = await discoverOfficialArchiveFeedArticles(
+          {
+            authorName: rawAuthor,
+            archiveUrls: fc.sameAs.filter((archiveUrl) => extractArticleOwnDomain(archiveUrl, domain) !== domain),
+            archiveHtmlByUrl: fc.archiveHtmlByUrl,
+            maxArchives: 2,
+            maxArticlesPerArchive: MIN_SUFFICIENT_ARTICLES,
+          },
+          env
+        );
+        for (const archiveFeedUrl of officialArchiveFeeds.feedUrls) {
+          fetchedPageUrls.push(archiveFeedUrl);
+          if (!feedUrl) feedUrl = archiveFeedUrl;
+        }
+        if (!rsshubRoute && officialArchiveFeeds.rsshubRoutes.length > 0) {
+          rsshubRoute = officialArchiveFeeds.rsshubRoutes[0];
+        }
+        if (effectiveLayer1Kind === "none" && officialArchiveFeeds.layers.length > 0) {
+          effectiveLayer1Kind = officialArchiveFeeds.layers[0];
+        }
+        for (const a of officialArchiveFeeds.articles) {
+          appendArticle({
+            title: a.title,
+            url: a.url,
+            published_at: a.published_at,
+            summary: a.summary,
+            source_domain: extractArticleOwnDomain(a.url, domain),
+            source_name: a.source_name || extractArticleOwnDomain(a.url, domain),
+            cover_image_url: a.cover_image_url,
+            content_kind: a.content_kind,
+            audio_url: a.audio_url ?? null,
+          });
+        }
+
+        const officialArchiveSuccessKeys = new Set(
+          officialArchiveFeeds.archiveUrls
+            .map((archiveUrl) => canonicalizeArticleUrlForDedup(archiveUrl))
+            .filter((key): key is string => Boolean(key))
+        );
+        const unresolvedArchiveFailure = (fc.targetedEditorialArchiveFailures || []).some((archiveUrl) => {
+          const key = canonicalizeArticleUrlForDedup(archiveUrl);
+          return !key || (!officialArchiveSuccessKeys.has(key) && !layer1ResolvedProfileKeys.has(key));
+        });
+        if (unresolvedArchiveFailure) {
+          // A bot-blocked/unsupported high-precision archive whose official feed also could not be
+          // validated is missing recall evidence, never proof that the bibliography is exhausted.
+          deepDiscoveryCompleted = false;
+        } else if (
+          fc.targetedBibliographySearchCompleted === false &&
+          fc.targetedBibliographyQueriesCompleted !== false
+        ) {
+          // A bot-blocked archive page is not incomplete recall when an official author feed for
+          // that same archive succeeded. Recompute completion while preserving attribution and
+          // targeted-search transport failure as fail-closed signals.
+          deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed({
+            ...fc,
+            targetedBibliographySearchCompleted: undefined,
+          });
+        }
+      }
     }
   }
 
@@ -5425,6 +5661,7 @@ async function enrichMultiAuthorWriter(
       feedUrl,
       profileUrl: publisherAuthorProfileUrl,
       rsshubRoute,
+      rsshubRouteSourceUrl,
       bio,
       sameAs: Array.from(sameAs).slice(0, 20),
       articles: finalArticles,
@@ -6564,9 +6801,9 @@ export async function handleAuthorArticlesPage(
         : (record.bibliography_discovery_version ?? 0),
     bibliography_exhausted:
       updatedLedgers.nextArchiveUrls.length === 0 &&
-      ((shouldRunContinuationDiscovery && continuationDeepSearchSucceeded && continuationAddedCount === 0) ||
-        (countEditorialBibliographyWorks(mergedArticles) < MIN_SUFFICIENT_ARTICLES &&
-          ((record.enrichment_layer || "").includes("firecrawl") || continuationDeepSearchSucceeded))) &&
+      shouldRunContinuationDiscovery &&
+      continuationDeepSearchSucceeded &&
+      continuationAddedCount === 0 &&
       mergedArticles.some((article) => {
         const kind = normalizeAuthorContentKind(article.content_kind, {
           url: article.url,

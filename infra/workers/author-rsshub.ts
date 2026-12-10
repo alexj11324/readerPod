@@ -25,6 +25,7 @@
 
 import { parseCanonicalFeed } from "./feed-parser";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
+import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   fetchFromRssHubContainer,
   stopRssHubContainer,
@@ -103,6 +104,8 @@ export interface Layer1AuthorDiscoveryResult {
   layer: "rsshub" | "native_rss" | "none";
   feedUrl: string | null;
   rsshubRoute: string | null;
+  /** Source page whose Radar match produced rsshubRoute; present whether transport is HTTP or container. */
+  rsshubRouteSourceUrl?: string | null;
   profileUrl: string | null;
   avatarUrl: string | null;
   bio: string | null;
@@ -119,7 +122,7 @@ const DEFAULT_MAX_FEED_PAGES = 4;
 const RADAR_FETCH_TIMEOUT_MS = 3_000;
 const CONTAINER_FEED_FETCH_TIMEOUT_MS = 15_000;
 const CONTAINER_RADAR_FETCH_TIMEOUT_MS = 12_000;
-export const RADAR_CACHE_R2_KEY = "authors/rsshub-radar-rules/v1.json";
+export const RADAR_CACHE_R2_KEY = "authors/rsshub-radar-rules/v2.json";
 export const RSSHUB_CONTAINER_CACHE_SOURCE = "container://rsshub";
 const RADAR_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_FEED_TEXT_CHARS = 550_000;
@@ -893,18 +896,21 @@ function matchRadarPathTemplate(
  * Resolves standard protocol-level RSSHub routes (e.g. X/Twitter, GitHub, Medium, YouTube, Mastodon)
  * ONLY when `env.RSSHUB_BASE_URL` is configured. Never hardcodes editorial newspaper lists.
  */
-export function buildStandardRssHubRoute(input: {
+function buildStandardRssHubRouteMatch(input: {
   domain: string;
   handle?: string | null;
   profileUrl?: string | null;
   sameAs?: string[];
-}): string | null {
+}): { route: string; sourceUrl: string | null } | null {
   const cleanDomain = input.domain.trim().toLowerCase().replace(/^www\./, "");
   const cleanHandle = (input.handle || "").trim().replace(/^@+/, "");
 
   // 1. X / Twitter protocol route
   if ((cleanDomain === "x.com" || cleanDomain === "twitter.com") && cleanHandle) {
-    return `/twitter/user/${encodeURIComponent(cleanHandle)}`;
+    return {
+      route: `/twitter/user/${encodeURIComponent(cleanHandle)}`,
+      sourceUrl: input.profileUrl || null,
+    };
   }
 
   // 2. Inspect profileUrl and sameAs for standard platform URLs
@@ -925,25 +931,34 @@ export function buildStandardRssHubRoute(input: {
     if ((host === "x.com" || host === "twitter.com") && segs.length === 1) {
       const h = segs[0].replace(/^@+/, "");
       if (/^[a-zA-Z0-9_]{1,15}$/.test(h)) {
-        return `/twitter/user/${encodeURIComponent(h)}`;
+        return { route: `/twitter/user/${encodeURIComponent(h)}`, sourceUrl: raw };
       }
     }
     if (host === "medium.com" && segs.length >= 1 && segs[0].startsWith("@")) {
       const user = segs[0].slice(1);
-      if (user) return `/medium/user/${encodeURIComponent(user)}`;
+      if (user) return { route: `/medium/user/${encodeURIComponent(user)}`, sourceUrl: raw };
     }
     if (host === "youtube.com" && segs.length >= 1 && segs[0].startsWith("@")) {
-      return `/youtube/user/${encodeURIComponent(segs[0])}`;
+      return { route: `/youtube/user/${encodeURIComponent(segs[0])}`, sourceUrl: raw };
     }
     if (host === "github.com" && segs.length === 1) {
       const user = segs[0];
       if (/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/.test(user)) {
-        return `/github/repos/${encodeURIComponent(user)}`;
+        return { route: `/github/repos/${encodeURIComponent(user)}`, sourceUrl: raw };
       }
     }
   }
 
   return null;
+}
+
+export function buildStandardRssHubRoute(input: {
+  domain: string;
+  handle?: string | null;
+  profileUrl?: string | null;
+  sameAs?: string[];
+}): string | null {
+  return buildStandardRssHubRouteMatch(input)?.route ?? null;
 }
 
 export function normalizeRssHubBaseUrl(raw?: string | null): string | null {
@@ -1126,7 +1141,7 @@ async function fetchAndParseRssHubContainerFeed(
 
 export async function fetchAndParseFeed(
   feedUrl: string,
-  options: { timeoutMs?: number; maxArticles?: number; signal?: AbortSignal; authorName?: string | null; isPersonalSite?: boolean } = {}
+  options: { timeoutMs?: number; maxArticles?: number; signal?: AbortSignal; authorName?: string | null; isPersonalSite?: boolean; allowPrivateInitialUrl?: boolean } = {}
 ): Promise<ParsedFeedDocument | null> {
   if (options.signal?.aborted) return null;
   const controller = new AbortController();
@@ -1135,26 +1150,78 @@ export async function fetchAndParseFeed(
   const onExternalAbort = () => controller.abort();
   options.signal?.addEventListener("abort", onExternalAbort, { once: true });
   try {
-    const resp = await fetch(feedUrl, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept:
-          "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.1",
-      },
-    });
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
+    let currentUrl = feedUrl;
+    let trustedInitialOrigin: string | null = null;
+    if (options.allowPrivateInitialUrl === true) {
+      try {
+        const initial = new URL(feedUrl);
+        if ((initial.protocol === "http:" || initial.protocol === "https:") && !initial.username && !initial.password) {
+          trustedInitialOrigin = initial.origin;
+        }
+      } catch {
+        return null;
+      }
     }
-    const contentType = resp.headers.get("content-type") || "";
-    const text = await resp.text();
-    return parseFeedDocument(text, resp.url || feedUrl, contentType, options.maxArticles, {
-      authorName: options.authorName,
-      isPersonalSite: options.isPersonalSite,
-    });
+    for (let hop = 0; hop < 4; hop += 1) {
+      let validated = validateSafePublicHttpUrl(currentUrl);
+      if (!validated.ok && trustedInitialOrigin) {
+        try {
+          const initial = new URL(currentUrl);
+          if (
+            initial.origin === trustedInitialOrigin &&
+            (initial.protocol === "http:" || initial.protocol === "https:") &&
+            !initial.username &&
+            !initial.password
+          ) {
+            validated = { ok: true, url: initial };
+          }
+        } catch {
+          // fall through to rejection below
+        }
+      }
+      if (!validated.ok) return null;
+      currentUrl = validated.url.toString();
+      const resp = await fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": USER_AGENT,
+          Accept:
+            "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.1",
+        },
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get("location");
+        await resp.body?.cancel().catch(() => {});
+        if (!location) return null;
+        let redirected = validateSafePublicHttpUrl(location, currentUrl);
+        if (!redirected.ok && trustedInitialOrigin) {
+          try {
+            const candidate = new URL(location, currentUrl);
+            if (candidate.origin === trustedInitialOrigin && !candidate.username && !candidate.password) {
+              redirected = { ok: true, url: candidate };
+            }
+          } catch {
+            // fall through to rejection below
+          }
+        }
+        if (!redirected.ok) return null;
+        currentUrl = redirected.url.toString();
+        continue;
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      }
+      const contentType = resp.headers.get("content-type") || "";
+      const text = await resp.text();
+      return parseFeedDocument(text, currentUrl, contentType, options.maxArticles, {
+        authorName: options.authorName,
+        isPersonalSite: options.isPersonalSite,
+      });
+    }
+    return null;
   } catch {
     return null;
   } finally {
@@ -1386,6 +1453,7 @@ export async function discoverAuthorViaLayer1(
   // 1. RSSHub / RSSHub Radar (HTTP RSSHUB_BASE_URL priority, else serverless RSSHUB_CONTAINER)
   if (transport.kind !== "none") {
     let matchedRoute: string | null = null;
+    let matchedRouteSourceUrl: string | null = null;
     const callerKeepsWarm = Boolean(env?.RSSHUB_KEEP_WARM);
     let wokeContainerForColdRadar = false;
 
@@ -1409,16 +1477,21 @@ export async function discoverAuthorViaLayer1(
         );
         for (const target of targetCandidates) {
           matchedRoute = matchRssHubRadarRoute(radarRules, target);
-          if (matchedRoute) break;
+          if (matchedRoute) {
+            matchedRouteSourceUrl = target;
+            break;
+          }
         }
       }
       if (!matchedRoute) {
-        matchedRoute = buildStandardRssHubRoute({
+        const standardMatch = buildStandardRssHubRouteMatch({
           domain: input.domain,
           handle: input.handle,
           profileUrl,
           sameAs: input.sameAs,
         });
+        matchedRoute = standardMatch?.route ?? null;
+        matchedRouteSourceUrl = standardMatch?.sourceUrl ?? null;
       }
 
       if (matchedRoute) {
@@ -1431,6 +1504,7 @@ export async function discoverAuthorViaLayer1(
             maxArticles,
             authorName: input.authorName,
             isPersonalSite: input.isPersonalSite,
+            allowPrivateInitialUrl: true,
           });
         } else {
           const parseBaseUrl =
@@ -1451,6 +1525,7 @@ export async function discoverAuthorViaLayer1(
             layer: "rsshub",
             feedUrl: reportedFeedUrl,
             rsshubRoute: matchedRoute,
+            rsshubRouteSourceUrl: matchedRouteSourceUrl,
             profileUrl,
             avatarUrl: parsed.avatarUrl,
             bio: parsed.bio,
@@ -1511,7 +1586,12 @@ export async function discoverAuthorViaLayer1(
       isPersonalSite: input.isPersonalSite,
     });
     if (parsed) {
-      if (!input.isPersonalSite && !isFeedAuthoredByTarget(parsed, input.authorName)) continue;
+      if (
+        !input.isPersonalSite &&
+        (!isAuthorScopedFeedUrl(parsed.feedUrl, input.authorName) || !isFeedAuthoredByTarget(parsed, input.authorName))
+      ) {
+        continue;
+      }
       const resolvedProfileUrl = profileUrl || deriveProfileUrlFromAuthorFeedUrl(parsed.feedUrl);
       if (resolvedProfileUrl) input.onProfileUrlDiscovered?.(resolvedProfileUrl);
       const paginated = await paginateParsedFeed(parsed, {
