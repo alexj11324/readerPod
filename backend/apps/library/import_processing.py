@@ -90,10 +90,13 @@ def mark_import_job_extracted(
     article.fallback_reason = extracted.fallback_reason
     article.save(update_fields=ARTICLE_EXTRACTION_UPDATE_FIELDS)
 
-    if extracted.access_state == CanonicalArticle.AccessState.FETCH_FAILED:
+    if extracted.access_state in {
+        CanonicalArticle.AccessState.FETCH_FAILED,
+        CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+    }:
         item.import_status = LibraryItem.ImportStatus.FAILED
         job.status = ImportJob.Status.FAILED
-        job.error_category = (extracted.fallback_reason or "fetch_failed")[:64]
+        job.error_category = (extracted.fallback_reason or extracted.access_state)[:64]
     elif extracted.access_state in (
         CanonicalArticle.AccessState.PAYWALL_PREVIEW,
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
