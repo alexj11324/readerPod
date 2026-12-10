@@ -2260,7 +2260,7 @@ export async function fetchMediumTagCandidates(options: {
   const fetchImpl = options.fetchImpl || fetch;
   const requestCounts = options.requestCounts || {};
   const observedAt = options.nowIso || new Date().toISOString();
-  const maxTags = Math.max(1, Math.min(100, options.maxTags ?? 50));
+  const maxTags = Math.max(1, Math.min(150, options.maxTags ?? 100));
   const tagQueue = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, maxTags);
   const seenTags = new Set(tagQueue.map((tag) => tag.toLowerCase()));
   const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 300), baseIntervalMs: Math.max(0, options.minIntervalMs ?? 300) };
@@ -2269,7 +2269,10 @@ export async function fetchMediumTagCandidates(options: {
   const byHandle = new Map<string, ColdStartCandidate>();
   let inputPriority = 20_000;
   const startedAtMs = Date.now();
-  const maxDurationMs = Math.max(1000, options.maxDurationMs ?? 120_000);
+  // Medium is a slow, rate-limited free origin. The harvest is queue-backed, so prefer
+  // truthful bounded completion over a two-minute partial result; the origin circuit still
+  // stops persistent 429/5xx pressure.
+  const maxDurationMs = Math.max(1000, options.maxDurationMs ?? 600_000);
   const maxConsecutiveRateLimitedTags = Math.max(1, options.maxConsecutiveRateLimitedTags ?? 3);
   let consecutiveRateLimitedTags = 0;
 
