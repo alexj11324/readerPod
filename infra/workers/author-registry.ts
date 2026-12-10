@@ -551,7 +551,21 @@ function isLegacyUnverifiedXRegistryWork(article: RegistryAuthorArticle): boolea
     title: article.title,
     audioUrl: article.audio_url,
   });
-  return kind === "x_article" && (article.x_article_verified !== true || !article.x_article_id);
+  if (kind !== "x_article") return false;
+  if (article.x_article_verified === true && article.x_article_id) return false;
+  try {
+    const parsed = new URL(article.url);
+    // Legacy rows that already carried positive verification remain rehydratable when
+    // their URL contains the source post id. Re-enrichment resolves the internal article
+    // entity id before deciding whether the row survives; malformed/share-only legacy
+    // URLs and rows never positively verified have no safe free resolution path and are purged.
+    const rehydratableLegacyVerified =
+      article.x_article_verified === true &&
+      /^\/[A-Za-z0-9_]{1,15}\/(?:status|article)\/\d{10,25}(?:\/|$)/i.test(parsed.pathname);
+    return !rehydratableLegacyVerified;
+  } catch {
+    return true;
+  }
 }
 
 

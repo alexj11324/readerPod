@@ -4236,14 +4236,23 @@ async function verifyLegacyRegistryAttribution(
   };
 }
 
-function isXTimelineSubscriptionReference(feedUrl: string | null | undefined, rsshubRoute: string | null | undefined): boolean {
-  if (isXTimelineRssHubRoute(rsshubRoute)) return true;
+function isXTimelineFeedUrl(feedUrl: string | null | undefined): boolean {
   if (!feedUrl) return false;
   try {
     return /^\/twitter\/user\//i.test(new URL(feedUrl).pathname);
   } catch {
     return false;
   }
+}
+
+export function resolvePersistedAuthorSubscriptionReferences(
+  feedUrl: string | null | undefined,
+  rsshubRoute: string | null | undefined
+): { feedUrl: string | null; rsshubRoute: string | null } {
+  return {
+    feedUrl: isXTimelineFeedUrl(feedUrl) ? null : feedUrl ?? null,
+    rsshubRoute: isXTimelineRssHubRoute(rsshubRoute) ? null : rsshubRoute ?? null,
+  };
 }
 
 async function finalizeAndPersistAuthorRecord(
@@ -4376,7 +4385,10 @@ async function finalizeAndPersistAuthorRecord(
   const cleanIncomingArticles = verifiedIncomingArticles
     .filter((article) => !isUnverifiedXWork(article) && isCleanAuthorWorkItem(article, cleanOptions))
     .map(normalizeRegistryArticle);
-  const genericallyCleanExistingArticles = (existingRecord?.articles || [])
+  const verifiedExistingArticles = existingRecord?.articles?.length
+    ? await verifyMixedXWorkItems(existingRecord.articles, verificationXHandle)
+    : [];
+  const genericallyCleanExistingArticles = verifiedExistingArticles
     .filter((article) => !isUnverifiedXWork(article) && isCleanAuthorWorkItem(article, cleanOptions))
     .map(normalizeRegistryArticle);
   const existingNeedsPrecisionHeal = Boolean(
@@ -4461,9 +4473,10 @@ async function finalizeAndPersistAuthorRecord(
   const resolvedAvatarAttribution = params.avatarAttribution ?? existingRecord?.avatar_attribution ?? null;
   const candidateFeedUrl = params.feedUrl ?? existingRecord?.feed_url ?? null;
   const candidateRsshubRoute = params.rsshubRoute ?? existingRecord?.rsshub_route ?? null;
-  const resolvedFeedUrl = isXTimelineSubscriptionReference(candidateFeedUrl, candidateRsshubRoute) ? null : candidateFeedUrl;
+  const subscriptionRefs = resolvePersistedAuthorSubscriptionReferences(candidateFeedUrl, candidateRsshubRoute);
+  const resolvedFeedUrl = subscriptionRefs.feedUrl;
   const resolvedProfileUrl = params.profileUrl ?? existingRecord?.profile_url ?? null;
-  const resolvedRsshubRoute = isXTimelineSubscriptionReference(candidateFeedUrl, candidateRsshubRoute) ? null : candidateRsshubRoute;
+  const resolvedRsshubRoute = subscriptionRefs.rsshubRoute;
   const resolvedBio = params.bio ?? existingRecord?.bio ?? null;
 
   // Mirror portrait to R2 (`authors/avatars/<sha256>.<ext>`) with magic-byte, Content-Type & <=2MB validation

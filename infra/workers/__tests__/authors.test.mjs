@@ -9,6 +9,7 @@ import {
   isXHost,
   layer1DiscoveryRecoveredWorks,
   layer1RecoveredWorksForProfile,
+  resolvePersistedAuthorSubscriptionReferences,
 } from "../authors.ts";
 import { discoverAuthorViaLayer1, fetchAndParseFeed } from "../author-rsshub.ts";
 import {
@@ -284,8 +285,10 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("filters RSSHub X user-timeline posts unless FxTwitter proves a long-form article object", async () => {
     const originalFetch = globalThis.fetch;
     try {
+      const fetchedUrls = [];
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
         if (url === "https://rsshub.test/api/radar/rules") {
           return Response.json({});
         }
@@ -377,9 +380,11 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
 
   it("handleAuthorResolve resolves X author articles WITHOUT EXA_API_KEY via public articles tab", async () => {
     const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
         if (url === "https://api.fxtwitter.com/ryangrowthh") {
           return Response.json({
             code: 200,
@@ -443,6 +448,23 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
+  it("does not erase a valid refreshed feed merely because the stale route was an X timeline", () => {
+    assert.deepEqual(
+      resolvePersistedAuthorSubscriptionReferences(
+        "https://svenbeckert.com/feed.xml",
+        "/twitter/user/Sven_Beckert"
+      ),
+      { feedUrl: "https://svenbeckert.com/feed.xml", rsshubRoute: null }
+    );
+    assert.deepEqual(
+      resolvePersistedAuthorSubscriptionReferences(
+        "https://rsshub.test/twitter/user/Sven_Beckert",
+        null
+      ),
+      { feedUrl: null, rsshubRoute: null }
+    );
+  });
+
   it("heals a persisted X timeline subscription during re-enrichment", async () => {
     const store = new Map();
     const bucket = {
@@ -487,8 +509,22 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
         rsshub_route: "/twitter/user/ryangrowthh",
         bio: null,
         same_as: sameAs,
-        articles: [],
-        article_count: 0,
+        articles: [
+          {
+            title: "Legacy verified article shape",
+            url: "https://x.com/ryangrowthh/status/1900000000000000201",
+            published_at: "2026-12-01T10:00:00.000Z",
+            summary: "A legacy row from before article entity ids were persisted.",
+            cover_image_url: null,
+            reading_time_minutes: null,
+            source_domain: "x.com",
+            source_name: "Ryan",
+            content_kind: "x_article",
+            audio_url: null,
+            x_article_verified: true,
+          },
+        ],
+        article_count: 1,
         source: "rsshub_feed",
         enrichment_layer: "rsshub",
         enrichment_status: "partial",
@@ -512,6 +548,21 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
         if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
           return Response.json({ code: 200, results: [], cursor: { top: "", bottom: "" } });
         }
+        if (url === "https://api.fxtwitter.com/2/status/1900000000000000201") {
+          return Response.json({
+            code: 200,
+            status: {
+              id: "1900000000000000201",
+              created_at: "Mon Dec 01 10:00:00 +0000 2026",
+              author: { name: "Ryan", screen_name: "ryangrowthh" },
+              article: {
+                id: "1900000000000000299",
+                title: "Legacy verified article shape",
+                preview_text: "Rehydrated legacy long-form article.",
+              },
+            },
+          });
+        }
         return new Response("Not Found", { status: 404 });
       };
       const response = await handleAuthorResolve(
@@ -525,6 +576,9 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       const persisted = JSON.parse(store.get(`authors/by-id/${authorId}.json`));
       assert.equal(persisted.feed_url, null);
       assert.equal(persisted.rsshub_route, null);
+      assert.equal(persisted.article_count, 1);
+      assert.equal(persisted.articles[0].url, "https://x.com/ryangrowthh/article/1900000000000000201");
+      assert.equal(persisted.articles[0].x_article_id, "1900000000000000299");
     } finally {
       globalThis.fetch = originalFetch;
     }
