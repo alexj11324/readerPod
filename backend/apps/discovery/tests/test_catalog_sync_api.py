@@ -81,6 +81,18 @@ def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sy
     )
     assert ordinary_clerk_user.status_code == 401, "ordinary Clerk users must not write the shared catalog"
 
+    user_proxied_worker_secret = catalog_sync_client.post(
+        "/discover/catalog/upsert-batch",
+        headers={
+            "X-Worker-Secret": "test-worker-secret",
+            "X-ReaderPod-Api-User-Id": "user_pat_holder",
+        },
+        json=_payload("https://www.bbc.com/news/articles/sync-test"),
+    )
+    assert user_proxied_worker_secret.status_code == 401, (
+        "the gateway's personal-token forwarding shape must not gain service-only catalog write authority"
+    )
+
     too_large = _payload("https://www.bbc.com/news/articles/sync-test")
     too_large["items"] = too_large["items"] * 101
     response = catalog_sync_client.post(
