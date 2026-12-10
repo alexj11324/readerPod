@@ -97,7 +97,7 @@ test("handleEntityResolve uses AI SDK structured output through Cloudflare AI Ga
     assert.equal(metadata.action, "entity:resolve_structured");
     assert.equal(metadata.trigger, "user_request_entity_resolve");
     assert.equal(metadata.surface, "edge_worker");
-    assert.deepEqual(cacheWrites, ["/v2/entities/paulgraham.com"]);
+    assert.deepEqual(cacheWrites, ["/v3/entities/paulgraham.com"]);
   } finally {
     globalThis.fetch = originalFetch;
     globalThis.caches = originalCaches;
@@ -249,6 +249,89 @@ test("handleEntityResolve rejects non-feed XML even when it contains feed-lookin
         display_name: "Example",
         is_personal_site: false,
         feed_url: "https://example.com/feedback",
+      });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  try {
+    const resp = await handleEntityResolve(makeResolveRequest("example.com"), {
+      CF_AIG_TOKEN: "test-token",
+    });
+    assert.equal(resp.status, 200);
+    const payload = await resp.json();
+    assert.equal(payload.feed_url, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("handleEntityResolve accepts valid feed XML after processing instructions and an internal DTD", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "https://example.com/") {
+      return new Response("<html><head><title>example.com</title></head><body></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }
+    if (url === "https://example.com/feed") {
+      return new Response(
+        "<?xml version=\"1.0\"?>\n" +
+          "<?xml-stylesheet type=\"text/xsl\" href=\"/feed.xsl\"?>\n" +
+          "<!-- publisher comment -->\n" +
+          "<!DOCTYPE rss [ <!-- publisher's DTD comment --> <?dtd-pi [not-a-bracket] ?> <!ENTITY publisher \"Example\"> ]>\n" +
+          "<rss version=\"2.0\"><channel><title>Example</title></channel></rss>",
+        {
+          status: 200,
+          headers: { "Content-Type": "application/rss+xml" },
+        }
+      );
+    }
+    if (url.includes("/compat/chat/completions")) {
+      return makeOpenAICompatibleJsonResponse({
+        display_name: "Example",
+        is_personal_site: false,
+        feed_url: "https://example.com/feed",
+      });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  try {
+    const resp = await handleEntityResolve(makeResolveRequest("example.com"), {
+      CF_AIG_TOKEN: "test-token",
+    });
+    assert.equal(resp.status, 200);
+    const payload = await resp.json();
+    assert.equal(payload.feed_url, "https://example.com/feed");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("handleEntityResolve rejects capitalized non-Atom Feed roots", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "https://example.com/") {
+      return new Response("<html><head><title>example.com</title></head><body></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }
+    if (url === "https://example.com/Feed") {
+      return new Response("<?xml version=\"1.0\"?><Feed><item>not an Atom root</item></Feed>", {
+        status: 200,
+        headers: { "Content-Type": "application/xml" },
+      });
+    }
+    if (url.includes("/compat/chat/completions")) {
+      return makeOpenAICompatibleJsonResponse({
+        display_name: "Example",
+        is_personal_site: false,
+        feed_url: "https://example.com/Feed",
       });
     }
     throw new Error(`Unexpected fetch ${url}`);
