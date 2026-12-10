@@ -369,22 +369,44 @@ async function fetchSubstackJson(
   url: string,
   fetchImpl: FetchLike,
   requestCounts: Record<string, number>,
-  throttleState?: { nextAt: number; minIntervalMs: number }
+  throttleState?: { nextAt: number; minIntervalMs: number; baseIntervalMs?: number }
 ): Promise<unknown> {
-  if (throttleState && throttleState.minIntervalMs > 0) {
-    const waitMs = Math.max(0, throttleState.nextAt - Date.now());
-    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
-    throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (throttleState && throttleState.minIntervalMs > 0) {
+      const waitMs = Math.max(0, throttleState.nextAt - Date.now());
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
+    }
+    requestCounts.substack_api = (requestCounts.substack_api || 0) + 1;
+    const resp = await fetchImpl(url, {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+      },
+    } as RequestInit);
+    if (resp.ok) {
+      if (throttleState?.baseIntervalMs) {
+        throttleState.minIntervalMs = Math.max(
+          throttleState.baseIntervalMs,
+          Math.floor(throttleState.minIntervalMs * 0.8)
+        );
+      }
+      return resp.json();
+    }
+    lastError = new Error(`substack_http_${resp.status}`);
+    if ((resp.status !== 429 && resp.status < 500) || attempt === 1) break;
+    if (throttleState) {
+      const retryAfterSeconds = Number.parseFloat(resp.headers.get("retry-after") || "");
+      const retryAfterMs = Number.isFinite(retryAfterSeconds) ? retryAfterSeconds * 1000 : 0;
+      const minimumRetryMs = throttleState.baseIntervalMs
+        ? Math.max(10, throttleState.baseIntervalMs * 2)
+        : 1000;
+      throttleState.minIntervalMs = Math.min(5000, Math.max(throttleState.minIntervalMs * 2, retryAfterMs, minimumRetryMs));
+      throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
+    }
   }
-  requestCounts.substack_api = (requestCounts.substack_api || 0) + 1;
-  const resp = await fetchImpl(url, {
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
-    },
-  } as RequestInit);
-  if (!resp.ok) throw new Error(`substack_http_${resp.status}`);
-  return resp.json();
+  throw lastError || new Error("substack_fetch_failed");
 }
 
 export async function fetchSubstackLeaderboardCandidates(options: {
@@ -403,7 +425,8 @@ export async function fetchSubstackLeaderboardCandidates(options: {
   const errors: string[] = [];
   const rejected: ColdStartCandidateRejection[] = [];
   const byIdentity = new Map<string, ColdStartCandidate>();
-  const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 150) };
+  const baseSubstackIntervalMs = Math.max(0, options.minIntervalMs ?? 150);
+  const throttleState = { nextAt: 0, minIntervalMs: baseSubstackIntervalMs, baseIntervalMs: baseSubstackIntervalMs };
 
   let categories: SubstackCategory[] = [];
   try {

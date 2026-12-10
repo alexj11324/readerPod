@@ -207,6 +207,30 @@ describe("author cold-start selection", () => {
     assert.equal(roxane.original_rank, 1);
   });
 
+
+  it("slows and retries Substack leaderboard requests once after HTTP 429", async () => {
+    const calls = [];
+    const result = await fetchSubstackLeaderboardCandidates({
+      maxCategories: 1,
+      maxPagesPerCategory: 1,
+      minIntervalMs: 1,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        calls.push(url);
+        if (url === "https://substack.com/api/v1/categories?purpose=leaderboard" && calls.length === 1) {
+          return new Response("rate limited", { status: 429, headers: { "retry-after": "0" } });
+        }
+        if (url === "https://substack.com/api/v1/categories?purpose=leaderboard") {
+          return Response.json([{ id: 96, slug: "culture", name: "Culture", rank: 1 }]);
+        }
+        return Response.json({ more: false, items: [] });
+      },
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(calls.filter((url) => url === "https://substack.com/api/v1/categories?purpose=leaderboard").length, 2);
+  });
+
   it("selects deterministically by quota and rejects organizations or source-less candidates", () => {
     const candidate = (name, category, rank, domain = `${name.toLowerCase().replaceAll(" ", "-")}.example`) => ({
       seed_key: `${category}:${domain}:${name.toLowerCase()}`,
