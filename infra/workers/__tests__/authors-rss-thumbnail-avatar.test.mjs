@@ -822,6 +822,48 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     }
   });
 
+  it("prefers a valid publisher native feed over a non-empty social RSSHub route", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item><title>Social Essay</title><link>https://x.com/alicechen/article/1</link><dc:creator>Alice Chen</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://editorial.example/author/alice-chen/feed/") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item><title>Publisher Essay</title><link>https://editorial.example/essays/publisher-essay</link><dc:creator>Alice Chen</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "native_rss");
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["Publisher Essay"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("treats an empty RSSHub feed without profile metadata as no match", async () => {
     const originalFetch = globalThis.fetch;
     try {

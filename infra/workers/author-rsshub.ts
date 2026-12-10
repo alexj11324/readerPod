@@ -1474,14 +1474,14 @@ export async function discoverAuthorViaLayer1(
     );
   }
 
-  let metadataOnlyRssHubResult: Layer1AuthorDiscoveryResult | null = null;
+  let fallbackRssHubResult: Layer1AuthorDiscoveryResult | null = null;
   const mergeRssHubProfileMetadata = (result: Layer1AuthorDiscoveryResult): Layer1AuthorDiscoveryResult => {
-    if (!metadataOnlyRssHubResult) return result;
+    if (!fallbackRssHubResult) return result;
     return {
       ...result,
-      avatarUrl: result.avatarUrl || metadataOnlyRssHubResult.avatarUrl,
-      bio: result.bio || metadataOnlyRssHubResult.bio,
-      authorName: result.authorName || metadataOnlyRssHubResult.authorName,
+      avatarUrl: result.avatarUrl || fallbackRssHubResult.avatarUrl,
+      bio: result.bio || fallbackRssHubResult.bio,
+      authorName: result.authorName || fallbackRssHubResult.authorName,
     };
   };
 
@@ -1569,11 +1569,8 @@ export async function discoverAuthorViaLayer1(
             articles: filteredArticles,
             distinctAuthors: parsed.distinctAuthors,
           };
-          if (filteredArticles.length > 0) {
-            return result;
-          }
-          if (!metadataOnlyRssHubResult && (parsed.avatarUrl || parsed.bio)) {
-            metadataOnlyRssHubResult = result;
+          if (filteredArticles.length > 0 || parsed.avatarUrl || parsed.bio) {
+            fallbackRssHubResult = result;
           }
         }
       }
@@ -1794,8 +1791,8 @@ export async function discoverAuthorViaLayer1(
     }
   }
 
-  if (metadataOnlyRssHubResult) {
-    return metadataOnlyRssHubResult;
+  if (fallbackRssHubResult) {
+    return fallbackRssHubResult;
   }
 
   return {
