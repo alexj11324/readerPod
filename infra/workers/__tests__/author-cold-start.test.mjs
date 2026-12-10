@@ -4,7 +4,9 @@ import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
   catalogCandidateToColdStart,
   fetchAlDailyCandidates,
+  fetchBlueskyStarterPackCandidates,
   fetchBlogrollCandidates,
+  fetchFlipboardCandidates,
   fetchHackerBlogPostsCandidates,
   fetchLongreadsCandidates,
   fetchMediumTagCandidates,
@@ -494,6 +496,60 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[1]?.feed_url, undefined);
     assert.equal(result.candidates[1]?.evidence[0]?.kind, "curated_blog_ranking");
     assert.equal(result.candidates[1]?.evidence[0]?.original_rank, 2);
+  });
+
+  it("verifies Flipboard editorial candidates against structured original-article bylines", async () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
+      <item><title>Reported Feature</title><link>https://news.example/reported-feature?utm_source=flipboard</link></item>
+    </channel></rss>`;
+    const articleHtml = '<html><head><meta name="author" content="Alex Reporter and Jordan Writer"></head><body>article</body></html>';
+    const result = await fetchFlipboardCandidates({
+      maxArticles: 1,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://flipboard.com/@flipboard.rss") return new Response(rss, { status: 200 });
+        if (url === "https://news.example/reported-feature?utm_source=flipboard") return new Response(articleHtml, { status: 200 });
+        return new Response("missing", { status: 404 });
+      },
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 2);
+    assert.deepEqual(result.candidates.map((candidate) => candidate.author_name).sort(), ["Alex Reporter", "Jordan Writer"]);
+    assert.equal(result.candidates[0]?.primary_category, "traditional_media");
+  });
+
+  it("extracts natural-person journalists only from verified media Bluesky starter packs", async () => {
+    const search = {
+      starterPacks: [{
+        uri: "at://did:plc:publisher/app.bsky.graph.starterpack/pack",
+        record: { name: "Example News Journalists", description: "Reporters from Example News", list: "at://did:plc:publisher/app.bsky.graph.list/list" },
+        creator: { handle: "example-news.com", displayName: "Example News", verification: { verifiedStatus: "valid" } },
+      }],
+    };
+    const list = {
+      items: [
+        { subject: { handle: "janereporter.example", displayName: "Jane Reporter" } },
+        { subject: { handle: "examplenews.example", displayName: "Example News" } },
+      ],
+    };
+    const result = await fetchBlueskyStarterPackCandidates({
+      maxEntries: 10,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("searchStarterPacks")) return Response.json(search);
+        if (url.includes("getList")) return Response.json(list);
+        return new Response("missing", { status: 404 });
+      },
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Jane Reporter");
+    assert.equal(result.candidates[0]?.primary_category, "traditional_media");
+    assert.equal(result.candidates[0]?.profile_url, "https://bsky.app/profile/janereporter.example");
+    assert.equal(result.rejected.length, 1);
   });
 
   it("extracts natural-person independent blogs from the curated Blogroll directory", async () => {
@@ -1009,6 +1065,8 @@ describe("author cold-start selection", () => {
           include_longreads: false,
           include_al_daily: false,
           include_substack_reads: false,
+          include_flipboard: false,
+          include_bluesky_starter_packs: false,
           include_kagi_small_web: false,
         }),
       }),

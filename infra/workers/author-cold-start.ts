@@ -44,6 +44,10 @@ export interface ColdStartRunOptions {
   includeTraditionalSitemaps?: boolean;
   traditionalMaxProfilesPerSource?: number;
   traditionalMinIntervalMs?: number;
+  includeFlipboard?: boolean;
+  flipboardMaxArticles?: number;
+  includeBlueskyStarterPacks?: boolean;
+  blueskyMaxEntries?: number;
   includeXWorkMind?: boolean;
   xworkmindMaxEntriesPerSort?: number;
   includeHackerBlogPosts?: boolean;
@@ -371,6 +375,17 @@ function personNameMatchesDomain(authorName: string, domain: string): boolean {
   const domainKey = fold(domain);
   if (!nameKey || !domainKey) return false;
   return domainKey.includes(nameKey) || nameKey.includes(domainKey.split(".")[0] || domainKey);
+}
+
+function splitMultiAuthorByline(rawName: string): string[] {
+  const clean = rawName.trim().replace(/\s+/g, " ");
+  if (!clean) return [];
+  const parts = clean
+    .split(/\s*,\s*|\s+&\s+|\s+and\s+/i)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length > 1 && parts.every((part) => looksLikeNaturalPersonName(part))) return parts;
+  return [clean];
 }
 
 function isPublicationEchoName(authorName: string, evidence: ReadonlyArray<ColdStartEvidence>): boolean {
@@ -1645,10 +1660,12 @@ function cleanIndependentBlogByline(rawName: string): string {
 }
 
 interface CuratedArticleSourceConfig {
-  key: "longreads" | "al_daily";
+  key: "longreads" | "al_daily" | "flipboard";
   feedUrl: string;
   sourceName: string;
   discoveryChannel: string;
+  primaryCategory: ColdStartCategory;
+  priorityBase: number;
   articleUrlFromEntry: (entry: { url: string; content_html: string | null }) => string | null;
 }
 
@@ -1662,7 +1679,8 @@ async function fetchCuratedArticleAuthorCandidates(
   } = {}
 ) {
   const fetchImpl = options.fetchImpl || fetch;
-  const maxArticles = Math.max(1, Math.min(config.key === "longreads" ? 25 : 20, options.maxArticles ?? (config.key === "longreads" ? 25 : 20)));
+  const defaultMaxArticles = config.key === "longreads" ? 25 : 20;
+  const maxArticles = Math.max(1, Math.min(defaultMaxArticles, options.maxArticles ?? defaultMaxArticles));
   const nowIso = options.nowIso || new Date().toISOString();
   const candidates: ColdStartCandidate[] = [];
   const rejected: ColdStartCandidateRejection[] = [];
@@ -1719,6 +1737,7 @@ async function fetchCuratedArticleAuthorCandidates(
           }] satisfies ColdStartCandidateRejection[], candidates: [] as ColdStartCandidate[] };
         }
         const names = extractArticleBylineNames(await articleResponse.text(), outboundUrl)
+          .flatMap((name) => splitMultiAuthorByline(name))
           .map((name) => name.trim())
           .filter((name, index, all) => all.indexOf(name) === index)
           .filter((name) => looksLikeNaturalPersonName(name) && !looksLikeOrganizationOrPublicationName(name, domain));
@@ -1736,7 +1755,7 @@ async function fetchCuratedArticleAuthorCandidates(
           seed_key: `${config.key}:${domain}:${normalizeNameKey(authorName)}`,
           author_name: authorName,
           primary_domain: domain,
-          primary_category: "independent_blog" as const,
+          primary_category: config.primaryCategory,
           discovery_channel: config.discoveryChannel,
           article_url: outboundUrl,
           original_rank: rank,
@@ -1751,7 +1770,7 @@ async function fetchCuratedArticleAuthorCandidates(
             observed_at: entry.published_at || nowIso,
             source_feed_url: config.feedUrl,
           }],
-          input_priority: 12_000 + rank,
+          input_priority: config.priorityBase + rank,
         } satisfies ColdStartCandidate)) };
       } catch {
         return { rejections: [{
@@ -1796,6 +1815,8 @@ export async function fetchLongreadsCandidates(options: {
     feedUrl: "https://longreads.com/feed/",
     sourceName: "Longreads Editor's Picks",
     discoveryChannel: "longreads_editors_picks",
+    primaryCategory: "independent_blog",
+    priorityBase: 12_000,
     articleUrlFromEntry: (entry) => {
       const match = (entry.content_html || "").match(/<a[^>]+href="([^"]+)"[^>]*>\s*Read the story/i);
       return match ? decodeHtmlEntities(match[1]) : null;
@@ -1814,6 +1835,25 @@ export async function fetchAlDailyCandidates(options: {
     feedUrl: "https://www.aldaily.com/feed/",
     sourceName: "Arts & Letters Daily",
     discoveryChannel: "al_daily_curated_links",
+    primaryCategory: "independent_blog",
+    priorityBase: 12_200,
+    articleUrlFromEntry: (entry) => entry.url,
+  }, options);
+}
+
+export async function fetchFlipboardCandidates(options: {
+  maxArticles?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}) {
+  return fetchCuratedArticleAuthorCandidates({
+    key: "flipboard",
+    feedUrl: "https://flipboard.com/@flipboard.rss",
+    sourceName: "Flipboard editorial picks",
+    discoveryChannel: "flipboard_editorial_picks",
+    primaryCategory: "traditional_media",
+    priorityBase: 10_000,
     articleUrlFromEntry: (entry) => entry.url,
   }, options);
 }
@@ -2420,6 +2460,154 @@ export async function fetchSubstackReadsCandidates(options: {
   return { candidates, rejected, errors };
 }
 
+interface BlueskyVerification {
+  verifiedStatus?: unknown;
+}
+
+interface BlueskyActor {
+  did?: unknown;
+  handle?: unknown;
+  displayName?: unknown;
+  description?: unknown;
+  verification?: BlueskyVerification;
+}
+
+interface BlueskyStarterPack {
+  uri?: unknown;
+  record?: {
+    name?: unknown;
+    description?: unknown;
+    list?: unknown;
+  };
+  creator?: BlueskyActor;
+}
+
+interface BlueskyListResponse {
+  items?: Array<{ subject?: BlueskyActor }>;
+  cursor?: unknown;
+}
+
+function blueskyActorIsVerified(starterPack: BlueskyStarterPack): boolean {
+  return starterPack.creator?.verification?.verifiedStatus === "valid";
+}
+
+export async function fetchBlueskyStarterPackCandidates(options: {
+  maxEntries?: number;
+  minIntervalMs?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const maxEntries = Math.max(1, Math.min(200, options.maxEntries ?? 100));
+  const nowIso = options.nowIso || new Date().toISOString();
+  const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 100) };
+  const candidates: ColdStartCandidate[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  const errors: string[] = [];
+  const byHandle = new Map<string, ColdStartCandidate>();
+  const selectedPacks: BlueskyStarterPack[] = [];
+  const seenLists = new Set<string>();
+  const queries = ["news journalists", "reporters", "journalists"];
+
+  for (const query of queries) {
+    if (selectedPacks.length >= 5) break;
+    const searchUrl = `https://public.api.bsky.app/xrpc/app.bsky.graph.searchStarterPacks?q=${encodeURIComponent(query)}&limit=8`;
+    if (options.requestCounts) options.requestCounts.bluesky_api = (options.requestCounts.bluesky_api || 0) + 1;
+    try {
+      const { status, text } = await fetchTextWithThrottle(searchUrl, fetchImpl, throttleState, "application/json");
+      if (status !== 200) {
+        errors.push(`bluesky_search_${query.replace(/\s+/g, "_")}_http_${status}`);
+        continue;
+      }
+      const payload = JSON.parse(text) as { starterPacks?: BlueskyStarterPack[] };
+      for (const starterPack of payload.starterPacks || []) {
+        const listUri = String(starterPack.record?.list || "");
+        const packText = `${starterPack.record?.name || ""} ${starterPack.record?.description || ""}`.toLowerCase();
+        const creatorHandle = normalizeHost(String(starterPack.creator?.handle || ""));
+        if (!listUri || seenLists.has(listUri)) continue;
+        if (!blueskyActorIsVerified(starterPack) || !creatorHandle || creatorHandle.endsWith(".bsky.social")) continue;
+        if (!/(journalist|reporter|newsroom|news team|news writers?)/.test(packText)) continue;
+        seenLists.add(listUri);
+        selectedPacks.push(starterPack);
+        if (selectedPacks.length >= 5) break;
+      }
+    } catch (err) {
+      errors.push(`bluesky_search:${err instanceof Error ? err.message : "fetch_failed"}`);
+    }
+  }
+
+  const perPackLimit = Math.max(1, Math.ceil(maxEntries / Math.max(1, selectedPacks.length)));
+  for (const starterPack of selectedPacks) {
+    if (byHandle.size >= maxEntries) break;
+    const listUri = String(starterPack.record?.list || "");
+    const publisherDomain = normalizeHost(String(starterPack.creator?.handle || ""));
+    const packName = String(starterPack.record?.name || "Bluesky Starter Pack");
+    let packCount = 0;
+    let cursor = "";
+    for (let page = 0; page < 2 && byHandle.size < maxEntries && packCount < perPackLimit; page += 1) {
+      const listUrl = `https://public.api.bsky.app/xrpc/app.bsky.graph.getList?list=${encodeURIComponent(listUri)}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+      if (options.requestCounts) options.requestCounts.bluesky_api = (options.requestCounts.bluesky_api || 0) + 1;
+      try {
+        const { status, text } = await fetchTextWithThrottle(listUrl, fetchImpl, throttleState, "application/json");
+        if (status !== 200) {
+          errors.push(`bluesky_list_http_${status}`);
+          break;
+        }
+        const payload = JSON.parse(text) as BlueskyListResponse;
+        for (const item of payload.items || []) {
+          if (byHandle.size >= maxEntries || packCount >= perPackLimit) break;
+          const subject = item.subject || {};
+          const handle = String(subject.handle || "").trim().toLowerCase();
+          const displayName = String(subject.displayName || "").trim();
+          const seedKey = `bluesky:${handle || normalizeNameKey(displayName)}`;
+          if (!handle || !displayName || !looksLikeNaturalPersonName(displayName) || looksLikeOrganizationOrPublicationName(displayName, publisherDomain)) {
+            rejected.push({
+              seed_key: seedKey,
+              author_name: displayName || handle || packName,
+              primary_domain: publisherDomain,
+              reason: "bluesky_starter_pack_subject_not_verified_natural_person",
+              discovery_channel: "bluesky_starter_packs",
+            });
+            continue;
+          }
+          if (byHandle.has(handle)) continue;
+          packCount += 1;
+          const rank = byHandle.size + 1;
+          byHandle.set(handle, {
+            seed_key: seedKey,
+            author_name: displayName,
+            primary_domain: publisherDomain,
+            primary_category: "traditional_media",
+            discovery_channel: "bluesky_starter_packs",
+            profile_url: `https://bsky.app/profile/${encodeURIComponent(handle)}`,
+            handle,
+            original_rank: rank,
+            observed_at: nowIso,
+            evidence: [{
+              kind: "author_profile",
+              url: `https://bsky.app/profile/${encodeURIComponent(handle)}`,
+              title: displayName,
+              source_name: `${packName} Bluesky Starter Pack`,
+              original_rank: rank,
+              observed_at: nowIso,
+            }],
+            input_priority: 10_500 + rank,
+          });
+        }
+        cursor = typeof payload.cursor === "string" ? payload.cursor : "";
+        if (!cursor) break;
+      } catch (err) {
+        errors.push(`bluesky_list:${err instanceof Error ? err.message : "fetch_failed"}`);
+        break;
+      }
+    }
+  }
+  candidates.push(...byHandle.values());
+  if (selectedPacks.length === 0) errors.push("bluesky_no_verified_journalist_starter_packs");
+  return { candidates, rejected, errors };
+}
+
 async function writeManifest(bucket: R2Bucket, manifest: ColdStartManifest): Promise<void> {
   const body = JSON.stringify(manifest);
   const httpMetadata = { contentType: "application/json; charset=utf-8" };
@@ -2515,6 +2703,22 @@ export async function runColdStartAuthorSelection(
         nowIso,
       }))
     : Promise.resolve(emptyHarvest);
+  const flipboardTask = options.includeFlipboard !== false
+    ? timedHarvest("flipboard", fetchFlipboardCandidates({
+        maxArticles: options.flipboardMaxArticles,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      }))
+    : Promise.resolve(emptyHarvest);
+  const blueskyTask = options.includeBlueskyStarterPacks !== false
+    ? timedHarvest("bluesky_starter_packs", fetchBlueskyStarterPackCandidates({
+        maxEntries: options.blueskyMaxEntries,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      }))
+    : Promise.resolve(emptyHarvest);
   const xworkmindTask = options.includeXWorkMind !== false
     ? timedHarvest("xworkmind", fetchXWorkMindArticleCandidates({
         maxEntriesPerSort: options.xworkmindMaxEntriesPerSort,
@@ -2594,9 +2798,11 @@ export async function runColdStartAuthorSelection(
       }))
     : Promise.resolve(emptyHarvest);
 
-  const [catalogResult, traditional, xworkmind, substack, substackReads, hackerBlogPosts, blogroll, longreads, alDaily, kagi, medium] = await Promise.all([
+  const [catalogResult, traditional, flipboard, bluesky, xworkmind, substack, substackReads, hackerBlogPosts, blogroll, longreads, alDaily, kagi, medium] = await Promise.all([
     catalogTask,
     traditionalTask,
+    flipboardTask,
+    blueskyTask,
     xworkmindTask,
     substackTask,
     substackReadsTask,
@@ -2607,7 +2813,7 @@ export async function runColdStartAuthorSelection(
     kagiTask,
     mediumTask,
   ]);
-  for (const name of ["existing_catalog", "traditional_media_sitemaps", "xworkmind", "substack_leaderboard", "substack_reads", "hacker_blog_posts", "blogroll", "longreads", "al_daily", "kagi_small_web", "medium_tag_rss"]) {
+  for (const name of ["existing_catalog", "traditional_media_sitemaps", "flipboard", "bluesky_starter_packs", "xworkmind", "substack_leaderboard", "substack_reads", "hacker_blog_posts", "blogroll", "longreads", "al_daily", "kagi_small_web", "medium_tag_rss"]) {
     sourceDurationMs[name] = sourceDurationMs[name] || 0;
   }
 
@@ -2626,6 +2832,16 @@ export async function runColdStartAuthorSelection(
   rawCandidates.push(...traditional.candidates);
   rejectedInputs.push(...traditional.rejected);
   inputErrors.push(...traditional.errors.map((error) => `traditional:${error}`));
+
+  inputCounts.flipboard = flipboard.candidates.length;
+  rawCandidates.push(...flipboard.candidates);
+  rejectedInputs.push(...flipboard.rejected);
+  inputErrors.push(...flipboard.errors.map((error) => `flipboard:${error}`));
+
+  inputCounts.bluesky_starter_packs = bluesky.candidates.length;
+  rawCandidates.push(...bluesky.candidates);
+  rejectedInputs.push(...bluesky.rejected);
+  inputErrors.push(...bluesky.errors.map((error) => `bluesky:${error}`));
 
   inputCounts.xworkmind = xworkmind.candidates.length;
   rawCandidates.push(...xworkmind.candidates);
@@ -2925,6 +3141,10 @@ function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL)
       body.traditional_max_profiles_per_source ?? url.searchParams.get("traditional_max_profiles_per_source")
     ),
     traditionalMinIntervalMs: numeric(body.traditional_min_interval_ms ?? url.searchParams.get("traditional_min_interval_ms")),
+    includeFlipboard: flag(body.include_flipboard, "include_flipboard"),
+    flipboardMaxArticles: numeric(body.flipboard_max_articles ?? url.searchParams.get("flipboard_max_articles")),
+    includeBlueskyStarterPacks: flag(body.include_bluesky_starter_packs, "include_bluesky_starter_packs"),
+    blueskyMaxEntries: numeric(body.bluesky_max_entries ?? url.searchParams.get("bluesky_max_entries")),
     includeXWorkMind: flag(body.include_xworkmind, "include_xworkmind"),
     xworkmindMaxEntriesPerSort: numeric(body.xworkmind_max_entries_per_sort ?? url.searchParams.get("xworkmind_max_entries_per_sort")),
     includeHackerBlogPosts: flag(body.include_hacker_blog_posts, "include_hacker_blog_posts"),
