@@ -114,6 +114,29 @@ def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sy
     assert response.json()["code"] == "batch_too_large"
 
 
+def test_catalog_sync_preserves_source_lifecycle_and_exposes_it_to_edge(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/sync-test"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=_payload(url))
+    assert response.status_code == 200
+    source = DiscoverySource.objects.get(feed_url="https://feeds.bbci.co.uk/news/rss.xml")
+    source.is_active = False
+    source.is_withdrawn = True
+    source.save(update_fields=["is_active", "is_withdrawn", "updated_at"])
+
+    repeat = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=_payload(url))
+    assert repeat.status_code == 200
+    source.refresh_from_db()
+    assert source.is_active is False
+    assert source.is_withdrawn is True
+
+    states = catalog_sync_client.get("/discover/catalog/source-states", headers=headers)
+    assert states.status_code == 200
+    rows = states.json()["sources"]
+    row = next(row for row in rows if row["feed_url"] == source.feed_url)
+    assert row == {"feed_url": source.feed_url, "is_active": False, "is_withdrawn": True}
+
+
 def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/sync-test"
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}

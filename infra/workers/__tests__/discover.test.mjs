@@ -392,6 +392,48 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   });
 
 
+  it("does not poll Edge sources whose PostgreSQL lifecycle state is paused or withdrawn", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const originalFetch = globalThis.fetch;
+    let quantaFeedFetches = 0;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === "https://django.example.internal/v1/discover/catalog/source-states") {
+        return Response.json({ ok: true, sources: [{
+          feed_url: CURATED_DISCOVER_SOURCES.find((source) => source.slug === "quanta-magazine").feedUrl,
+          is_active: false,
+          is_withdrawn: false,
+        }] });
+      }
+      if (target.includes("quantamagazine")) {
+        quantaFeedFetches += 1;
+        return new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml" } });
+      }
+      if (target.includes("simonwillison")) {
+        return new Response(SAMPLE_ATOM_XML, { status: 200, headers: { "Content-Type": "application/atom+xml" } });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const subset = CURATED_DISCOVER_SOURCES.filter(
+        (source) => source.slug === "quanta-magazine" || source.slug === "simon-willison"
+      );
+      const snapshot = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
+        undefined,
+        subset
+      );
+      assert.equal(quantaFeedFetches, 0);
+      assert.equal(snapshot.synced_sources, 1);
+      assert.equal(snapshot.item_count, 2);
+      assert.deepEqual(snapshot.skipped_inactive_sources, ["quanta-magazine"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
+
   it("fails the daily refresh before publication when the PostgreSQL outbox cannot be written", async () => {
     const bucket = makeMemoryR2Bucket();
     const originalPut = bucket.put;

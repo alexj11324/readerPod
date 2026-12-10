@@ -43,6 +43,7 @@ import {
   enqueueDiscoverCatalogPgSync,
   isDiscoverCatalogPgSyncConfigured,
   prepareDiscoverCatalogPgSyncOutbox,
+  fetchDiscoverCatalogSourceStates,
 } from "./discover-catalog-sync";
 import {
   DISCOVER_CONTRACT,
@@ -3895,10 +3896,13 @@ export async function refreshDiscoverCatalog(
       }
     }
 
+    const lifecycleStates = await fetchDiscoverCatalogSourceStates(env);
     const activeSources: DiscoverSourceDef[] = [];
     const skippedInactiveSources: string[] = [];
     for (const src of sources) {
-      if (src.isActive !== false) {
+      const lifecycle = lifecycleStates.get(src.feedUrl.trim().replace(/\/+$/, "").toLowerCase());
+      const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
+      if (src.isActive !== false && !lifecycleInactive) {
         activeSources.push(src);
       } else {
         skippedInactiveSources.push(src.slug);

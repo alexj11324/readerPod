@@ -86,6 +86,17 @@ class DiscoverCatalogSyncResponseSchema(Schema):
     skipped_items: int
 
 
+class DiscoverCatalogSourceStateSchema(Schema):
+    feed_url: str
+    is_active: bool
+    is_withdrawn: bool
+
+
+class DiscoverCatalogSourceStatesResponseSchema(Schema):
+    ok: bool
+    sources: list[DiscoverCatalogSourceStateSchema]
+
+
 def _aware_datetime(value: datetime) -> datetime:
     return timezone.make_aware(value, UTC) if timezone.is_naive(value) else value
 
@@ -191,6 +202,29 @@ def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
     return DiscoverySource.SourceKind.RSS
 
 
+@router.get(
+    "/catalog/source-states",
+    auth=worker_secret_auth,
+    response={200: DiscoverCatalogSourceStatesResponseSchema},
+    operation_id="getDiscoverCatalogSourceStates",
+)
+def get_discover_catalog_source_states(request: Any):
+    """Expose runtime source lifecycle state to the Edge poller without making R2 authoritative."""
+    return DiscoverCatalogSourceStatesResponseSchema(
+        ok=True,
+        sources=[
+            DiscoverCatalogSourceStateSchema(
+                feed_url=source.feed_url,
+                is_active=source.is_active,
+                is_withdrawn=source.is_withdrawn,
+            )
+            for source in DiscoverySource.objects.filter(discovery_method="edge_discover_v2").only(
+                "feed_url", "is_active", "is_withdrawn"
+            )
+        ],
+    )
+
+
 @router.post(
     "/catalog/upsert-batch",
     auth=worker_secret_auth,
@@ -215,7 +249,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
 
     source_by_slug: dict[str, DiscoverySource] = {}
     for source_payload in payload.sources:
-        source, _ = DiscoverySource.objects.update_or_create(
+        source, created = DiscoverySource.objects.get_or_create(
             feed_url=source_payload.feed_url,
             defaults={
                 "source_kind": _source_kind_for_adapter(source_payload.adapter, source_payload.source_category),
@@ -232,6 +266,36 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 "daily_candidate_budget": max(1, source_payload.daily_candidate_budget),
             },
         )
+        if not created:
+            # Edge metadata refreshes descriptive catalog facts only. Runtime lifecycle remains
+            # authoritative in PostgreSQL and must not be reactivated by the next poll batch.
+            source.source_kind = _source_kind_for_adapter(source_payload.adapter, source_payload.source_category)
+            source.source_category = (
+                source_payload.source_category
+                if source_payload.source_category in DiscoverySource.SourceCategory.values
+                else DiscoverySource.SourceCategory.INDEPENDENT_BLOG
+            )
+            source.name = source_payload.name
+            source.site_domain = source_payload.domain
+            source.default_topics = source_payload.topics
+            source.display_scope = DiscoverySource.DisplayScope.METADATA_AND_EXCERPT
+            source.discovery_method = "edge_discover_v2"
+            source.feed_verified_at = timezone.now()
+            source.daily_candidate_budget = max(1, source_payload.daily_candidate_budget)
+            source.save(
+                update_fields=[
+                    "source_kind",
+                    "source_category",
+                    "name",
+                    "site_domain",
+                    "default_topics",
+                    "display_scope",
+                    "discovery_method",
+                    "feed_verified_at",
+                    "daily_candidate_budget",
+                    "updated_at",
+                ]
+            )
         source_by_slug[source_payload.slug] = source
 
     upserted = 0
