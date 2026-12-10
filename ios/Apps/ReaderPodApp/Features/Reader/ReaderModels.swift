@@ -7,6 +7,14 @@ import SwiftUI
 
 // MARK: - 002 Discover Models
 
+
+struct ReaderEndScrollSnapshot: Equatable {
+    let isNearEnd: Bool
+    let overscroll: CGFloat
+    let isScrolledPastTop: Bool
+    let viewportHeight: CGFloat
+}
+
 public enum DiscoverSectionKey: String, CaseIterable, Identifiable, Sendable {
     case topPicks = "top_picks"
     case forYou = "for_you"

@@ -58,13 +58,6 @@ public struct ArticleReaderView: View {
     @State private var cachedAuthorAvatarURL: URL? = nil
     @State private var openTracker = ReaderOpenTelemetryTracker()
 
-    private struct EndScrollSnapshot: Equatable {
-        let isNearEnd: Bool
-        let overscroll: CGFloat
-        let isScrolledPastTop: Bool
-        let viewportHeight: CGFloat
-    }
-
     private var nextQueueArticle: LibraryItemViewModel? {
         let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }
         if let idx = unreadQueue.firstIndex(where: { $0.id == liveItem.id }) {
@@ -475,14 +468,14 @@ public struct ArticleReaderView: View {
                         : theme.preferredColorScheme,
                     for: .navigationBar
                 )
-                .onScrollGeometryChange(for: EndScrollSnapshot.self) { geo in
+                .onScrollGeometryChange(for: ReaderEndScrollSnapshot.self) { geo in
                     let minOffsetY = -geo.contentInsets.top
                     let maxOffsetY = max(minOffsetY, geo.contentSize.height + geo.contentInsets.bottom - geo.containerSize.height)
                     let scrollRange = max(0, maxOffsetY - minOffsetY)
                     let scrollProgress = scrollRange > 80 ? (geo.contentOffset.y - minOffsetY) / scrollRange : 1.0
                     let isNearEnd = geo.contentSize.height > 0 && scrollProgress >= 0.90
                     let overscroll = max(0, geo.contentOffset.y - maxOffsetY)
-                    return EndScrollSnapshot(
+                    return ReaderEndScrollSnapshot(
                         isNearEnd: isNearEnd,
                         overscroll: (overscroll * 2).rounded() / 2,
                         isScrolledPastTop: (geo.contentOffset.y - minOffsetY) >= 48,
