@@ -3578,6 +3578,27 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     });
     assert.equal(trWikiLower, trWikiUpper, "non-English Wikipedia first-letter aliases must share one deterministic author identity");
 
+    const trDotlessUpper = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Istanbul Writer",
+      isPersonalSite: false,
+      sameAs: ["https://tr.wikipedia.org/wiki/Istanbul"],
+    });
+    const trLowerI = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Istanbul Writer",
+      isPersonalSite: false,
+      sameAs: ["https://tr.wikipedia.org/wiki/istanbul"],
+    });
+    assert.notEqual(trDotlessUpper, trLowerI, "Turkish dotted and dotless I titles must remain distinct identities");
+    const trDottedUpper = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Istanbul Writer",
+      isPersonalSite: false,
+      sameAs: ["https://tr.wikipedia.org/wiki/İstanbul"],
+    });
+    assert.equal(trDottedUpper, trLowerI, "Turkish dotted İ is the uppercase alias of lowercase i");
+
     const wikiAliasOrderA = await computeDeterministicAuthorId({
       domain: "publisher.example",
       authorName: "Jane Smith",

@@ -342,9 +342,21 @@ function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
   try {
     const parsed = new URL(canonical);
     if (parsed.hostname.endsWith(".wikipedia.org") && parsed.pathname.startsWith("/wiki/")) {
-      const title = parsed.pathname.slice("/wiki/".length);
+      const rawTitle = parsed.pathname.slice("/wiki/".length);
+      let title = rawTitle;
+      try {
+        title = decodeURIComponent(rawTitle);
+      } catch {
+        title = rawTitle;
+      }
       const first = title.charAt(0);
-      const foldedFirst = first.toLowerCase();
+      const wikiLanguage = parsed.hostname.split(".")[0].toLowerCase();
+      const usesDotlessI = new Set(["az", "ba", "crh", "gag", "kk", "ky", "sah", "tr", "tt", "tk", "ug", "uz"]).has(wikiLanguage);
+      const foldedFirst = usesDotlessI && first === "I"
+        ? "ı"
+        : usesDotlessI && first === "İ"
+          ? "i"
+          : first.toLowerCase();
       if (first && foldedFirst !== first) {
         parsed.pathname = `/wiki/${foldedFirst}${title.slice(1)}`;
         return parsed.toString().replace(/\/+$/, "");
