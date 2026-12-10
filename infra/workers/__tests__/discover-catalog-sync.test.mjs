@@ -867,7 +867,110 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
 
 
   it("keeps catalog batches aligned with PostgreSQL write latency instead of the legacy six-second timeout", () => {
-    assert.equal(DJANGO_CATALOG_SYNC_TIMEOUT_MS, 60_000);
+    assert.equal(DJANGO_CATALOG_SYNC_TIMEOUT_MS, 120_000);
+  });
+
+  it("uses bounded chunks and only the sources needed by each chunk", async () => {
+    const secondSource = {
+      ...source,
+      slug: "bbc-news-world",
+      feedUrl: "https://feeds.bbci.co.uk/news/world/rss.xml",
+    };
+    const items = Array.from({ length: 26 }, (_, index) => ({
+      ...catalogItem,
+      canonical_url: `https://www.bbc.com/news/articles/chunked-${index}`,
+      source_slug: index === 25 ? secondSource.slug : source.slug,
+    }));
+    const bucket = makeMemoryR2Bucket();
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:chunked") + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: "full:chunked",
+      run_date: "2026-12-10",
+      captured_items: items,
+      run: { generated_at: "2026-12-10T05:00:00.000Z", completion_time_source: "run_completed_at" },
+    }));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [{
+          body: { kind: "discover_catalog_pg_sync", sync_key: "full:chunked", run_date: "2026-12-10" },
+          ack() { events.push("ack"); },
+          retry() { events.push("retry"); },
+        }],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
+        [source, secondSource]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.deepEqual(calls.map((call) => call.items.length), [25, 1]);
+    assert.deepEqual(calls.map((call) => call.sources.map((entry) => entry.slug)), [[source.slug], [secondSource.slug]]);
+    assert.ok(calls[0].run, "the first posted chunk replicates the daily audit run");
+    assert.equal(calls[1].run, undefined);
+    assert.equal(bucket.store.has("discover/pg_sync_progress/full%3Achunked.json"), false);
+  });
+
+  it("resumes from the durable chunk checkpoint without re-posting completed items or the run", async () => {
+    const items = Array.from({ length: 26 }, (_, index) => ({
+      ...catalogItem,
+      canonical_url: `https://www.bbc.com/news/articles/resume-${index}`,
+    }));
+    const bucket = makeMemoryR2Bucket();
+    const syncKey = "full:resume";
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent(syncKey) + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: syncKey,
+      run_date: "2026-12-10",
+      captured_items: items,
+      run: { generated_at: "2026-12-10T05:00:00.000Z", completion_time_source: "run_completed_at" },
+    }));
+    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" };
+    const makeMessage = (events) => ({
+      body: { kind: "discover_catalog_pg_sync", sync_key: syncKey, run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    });
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    let failSecondChunk = true;
+    globalThis.fetch = async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      calls.push(payload);
+      if (failSecondChunk && payload.items.length === 1) throw new Error("simulated worker timeout");
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    try {
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.deepEqual(firstEvents, ["retry"]);
+      const progressKey = "discover/pg_sync_progress/" + encodeURIComponent(syncKey) + ".json";
+      const progress = JSON.parse(bucket.store.get(progressKey));
+      assert.equal(progress.completed_canonical_urls.length, 25);
+      assert.equal(progress.run_replicated, true);
+
+      failSecondChunk = false;
+      const retryEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(retryEvents)], env, [source]);
+      assert.deepEqual(retryEvents, ["ack"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(calls.length, 3);
+    assert.deepEqual(calls.map((call) => call.items.length), [25, 1, 1]);
+    assert.equal(calls[2].items[0].canonical_url, items[25].canonical_url);
+    assert.equal(calls[2].run, undefined, "checkpointed run replication must not be duplicated after a retry");
+    assert.equal(bucket.store.has(outboxKey), false);
   });
 
   it("fails closed without calling Django when the catalog replication secret is missing", async () => {

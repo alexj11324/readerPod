@@ -2,9 +2,9 @@ import { getContainer } from "@cloudflare/containers";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSourceDef } from "./discover";
 import { sha256Hex } from "./r2-cache";
 
-export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 60_000;
+export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 120_000;
 const DJANGO_SIGNAL_SYNC_TIMEOUT_MS = 6_000;
-const DJANGO_SYNC_BATCH_SIZE = 100;
+const DJANGO_SYNC_BATCH_SIZE = 25;
 
 export interface DiscoverCatalogPgSyncEnv {
   CONTENT_BUCKET?: R2Bucket;
@@ -34,6 +34,10 @@ function catalogSyncSuccessKey(syncKey: string): string {
   return `discover/pg_sync_success/${encodeURIComponent(syncKey)}.json`;
 }
 
+function catalogSyncProgressKey(syncKey: string): string {
+  return `discover/pg_sync_progress/${encodeURIComponent(syncKey)}.json`;
+}
+
 interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMessage {
   captured_items?: DiscoverCatalogArticle[];
   queue_publish_state?: "pending" | "sent";
@@ -52,6 +56,15 @@ interface DiscoverCatalogSyncSuccessRecord {
   run_completion_time_source?: string;
   run_item_identity_fingerprint?: string;
   synced_at: string;
+}
+
+interface DiscoverCatalogSyncProgressRecord {
+  kind: "discover_catalog_pg_sync_progress";
+  sync_key: string;
+  items_fingerprint: string;
+  completed_canonical_urls: string[];
+  run_replicated?: boolean;
+  updated_at: string;
 }
 
 async function captureCatalogItemsForOutbox(
@@ -113,6 +126,25 @@ async function readCatalogSyncSuccessRecord(
   if (!object) return null;
   const parsed = (await object.json()) as DiscoverCatalogSyncSuccessRecord;
   return parsed && parsed.kind === "discover_catalog_pg_sync_success" && parsed.sync_key === syncKey ? parsed : null;
+}
+
+async function readCatalogSyncProgressRecord(
+  env: DiscoverCatalogPgSyncEnv,
+  syncKey: string
+): Promise<DiscoverCatalogSyncProgressRecord | null> {
+  if (!env.CONTENT_BUCKET) return null;
+  const object = await env.CONTENT_BUCKET.get(catalogSyncProgressKey(syncKey));
+  if (!object) return null;
+  const parsed = (await object.json()) as DiscoverCatalogSyncProgressRecord;
+  return parsed && parsed.kind === "discover_catalog_pg_sync_progress" && parsed.sync_key === syncKey ? parsed : null;
+}
+
+async function writeCatalogSyncProgressRecord(
+  env: DiscoverCatalogPgSyncEnv,
+  record: DiscoverCatalogSyncProgressRecord
+): Promise<void> {
+  if (!env.CONTENT_BUCKET) return;
+  await env.CONTENT_BUCKET.put(catalogSyncProgressKey(record.sync_key), JSON.stringify(record));
 }
 
 export async function catalogItemsFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
@@ -565,27 +597,50 @@ async function syncCatalogItemsToPostgres(
   sources: readonly DiscoverSourceDef[],
   runDate: string,
   syncKey: string,
-  run?: Record<string, unknown> | null
+  run?: Record<string, unknown> | null,
+  options: {
+    itemsFingerprint?: string;
+    completedCanonicalUrls?: readonly string[];
+    runReplicated?: boolean;
+  } = {}
 ): Promise<number> {
   if (!backendConfigured(env) || items.length === 0) return 0;
   const sourceBySlug = new Map(sources.map((source) => [source.slug, source]));
-  const sourcePayloads = Array.from(
-    new Set(items.map((item) => item.source_slug))
-  )
-    .map((slug) => sourceBySlug.get(slug))
-    .filter((source): source is DiscoverSourceDef => Boolean(source))
-    .map(sourcePayload);
+  const completedCanonicalUrls = [...(options.completedCanonicalUrls || [])];
+  let runReplicated = options.runReplicated === true;
+  let firstPostedChunk = true;
 
   let synced = 0;
+  const completedBeforeResume = completedCanonicalUrls.length;
   for (let offset = 0; offset < items.length; offset += DJANGO_SYNC_BATCH_SIZE) {
     const chunk = items.slice(offset, offset + DJANGO_SYNC_BATCH_SIZE);
+    const chunkSourcePayloads = Array.from(
+      new Set(chunk.map((item) => item.source_slug))
+    )
+      .map((slug) => sourceBySlug.get(slug))
+      .filter((source): source is DiscoverSourceDef => Boolean(source))
+      .map(sourcePayload);
+    const includeRun = firstPostedChunk && !runReplicated && Boolean(run);
     await postBatchToDjango(env, {
       run_date: runDate,
-      sync_key: `${syncKey}:chunk:${Math.floor(offset / DJANGO_SYNC_BATCH_SIZE)}`,
-      sources: sourcePayloads,
+      sync_key: `${syncKey}:chunk:${Math.floor((completedBeforeResume + offset) / DJANGO_SYNC_BATCH_SIZE)}`,
+      sources: chunkSourcePayloads,
       items: chunk.map(itemPayload),
-      run: offset === 0 && run ? run : undefined,
+      run: includeRun && run ? run : undefined,
     });
+    completedCanonicalUrls.push(...chunk.map((item) => item.canonical_url));
+    runReplicated = runReplicated || includeRun;
+    firstPostedChunk = false;
+    if (options.itemsFingerprint) {
+      await writeCatalogSyncProgressRecord(env, {
+        kind: "discover_catalog_pg_sync_progress",
+        sync_key: syncKey,
+        items_fingerprint: options.itemsFingerprint,
+        completed_canonical_urls: completedCanonicalUrls,
+        run_replicated: runReplicated || undefined,
+        updated_at: new Date().toISOString(),
+      });
+    }
     synced += chunk.length;
   }
   return synced;
@@ -706,7 +761,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
               : undefined,
       };
       if (isCompletedCatalogSyncRedelivery(effectiveMessage, successRecord)) {
-        await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
+        await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
         message.ack();
         continue;
       }
@@ -756,15 +811,35 @@ export async function handleDiscoverCatalogPgSyncQueue(
         successRecord?.items_fingerprint === itemsFingerprint &&
         isCatalogRunCovered(successRecord, replicatedRun)
       ) {
-        await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
+        await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
         message.ack();
         continue;
       }
-      await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key, replicatedRun);
+      const progressRecord = await readCatalogSyncProgressRecord(env, body.sync_key);
+      const progressApplies = progressRecord?.items_fingerprint === itemsFingerprint;
+      const completedUrls = new Set(
+        progressApplies && Array.isArray(progressRecord.completed_canonical_urls)
+          ? progressRecord.completed_canonical_urls
+          : []
+      );
+      const pendingItems = items.filter((item) => !completedUrls.has(item.canonical_url));
+      await syncCatalogItemsToPostgres(
+        env,
+        pendingItems,
+        sources,
+        body.run_date,
+        body.sync_key,
+        replicatedRun,
+        {
+          itemsFingerprint,
+          completedCanonicalUrls: Array.from(completedUrls),
+          runReplicated: progressApplies && progressRecord?.run_replicated === true,
+        }
+      );
       await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint, replicatedRun);
       // Cleanup is part of successful completion. If R2 delete fails, the success marker lets a retry
       // finish cleanup without rewriting every PostgreSQL row.
-      await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
+      await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
       message.ack();
     } catch {
       message.retry({ delaySeconds: 60 });
