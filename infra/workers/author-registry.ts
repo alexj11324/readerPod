@@ -234,6 +234,7 @@ export interface AvatarMirrorResult {
 export interface AuthorIdentityCandidate {
   displayName: string;
   domain: string;
+  isPersonalSite?: boolean;
   bio?: string | null;
   sameAs?: string[];
   sampleTitles?: string[];
@@ -917,7 +918,7 @@ function filterDeterministicIdentitySeedUrls(
   authorName?: string | null
 ): string[] {
   const cleanDomain = normalizeRegistryDomain(domain);
-  const publisherDomains = new Set(cleanDomain ? [cleanDomain] : []);
+  const publisherDomains = new Set(!isPersonalSite && cleanDomain ? [cleanDomain] : []);
   return filterCanonicalSameAsUrls(sameAs, cleanDomain, isPersonalSite).filter((url) => {
     if (isStrongPersonalIdentityUrl(url, publisherDomains)) return true;
     return isExactAuthorSlugIdentityUrl(url, authorName);
@@ -1824,7 +1825,12 @@ export async function disambiguateAuthorIdentityWithJev(
   }
 
   const publisherDomains = new Set(
-    [candidateA.domain, candidateB.domain].map((domain) => normalizeRegistryDomain(domain)).filter(Boolean)
+    [
+      ...(candidateA.isPersonalSite === true ? [] : [candidateA.domain]),
+      ...(candidateB.isPersonalSite === true ? [] : [candidateB.domain]),
+    ]
+      .map((domain) => normalizeRegistryDomain(domain))
+      .filter(Boolean)
   );
   let hasOverlappingSameAs = false;
   let hasStrongOverlappingSameAs = false;

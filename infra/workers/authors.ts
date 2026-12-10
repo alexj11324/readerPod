@@ -4354,6 +4354,7 @@ async function finalizeAndPersistAuthorRecord(
         {
           displayName: params.displayName,
           domain: params.domain,
+          isPersonalSite: params.isPersonalSite,
           bio: params.bio,
           sameAs: params.sameAs,
           sampleTitles: params.articles.slice(0, 5).map((a) => a.title),
@@ -4361,6 +4362,7 @@ async function finalizeAndPersistAuthorRecord(
         {
           displayName: sameAsHit.record.display_name,
           domain: sameAsHit.record.domain,
+          isPersonalSite: sameAsHit.record.is_personal_site,
           bio: sameAsHit.record.bio,
           sameAs: sameAsHit.record.same_as,
           sampleTitles: sameAsHit.record.articles.slice(0, 5).map((a) => a.title),

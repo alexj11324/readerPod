@@ -3397,6 +3397,43 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(withProfile, crossDomainWithProfile);
   });
 
+  it("treats a verified personal homepage as strong identity evidence on both sides of resolution", async () => {
+    const homepage = "https://writer.example/";
+    const personalResolutionId = await computeDeterministicAuthorId({
+      domain: "writer.example",
+      authorName: "Jane Smith",
+      isPersonalSite: true,
+      sameAs: [homepage],
+    });
+    const publisherResolutionId = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [homepage],
+    });
+    assert.equal(personalResolutionId, publisherResolutionId);
+
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jane Smith",
+        domain: "publisher.example",
+        isPersonalSite: false,
+        bio: null,
+        sameAs: [homepage],
+      },
+      {
+        displayName: "Jane Smith",
+        domain: "writer.example",
+        isPersonalSite: true,
+        bio: null,
+        sameAs: [homepage],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
   it("matches X identity links regardless of locale query parameters", async () => {
     const result = await disambiguateAuthorIdentityWithJev(
       {
