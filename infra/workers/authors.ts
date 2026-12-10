@@ -8304,7 +8304,7 @@ async function enrichPersonalSiteAuthor(
       feedUrl,
       profileUrl: homepagePage?.finalUrl || `${canonicalOrigin}/`,
       rsshubRoute,
-      sourceFeeds: mergeAuthorSourceFeedReferences(seedSourceFeeds, layer1.sourceFeeds || []),
+      sourceFeeds: mergeAuthorSourceFeedReferences([...(layer1.sourceFeeds || []), ...seedSourceFeeds], []),
       bio,
       sameAs: Array.from(sameAs).slice(0, 25),
       articles: finalArticles,
