@@ -1434,8 +1434,8 @@ def _assemble_section_candidates(
         recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
         structured_hits = _json_metadata_candidate_recall(
             base_qs=base_qs,
-            topic_slugs=list(topic_affinity.keys()),
-            author_slugs=list(author_affinity.keys()),
+            topic_slugs=sorted(topic_affinity, key=topic_affinity.get, reverse=True),
+            author_slugs=sorted(author_affinity, key=author_affinity.get, reverse=True),
             exclude_ids=read_item_ids,
             suppression=suppression,
             limit=SQL_BOUNDED_RECALL_LIMIT,

@@ -556,3 +556,39 @@ def test_favorite_authors_integrates_structured_long_term_json_recall(monkeypatc
     assert any(card["catalog_item_id"] == historical.id for card in cards), (
         "Favorite Authors must use bounded long-term author recall rather than only the recent SQL window"
     )
+
+
+@pytest.mark.django_db
+def test_for_you_structured_recall_prioritizes_strongest_interest_keys(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="interest_weight_user", email="interest-weight@example.com")
+    preferred = [f"topic-{idx}" for idx in range(12)]
+    UserPreference.objects.create(user=user, personalization_enabled=True, preferred_topics=preferred)
+    read_item = _make_item(
+        slug="strongest-interest-anchor",
+        title="Strongest Interest Anchor",
+        domain="strongest.example.org",
+        topics=["strongest-interest"],
+        published_at=now - timedelta(hours=4),
+    )
+    UserSignal.objects.create(
+        user=user,
+        catalog_item=read_item,
+        event_type=UserSignal.EventType.COMPLETION,
+        created_at=now - timedelta(hours=1),
+    )
+    captured: dict[str, list[str]] = {}
+
+    def fake_json_recall(**kwargs):
+        if kwargs.get("topic_slugs"):
+            captured["topic_slugs"] = list(kwargs["topic_slugs"])
+        if kwargs.get("author_slugs"):
+            captured["author_slugs"] = list(kwargs["author_slugs"])
+        return []
+
+    monkeypatch.setattr(service_module, "_json_metadata_candidate_recall", fake_json_recall)
+    build_discover_feed(user=user, limit_per_section=10, now=now)
+
+    assert captured["topic_slugs"][0] == "strongest-interest", (
+        "the highest-weighted interest must not be truncated away when more than twelve interests exist"
+    )
