@@ -6360,7 +6360,9 @@ async function enrichMultiAuthorWriter(
     const discoveredArchiveUrls = new Set<string>();
     for (const candidate of googleNewsCandidates) {
       if (!isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, rawAuthor)) continue;
-      if (sameAs.has(candidate.url)) continue;
+      // A cached archive that Google surfaces again is still a fresh observation. Marking it
+      // observed is what allows weak cached identities to survive authoritative supersede;
+      // archives absent from the new evidence round remain eligible for cleanup.
       addSameAsIdentity(candidate.url);
       discoveredArchiveUrls.add(candidate.url);
       if (normalizeRegistryDomain(candidate.url) === domain && !publisherAuthorProfileUrl) {
