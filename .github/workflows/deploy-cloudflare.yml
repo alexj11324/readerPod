@@ -198,9 +198,16 @@ jobs:
         env:
           PROD_DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
           DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY || 'ci-migrate-only-non-serving-key' }}
+          SYNC_DISCOVERY_SEED_INPUT: ${{ inputs.sync_discovery_seed }}
+          PRODUCTION_CHANGE_ID_INPUT: ${{ inputs.production_change_id }}
+          PRODUCTION_ROLLBACK_PLAN_INPUT: ${{ inputs.production_rollback_plan }}
         run: |
           set -euo pipefail
           if [ -z "${PROD_DATABASE_URL}" ]; then
+            if [ "${SYNC_DISCOVERY_SEED_INPUT}" = "true" ]; then
+              echo "::error::sync_discovery_seed was explicitly requested, but PROD_DATABASE_URL is not configured; refusing to report a successful deployment without the approved seed write."
+              exit 1
+            fi
             echo "::warning::Repository secret PROD_DATABASE_URL is not configured; skipping automated PlanetScale pre-deploy migration step. Post-deploy /v1/health/deep will still fail closed if schema drift exists."
             exit 0
           fi
@@ -210,12 +217,13 @@ jobs:
           DATABASE_URL="${PROD_DATABASE_URL}" python manage.py ensure_db_migrations --check
           # Curated source seeding is a production data write, not a schema migration. It runs only
           # for an explicitly approved manual deployment carrying a Change ID and rollback plan.
-          if [ "${{ inputs.sync_discovery_seed }}" = "true" ]; then
-            if [ -z "${{ inputs.production_change_id }}" ] || [ -z "${{ inputs.production_rollback_plan }}" ]; then
+          if [ "${SYNC_DISCOVERY_SEED_INPUT}" = "true" ]; then
+            if [ -z "${PRODUCTION_CHANGE_ID_INPUT}" ] || [ -z "${PRODUCTION_ROLLBACK_PLAN_INPUT}" ]; then
               echo "::error::sync_discovery_seed requires production_change_id and production_rollback_plan."
               exit 1
             fi
-            echo "Running approved discovery seed sync: change_id=${{ inputs.production_change_id }}"
+            printf 'Running approved discovery seed sync: change_id=%s
+' "${PRODUCTION_CHANGE_ID_INPUT}"
             DATABASE_URL="${PROD_DATABASE_URL}" python manage.py sync_discovery_supply --seed-only
           else
             echo "Skipping discovery seed sync: no explicit approved production data-write input."
