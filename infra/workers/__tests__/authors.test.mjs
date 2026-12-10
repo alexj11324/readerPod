@@ -1863,7 +1863,7 @@ ${framedRows}
       const data = await resp.json();
 
       assert.equal(data.display_name, "Hannah Wohl");
-      assert.equal(data.avatar_url, "https://images.squarespace-cdn.com/content/v1/123/Bio+pic+casual+crop.jpg");
+      assert.equal(data.avatar_url, null, "unverified Wikidata P856 must not attach a namesake homepage avatar");
       assert.equal(data.feed_url, null, "Must never return Guardian homepage RSS for an individual contributor");
       assert.equal(data.articles.length, 1);
       assert.equal(data.articles[0].title, "What are OnlyFans creators really selling?");
@@ -2339,7 +2339,7 @@ ${framedRows}
     }
   });
 
-  it("trusts Wikidata when an independently verified personal site overlaps P856", async () => {
+  it("does not trust Wikidata when P856 is supported only by the candidate homepage itself", async () => {
     const originalFetch = globalThis.fetch;
     try {
       globalThis.fetch = async (input) => {
@@ -2382,8 +2382,8 @@ ${framedRows}
       const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
       assert.equal(resp.status, 200);
       const data = await resp.json();
-      assert.ok(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"));
-      assert.ok(data.same_as.includes("https://x.com/Sven_Beckert"));
+      assert.equal(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"), false);
+      assert.equal(data.same_as.includes("https://x.com/Sven_Beckert"), false);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -2548,6 +2548,59 @@ ${framedRows}
         authorUrl: "https://editorial.example/authors/jose-alvarez",
       }
     );
+  });
+
+  it("does not use an untrusted Wikidata namesake homepage as personal-site evidence", async () => {
+    const originalFetch = globalThis.fetch;
+    let homepageFetches = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://www.svenbeckert.com/" || url === "https://www.svenbeckert.com") homepageFetches += 1;
+        if (url.startsWith("https://www.wikidata.org/w/api.php")) {
+          const parsed = new URL(url);
+          if (parsed.searchParams.get("action") === "wbsearchentities") {
+            return Response.json({ search: [{ id: "Q999999" }] });
+          }
+          return Response.json({
+            entities: {
+              Q999999: {
+                id: "Q999999",
+                labels: { en: { value: "Sven Beckert" } },
+                descriptions: { en: { value: "unrelated namesake" } },
+                sitelinks: {},
+                claims: {
+                  P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } } }],
+                  P856: [{ mainsnak: { datavalue: { value: "https://www.svenbeckert.com/" } } }],
+                  P2002: [{ mainsnak: { datavalue: { value: "wrong_sven" } } }],
+                },
+              },
+            },
+          });
+        }
+        if (url.startsWith("https://itunes.apple.com/search")) return Response.json({ results: [] });
+        if (url.includes("svenbeckert.com")) {
+          return new Response("<html><head><title>Sven Beckert</title></head><body>Sven Beckert</body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=aeon.co&author=Sven%20Beckert&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(homepageFetches, 1, "P856 may be probed as a hypothesis but must not be used without independent evidence");
+      assert.equal(data.same_as.includes("https://www.svenbeckert.com"), false);
+      assert.equal(data.same_as.includes("https://www.svenbeckert.com/"), false);
+      assert.equal(data.same_as.includes("https://x.com/wrong_sven"), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("fails closed and does not persist Wikidata namesake links when Jev rejects identity match", async () => {

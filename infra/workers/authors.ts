@@ -6791,9 +6791,6 @@ async function enrichMultiAuthorWriter(
   };
 
   const wikidataIdentityPromise = lookupWikidataAuthorIdentity(rawAuthor);
-  const personalSitePromise = wikidataIdentityPromise.then((identity) =>
-    discoverPersonalWebsiteForWriter(rawAuthor, env, params.seedHomepageUrl || identity?.officialWebsites?.[0] || null)
-  );
   const existingIdentitySameAs = (params.existingSameAs || []).filter(
     (url): url is string => typeof url === "string" && Boolean(url.trim())
   );
@@ -6819,6 +6816,12 @@ async function enrichMultiAuthorWriter(
       env
     );
   });
+  // Wikidata P856 is only a hypothesis for publisher writers. Probe it in parallel for
+  // latency, but do not use the resulting homepage as identity evidence unless independent
+  // publisher evidence later trusts that Wikidata identity.
+  const personalSitePromise = wikidataIdentityPromise.then((identity) =>
+    discoverPersonalWebsiteForWriter(rawAuthor, env, params.seedHomepageUrl || identity?.officialWebsites?.[0] || null)
+  );
   const preProbedLayer1Promise = !hasArticleInput
     ? Promise.all([wikidataIdentityPromise, wikidataIdentityTrustedPromise]).then(([identity, identityTrusted]) =>
         discoverAuthorViaLayer1(
@@ -6889,7 +6892,7 @@ async function enrichMultiAuthorWriter(
     sameAs.add(params.existingProfileUrl); // cached identity seed only; not fresh evidence
   }
   const independentIdentityEvidence = new Set<string>(existingIdentitySameAs);
-  if (personalSite) {
+  if (personalSite && params.seedHomepageUrl) {
     for (const url of personalSite.sameAs) independentIdentityEvidence.add(url);
     if (wikidataIdentity && !wikidataIdentityTrusted) {
       const wasTrusted = wikidataIdentityTrusted;
@@ -7591,8 +7594,10 @@ async function enrichMultiAuthorWriter(
   // 5. Verified R2 Discover Catalog articles written by this exact author
   for (const a of catalogArticles) appendArticle(a);
 
-  // 6. Verified personal website portrait, bio, feed & essays
-  if (personalSite) {
+  // 6. Verified personal website portrait, bio, feed & essays. A Wikidata P856 homepage
+  // remains only a hypothesis until independent publisher evidence trusts that identity.
+  const canUseProbedPersonalSite = Boolean(params.seedHomepageUrl) || !wikidataIdentity?.officialWebsites?.[0] || wikidataIdentityTrusted;
+  if (personalSite && canUseProbedPersonalSite) {
     if (!avatarUrl && personalSite.avatarUrl) {
       avatarUrl = personalSite.avatarUrl;
       source = personalSite.avatarSource;
