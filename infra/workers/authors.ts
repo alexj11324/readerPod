@@ -3801,7 +3801,7 @@ async function enqueueIncompleteAuthorRevalidation(
   }
 }
 
-function createArticleAppender(
+export function createArticleAppender(
   maxCount = MAX_RESOLVED_ARTICLES,
   cleanOptions?: { authorName?: string | null; isPersonalSite?: boolean }
 ) {
@@ -3845,7 +3845,7 @@ function createArticleAppender(
     if (!isCleanAuthorWorkItem(article, cleanOptions)) return;
     const normalized = normalizeRegistryArticle(article);
     const urlKey = canonicalizeArticleUrlForDedup(normalized.url);
-    const titleKey = normalized.title.trim().toLowerCase();
+    const titleKey = `${normalized.content_kind}:${normalized.title.trim().toLowerCase()}`;
     if (!urlKey || !titleKey) return;
 
     const existingIdx = indexByUrl.get(urlKey) ?? indexByTitle.get(titleKey);

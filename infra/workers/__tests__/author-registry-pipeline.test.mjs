@@ -36,7 +36,7 @@ import {
   mirrorAuthorAvatarToR2,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import { handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
+import { createArticleAppender, handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
 import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
 import { handleWebExtract } from "../extract.ts";
 import worker from "../index.ts";
@@ -846,6 +846,41 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
 });
 
 describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Routes & Queue)", () => {
+  it("keeps same-titled articles and books separate in streaming enrichment append order", () => {
+    const { articles, append } = createArticleAppender(20, {
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+    });
+    append({
+      title: "Empire of Cotton",
+      url: "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+      published_at: "2014-12-12T00:00:00.000Z",
+      source_domain: "theatlantic.com",
+      content_kind: "article",
+    });
+    append({
+      title: "Empire of Cotton",
+      url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+      published_at: null,
+      source_domain: "penguinrandomhouse.com",
+      content_kind: "article",
+    });
+    append({
+      title: "Empire of Cotton",
+      url: "https://books.example/books/541160/empire-of-cotton-by-sven-beckert/",
+      published_at: null,
+      source_domain: "books.example",
+      content_kind: "article",
+    });
+
+    assert.equal(articles.length, 2, "the essay and one canonical book representation must both survive append-order dedupe");
+    assert.deepEqual(
+      articles.map((article) => article.content_kind).sort(),
+      ["article", "book"],
+      "publisher product rows must normalize to book before title dedupe"
+    );
+  });
+
   it("deduplicates canonical books without collapsing same-titled articles", async () => {
     const result = await deduplicateAndMergeArticles(
       [
