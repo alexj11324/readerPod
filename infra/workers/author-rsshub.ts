@@ -160,6 +160,23 @@ export function mergeLayer1AuthorDiscoveryResults(
         article.evidence_source_url || supplemental.discoverySourceUrl || supplemental.rsshubRouteSourceUrl || null,
     });
   }
+  const sourceFeeds: Layer1AuthorSourceFeed[] = [];
+  const seenSourceFeeds = new Set<string>();
+  for (const result of [primary, supplemental]) {
+    const candidates = [...(result.sourceFeeds || [])];
+    const ownFeed = layer1SourceFeedForResult(
+      result,
+      result.rsshubRouteSourceUrl || result.discoveryRsshubRouteSourceUrl || result.discoverySourceUrl || result.profileUrl
+    );
+    if (ownFeed) candidates.push(ownFeed);
+    for (const sourceFeed of candidates) {
+      const key = `${sourceFeed.layer}:${sourceFeed.feedUrl || ""}:${sourceFeed.rsshubRoute || ""}`.toLowerCase();
+      if (seenSourceFeeds.has(key)) continue;
+      seenSourceFeeds.add(key);
+      sourceFeeds.push(sourceFeed);
+    }
+  }
+
   return {
     ...primary,
     avatarUrl: primary.avatarUrl || supplemental.avatarUrl,
@@ -167,6 +184,7 @@ export function mergeLayer1AuthorDiscoveryResults(
     authorName: primary.authorName || supplemental.authorName,
     articles: mergedArticles,
     distinctAuthors: Array.from(new Set([...primary.distinctAuthors, ...supplemental.distinctAuthors])),
+    sourceFeeds,
   };
 }
 

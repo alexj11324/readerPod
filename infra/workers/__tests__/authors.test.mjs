@@ -16,7 +16,7 @@ import {
   resolvePersistedAuthorSubscriptionReferences,
   resolveXBioWebsiteIdentity,
 } from "../authors.ts";
-import { discoverAuthorViaLayer1, fetchAndParseFeed, parseFeedDocument } from "../author-rsshub.ts";
+import { discoverAuthorViaLayer1, fetchAndParseFeed, mergeLayer1AuthorDiscoveryResults, parseFeedDocument } from "../author-rsshub.ts";
 import {
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
   computeDeterministicAuthorId,
@@ -34,6 +34,37 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     assert.equal(homepage.websiteUrl, "https://writer.example");
     assert.equal(homepage.domain, "writer.example");
     assert.equal(homepage.isPersonalHomepage, true);
+  });
+
+  it("preserves publisher source feeds when merging a later identity harvest", () => {
+    const publisherDiscovery = {
+      layer: "native_rss",
+      feedUrl: "https://publisher.example/author/jane-doe/feed",
+      rsshubRoute: null,
+      profileUrl: "https://publisher.example/author/jane-doe",
+      avatarUrl: null,
+      bio: null,
+      authorName: "Jane Doe",
+      articles: [],
+      distinctAuthors: [],
+    };
+    const xIdentityDiscovery = {
+      layer: "rsshub",
+      feedUrl: null,
+      rsshubRoute: null,
+      discoveryRsshubRoute: "/twitter/user/janedoe",
+      discoveryRsshubRouteSourceUrl: "https://x.com/janedoe",
+      profileUrl: "https://x.com/janedoe",
+      avatarUrl: null,
+      bio: null,
+      authorName: "Jane Doe",
+      articles: [],
+      distinctAuthors: [],
+    };
+
+    const merged = mergeLayer1AuthorDiscoveryResults(xIdentityDiscovery, publisherDiscovery);
+    assert.ok((merged.sourceFeeds || []).some((source) => source.feedUrl === publisherDiscovery.feedUrl));
+    assert.ok((merged.sourceFeeds || []).some((source) => source.rsshubRoute === "/twitter/user/janedoe"));
   });
 
   it("supersedes stale weak identity links while preserving strong identity memory", () => {
