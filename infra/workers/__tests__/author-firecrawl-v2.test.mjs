@@ -1848,3 +1848,136 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     }
   });
 });
+
+describe("Attribution verification fail-closed hardening", () => {
+  it("treats missing Jev answers as unevaluated rather than negative verdicts", async () => {
+    const result = await verifyCrossWebCandidatesWithJev(
+      {
+        AI: {
+          async run() {
+            return {
+              model: "jev-1.14.0",
+              answers: {
+                c0_authored_or_featured: { type: "noul", noul: 0.95 },
+              },
+              usage: { input_tokens: 1, output_tokens: 0 },
+            };
+          },
+        },
+      },
+      [
+        {
+          title: "Capitalism archive item 1",
+          url: "https://archive.example/sven/candidate-1",
+          published_at: null,
+          summary: null,
+          source_name: null,
+          cover_image_url: null,
+        },
+        {
+          title: "Capitalism archive item 2",
+          url: "https://archive.example/sven/candidate-2",
+          published_at: null,
+          summary: null,
+          source_name: null,
+          cover_image_url: null,
+        },
+      ],
+      { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+      { unattributedFallback: "reject", fetchPageEvidence: false, preserveUnavailableEvidence: true }
+    );
+
+    assert.equal(result.accepted.length, 1);
+    assert.equal(result.rejectedCount, 0, "a missing model answer must not count as a rejection");
+    assert.equal(result.unevaluated.length, 1);
+    assert.equal(result.unevaluated[0]?.url, "https://archive.example/sven/candidate-2");
+    assert.equal(result.incomplete, true);
+  });
+
+  it("preserves legacy rows when publisher evidence is unavailable even if Jev returns low confidence", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("blocked", { status: 403 });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {
+          AI: {
+            async run() {
+              return {
+                model: "jev-1.14.0",
+                answers: {
+                  c0_authored_or_featured: { type: "noul", noul: 0.05 },
+                },
+                usage: { input_tokens: 1, output_tokens: 0 },
+              };
+            },
+          },
+        },
+        [
+          {
+            title: "Capitalism archive item",
+            url: "https://archive.example/sven/blocked-evidence",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0);
+      assert.equal(result.rejectedCount, 0, "unavailable page evidence is not proof of non-authorship");
+      assert.equal(result.unevaluated.length, 1);
+      assert.equal(result.incomplete, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("bounds attribution HTML buffering before extracting page evidence", async () => {
+    const originalFetch = globalThis.fetch;
+    let capturedPageEvidence = null;
+    try {
+      const oversizedHtml = `<html><head><title>Long archive page</title></head><body>${"x".repeat(220 * 1024)}<meta name="author" content="Sven Beckert">Sven Beckert</body></html>`;
+      globalThis.fetch = async () => new Response(oversizedHtml, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {
+          AI: {
+            async run(model, inputs) {
+              capturedPageEvidence = inputs.state?.candidates?.c0?.page_evidence || null;
+              return {
+                model: "jev-1.14.0",
+                answers: {
+                  c0_authored_or_featured: { type: "noul", noul: 0.05 },
+                },
+                usage: { input_tokens: 1, output_tokens: 0 },
+              };
+            },
+          },
+        },
+        [
+          {
+            title: "Capitalism archive item",
+            url: "https://archive.example/sven/oversized-html",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.ok(capturedPageEvidence, "bounded HTML evidence should still be captured");
+      assert.equal(capturedPageEvidence.includes("Sven Beckert"), false, "author evidence after the byte cap must not require buffering the full body");
+      assert.equal(result.unevaluated.length, 0, "successfully fetched bounded evidence may still produce a verdict");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

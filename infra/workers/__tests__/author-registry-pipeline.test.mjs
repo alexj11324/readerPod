@@ -1896,7 +1896,38 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         if (url.includes("itunes.apple.com/search")) {
           return Response.json({ resultCount: 0, results: [] });
         }
+        if (url.includes("/false-")) {
+          return new Response("<html><head><title>Unrelated archive item</title></head><body>No author byline here.</body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
         return new Response("Not Found", { status: 404 });
+      };
+      const secondPassCandidateUrls = [];
+      const env = {
+        CONTENT_BUCKET: bucket,
+        AI: {
+          async run(model, inputs) {
+            jevCallCount += 1;
+            if (jevCallCount === 2) {
+              throw new Error("simulated TypeSafe batch outage");
+            }
+            if (jevCallCount >= 4) {
+              for (const candidate of Object.values(inputs.state?.candidates || {})) {
+                secondPassCandidateUrls.push(candidate.url);
+              }
+            }
+            const answers = {};
+            for (const questionKey of Object.keys(inputs.questions || {})) {
+              const candidateKey = questionKey.replace("_authored_or_featured", "");
+              const candidate = inputs.state.candidates[candidateKey];
+              const isTrue = String(candidate?.url || "").includes("/true-");
+              answers[questionKey] = { type: "noul", noul: isTrue ? 0.95 : 0.05 };
+            }
+            return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+          },
+        },
       };
       const result = await handleAuthorEnrichQueue(
         [
@@ -1920,25 +1951,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             },
           },
         ],
-        {
-          CONTENT_BUCKET: bucket,
-          AI: {
-            async run(model, inputs) {
-              jevCallCount += 1;
-              if (jevCallCount === 2) {
-                throw new Error("simulated TypeSafe batch outage");
-              }
-              const answers = {};
-              for (const questionKey of Object.keys(inputs.questions || {})) {
-                const candidateKey = questionKey.replace("_authored_or_featured", "");
-                const candidate = inputs.state.candidates[candidateKey];
-                const isTrue = String(candidate?.url || "").includes("/true-");
-                answers[questionKey] = { type: "noul", noul: isTrue ? 0.95 : 0.05 };
-              }
-              return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
-            },
-          },
-        },
+        env,
         createWaitUntilCtx()
       );
       assert.equal(result.succeeded, 1);
@@ -1965,6 +1978,54 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         0,
         "partial/outstanding attribution verification must not stamp the record as precision-current"
       );
+      const verifiedFirstPassRow = persisted.record?.articles.find((article) => article.url.endsWith("/true-1"));
+      assert.equal(
+        verifiedFirstPassRow?.author_attribution_precision_version,
+        2,
+        "accepted rows must persist their attribution-verification version so later passes do not reconsume the evidence prefix"
+      );
+
+      const secondResult = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-partial-jev-heal-second-pass",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId,
+              domain: "aeon.example",
+              authorName: "Sven Beckert",
+              trigger: "incomplete_revalidate",
+              forceRefresh: true,
+              idempotencyKey: "test-partial-jev-heal-second-pass",
+              enqueuedAt: nowIso,
+            },
+            ack() {},
+            retry() {
+              assert.fail("second healing pass should complete without queue retry");
+            },
+          },
+        ],
+        env,
+        createWaitUntilCtx()
+      );
+      assert.equal(secondResult.succeeded, 1);
+      assert.equal(
+        secondPassCandidateUrls.some((url) => String(url).endsWith("/true-1")),
+        false,
+        "rows already verified in an earlier pass must not consume the next pass's evidence prefix"
+      );
+      assert.ok(
+        secondPassCandidateUrls.some((url) => String(url).endsWith("/true-31")),
+        "the overflow row must advance into the next pass after verified prefix rows are skipped"
+      );
+      const finalLookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      const finalUrls = new Set((finalLookup.record?.articles || []).map((article) => article.url));
+      assert.equal(finalLookup.record?.bibliography_precision_version, 2, "a complete second pass must stamp precision-current");
+      assert.equal(finalUrls.has("https://archive.example/sven/true-31"), true);
+      assert.equal(finalUrls.has("https://archive.example/sven/false-12"), false);
+      assert.equal(finalUrls.has("https://archive.example/sven/false-19"), false);
     } finally {
       globalThis.fetch = originalFetch;
     }

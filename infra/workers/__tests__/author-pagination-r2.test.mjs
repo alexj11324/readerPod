@@ -839,6 +839,68 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     }
   });
 
+  it("does not mark a sparse bibliography exhausted when native attribution verification is incomplete", async () => {
+    const bucket = createMemoryR2();
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://sparse-journal.example/" || url === "https://www.sparse-journal.example/") {
+          return new Response(
+            `<!doctype html><html><head><script type="application/ld+json">{"@type":"NewsMediaOrganization","name":"Sparse Journal"}</script></head><body></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://sparse-journal.example/2026/lead-story") {
+          return new Response(
+            `<!doctype html><html><head><script type="application/ld+json">{"@type":"NewsArticle","publisher":{"@type":"NewsMediaOrganization","name":"Sparse Journal"},"author":{"@type":"Person","name":"Sven Beckert","url":"https://sparse-journal.example/profile/sven-beckert"}}</script></head><body><h1>Lead Story</h1></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://sparse-journal.example/profile/sven-beckert") {
+          return new Response(
+            `<!doctype html><html><body><main>
+              <article><a href="/essays/capitalism-and-slavery">Capitalism and slavery reshaped the modern world</a></article>
+            </main></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          return Response.json({ success: true, data: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape" || url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, data: {}, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const resp = await handleAuthorResolve(
+        new Request(
+          "https://api.readerpod.app/v1/authors/resolve?domain=sparse-journal.example&author=Sven%20Beckert&url=https%3A%2F%2Fsparse-journal.example%2F2026%2Flead-story&refresh=1"
+        ),
+        undefined,
+        {
+          CONTENT_BUCKET: bucket,
+          FIRECRAWL_API_KEY: "fc-native-incomplete-test",
+          AI: {
+            async run() {
+              throw new Error("simulated TypeSafe outage during native profile verification");
+            },
+          },
+        }
+      );
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(
+        data.bibliography_exhausted,
+        false,
+        "a successful empty deep search must not prove exhaustion while native profile candidates remain unevaluated"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("fetchFreePodcastEpisodesForAuthor queries free iTunes API with strict exact-author matching and zero API key", async () => {
     const originalFetch = globalThis.fetch;
     let calledUrl = "";

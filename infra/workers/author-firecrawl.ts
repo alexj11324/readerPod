@@ -103,6 +103,8 @@ export interface FirecrawlAuthorArticle {
   x_article_verified?: boolean;
   /** Internal attribution evidence extracted from the candidate work page; never required by clients. */
   page_evidence?: string | null;
+  /** Internal verification state: the candidate page could not be fetched for attribution evidence. */
+  page_evidence_fetch_failed?: boolean;
 }
 
 export type FirecrawlSearchSourceType = "web" | "news" | "images";
@@ -289,6 +291,8 @@ export interface FirecrawlAuthorEnrichmentResult {
   fetchedPageUrls: string[];
   nextArchiveUrls: string[];
   jevVerifiedCount: number;
+  /** True when at least one attribution candidate had no trustworthy verdict during this enrichment. */
+  attributionIncomplete?: boolean;
   monitorPayload: FirecrawlMonitorRequestPayload | null;
   errors: string[];
 }
@@ -3421,6 +3425,39 @@ function extractAttributionEvidenceFromHtml(html: string, authorName: string): s
   ].filter(Boolean).join("\n").slice(0, 1400);
 }
 
+const MAX_ATTRIBUTION_HTML_BYTES = 192 * 1024;
+
+async function readResponseTextBounded(res: Response, maxBytes = MAX_ATTRIBUTION_HTML_BYTES): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      chunks.push(value.byteLength > remaining ? value.slice(0, remaining) : value);
+      total += Math.min(value.byteLength, remaining);
+      if (value.byteLength > remaining || total >= maxBytes) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return decoder.decode(bytes);
+}
+
 async function fetchAttributionPageEvidence(url: string, authorName: string, timeoutMs = 2_800): Promise<string | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -3449,7 +3486,8 @@ async function fetchAttributionPageEvidence(url: string, authorName: string, tim
       if (!res.ok) return null;
       const contentType = res.headers.get("content-type") || "";
       if (contentType && !/html|xml|text\//i.test(contentType)) return null;
-      const html = await res.text();
+      const html = await readResponseTextBounded(res);
+      if (!html) return null;
       const evidence = extractAttributionEvidenceFromHtml(html, authorName);
       return evidence || null;
     }
@@ -3481,7 +3519,9 @@ async function attachCandidatePageEvidence(
     for (let i = 0; i < batchIndexes.length; i += 1) {
       const pageEvidence = evidence[i];
       if (pageEvidence) {
-        out[batchIndexes[i]] = { ...out[batchIndexes[i]], page_evidence: pageEvidence };
+        out[batchIndexes[i]] = { ...out[batchIndexes[i]], page_evidence: pageEvidence, page_evidence_fetch_failed: false };
+      } else {
+        out[batchIndexes[i]] = { ...out[batchIndexes[i]], page_evidence_fetch_failed: true };
       }
     }
   }
@@ -3504,7 +3544,12 @@ export async function verifyCrossWebCandidatesWithJev(
     bio?: string | null;
     knownTitles?: string[];
   },
-  options?: { unattributedFallback?: "keep" | "reject"; fetchPageEvidence?: boolean }
+  options?: {
+    unattributedFallback?: "keep" | "reject";
+    fetchPageEvidence?: boolean;
+    /** Destructive legacy repairs must not treat unavailable evidence as proof of non-authorship. */
+    preserveUnavailableEvidence?: boolean;
+  }
 ): Promise<JevCrossWebVerificationResult> {
   const emptyResult = {
     usedJev: false,
@@ -3661,10 +3706,17 @@ export async function verifyCrossWebCandidatesWithJev(
     usedJev = true;
     const answers = outcome.response.answers;
     for (let i = 0; i < batch.length; i += 1) {
+      const candidate = batch[i];
       const ans = answers[`c${i}_authored_or_featured`];
-      if (ans && ans.type === "noul" && ans.noul >= JEV_ATTRIBUTION_THRESHOLD) {
-        accepted.push(batch[i]);
+      if (!ans || ans.type !== "noul") {
+        // A missing or malformed model verdict is not negative evidence.
+        unevaluated.push(candidate);
+      } else if (ans.noul >= JEV_ATTRIBUTION_THRESHOLD) {
+        accepted.push(candidate);
         verifiedCount += 1;
+      } else if (options?.preserveUnavailableEvidence === true && candidate.page_evidence_fetch_failed === true) {
+        // A blocked/unavailable publisher page cannot prove non-authorship in a destructive repair.
+        unevaluated.push(candidate);
       } else {
         rejectedCount += 1;
       }
@@ -3864,6 +3916,7 @@ export async function enrichAuthorViaFirecrawl(
   let feedUrl: string | null = null;
   let profileUrl: string | null = input.profileUrl || null;
   let jevVerifiedCount = 0;
+  let attributionIncomplete = false;
 
   const cleanDomain = input.domain.trim().toLowerCase().replace(/^www\./, "");
   const cleanAuthor = input.authorName.trim();
@@ -4290,6 +4343,7 @@ export async function enrichAuthorViaFirecrawl(
         knownTitles: articles.slice(0, 5).map((a) => a.title),
       });
       jevVerifiedCount += verified.verifiedCount;
+      if (verified.incomplete) attributionIncomplete = true;
       for (const art of verified.accepted) {
         appendArticle(art);
       }
@@ -4371,6 +4425,7 @@ export async function enrichAuthorViaFirecrawl(
         { unattributedFallback: "reject", fetchPageEvidence: true }
       );
       jevVerifiedCount += verified.verifiedCount;
+      if (verified.incomplete) attributionIncomplete = true;
       for (const art of verified.accepted) {
         appendArticle(art);
       }
@@ -4396,6 +4451,7 @@ export async function enrichAuthorViaFirecrawl(
     fetchedPageUrls: Array.from(fetchedLedger),
     nextArchiveUrls: sortArchivePaginationUrls(Array.from(nextArchiveMap.values())).slice(0, 25),
     jevVerifiedCount,
+    attributionIncomplete,
     monitorPayload,
     errors,
   };

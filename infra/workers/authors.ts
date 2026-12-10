@@ -141,6 +141,7 @@ export interface ResolvedAuthorArticle {
   content_kind?: AuthorContentKind;
   audio_url?: string | null;
   x_article_verified?: boolean;
+  author_attribution_precision_version?: number;
 }
 
 export interface AuthorResolvePayload {
@@ -3829,6 +3830,10 @@ function createArticleAppender(
     if (existing.content_kind !== "podcast" && incoming.content_kind === "podcast") {
       existing.content_kind = "podcast";
     }
+    const incomingAttributionVersion = incoming.author_attribution_precision_version ?? 0;
+    if (incomingAttributionVersion > (existing.author_attribution_precision_version ?? 0)) {
+      existing.author_attribution_precision_version = incomingAttributionVersion;
+    }
   };
 
   const append = (article: ResolvedAuthorArticle) => {
@@ -3926,7 +3931,9 @@ async function verifyLegacyRegistryAttribution(
       articleHost && isXHost(articleHost) &&
         (article.x_article_verified === true || isStructuralXArticleUrl(article.url))
     );
-    if (verifiedXArticle || registryArticleHasExplicitAttribution(article, input.authorName)) {
+    const attributionPrecisionVerified =
+      (article.author_attribution_precision_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION;
+    if (verifiedXArticle || attributionPrecisionVerified || registryArticleHasExplicitAttribution(article, input.authorName)) {
       explicitKeys.add(key);
     } else {
       uncertain.push(article);
@@ -3949,7 +3956,7 @@ async function verifyLegacyRegistryAttribution(
       bio: input.bio,
       knownTitles: articles.slice(0, 5).map((article) => article.title),
     },
-    { unattributedFallback: "reject", fetchPageEvidence: true }
+    { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
   );
   const acceptedKeys = new Set(
     verification.accepted
@@ -3961,10 +3968,19 @@ async function verifyLegacyRegistryAttribution(
       .map((article) => canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, ""))
       .filter(Boolean)
   );
-  const healed = articles.filter((article) => {
-    const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
-    return explicitKeys.has(key) || acceptedKeys.has(key) || unevaluatedKeys.has(key);
-  });
+  const healed = articles
+    .filter((article) => {
+      const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
+      return explicitKeys.has(key) || acceptedKeys.has(key) || unevaluatedKeys.has(key);
+    })
+    .map((article) => {
+      const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
+      if (!explicitKeys.has(key) && !acceptedKeys.has(key)) return article;
+      return {
+        ...article,
+        author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+      };
+    });
   return {
     articles: healed,
     completed: !verification.incomplete,
@@ -4307,7 +4323,9 @@ async function finalizeAndPersistAuthorRecord(
 function didFirecrawlDeepSearchSucceed(fc: {
   endpointsUsed: ReadonlyArray<"search" | "scrape" | "map" | "batch_scrape" | "crawl" | "monitor">;
   errors: string[];
+  attributionIncomplete?: boolean;
 }): boolean {
+  if (fc.attributionIncomplete === true) return false;
   return fc.endpointsUsed.includes("search") && !fc.errors.some((error) => error.startsWith("search:"));
 }
 
@@ -5116,6 +5134,7 @@ async function enrichMultiAuthorWriter(
     });
   }
 
+  let nativeProfileAttributionIncomplete = false;
   // 4. Articles from profile page HTML (if Layer 1 didn't already populate a full first page)
   if (profilePage && countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
     const profileArticles = extractArticlesFromHtml(
@@ -5149,6 +5168,7 @@ async function enrichMultiAuthorWriter(
       },
       { unattributedFallback: "reject", fetchPageEvidence: true }
     );
+    if (verifiedProfileArticles.incomplete) nativeProfileAttributionIncomplete = true;
     for (const a of verifiedProfileArticles.accepted) appendArticle(a);
   }
 
@@ -5371,7 +5391,7 @@ async function enrichMultiAuthorWriter(
       articles: finalArticles,
       fetchedPageUrls,
       nextArchiveUrls,
-      deepDiscoveryCompleted,
+      deepDiscoveryCompleted: deepDiscoveryCompleted && !nativeProfileAttributionIncomplete,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict: wikiLookup.disambiguationCandidates.length > 0,

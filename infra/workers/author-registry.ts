@@ -101,6 +101,8 @@ export interface RegistryAuthorArticle {
    * reposts, and event notices must be purged instead of being treated as bibliography.
    */
   x_article_verified?: boolean;
+  /** Precision-strategy version at which this work's attribution was positively verified. */
+  author_attribution_precision_version?: number;
 }
 
 export interface AuthorRegistryRecord {
@@ -499,6 +501,9 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     }),
     audio_url: cleanAudioUrl,
     ...(article.x_article_verified === true ? { x_article_verified: true } : {}),
+    ...(typeof article.author_attribution_precision_version === "number"
+      ? { author_attribution_precision_version: article.author_attribution_precision_version }
+      : {}),
   };
 }
 
