@@ -34,6 +34,7 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
     public var durationSeconds: Int?
     public var detectedLanguage: String
     public var contentVersion: Int
+    public var bodyCompleteness: String
     public var publishedAt: Date?
     public var savedAt: Date
     public var archivedAt: Date?
@@ -64,6 +65,7 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
         durationSeconds: Int? = nil,
         detectedLanguage: String = "en",
         contentVersion: Int = 1,
+        bodyCompleteness: String? = nil,
         publishedAt: Date? = nil,
         savedAt: Date = Date(),
         archivedAt: Date? = nil,
@@ -107,6 +109,19 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
         self.durationSeconds = durationSeconds
         self.detectedLanguage = detectedLanguage
         self.contentVersion = contentVersion
+        if let bodyCompleteness, !bodyCompleteness.isEmpty {
+            self.bodyCompleteness = bodyCompleteness
+        } else if accessState == AccessState.paywallPreview.rawValue {
+            self.bodyCompleteness = BodyCompleteness.partial.rawValue
+        } else if importStatus == "queued" {
+            self.bodyCompleteness = BodyCompleteness.empty.rawValue
+        } else if savedVia == SavedVia.rss.rawValue && wordCount < 120 {
+            self.bodyCompleteness = BodyCompleteness.summaryOnly.rawValue
+        } else if importStatus == "ready" && (accessState == AccessState.publicFull.rawValue || accessState == AccessState.authorizedFull.rawValue) {
+            self.bodyCompleteness = BodyCompleteness.full.rawValue
+        } else {
+            self.bodyCompleteness = BodyCompleteness.unknown.rawValue
+        }
         self.publishedAt = publishedAt
         self.savedAt = savedAt
         self.archivedAt = archivedAt
@@ -115,6 +130,15 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
 
     public init(from dto: LibraryItemDTO, cachedContentText: String = "") {
         let normalizedTags = Self.normalizeTags(dto.tags)
+        let inferredCompleteness: BodyCompleteness = {
+            if dto.article.accessState == .paywallPreview { return .partial }
+            if dto.importStatus == .queued { return .empty }
+            if dto.savedVia == .rss && dto.article.wordCount < 120 { return .summaryOnly }
+            if dto.importStatus == .ready && (dto.article.accessState == .publicFull || dto.article.accessState == .authorizedFull) {
+                return .full
+            }
+            return .unknown
+        }()
         self.init(
             id: dto.id,
             articleID: dto.articleID,
@@ -140,6 +164,7 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
             durationSeconds: dto.article.durationSeconds,
             detectedLanguage: dto.article.detectedLanguage,
             contentVersion: dto.article.contentVersion,
+            bodyCompleteness: inferredCompleteness.rawValue,
             publishedAt: dto.article.publishedAt,
             savedAt: dto.savedAt,
             archivedAt: dto.state == .archive ? Date() : nil,
@@ -689,6 +714,22 @@ public final class ReaderPodDatabase: Sendable {
                 t.add(column: "track", .text).notNull().defaults(to: "original")
                 t.add(column: "presentationStyle", .text).notNull().defaults(to: "highlight")
             }
+        }
+        migrator.registerMigration("v7_body_completeness") { db in
+            try db.alter(table: "local_library_items") { t in
+                t.add(column: "bodyCompleteness", .text).notNull().defaults(to: "unknown")
+            }
+            try db.execute(sql: """
+                UPDATE local_library_items
+                SET bodyCompleteness = CASE
+                    WHEN accessState = 'paywall_preview' THEN 'partial'
+                    WHEN importStatus = 'queued' THEN 'empty'
+                    WHEN savedVia = 'rss' AND length(cachedContentText) < 320 THEN 'summary_only'
+                    WHEN importStatus = 'ready' AND (length(cachedContentText) >= 400 OR wordCount >= 120) THEN 'full'
+                    WHEN length(cachedContentText) > 0 THEN 'summary_only'
+                    ELSE 'unknown'
+                END
+                """)
         }
         return migrator
     }
