@@ -2753,13 +2753,14 @@ export async function fetchMediumTagCandidates(options: {
   const maxTags = Math.max(1, Math.min(150, options.maxTags ?? 100));
   const tagQueue = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, maxTags);
   const seenTags = new Set(tagQueue.map((tag) => tag.toLowerCase()));
+  const defaultMinIntervalMs = 2_000;
   const throttleState: {
     nextAt: number;
     minIntervalMs: number;
     baseIntervalMs?: number;
     serverDirectedCooldown?: boolean;
     deadlineAtMs?: number;
-  } = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 300), baseIntervalMs: Math.max(0, options.minIntervalMs ?? 300) };
+  } = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? defaultMinIntervalMs), baseIntervalMs: Math.max(0, options.minIntervalMs ?? defaultMinIntervalMs) };
   const errors: string[] = [];
   const rejected: ColdStartCandidateRejection[] = [];
   const byHandle = new Map<string, ColdStartCandidate>();
