@@ -753,7 +753,12 @@ public struct AuthorDetailView: View {
                     }
                 } else {
                     ForEach(visibleEssays) { row in
-                        essayRowView(for: row)
+                        AuthorEssayRowView(
+                            row: row,
+                            isSaved: isEssaySaved(row),
+                            onOpen: { pushedArticle = store.makePreviewItem(from: row.essay) },
+                            onToggleSaved: { toggleSaved(row.essay) }
+                        )
                             .onAppear {
                                 if paginationTriggerIDs.contains(row.id) { triggerLoadMoreIfNeeded() }
                             }
@@ -767,85 +772,6 @@ public struct AuthorDetailView: View {
                         paginationLoadMoreButtonView
                     }
                 }
-            }
-        }
-    }
-
-    private func essayRowView(for row: AuthorEssayRowModel) -> some View {
-        let essay = row.essay
-        let isSaved = isEssaySaved(row)
-
-        return HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
-            Button { pushedArticle = store.makePreviewItem(from: essay) } label: {
-                HStack(alignment: .top, spacing: 14) {
-                    SourceFaviconView(
-                        domain: row.rowDomain, fallbackTitle: row.rowSource, artworkURL: row.artworkURL,
-                        size: 44, cornerRadius: 10, preferSiteIconOnly: true
-                    )
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(essay.title)
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        if !essay.summary.isEmpty {
-                            Text(essay.summary)
-                                .font(.system(.subheadline, design: .serif))
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
-
-                        HStack(spacing: DesignTokens.Spacing.xs) {
-                            if !row.rowDomain.isEmpty {
-                                SourceFaviconView(
-                                    domain: row.rowDomain, fallbackTitle: row.rowSource, artworkURL: nil,
-                                    size: 14, cornerRadius: 3, preferSiteIconOnly: true
-                                )
-                            }
-
-                            if essay.isPodcast {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "headphones").font(.caption2.weight(.semibold))
-                                    Text("Podcast").font(DesignTokens.Typography.captionSemibold)
-                                }
-                                .foregroundStyle(DesignTokens.Colors.textPrimary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(DesignTokens.Colors.groupedSurface, in: Capsule())
-                                .overlay(hairlineCapsuleOverlay())
-                                .fixedSize()
-                            }
-
-                            Text(row.metadataLine)
-                                .font(DesignTokens.Typography.caption)
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                .lineLimit(1)
-                        }
-                        .padding(.top, 2)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Button { toggleSaved(essay) } label: {
-                Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
-                    .font(DesignTokens.Typography.subheadlineSemibold)
-                    .foregroundStyle(isSaved ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.textSecondary)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isSaved ? "Remove \(essay.title) from Queue" : "Save \(essay.title) to Queue")
-        }
-        .contextMenu {
-            Button { toggleSaved(essay) } label: {
-                Label(isSaved ? "Remove from Queue" : "Save to Queue", systemImage: isSaved ? "bookmark.slash" : "bookmark")
             }
         }
     }
@@ -1067,7 +993,7 @@ public struct AuthorDetailView: View {
         let retryDelay = max(0, paginationRetryAt.timeIntervalSinceNow)
         paginationRetryTask = Task { @MainActor in
             if retryDelay > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000))
+                try? await Task.sleep(for: .milliseconds(Int(retryDelay * 1000)))
             }
             guard !Task.isCancelled else { return }
             self.paginationRetryTask = nil
