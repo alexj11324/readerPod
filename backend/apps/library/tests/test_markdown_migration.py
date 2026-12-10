@@ -18,7 +18,8 @@ from apps.ai_companion.service import (
     create_thread,
     send_co_reader_message,
 )
-from apps.audio.models import AnnotationNote, Highlight as AudioHighlight
+from apps.audio.models import AnnotationNote
+from apps.audio.models import Highlight as AudioHighlight
 from apps.audio.service import (
     DeterministicMockTTSProvider,
     TTSSynthesisBlock,
