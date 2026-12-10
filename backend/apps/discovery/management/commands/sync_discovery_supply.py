@@ -254,6 +254,15 @@ def seed_curated_sources(
                     "updated_at",
                 ]
             )
+        for replaced_feed_url in curated.replaces_feed_urls:
+            if replaced_feed_url == curated.feed_url:
+                continue
+            DiscoverySource.objects.filter(feed_url=replaced_feed_url).exclude(pk=discovery_source.pk).update(
+                is_active=False,
+                is_withdrawn=True,
+                updated_at=timezone.now(),
+            )
+
         summary.sources_seeded += 1
         if src_created:
             summary.sources_created += 1

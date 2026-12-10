@@ -54,6 +54,9 @@ class CuratedSource:
     # False means the feed is retained as a documented candidate but failed current supply
     # validation; startup seeding may record it as inactive, never as pollable supply.
     is_active: bool = True
+    # Deprecated feed transport URLs superseded by this curated source. They remain visible
+    # as withdrawn lifecycle rows instead of competing with the verified replacement.
+    replaces_feed_urls: tuple[str, ...] = ()
 
 
 CURATED_SOURCES: tuple[CuratedSource, ...] = (
@@ -297,8 +300,9 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
     CuratedSource(
         slug="asimov-press",
         name="Asimov Press",
-        domain="press.asimov.com",
-        feed_url="https://press.asimov.com/feed",
+        domain="asimov.press",
+        feed_url="https://www.asimov.press/feed",
+        replaces_feed_urls=("https://press.asimov.com/feed",),
         kind="publisher",
         topics=("science", "tech", "classic-longform"),
         paywall_tier="open",

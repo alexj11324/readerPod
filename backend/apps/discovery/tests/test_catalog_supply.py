@@ -467,6 +467,26 @@ def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
     assert source.is_active is False
 
 
+def test_verified_replacement_feed_withdraws_deprecated_transport():
+    curated = CURATED_SOURCES_BY_SLUG["asimov-press"]
+    deprecated = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Asimov Press",
+        site_domain="press.asimov.com",
+        feed_url="https://press.asimov.com/feed",
+        is_active=True,
+    )
+
+    seed_curated_sources(sources=[curated])
+
+    deprecated.refresh_from_db()
+    replacement = DiscoverySource.objects.get(feed_url="https://www.asimov.press/feed")
+    assert replacement.site_domain == "asimov.press"
+    assert replacement.is_active is True
+    assert deprecated.is_active is False
+    assert deprecated.is_withdrawn is True
+
+
 def test_live_sync_never_fetches_inactive_or_withdrawn_sources():
     curated = CURATED_SOURCES_BY_SLUG["dan-luu"]
     fetched_urls: list[str] = []
