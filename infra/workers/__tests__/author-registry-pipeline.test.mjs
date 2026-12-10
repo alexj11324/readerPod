@@ -3418,6 +3418,11 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       "non-X profile paths are case-sensitive identity targets and must not be lowercased away"
     );
     assert.equal(
+      canonicalizeIdentityUrl("https://en.wikipedia.org/wiki/sven_Beckert"),
+      "https://en.wikipedia.org/wiki/Sven_Beckert",
+      "MediaWiki treats the first title letter case-insensitively, so those links must share one identity key"
+    );
+    assert.equal(
       canonicalizeIdentityUrl("https://profiles.example/author?id=123&utm_source=share"),
       "https://profiles.example/author?id=123"
     );
