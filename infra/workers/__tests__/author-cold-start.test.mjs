@@ -363,10 +363,10 @@ describe("author cold-start selection", () => {
           return new Response(`<html><head><meta property="og:title" content="Archive Writer"><script type="application/ld+json">{"@type":"Person","description":"","name":"Archive Writer"}</script><title>Archive Writer Latest Articles | Example Review</title></head><body><script>window.__PRELOADED_STATE__ = {"transformed":{"recentWork":{"items":[{"contentType":"article","url":"/story/archive-piece"}]}}};</script></body></html>`, { status: 200 });
         }
         if (url === "https://traditional.example/story/archive-piece") {
-          return new Response(`<html><head><meta name="author" content="Archive Writer"></head></html>`, { status: 200 });
+          return new Response(`<html><head><title>Archive Piece</title><script type="application/ld+json">{"@graph":[{"@type":"WebPage","url":"https://traditional.example/story/archive-piece","mainEntity":{"@id":"#primary-article"}},{"@type":"NewsArticle","@id":"#primary-article","author":{"@type":"Person","name":"Archive Writer"}},{"@type":"Article","headline":"Unrelated recommendation","author":{"name":"Unrelated Writer"}}]}</script></head></html>`, { status: 200 });
         }
         if (url === "https://traditional.example/story/about-subject") {
-          return new Response(`<html><head><meta name="author" content="Other Writer"></head></html>`, { status: 200 });
+          return new Response(`<html><head><meta name="author" content="Other Writer"><script type="application/ld+json">{"@graph":[{"@type":"NewsArticle","headline":"About Subject Person","author":{"name":"Other Writer"}},{"@type":"Article","headline":"Related article actually by the subject","author":{"name":"Subject Person"}}]}</script></head></html>`, { status: 200 });
         }
         return new Response("Not Found", { status: 404 });
       },
@@ -379,7 +379,9 @@ describe("author cold-start selection", () => {
     assert.equal(candidate.profile_url, "https://traditional.example/contributors/jane-writer");
     assert.equal(candidate.original_rank, 1);
     assert.equal(candidate.evidence[0]?.kind, "author_archive");
-    assert.ok(result.candidates.some((entry) => entry.author_name === "Archive Writer"));
+    const archiveCandidate = result.candidates.find((entry) => entry.author_name === "Archive Writer");
+    assert.equal(archiveCandidate.article_url, "https://traditional.example/story/archive-piece");
+    assert.ok(archiveCandidate.evidence.some((entry) => entry.kind === "catalog_article" && entry.canonical_url === archiveCandidate.article_url));
     assert.equal(result.rejected.length, 1);
     assert.equal(result.rejected[0]?.reason, "author_profile_biography_missing");
   });

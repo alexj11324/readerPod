@@ -940,31 +940,122 @@ function extractPreloadedContributorArticleUrls(html: string, maxItems = 2): str
   }
 }
 
-function pushJsonLdAuthorNames(value: unknown, names: Set<string>): void {
-  if (!value || typeof value !== "object") return;
+function jsonLdTypeNames(value: unknown): string[] {
+  if (!value || typeof value !== "object") return [];
+  const type = (value as Record<string, unknown>)["@type"];
+  const items = Array.isArray(type) ? type : [type];
+  return items.filter((item): item is string => typeof item === "string").map((item) => item.toLowerCase());
+}
+
+function isJsonLdArticleNode(value: unknown): boolean {
+  return jsonLdTypeNames(value).some((type) => type.includes("article") || type === "blogposting");
+}
+
+function isJsonLdPageNode(value: unknown): boolean {
+  return jsonLdTypeNames(value).some((type) => type.endsWith("page") || type === "webpage");
+}
+
+function flattenJsonLdNodes(value: unknown, nodes: Array<Record<string, unknown>>): void {
   if (Array.isArray(value)) {
-    for (const item of value) pushJsonLdAuthorNames(item, names);
+    for (const item of value) flattenJsonLdNodes(item, nodes);
     return;
   }
+  if (!value || typeof value !== "object") return;
   const record = value as Record<string, unknown>;
-  for (const key of ["author", "creator"]) {
-    const field = record[key];
-    if (!field) continue;
+  nodes.push(record);
+  if (record["@graph"]) flattenJsonLdNodes(record["@graph"], nodes);
+}
+
+function jsonLdNodeId(value: unknown): string {
+  if (!value || typeof value !== "object") return "";
+  const id = (value as Record<string, unknown>)["@id"];
+  return typeof id === "string" ? id.trim() : "";
+}
+
+function jsonLdUrlishValues(value: Record<string, unknown>): string[] {
+  const values: string[] = [];
+  for (const key of ["url", "mainEntityOfPage", "@id"]) {
+    const field = value[key];
     const items = Array.isArray(field) ? field : [field];
     for (const item of items) {
-      if (typeof item === "string" && item.trim()) names.add(item.trim());
+      if (typeof item === "string") values.push(item);
       else if (item && typeof item === "object") {
-        const name = (item as Record<string, unknown>).name;
-        if (typeof name === "string" && name.trim()) names.add(name.trim());
+        const nested = item as Record<string, unknown>;
+        if (typeof nested["@id"] === "string") values.push(nested["@id"]);
+        if (typeof nested.url === "string") values.push(nested.url);
       }
     }
   }
-  for (const nested of Object.values(record)) {
-    if (nested && typeof nested === "object") pushJsonLdAuthorNames(nested, names);
+  return values;
+}
+
+function comparableArticleUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    url.hash = "";
+    url.search = "";
+    return url.toString().replace(/\/+$/, "").toLowerCase();
+  } catch {
+    return raw.replace(/\/+$/, "").toLowerCase();
   }
 }
 
-function extractArticleBylineNames(html: string): string[] {
+function collectJsonLdAuthorFieldNames(field: unknown, names: Set<string>): void {
+  if (!field) return;
+  const items = Array.isArray(field) ? field : [field];
+  for (const item of items) {
+    if (typeof item === "string" && item.trim()) names.add(item.trim());
+    else if (item && typeof item === "object") {
+      const name = (item as Record<string, unknown>).name;
+      if (typeof name === "string" && name.trim()) names.add(name.trim());
+    }
+  }
+}
+
+function primaryJsonLdArticleNodes(
+  nodes: Array<Record<string, unknown>>,
+  articleUrl: string | null
+): Array<Record<string, unknown>> {
+  const articleNodes = nodes.filter((node) => isJsonLdArticleNode(node));
+  if (articleNodes.length === 0) return [];
+  const primary: Array<Record<string, unknown>> = [];
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const node of articleNodes) {
+    const id = jsonLdNodeId(node);
+    if (id) byId.set(id, node);
+  }
+  for (const pageNode of nodes.filter((node) => isJsonLdPageNode(node))) {
+    const mainEntities = Array.isArray(pageNode.mainEntity) ? pageNode.mainEntity : [pageNode.mainEntity];
+    for (const mainEntity of mainEntities) {
+      if (!mainEntity || typeof mainEntity !== "object") continue;
+      const mainEntityRecord = mainEntity as Record<string, unknown>;
+      if (isJsonLdArticleNode(mainEntityRecord)) primary.push(mainEntityRecord);
+      const referenced = byId.get(jsonLdNodeId(mainEntityRecord));
+      if (referenced) primary.push(referenced);
+    }
+  }
+  const uniquePrimary = Array.from(new Set(primary));
+  if (uniquePrimary.length > 0) return uniquePrimary;
+  if (articleUrl) {
+    const expected = comparableArticleUrl(articleUrl);
+    const urlMatched = articleNodes.filter((node) =>
+      jsonLdUrlishValues(node).some((value) => comparableArticleUrl(value) === expected)
+    );
+    if (urlMatched.length > 0) return urlMatched;
+  }
+  // Multiple article nodes without a primary-page relation are ambiguous: related-card
+  // metadata must not become evidence for the article actually being verified.
+  return articleNodes.length === 1 ? articleNodes : [];
+}
+
+function extractArticleHtmlTitle(html: string): string | null {
+  const title = decodeXmlEntities(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return title || null;
+}
+
+function extractArticleBylineNames(html: string, articleUrl: string | null = null): string[] {
   const names = new Set<string>();
   for (const match of html.matchAll(/<meta\s+(?:name|property)=["'](?:author|article:author|parsely-author)["']\s+content=["']([^"']+)["'][^>]*>/gi)) {
     const value = match[1]?.trim();
@@ -972,7 +1063,12 @@ function extractArticleBylineNames(html: string): string[] {
   }
   for (const match of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
     try {
-      pushJsonLdAuthorNames(JSON.parse(match[1]), names);
+      const nodes: Array<Record<string, unknown>> = [];
+      flattenJsonLdNodes(JSON.parse(match[1]), nodes);
+      for (const articleNode of primaryJsonLdArticleNodes(nodes, articleUrl)) {
+        collectJsonLdAuthorFieldNames(articleNode.author, names);
+        collectJsonLdAuthorFieldNames(articleNode.creator, names);
+      }
     } catch {
       // Ignore malformed publisher metadata.
     }
@@ -987,9 +1083,9 @@ async function hasTraditionalArchiveArticleByline(
   fetchImpl: FetchLike,
   throttleState: { nextAt: number; minIntervalMs: number },
   requestCounts: Record<string, number>
-): Promise<boolean> {
+): Promise<{ url: string; title: string | null } | null> {
   const authorKey = normalizeNameKey(authorName);
-  if (!authorKey) return false;
+  if (!authorKey) return null;
   const articlePaths = extractPreloadedContributorArticleUrls(profileHtml, 2);
   for (const articlePath of articlePaths) {
     let articleUrl: string;
@@ -1007,12 +1103,14 @@ async function hasTraditionalArchiveArticleByline(
         "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"
       );
       if (article.status !== 200) continue;
-      if (extractArticleBylineNames(article.text).some((name) => normalizeNameKey(name) === authorKey)) return true;
+      if (extractArticleBylineNames(article.text, articleUrl).some((name) => normalizeNameKey(name) === authorKey)) {
+        return { url: articleUrl, title: extractArticleHtmlTitle(article.text) };
+      }
     } catch {
       // Try the next archive item; failure remains fail-closed rather than positive evidence.
     }
   }
-  return false;
+  return null;
 }
 
 async function fetchTraditionalSitemapSourceCandidates(
@@ -1085,8 +1183,9 @@ async function fetchTraditionalSitemapSourceCandidates(
       });
       return;
     }
+    let archiveBylineProof: { url: string; title: string | null } | null = null;
     if (source.parser !== "wordpress_author_at" && !extractJsonLdPersonDescription(profile.text)) {
-      const archiveBylineVerified = await hasTraditionalArchiveArticleByline(
+      archiveBylineProof = await hasTraditionalArchiveArticleByline(
         profile.text,
         entry.url,
         authorName,
@@ -1094,7 +1193,7 @@ async function fetchTraditionalSitemapSourceCandidates(
         throttleState,
         options.requestCounts
       );
-      if (!archiveBylineVerified) {
+      if (!archiveBylineProof) {
         rejected.push({
           seed_key: seedKey,
           author_name: authorName,
@@ -1111,7 +1210,7 @@ async function fetchTraditionalSitemapSourceCandidates(
       primary_domain: domain,
       primary_category: "traditional_media",
       discovery_channel: "traditional_media_contributor_sitemap",
-      article_url: null,
+      article_url: archiveBylineProof?.url || null,
       profile_url: entry.url,
       feed_url: null,
       original_rank: rank,
@@ -1127,6 +1226,16 @@ async function fetchTraditionalSitemapSourceCandidates(
           original_rank: rank,
           observed_at: entry.lastmod || options.observedAt,
         },
+        ...(archiveBylineProof
+          ? [{
+              kind: "catalog_article" as const,
+              url: archiveBylineProof.url,
+              canonical_url: archiveBylineProof.url,
+              title: archiveBylineProof.title,
+              source_name: source.sourceName,
+              observed_at: entry.lastmod || options.observedAt,
+            }]
+          : []),
       ],
       input_priority: 30_000 + rank * TRADITIONAL_MEDIA_CONTRIBUTOR_SITEMAPS.length + sourceIndex,
     });
