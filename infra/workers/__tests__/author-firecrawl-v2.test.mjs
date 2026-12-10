@@ -739,6 +739,21 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     assert.equal(photoCreditOnly?.author_name ?? null, null, "a photo credit after another writer's byline must not become the target author's byline");
     const coauthored = parsed.articles.find((article) => article.title === "Coauthored capitalism essay");
     assert.equal(coauthored?.author_name, "Sven Beckert", "a real coauthor in the leading byline must remain valid evidence");
+
+    const partialName = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://news.example/author/john-smith",
+      markdown: [
+        "[Partial-name byline article](https://news.example/2025/01/04/partial-name-byline-article)",
+        "By John Smithson",
+      ].join("\n"),
+      authorName: "John Smith",
+      isPersonalSite: false,
+    });
+    assert.equal(
+      partialName.articles.find((article) => article.title === "Partial-name byline article")?.author_name ?? null,
+      null,
+      "John Smithson must not satisfy John Smith's complete-name byline boundary"
+    );
   });
 
   it("recognizes target authors after earlier coauthors in structured metadata", async () => {
@@ -754,6 +769,18 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       ),
       true,
       "a target author after the first pipe-separated coauthor is still explicit structured evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Search excerpt photo credit article",
+          url: "https://news.example/2025/01/04/search-excerpt-photo-credit-article",
+          summary: "Byline: Phillip W. Magness. Photograph by Sven Beckert. Capitalism is changing.",
+        },
+        "Sven Beckert"
+      ),
+      false,
+      "a search excerpt beginning with 'Byline:' is not structured page evidence and must not turn a later photo credit into deterministic authorship"
     );
 
     const originalFetch = globalThis.fetch;

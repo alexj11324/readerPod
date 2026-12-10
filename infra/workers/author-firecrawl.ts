@@ -1880,7 +1880,9 @@ function extractImmediateItemAuthorByline(
     const bylineMatch = leadingBylinePrefix.exec(line);
     if (bylineMatch) {
       const bylineBody = line.slice(bylineMatch[0].length);
-      const targetIndex = bylineBody.toLowerCase().indexOf(cleanAuthor.toLowerCase());
+      const escapedAuthor = escapeRegExpText(cleanAuthor);
+      const completeNameMatch = new RegExp(`(^|[^\\p{L}\\p{N}])${escapedAuthor}(?![\\p{L}\\p{N}])`, "iu").exec(bylineBody);
+      const targetIndex = completeNameMatch ? completeNameMatch.index + completeNameMatch[1].length : -1;
       if (
         targetIndex >= 0 &&
         targetIndex <= 140 &&
@@ -3372,18 +3374,20 @@ export function hasExplicitAuthorAttribution(
     .join("\n");
   const normalizedEvidence = normalizeAuthorEvidenceText(evidenceText);
   if (!normalizedEvidence) return false;
+  const structuredEvidenceText = article.page_evidence || "";
+  const normalizedStructuredEvidence = normalizeAuthorEvidenceText(structuredEvidenceText);
 
   // Structured/page-level evidence is deterministic when it names the target author.
   // Bare search snippets such as "Capitalism: A Global History, by Sven Beckert"
   // often describe the reviewed book rather than the page byline, so they are not enough.
   if (
-    structuredAuthorEvidenceContainsName(evidenceText, cleanAuthor) ||
-    normalizedEvidence.includes(`meta author ${normalizedName}`) ||
-    normalizedEvidence.includes(`meta author: ${normalizedName}`) ||
-    normalizedEvidence.includes(`jsonld author ${normalizedName}`) ||
-    normalizedEvidence.includes(`jsonld author: ${normalizedName}`) ||
-    normalizedEvidence.includes(`byline ${normalizedName}`) ||
-    normalizedEvidence.includes(`byline: ${normalizedName}`) ||
+    structuredAuthorEvidenceContainsName(structuredEvidenceText, cleanAuthor) ||
+    normalizedStructuredEvidence.includes(`meta author ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`meta author: ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`jsonld author ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`jsonld author: ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`byline ${normalizedName}`) ||
+    normalizedStructuredEvidence.includes(`byline: ${normalizedName}`) ||
     normalizedEvidence.includes(`featuring ${normalizedName}`) ||
     normalizedEvidence.includes(`interview with ${normalizedName}`) ||
     normalizedEvidence.includes(`podcast with ${normalizedName}`) ||
