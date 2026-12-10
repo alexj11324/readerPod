@@ -3,61 +3,6 @@
 from django.db import migrations, models
 
 
-def adapt_legacy_columns_for_current_schema(apps, schema_editor) -> None:
-    """Keep zero-downtime PostgreSQL compatibility and make SQLite dev/test inserts valid."""
-    vendor = schema_editor.connection.vendor
-    if vendor == "postgresql":
-        statements = [
-            "ALTER TABLE discovery_catalog_item ALTER COLUMN embedding_model SET DEFAULT ''",
-            "ALTER TABLE discovery_source ALTER COLUMN license_evidence_url SET DEFAULT ''",
-            "ALTER TABLE discovery_source ALTER COLUMN license_status SET DEFAULT 'unverified'",
-        ]
-        for statement in statements:
-            schema_editor.execute(statement)
-        return
-    if vendor != "sqlite":
-        return
-
-    # SQLite is used only for single-process local/dev tests, not the rolling production
-    # deployment. Dropping the retired columns there is safe and avoids NOT NULL inserts
-    # failing because SQLite cannot alter legacy column defaults in place.
-    schema_editor.execute("DROP INDEX IF EXISTS discovery_catalog_item_embedding_updated_at_450642da")
-    schema_editor.execute("DROP INDEX IF EXISTS discovery_source_license_status_cd3ca496")
-    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
-    schema_editor.execute("ALTER TABLE discovery_catalog_item DROP COLUMN embedding")
-    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
-    schema_editor.execute("ALTER TABLE discovery_catalog_item DROP COLUMN embedding_model")
-    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
-    schema_editor.execute("ALTER TABLE discovery_catalog_item DROP COLUMN embedding_updated_at")
-    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
-    schema_editor.execute("ALTER TABLE discovery_user_preference DROP COLUMN interest_embedding")
-    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
-    schema_editor.execute("ALTER TABLE discovery_source DROP COLUMN license_evidence_url")
-    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
-    schema_editor.execute("ALTER TABLE discovery_source DROP COLUMN license_status")
-
-
-def restore_legacy_columns_sqlite(apps, schema_editor) -> None:
-    """Restore SQLite-only dropped columns when rolling back to the pre-0008 schema."""
-    if schema_editor.connection.vendor != "sqlite":
-        return
-    statements = [
-        "ALTER TABLE discovery_catalog_item ADD COLUMN embedding text NULL",
-        "ALTER TABLE discovery_catalog_item ADD COLUMN embedding_model varchar(128) NOT NULL DEFAULT ''",
-        "ALTER TABLE discovery_catalog_item ADD COLUMN embedding_updated_at datetime NULL",
-        "ALTER TABLE discovery_user_preference ADD COLUMN interest_embedding text NULL",
-        "ALTER TABLE discovery_source ADD COLUMN license_evidence_url varchar(1000) NOT NULL DEFAULT ''",
-        "ALTER TABLE discovery_source ADD COLUMN license_status varchar(32) NOT NULL DEFAULT 'unverified'",
-        "CREATE INDEX IF NOT EXISTS discovery_catalog_item_embedding_updated_at_450642da "
-        "ON discovery_catalog_item (embedding_updated_at)",
-        "CREATE INDEX IF NOT EXISTS discovery_source_license_status_cd3ca496 "
-        "ON discovery_source (license_status)",
-    ]
-    for statement in statements:
-        schema_editor.execute(statement)
-
-
-
 class Migration(migrations.Migration):
     """Expand-contract state migration for removing Discover licensing/vector paths.
 
@@ -75,9 +20,41 @@ class Migration(migrations.Migration):
     operations = [
         migrations.SeparateDatabaseAndState(
             database_operations=[
-                migrations.RunPython(
-                    adapt_legacy_columns_for_current_schema,
-                    reverse_code=restore_legacy_columns_sqlite,
+                migrations.AlterField(
+                    model_name="catalogitem",
+                    name="embedding_model",
+                    field=models.CharField(
+                        blank=True,
+                        db_default="",
+                        default="",
+                        max_length=128,
+                    ),
+                ),
+                migrations.AlterField(
+                    model_name="discoverysource",
+                    name="license_evidence_url",
+                    field=models.URLField(
+                        blank=True,
+                        db_default="",
+                        default="",
+                        max_length=1000,
+                    ),
+                ),
+                migrations.AlterField(
+                    model_name="discoverysource",
+                    name="license_status",
+                    field=models.CharField(
+                        choices=[
+                            ("verified_commercial", "Verified Commercial License"),
+                            ("verified_public_feed", "Verified Public Feed / Free API"),
+                            ("unverified", "Unverified (Disabled)"),
+                            ("restricted", "Restricted / Prohibited by Terms (Disabled)"),
+                        ],
+                        db_default="verified_public_feed",
+                        db_index=True,
+                        default="verified_public_feed",
+                        max_length=32,
+                    ),
                 ),
             ],
             state_operations=[

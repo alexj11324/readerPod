@@ -569,8 +569,8 @@ def test_license_and_vector_contract_migration_is_state_only_expand_phase() -> N
         "apps.discovery.migrations.0008_remove_discover_source_license_gate"
     ).Migration
     operation = migration.operations[0]
-    assert len(operation.database_operations) == 1
-    assert operation.database_operations[0].code.__name__ == "adapt_legacy_columns_for_current_schema"
+    assert len(operation.database_operations) == 3
+    assert all(type(op).__name__ == "AlterField" for op in operation.database_operations)
     assert CatalogItem._meta.get_field("rights_basis").db_column == "license_basis"
     assert (
         DiscoverDailyRunLedger._meta.get_field("sources_skipped_inactive").db_column
