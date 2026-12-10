@@ -67,6 +67,8 @@ FIRECRAWL_TRIGGER_MIN_ARTICLES = 5
 TARGET_INITIAL_ARTICLES = 20
 MAX_FIRECRAWL_SEARCH_LIMIT = 10
 MAX_ARTICLES_PER_AUTHOR = 40
+# Bound raw feed scanning while allowing filtered noise not to consume eligible work slots.
+MAX_FEED_RAW_ITEMS_SCANNED = 200
 DEFAULT_HTTP_TIMEOUT_SECONDS = 12.0
 MAX_HTML_BYTES = 750_000
 USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)"
@@ -1060,7 +1062,7 @@ def _extract_json_feed_audio_url(item: dict[str, Any], *, feed_url: str) -> str:
         url = str(attachment.get("url") or "").strip()
         mime = str(attachment.get("mime_type") or "").strip().lower()
         if url and (mime.startswith("audio/") or re.search(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", url, re.IGNORECASE)):
-            return urljoin("", url)
+            return urljoin(feed_url, url)
     return ""
 
 
@@ -1091,7 +1093,7 @@ def parse_feed_payload(
             feed_authors = data.get("authors") or ([data["author"]] if isinstance(data.get("author"), dict) else [])
             distinct_authors: set[str] = set()
             parsed_articles: list[dict[str, Any]] = []
-            for item in data["items"]:
+            for item in data["items"][:MAX_FEED_RAW_ITEMS_SCANNED]:
                 if len(parsed_articles) >= MAX_ARTICLES_PER_AUTHOR:
                     break
                 if not isinstance(item, dict):
@@ -1172,7 +1174,7 @@ def parse_feed_payload(
     multi_author_feed = len(entry_author_names) >= 2 and not is_author_scoped_feed
 
     articles: list[dict[str, Any]] = []
-    for entry in entries:
+    for entry in entries[:MAX_FEED_RAW_ITEMS_SCANNED]:
         if len(articles) >= MAX_ARTICLES_PER_AUTHOR:
             break
         link = str(entry.get("link") or "").strip()

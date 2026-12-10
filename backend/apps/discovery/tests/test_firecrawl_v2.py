@@ -933,7 +933,7 @@ def test_feed_event_recordings_with_audio_attachments_remain_media_works():
                     "date_published": "2026-01-05T00:00:00Z",
                     "attachments": [
                         {
-                            "url": "https://cdn.writer.example/audio/book-talk-capitalism.m4a",
+                            "url": "/audio/book-talk-capitalism.m4a",
                             "mime_type": "audio/mp4",
                         }
                     ],
@@ -949,7 +949,7 @@ def test_feed_event_recordings_with_audio_attachments_remain_media_works():
     )
     assert len(json_parsed["articles"]) == 1
     assert json_parsed["articles"][0]["content_kind"] == "podcast"
-    assert json_parsed["articles"][0]["audio_url"] == "https://cdn.writer.example/audio/book-talk-capitalism.m4a"
+    assert json_parsed["articles"][0]["audio_url"] == "https://writer.example/audio/book-talk-capitalism.m4a"
 
 
 def test_summary_only_podcast_mentions_do_not_reclassify_essays():
