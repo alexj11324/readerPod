@@ -7,7 +7,7 @@ import UIKit
 
 /// X-style inline gray Summary card displayed directly below the article title inside `ArticleReaderView`.
 /// Pure Summary ONLY: 4–5 crisp single-sentence bullets, breathing skeleton while loading,
-/// disk-cached in `ArticleAISummaryCache` (`folio_summaries_v2.json`), with zero Key Entities,
+/// disk-cached in `ArticleAISummaryCache` (`folio_summaries_v3.json`), with zero Key Entities,
 /// zero Related Questions, and zero inline chat chrome.
 struct InlineArticleSummaryCard: View {
     let item: LibraryItemViewModel
@@ -40,7 +40,7 @@ struct InlineArticleSummaryCard: View {
         self.languagePreferences = prefs
         let resolvedLang = prefs.resolvedSummaryLanguage(articleLanguage: detected)
         if let cached = ArticleAISummaryCache.shared.get(for: item, language: resolvedLang) {
-            self._summaryText = State(initialValue: Self.extractPureSummary(from: cached.text))
+            self._summaryText = State(initialValue: Self.normalizedSummaryText(cached.text))
         } else {
             self._summaryText = State(initialValue: nil)
         }
@@ -170,7 +170,7 @@ struct InlineArticleSummaryCard: View {
 
     private func loadSummary(force: Bool) {
         if !force, let cached = ArticleAISummaryCache.shared.get(for: item, language: targetLanguage) {
-            let pure = Self.extractPureSummary(from: cached.text)
+            let pure = Self.normalizedSummaryText(cached.text)
             if !pure.isEmpty {
                 summaryText = pure
                 errorMessage = nil
@@ -198,15 +198,8 @@ struct InlineArticleSummaryCard: View {
         let chinese = isChineseOutput
 
         activeTask = Task { @MainActor in
-            let prompt = """
-            Summarize this article in an ultra-crisp, one-glance X-style brief:
-            - Output ONLY 4 to 5 razor-sharp, direct bullet points starting with "- ".
-            - NO intro paragraph. NEVER start with filler like "This article discusses...", "In this piece...", "本文主要讲述了...", or "这篇文章介绍了...".
-            - NO verbose bold-prefix sub-headings like "**Topic:** ...".
-            - Each bullet MUST be 1 concise sentence (max ~20 words in English or ~38 characters in Chinese) with concrete facts, numbers, or key takeaways only.
-            - Do NOT include Key Entities, Related Questions, section headings, or follow-up prompts.
-            Respond in \(lang.humanName). Do not add preamble.
-            """
+            // Summary mode is server-authoritative; this compatibility string is ignored by the Edge handler.
+            let prompt = "Summarize this article."
             let result = await FolioLiveClient.sendPrompt(
                 prompt: prompt,
                 item: targetItem,
@@ -218,7 +211,7 @@ struct InlineArticleSummaryCard: View {
                 mode: "summary",
                 onDelta: { partial in
                     guard activeRequestID == reqID else { return }
-                    let pure = Self.extractPureSummary(from: partial)
+                    let pure = Self.normalizedSummaryText(partial)
                     guard !pure.isEmpty else { return }
                     if isLoading {
                         isLoading = false
@@ -233,7 +226,7 @@ struct InlineArticleSummaryCard: View {
 
             switch result {
             case .success(let live):
-                let pure = Self.extractPureSummary(from: live.message.text)
+                let pure = Self.normalizedSummaryText(live.message.text)
                 if !pure.isEmpty {
                     if summaryText == nil {
                         withAnimation(.easeOut(duration: 0.22)) {
@@ -243,7 +236,7 @@ struct InlineArticleSummaryCard: View {
                         summaryText = pure
                     }
                     ArticleAISummaryCache.shared.set(
-                        .init(text: pure, entities: [], followUps: []),
+                        .init(text: pure),
                         for: targetItem,
                         language: lang
                     )
@@ -260,15 +253,8 @@ struct InlineArticleSummaryCard: View {
         }
     }
 
-    /// Strips any legacy `### Key Entities` or `### Related Questions` sections from cached or model output.
-    static func extractPureSummary(from raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        let trailingSectionRegex = /#{1,3}\s*(?:Key Entities|Related Questions|关键实体|核心概念|关键词|相关问题|延伸问题)/.ignoresCase()
-        if let match = trimmed.firstMatch(of: trailingSectionRegex) {
-            return String(trimmed[..<match.range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return trimmed
+    static func normalizedSummaryText(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

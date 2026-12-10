@@ -410,8 +410,6 @@ final class ReaderPodSnapshotTests: XCTestCase {
         ArticleAISummaryCache.shared.set(
             ArticleAISummaryCache.CachedSummary(
                 text: normalizedSummary,
-                entities: ["Roof Koreans", "城堡法", "洛杉矶"],
-                followUps: ["作者的核心论点是什么？", "「城堡法」在文中有何影响？"],
                 updatedAt: Date(timeIntervalSince1970: 1_735_689_600)
             ),
             for: item,
