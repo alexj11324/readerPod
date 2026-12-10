@@ -3173,6 +3173,26 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "name_mismatch");
   });
 
+  it("accepts omitted surname particles when shared identity evidence exists", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Ana Silva",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://x.com/ana-silva"],
+      },
+      {
+        displayName: "Ana da Silva",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://x.com/ana-silva"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
   it("accepts an omitted middle initial when shared identity evidence exists", async () => {
     const result = await disambiguateAuthorIdentityWithJev(
       {

@@ -958,9 +958,13 @@ function registryNamesConflict(a: string, b: string): boolean {
   const tokensB = foldedTokens(foldedB);
   const extraTokensA = unmatchedTokensWhenSubset(tokensB, tokensA);
   const extraTokensB = unmatchedTokensWhenSubset(tokensA, tokensB);
-  const omittedInitialsOnly = (extraTokens: string[] | null) =>
-    extraTokens !== null && extraTokens.every((token) => token.length === 1);
-  if (omittedInitialsOnly(extraTokensA) || omittedInitialsOnly(extraTokensB)) return false;
+  const optionalSurnameParticles = new Set([
+    "al", "bin", "da", "de", "del", "della", "den", "der", "des", "di", "du", "el", "ibn", "la", "le", "van", "von",
+  ]);
+  const omittedInitialsOrParticlesOnly = (extraTokens: string[] | null) =>
+    extraTokens !== null &&
+    extraTokens.every((token) => token.length === 1 || optionalSurnameParticles.has(token));
+  if (omittedInitialsOrParticlesOnly(extraTokensA) || omittedInitialsOrParticlesOnly(extraTokensB)) return false;
   return true;
 }
 
