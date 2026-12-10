@@ -392,6 +392,8 @@ const PROFILE_URL_SEGMENT_RE =
   /\/(?:profile|profiles|author|authors|writer|writers|contributor|contributors|columnist|columnists|staff|people|journalist|journalists|by|user|users)\/[^/?#]+/i;
 const NON_ARTICLE_DIRECTORY_PATH_RE =
   /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|account|myaccount|privacy|terms|legal|cookies|help|helpdesk|support|order-support|careers|jobs|advertise|press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|checkout|orders|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|catalog|membership|accessibility|events?|faculty|departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|research-areas?|people|staff|sitemap|faqs?|register|landing-pages?|undergraduate-studies|graduate-studies|code-of-ethics|leadership|our-leadership|honors-program|honours-program|prospective-majors|change-of-major|change-major|change-major-procedures|academic-programs|degree-programs)(?:\/|$)/i;
+const ACCOUNT_OR_SUBSCRIPTION_UTILITY_PATH_RE =
+  /(?:^|\/)(?:account|myaccount|subscriptions?|subscribe|signin|sign-in|signup|sign-up|login|logout|order-support)(?:\/|$)/i;
 const ACADEMIC_RESEARCH_AREA_PATH_RE = /(?:^|\/)research\/[a-z0-9-]+$/i;
 const ACADEMIC_WORK_URL_PATH_RE = /(?:^|\/)(?:article|doi|stable|pii)\/[^/]+/i;
 const ACADEMIC_PAPER_SEGMENT_RE = /(?:^|\/)(?:article|articles|doi|papers?|stable|pii)(?:\/|$)/i;
@@ -681,6 +683,22 @@ function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
   return byReviewRe.test(cleanTitle) || reviewByRe.test(cleanTitle);
 }
 
+const INSTITUTIONAL_AWARD_NEWS_TITLE_RE =
+  /^(?:(?:[a-z0-9][a-z0-9\s,'"“”&:-]{0,80})\s+)?(?:winner|winners|wins|won|receives?|received|awarded|named|selected|honou?red)\s+(?:of|for|as|with|the)?\s*.{0,120}\b(?:award|prize|honou?r|fellowship|medal)\b|^(?:award|prize|honou?r|fellowship|medal)\s+(?:winner|winners|announcement|recipient|recipients)\b/i;
+
+function isInstitutionalAwardNewsTitle(title: string, rawUrl: string): boolean {
+  const clean = title.trim();
+  if (clean.length < 8 || !INSTITUTIONAL_AWARD_NEWS_TITLE_RE.test(clean)) return false;
+  // First-person essays can legitimately use award language in the title ("How I Won...").
+  if (/\b(?:i|me|my|we|our)\b/i.test(clean)) return false;
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    return /(?:^|\/)(?:news|press|press-releases?|announcements?)(?:\/|$)/i.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
 function isMentionBriefingAboutAuthor(title: string, authorName: string): boolean {
   const cleanTitle = title.trim();
   const cleanAuthor = authorName.trim();
@@ -802,7 +820,8 @@ export function canonicalizeFirecrawlUrl(raw: unknown, baseUrl?: string): string
     const path = parsed.pathname.replace(/\/+$/, "") || "/";
     const keptParams: Array<[string, string]> = [];
     for (const [k, v] of parsed.searchParams.entries()) {
-      if (TRACKING_QUERY_PARAMS.has(k.toLowerCase())) continue;
+      const lowerKey = k.toLowerCase();
+      if (TRACKING_QUERY_PARAMS.has(lowerKey) || lowerKey === "seq" || lowerKey === "redirectedfrom") continue;
       keptParams.push([k, v]);
     }
     keptParams.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
@@ -1569,6 +1588,12 @@ export function isCleanAuthorWorkItem(
   if (hasStaticAssetExtension(parsed.pathname)) return false;
   if (isRetailOrBookstoreCatalogUrl(parsed)) return false;
   if (STRICT_PAGINATION_URL_RE.test(rawUrl)) return false;
+  // Account/subscription utility routes are never works, even when their path happens
+  // to contain the word "podcast" (for example podcast subscription handoff URLs).
+  // Keep this deliberately narrower than the generic directory regex: legitimate
+  // podcast/video episodes can live under author directories and must remain eligible
+  // for the media-kind exemptions below.
+  if (ACCOUNT_OR_SUBSCRIPTION_UTILITY_PATH_RE.test(cleanPath)) return false;
 
   const cleanPublishedAt =
     typeof article.published_at === "string" && article.published_at.trim()
@@ -1607,6 +1632,7 @@ export function isCleanAuthorWorkItem(
   if (isChromeOrBoilerplateTitle(rawTitle, { url: rawUrl, publishedAt: cleanPublishedAt })) {
     return false;
   }
+  if (isInstitutionalAwardNewsTitle(rawTitle, rawUrl)) return false;
   if (isCvOrBookstoreTitle(rawTitle, parsed, cleanPublishedAt)) return false;
 
   const authorName = options?.authorName?.trim() || "";
