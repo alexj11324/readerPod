@@ -17,7 +17,14 @@ AUTHOR_BACKFILL_RUN = "author_backfill"
 
 
 def author_bibliography_source_key(evidence_url):
-    digest = hashlib.sha256(evidence_url.encode("utf-8")).hexdigest()[:32]
+    if evidence_url.startswith(("http://", "https://")):
+        try:
+            key_input = canonicalize_url(evidence_url)[0]
+        except ValueError:
+            key_input = evidence_url
+    else:
+        key_input = evidence_url
+    digest = hashlib.sha256(key_input.encode("utf-8")).hexdigest()[:32]
     return f"urn:readerpod:author-bibliography:{digest}"
 
 
