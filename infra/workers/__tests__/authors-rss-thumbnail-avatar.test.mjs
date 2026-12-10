@@ -677,6 +677,47 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     }
   });
 
+  it("does not treat shared surnames or partial Unicode names as author evidence", () => {
+    const wrongBylineRss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Mixed Essays</title>
+      <item>
+        <title>Wrong Writer Essay</title>
+        <link>https://mixed.example/essays/wrong-writer</link>
+        <dc:creator>Мария Смирнова</dc:creator>
+      </item>
+    </channel></rss>`;
+    const wrongBylineParsed = parseFeedDocument(
+      wrongBylineRss,
+      "https://mixed.example/authors/anna-smirnova/rss",
+      "application/rss+xml",
+      30,
+      { authorName: "Анна Смирнова", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(wrongBylineParsed, "Анна Смирнова"), false);
+
+    for (const channelTitle of ["अमित सरकार", "अमित कुमार"]) {
+      const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
+        <title>${channelTitle}</title>
+        <item>
+          <title>Archive Essay</title>
+          <link>https://mixed.example/essays/archive-essay</link>
+        </item>
+      </channel></rss>`;
+      const parsed = parseFeedDocument(
+        rss,
+        "https://mixed.example/authors/profile/rss",
+        "application/rss+xml",
+        30,
+        { authorName: "अमित कुमार", isPersonalSite: false }
+      );
+      assert.equal(
+        isFeedAuthoredByTarget(parsed, "अमित कुमार", { profileScopedFeedUrl: true }),
+        channelTitle === "अमित कुमार",
+        `${channelTitle} must not collide through partial Unicode normalization`
+      );
+    }
+  });
+
   it("uses inherited Atom and JSON Feed default authors as ownership evidence", () => {
     const atom = `<?xml version="1.0" encoding="utf-8"?>
       <feed xmlns="http://www.w3.org/2005/Atom">

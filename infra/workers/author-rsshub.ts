@@ -511,41 +511,30 @@ function authorNameTokens(rawName: string): string[] {
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/[^\p{L}\p{M}\p{N}\s]+/gu, " ")
     .split(/\s+/)
-    .filter((t) => t.length >= 3);
+    .filter(Boolean);
+}
+
+function normalizedAuthorNameForFeed(rawName: string): string {
+  return authorNameTokens(rawName).join(" ");
 }
 
 function authorChannelTitleMatchesTarget(targetAuthor: string, channelTitle: string): boolean {
-  const normalizeTokens = (value: string) =>
-    value
-      .normalize("NFKD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]+/gu, " ")
-      .split(/\s+/)
-      .filter(Boolean);
-  const targetTokens = normalizeTokens(targetAuthor);
-  const candidateTokens = new Set(normalizeTokens(channelTitle));
-  if (targetTokens.length === 0) return false;
-  if (targetTokens.length === 1) return candidateTokens.has(targetTokens[0]);
-  return candidateTokens.has(targetTokens[0]) && candidateTokens.has(targetTokens[targetTokens.length - 1]);
+  const targetTokens = authorNameTokens(targetAuthor);
+  const channelTokens = authorNameTokens(channelTitle);
+  if (targetTokens.length === 0 || channelTokens.length < targetTokens.length) return false;
+  const target = targetTokens.join(" ");
+  for (let index = 0; index + targetTokens.length <= channelTokens.length; index += 1) {
+    if (channelTokens.slice(index, index + targetTokens.length).join(" ") === target) return true;
+  }
+  return false;
 }
 
 function authorNamesMatchForFeed(targetAuthor: string, candidateAuthor: string): boolean {
-  const normTarget = targetAuthor.trim().toLowerCase();
-  const normCandidate = candidateAuthor.trim().toLowerCase();
-  if (!normTarget || !normCandidate) return false;
-  if (normTarget === normCandidate || normCandidate.includes(normTarget) || normTarget.includes(normCandidate)) {
-    return true;
-  }
-  const targetTokens = authorNameTokens(targetAuthor);
-  const candidateTokens = new Set(authorNameTokens(candidateAuthor));
-  if (targetTokens.length === 0 || candidateTokens.size === 0) return false;
-  // Match if all target tokens appear OR at least surname (last token) + one other token match.
-  if (targetTokens.every((t) => candidateTokens.has(t))) return true;
-  const surname = targetTokens[targetTokens.length - 1];
-  return surname.length >= 4 && candidateTokens.has(surname);
+  const normTarget = normalizedAuthorNameForFeed(targetAuthor);
+  const normCandidate = normalizedAuthorNameForFeed(candidateAuthor);
+  return Boolean(normTarget) && normTarget === normCandidate;
 }
 
 /**
