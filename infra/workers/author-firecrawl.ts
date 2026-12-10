@@ -305,6 +305,8 @@ export interface FirecrawlAuthorEnrichmentResult {
   targetedBibliographySearchCompleted?: boolean;
   /** True when targeted bibliographic search transport either ran successfully or was unnecessary. */
   targetedBibliographyQueriesCompleted?: boolean;
+  /** True when the archive-map/pagination continuation stage ran in this enrichment. */
+  archiveContinuationAttempted?: boolean;
   /** Exact high-precision targeted editorial archive URLs whose bounded scrape failed or was never attempted. */
   targetedEditorialArchiveFailures?: string[];
   /** Bounded raw HTML for high-precision targeted editorial archives, keyed by the exact archive URL scraped. */
@@ -1856,11 +1858,8 @@ function extractImmediateItemAuthorByline(
   if (!cleanAuthor || !evidenceText) return null;
   const normalizedAuthor = normalizeAuthorEvidenceText(cleanAuthor);
   if (!normalizedAuthor) return null;
-  const escapedAuthor = escapeRegExpText(cleanAuthor);
-  const targetInLeadingByline = new RegExp(
-    `^\\s*(?:(?:guest essay|guest column|guest columnist|op-ed|opinion|nonfiction review|book review|review|essay|column|article)\\s+)?(?:by|written by)\\s+[^\\n]{0,140}\\b${escapedAuthor}\\b`,
-    "i"
-  );
+  const leadingBylinePrefix = /^\s*(?:(?:guest essay|guest column|guest columnist|op-ed|opinion|nonfiction review|book review|review|essay|column|article)\s+)?(?:by|written by)\s+/i;
+  const mediaCreditBeforeNameRe = /\b(?:photo|photograph|photography|illustration|image|video|credit)s?\b/i;
   for (const rawLine of evidenceText.split(/\r?\n/).slice(0, 4)) {
     const line = cleanMarkdownInlineText(rawLine)
       .replace(/^(?:published|updated|posted)\s*:?\s*/i, "")
@@ -1875,8 +1874,20 @@ function extractImmediateItemAuthorByline(
     // Bibliographic sentences often contain "Title, by Author". Only a leading byline or a
     // bare author line is article authorship evidence; arbitrary "by" phrases inside the
     // first markdown lines are not.
-    if (normalizedLine === normalizedAuthor || targetInLeadingByline.test(line)) {
+    if (normalizedLine === normalizedAuthor) {
       return cleanAuthor;
+    }
+    const bylineMatch = leadingBylinePrefix.exec(line);
+    if (bylineMatch) {
+      const bylineBody = line.slice(bylineMatch[0].length);
+      const targetIndex = bylineBody.toLowerCase().indexOf(cleanAuthor.toLowerCase());
+      if (
+        targetIndex >= 0 &&
+        targetIndex <= 140 &&
+        !mediaCreditBeforeNameRe.test(bylineBody.slice(0, targetIndex))
+      ) {
+        return cleanAuthor;
+      }
     }
   }
   return null;
@@ -3330,6 +3341,17 @@ function hasCompleteAuthorNameEvidence(authorName: string, url: string, title?: 
   return compactName.length >= 6 && compactUrl.includes(compactName);
 }
 
+function structuredAuthorEvidenceContainsName(evidenceText: string, authorName: string): boolean {
+  for (const line of evidenceText.split(/\r?\n/)) {
+    const match = /^(meta_author|jsonld_author|byline):\s*(.+)$/i.exec(line.trim());
+    if (!match?.[2]?.trim()) continue;
+    for (const part of match[2].split(/\s+\|\s+/)) {
+      if (normalizedTextContainsCompleteName(part, authorName)) return true;
+    }
+  }
+  return false;
+}
+
 export function hasExplicitAuthorAttribution(
   article: Pick<FirecrawlAuthorArticle, "title" | "url" | "summary" | "author_name" | "page_evidence">,
   authorName: string
@@ -3355,6 +3377,7 @@ export function hasExplicitAuthorAttribution(
   // Bare search snippets such as "Capitalism: A Global History, by Sven Beckert"
   // often describe the reviewed book rather than the page byline, so they are not enough.
   if (
+    structuredAuthorEvidenceContainsName(evidenceText, cleanAuthor) ||
     normalizedEvidence.includes(`meta author ${normalizedName}`) ||
     normalizedEvidence.includes(`meta author: ${normalizedName}`) ||
     normalizedEvidence.includes(`jsonld author ${normalizedName}`) ||
@@ -3808,7 +3831,7 @@ function extractAttributionEvidenceFromHtml(html: string, authorName: string, pa
     if (!metaDescription && (key === "description" || key === "og:description" || key === "twitter:description")) {
       metaDescription = content.slice(0, 420);
     }
-    if (metaAuthors.length > 0 && metaDescription) break;
+    if (metaAuthors.length >= 4 && metaDescription) break;
   }
 
   const jsonLdAuthors = extractJsonLdAuthorNames(limited, pageUrl);
@@ -4489,6 +4512,7 @@ export async function enrichAuthorViaFirecrawl(
   let attributionIncomplete = false;
   let targetedBibliographySearchCompleted = true;
   let targetedBibliographyQueriesCompleted = true;
+  let archiveContinuationAttempted = false;
 
   const cleanDomain = input.domain.trim().toLowerCase().replace(/^www\./, "");
   const cleanAuthor = input.authorName.trim();
@@ -5089,6 +5113,7 @@ export async function enrichAuthorViaFirecrawl(
     (input.forceCrossWebSearch === true ||
       existingCount + countTextualFirecrawlWorks(articles) < TARGET_INITIAL_ARTICLES)
   ) {
+    archiveContinuationAttempted = true;
     if (nextArchiveMap.size === 0) {
       endpointsUsed.add("map");
       const mapRes = await firecrawlMap(env, mapRoot, {
@@ -5185,6 +5210,7 @@ export async function enrichAuthorViaFirecrawl(
     attributionIncomplete,
     targetedBibliographySearchCompleted,
     targetedBibliographyQueriesCompleted,
+    archiveContinuationAttempted,
     targetedEditorialArchiveFailures: Array.from(targetedEditorialArchiveFailureUrls).slice(0, 10),
     archiveHtmlByUrl: Object.keys(archiveHtmlByUrl).length > 0 ? archiveHtmlByUrl : undefined,
     monitorPayload,

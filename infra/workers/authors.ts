@@ -4879,7 +4879,8 @@ async function enrichXAuthor(
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
-      deepSearchAttempted = fc.endpointsUsed.includes("search");
+      deepSearchAttempted =
+        fc.endpointsUsed.includes("search") && fc.archiveContinuationAttempted === true;
       deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
@@ -5494,7 +5495,8 @@ async function enrichMultiAuthorWriter(
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
-      deepSearchAttempted = fc.endpointsUsed.includes("search");
+      deepSearchAttempted =
+        fc.endpointsUsed.includes("search") && fc.archiveContinuationAttempted === true;
       deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
@@ -6050,7 +6052,8 @@ async function enrichPersonalSiteAuthor(
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
-      deepSearchAttempted = fc.endpointsUsed.includes("search");
+      deepSearchAttempted =
+        fc.endpointsUsed.includes("search") && fc.archiveContinuationAttempted === true;
       deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
