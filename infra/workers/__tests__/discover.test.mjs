@@ -26,6 +26,7 @@ import {
   parseImageDimensionsFromBytes,
   parseRssOrAtomFeed,
   parseXWorkMindRankingsHtml,
+  mergeDiscoverSourceDirectories,
   rankRelatedArticles,
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
@@ -362,6 +363,63 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       capped.map((i) => i.id),
       ["1", "2", "4", "5"]
     );
+  });
+
+  it("merges PostgreSQL source-directory rows over the embedded fallback catalog", () => {
+    const fallback = [{
+      slug: "fallback-newsletter",
+      name: "Fallback Newsletter",
+      domain: "newsletter.example.com",
+      feedUrl: "https://newsletter.example.com/feed",
+      topics: ["fallback"],
+      kind: "publisher",
+      qualityWeight: 0.97,
+      typicalReadMinutes: 25,
+      adapter: "rss",
+      sourceCategory: "independent_blog",
+    }];
+    const merged = mergeDiscoverSourceDirectories(fallback, [
+      {
+        slug: "postgres-newsletter",
+        name: "PostgreSQL Newsletter",
+        domain: "newsletter.example.com",
+        feed_url: "https://newsletter.example.com/feed",
+        adapter: "rss",
+        source_category: "substack",
+        topics: ["technology"],
+        default_author: "Example Writer",
+        kind: "newsletter",
+        daily_candidate_budget: 12,
+        is_active: true,
+        is_withdrawn: false,
+      },
+      {
+        slug: "backend-only-author",
+        name: "Backend Only Author",
+        domain: "author.example.com",
+        feed_url: "https://author.example.com/feed",
+        adapter: "rss",
+        source_category: "independent_blog",
+        topics: ["essays"],
+        default_author: "Backend Author",
+        kind: "author",
+        is_active: false,
+        is_withdrawn: true,
+      },
+    ]);
+
+    assert.equal(merged.length, 2);
+    const overlapping = merged.find((source) => source.feedUrl === "https://newsletter.example.com/feed");
+    assert.equal(overlapping.slug, "fallback-newsletter", "feed identity must remain stable for conditional source state");
+    assert.equal(overlapping.name, "PostgreSQL Newsletter");
+    assert.equal(overlapping.defaultAuthor, "Example Writer");
+    assert.equal(overlapping.kind, "newsletter");
+    assert.equal(overlapping.sourceCategory, "substack");
+    assert.deepEqual(overlapping.topics, ["technology"]);
+    assert.equal(overlapping.qualityWeight, 0.97, "fallback supplies metadata PostgreSQL does not model yet");
+    const backendOnly = merged.find((source) => source.feedUrl === "https://author.example.com/feed");
+    assert.equal(backendOnly.slug, "backend-only-author");
+    assert.equal(backendOnly.isActive, false);
   });
 
   it("refreshDiscoverCatalog hydrates from mocked RSS/Atom feeds and persists snapshot into R2", async () => {

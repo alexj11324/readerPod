@@ -10,7 +10,7 @@ from ninja.testing import TestClient
 
 from apps.accounts.auth import ClerkBearerAuth
 from apps.discovery.catalog_sync_api import router as catalog_sync_router
-from apps.discovery.models import CatalogItem, DiscoverySource
+from apps.discovery.models import AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.service import _active_discover_base_qs
 from apps.library.api import ArticleSummarySchema
 
@@ -135,6 +135,69 @@ def test_catalog_sync_preserves_source_lifecycle_and_exposes_it_to_edge(catalog_
     rows = states.json()["sources"]
     row = next(row for row in rows if row["feed_url"] == source.feed_url)
     assert row == {"feed_url": source.feed_url, "is_active": False, "is_withdrawn": True}
+
+
+def test_catalog_source_directory_projects_postgres_sources_with_author_metadata(catalog_sync_client):
+    source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.SUBSTACK,
+        name="Example Newsletter",
+        feed_url="https://newsletter.example.com/feed",
+        site_domain="newsletter.example.com",
+        default_topics=["technology"],
+        daily_candidate_budget=12,
+        is_active=False,
+        is_withdrawn=True,
+    )
+    AuthorProfile.objects.create(
+        display_name="Example Writer",
+        normalized_name="example writer",
+        primary_domain="newsletter.example.com",
+    )
+
+    response = catalog_sync_client.get(
+        "/discover/catalog/source-directory",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+
+    assert response.status_code == 200
+    row = next(row for row in response.json()["sources"] if row["feed_url"] == source.feed_url)
+    assert row["domain"] == "newsletter.example.com"
+    assert row["default_author"] == "Example Writer"
+    assert row["kind"] == "newsletter"
+    assert row["source_category"] == "substack"
+    assert row["topics"] == ["technology"]
+    assert row["daily_candidate_budget"] == 12
+    assert row["is_active"] is False
+    assert row["is_withdrawn"] is True
+
+
+def test_catalog_sync_does_not_overwrite_operator_curated_source_metadata(catalog_sync_client):
+    source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Operator Curated Name",
+        feed_url="https://feeds.bbci.co.uk/news/rss.xml",
+        site_domain="bbc.com",
+        default_topics=["operator"],
+        discovery_method="curated_directory",
+        daily_candidate_budget=7,
+    )
+
+    response = catalog_sync_client.post(
+        "/discover/catalog/upsert-batch",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+        json=_payload("https://www.bbc.com/news/articles/sync-test"),
+    )
+
+    assert response.status_code == 200
+    source.refresh_from_db()
+    assert source.name == "Operator Curated Name"
+    assert source.source_category == DiscoverySource.SourceCategory.INDEPENDENT_BLOG
+    assert source.default_topics == ["operator"]
+    assert source.daily_candidate_budget == 7
+    assert source.discovery_method == "curated_directory"
+    assert source.feed_verified_at is not None
 
 
 def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog_sync_client):

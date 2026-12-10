@@ -44,6 +44,8 @@ import {
   isDiscoverCatalogPgSyncConfigured,
   prepareDiscoverCatalogPgSyncOutbox,
   fetchDiscoverCatalogSourceStates,
+  fetchDiscoverCatalogSourceDirectory,
+  type DiscoverCatalogSourceDirectoryEntry,
 } from "./discover-catalog-sync";
 import {
   DISCOVER_CONTRACT,
@@ -473,7 +475,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     slug: "psyche",
     name: "Psyche",
     domain: "psyche.co",
-    feedUrl: "https://psyche.co/feed",
+    feedUrl: "https://psyche.co/feed.rss",
     topics: ["psychology", "philosophy", "culture"],
     kind: "publisher",
     qualityWeight: 0.92,
@@ -483,7 +485,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     slug: "quanta-magazine",
     name: "Quanta Magazine",
     domain: "quantamagazine.org",
-    feedUrl: "https://api.quantamagazine.org/feed/",
+    feedUrl: "https://www.quantamagazine.org/feed/",
     topics: ["science", "ai", "math"],
     kind: "publisher",
     qualityWeight: 0.99,
@@ -681,7 +683,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     slug: "paul-graham",
     name: "Paul Graham",
     domain: "paulgraham.com",
-    feedUrl: "https://feeds.feedburner.com/PaulGrahamEssays",
+    feedUrl: "http://www.aaronsw.com/2002/feeds/pgessays.rss",
     topics: ["startups", "tech", "philosophy"],
     defaultAuthor: "Paul Graham",
     kind: "author",
@@ -2322,7 +2324,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     slug: "irrational-exuberance",
     name: "Irrational Exuberance (Will Larson)",
     domain: "lethain.com",
-    feedUrl: "https://lethain.com/feeds/all/",
+    feedUrl: "https://lethain.com/feeds/",
     topics: ["engineering", "tech", "craft"],
     defaultAuthor: "Will Larson",
     kind: "author",
@@ -3860,6 +3862,66 @@ async function fetchSingleFeed(
   }
 }
 
+function normalizeDiscoverDirectoryFeedKey(feedUrl: string): string {
+  return feedUrl.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function discoverDirectoryAdapter(raw: string | undefined): DiscoverSourceAdapter {
+  return raw === "hn_api" || raw === "hn_algolia" || raw === "apple_podcasts_episodes" || raw === "xworkmind_ranking" ? raw : "rss";
+}
+
+function discoverDirectoryCategory(raw: string | undefined): DiscoverSourceDef["sourceCategory"] {
+  return raw === "x_articles" ||
+    raw === "substack" ||
+    raw === "medium" ||
+    raw === "cross_media_curated" ||
+    raw === "traditional_media" ||
+    raw === "independent_blog" ||
+    raw === "tech_community" ||
+    raw === "podcast_episodes"
+    ? raw
+    : undefined;
+}
+
+/**
+ * PostgreSQL is the runtime source-directory authority: its rows add/retire operator-controlled
+ * sources and carry lifecycle state. The embedded list remains only a cold-start/offline fallback
+ * and supplies transport metadata PostgreSQL does not model yet (quality weight/read minutes).
+ */
+export function mergeDiscoverSourceDirectories(
+  fallbackSources: readonly DiscoverSourceDef[],
+  postgresSources: readonly DiscoverCatalogSourceDirectoryEntry[]
+): DiscoverSourceDef[] {
+  const merged = new Map<string, DiscoverSourceDef>();
+  for (const source of fallbackSources) {
+    merged.set(normalizeDiscoverDirectoryFeedKey(source.feedUrl), source);
+  }
+  for (const row of postgresSources) {
+    const key = normalizeDiscoverDirectoryFeedKey(row.feed_url);
+    const fallback = merged.get(key);
+    merged.set(key, {
+      slug: fallback?.slug || row.slug,
+      name: row.name || fallback?.name || row.slug,
+      domain: (row.domain || fallback?.domain || "").trim().toLowerCase(),
+      feedUrl: row.feed_url,
+      topics: Array.isArray(row.topics) && row.topics.length > 0 ? row.topics : fallback?.topics || [],
+      defaultAuthor: row.default_author || fallback?.defaultAuthor,
+      kind: row.kind || fallback?.kind || "publisher",
+      qualityWeight: fallback?.qualityWeight ?? row.quality_weight ?? 0.85,
+      typicalReadMinutes: fallback?.typicalReadMinutes ?? row.typical_read_minutes ?? 10,
+      adapter: discoverDirectoryAdapter(row.adapter || fallback?.adapter),
+      sourceCategory: discoverDirectoryCategory(row.source_category) || fallback?.sourceCategory,
+      isActive: row.is_active !== false && row.is_withdrawn !== true,
+      isLinkAggregator: fallback?.isLinkAggregator,
+      dailyCandidateBudget: row.daily_candidate_budget || fallback?.dailyCandidateBudget,
+      validationProvenance: fallback?.validationProvenance,
+      termsUrl: fallback?.termsUrl,
+      blockerNote: fallback?.blockerNote,
+    });
+  }
+  return Array.from(merged.values()).filter((source) => source.feedUrl && source.domain);
+}
+
 export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
@@ -3896,10 +3958,17 @@ export async function refreshDiscoverCatalog(
       }
     }
 
-    const lifecycleStates = await fetchDiscoverCatalogSourceStates(env);
+    const shouldReadPostgresDirectory = sources === CURATED_DISCOVER_SOURCES;
+    const [lifecycleStates, postgresDirectory] = await Promise.all([
+      fetchDiscoverCatalogSourceStates(env),
+      shouldReadPostgresDirectory ? fetchDiscoverCatalogSourceDirectory(env) : Promise.resolve([]),
+    ]);
+    const directorySources = shouldReadPostgresDirectory
+      ? mergeDiscoverSourceDirectories(sources, postgresDirectory)
+      : sources;
     const activeSources: DiscoverSourceDef[] = [];
     const skippedInactiveSources: string[] = [];
-    for (const src of sources) {
+    for (const src of directorySources) {
       const lifecycle = lifecycleStates.get(src.feedUrl.trim().replace(/\/+$/, "").toLowerCase());
       const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
       if (src.isActive !== false && !lifecycleInactive) {
