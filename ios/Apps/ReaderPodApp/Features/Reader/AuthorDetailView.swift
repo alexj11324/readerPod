@@ -8,16 +8,6 @@ import UIKit
 // MARK: - Author Detail View (Figma `03C_author_detail`)
 
 public struct AuthorDetailView: View {
-    private struct AuthorEssayRowModel: Identifiable, Equatable {
-        let essay: DiscoverCardItem
-        let rowDomain: String
-        let rowSource: String
-        let artworkURL: URL?
-        let metadataLine: String
-        let canonicalURLKey: String
-        var id: String { essay.id }
-    }
-
     private enum AuthorAlert: String, Identifiable {
         case notificationsDisabled = "Notifications Disabled"
         case mailUnavailable = "Mail Unavailable"
