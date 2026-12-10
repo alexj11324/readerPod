@@ -22,12 +22,16 @@ interface WikidataLanguageValue {
   value?: unknown;
 }
 
-interface WikidataClaim {
-  mainsnak?: {
-    datavalue?: {
-      value?: unknown;
-    };
+interface WikidataSnak {
+  datavalue?: {
+    value?: unknown;
   };
+}
+
+interface WikidataClaim {
+  rank?: unknown;
+  mainsnak?: WikidataSnak;
+  qualifiers?: Record<string, WikidataSnak[] | undefined>;
 }
 
 interface WikidataEntity {
@@ -54,15 +58,28 @@ function normalizeIdentityName(value: string): string {
     .trim();
 }
 
-function stringClaimValues(entity: WikidataEntity, property: string): string[] {
+function activeClaims(entity: WikidataEntity, property: string): WikidataClaim[] {
   const claims = entity?.claims?.[property];
   if (!Array.isArray(claims)) return [];
-  const values: string[] = [];
-  for (const claim of claims) {
-    const value = claim?.mainsnak?.datavalue?.value;
-    if (typeof value === "string" && value.trim()) values.push(value.trim());
-  }
-  return Array.from(new Set(values));
+  return claims.filter((claim) => claim?.rank !== "deprecated");
+}
+
+function stringSnakValues(snaks: WikidataSnak[] | undefined): string[] {
+  if (!Array.isArray(snaks)) return [];
+  return snaks
+    .map((snak) => snak?.datavalue?.value)
+    .filter((value): value is string => typeof value === "string" && Boolean(value.trim()))
+    .map((value) => value.trim());
+}
+
+function stringClaimValues(entity: WikidataEntity, property: string): string[] {
+  return Array.from(new Set(
+    activeClaims(entity, property).flatMap((claim) => stringSnakValues(claim.mainsnak ? [claim.mainsnak] : []))
+  ));
+}
+
+function stringQualifierValues(claim: WikidataClaim, property: string): string[] {
+  return stringSnakValues(claim.qualifiers?.[property]);
 }
 
 function isHumanEntity(entity: WikidataEntity): boolean {
@@ -179,8 +196,10 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
   const substackHandles = stringClaimValues(entity, "P13568")
     .map((username) => username.replace(/^@+/, ""))
     .filter((username) => /^[A-Za-z0-9_.-]{1,80}$/i.test(username));
-  const substackUserIds = stringClaimValues(entity, "P12007")
-    .filter((userId) => /^\d{1,20}$/.test(userId));
+  const substackUserIds = Array.from(new Set([
+    ...stringClaimValues(entity, "P12007"),
+    ...activeClaims(entity, "P13568").flatMap((claim) => stringQualifierValues(claim, "P12007")),
+  ])).filter((userId) => /^\d{1,20}$/.test(userId));
   const wikidataUrl = `https://www.wikidata.org/wiki/${qid}`;
   const sameAs = Array.from(new Set([
     wikidataUrl,

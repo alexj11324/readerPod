@@ -3114,6 +3114,26 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "same_as_overlap");
   });
 
+  it("treats a longer canonical first name as a fuzzy variant when strong identity evidence overlaps", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Matt Yglesias",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://x.com/mattyglesias"],
+      },
+      {
+        displayName: "Matthew Yglesias",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://x.com/mattyglesias"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
   it("does not merge different writers who share only one accent-folded name token", async () => {
     const result = await disambiguateAuthorIdentityWithJev(
       {

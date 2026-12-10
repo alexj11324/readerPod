@@ -975,6 +975,24 @@ function tokenMultisetIsSubset(small: string[], large: string[]): boolean {
   return true;
 }
 
+
+function tokensDifferOnlyByPrefixVariant(tokensA: string[], tokensB: string[]): boolean {
+  if (tokensA.length !== tokensB.length || tokensA.length < 2) return false;
+  const remainingB = [...tokensB];
+  const unmatchedA: string[] = [];
+  for (const token of tokensA) {
+    const index = remainingB.indexOf(token);
+    if (index >= 0) {
+      remainingB.splice(index, 1);
+    } else {
+      unmatchedA.push(token);
+    }
+  }
+  if (unmatchedA.length !== 1 || remainingB.length !== 1) return false;
+  const [a, b] = [unmatchedA[0], remainingB[0]].sort((x, y) => x.length - y.length);
+  return a.length >= 3 && b.startsWith(a);
+}
+
 function registryNameCompatibility(a: string, b: string): RegistryNameCompatibility {
   const normA = normalizeAuthorKeyName(a);
   const normB = normalizeAuthorKeyName(b);
@@ -986,7 +1004,11 @@ function registryNameCompatibility(a: string, b: string): RegistryNameCompatibil
   const tokensB = registryNameTokens(b);
   if (!tokensA.length || !tokensB.length) return "equivalent";
   if (tokenMultisetKey(tokensA) === tokenMultisetKey(tokensB)) return "equivalent";
-  if (tokenMultisetIsSubset(tokensA, tokensB) || tokenMultisetIsSubset(tokensB, tokensA)) {
+  if (
+    tokenMultisetIsSubset(tokensA, tokensB) ||
+    tokenMultisetIsSubset(tokensB, tokensA) ||
+    tokensDifferOnlyByPrefixVariant(tokensA, tokensB)
+  ) {
     return "variant";
   }
   if (normA.includes(normB) || normB.includes(normA) || foldedA.includes(foldedB) || foldedB.includes(foldedA)) {

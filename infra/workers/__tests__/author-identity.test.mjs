@@ -137,3 +137,72 @@ test("matches exact aliases and exposes verified Medium and Substack identities"
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("omits deprecated platform claims but keeps non-deprecated identities", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.url);
+      if (url.searchParams.get("action") === "wbsearchentities") {
+        return Response.json({ search: [{ id: "Q1" }] });
+      }
+      return Response.json({
+        entities: {
+          Q1: {
+            ...wikidataEntity({ id: "Q1", label: "Jane Writer" }),
+            claims: {
+              P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } }, rank: "normal" }],
+              P3899: [
+                { mainsnak: { datavalue: { value: "old-medium" } }, rank: "deprecated" },
+                { mainsnak: { datavalue: { value: "current-medium" } }, rank: "normal" },
+              ],
+            },
+          },
+        },
+      });
+    };
+
+    const identity = await lookupWikidataAuthorIdentity("Jane Writer");
+    assert.deepEqual(identity.mediumUsernames, ["current-medium"]);
+    assert.equal(identity.sameAs.some((url) => url.includes("old-medium")), false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("extracts numeric Substack user IDs qualified on handle claims", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.url);
+      if (url.searchParams.get("action") === "wbsearchentities") {
+        return Response.json({ search: [{ id: "Q115090522" }] });
+      }
+      return Response.json({
+        entities: {
+          Q115090522: {
+            ...wikidataEntity({ id: "Q115090522", label: "Gergely Orosz" }),
+            claims: {
+              P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } }, rank: "normal" }],
+              P13568: [{
+                mainsnak: { datavalue: { value: "pragmaticengineer" } },
+                rank: "normal",
+                qualifiers: {
+                  P12007: [{ datavalue: { value: "30107029" } }],
+                },
+              }],
+            },
+          },
+        },
+      });
+    };
+
+    const identity = await lookupWikidataAuthorIdentity("Gergely Orosz");
+    assert.deepEqual(identity.substackHandles, ["pragmaticengineer"]);
+    assert.deepEqual(identity.substackUserIds, ["30107029"]);
+    assert.ok(identity.sameAs.includes("https://substack.com/profile/30107029"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
