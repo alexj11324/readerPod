@@ -1174,6 +1174,7 @@ def parse_feed_payload(
                         "content_kind": item_kind,
                         "audio_url": item_audio_url,
                         "acquisition_layer": acquisition_layer,
+                        "evidence_url": feed_url,
                     }
                 )
             multi_author_feed = len(distinct_authors) >= 2 and not is_author_scoped_feed
@@ -1262,6 +1263,7 @@ def parse_feed_payload(
                 "content_kind": entry_kind,
                 "audio_url": entry_audio_url,
                 "acquisition_layer": acquisition_layer,
+                "evidence_url": feed_url,
             }
         )
 
