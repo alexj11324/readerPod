@@ -182,6 +182,19 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.ok(Math.min(...allocations.values()) >= 1);
     assert.ok(allocations.get("source-0") >= allocations.get("source-20"));
 
+    const withXWorkMind = [
+      ...sources,
+      {
+        ...sources[0],
+        slug: "xworkmind-overseas",
+        adapter: "xworkmind_ranking",
+        dailyCandidateBudget: 100,
+      },
+    ];
+    const xAllocations = allocateDiscoverSourceCandidateBudgets(withXWorkMind);
+    assert.equal(xAllocations.get("xworkmind-overseas"), 100);
+    assert.equal(Array.from(xAllocations.values()).reduce((sum, value) => sum + value, 0), 700);
+
     const smallSources = sources.slice(0, 10);
     const smallTotal = Array.from(allocateDiscoverSourceCandidateBudgets(smallSources).values()).reduce(
       (sum, value) => sum + value,

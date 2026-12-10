@@ -297,7 +297,16 @@ const FEED_FETCH_DOMAIN_CONCURRENCY = 8;
 const MAX_ITEMS_PER_SOURCE = 35;
 
 function resolveDiscoverSourceItemBudget(source: DiscoverSourceDef): number {
+  if (source.adapter === "xworkmind_ranking") {
+    return Math.max(1, Math.min(100, source.dailyCandidateBudget ?? 100));
+  }
   return Math.max(1, Math.min(MAX_ITEMS_PER_SOURCE, source.dailyCandidateBudget ?? MAX_ITEMS_PER_SOURCE));
+}
+
+function requiredDiscoverSourceFloor(source: DiscoverSourceDef): number {
+  // ADR-0011 treats the free XWorkMind overseas ranking as a 100-item supply contract rather
+  // than an ordinary feed ceiling, so global fairness may only redistribute the remaining 600.
+  return source.adapter === "xworkmind_ranking" ? resolveDiscoverSourceItemBudget(source) : 1;
 }
 
 /**
@@ -312,6 +321,7 @@ export function allocateDiscoverSourceCandidateBudgets(
   const requested = sources.map((source) => ({
     slug: source.slug,
     requested: resolveDiscoverSourceItemBudget(source),
+    floor: requiredDiscoverSourceFloor(source),
   }));
   const requestedTotal = requested.reduce((sum, entry) => sum + entry.requested, 0);
   const allocations = new Map<string, number>();
@@ -320,13 +330,24 @@ export function allocateDiscoverSourceCandidateBudgets(
     return allocations;
   }
 
+  const floorTotal = requested.reduce((sum, entry) => sum + entry.floor, 0);
+  if (floorTotal >= totalBudget) {
+    for (const entry of requested) {
+      allocations.set(entry.slug, Math.max(1, Math.floor((entry.floor * totalBudget) / floorTotal)));
+    }
+    return allocations;
+  }
+
+  const flexibleTotal = requested.reduce((sum, entry) => sum + Math.max(0, entry.requested - entry.floor), 0);
+  const flexibleBudget = totalBudget - floorTotal;
   const remainders: Array<{ slug: string; remainder: number; index: number }> = [];
-  let assigned = 0;
+  let assigned = floorTotal;
   requested.forEach((entry, index) => {
-    const exact = (entry.requested * totalBudget) / requestedTotal;
-    const allocated = Math.max(1, Math.floor(exact));
+    const flexibleRequested = Math.max(0, entry.requested - entry.floor);
+    const exact = flexibleTotal > 0 ? (flexibleRequested * flexibleBudget) / flexibleTotal : 0;
+    const allocated = entry.floor + Math.floor(exact);
     allocations.set(entry.slug, allocated);
-    assigned += allocated;
+    assigned += Math.floor(exact);
     remainders.push({ slug: entry.slug, remainder: exact - Math.floor(exact), index });
   });
 
@@ -929,6 +950,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     adapter: "xworkmind_ranking",
     sourceCategory: "x_articles",
     isActive: true,
+    dailyCandidateBudget: 100,
   },
 
   // Additional broad Supply Matrix entries selected and adapted from the FeedsBar Signal 500 OPML
