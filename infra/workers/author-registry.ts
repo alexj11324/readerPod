@@ -103,6 +103,8 @@ export interface RegistryAuthorArticle {
   x_article_verified?: boolean;
   /** Precision-strategy version at which this work's attribution was positively verified. */
   author_attribution_precision_version?: number;
+  /** Precision-strategy version whose evidence pass last failed to fetch this work's page. */
+  author_attribution_evidence_attempted_version?: number;
 }
 
 export interface AuthorRegistryRecord {
@@ -504,6 +506,9 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     ...(typeof article.author_attribution_precision_version === "number"
       ? { author_attribution_precision_version: article.author_attribution_precision_version }
       : {}),
+    ...(typeof article.author_attribution_evidence_attempted_version === "number"
+      ? { author_attribution_evidence_attempted_version: article.author_attribution_evidence_attempted_version }
+      : {}),
   };
 }
 
@@ -766,6 +771,11 @@ export async function deduplicateAndMergeArticles(
         x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
         author_attribution_precision_version:
           Math.max(prev.author_attribution_precision_version ?? 0, norm.author_attribution_precision_version ?? 0) || undefined,
+        author_attribution_evidence_attempted_version:
+          Math.max(
+            prev.author_attribution_evidence_attempted_version ?? 0,
+            norm.author_attribution_evidence_attempted_version ?? 0
+          ) || undefined,
       };
       continue;
     }

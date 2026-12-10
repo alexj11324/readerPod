@@ -142,6 +142,7 @@ export interface ResolvedAuthorArticle {
   audio_url?: string | null;
   x_article_verified?: boolean;
   author_attribution_precision_version?: number;
+  author_attribution_evidence_attempted_version?: number;
 }
 
 export interface AuthorResolvePayload {
@@ -3834,6 +3835,10 @@ function createArticleAppender(
     if (incomingAttributionVersion > (existing.author_attribution_precision_version ?? 0)) {
       existing.author_attribution_precision_version = incomingAttributionVersion;
     }
+    const incomingEvidenceAttemptVersion = incoming.author_attribution_evidence_attempted_version ?? 0;
+    if (incomingEvidenceAttemptVersion > (existing.author_attribution_evidence_attempted_version ?? 0)) {
+      existing.author_attribution_evidence_attempted_version = incomingEvidenceAttemptVersion;
+    }
   };
 
   const append = (article: ResolvedAuthorArticle) => {
@@ -3940,6 +3945,16 @@ async function verifyLegacyRegistryAttribution(
     }
   }
 
+  // Rows whose publisher evidence failed in a prior pass are preserved, but they must not
+  // repeatedly consume the bounded evidence prefix before never-attempted rows. Keep their
+  // relative order while putting fresh rows first; once all fresh rows have had a chance,
+  // failed rows are retried naturally in case the publisher block was transient.
+  uncertain.sort((a, b) => {
+    const aAttempted = (a.author_attribution_evidence_attempted_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION ? 1 : 0;
+    const bAttempted = (b.author_attribution_evidence_attempted_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION ? 1 : 0;
+    return aAttempted - bAttempted;
+  });
+
   if (uncertain.length === 0) {
     return { articles, completed: true, uncertainCount: 0, acceptedCount: 0, unevaluatedCount: 0 };
   }
@@ -3968,6 +3983,11 @@ async function verifyLegacyRegistryAttribution(
       .map((article) => canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, ""))
       .filter(Boolean)
   );
+  const unevaluatedCandidatesByKey = new Map<string, FirecrawlAuthorArticle>();
+  for (const article of verification.unevaluated) {
+    const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
+    if (key) unevaluatedCandidatesByKey.set(key, article);
+  }
   const healed = articles
     .filter((article) => {
       const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
@@ -3975,11 +3995,20 @@ async function verifyLegacyRegistryAttribution(
     })
     .map((article) => {
       const key = canonicalizeArticleUrlForDedup(article.url) || article.url.toLowerCase().replace(/\/+$/, "");
-      if (!explicitKeys.has(key) && !acceptedKeys.has(key)) return article;
-      return {
-        ...article,
-        author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
-      };
+      if (explicitKeys.has(key) || acceptedKeys.has(key)) {
+        return {
+          ...article,
+          author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        };
+      }
+      const unevaluatedCandidate = unevaluatedCandidatesByKey.get(key);
+      if (unevaluatedCandidate?.page_evidence_fetch_failed === true) {
+        return {
+          ...article,
+          author_attribution_evidence_attempted_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        };
+      }
+      return article;
     });
   return {
     articles: healed,

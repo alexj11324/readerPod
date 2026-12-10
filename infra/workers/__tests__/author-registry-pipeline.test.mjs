@@ -2031,6 +2031,131 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     }
   });
 
+  it("rotates previously failed evidence rows behind never-attempted legacy rows", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = new Date().toISOString();
+    const authorId = "sven-unavailable-evidence-rotation-test";
+    const legacyArticles = Array.from({ length: 35 }, (_, index) => {
+      const n = index + 1;
+      return {
+        title: `Capitalism archive item ${n}`,
+        url: `https://archive.example/sven/unknown-${n}`,
+        published_at: nowIso,
+        source_domain: "archive.example",
+        content_kind: "article",
+      };
+    });
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 0,
+        author_id: authorId,
+        domain: "aeon.example",
+        display_name: "Sven Beckert",
+        normalized_name: "sven beckert",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.aeon.example/sven.jpg",
+        avatar_r2_key: `authors/avatars/${"e".repeat(64)}.jpg`,
+        avatar_source: "rsshub_feed",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://aeon.example/users/sven-beckert",
+        rsshub_route: null,
+        bio: "Harvard historian and author of Empire of Cotton.",
+        same_as: [],
+        articles: legacyArticles,
+        article_count: legacyArticles.length,
+        bibliography_exhausted: true,
+        bibliography_discovery_version: 2,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let jevCallCount = 0;
+    const secondPassFirstBatchUrls = [];
+    const enqueuePass = (pass) => ({
+      id: `msg-unavailable-evidence-rotation-${pass}`,
+      timestamp: new Date(),
+      attempts: 1,
+      body: {
+        kind: "author_enrich",
+        authorId,
+        domain: "aeon.example",
+        authorName: "Sven Beckert",
+        trigger: "incomplete_revalidate",
+        forceRefresh: true,
+        idempotencyKey: `test-unavailable-evidence-rotation-${pass}`,
+        enqueuedAt: nowIso,
+      },
+      ack() {},
+      retry() {
+        assert.fail("unavailable evidence should fail closed without queue retry");
+      },
+    });
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.includes("itunes.apple.com/search")) {
+          return Response.json({ resultCount: 0, results: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const env = {
+        CONTENT_BUCKET: bucket,
+        AI: {
+          async run(model, inputs) {
+            jevCallCount += 1;
+            if (jevCallCount === 4) {
+              for (const questionKey of Object.keys(inputs.questions || {})) {
+                const candidateKey = questionKey.replace("_authored_or_featured", "");
+                secondPassFirstBatchUrls.push(inputs.state.candidates[candidateKey]?.url);
+              }
+            }
+            const answers = {};
+            for (const questionKey of Object.keys(inputs.questions || {})) {
+              answers[questionKey] = { type: "noul", noul: 0.05 };
+            }
+            return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+          },
+        },
+      };
+
+      const first = await handleAuthorEnrichQueue([enqueuePass(1)], env, createWaitUntilCtx());
+      assert.equal(first.succeeded, 1);
+      assert.equal(jevCallCount, 3, "the first pass still evaluates only the bounded first thirty rows");
+      const firstLookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      const firstRows = firstLookup.record?.articles || [];
+      assert.equal(
+        firstRows.find((article) => article.url.endsWith("/unknown-1"))?.author_attribution_evidence_attempted_version,
+        2,
+        "first-prefix rows whose evidence is unavailable must record their attempt"
+      );
+      assert.equal(
+        firstRows.find((article) => article.url.endsWith("/unknown-31"))?.author_attribution_evidence_attempted_version,
+        undefined,
+        "overflow rows must remain fresh rather than being marked attempted before their first evidence fetch"
+      );
+
+      const second = await handleAuthorEnrichQueue([enqueuePass(2)], env, createWaitUntilCtx());
+      assert.equal(second.succeeded, 1);
+      assert.deepEqual(
+        secondPassFirstBatchUrls.slice(0, 5),
+        [31, 32, 33, 34, 35].map((n) => `https://archive.example/sven/unknown-${n}`),
+        "never-attempted overflow rows must enter the next evidence prefix before retrying failed rows"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("archive-only pagination preserves a legacy discovery version instead of upgrading exhaustion to current-strategy terminal state", async () => {
     const bucket = createMemoryR2();
     const authorId = await computeDeterministicAuthorId({
