@@ -532,46 +532,50 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     and incoming_projection_version is not None
                     and incoming_projection_version < stored_projection_version
                 )
-                metadata_completion_is_newer = incoming_metadata_version is not None and (
-                    stored_metadata_version is None or incoming_metadata_version > stored_metadata_version
+                metadata_completion_is_newer = (
+                    incoming_metadata_version is not None
+                    and item_payload.metadata_enrichment_state in {"succeeded", "no_cover"}
+                    and (stored_metadata_version is None or incoming_metadata_version > stored_metadata_version)
                 )
                 metadata_projection_stale = stale_projection_replay and not metadata_completion_is_newer
                 # The Edge snapshot is normally the freshest Zone A metadata projection, but queue/outbox
                 # replay is at-least-once and can arrive after selective metadata enrichment or a newer
                 # same-day refresh. Batch projection ordering guards feed-owned fields, while an explicitly
                 # newer per-item metadata completion still wins because refresh capture can race enrichment.
-                if not stale_metadata_replay and not metadata_projection_stale:
-                    if item_payload.title.strip():
-                        catalog_item.title = item_payload.title.strip()[:500]
-                    if item_payload.summary.strip():
-                        catalog_item.summary = item_payload.summary[:320]
-                    # PostgreSQL is the long-term catalog: never erase an already recovered truthful cover or
-                    # metadata field merely because a later Edge serving snapshot has not completed enrichment yet.
-                    if item_payload.cover_image_url:
-                        catalog_item.cover_image_url = item_payload.cover_image_url
-                    if item_payload.author_name:
-                        source = source_by_slug.get(item_payload.source_slug)
-                        catalog_item.authors = _merge_author_entries(
-                            catalog_item.authors,
-                            [{"name": item_payload.author_name, "slug": author_slug(item_payload.author_name)}],
-                            placeholder_names=_publisher_placeholder_names(
-                                source,
-                                item_payload.source_name,
-                                catalog_item.source_name,
-                            ),
-                        )
-                    catalog_item.source = source_by_slug.get(item_payload.source_slug)
-                    catalog_item.source_name = item_payload.source_name[:255]
-                    catalog_item.source_domain = item_payload.source_domain[:255]
-                    catalog_item.detected_language = item_payload.detected_language or "en"
-                    catalog_item.topics = item_payload.topics
-                    catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
-                    if item_payload.published_at is not None:
-                        catalog_item.published_at = item_payload.published_at
-                    catalog_item.discovered_at = item_payload.discovered_at or now
-                    catalog_item.external_guid = item_payload.external_guid or ""
-                    catalog_item.duration_seconds = item_payload.duration_seconds
-                    catalog_item.audio_enclosure_url = item_payload.audio_enclosure_url or ""
+                if not stale_metadata_replay:
+                    if not stale_projection_replay or metadata_completion_is_newer:
+                        if item_payload.title.strip():
+                            catalog_item.title = item_payload.title.strip()[:500]
+                        if item_payload.summary.strip():
+                            catalog_item.summary = item_payload.summary[:320]
+                        # PostgreSQL is the long-term catalog: never erase an already recovered truthful cover or
+                        # metadata field merely because a later Edge serving snapshot has not completed enrichment yet.
+                        if item_payload.cover_image_url:
+                            catalog_item.cover_image_url = item_payload.cover_image_url
+                        if item_payload.author_name:
+                            source = source_by_slug.get(item_payload.source_slug)
+                            catalog_item.authors = _merge_author_entries(
+                                catalog_item.authors,
+                                [{"name": item_payload.author_name, "slug": author_slug(item_payload.author_name)}],
+                                placeholder_names=_publisher_placeholder_names(
+                                    source,
+                                    item_payload.source_name,
+                                    catalog_item.source_name,
+                                ),
+                            )
+                        catalog_item.detected_language = item_payload.detected_language or "en"
+                        if item_payload.published_at is not None:
+                            catalog_item.published_at = item_payload.published_at
+                    if not stale_projection_replay:
+                        catalog_item.source = source_by_slug.get(item_payload.source_slug)
+                        catalog_item.source_name = item_payload.source_name[:255]
+                        catalog_item.source_domain = item_payload.source_domain[:255]
+                        catalog_item.topics = item_payload.topics
+                        catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
+                        catalog_item.discovered_at = item_payload.discovered_at or now
+                        catalog_item.external_guid = item_payload.external_guid or ""
+                        catalog_item.duration_seconds = item_payload.duration_seconds
+                        catalog_item.audio_enclosure_url = item_payload.audio_enclosure_url or ""
                 if not preexisting_withdrawn:
                     catalog_item.rights_state = CatalogItem.RightsState.METADATA_ONLY
                     catalog_item.rights_basis = "edge_discover_metadata_only"
