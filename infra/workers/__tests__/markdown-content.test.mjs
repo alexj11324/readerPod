@@ -807,22 +807,35 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
     assert.ok(compactCtx.includes("[blk_v1_0001_legacy02] Inference accounts for **68%**"));
 
     const originalFetch = globalThis.fetch;
+    let capturedSystemPrompt = "";
     let capturedUserPrompt = "";
     globalThis.fetch = async (_input, init) => {
       const payload = JSON.parse(String(init?.body || "{}"));
-      capturedUserPrompt = payload?.contents?.[0]?.parts?.[0]?.text || "";
+      capturedSystemPrompt = payload?.messages?.find((message) => message.role === "system")?.content || "";
+      capturedUserPrompt = payload?.messages?.filter((message) => message.role === "user")?.at(-1)?.content || "";
       return Response.json({
-        candidates: [
+        id: "chatcmpl-test",
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model: "google-vertex-ai/google/gemini-3.8-flash",
+        choices: [
           {
-            content: {
-              parts: [
-                {
-                  text: "Inference drives 68% of datacenter power [[blk_v1_0001_oldalias]] [[blk_v1_9999_fake]].",
-                },
-              ],
+            index: 0,
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                answerMarkdown: "Inference drives 68% of datacenter power.",
+                citedBlockIds: ["blk_v1_0001_oldalias", "blk_v1_9999_fake"],
+                suggestedFollowUps: [
+                  "Which workloads dominate inference demand?",
+                  "How are datacenter operators reducing power draw?",
+                ],
+              }),
             },
+            finish_reason: "stop",
           },
         ],
+        usage: { prompt_tokens: 64, completion_tokens: 32, total_tokens: 96 },
       });
     };
 
@@ -841,9 +854,11 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       assert.equal(resp.status, 200);
       const data = await resp.json();
 
-      // Sent prompt uses compact locator-tagged Markdown format (not verbose JSON blocks)
+      // Untrusted article context uses compact locator-tagged Markdown in the user boundary,
+      // not system instructions or verbose JSON blocks.
       assert.ok(capturedUserPrompt.includes("[blk_v1_0001_legacy02]"));
       assert.equal(capturedUserPrompt.includes('"locator_id"'), false);
+      assert.equal(capturedSystemPrompt.includes("[blk_v1_0001_legacy02]"), false);
 
       // Alias resolved to canonical locator_id; fabricated locator stripped
       assert.equal(data.citations.length, 1);

@@ -7,20 +7,23 @@
 
 | ID | Category | Severity | Location(s) | Summary | Recommendation |
 |----|----------|----------|-------------|---------|----------------|
-| C1 | Coverage | Medium | `tasks.md` T028–T030 | Live structured-output verification, Q&A UI Message Stream migration, and translation/entity migrations remain intentionally open. | Keep Issue `#107` open after this phase; do not delete legacy Q&A/translation machinery or enable cross-provider dynamic fallback until those tasks close. |
-| T1 | Terminology | Low | `spec.md` legacy sections | Older requirements use legacy `Co-Reader` naming while new implementation uses canonical `Folio` naming. | Preserve existing API-path compatibility; use `Folio` for all new files/symbols/copy and clean terminology during the Phase 2 protocol migration. |
-| R1 | Runtime Risk | Medium | `tasks.md` T028, ADR-0107 | Google documents `response_format: json_schema` support for OpenAI-compatible Vertex, and Worker contract tests verify the exact request shape, but a live paid Gemini call through Cloudflare AI Gateway has not yet been executed from this environment. | Run T028 with production-safe credentials before enabling broader rollout/fallback; no production mutation is required for this PR. |
+| C1 | Coverage | Medium | `tasks.md` T030 | Translation-array and entity-resolution migrations remain intentionally open. | Keep Issue `#107` open after this phase; do not delete translation/entity extraction machinery until replacement paths are fully verified. |
+| R1 | Runtime Risk | Low | `verification-plan.md` | Cloudflare AI Gateway + Vertex structured Summary was verified in production after PR #111; the new Q&A schema still requires post-deploy live verification before declaring production rollout complete. | Run the Q&A live/staging verification in `verification-plan.md` after CI deployment; do not use local production deploys. |
+| T1 | Terminology | Low | `spec.md` legacy sections | Older requirements use legacy `Co-Reader` naming while new implementation uses canonical `Folio` naming. | Preserve existing API-path compatibility; use `Folio` for all new files/symbols/copy and clean legacy terminology in a later docs-only pass. |
+| D1 | External Retrieval | Medium | `spec.md` FR-013 / ADR-0107 | UI Message Stream and iOS support standard `source-url` parts, but no external retrieval provider is enabled because Exa/Firecrawl remain cost-governance-disabled pending verification. | Treat external retrieval as a later verified extension; do not imply live external source coverage in this phase. |
 
-No CRITICAL constitution violations, conflicting requirements, or zero-coverage baseline requirements were found for the Phase 0/1 scope.
+No CRITICAL constitution violations, conflicting requirements, or zero-coverage baseline requirements were found for the Phase 0/1/2 scope.
 
 ## Coverage Summary
 
 | Requirement Key | Has Task? | Task IDs | Notes |
 |-----------------|-----------|----------|-------|
-| FR-006 Cloudflare AI Gateway Abstraction | Yes | T024, T027 | Edge/TypeScript migrated paths use `@ai-sdk/openai-compatible`; Python/Django remains on the existing `openai` SDK boundary. |
-| FR-011 Structured Summary Output | Yes | T023, T025, T026, T027 | Implemented for Summary with Zod validation, server-authoritative prompts, clean bullets, cache isolation, and regression tests. |
-| FR-012 No Duplicate Retry Loops | Yes | T024, T027 | Gateway retry headers are authoritative; migrated AI SDK calls disable SDK retries and app-level Summary hedging. |
-| SC-006 Structured Summary Cleanliness & Compatibility | Yes | T025–T028 | Worker regression coverage is complete; live/device acceptance remains part of T028. |
+| FR-006 Cloudflare AI Gateway Abstraction | Yes | T024, T027, T029 | Edge/TypeScript migrated paths use `@ai-sdk/openai-compatible`; Python/Django remains on the existing `openai` SDK boundary. |
+| FR-011 Structured Summary Output | Yes | T023–T028 | Implemented and live-verified for Summary with Zod validation, server-authoritative prompts, clean bullets, cache isolation, regression tests, and production Gateway verification. |
+| FR-012 No Duplicate Retry Loops | Yes | T024, T027, T029 | Gateway retry headers are authoritative; migrated AI SDK calls disable SDK retries and app-level Summary/Q&A hedging. |
+| FR-013 Structured Folio Q&A UI Stream | Yes | T029 | Implemented for Q&A with structured output, explicit UI Message Stream negotiation, same-output legacy adapter, and pure Swift decoder. |
+| SC-006 Structured Summary Cleanliness & Compatibility | Yes | T025–T028 | Worker regression coverage and live production verification are complete. |
+| SC-007 Structured Q&A Protocol Integrity | Yes | T029 | Worker/Swift regression coverage is complete; live post-deploy verification remains required before final production acceptance. |
 
 ## Constitution Alignment
 

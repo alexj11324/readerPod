@@ -5,8 +5,6 @@ import worker, {
   callVertexGeminiDetailed,
   checkEdgeRateLimit,
   computeTranslationCacheKeys,
-  extractInlineLocatorCitations,
-  extractSuggestedFollowUps,
   handleCachedTtsSynthesize,
   handleLiveBlockTranslation,
   handleLiveBlockTranslationStream,
@@ -21,6 +19,10 @@ import worker, {
 import { handleClassifyArticle } from "../classify.ts";
 import { handleCachedSttTranscribe } from "../stt-proxy.ts";
 import { sha256Hex } from "../integrations.ts";
+import {
+  FolioChatResponseSchema,
+  visibleChatAnswerFromPartial,
+} from "../ai/schemas.ts";
 import { normalizeCacheText } from "../r2-cache.ts";
 import {
   STREAM_BATCH_SEPARATOR,
@@ -127,7 +129,7 @@ function makeOpenAICompatibleJsonResponse(payload) {
   });
 }
 
-function makeOpenAICompatibleSseResponse(contentPieces) {
+function makeOpenAICompatibleSseResponse(contentPieces, includeFinishReason = true) {
   const frames = contentPieces.map(
     (content) =>
       `data: ${JSON.stringify({
@@ -138,16 +140,18 @@ function makeOpenAICompatibleSseResponse(contentPieces) {
         choices: [{ index: 0, delta: { content }, finish_reason: null }],
       })}\n\n`
   );
-  frames.push(
-    `data: ${JSON.stringify({
-      id: "chatcmpl-test",
-      object: "chat.completion.chunk",
-      created: Math.floor(Date.now() / 1000),
-      model: "google-vertex-ai/google/gemini-3.8-flash",
-      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-      usage: { prompt_tokens: 128, completion_tokens: 64, total_tokens: 192 },
-    })}\n\n`
-  );
+  if (includeFinishReason) {
+    frames.push(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: "google-vertex-ai/google/gemini-3.8-flash",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 128, completion_tokens: 64, total_tokens: 192 },
+      })}\n\n`
+    );
+  }
   frames.push("data: [DONE]\n\n");
   return new Response(frames.join(""), {
     status: 200,
@@ -175,7 +179,12 @@ async function parseSseEvents(response) {
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trim());
     if (dataLines.length > 0) {
-      events.push(JSON.parse(dataLines.join("\n")));
+      const payload = dataLines.join("\n");
+      if (payload === "[DONE]") {
+        events.push({ type: "[DONE]" });
+        continue;
+      }
+      events.push(JSON.parse(payload));
     }
   }
   return events;
@@ -342,24 +351,24 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
-  it("handleLiveCoReaderAsk (Q&A mode) extracts inline [[locator_id]] citations, strips fabricated tags, parses <<<FOLLOW_UPS>>>, and returns grounding sources", async () => {
+  it("handleLiveCoReaderAsk (Q&A mode) uses AI SDK structured output, verifies cited block IDs, and returns structured follow-ups", async () => {
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = async () =>
-      makeVertexSuccessResponse(
-        "Inference accounts for 68% of datacenter power [[b1]] [[fake_id]], while Section 230 governs platform liability.\n\n" +
-          "<<<FOLLOW_UPS>>>\n" +
-          "- How are hyperscalers reducing inference energy per token?\n" +
-          "2. Does Section 230 protect AI-generated summaries in court?\n" +
-          "* What grid upgrades are planned for 2027 AI clusters?\n" +
-          "4. Extra fourth question that should be capped\n" +
-          "<<<END_FOLLOW_UPS>>>",
-        {
-          webSearchQueries: ["Section 230 AI platforms"],
-          groundingChunks: [
-            { web: { uri: "https://example.org/section-230", title: "Section 230 Overview" } },
-          ],
-        }
-      );
+    let seenUrl = "";
+    let seenBody = null;
+    globalThis.fetch = async (url, init) => {
+      seenUrl = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+      seenBody = JSON.parse(String(init?.body || "{}"));
+      return makeOpenAICompatibleJsonResponse({
+        answerMarkdown:
+          "Inference accounts for 68% of datacenter power, while Section 230 is external legal context rather than article evidence.",
+        citedBlockIds: ["b1", "fake_id"],
+        suggestedFollowUps: [
+          "How are hyperscalers reducing inference energy per token?",
+          "Does Section 230 protect AI-generated summaries in court?",
+          "What grid upgrades are planned for 2027 AI clusters?",
+        ],
+      });
+    };
 
     try {
       const req = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
@@ -368,6 +377,10 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         body: JSON.stringify({
           article_title: "AI Inference",
           question: "How much power goes to inference and what is Section 230?",
+          history: [
+            { role: "user", content: "What is inference?" },
+            { role: "assistant", content: "Inference is the model serving phase." },
+          ],
           blocks: [{ locator_id: "b1", plain_text: "Inference accounts for 68% of aggregate AI datacenter power." }],
         }),
       });
@@ -375,56 +388,112 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(resp.status, 200);
       const data = await resp.json();
       assert.equal(data.mode, "qa");
-      assert.equal(data.grounding_used, true);
-      assert.equal(data.grounding_sources.length, 1);
+      assert.equal(data.ai_sdk_structured, true);
+      assert.equal(data.grounding_used, false);
+      assert.deepEqual(data.grounding_sources, []);
       assert.equal(data.citations.length, 1);
       assert.equal(data.citations[0].locator_id, "b1");
-      assert.equal(data.answer_markdown.includes("[[b1]]"), false);
-      assert.equal(data.answer_markdown.includes("[[fake_id]]"), false);
+      assert.equal(data.answer_markdown.includes("[["), false);
       assert.equal(data.answer_markdown.includes("FOLLOW_UPS"), false);
-      assert.equal(data.answer_markdown.includes("<<<"), false);
       assert.deepEqual(data.suggested_follow_ups, [
         "How are hyperscalers reducing inference energy per token?",
         "Does Section 230 protect AI-generated summaries in court?",
         "What grid upgrades are planned for 2027 AI clusters?",
       ]);
+      assert.ok(seenUrl.includes("/compat/chat/completions"), seenUrl);
+      assert.equal(seenBody.response_format.type, "json_schema");
+      assert.equal(seenBody.response_format.json_schema.name, "folio_chat_response");
+      const nonSystemMessages = seenBody.messages.filter((message) => message.role !== "system");
+      assert.equal(nonSystemMessages.length, 3);
+      assert.equal(nonSystemMessages[0].role, "user");
+      assert.equal(nonSystemMessages[0].content, "What is inference?");
+      assert.equal(nonSystemMessages[1].role, "assistant");
+      assert.ok(String(nonSystemMessages[2].content).includes("Reader Question: How much power goes to inference and what is Section 230?"));
+      assert.ok(String(nonSystemMessages[2].content).includes("<article_blocks>"));
+      assert.equal(String(nonSystemMessages[2].content).includes("conversation_history"), false);
     } finally {
       globalThis.fetch = originalFetch;
     }
   });
 
-  it("extractSuggestedFollowUps parses bullets/numbers, caps at 3, handles unclosed blocks, and strips all markers", () => {
-    const withClosed =
-      "主回答内容。\n\n<<<FOLLOW_UPS>>>\n- 第一问：为什么芯片功耗占比上升？\n2. 第二问：液冷方案的成本回收期多久？\n2. 第二问：液冷方案的成本回收期多久？\n* 第三问：国产算力集群如何应对供电瓶颈？\n- 第四问：应当被截断\n<<<END_FOLLOW_UPS>>>";
-    const res1 = extractSuggestedFollowUps(withClosed);
-    assert.equal(res1.cleanedMarkdown, "主回答内容。");
-    assert.equal(res1.cleanedMarkdown.includes("FOLLOW_UPS"), false);
-    assert.deepEqual(res1.followUps, [
-      "第一问：为什么芯片功耗占比上升？",
-      "第二问：液冷方案的成本回收期多久？",
-      "第三问：国产算力集群如何应对供电瓶颈？",
-    ]);
 
-    const withUnclosed = "Answer body.\n\n<<<FOLLOW_UPS>>>\n1) First follow-up?\n- Second follow-up?";
-    const res2 = extractSuggestedFollowUps(withUnclosed);
-    assert.equal(res2.cleanedMarkdown, "Answer body.");
-    assert.equal(res2.cleanedMarkdown.includes("<<<"), false);
-    assert.deepEqual(res2.followUps, ["First follow-up?", "Second follow-up?"]);
+  it("Folio Q&A schema rejects bracketed numeric citations and partial streaming never leaks citation/control markers", () => {
+    const contaminated = FolioChatResponseSchema.safeParse({
+      answerMarkdown: "The article makes three points [1], then qualifies them [2].",
+      citedBlockIds: ["b1"],
+      suggestedFollowUps: ["What evidence supports the first point?", "How does the qualification change the conclusion?"],
+    });
+    assert.equal(contaminated.success, false);
+
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Clean prefix [1" }),
+      "Clean prefix "
+    );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Clean prefix [1], and more [2]" }),
+      "Clean prefix , and more "
+    );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Clean prefix <<<FOLLOW_UPS>>>" }),
+      "Clean prefix "
+    );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Clean prefix [[p1]] trailing" }),
+      "Clean prefix "
+    );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Internal blk_v1_0001_abc must stay hidden." }),
+      "Internal  must stay hidden."
+    );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Partial locator blk_v1_" }),
+      "Partial locator "
+    );
+
+    const hostilePartial = `[${"1".repeat(3900)}`;
+    assert.equal(visibleChatAnswerFromPartial({ answerMarkdown: hostilePartial }), "");
   });
 
-  it("handleLiveCoReaderAsk (Q&A JSON fallback mode) returns normalized suggested_follow_ups and strips stray markers", async () => {
+  it("Folio Q&A schema allows numeric indexing inside Markdown code spans", () => {
+    const inlineCode = FolioChatResponseSchema.safeParse({
+      answerMarkdown: "Use `items[0]` to read the first element.",
+      citedBlockIds: ["b1"],
+      suggestedFollowUps: ["How does indexing work?", "What happens when the array is empty?"],
+    });
+    assert.equal(inlineCode.success, true);
+
+    const fencedCode = FolioChatResponseSchema.safeParse({
+      answerMarkdown: "Example:\n```swift\nlet first = items[0]\n```\nUse it carefully.",
+      citedBlockIds: ["b1"],
+      suggestedFollowUps: ["How does indexing work?", "What happens when the array is empty?"],
+    });
+    assert.equal(fencedCode.success, true);
+
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Use `items[0]` to read the first element." }),
+      "Use `items[0]` to read the first element."
+    );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Use `items[0] before the code span closes" }),
+      "Use "
+    );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Use `items[0]` before citation [1]." }),
+      "Use `items[0]` before citation ."
+    );
+  });
+
+  it("handleLiveCoReaderAsk (Q&A nonstream mode) returns normalized structured follow-ups without marker parsing", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async () =>
-      makeVertexSuccessResponse(
-        JSON.stringify({
-          answer_markdown: "Direct JSON answer.\n<<<END_FOLLOW_UPS>>>",
-          citations: [{ locator_id: "b1", quoted_text: "Inference accounts for 68%" }],
-          suggested_follow_ups: [
-            "- How does quantization cut inference power?",
-            "2. Which regions face the tightest grid bottlenecks?",
-          ],
-        })
-      );
+      makeOpenAICompatibleJsonResponse({
+        answerMarkdown: "Direct structured answer.",
+        citedBlockIds: ["b1"],
+        suggestedFollowUps: [
+          "How does quantization cut inference power?",
+          "Which regions face the tightest grid bottlenecks?",
+        ],
+      });
 
     try {
       const req = new Request("https://api.readerpod.app/v1/ai/coreader/ask", {
@@ -440,31 +509,17 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       const resp = await handleLiveCoReaderAsk(req, { CF_AIG_TOKEN: "test-token" }, false);
       assert.equal(resp.status, 200);
       const data = await resp.json();
-      assert.equal(data.answer_markdown, "Direct JSON answer.");
-      assert.equal(data.answer_markdown.includes("FOLLOW_UPS"), false);
+      assert.equal(data.answer_markdown, "Direct structured answer.");
+      assert.equal(data.citations.length, 1);
+      assert.equal(data.citations[0].locator_id, "b1");
       assert.deepEqual(data.suggested_follow_ups, [
         "How does quantization cut inference power?",
         "Which regions face the tightest grid bottlenecks?",
       ]);
+      assert.equal(data.grounding_used, false);
     } finally {
       globalThis.fetch = originalFetch;
     }
-  });
-
-  it("extractInlineLocatorCitations deduplicates and caps at 3 citations", () => {
-    const blocks = new Map([
-      ["p1", "Paragraph one text."],
-      ["p2", "Paragraph two text."],
-      ["p3", "Paragraph three text."],
-      ["p4", "Paragraph four text."],
-    ]);
-    const res = extractInlineLocatorCitations("A [[p1]] [[p1]] B [[p2]] C [[p3]] D [[p4]] E [[missing]]", blocks);
-    assert.equal(res.citations.length, 3);
-    assert.deepEqual(
-      res.citations.map((c) => c.locator_id),
-      ["p1", "p2", "p3"]
-    );
-    assert.equal(res.cleanedMarkdown.includes("[["), false);
   });
 
   it("checkEdgeRateLimit enforces sliding window 429 Retry-After and bypasses with valid X-Worker-Secret", async () => {
@@ -1957,6 +2012,196 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
+  it("handleLiveCoReaderAsk negotiates Vercel UI Message Stream v1 with text and structured data parts", async () => {
+    const originalFetch = globalThis.fetch;
+    let seenBody = null;
+    globalThis.fetch = async (_url, init) => {
+      seenBody = JSON.parse(String(init?.body || "{}"));
+      const qaPayload = JSON.stringify({
+        answerMarkdown: "核心结论：海底光缆承担了全球 99% 的跨洲数据流量。",
+        citedBlockIds: ["s1", "fake_id"],
+        suggestedFollowUps: ["光缆断裂如何修复？", "卫星网络能否替代？"],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(qaPayload, 4));
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          "X-ReaderPod-AI-Protocol": "vercel-ui-v1",
+        },
+        body: JSON.stringify({
+          article_title: "Subsea Cables",
+          question: "核心结论是什么？",
+          response_language: "zh-Hans",
+          history: [
+            { role: "user", content: "这篇文章讲什么？" },
+            { role: "assistant", content: "它讲海底光缆的基础设施韧性。" },
+          ],
+          blocks: [{ locator_id: "s1", plain_text: "Subsea cables carry 99% of intercontinental traffic." }],
+        }),
+      });
+      const resp = await handleLiveCoReaderAsk(req, { CF_AIG_TOKEN: "test-token" }, false);
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("x-vercel-ai-ui-message-stream"), "v1");
+      assert.match(resp.headers.get("Content-Type") || "", /text\/event-stream/);
+      const events = await parseSseEvents(resp);
+      const types = events.map((event) => event.type);
+      assert.ok(types.includes("start"));
+      assert.ok(types.includes("text-start"));
+      assert.ok(types.includes("text-delta"));
+      assert.ok(types.includes("text-end"));
+      assert.ok(types.includes("data-citations"));
+      assert.ok(types.includes("data-follow-ups"));
+      assert.ok(types.includes("finish"));
+      assert.ok(types.includes("[DONE]"));
+      assert.ok(types.indexOf("start") < types.indexOf("text-start"));
+      assert.ok(types.indexOf("text-start") < types.indexOf("text-delta"));
+      assert.ok(types.indexOf("text-delta") < types.indexOf("text-end"));
+      assert.ok(types.indexOf("text-end") < types.indexOf("data-citations"));
+      assert.ok(types.indexOf("data-follow-ups") < types.indexOf("finish"));
+      const citations = events.find((event) => event.type === "data-citations");
+      assert.deepEqual(citations.data, [
+        {
+          locator_id: "s1",
+          quoted_text: "Subsea cables carry 99% of intercontinental traffic.",
+        },
+      ]);
+      const followUps = events.find((event) => event.type === "data-follow-ups");
+      assert.deepEqual(followUps.data, ["光缆断裂如何修复？", "卫星网络能否替代？"]);
+      const finish = events.find((event) => event.type === "finish");
+      assert.equal(finish.finishReason, "stop");
+      assert.equal(finish.messageMetadata.ai_sdk_structured, true);
+      assert.equal(finish.messageMetadata.provider_model, "google-vertex-ai/google/gemini-3.8-flash");
+      assert.equal(events.some((event) => JSON.stringify(event).includes("<<<FOLLOW_UPS>>>")), false);
+      assert.equal(events.some((event) => JSON.stringify(event).includes("[[s1]]")), false);
+      const nonSystemMessages = seenBody.messages.filter((message) => message.role !== "system");
+      assert.equal(nonSystemMessages.length, 3);
+      assert.equal(nonSystemMessages[0].content, "这篇文章讲什么？");
+      assert.equal(nonSystemMessages[1].role, "assistant");
+      assert.ok(String(nonSystemMessages[2].content).includes("Reader Question: 核心结论是什么？"));
+      assert.ok(String(nonSystemMessages[2].content).includes("<article_blocks>"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveCoReaderAsk UI stream rejects bracketed citation/control contamination without leaking marker residue", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      const qaPayload = JSON.stringify({
+        answerMarkdown: "Clean answer with unsafe citation [1] and control suffix <<<FOLLOW_UPS>>>",
+        citedBlockIds: ["s1"],
+        suggestedFollowUps: ["光缆断裂如何修复？", "卫星网络能否替代？"],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(qaPayload, 5));
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          "X-ReaderPod-AI-Protocol": "vercel-ui-v1",
+        },
+        body: JSON.stringify({
+          article_title: "Subsea Cables",
+          question: "核心结论是什么？",
+          blocks: [{ locator_id: "s1", plain_text: "Subsea cables carry 99% of intercontinental traffic." }],
+        }),
+      });
+      const resp = await handleLiveCoReaderAsk(req, { CF_AIG_TOKEN: "test-token" }, false);
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      const streamedText = events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => event.delta)
+        .join("");
+      assert.equal(streamedText.includes("[1]"), false);
+      assert.equal(streamedText.includes("<<<"), false);
+      assert.equal(streamedText.includes(">>"), false);
+      assert.equal(events.some((event) => event.type === "finish"), false);
+      assert.equal(events.some((event) => event.type === "error"), true);
+      assert.equal(events.some((event) => event.type === "data-citations"), false);
+      assert.equal(events.some((event) => event.type === "data-follow-ups"), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveCoReaderAsk legacy SSE buffers invalid answers instead of letting old clients render them as successful", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      const qaPayload = JSON.stringify({
+        answerMarkdown: "Clean prefix with rejected citation [1]",
+        citedBlockIds: ["s1"],
+        suggestedFollowUps: ["光缆断裂如何修复？", "卫星网络能否替代？"],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(qaPayload, 5));
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({
+          article_title: "Subsea Cables",
+          question: "核心结论是什么？",
+          blocks: [{ locator_id: "s1", plain_text: "Subsea cables carry 99% of intercontinental traffic." }],
+        }),
+      });
+      const resp = await handleLiveCoReaderAsk(req, { CF_AIG_TOKEN: "test-token" }, false);
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      assert.equal(events.some((event) => event.type === "error"), true);
+      assert.equal(events.some((event) => event.type === "done"), false);
+      assert.equal(events.some((event) => event.type === "delta"), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveCoReaderAsk UI stream rejects valid-looking JSON when the provider finish reason is truncated away", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      const qaPayload = JSON.stringify({
+        answerMarkdown: "This JSON is complete, but the provider terminal frame is missing.",
+        citedBlockIds: ["s1"],
+        suggestedFollowUps: ["光缆断裂如何修复？", "卫星网络能否替代？"],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(qaPayload, 5), false);
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          "X-ReaderPod-AI-Protocol": "vercel-ui-v1",
+        },
+        body: JSON.stringify({
+          article_title: "Subsea Cables",
+          question: "核心结论是什么？",
+          blocks: [{ locator_id: "s1", plain_text: "Subsea cables carry 99% of intercontinental traffic." }],
+        }),
+      });
+      const resp = await handleLiveCoReaderAsk(req, { CF_AIG_TOKEN: "test-token" }, false);
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      assert.equal(events.some((event) => event.type === "error"), true);
+      assert.equal(events.some((event) => event.type === "finish"), false);
+      assert.equal(events.some((event) => event.type === "data-citations"), false);
+      assert.equal(events.some((event) => event.type === "data-follow-ups"), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("handleLiveCoReaderAsk streams SSE delta + done events for Q&A and Summary with R2 caching", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
@@ -1966,8 +2211,11 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     globalThis.fetch = async (url, init) => {
       vertexCalls += 1;
       const target = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
+      assert.ok(target.includes("/compat/chat/completions"), `Expected AI Gateway /compat endpoint, got ${target}`);
       seenGatewayMetadata.push(new Headers(init?.headers || {}).get("cf-aig-metadata"));
-      if (target.includes("/compat/chat/completions")) {
+      const requestBody = JSON.parse(String(init?.body || "{}"));
+      const schemaName = requestBody.response_format?.json_schema?.name;
+      if (schemaName === "article_summary") {
         const summaryPayload = JSON.stringify({
           bullets: [
             "海底光缆承载全球 99% 的跨洲流量。",
@@ -1978,13 +2226,13 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         });
         return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(summaryPayload));
       }
-      assert.ok(target.includes(":streamGenerateContent?alt=sse"), `Expected SSE Vertex endpoint, got ${target}`);
-      return makeVertexSseResponse([
-        makeVertexSseFrame([{ text: "核心结论：海底光缆承担了全球 99% 的跨洲数据流量 [[s1]]。" }]),
-        makeVertexSseFrame([
-          { text: "\n<<<FOLLOW_UPS>>>\n光缆断裂如何修复？\n卫星网络能否替代？\n<<<END_FOLLOW_UPS>>>" },
-        ]),
-      ]);
+      assert.equal(schemaName, "folio_chat_response");
+      const qaPayload = JSON.stringify({
+        answerMarkdown: "核心结论：海底光缆承担了全球 99% 的跨洲数据流量。",
+        citedBlockIds: ["s1", "fake_id"],
+        suggestedFollowUps: ["光缆断裂如何修复？", "卫星网络能否替代？"],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(qaPayload));
     };
 
     try {
@@ -2011,9 +2259,11 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(qaDone.mode, "qa");
       assert.equal(qaDone.citations.length, 1);
       assert.equal(qaDone.citations[0].locator_id, "s1");
+      assert.equal(qaDone.ai_sdk_structured, true);
       const qaMetadata = JSON.parse(seenGatewayMetadata[0] || "{}");
-      assert.equal(qaMetadata.action, "folio:answer_question_sse_stream");
+      assert.equal(qaMetadata.action, "folio:qa_structured_stream");
       assert.equal(qaMetadata.trigger, "user_tap_folio");
+      assert.equal(qaMetadata.surface, "edge_worker");
       assert.deepEqual(qaDone.suggested_follow_ups, ["光缆断裂如何修复？", "卫星网络能否替代？"]);
 
       // 2. Folio Summary SSE stream -> writes R2 via waitUntil -> 2nd SSE request returns instant HIT
@@ -2233,6 +2483,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.ok(events.some((e) => e.type === "error"));
       assert.equal(events.some((e) => e.type === "done"), false);
       assert.ok(!events.some((e) => String(e.markdown || "").includes("[[")));
+      assert.ok(!events.some((e) => String(e.markdown || "").includes(">>")));
       assert.equal(bucket.store.size, 0, "Schema-invalid marker-contaminated output must never enter R2 cache");
     } finally {
       globalThis.fetch = originalFetch;

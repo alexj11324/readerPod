@@ -608,6 +608,9 @@ public enum FolioLiveClient {
         request.timeoutInterval = 60
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if mode != "summary" {
+            request.setValue("vercel-ui-v1", forHTTPHeaderField: "X-ReaderPod-AI-Protocol")
+        }
         if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -702,6 +705,84 @@ public enum FolioLiveClient {
 
             let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
             if contentType.contains("text/event-stream") {
+                let isUIMessageStream = http.value(forHTTPHeaderField: "x-vercel-ai-ui-message-stream")?.lowercased() == "v1"
+                if isUIMessageStream {
+                    var parser = VercelUIMessageStreamDecoder()
+                    var accumulatedText = ""
+                    var receivedCitations: [EdgeAskResponse.EdgeCitation] = []
+                    var receivedGroundingSources: [EdgeGroundingSourceDTO] = []
+                    var receivedFollowUps: [String] = []
+                    var streamErrorMessage: String?
+                    var finishReceived = false
+
+                    func handleUIStreamEvents(_ events: [VercelUIMessageStreamEvent]) {
+                        for event in events {
+                            switch event {
+                            case .textDelta(_, let delta):
+                                accumulatedText += delta
+                                if !accumulatedText.isEmpty {
+                                    onDelta?(accumulatedText)
+                                }
+                            case .dataCitations(let citations):
+                                receivedCitations = citations.map {
+                                    EdgeAskResponse.EdgeCitation(locator_id: $0.locatorID, quoted_text: $0.quotedText)
+                                }
+                            case .dataFollowUps(let followUps):
+                                receivedFollowUps = followUps
+                            case .sourceURL(_, let url, let title):
+                                receivedGroundingSources.append(EdgeGroundingSourceDTO(title: title, url: url))
+                            case .error(let message):
+                                streamErrorMessage = message
+                                finishReceived = true
+                            case .finish:
+                                finishReceived = true
+                            case .abort(let reason):
+                                streamErrorMessage = reason ?? "Stream aborted"
+                                finishReceived = true
+                            case .start, .textStart, .textEnd, .done, .unsupported:
+                                break
+                            }
+                        }
+                    }
+
+                    for try await byte in bytes {
+                        if Task.isCancelled {
+                            return .failure(.cancelled)
+                        }
+                        handleUIStreamEvents(parser.feed(byte))
+                        if finishReceived { break }
+                    }
+                    if !finishReceived {
+                        if Task.isCancelled {
+                            return .failure(.cancelled)
+                        }
+                        handleUIStreamEvents(parser.finish())
+                    }
+
+                    if Task.isCancelled {
+                        return .failure(.cancelled)
+                    }
+                    if streamErrorMessage != nil {
+                        return .failure(.serverError(502))
+                    }
+                    guard finishReceived else {
+                        return .failure(.serverError(204))
+                    }
+                    let trimmedAnswer = accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedAnswer.isEmpty else {
+                        return .failure(.serverError(204))
+                    }
+                    let message = buildEdgeMessage(
+                        answerMarkdown: trimmedAnswer,
+                        rawCitations: receivedCitations,
+                        rawGroundingSources: receivedGroundingSources,
+                        rawFollowUps: receivedFollowUps,
+                        validBlocks: blocks,
+                        articleCanonicalURL: item.canonicalURL
+                    )
+                    return .success(LiveResponse(message: message, threadID: "edge-\(item.id)"))
+                }
+
                 var parser = SSEEventParser()
                 var accumulatedText = ""
                 var doneEvent: EdgeStreamEventDTO?
