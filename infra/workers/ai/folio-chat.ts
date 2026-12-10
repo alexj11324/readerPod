@@ -192,6 +192,11 @@ export async function* streamFolioChatEvents(
       if (event) yield event;
     }
 
+    const finishReason = await result.finishReason;
+    if (finishReason !== "stop") {
+      throw new Error(`AI SDK structured Folio answer finished with provider reason ${finishReason || "unknown"}`);
+    }
+
     const output = normalizeFolioChatOutput(
       await result.output,
       params.blockTextById,

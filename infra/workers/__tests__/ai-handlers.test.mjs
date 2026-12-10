@@ -129,7 +129,7 @@ function makeOpenAICompatibleJsonResponse(payload) {
   });
 }
 
-function makeOpenAICompatibleSseResponse(contentPieces) {
+function makeOpenAICompatibleSseResponse(contentPieces, includeFinishReason = true) {
   const frames = contentPieces.map(
     (content) =>
       `data: ${JSON.stringify({
@@ -140,16 +140,18 @@ function makeOpenAICompatibleSseResponse(contentPieces) {
         choices: [{ index: 0, delta: { content }, finish_reason: null }],
       })}\n\n`
   );
-  frames.push(
-    `data: ${JSON.stringify({
-      id: "chatcmpl-test",
-      object: "chat.completion.chunk",
-      created: Math.floor(Date.now() / 1000),
-      model: "google-vertex-ai/google/gemini-3.8-flash",
-      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-      usage: { prompt_tokens: 128, completion_tokens: 64, total_tokens: 192 },
-    })}\n\n`
-  );
+  if (includeFinishReason) {
+    frames.push(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: "google-vertex-ai/google/gemini-3.8-flash",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 128, completion_tokens: 64, total_tokens: 192 },
+      })}\n\n`
+    );
+  }
   frames.push("data: [DONE]\n\n");
   return new Response(frames.join(""), {
     status: 200,
@@ -2135,6 +2137,43 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(events.some((event) => event.type === "error"), true);
       assert.equal(events.some((event) => event.type === "done"), false);
       assert.equal(events.some((event) => event.type === "delta"), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveCoReaderAsk UI stream rejects valid-looking JSON when the provider finish reason is truncated away", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      const qaPayload = JSON.stringify({
+        answerMarkdown: "This JSON is complete, but the provider terminal frame is missing.",
+        citedBlockIds: ["s1"],
+        suggestedFollowUps: ["光缆断裂如何修复？", "卫星网络能否替代？"],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(qaPayload, 5), false);
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          "X-ReaderPod-AI-Protocol": "vercel-ui-v1",
+        },
+        body: JSON.stringify({
+          article_title: "Subsea Cables",
+          question: "核心结论是什么？",
+          blocks: [{ locator_id: "s1", plain_text: "Subsea cables carry 99% of intercontinental traffic." }],
+        }),
+      });
+      const resp = await handleLiveCoReaderAsk(req, { CF_AIG_TOKEN: "test-token" }, false);
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      assert.equal(events.some((event) => event.type === "error"), true);
+      assert.equal(events.some((event) => event.type === "finish"), false);
+      assert.equal(events.some((event) => event.type === "data-citations"), false);
+      assert.equal(events.some((event) => event.type === "data-follow-ups"), false);
     } finally {
       globalThis.fetch = originalFetch;
     }
