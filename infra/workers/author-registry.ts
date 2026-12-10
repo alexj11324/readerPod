@@ -101,6 +101,8 @@ export interface RegistryAuthorArticle {
   source_name?: string | null;
   content_kind?: AuthorContentKind;
   audio_url?: string | null;
+  /** Exact public feed/archive entrance that surfaced this work; internal catalog provenance. */
+  evidence_url?: string | null;
   /**
    * True only when an X/Twitter work was positively verified as a long-form X Article.
    * Legacy registry rows do not carry this marker; ordinary `/status/` posts, replies,
@@ -500,6 +502,11 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     typeof article.source_name === "string" && article.source_name.trim()
       ? article.source_name.trim()
       : ownDomain;
+  const cleanEvidenceUrl =
+    typeof article.evidence_url === "string" &&
+    (article.evidence_url.trim().startsWith("http://") || article.evidence_url.trim().startsWith("https://"))
+      ? article.evidence_url.trim()
+      : null;
 
   return {
     title: article.title.trim(),
@@ -516,6 +523,7 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
       audioUrl: cleanAudioUrl,
     }),
     audio_url: cleanAudioUrl,
+    ...(cleanEvidenceUrl ? { evidence_url: cleanEvidenceUrl } : {}),
     ...(article.x_article_verified === true ? { x_article_verified: true } : {}),
     ...(typeof article.author_attribution_precision_version === "number"
       ? { author_attribution_precision_version: article.author_attribution_precision_version }
