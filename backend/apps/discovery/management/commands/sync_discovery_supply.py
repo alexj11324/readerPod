@@ -246,6 +246,7 @@ def seed_curated_sources(
                 display_name=author_display_name,
                 primary_domain=norm_domain,
                 personal_website=f"https://{norm_domain}",
+                same_as_urls=curated.author_same_as_urls,
             )
             if not author_result.author.feed_url:
                 author_result.author.feed_url = curated.feed_url

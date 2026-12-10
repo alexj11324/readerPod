@@ -47,6 +47,7 @@ class CuratedSource:
     paywall_tier: PaywallTier = "open"
     quality_weight: float = 0.85
     author_name: str = ""
+    author_same_as_urls: tuple[str, ...] = ()
 
 
 CURATED_SOURCES: tuple[CuratedSource, ...] = (
@@ -1511,6 +1512,8 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         paywall_tier="open",
         quality_weight=0.95,
         author_name="Scott Alexander",
+        # Official 2021 migration evidence: SSC links forward to Astral Codex Ten.
+        author_same_as_urls=("https://slatestarcodex.com/", "https://www.astralcodexten.com/"),
     ),
     CuratedSource(
         slug="astral-codex-ten",
@@ -1522,6 +1525,8 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         paywall_tier="open",
         quality_weight=0.96,
         author_name="Scott Alexander",
+        # Official 2021 migration evidence: SSC links forward to Astral Codex Ten.
+        author_same_as_urls=("https://slatestarcodex.com/", "https://www.astralcodexten.com/"),
     ),
     CuratedSource(
         slug="wait-but-why",

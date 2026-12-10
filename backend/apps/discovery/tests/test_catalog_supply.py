@@ -25,6 +25,7 @@ from apps.discovery.models import (
     DiscoverySource,
     PublisherProfile,
 )
+from apps.discovery.registry import normalize_author_name
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.library.models import CanonicalArticle
 
@@ -177,9 +178,11 @@ def test_seed_only_command_is_idempotent():
     call_command("sync_discovery_supply", "--seed-only", stdout=out_first)
 
     expected_sources = len(CURATED_SOURCES)
-    expected_authors = sum(
-        1 for s in CURATED_SOURCES if s.author_name.strip() or s.kind == "author"
-    )
+    expected_authors = len({
+        normalize_author_name(s.author_name.strip() or s.name)
+        for s in CURATED_SOURCES
+        if s.author_name.strip() or s.kind == "author"
+    })
 
     assert DiscoverySource.objects.count() == expected_sources
     assert PublisherProfile.objects.count() == expected_sources
@@ -242,6 +245,18 @@ def test_seed_only_does_not_overwrite_verified_author_feed():
 
     existing.refresh_from_db()
     assert existing.feed_url == "https://waitbutwhy.com/verified-custom-feed.xml"
+
+
+def test_scott_alexander_migration_sources_share_one_author():
+    seed_curated_sources(sources=[
+        CURATED_SOURCES_BY_SLUG["slate-star-codex"],
+        CURATED_SOURCES_BY_SLUG["astral-codex-ten"],
+    ])
+
+    authors = list(AuthorProfile.objects.filter(normalized_name="scott alexander"))
+    assert len(authors) == 1
+    assert "https://slatestarcodex.com" in authors[0].same_as_urls
+    assert "https://astralcodexten.com" in authors[0].same_as_urls
 
 
 def test_seed_only_respects_limit():
