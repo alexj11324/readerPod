@@ -7,7 +7,6 @@ const ALWAYS_TRACKING_QUERY_PARAMS = new Set<string>([
   "ref_src",
   "ref_url",
   "sfnsn",
-  "source",
   "spm",
 ]);
 
@@ -23,6 +22,10 @@ export function shouldStripArticleQueryParam(key: string, hostname = ""): boolea
   if (SENSITIVE_QUERY_KEY_RE.test(lowerKey)) return true;
   const host = hostname.toLowerCase().replace(/^www\./, "");
   if ((host === "x.com" || host === "twitter.com") && X_INTERFACE_QUERY_PARAMS.has(lowerKey)) return true;
+  // Medium decorates RSS-canonical article URLs with tracking state such as
+  // `?source=rss-<hash>------2`; unlike publisher-specific print/web edition parameters,
+  // it never selects a different work.
+  if ((host === "medium.com" || host.endsWith(".medium.com")) && lowerKey === "source") return true;
   return false;
 }
 
