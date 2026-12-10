@@ -29,13 +29,35 @@ function makeResolveRequest(domain) {
 
 test("handleEntityResolve uses AI SDK structured output through Cloudflare AI Gateway", async () => {
   const originalFetch = globalThis.fetch;
+  const originalCaches = globalThis.caches;
+  const cacheWrites = [];
+  globalThis.caches = {
+    default: {
+      match: async () => undefined,
+      put: async (req) => {
+        cacheWrites.push(new URL(req.url).pathname);
+      },
+    },
+  };
   const gatewayRequests = [];
   globalThis.fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    if (url.startsWith("https://paulgraham.com/")) {
+    if (url === "https://paulgraham.com/") {
       return new Response("<html><head><title>paulgraham.com</title></head><body></body></html>", {
         status: 200,
         headers: { "Content-Type": "text/html" },
+      });
+    }
+    if (url === "https://paulgraham.com/rss.html") {
+      return new Response("<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Paul Graham</title></channel></rss>", {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml" },
+      });
+    }
+    if (url === "https://paulgraham.com/avatar.png") {
+      return new Response("fake-image", {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
       });
     }
     if (url.includes("/compat/chat/completions")) {
@@ -75,8 +97,10 @@ test("handleEntityResolve uses AI SDK structured output through Cloudflare AI Ga
     assert.equal(metadata.action, "entity:resolve_structured");
     assert.equal(metadata.trigger, "user_request_entity_resolve");
     assert.equal(metadata.surface, "edge_worker");
+    assert.deepEqual(cacheWrites, ["/v2/entities/paulgraham.com"]);
   } finally {
     globalThis.fetch = originalFetch;
+    globalThis.caches = originalCaches;
   }
 });
 
@@ -110,6 +134,95 @@ test("handleEntityResolve falls back when structured output is invalid", async (
     assert.equal(gatewayCalls, 1);
     assert.equal(payload.display_name, "example.com");
     assert.equal(payload.cached, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("handleEntityResolve rejects hallucinated schema-artifact feed URLs", async () => {
+  const originalFetch = globalThis.fetch;
+  let feedProbeCalls = 0;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "https://stratechery.com/") {
+      return new Response("<html><head><title>stratechery.com</title></head><body></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }
+    if (url === "https://stratechery.com/feed/avatar_url") {
+      feedProbeCalls += 1;
+      return new Response("<html><head><title>Not found</title></head><body>missing</body></html>", {
+        status: 404,
+        headers: { "Content-Type": "text/html" },
+      });
+    }
+    if (url.includes("/compat/chat/completions")) {
+      return makeOpenAICompatibleJsonResponse({
+        display_name: "Stratechery",
+        is_personal_site: true,
+        feed_url: "https://stratechery.com/feed/avatar_url",
+      });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  try {
+    const resp = await handleEntityResolve(makeResolveRequest("stratechery.com"), {
+      CF_AIG_TOKEN: "test-token",
+    });
+    assert.equal(resp.status, 200);
+    const payload = await resp.json();
+    assert.equal(payload.display_name, "Stratechery");
+    assert.equal(payload.feed_url, null);
+    assert.equal(feedProbeCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("handleEntityResolve does not follow model-supplied feed redirects into private addresses", async () => {
+  const originalFetch = globalThis.fetch;
+  let privateFetchCalls = 0;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "https://example.com/") {
+      return new Response("<html><head><title>example.com</title></head><body></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }
+    if (url === "https://example.com/feed") {
+      return new Response("", {
+        status: 302,
+        headers: { Location: "http://127.0.0.1/internal-feed" },
+      });
+    }
+    if (url.startsWith("http://127.0.0.1/")) {
+      privateFetchCalls += 1;
+      return new Response("<?xml version=\"1.0\"?><rss version=\"2.0\"></rss>", {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml" },
+      });
+    }
+    if (url.includes("/compat/chat/completions")) {
+      return makeOpenAICompatibleJsonResponse({
+        display_name: "Example",
+        is_personal_site: false,
+        feed_url: "https://example.com/feed",
+      });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  try {
+    const resp = await handleEntityResolve(makeResolveRequest("example.com"), {
+      CF_AIG_TOKEN: "test-token",
+    });
+    assert.equal(resp.status, 200);
+    const payload = await resp.json();
+    assert.equal(payload.feed_url, null);
+    assert.equal(privateFetchCalls, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }

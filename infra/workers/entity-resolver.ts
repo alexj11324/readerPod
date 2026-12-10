@@ -1,6 +1,7 @@
 import type { Env } from "./index";
 import { generateEntityResolution } from "./ai/entity";
 import { EdgeBudgetAdmissionError } from "./cost-budget-guard";
+import { validateSafePublicHttpUrl } from "./url-safety";
 
 export interface EntityResolvePayload {
   domain: string;
@@ -35,7 +36,10 @@ interface CloudflareCacheStorage extends CacheStorage {
 
 const DOMAIN_REGEX = /^[a-z0-9.-]+\.[a-z]{2,}$/;
 const CACHE_TTL_SECONDS = 604800; // 7 days
+const ENTITY_CACHE_VERSION = "v2";
 const FETCH_TIMEOUT_MS = 5000;
+const CANDIDATE_FETCH_TIMEOUT_MS = 4000;
+const FEED_PROBE_BYTES = 8192;
 const MAX_HTML_CHARS = 200_000;
 
 
@@ -121,19 +125,165 @@ function parseTagAttributes(tag: string): Record<string, string> {
   return attrs;
 }
 
-function resolveAbsoluteUrl(href: string | null | undefined, baseUrl: string): string | null {
+function resolveAbsoluteUrl(href: string | null | undefined, baseUrl?: string): string | null {
   const trimmed = (href ?? "").trim();
   if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("javascript:")) {
     return null;
   }
+  const safe = validateSafePublicHttpUrl(trimmed, baseUrl);
+  return safe.ok ? safe.url.toString() : null;
+}
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  if (!response.body) return;
   try {
-    const resolved = new URL(trimmed, baseUrl);
-    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+    await response.body.cancel();
+  } catch {
+    // Ignore cancellation failures on already-consumed bodies
+  }
+}
+
+async function fetchValidatedPublicUrl(
+  rawUrl: string,
+  accept: string,
+  signal: AbortSignal
+): Promise<{ response: Response; finalUrl: string } | null> {
+  let currentUrl = rawUrl;
+  for (let redirectCount = 0; redirectCount <= 3; redirectCount += 1) {
+    const safe = validateSafePublicHttpUrl(currentUrl);
+    if (!safe.ok) return null;
+    let response: Response;
+    try {
+      response = await fetch(safe.url.toString(), {
+        method: "GET",
+        redirect: "manual",
+        signal,
+        headers: {
+          "User-Agent": "ReaderPod/1.0 (+https://getreaderpod.app)",
+          Accept: accept,
+        },
+      });
+    } catch {
       return null;
     }
-    return resolved.toString();
+
+    if (![301, 302, 303, 307, 308].includes(response.status)) {
+      return { response, finalUrl: safe.url.toString() };
+    }
+    const location = (response.headers.get("location") || "").trim();
+    await cancelResponseBody(response);
+    if (!location) return null;
+    try {
+      currentUrl = new URL(location, safe.url).toString();
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function readResponsePrefix(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let received = 0;
+  try {
+    while (received < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - received;
+      const chunk = value.byteLength > remaining ? value.slice(0, remaining) : value;
+      received += chunk.byteLength;
+      text += decoder.decode(chunk, { stream: true });
+      if (value.byteLength > remaining) break;
+    }
+    text += decoder.decode();
+  } catch {
+    // Treat probe read failures as unverifiable rather than poisoning resolution
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore cancellation failures on completed probes
+    }
+  }
+  return text;
+}
+
+function looksLikeFeedDocument(contentType: string, prefix: string): boolean {
+  const type = contentType.toLowerCase();
+  const leading = prefix.slice(0, 2048).trimStart().toLowerCase();
+  const hasFeedRoot =
+    leading.startsWith("<rss") ||
+    leading.startsWith("<feed") ||
+    leading.startsWith("<rdf:rdf") ||
+    (leading.startsWith("<?xml") &&
+      (leading.includes("<rss") || leading.includes("<feed") || leading.includes("<rdf:rdf")));
+  if (!hasFeedRoot) return false;
+  return (
+    type.includes("xml") ||
+    type.includes("rss") ||
+    type.includes("atom") ||
+    leading.startsWith("<?xml") ||
+    leading.startsWith("<rss") ||
+    leading.startsWith("<feed") ||
+    leading.startsWith("<rdf:rdf")
+  );
+}
+
+async function verifyFeedUrlCandidate(rawUrl: string, baseUrl: string): Promise<string | null> {
+  const resolved = resolveAbsoluteUrl(rawUrl, baseUrl);
+  if (!resolved) return null;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CANDIDATE_FETCH_TIMEOUT_MS);
+  try {
+    const result = await fetchValidatedPublicUrl(
+      resolved,
+      "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8",
+      controller.signal
+    );
+    if (!result) return null;
+    if (!result.response.ok) {
+      await cancelResponseBody(result.response);
+      return null;
+    }
+    const prefix = await readResponsePrefix(result.response, FEED_PROBE_BYTES);
+    if (!looksLikeFeedDocument(result.response.headers.get("content-type") || "", prefix)) return null;
+    return result.finalUrl;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
+    controller.abort();
+  }
+}
+
+async function verifyAvatarUrlCandidate(rawUrl: string, baseUrl: string): Promise<string | null> {
+  const resolved = resolveAbsoluteUrl(rawUrl, baseUrl);
+  if (!resolved) return null;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CANDIDATE_FETCH_TIMEOUT_MS);
+  try {
+    const result = await fetchValidatedPublicUrl(
+      resolved,
+      "image/avif,image/webp,image/png,image/jpeg,image/*",
+      controller.signal
+    );
+    if (!result) return null;
+    if (!result.response.ok) {
+      await cancelResponseBody(result.response);
+      return null;
+    }
+    const contentType = (result.response.headers.get("content-type") || "").toLowerCase();
+    await cancelResponseBody(result.response);
+    return contentType.startsWith("image/") ? result.finalUrl : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+    controller.abort();
   }
 }
 
@@ -393,8 +543,8 @@ function parseCachedPayload(raw: unknown): EntityResolvePayload | null {
     domain: raw.domain,
     display_name: raw.display_name,
     is_personal_site: raw.is_personal_site,
-    feed_url: typeof raw.feed_url === "string" ? raw.feed_url : null,
-    avatar_url: typeof raw.avatar_url === "string" ? raw.avatar_url : null,
+    feed_url: typeof raw.feed_url === "string" ? resolveAbsoluteUrl(raw.feed_url) : null,
+    avatar_url: typeof raw.avatar_url === "string" ? resolveAbsoluteUrl(raw.avatar_url) : null,
     cached: true,
   };
 }
@@ -423,7 +573,7 @@ export async function handleEntityResolve(
 
   const sampleTitle = (body.sample_title ?? "").trim().slice(0, 240);
   const edgeCache = getEdgeCache();
-  const cacheKey = new Request(`https://entity-cache.getreaderpod.app/v1/entities/${domain}`, {
+  const cacheKey = new Request(`https://entity-cache.getreaderpod.app/${ENTITY_CACHE_VERSION}/entities/${domain}`, {
     method: "GET",
   });
 
@@ -463,18 +613,18 @@ export async function handleEntityResolve(
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const resp = await fetch(baseUrl, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": "ReaderPod/1.0 (+https://getreaderpod.app)",
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-      },
-    });
-    if (resp.ok) {
-      const html = await resp.text();
-      hints = extractHtmlHints(html, resp.url || baseUrl);
+    const result = await fetchValidatedPublicUrl(
+      baseUrl,
+      "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+      controller.signal
+    );
+    if (result) {
+      if (result.response.ok) {
+        const html = await readResponsePrefix(result.response, MAX_HTML_CHARS);
+        hints = extractHtmlHints(html, result.finalUrl || baseUrl);
+      } else {
+        await cancelResponseBody(result.response);
+      }
     }
   } catch {
     // Homepage fetch failed or timed out; proceed with Gemini/domain fallback
@@ -498,6 +648,7 @@ export async function handleEntityResolve(
       "identify the canonical human-readable author or publication display_name (e.g. 'Paul Graham' for paulgraham.com, " +
       "'Stratechery' for stratechery.com, 'The Atlantic' for theatlantic.com), whether it is a personal site/blog " +
       "(is_personal_site), and optionally a known RSS/Atom feed_url or avatar_url if clearly indicated. " +
+      "Never invent, guess, or construct URLs; omit optional URL fields unless they are clearly supported. " +
       "Never return a raw domain as display_name when a real author or publication name is known.";
 
     const userPrompt = JSON.stringify({
@@ -523,11 +674,19 @@ export async function handleEntityResolve(
       if (typeof parsed.is_personal_site === "boolean") {
         isPersonalSite = parsed.is_personal_site;
       }
-      if (!feedUrl && parsed.feed_url) {
-        feedUrl = resolveAbsoluteUrl(parsed.feed_url, baseUrl);
-      }
-      if (!avatarUrl && parsed.avatar_url) {
-        avatarUrl = resolveAbsoluteUrl(parsed.avatar_url, baseUrl);
+      const candidateFeedUrl = !feedUrl && parsed.feed_url ? parsed.feed_url : null;
+      const candidateAvatarUrl = !avatarUrl && parsed.avatar_url ? parsed.avatar_url : null;
+      if (candidateFeedUrl || candidateAvatarUrl) {
+        const [verifiedFeedUrl, verifiedAvatarUrl] = await Promise.all([
+          candidateFeedUrl ? verifyFeedUrlCandidate(candidateFeedUrl, baseUrl) : Promise.resolve(null),
+          candidateAvatarUrl ? verifyAvatarUrlCandidate(candidateAvatarUrl, baseUrl) : Promise.resolve(null),
+        ]);
+        if (verifiedFeedUrl) {
+          feedUrl = verifiedFeedUrl;
+        }
+        if (verifiedAvatarUrl) {
+          avatarUrl = verifiedAvatarUrl;
+        }
       }
     } catch (err) {
       if (err instanceof EdgeBudgetAdmissionError) {
