@@ -871,6 +871,28 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
         data.avatar_url.startsWith("https://api.readerpod.app/v1/authors/avatar/"),
         `Expected R2 CDN mirrored avatar URL, got: ${data.avatar_url}`
       );
+
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId: data.author_id });
+      assert.equal(
+        persisted.record?.bibliography_continuation_article_count,
+        4,
+        "a full deep enrichment must persist the catalog watermark used by bottom-scroll continuation"
+      );
+      assert.ok(persisted.record?.bibliography_continuation_attempted_at);
+
+      const callsAfterEnrich = firecrawlCalls;
+      const pageResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${data.author_id}/articles?cursor=0&limit=20`),
+        data.author_id,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-supplement-key" }
+      );
+      assert.equal(pageResp.status, 200);
+      assert.equal(
+        firecrawlCalls,
+        callsAfterEnrich,
+        "bottom scroll immediately after a full deep enrichment must not repeat the same paid discovery round"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1415,8 +1437,8 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       ],
       article_count: 33,
       bibliography_exhausted: true,
-      bibliography_discovery_version: 4,
-      bibliography_precision_version: 2,
+      bibliography_discovery_version: 5,
+      bibliography_precision_version: 3,
       source: "firecrawl_scrape",
       enrichment_layer: "firecrawl",
       enrichment_status: "completed",
@@ -1431,7 +1453,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const firstResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
-    assert.equal(queue.sent.length, 1, "an exhausted v4 registry written before limit-10 author-archive recall facets must revalidate once under v5");
+    assert.equal(queue.sent.length, 1, "an exhausted v5 registry written before validated author-archive recovery must revalidate once under v6");
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, true);
 
@@ -1445,7 +1467,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const currentResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(currentResp.status, 200);
-    assert.equal(queue.sent.length, 1, "a current-v5 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
+    assert.equal(queue.sent.length, 1, "a current-v6 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
   });
 
   it("precision-outdated completed records revalidate even when textual count already reaches 20", async () => {
@@ -1484,7 +1506,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       article_count: 20,
       bibliography_exhausted: true,
       bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
-      bibliography_precision_version: 1,
+      bibliography_precision_version: 3,
       source: "firecrawl_scrape",
       enrichment_layer: "firecrawl",
       enrichment_status: "completed",
@@ -1499,13 +1521,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const firstResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
-    assert.equal(queue.sent.length, 1, "legacy v1 precision version must force one attribution-heal revalidation even at count=20");
+    assert.equal(queue.sent.length, 1, "legacy v3 precision version must force one mixed-evidence attribution-heal revalidation even at count=20");
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, true);
 
     await saveAuthorRegistryRecord(
       { CONTENT_BUCKET: bucket },
-      { ...record, bibliography_precision_version: 2 }
+      { ...record, bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION }
     );
     const secondResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();

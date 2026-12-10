@@ -52,13 +52,14 @@ const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
   "redirectedfrom",
 ]);
 
-// v5 revalidates terminal exhaustion stamped before targeted bibliographic discovery used
-// the live-matrix limit-10 editorial genre facets; v4 covered selective evidence scraping
-// and exact per-item byline evidence.
-export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 5 as const;
-// v3 revalidates rows admitted before structured wrong-author evidence failed closed;
-// v2 revalidated registries healed by the fail-open v1 attribution pass.
-export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 3 as const;
+// v6 revalidates discovery state stamped before author-archive HTML recovery required
+// exact per-card author context and rejected invalid recovery evidence; v5 covered the
+// live-matrix limit-10 editorial genre facets, and v4 covered selective evidence scraping.
+export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 6 as const;
+// v4 revalidates rows admitted before mixed weak-positive/wrong-metadata evidence stopped
+// counting as deterministic acceptance or destructive rejection; v3 covered fail-closed
+// structured wrong-author evidence, and v2 revalidated the fail-open v1 attribution pass.
+export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 4 as const;
 
 export type AuthorContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;

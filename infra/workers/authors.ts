@@ -143,6 +143,7 @@ export interface ResolvedAuthorArticle {
   source_name?: string | null;
   content_kind?: AuthorContentKind;
   audio_url?: string | null;
+  author_name?: string | null;
   evidence_url?: string | null;
   x_article_verified?: boolean;
   author_attribution_precision_version?: number;
@@ -2110,7 +2111,7 @@ function extractArticlesFromHtmlChunk(
   pageUrl: string,
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean }
+  options?: { isPersonalSite?: boolean; authorName?: string | null }
 ): ResolvedAuthorArticle[] {
   const results: ResolvedAuthorArticle[] = [];
   const seenUrls = new Set<string>();
@@ -2207,11 +2208,26 @@ function extractArticlesFromHtmlChunk(
     seenUrls.add(urlKey);
     seenTitles.add(lowerTitle);
 
-    const contextStart = Math.max(0, match.index - 120);
-    const contextEnd = Math.min(html.length, match.index + match[0].length + 180);
-    const publishedAt = extractDateFromUrlOrContext(
-      canonicalArticleUrl,
-      html.slice(contextStart, contextEnd)
+    const contextStart = Math.max(0, match.index - 200);
+    const contextEnd = Math.min(html.length, match.index + match[0].length + 420);
+    const itemContext = html.slice(contextStart, contextEnd);
+    const publishedAt = extractDateFromUrlOrContext(canonicalArticleUrl, itemContext);
+    const normalizedAuthorName = (options?.authorName || "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
+      .trim();
+    const normalizedContext = itemContext
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&(?:nbsp|amp|quot|#39);/g, " ")
+      .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
+      .trim();
+    const exactAuthorInContext = Boolean(
+      normalizedAuthorName && ` ${normalizedContext} `.includes(` ${normalizedAuthorName} `)
     );
 
     results.push({
@@ -2225,6 +2241,7 @@ function extractArticlesFromHtmlChunk(
       source_name: sourceName,
       content_kind: normalizeAuthorContentKind(null, { url: canonicalArticleUrl, title }),
       audio_url: null,
+      ...(exactAuthorInContext ? { author_name: options?.authorName || null } : {}),
     });
   }
 
@@ -2379,7 +2396,7 @@ export function extractArticlesFromHtml(
   pageUrl: string,
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean }
+  options?: { isPersonalSite?: boolean; authorName?: string | null }
 ): ResolvedAuthorArticle[] {
   const withoutChrome = html
     .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, " ")
@@ -4005,14 +4022,20 @@ export async function discoverOfficialArchiveFeedArticles(
         },
         env
       );
+      const layer1Succeeded = layer1.layer !== "none" && layer1.articles.length > 0;
       let archiveArticles = layer1.articles;
       let archiveLayer: "rsshub" | "native_rss" | "none" = layer1.layer;
-      if (archiveLayer === "none" || archiveArticles.length === 0) {
+      if (!layer1Succeeded) {
         // High-precision author archive HTML already contains dated work cards on many modern
         // publisher sites. If neither RSSHub nor an author-scoped feed can adapt the archive,
-        // use the generic HTML work-card extraction path rather than losing the archive entirely.
+        // use generic work-card extraction only when the card itself carries exact author context;
+        // otherwise recommendation/related-story links would be attributed to the archive owner.
         archiveArticles = archiveHtml
-          ? extractArticlesFromHtml(archiveHtml, archiveFinalUrl, host, host, { isPersonalSite: false })
+          ? extractArticlesFromHtml(archiveHtml, archiveFinalUrl, host, host, {
+              isPersonalSite: false,
+              authorName: input.authorName,
+            })
+              .filter((article) => article.author_name === input.authorName)
               .slice(0, maxArticlesPerArchive)
               .map((article) => ({
                 title: article.title,
@@ -4030,11 +4053,14 @@ export async function discoverOfficialArchiveFeedArticles(
           : [];
         archiveLayer = archiveArticles.length > 0 ? "native_rss" : "none";
       }
+      archiveArticles = archiveArticles.filter((article) =>
+        isCleanAuthorWorkItem(article, { authorName: input.authorName, isPersonalSite: false })
+      );
       if (archiveLayer === "none" || archiveArticles.length === 0) continue;
       archiveUrls.push(rawArchiveUrl);
       layers.push(archiveLayer);
-      if (layer1.feedUrl) feedUrls.push(layer1.feedUrl);
-      if (layer1.rsshubRoute) rsshubRoutes.push(layer1.rsshubRoute);
+      if (layer1Succeeded && layer1.feedUrl) feedUrls.push(layer1.feedUrl);
+      if (layer1Succeeded && layer1.rsshubRoute) rsshubRoutes.push(layer1.rsshubRoute);
       articles.push(...archiveArticles.slice(0, maxArticlesPerArchive));
     } catch {
       // Official-feed discovery is a supplemental recall path. A failing adapter on one
@@ -4222,6 +4248,8 @@ async function finalizeAndPersistAuthorRecord(
     fetchedPageUrls?: string[];
     nextArchiveUrls?: string[];
     deepDiscoveryCompleted?: boolean;
+    /** Whether this enrichment run already consumed cross-web deep discovery budget. */
+    deepDiscoveryAttempted?: boolean;
     enrichmentLayer: AuthorEnrichmentLayer;
     enrichmentStatus: AuthorEnrichmentStatus;
     identityConflict: boolean;
@@ -4483,6 +4511,12 @@ async function finalizeAndPersistAuthorRecord(
         rsshubRouteSourceUrl: params.rsshubRouteSourceUrl,
         fetchedPageUrls: mergedLedgers.fetchedPageUrls,
       }),
+    ...(params.deepDiscoveryAttempted === true
+      ? {
+          bibliography_continuation_article_count: persistedArticles.length,
+          bibliography_continuation_attempted_at: nowIso,
+        }
+      : {}),
     source: resolvedAvatarSource,
     enrichment_layer: params.enrichmentLayer,
     enrichment_status: params.enrichmentStatus,
@@ -4824,6 +4858,7 @@ async function enrichXAuthor(
 
   // Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 20 textual works (ZERO credits when the textual bibliography already reaches 20)
   let usedFirecrawl = false;
+  let deepSearchAttempted = false;
   let deepDiscoveryCompleted = false;
   if (
     shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: countEditorialBibliographyWorks(articles) }) &&
@@ -4846,6 +4881,8 @@ async function enrichXAuthor(
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      deepSearchAttempted =
+        fc.endpointsUsed.includes("search") && fc.archiveContinuationAttempted === true;
       deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
@@ -4945,6 +4982,7 @@ async function enrichXAuthor(
       fetchedPageUrls,
       nextArchiveUrls,
       deepDiscoveryCompleted,
+      deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false),
       identityConflict: false,
@@ -5435,6 +5473,7 @@ async function enrichMultiAuthorWriter(
   // 8. Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 20 textual works
   //    (Skipped completely at $0 cost when Layer 1 + profile HTML already succeeded.)
   let usedFirecrawl = false;
+  let deepSearchAttempted = false;
   let deepDiscoveryCompleted = false;
   const layer1ResolvedProfileKeys = new Set<string>();
   if (
@@ -5458,6 +5497,8 @@ async function enrichMultiAuthorWriter(
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      deepSearchAttempted =
+        fc.endpointsUsed.includes("search") && fc.archiveContinuationAttempted === true;
       deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
@@ -5695,6 +5736,7 @@ async function enrichMultiAuthorWriter(
       fetchedPageUrls,
       nextArchiveUrls,
       deepDiscoveryCompleted: deepDiscoveryCompleted && !nativeProfileAttributionIncomplete,
+      deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict: wikiLookup.disambiguationCandidates.length > 0,
@@ -5988,6 +6030,7 @@ async function enrichPersonalSiteAuthor(
   const personalLayer1Complete =
     layer1.layer !== "none" && Boolean(avatarUrl) && countEditorialBibliographyWorks(articles) >= FIRECRAWL_TRIGGER_MIN_ARTICLES;
   let usedFirecrawl = false;
+  let deepSearchAttempted = false;
   let deepDiscoveryCompleted = false;
   if (
     !personalLayer1Complete &&
@@ -6011,6 +6054,8 @@ async function enrichPersonalSiteAuthor(
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      deepSearchAttempted =
+        fc.endpointsUsed.includes("search") && fc.archiveContinuationAttempted === true;
       deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
@@ -6085,6 +6130,7 @@ async function enrichPersonalSiteAuthor(
       fetchedPageUrls,
       nextArchiveUrls,
       deepDiscoveryCompleted,
+      deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict,
