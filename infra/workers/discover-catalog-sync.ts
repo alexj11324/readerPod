@@ -2,9 +2,9 @@ import { getContainer } from "@cloudflare/containers";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSourceDef } from "./discover";
 import { sha256Hex } from "./r2-cache";
 
-export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 120_000;
+export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 300_000;
 const DJANGO_SIGNAL_SYNC_TIMEOUT_MS = 6_000;
-const DJANGO_SYNC_BATCH_SIZE = 25;
+const DJANGO_SYNC_BATCH_SIZE = 10;
 
 export interface DiscoverCatalogPgSyncEnv {
   CONTENT_BUCKET?: R2Bucket;
@@ -44,7 +44,12 @@ interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMess
   last_enqueued_at?: string;
 }
 
-const CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS = 10 * 60 * 1000;
+const CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS = 30 * 60 * 1000;
+
+function catalogSyncRetryDelaySeconds(attempts: number | undefined): number {
+  const exponent = Math.max(0, (attempts || 1) - 1);
+  return Math.min(300, 60 * 2 ** exponent);
+}
 
 interface DiscoverCatalogSyncSuccessRecord {
   kind: "discover_catalog_pg_sync_success";
@@ -814,19 +819,13 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;
-      const itemsByUrl = new Map<string, DiscoverCatalogArticle>();
-      // Prefer the freshest serving snapshot for URLs still present there, but retain the captured
-      // point-in-time copy for rotated-out articles. This avoids both stale overwrites and losing
-      // long-term PostgreSQL catalog rows when a feed stops returning an article before replay.
-      for (const item of catalogItems) {
-        itemsByUrl.set(item.canonical_url, item);
-      }
-      for (const item of Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : []) {
-        if (!itemsByUrl.has(item.canonical_url)) {
-          itemsByUrl.set(item.canonical_url, item);
-        }
-      }
-      const recoverableItems = Array.from(itemsByUrl.values());
+      // A durable outbox message represents one point-in-time projection. Replaying exactly that
+      // projection keeps the progress fingerprint stable while metadata enrichment continues to patch
+      // the serving snapshot; fresher metadata is replicated by its own selective outbox, and Django
+      // additionally guards against stale metadata replays. Fall back to the serving snapshot only for
+      // legacy messages that predate captured outbox items.
+      const capturedItems = Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : [];
+      const recoverableItems = capturedItems.length > 0 ? capturedItems : catalogItems;
       const items = wanted
         ? recoverableItems.filter((item) => wanted.has(item.canonical_url))
         : recoverableItems;
@@ -844,7 +843,6 @@ export async function handleDiscoverCatalogPgSyncQueue(
         : isFullCatalogSync && snapshot?.generated_at && snapshotRunDate === body.run_date
           ? discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, body.run_date))
           : null;
-      const capturedItems = Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : [];
       const identityItems = runFromMessage
         ? capturedItems.length > 0
           ? capturedItems
@@ -892,7 +890,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
       await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
       message.ack();
     } catch {
-      message.retry({ delaySeconds: 60 });
+      message.retry({ delaySeconds: catalogSyncRetryDelaySeconds(message.attempts) });
     }
   }
 }
