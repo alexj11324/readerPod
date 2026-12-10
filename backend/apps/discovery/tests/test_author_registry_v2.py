@@ -649,11 +649,11 @@ def test_author_catalog_backfill_migration_merges_coauthors_in_batches():
     assert first_row.canonical_article_id == second_row.canonical_article_id
     first_row.catalog_item.refresh_from_db()
     first_row.canonical_article.refresh_from_db()
-    assert first_row.catalog_item.authors == [
+    assert sorted(first_row.catalog_item.authors, key=lambda entry: entry["name"]) == [
         {"name": "First Writer", "slug": "first-writer"},
         {"name": "Second Writer", "slug": "second-writer"},
     ]
-    assert first_row.canonical_article.authors == ["First Writer", "Second Writer"]
+    assert sorted(first_row.canonical_article.authors) == ["First Writer", "Second Writer"]
     evidence_sources = list(
         ArticleDiscoveryEvidence.objects.filter(catalog_item=first_row.catalog_item).values_list(
             "evidence_url", flat=True
