@@ -303,4 +303,53 @@ describe("Discover persistent metadata enrichment queue", () => {
     assert.deepEqual(queue.messages().map((message) => message.items.length), [6, 6, 6, 2]);
     assert.ok(queue.messages().every((message) => message.kind === "discover_metadata_enrich"));
   });
+
+  it("exhausted transient failures remain queued for transport dead-lettering instead of being acknowledged", async () => {
+    const bucket = makeCasMemoryR2Bucket();
+    const canonicalUrl = "https://publisher.example/articles/always-failing";
+    const taskKey = await sha256Hex(`discover-metadata-v1:${canonicalUrl}`);
+    const priorRecord = {
+      schema_version: 1,
+      task_key: taskKey,
+      canonical_url: canonicalUrl,
+      source_slug: "example-source",
+      operation: "origin_metadata_cover",
+      status: "retryable_failed",
+      attempts: 4,
+      lease_token: null,
+      lease_expires_at_ms: 0,
+      next_retry_at_ms: 0,
+      failure_reason: "origin_timeout",
+      last_run_date: "2026-12-09",
+      created_at: "2026-12-09T00:00:00.000Z",
+      updated_at: "2026-12-09T00:00:00.000Z",
+    };
+    await bucket.put(`discover/metadata-tasks/v1/${taskKey}.json`, JSON.stringify(priorRecord));
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response("upstream failure", { status: 503 });
+    const message = {
+      attempts: 5,
+      body: {
+        kind: "discover_metadata_enrich",
+        batch_key: "batch-exhausted",
+        run_date: "2026-12-09",
+        queued_at: "2026-12-09T05:00:00.000Z",
+        items: [{ task_key: taskKey, canonical_url: canonicalUrl, source_slug: "example-source" }],
+      },
+      acked: false,
+      retried: false,
+      ack() { this.acked = true; },
+      retry() { this.retried = true; },
+    };
+    try {
+      await handleDiscoverMetadataEnrichQueue([message], { CONTENT_BUCKET: bucket }, undefined);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(message.acked, false, "exhausted jobs must not be silently acknowledged");
+    assert.equal(message.retried, true, "the queue transport must be allowed to dead-letter the exhausted job");
+    const record = JSON.parse(bucket.store.get(`discover/metadata-tasks/v1/${taskKey}.json`).raw);
+    assert.equal(record.status, "failed");
+  });
+
 });

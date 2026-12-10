@@ -149,16 +149,21 @@ async function buildTaskItem(item: DiscoverCatalogArticle): Promise<DiscoverMeta
   };
 }
 
-export async function enqueueDiscoverMetadataTasks(
+interface PreparedDiscoverMetadataTasks {
+  candidateCount: number;
+  send: () => Promise<void>;
+}
+
+export async function prepareDiscoverMetadataTasks(
   env: DiscoverMetadataEnv,
   items: DiscoverCatalogArticle[],
   runDate: string,
   ctx?: ExecutionContext
-): Promise<number> {
-  if (!env.IMPORT_QUEUE) return 0;
+): Promise<PreparedDiscoverMetadataTasks> {
+  if (!env.IMPORT_QUEUE) return { candidateCount: 0, send: async () => undefined };
   const nowMs = Date.now();
   const candidates = items.filter((item) => discoverMetadataNeedsEnrichment(item, nowMs));
-  if (candidates.length === 0) return 0;
+  if (candidates.length === 0) return { candidateCount: 0, send: async () => undefined };
 
   const byHost = new Map<string, DiscoverCatalogArticle[]>();
   for (const item of candidates) {
@@ -206,17 +211,30 @@ export async function enqueueDiscoverMetadataTasks(
     }
   }
 
-  const sendPromise = (async () => {
-    for (let i = 0; i < messages.length; i += 100) {
-      await env.IMPORT_QUEUE!.sendBatch(messages.slice(i, i + 100));
+  const send = async () => {
+    const sendPromise = (async () => {
+      for (let i = 0; i < messages.length; i += 100) {
+        await env.IMPORT_QUEUE!.sendBatch(messages.slice(i, i + 100));
+      }
+    })();
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(sendPromise.catch(() => undefined));
+    } else {
+      await sendPromise.catch(() => undefined);
     }
-  })();
-  if (ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(sendPromise.catch(() => undefined));
-  } else {
-    await sendPromise.catch(() => undefined);
-  }
-  return candidates.length;
+  };
+  return { candidateCount: candidates.length, send };
+}
+
+export async function enqueueDiscoverMetadataTasks(
+  env: DiscoverMetadataEnv,
+  items: DiscoverCatalogArticle[],
+  runDate: string,
+  ctx?: ExecutionContext
+): Promise<number> {
+  const prepared = await prepareDiscoverMetadataTasks(env, items, runDate, ctx);
+  await prepared.send();
+  return prepared.candidateCount;
 }
 
 async function acquireTaskLease(
@@ -252,7 +270,7 @@ async function acquireTaskLease(
     const existing = await readJsonObject<DiscoverMetadataTaskRecord>(bucket, metadataTaskKey(task.task_key));
     const prior = existing.value;
     if (prior) {
-      const terminal = prior.status === "succeeded" || prior.status === "no_cover" || prior.status === "access_restricted";
+      const terminal = prior.status === "succeeded" || prior.status === "no_cover" || prior.status === "access_restricted" || prior.status === "failed";
       if (terminal && prior.next_retry_at_ms > nowMs) {
         return { acquired: false, reason: `terminal_${prior.status}`, record: prior, object: existing.object };
       }
@@ -288,7 +306,7 @@ async function finishTaskRecord(
 ): Promise<void> {
   if (!env.CONTENT_BUCKET || !leaseRecord) return;
   const nowMs = Date.now();
-  const terminal = status === "succeeded" || status === "no_cover" || status === "access_restricted";
+  const terminal = status === "succeeded" || status === "no_cover" || status === "access_restricted" || status === "failed";
   const finalRecord: DiscoverMetadataTaskRecord = {
     ...leaseRecord,
     status,
@@ -413,7 +431,7 @@ async function processOneMetadataTask(
   const lease = await acquireTaskLease(env, task, runDate);
   if (!lease.acquired) {
     if (lease.reason === "backoff_active" && lease.record?.next_retry_at_ms) {
-      const remainingSeconds = Math.max(30, Math.ceil((lease.record.next_retry_at_ms - Date.now()) / 1000));
+      const remainingSeconds = Math.min(43_200, Math.max(30, Math.ceil((lease.record.next_retry_at_ms - Date.now()) / 1000)));
       return { outcome: "retry", retryDelaySeconds: remainingSeconds, reason: lease.reason };
     }
     return { outcome: "skipped", retryDelaySeconds: 0, reason: lease.reason };
@@ -448,7 +466,12 @@ async function processOneMetadataTask(
   }
   const cover = coverResolution.cover;
 
-  const terminal = state === "succeeded" || state === "no_cover" || state === "access_restricted";
+  const taskAttempts = lease.record?.attempts || 1;
+  if (state === "retryable_failed" && taskAttempts >= DISCOVER_METADATA_MAX_ATTEMPTS) {
+    state = "failed";
+    failureReason = failureReason || "metadata_attempts_exhausted";
+  }
+  const terminal = state === "succeeded" || state === "no_cover" || state === "access_restricted" || state === "failed";
   const nowIso = new Date().toISOString();
   const nextRetryAt = terminal
     ? new Date(terminalRetryAt(Date.now())).toISOString()
@@ -474,7 +497,7 @@ async function processOneMetadataTask(
   });
 
   if (!patched && env.CONTENT_BUCKET) {
-    state = "retryable_failed";
+    state = taskAttempts >= DISCOVER_METADATA_MAX_ATTEMPTS ? "failed" : "retryable_failed";
     failureReason = "catalog_patch_failed";
   }
   await finishTaskRecord(
@@ -487,11 +510,13 @@ async function processOneMetadataTask(
       : 0
   );
 
-  if (state === "retryable_failed" && (lease.record?.attempts || 1) < DISCOVER_METADATA_MAX_ATTEMPTS) {
+  if (state === "retryable_failed" || state === "failed") {
     return {
       outcome: "retry",
-      retryDelaySeconds: DISCOVER_METADATA_RETRY_DELAYS_SECONDS[Math.min((lease.record?.attempts || 1) - 1, DISCOVER_METADATA_RETRY_DELAYS_SECONDS.length - 1)],
-      reason: failureReason || "retryable_failed",
+      retryDelaySeconds: state === "failed"
+        ? 0
+        : DISCOVER_METADATA_RETRY_DELAYS_SECONDS[Math.min((lease.record?.attempts || 1) - 1, DISCOVER_METADATA_RETRY_DELAYS_SECONDS.length - 1)],
+      reason: failureReason || state,
     };
   }
   return { outcome: "done", retryDelaySeconds: 0, reason: failureReason || state };
@@ -535,7 +560,10 @@ export async function handleDiscoverMetadataEnrichQueue(
       canonical_urls: body.items.map((item) => item.canonical_url),
     });
 
-    if (shouldRetry && message.attempts < DISCOVER_METADATA_MAX_ATTEMPTS) {
+    if (shouldRetry) {
+      // Let the queue transport exhaust max_retries and route genuinely unrecoverable batches to
+      // the configured dead-letter queue. Application-level attempt state remains in the task ledger;
+      // swallowing the final retry here would hide exactly the jobs operators need to inspect/replay.
       message.retry({ delaySeconds: retryDelaySeconds });
     } else {
       message.ack();
