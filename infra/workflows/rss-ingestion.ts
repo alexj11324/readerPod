@@ -434,20 +434,22 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
             },
             async (): Promise<number> => {
               const jobs = outcome.new_import_jobs ?? [];
-              await this.env.IMPORT_QUEUE.sendBatch(
-                jobs.map((job) => ({
-                  body: {
-                    kind: "import_job" as const,
-                    jobId: job.job_id,
-                    url: job.url,
-                    userId: job.user_id,
-                    sourceType: job.source_type,
-                    idempotencyKey: `rss-import:${feed.id}:${job.job_id}`,
-                    enqueuedAt: new Date().toISOString(),
-                  },
-                  contentType: "json" as const,
-                }))
-              );
+              const messages = jobs.map((job) => ({
+                body: {
+                  kind: "import_job" as const,
+                  jobId: job.job_id,
+                  url: job.url,
+                  userId: job.user_id,
+                  sourceType: job.source_type,
+                  idempotencyKey: `rss-import:${feed.id}:${job.job_id}`,
+                  enqueuedAt: new Date().toISOString(),
+                },
+                contentType: "json" as const,
+              }));
+              // Cloudflare Queues sendBatch accepts at most 100 messages per batch.
+              for (let offset = 0; offset < messages.length; offset += 100) {
+                await this.env.IMPORT_QUEUE.sendBatch(messages.slice(offset, offset + 100));
+              }
               return jobs.length;
             }
           );

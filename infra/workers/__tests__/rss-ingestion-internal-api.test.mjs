@@ -157,3 +157,63 @@ test("due-feed workflow consumes the snake_case internal API contract", async ()
     globalThis.fetch = originalFetch;
   }
 });
+
+test("due-feed workflow chunks more than 100 import jobs across multiple queue batches", async () => {
+  const originalFetch = globalThis.fetch;
+  const jobs = Array.from({ length: 101 }, (_, index) => ({
+    job_id: `job-${index}`,
+    url: `https://example.org/articles/${index}`,
+    user_id: "user-1",
+    source_type: "web",
+  }));
+  globalThis.fetch = async (url) => {
+    if (url.endsWith("/v1/internal/feeds/due")) {
+      return jsonResponse({
+        feeds: [{ id: "feed-1", canonical_feed_url: "https://example.org/rss.xml" }],
+      });
+    }
+    if (url.endsWith("/v1/internal/feeds/feed-1/poll")) {
+      return jsonResponse({
+        feed_id: "feed-1",
+        status: "ok",
+        entries_created: jobs.length,
+        entries_skipped: 0,
+        new_import_jobs: jobs,
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+
+  try {
+    const sentBatches = [];
+    const env = {
+      BACKEND_ORIGIN: "https://backend.example.test",
+      WORKER_SHARED_SECRET: "worker-secret-test",
+      IMPORT_QUEUE: {
+        sendBatch: async (messages) => {
+          if (messages.length > 100) throw new Error("batch too large");
+          sentBatches.push(messages);
+        },
+      },
+      INGESTION_DLQ: { send: async () => undefined },
+    };
+    const step = { do: async (_name, _options, callback) => callback() };
+    const workflow = new RssIngestionWorkflow({}, env);
+    const summary = await workflow.run(
+      {
+        instanceId: "rss-large-batch-test",
+        payload: {
+          kind: "poll_due_feeds",
+          triggeredAt: "2026-12-10T00:00:00.000Z",
+          idempotencyKey: "rss-large-batch-test",
+        },
+      },
+      step
+    );
+
+    assert.equal(summary.entriesEnqueued, 101);
+    assert.deepEqual(sentBatches.map((batch) => batch.length), [100, 1]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
