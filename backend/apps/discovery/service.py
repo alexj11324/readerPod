@@ -682,8 +682,18 @@ def submit_feedback(
     if not created:
         # At-least-once queue retries can overtake a newer undo/redismiss. Keep the newest
         # client-visible event as the single row state instead of deleting undo evidence.
-        if feedback.event_at is not None and occurred_at < feedback.event_at:
-            return True
+        if feedback.event_at is not None:
+            stale = occurred_at < feedback.event_at
+            if (
+                occurred_at == feedback.event_at
+                and action == "not_interested"
+                and feedback.feedback_kind == "undo_not_interested"
+            ):
+                # iOS timestamps may only have second precision. A corrective undo wins an
+                # otherwise ambiguous tie over a dismissal retry rather than re-hiding the card.
+                stale = True
+            if stale:
+                return True
         if feedback.feedback_kind != action or feedback.event_at != occurred_at:
             feedback.feedback_kind = action
             feedback.event_at = occurred_at

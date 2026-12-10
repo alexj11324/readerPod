@@ -228,6 +228,36 @@ def test_edge_url_stale_dismiss_retry_does_not_overwrite_newer_undo() -> None:
 
 
 @pytest.mark.django_db
+def test_edge_url_same_second_dismiss_retry_does_not_overwrite_undo() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user_tie", email="tie@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="tie-classic",
+            title="Tie Classic",
+            domain="tie.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="undo_not_interested",
+        occurred_at=now,
+    )
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        occurred_at=now,
+    )
+    feedback = UserDiscoveryFeedback.objects.get(user=user)
+    assert feedback.feedback_kind == "undo_not_interested"
+
+
+@pytest.mark.django_db
 def test_url_signal_endpoint_accepts_authenticated_edge_replication(monkeypatch) -> None:
     now = timezone.now()
     user = UserProfile.objects.create(clerk_user_id="endpoint_signal_user", email="endpoint@example.com")
