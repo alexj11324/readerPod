@@ -673,31 +673,34 @@ def submit_feedback(
         raise ValueError(f"Unsupported feedback action: {action}")
 
     occurred_at = event_at or timezone.now()
-    feedback, created = UserDiscoveryFeedback.objects.get_or_create(
-        user=user,
-        target_type=target_type,
-        target_value=clean_value,
-        defaults={"feedback_kind": action, "event_at": occurred_at},
-    )
-    if not created:
-        # At-least-once queue retries can overtake a newer undo/redismiss. Keep the newest
-        # client-visible event as the single row state instead of deleting undo evidence.
-        if feedback.event_at is not None:
-            stale = occurred_at < feedback.event_at
-            if (
-                occurred_at == feedback.event_at
-                and action == "not_interested"
-                and feedback.feedback_kind == "undo_not_interested"
-            ):
-                # iOS timestamps may only have second precision. A corrective undo wins an
-                # otherwise ambiguous tie over a dismissal retry rather than re-hiding the card.
-                stale = True
-            if stale:
-                return True
-        if feedback.feedback_kind != action or feedback.event_at != occurred_at:
-            feedback.feedback_kind = action
-            feedback.event_at = occurred_at
-            feedback.save(update_fields=["feedback_kind", "event_at", "updated_at"])
+    with transaction.atomic():
+        feedback, created = UserDiscoveryFeedback.objects.get_or_create(
+            user=user,
+            target_type=target_type,
+            target_value=clean_value,
+            defaults={"feedback_kind": action, "event_at": occurred_at},
+        )
+        if not created:
+            # Serialize check-and-update on the canonical row. Without the row lock, two
+            # at-least-once deliveries can both pass the timestamp check against the old row
+            # and then write back in the wrong commit order.
+            feedback = UserDiscoveryFeedback.objects.select_for_update().get(pk=feedback.pk)
+            if feedback.event_at is not None:
+                stale = occurred_at < feedback.event_at
+                if (
+                    occurred_at == feedback.event_at
+                    and action == "not_interested"
+                    and feedback.feedback_kind == "undo_not_interested"
+                ):
+                    # iOS timestamps may only have second precision. A corrective undo wins an
+                    # otherwise ambiguous tie over a dismissal retry rather than re-hiding the card.
+                    stale = True
+                if stale:
+                    return True
+            if feedback.feedback_kind != action or feedback.event_at != occurred_at:
+                feedback.feedback_kind = action
+                feedback.event_at = occurred_at
+                feedback.save(update_fields=["feedback_kind", "event_at", "updated_at"])
     _invalidate_user_snapshots(user)
     return True
 
