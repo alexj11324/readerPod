@@ -11,6 +11,7 @@ import {
   classifyDiscoverArticleWithJev,
   evaluateDiscoverArticleJevAnswers,
   readJevBudgetLedger,
+  recordJevUsageBatch,
   rerankCandidatesWithJev,
 } from "../jev.ts";
 
@@ -32,6 +33,43 @@ function makeMemoryR2Bucket() {
     },
     async put(key, value) {
       store.set(key, typeof value === "string" ? value : String(value));
+    },
+  };
+}
+
+function makeCasMemoryR2Bucket({ failFirstWrite = false, throwFirstWrite = false } = {}) {
+  const store = new Map();
+  let version = 0;
+  let writes = 0;
+  return {
+    store,
+    async get(key) {
+      if (!store.has(key)) return null;
+      const entry = store.get(key);
+      return {
+        etag: entry.etag,
+        async text() {
+          return entry.body;
+        },
+        async json() {
+          return JSON.parse(entry.body);
+        },
+      };
+    },
+    async put(key, value, options = {}) {
+      writes += 1;
+      const existing = store.get(key);
+      const onlyIf = options.onlyIf;
+      if (onlyIf?.etagMatches && existing?.etag !== onlyIf.etagMatches) return null;
+      if (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && existing) return null;
+      if (throwFirstWrite && writes === 1) throw new Error("simulated_r2_throttle");
+      if (failFirstWrite && writes === 1) return null;
+      version += 1;
+      store.set(key, {
+        body: typeof value === "string" ? value : String(value),
+        etag: `etag-${version}`,
+      });
+      return { key };
     },
   };
 }
@@ -421,5 +459,162 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
       "Non-standalone Open Thread must be filtered out of reranked candidates"
     );
     assert.equal(res.ordered[0].id, "phil-essay");
+  });
+
+  it("uses the conservative estimated input floor when the binding omits token usage", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const mockAiBinding = {
+      async run() {
+        return {
+          model: "jev-1.14.0",
+          answers: {},
+          usage: { input_tokens: 0, output_tokens: 0 },
+        };
+      },
+    };
+
+    const outcome = await callJevSystemOne(
+      { AI: mockAiBinding, CONTENT_BUCKET: bucket },
+      { safe_public_state: true },
+      {
+        is_safe: {
+          type: "noul",
+          instructions: "Is `safe_public_state` true?",
+          criteria: { true: "It is true.", false: "It is false." },
+        },
+      },
+      { estimatedInputTokens: 777, maxRetries: 0 }
+    );
+
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.response?.usage.input_tokens, 777);
+    const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket });
+    assert.equal(ledger.input_tokens, 777);
+    assert.equal(ledger.calls, 1);
+    assert.ok(ledger.estimated_cost_usd > 0);
+  });
+
+  it("atomically retries budget ledger writes after losing an R2 compare-and-swap race", async () => {
+    const bucket = makeCasMemoryR2Bucket({ failFirstWrite: true });
+    const now = new Date("2026-12-10T12:00:00Z");
+
+    const cost = await recordJevUsageBatch(
+      { CONTENT_BUCKET: bucket },
+      [{ input_tokens: 100, output_tokens: 4 }],
+      now
+    );
+
+    assert.ok(cost > 0);
+    const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
+    assert.equal(ledger.input_tokens, 100, "the retried write must apply the paid usage exactly once");
+    assert.equal(ledger.output_tokens, 4);
+    assert.equal(ledger.calls, 1);
+  });
+
+  it("retries a transient throttled ledger write before recording usage exactly once", async () => {
+    const bucket = makeCasMemoryR2Bucket({ throwFirstWrite: true });
+    const now = new Date("2026-12-10T12:00:00Z");
+
+    await recordJevUsageBatch(
+      { CONTENT_BUCKET: bucket },
+      [{ input_tokens: 100, output_tokens: 0 }],
+      now
+    );
+
+    const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
+    assert.equal(ledger.input_tokens, 100);
+    assert.equal(ledger.calls, 1);
+  });
+
+  it("degrades optional personalized reranking instead of failing the feed when the ledger is unreadable", async () => {
+    const corruptBucket = {
+      async get() {
+        return {
+          async json() {
+            throw new Error("simulated_r2_read_failure");
+          },
+        };
+      },
+      async put() {
+        throw new Error("unreachable");
+      },
+    };
+    const candidates = [
+      {
+        id: "essay-1",
+        canonical_url: "https://example.com/essay-1",
+        title: "A real essay",
+        summary: "Substantive long-form analysis.",
+        source_name: "Example",
+        topics: ["philosophy"],
+      },
+    ];
+
+    const result = await rerankCandidatesWithJev(
+      {
+        AI: { async run() { throw new Error("must not be called"); } },
+        CONTENT_BUCKET: corruptBucket,
+        DISCOVER_JEV_PERSONALIZED_RERANK: "true",
+      },
+      ["philosophy"],
+      candidates,
+      8
+    );
+
+    assert.equal(result.usedJev, false);
+    assert.equal(result.reason, "budget_ledger_unavailable");
+    assert.deepEqual(result.ordered, candidates);
+  });
+
+  it("does not retry or duplicate a paid upstream call when ledger accounting fails", async () => {
+    const store = new Map();
+    let bindingCalls = 0;
+    const failingBucket = {
+      async get() {
+        return null;
+      },
+      async put() {
+        throw new Error("simulated_r2_write_failure");
+      },
+    };
+    const mockAiBinding = {
+      async run() {
+        bindingCalls += 1;
+        return {
+          model: "jev-1.14.0",
+          answers: {},
+          usage: { input_tokens: 120, output_tokens: 0 },
+        };
+      },
+    };
+
+    const outcome = await callJevSystemOne(
+      { AI: mockAiBinding, CONTENT_BUCKET: failingBucket },
+      { safe_public_state: true },
+      {
+        is_safe: {
+          type: "noul",
+          instructions: "Is `safe_public_state` true?",
+          criteria: { true: "It is true.", false: "It is false." },
+        },
+      },
+      { maxRetries: 2 }
+    );
+
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.errorDetail || "", /jev_budget_ledger_write_failed/);
+    assert.equal(bindingCalls, 1, "budget storage failure must not be mistaken for a retryable upstream error");
+    assert.equal(store.size, 0);
+  });
+
+  it("fails closed instead of resetting a corrupt monthly budget ledger", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const key = `discover/jev-budget/v1/${new Date().toISOString().slice(0, 7)}.json`;
+    bucket.store.set(key, "not-json");
+
+    await assert.rejects(
+      recordJevUsageBatch({ CONTENT_BUCKET: bucket }, [{ input_tokens: 10, output_tokens: 0 }]),
+      /jev_budget_ledger_corrupt/
+    );
   });
 });
