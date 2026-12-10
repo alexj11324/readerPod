@@ -163,6 +163,14 @@ class AuthorArticleUpsertSchema(Schema):
     evidence_url: str | None = Field(default=None, max_length=2000)
 
 
+class AuthorSourceFeedUpsertSchema(Schema):
+    source_url: str = Field(min_length=1, max_length=2000)
+    feed_url: str | None = Field(default=None, max_length=2000)
+    rsshub_route: str | None = Field(default=None, max_length=512)
+    rsshub_route_source_url: str | None = Field(default=None, max_length=2000)
+    platform: str | None = Field(default=None, max_length=32)
+
+
 class AuthorUpsertRequestSchema(Schema):
     author_id: UUID | None = None
     display_name: str = Field(min_length=1, max_length=255)
@@ -184,6 +192,7 @@ class AuthorUpsertRequestSchema(Schema):
     avatar_cache_allowed: bool | None = None
     feed_url: str | None = None
     same_as: list[str] = Field(default_factory=list)
+    source_feeds: list[AuthorSourceFeedUpsertSchema] = Field(default_factory=list)
     social_handles: dict[str, str] = Field(default_factory=dict)
     articles: list[AuthorArticleUpsertSchema] = Field(default_factory=list)
     fetched_page_urls: list[str] = Field(default_factory=list)
@@ -229,6 +238,10 @@ def _identity_platform_and_slug(profile_url: str) -> tuple[str, str]:
         return "x", slug
     if host == "wikidata.org":
         return "wikidata", slug
+    if host == "medium.com":
+        return "medium", slug
+    if host == "substack.com" or host.endswith(".substack.com"):
+        return "substack", slug
     if host.endswith(".wikipedia.org"):
         return "wikipedia", slug
     return "web", slug
@@ -417,6 +430,25 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 profile_url=clean_identity_url,
                 profile_slug=identity_slug,
                 platform=identity_platform,
+                verified_at=payload.verified_at,
+            )
+        except ValueError:
+            record_identity_conflict()
+
+    for source_feed in payload.source_feeds[:25]:
+        clean_source_url = (source_feed.source_url or "").strip()
+        if not clean_source_url.startswith(("http://", "https://")):
+            continue
+        source_platform, source_slug = _identity_platform_and_slug(clean_source_url)
+        try:
+            upsert_author_identity(
+                author=author,
+                domain=clean_source_url,
+                profile_url=clean_source_url,
+                profile_slug=source_slug,
+                platform=(source_feed.platform or source_platform).strip()[:32] or source_platform,
+                rsshub_route=(source_feed.rsshub_route or "").strip(),
+                feed_url=(source_feed.feed_url or "").strip(),
                 verified_at=payload.verified_at,
             )
         except ValueError:

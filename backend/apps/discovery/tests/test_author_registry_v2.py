@@ -1406,6 +1406,18 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
                 "https://x.com/hannahwohl",
                 "https://hannahwohl.example/",
             ],
+            "source_feeds": [
+                {
+                    "source_url": "https://x.com/hannahwohl",
+                    "feed_url": "https://rsshub.test/twitter/user/hannahwohl",
+                    "rsshub_route": "/twitter/user/hannahwohl",
+                    "rsshub_route_source_url": "https://x.com/hannahwohl",
+                },
+                {
+                    "source_url": "https://substack.com/@hannahwohl",
+                    "feed_url": "https://hannahwohl.substack.com/feed",
+                },
+            ],
             "enrichment_layer": "rsshub",
             "enrichment_status": "ready",
             "articles": [
@@ -1431,6 +1443,11 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
     assert AuthorIdentity.objects.filter(author_id=deterministic_id, domain="wikidata.org", platform="wikidata").exists()
     assert AuthorIdentity.objects.filter(author_id=deterministic_id, domain="en.wikipedia.org", platform="wikipedia").exists()
     assert AuthorIdentity.objects.filter(author_id=deterministic_id, domain="hannahwohl.example", platform="web").exists()
+    assert x_identity.feed_url == "https://rsshub.test/twitter/user/hannahwohl"
+    assert x_identity.rsshub_route == "/twitter/user/hannahwohl"
+    substack_identity = AuthorIdentity.objects.get(author_id=deterministic_id, domain="substack.com", platform="substack")
+    assert substack_identity.profile_url == "https://substack.com/@hannahwohl"
+    assert substack_identity.feed_url == "https://hannahwohl.substack.com/feed"
 
     # 3. GET /authors/{author_id} (O(1) Registry read, anonymous allowed)
     by_id_resp = author_api_client.get(f"/authors/{deterministic_id}")

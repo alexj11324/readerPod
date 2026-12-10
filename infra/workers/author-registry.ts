@@ -115,6 +115,14 @@ export interface RegistryAuthorArticle {
   author_attribution_evidence_attempted_version?: number;
 }
 
+export interface AuthorSourceFeedReference {
+  layer: "rsshub" | "native_rss";
+  sourceUrl: string | null;
+  feedUrl: string | null;
+  rsshubRoute: string | null;
+  rsshubRouteSourceUrl?: string | null;
+}
+
 export interface AuthorRegistryRecord {
   schema_version: 2;
   author_id: string;
@@ -130,6 +138,7 @@ export interface AuthorRegistryRecord {
   feed_url: string | null;
   profile_url: string | null;
   rsshub_route: string | null;
+  source_feeds?: AuthorSourceFeedReference[];
   bio: string | null;
   same_as: string[];
   articles: RegistryAuthorArticle[];
@@ -1993,6 +2002,7 @@ export function scheduleDjangoAuthorSync(
     feed_url: healedRecord.feed_url,
     profile_url: healedRecord.profile_url,
     rsshub_route: healedRecord.rsshub_route,
+    source_feeds: Array.isArray(healedRecord.source_feeds) ? healedRecord.source_feeds : [],
     bio: healedRecord.bio,
     same_as: healedRecord.same_as,
     articles: normalizedArticles,

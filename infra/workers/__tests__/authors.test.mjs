@@ -13,7 +13,7 @@ import {
   parsePublicXArticlesHtml,
   resolveXBioWebsiteIdentity,
 } from "../authors.ts";
-import { discoverAuthorViaLayer1, fetchAndParseFeed } from "../author-rsshub.ts";
+import { discoverAuthorViaLayer1, fetchAndParseFeed, parseFeedDocument } from "../author-rsshub.ts";
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("does not reduce non-root X bio links to shared publication homepages", () => {
@@ -1132,6 +1132,115 @@ describe("primary bibliography source provenance", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("merges verified Medium and Substack identity feeds instead of letting an X timeline suppress them", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/mtaibbi") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>X Timeline</title><item><title>Timeline candidate</title><link>https://x.com/mtaibbi/status/123</link><dc:creator>Matt Taibbi</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://medium.com/feed/@mtaibbi") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Matt Taibbi on Medium</title><item><title>Medium essay</title><link>https://medium.com/@mtaibbi/medium-essay</link><dc:creator>Matt Taibbi</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://substack.com/@taibbi") {
+          return new Response(
+            `<!doctype html><html><body><a href="https://www.racket.news/?utm_campaign=profile_chips">Racket News</a></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://www.racket.news/feed") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel><title>Racket News</title><item><title>Substack essay</title><link>https://www.racket.news/p/substack-essay</link></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverAuthorViaLayer1(
+        {
+          domain: "aeon.co",
+          authorName: "Matt Taibbi",
+          isPersonalSite: false,
+          profileUrl: "https://aeon.co/users/matt-taibbi",
+          sameAs: [
+            "https://x.com/mtaibbi",
+            "https://medium.com/@mtaibbi",
+            "https://substack.com/@taibbi",
+          ],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      const urls = result.articles.map((article) => article.url);
+      assert.ok(urls.includes("https://x.com/mtaibbi/status/123"));
+      assert.ok(urls.includes("https://medium.com/@mtaibbi/medium-essay"));
+      assert.ok(urls.includes("https://www.racket.news/p/substack-essay"));
+      assert.equal(result.layer, "native_rss");
+      assert.ok(result.feedUrl, "a verified non-social feed should become the canonical primary feed");
+      assert.ok(!result.feedUrl.includes("/twitter/user/"));
+      assert.ok((result.sourceFeeds || []).some((source) => source.rsshubRoute === "/twitter/user/mtaibbi"));
+      assert.ok((result.sourceFeeds || []).some((source) => source.feedUrl === "https://medium.com/feed/@mtaibbi"));
+      assert.ok((result.sourceFeeds || []).some((source) => source.feedUrl === "https://www.racket.news/feed"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("resolves numeric Substack identities to their custom publication feed", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://substack.com/profile/30107029") {
+          return new Response(
+            `<!doctype html><html><body><a href="https://newsletter.example.com/?utm_campaign=profile_chips">The Newsletter</a></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://newsletter.example.com/feed") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>The Newsletter</title><item><title>Engineering essay</title><link>https://newsletter.example.com/p/engineering-essay</link><dc:creator>Gergely Orosz</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverAuthorViaLayer1({
+        domain: "publisher.example",
+        authorName: "Gergely Orosz",
+        isPersonalSite: false,
+        sameAs: ["https://substack.com/profile/30107029"],
+      });
+
+      assert.equal(result.feedUrl, "https://newsletter.example.com/feed");
+      assert.equal(result.articles[0]?.url, "https://newsletter.example.com/p/engineering-essay");
+      assert.equal(result.sourceFeeds?.[0]?.sourceUrl, "https://substack.com/profile/30107029");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("parses real-world large newsletter feeds without truncating the XML document", () => {
+    const padding = "x".repeat(600_000);
+    const parsed = parseFeedDocument(
+      `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Large Newsletter</title><item><title>Long essay</title><link>https://newsletter.example.com/p/long-essay</link><dc:creator>Writer Example</dc:creator><description><![CDATA[${padding}]]></description></item></channel></rss>`,
+      "https://newsletter.example.com/feed",
+      "application/rss+xml",
+      5
+    );
+    assert.equal(parsed?.articles[0]?.url, "https://newsletter.example.com/p/long-essay");
   });
 
   it("keeps sameAs X route provenance off the primary publisher even when timeline entries exist", async () => {

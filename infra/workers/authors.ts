@@ -76,6 +76,7 @@ import {
   type AuthorRegistryEnv,
   type RegistryAuthorArticle,
   type AuthorRegistryRecord,
+  type AuthorSourceFeedReference,
 } from "./author-registry";
 
 export {
@@ -4318,6 +4319,7 @@ async function finalizeAndPersistAuthorRecord(
     profileUrl: string | null;
     rsshubRoute: string | null;
     rsshubRouteSourceUrl?: string | null;
+    sourceFeeds?: AuthorSourceFeedReference[];
     bio: string | null;
     sameAs: string[];
     articles: ResolvedAuthorArticle[];
@@ -4518,6 +4520,22 @@ async function finalizeAndPersistAuthorRecord(
   const resolvedFeedUrl = params.feedUrl ?? existingRecord?.feed_url ?? null;
   const resolvedProfileUrl = params.profileUrl ?? existingRecord?.profile_url ?? null;
   const resolvedRsshubRoute = params.rsshubRoute ?? existingRecord?.rsshub_route ?? null;
+  const mergedSourceFeeds: AuthorSourceFeedReference[] = [];
+  const seenSourceFeedKeys = new Set<string>();
+  for (const sourceFeed of [...(params.sourceFeeds || []), ...(existingRecord?.source_feeds || [])]) {
+    if (!sourceFeed || (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) continue;
+    const key = `${sourceFeed.layer}:${sourceFeed.sourceUrl || ""}:${sourceFeed.feedUrl || ""}:${sourceFeed.rsshubRoute || ""}`.toLowerCase();
+    if (seenSourceFeedKeys.has(key)) continue;
+    seenSourceFeedKeys.add(key);
+    mergedSourceFeeds.push({
+      layer: sourceFeed.layer,
+      sourceUrl: sourceFeed.sourceUrl || null,
+      feedUrl: sourceFeed.feedUrl || null,
+      rsshubRoute: sourceFeed.rsshubRoute || null,
+      rsshubRouteSourceUrl: sourceFeed.rsshubRouteSourceUrl || null,
+    });
+    if (mergedSourceFeeds.length >= 12) break;
+  }
   const resolvedBio = params.bio ?? existingRecord?.bio ?? null;
 
   // Mirror portrait to R2 (`authors/avatars/<sha256>.<ext>`) with magic-byte, Content-Type & <=2MB validation
@@ -4559,6 +4577,7 @@ async function finalizeAndPersistAuthorRecord(
     feed_url: resolvedFeedUrl,
     profile_url: resolvedProfileUrl,
     rsshub_route: resolvedRsshubRoute,
+    source_feeds: mergedSourceFeeds,
     bio: resolvedBio,
     same_as: mergedSameAs,
     articles: persistedArticles,
@@ -4735,6 +4754,7 @@ async function enrichXAuthor(
   let feedUrl: string | null = null;
   let rsshubRoute: string | null = null;
   let layer1Kind: "rsshub" | "native_rss" | "none" = "none";
+  let layer1SourceFeeds: AuthorSourceFeedReference[] = [];
 
   const sameAs = new Set<string>();
   if (handle) sameAs.add(`https://x.com/${handle}`);
@@ -4770,6 +4790,7 @@ async function enrichXAuthor(
       fetchFxTwitterStatusArticle(params.rawArticleUrl, handle),
     ]);
 
+    layer1SourceFeeds = l1X.sourceFeeds || [];
     if (l1X.layer === "rsshub") {
       layer1Kind = "rsshub";
       rsshubRoute = l1X.rsshubRoute;
@@ -5068,6 +5089,7 @@ async function enrichXAuthor(
       feedUrl,
       profileUrl: handle ? `https://x.com/${handle}` : null,
       rsshubRoute,
+      sourceFeeds: layer1SourceFeeds,
       bio,
       sameAs: Array.from(sameAs).slice(0, 15),
       articles,
@@ -5909,6 +5931,7 @@ async function enrichMultiAuthorWriter(
       profileUrl: publisherAuthorProfileUrl,
       rsshubRoute,
       rsshubRouteSourceUrl,
+      sourceFeeds: layer1.sourceFeeds || [],
       bio,
       sameAs: Array.from(sameAs).slice(0, 20),
       articles: finalArticles,
@@ -6303,6 +6326,7 @@ async function enrichPersonalSiteAuthor(
       feedUrl,
       profileUrl: homepagePage?.finalUrl || `${canonicalOrigin}/`,
       rsshubRoute,
+      sourceFeeds: layer1.sourceFeeds || [],
       bio,
       sameAs: Array.from(sameAs).slice(0, 25),
       articles: finalArticles,
