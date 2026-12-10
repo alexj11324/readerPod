@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import {
   evaluatePaywallPolicy,
   extractArticleFromHtml,
+  extractOriginMetadataFromHtml,
+  fetchOriginMetadata,
   handleWebExtract,
 } from "../extract.ts";
 import { buildSectionItems, isVideoOnlyUrl } from "../discover.ts";
@@ -27,6 +29,128 @@ function makeExtractRequest(payload) {
 }
 
 describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
+  it("shared metadata-only contract extracts Defuddle/OpenGraph origin metadata without body coupling", () => {
+    const html = loadFixture("nyt-longform.html");
+    const metadata = extractOriginMetadataFromHtml(
+      html,
+      "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html"
+    );
+
+    assert.equal(metadata.extraction_scope, "metadata_only");
+    assert.equal(metadata.extraction_status, "ok");
+    assert.equal(metadata.metadata_provider, "defuddle");
+    assert.equal(metadata.title, "Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America");
+    assert.deepEqual(metadata.authors, ["Shane Goldmacher"]);
+    assert.equal(metadata.publisher, "The New York Times");
+    assert.equal(metadata.published_at, "2026-04-05T09:00:00.000Z");
+    assert.equal(metadata.cover?.url, "https://static01.nyt.com/images/2026/04/05/us/00warren-facebookJumbo.jpg");
+    assert.equal(metadata.cover?.kind, "editorial_image");
+    assert.equal(metadata.cover?.source, "open_graph");
+    assert.equal(Object.hasOwn(metadata, "blocks"), false);
+
+    const ssrfCover = extractOriginMetadataFromHtml(
+      `<html><head><title>x</title><meta property="og:image" content="http://169.254.169.254/latest/meta-data"></head></html>`,
+      "https://publisher.example/story"
+    );
+    assert.equal(ssrfCover.cover, null, "private/link-local image URLs must be rejected before any probe");
+  });
+
+  it("full-content extraction and metadata-only extraction publish the same canonical article identity", async () => {
+    const html = `<!doctype html><html lang="en"><head>
+      <link rel="canonical" href="https://publisher.example/news/canonical-story">
+      <meta property="og:title" content="Canonical Story">
+      <meta property="og:site_name" content="Publisher Example">
+      <meta property="og:image" content="https://cdn.example.com/hero.jpg">
+      </head><body><article><p>${"This is a sufficiently long paragraph of real editorial prose for extraction. ".repeat(5)}</p><p>${"A second paragraph keeps the mature extractor above its prose threshold. ".repeat(4)}</p></article></body></html>`;
+    const [metadata, full] = await Promise.all([
+      Promise.resolve(extractOriginMetadataFromHtml(html, "https://publisher.example/news/canonical-story?utm_source=share")),
+      extractArticleFromHtml(html, "https://publisher.example/news/canonical-story?utm_source=share"),
+    ]);
+
+    assert.equal(metadata.canonical_url, "https://publisher.example/news/canonical-story");
+    assert.equal(full.canonical_url, metadata.canonical_url);
+    assert.equal(full.hero_image_url, metadata.cover?.url);
+  });
+
+  it("rejects cross-site canonical identity claims and resolves document-relative media against the fetched URL", async () => {
+    const crossSite = `<!doctype html><html><head>
+      <link rel="canonical" href="https://unrelated.example/their-article">
+      <meta property="og:title" content="Poisoned Claim">
+      </head><body></body></html>`;
+    const poisoned = extractOriginMetadataFromHtml(crossSite, "https://publisher.example/news/story");
+    assert.equal(
+      poisoned.canonical_url,
+      "https://publisher.example/news/story",
+      "publisher-controlled canonical metadata must not re-key content under another site's URL"
+    );
+
+    const sameSiteCanonicalDifferentDirectory = `<!doctype html><html><head>
+      <link rel="canonical" href="https://publisher.example/canonical/story">
+      <meta property="og:title" content="Relative Media Story">
+      <meta property="og:image" content="images/hero.jpg">
+      <script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@type": "VideoObject",
+        embedUrl: "https://www.youtube.com/embed/abc123",
+        thumbnailUrl: "images/video-poster.jpg",
+      })}</script>
+      </head><body><article><p>${"Enough editorial prose for a full extraction fixture. ".repeat(12)}</p><p>${"A second paragraph keeps extraction above threshold. ".repeat(8)}</p></article></body></html>`;
+    const effectiveUrl = "https://publisher.example/news/story";
+    const metadata = extractOriginMetadataFromHtml(sameSiteCanonicalDifferentDirectory, effectiveUrl);
+    assert.equal(metadata.canonical_url, "https://publisher.example/canonical/story");
+    assert.equal(metadata.cover?.url, "https://publisher.example/news/images/hero.jpg");
+
+    const full = await extractArticleFromHtml(sameSiteCanonicalDifferentDirectory, effectiveUrl);
+    assert.equal(full.canonical_url, "https://publisher.example/canonical/story");
+    assert.equal(full.hero_video_poster_url, "https://publisher.example/news/images/video-poster.jpg");
+  });
+
+  it("metadata-only fetch reuses URL Resolver's single safe response and blocks SSRF before network access", async () => {
+    const html = `<!doctype html><html lang="en"><head>
+      <link rel="canonical" href="https://publisher.example/news/real-story">
+      <meta property="og:title" content="Real Story">
+      <meta property="og:site_name" content="Publisher Example">
+      <meta property="og:image" content="/img/hero.jpg">
+      <meta property="og:image:width" content="1200">
+      <meta property="og:image:height" content="675">
+      <meta name="author" content="Jane Doe">
+      </head><body><article>Full body bytes are outside this contract.</article></body></html>`;
+    const originalFetch = globalThis.fetch;
+    let originFetchCount = 0;
+    globalThis.fetch = async () => {
+      originFetchCount += 1;
+      return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+    };
+
+    try {
+      const metadata = await fetchOriginMetadata("https://publisher.example/news/real-story?utm_source=aggregator");
+      assert.equal(metadata.extraction_status, "ok");
+      assert.equal(metadata.canonical_url, "https://publisher.example/news/real-story");
+      assert.equal(metadata.publisher, "Publisher Example");
+      assert.equal(metadata.cover?.url, "https://publisher.example/img/hero.jpg");
+      assert.equal(metadata.cover?.width, 1200);
+      assert.equal(metadata.cover?.height, 675);
+      assert.equal(originFetchCount, 1, "URL Resolver prefetch must be reused rather than double-fetching the origin");
+
+      const blockedCountBefore = originFetchCount;
+      const blocked = await fetchOriginMetadata("http://127.0.0.1:8000/admin");
+      assert.equal(blocked.extraction_status, "failed");
+      assert.equal(blocked.access_state, "access_restricted");
+      assert.equal(originFetchCount, blockedCountBefore, "SSRF-blocked URL must not reach fetch");
+
+      globalThis.fetch = async () => new Response("<html><head><title>denied</title></head></html>", {
+        status: 403,
+        headers: { "Content-Type": "text/html" },
+      });
+      const restricted = await fetchOriginMetadata("https://publisher.example/restricted-story");
+      assert.equal(restricted.extraction_status, "failed");
+      assert.equal(restricted.access_state, "access_restricted");
+      assert.equal(restricted.failure_reason, "http_403");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("Fixture 1 (NYT longform): extracts <picture><source srcset>, promotes cover without duplication, preserves inline figure + caption, and enforces allowlist policy", async () => {
     const html = loadFixture("nyt-longform.html");
     const url = "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html";
@@ -132,6 +256,100 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       assert.equal(data.blocks.filter((b) => b.block_type === "image").length, 1, "Inline markdown image must be preserved");
       assert.equal(data.quality_signals.has_cover_image, true);
       assert.equal(data.quality_signals.extracted_image_count, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("Firecrawl Cloud fallback uses shared v2 AI Gateway BYOK transport with cost-gate admission", async () => {
+    const url = "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html";
+    const gatewayUrl = "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2/scrape";
+    const originalFetch = globalThis.fetch;
+    const seen = [];
+    globalThis.fetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("nytimes.com")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (target === gatewayUrl) {
+        seen.push({ target, headers: init?.headers || {}, body: JSON.parse(String(init?.body || "{}")) });
+        return Response.json({
+          success: true,
+          data: {
+            markdown: [
+              "# Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America",
+              "",
+              "WASHINGTON — For more than a decade, Senator Elizabeth Warren has built her political identity around challenging concentrated corporate power.",
+              "",
+              "Now, as the White House pursues sweeping deregulation and tariffs, Ms. Warren is stepping back into the center of the Democratic Party's economic debate.",
+              "",
+              "Allies and critics alike said her return reflects a broader shift inside the party toward economic populism and consumer protection.",
+            ].join("\n"),
+            metadata: {
+              title: "Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America",
+              author: "Shane Goldmacher",
+              ogImage: "https://static01.nyt.com/images/2026/04/05/us/00warren-facebookJumbo.jpg",
+              sourceURL: url,
+              statusCode: 200,
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    try {
+      const response = await handleWebExtract(makeExtractRequest({ url }), {
+        CF_AIG_TOKEN: "aig-test-token",
+        CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+      });
+      assert.equal(response.status, 200);
+      const data = await response.json();
+      assert.equal(data.extractor_provider, "firecrawl");
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].body.url, url);
+      assert.deepEqual(seen[0].body.formats, ["markdown", "html"]);
+      assert.equal(seen[0].body.onlyMainContent, true);
+      assert.equal(seen[0].headers["cf-aig-authorization"], "Bearer aig-test-token");
+      assert.equal(Object.hasOwn(seen[0].headers, "Authorization"), false, "AI Gateway BYOK must inject the provider key");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not double-bill Firecrawl when wrapper resolution spent a scrape without finding a publisher URL", async () => {
+    const appleUrl = "https://apple.news/AwrapperWithoutPublisherTarget";
+    const firecrawlUrl = "https://api.firecrawl.dev/v2/scrape";
+    const originalFetch = globalThis.fetch;
+    let firecrawlCalls = 0;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === appleUrl) {
+        return new Response("Temporarily Unavailable", { status: 503 });
+      }
+      if (target === firecrawlUrl) {
+        firecrawlCalls += 1;
+        return Response.json({
+          success: true,
+          data: {
+            markdown: "Wrapper recovery text without publisher metadata.",
+            metadata: { title: "Wrapper Only" },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    try {
+      const response = await handleWebExtract(makeExtractRequest({ url: appleUrl, context: "import" }), {
+        FIRECRAWL_API_KEY: "fc-test-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+      });
+      assert.equal(response.status, 502, "transient wrapper resolution failure must not become a successful empty article payload");
+      const data = await response.json();
+      assert.equal(data.code, "URL_RESOLUTION_FAILED");
+      assert.equal(firecrawlCalls, 1, "the resolver's paid wrapper scrape must suppress a second Firecrawl Cloud scrape for the same import");
     } finally {
       globalThis.fetch = originalFetch;
     }

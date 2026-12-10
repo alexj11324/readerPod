@@ -11,6 +11,11 @@ import {
   resolvePublicAvatarUrl,
 } from "./author-registry";
 import {
+  firecrawlFetchJson,
+  resolveFirecrawlTransport,
+  type FirecrawlEnv,
+} from "./author-firecrawl";
+import {
   runApifyWebsiteCrawler,
   type ApifyEnv,
 } from "./apify";
@@ -44,6 +49,7 @@ import {
   isPrivateOrBlockedHost,
   resolveCanonicalUrl,
   URL_RESOLVER_MAX_HTML_BYTES,
+  validateSafePublicHttpUrl,
   type UrlResolutionResult,
   type WrapperMetadata,
 } from "./url-resolver";
@@ -72,7 +78,7 @@ export type ExtractorProvider =
   | "apify_crawler"
   | "paywall_allowlist_policy";
 
-export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv, CostGuardEnv {
+export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv, CostGuardEnv, FirecrawlEnv {
   IMPORT_QUEUE?: Queue<unknown>;
   PUBLIC_API_ORIGIN?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
@@ -286,6 +292,394 @@ export function evaluatePaywallPolicy(
     paywallPolicy: "open_web",
     matchedPublisherDomain: null,
   };
+}
+
+export type OriginCoverKind = "editorial_image" | "publisher_logo" | "author_portrait" | "generic_site_image";
+
+export interface OriginCoverCandidate {
+  url: string;
+  width: number | null;
+  height: number | null;
+  kind: OriginCoverKind;
+  source: "open_graph" | "twitter_card" | "json_ld" | "defuddle" | "unknown";
+  evidence: string[];
+}
+
+export interface OriginMetadata {
+  extraction_scope: "metadata_only";
+  extraction_status: "ok" | "partial" | "failed";
+  canonical_url: string;
+  original_url?: string | null;
+  title: string;
+  authors: string[];
+  publisher: string | null;
+  description: string | null;
+  published_at: string | null;
+  language: string | null;
+  cover: OriginCoverCandidate | null;
+  access_state: "metadata_only" | "access_restricted" | "transient_error";
+  failure_reason: string | null;
+  evidence: string[];
+  metadata_provider: "defuddle" | "dom_metadata" | "none";
+}
+
+function splitOriginAuthors(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[;,]|(?:\s+and\s+)/i)
+    .map((part) => cleanTextWhitespace(part.replace(/^by\s+/i, "")))
+    .filter(Boolean)
+    .slice(0, 8);
+}
+
+function parsePositiveInt(raw: string | null | undefined): number | null {
+  if (!raw || !/^\d+$/.test(raw.trim())) return null;
+  const value = Number.parseInt(raw.trim(), 10);
+  return value > 0 ? value : null;
+}
+
+function canonicalDocumentUrl(doc: Document, effectiveUrl: string): string {
+  const canonicalLink = doc.querySelector('link[rel="canonical"]')?.getAttribute("href") || null;
+  const ogUrl = getMetaContent(doc, ["og:url", "twitter:url"]);
+  const resolved = resolveHttpUrl(canonicalLink || ogUrl || effectiveUrl, effectiveUrl);
+  if (!resolved) return effectiveUrl;
+  const safe = validateSafePublicHttpUrl(resolved, effectiveUrl);
+  if (!safe.ok) return effectiveUrl;
+  try {
+    const effectiveHost = new URL(effectiveUrl).hostname.toLowerCase().replace(/^www\./, "");
+    const canonicalHost = safe.url.hostname.toLowerCase().replace(/^www\./, "");
+    // Publisher-controlled canonical/OG metadata is an identity hint, not authorization to
+    // re-key one site's extracted body under another site's URL. Cross-site canonicalization
+    // must come from URL Resolver's verified redirect/adapter chain instead.
+    if (canonicalHost !== effectiveHost) return effectiveUrl;
+  } catch {
+    return effectiveUrl;
+  }
+  return safe.url.toString();
+}
+
+function classifyOriginCoverKind(
+  url: string,
+  authorAvatarUrl: string | null,
+  source: OriginCoverCandidate["source"]
+): OriginCoverKind {
+  if (authorAvatarUrl && normalizedImageDedupKey(url) === normalizedImageDedupKey(authorAvatarUrl)) {
+    return "author_portrait";
+  }
+  const lower = url.toLowerCase();
+  if (NOISE_IMAGE_URL_RE.test(lower) || /(?:^|[\/_-])(logo|brand|favicon|apple-touch-icon|mask-icon)(?:[\/_.-]|$)/.test(lower)) {
+    return "publisher_logo";
+  }
+  if (source === "json_ld" || source === "defuddle" || source === "unknown") {
+    return "generic_site_image";
+  }
+  return "editorial_image";
+}
+
+/**
+ * Shared metadata-only origin extraction contract used by Discover and full-content import.
+ * It intentionally uses Defuddle's maintained metadata extraction first, with DOM/OpenGraph
+ * and JSON-LD only as supporting evidence/fallbacks. No article body is required or returned.
+ */
+export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: string): OriginMetadata {
+  const lowerHtml = rawHtml.toLowerCase();
+  const headEnd = lowerHtml.indexOf("</head>");
+  const metadataInputHtml = headEnd >= 0 ? rawHtml.slice(0, headEnd + "</head>".length) : rawHtml;
+  const { document: doc } = parseHTML(metadataInputHtml);
+  const canonicalUrl = canonicalDocumentUrl(doc, effectiveUrl);
+  const jsonLd = extractJsonLdMetadata(doc, effectiveUrl);
+  const evidence = new Set<string>();
+
+  let defuddleMeta: {
+    title?: string;
+    description?: string;
+    image?: string;
+    language?: string;
+    published?: string;
+    author?: string;
+    site?: string;
+  } | null = null;
+  try {
+    const headHtml = doc.querySelector("head")?.outerHTML || "";
+    const htmlLangAttr = doc.documentElement?.getAttribute("lang");
+    const metadataOnlyHtml = `<!doctype html><html${htmlLangAttr ? ` lang="${htmlLangAttr.replace(/"/g, "&quot;")}"` : ""}>${headHtml}<body></body></html>`;
+    const { document: defuddleDoc } = parseHTML(metadataOnlyHtml);
+    const parsed = new Defuddle(defuddleDoc, {
+      url: effectiveUrl,
+      useAsync: false,
+      removeImages: false,
+    }).parse();
+    defuddleMeta = parsed || null;
+    if (defuddleMeta) evidence.add("defuddle_metadata");
+  } catch {
+    defuddleMeta = null;
+  }
+
+  const ogTitle = getMetaContent(doc, ["og:title", "twitter:title"]);
+  const docTitle = doc.title ? cleanTextWhitespace(doc.title) : null;
+  const title =
+    cleanTextWhitespace(defuddleMeta?.title || "") ||
+    ogTitle ||
+    jsonLd.publisherName ||
+    docTitle ||
+    cleanFallbackTitle(canonicalUrl);
+  if (defuddleMeta?.title) evidence.add("defuddle:title");
+  else if (ogTitle) evidence.add("meta:og_title");
+
+  const metaAuthor = getMetaContent(doc, ["author", "article:author", "parsely-author", "dc.creator"]);
+  let authors = splitOriginAuthors(defuddleMeta?.author);
+  if (authors.length > 0) evidence.add("defuddle:author");
+  if (authors.length === 0 && jsonLd.authorNames.length > 0) {
+    authors = jsonLd.authorNames;
+    evidence.add("jsonld:author");
+  }
+  if (authors.length === 0) {
+    authors = splitOriginAuthors(metaAuthor);
+    if (authors.length > 0) evidence.add("meta:author");
+  }
+
+  const siteName = getMetaContent(doc, ["og:site_name", "application-name"]);
+  const defuddleSite = cleanTextWhitespace(defuddleMeta?.site || "");
+  const authorNamesLower = new Set(authors.map((author) => author.toLowerCase()));
+  const publisher =
+    jsonLd.publisherName ||
+    siteName ||
+    (defuddleSite && !authorNamesLower.has(defuddleSite.toLowerCase()) ? defuddleSite : null);
+  if (publisher) {
+    evidence.add(defuddleSite === publisher ? "defuddle:site" : "publisher_metadata");
+  }
+
+  const description =
+    cleanTextWhitespace(defuddleMeta?.description || "") ||
+    getMetaContent(doc, ["og:description", "description", "twitter:description"]);
+  if (description) evidence.add(defuddleMeta?.description ? "defuddle:description" : "meta:description");
+
+  const timeEl = doc.querySelector("time[datetime]");
+  const publishedAt =
+    parseIsoDate(defuddleMeta?.published) ||
+    jsonLd.publishedAt ||
+    parseIsoDate(
+      getMetaContent(doc, [
+        "article:published_time",
+        "og:article:published_time",
+        "pubdate",
+        "publishdate",
+        "dc.date.issued",
+        "date",
+      ])
+    ) ||
+    parseIsoDate(timeEl?.getAttribute("datetime"));
+  if (publishedAt) evidence.add(defuddleMeta?.published ? "defuddle:published" : "date_metadata");
+
+  const htmlLang = doc.documentElement?.getAttribute("lang") || null;
+  const language =
+    cleanTextWhitespace(defuddleMeta?.language || "") ||
+    getMetaContent(doc, ["og:locale", "content-language"]) ||
+    (htmlLang ? cleanTextWhitespace(htmlLang) : null);
+
+  const ogImageRaw = getMetaContent(doc, ["og:image:secure_url", "og:image"]);
+  const twitterImageRaw = getMetaContent(doc, ["twitter:image", "twitter:image:src"]);
+  const defuddleImageRaw = defuddleMeta?.image || null;
+  const rawImage = defuddleImageRaw || ogImageRaw || twitterImageRaw;
+  const resolvedImageRaw = resolveHttpUrl(rawImage, effectiveUrl);
+  const safeImage = resolvedImageRaw ? validateSafePublicHttpUrl(resolvedImageRaw, effectiveUrl) : null;
+  const resolvedImage = safeImage?.ok ? safeImage.url.toString() : null;
+  let cover: OriginCoverCandidate | null = null;
+  if (resolvedImage && !NOISE_IMAGE_URL_RE.test(resolvedImage)) {
+    let source: OriginCoverCandidate["source"] = "unknown";
+    if (ogImageRaw && normalizedImageDedupKey(resolvedImage) === normalizedImageDedupKey(resolveHttpUrl(ogImageRaw, effectiveUrl) || ogImageRaw)) {
+      source = "open_graph";
+    } else if (
+      twitterImageRaw &&
+      normalizedImageDedupKey(resolvedImage) === normalizedImageDedupKey(resolveHttpUrl(twitterImageRaw, effectiveUrl) || twitterImageRaw)
+    ) {
+      source = "twitter_card";
+    } else if (defuddleImageRaw) {
+      source = "defuddle";
+    }
+    const coverEvidence = [`image:${source}`];
+    if (defuddleImageRaw) coverEvidence.push("defuddle:image");
+    cover = {
+      url: resolvedImage,
+      width: parsePositiveInt(getMetaContent(doc, ["og:image:width"])),
+      height: parsePositiveInt(getMetaContent(doc, ["og:image:height"])),
+      kind: classifyOriginCoverKind(resolvedImage, jsonLd.authorAvatarUrl, source),
+      source,
+      evidence: coverEvidence,
+    };
+    evidence.add("cover_image_metadata");
+  }
+
+  const missingCritical = !title || title === cleanFallbackTitle(canonicalUrl);
+  const extractionStatus: OriginMetadata["extraction_status"] = missingCritical ? "partial" : "ok";
+  return {
+    extraction_scope: "metadata_only",
+    extraction_status: extractionStatus,
+    canonical_url: canonicalUrl,
+    title,
+    authors,
+    publisher,
+    description,
+    published_at: publishedAt,
+    language,
+    cover,
+    access_state: "metadata_only",
+    failure_reason: null,
+    evidence: Array.from(evidence),
+    metadata_provider: defuddleMeta ? "defuddle" : "dom_metadata",
+  };
+}
+
+async function fetchMetadataOnlyHtml(
+  targetUrl: string,
+  timeoutMs: number,
+  maxBytes: number
+): Promise<{ html: string; status: number; contentType: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(targetUrl, {
+      method: "GET",
+      redirect: "manual",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": DESKTOP_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+      },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new HttpStatusError(resp.status);
+    }
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+    if (contentType && !contentType.includes("text/html") && !contentType.includes("application/xhtml")) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error("unsupported_content_type");
+    }
+    const reader = resp.body?.getReader();
+    if (!reader) {
+      return { html: (await resp.text()).slice(0, maxBytes), status: resp.status, contentType };
+    }
+    const decoder = new TextDecoder();
+    let html = "";
+    let total = 0;
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      total += value.byteLength;
+      html += decoder.decode(value, { stream: true });
+      if (html.includes("</head>")) break;
+    }
+    await reader.cancel().catch(() => {});
+    return { html, status: resp.status, contentType };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Fetch only the metadata-bearing head/start of a resolved public article URL.
+ * URL Resolver performs safe redirect resolution and SSRF validation first; when its
+ * prefetched response is available it is reused instead of fetching the article twice.
+ */
+export async function fetchOriginMetadata(
+  targetUrl: string,
+  env?: ExtractEnv,
+  ctx?: ExecutionContext,
+  options?: { timeoutMs?: number; maxBytes?: number; forceRefresh?: boolean }
+): Promise<OriginMetadata> {
+  const originalUrl = targetUrl;
+  const initialValidation = validateSafePublicHttpUrl(targetUrl);
+  if (!initialValidation.ok) {
+    return {
+      extraction_scope: "metadata_only",
+      extraction_status: "failed",
+      canonical_url: targetUrl,
+      original_url: originalUrl,
+      title: cleanFallbackTitle(targetUrl),
+      authors: [],
+      publisher: null,
+      description: null,
+      published_at: null,
+      language: null,
+      cover: null,
+      access_state: "access_restricted",
+      failure_reason: initialValidation.reason,
+      evidence: ["url_resolver:ssrf_guard"],
+      metadata_provider: "none",
+    };
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 3_000;
+  const maxBytes = options?.maxBytes ?? 128 * 1024;
+  try {
+    const resolution = await resolveCanonicalUrl(initialValidation.url.toString(), env, ctx, {
+      forceRefresh: options?.forceRefresh,
+      context: "discover",
+      maxHtmlBytes: maxBytes,
+      totalTimeoutMs: timeoutMs,
+    });
+    if (resolution.status === "blocked" || resolution.status === "failed" || resolution.status === "unresolved") {
+      return {
+        extraction_scope: "metadata_only",
+        extraction_status: "failed",
+        canonical_url: resolution.resolvedUrl || initialValidation.url.toString(),
+        original_url: originalUrl,
+        title: cleanFallbackTitle(initialValidation.url.toString()),
+        authors: [],
+        publisher: resolution.wrapperMeta?.publisher || null,
+        description: resolution.wrapperMeta?.description || null,
+        published_at: null,
+        language: null,
+        cover: null,
+        access_state:
+          resolution.status === "blocked" || resolution.fallbackReason === "http_401" || resolution.fallbackReason === "http_403"
+            ? "access_restricted"
+            : "transient_error",
+        failure_reason: resolution.fallbackReason || `url_resolution_${resolution.status}`,
+        evidence: ["url_resolver"],
+        metadata_provider: "none",
+      };
+    }
+
+    let html = resolution.prefetchedHtml || "";
+    const effectiveUrl = resolution.resolvedUrl || initialValidation.url.toString();
+    if (!html.trim()) {
+      const finalValidation = validateSafePublicHttpUrl(effectiveUrl);
+      if (!finalValidation.ok) {
+        throw new Error(`unsafe_resolved_url_${finalValidation.reason}`);
+      }
+      const fetched = await fetchMetadataOnlyHtml(finalValidation.url.toString(), timeoutMs, maxBytes);
+      html = fetched.html;
+    }
+    if (!html.trim()) {
+      throw new Error("empty_metadata_html");
+    }
+    const metadata = extractOriginMetadataFromHtml(html, effectiveUrl);
+    return {
+      ...metadata,
+      original_url: originalUrl !== metadata.canonical_url ? originalUrl : null,
+    };
+  } catch (error) {
+    const status = error instanceof HttpStatusError ? error.status : null;
+    return {
+      extraction_scope: "metadata_only",
+      extraction_status: "failed",
+      canonical_url: initialValidation.url.toString(),
+      original_url: originalUrl,
+      title: cleanFallbackTitle(initialValidation.url.toString()),
+      authors: [],
+      publisher: null,
+      description: null,
+      published_at: null,
+      language: null,
+      cover: null,
+      access_state: status === 401 || status === 403 ? "access_restricted" : "transient_error",
+      failure_reason: status ? `http_${status}` : error instanceof Error && error.name === "AbortError" ? "metadata_fetch_timeout" : "metadata_fetch_failed",
+      evidence: ["metadata_fetch"],
+      metadata_provider: "none",
+    };
+  }
 }
 
 export interface ExtractedBlock {
@@ -1758,6 +2152,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const isWeChat = cleanHost.includes("weixin.qq.com");
 
   const { document: origDoc } = parseHTML(rawHtml);
+  const canonicalUrl = canonicalDocumentUrl(origDoc, effectiveUrl);
 
   // 1. Metadata & untouched-DOM media extraction (pre-Defuddle)
   const jsonLd = extractJsonLdMetadata(origDoc, effectiveUrl);
@@ -2179,6 +2574,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
       : {}),
     blocks: finalBlocks,
     quality_signals: qualitySignals,
+    canonical_url: canonicalUrl,
     extractor_provider: usedProvider,
     access_state: accessAssessment.accessState,
     ...(accessAssessment.fallbackReason ? { fallback_reason: accessAssessment.fallbackReason } : {}),
@@ -3389,29 +3785,23 @@ async function fetchExaContentsFallback(
 
 async function fetchFirecrawlFallback(
   targetUrl: string,
-  apiKey: string
+  env: ExtractEnv | undefined
 ): Promise<WebExtractResponse | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FIRECRAWL_SCRAPE_TIMEOUT_MS);
+  const transport = resolveFirecrawlTransport(env);
+  if (transport.mode === "unconfigured") return null;
 
   try {
-    const resp = await fetch("https://api.firecrawl.dev/v1/scrape", {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
+    const response = await firecrawlFetchJson(transport, "/scrape", {
+      timeoutMs: FIRECRAWL_SCRAPE_TIMEOUT_MS,
+      body: {
         url: targetUrl,
         formats: ["markdown", "html"],
         onlyMainContent: true,
-      }),
+      },
     });
-    if (!resp.ok) return null;
+    if (!response.ok || !response.data) return null;
 
-    const payload = (await resp.json()) as {
+    const payload = response.data as {
       success?: boolean;
       data?: {
         markdown?: string;
@@ -3465,8 +3855,6 @@ async function fetchFirecrawlFallback(
     return best;
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -3990,7 +4378,21 @@ export async function handleWebExtract(
         );
       }
 
-      if (urlResolution.status === "unresolved" && urlResolution.interstitialDetected) {
+      const isAdapterWrapperFailure =
+        (urlResolution.status === "unresolved" || urlResolution.status === "failed") &&
+        (urlResolution.interstitialDetected || Boolean(urlResolution.adapterName));
+      if (isAdapterWrapperFailure && urlResolution.status === "failed") {
+        return Response.json(
+          {
+            code: "URL_RESOLUTION_FAILED",
+            message: "Wrapper resolution failed before extraction; retry the import instead of storing empty content.",
+            fallback_reason: urlResolution.fallbackReason || "resolver_failed",
+            url_resolution: buildUrlResolutionSummary(urlResolution),
+          },
+          { status: 502, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      if (isAdapterWrapperFailure) {
         const wrapperTitle =
           urlResolution.wrapperMeta?.title?.trim() || cleanFallbackTitle(effectiveUrl);
         const wrapperPublisher = urlResolution.wrapperMeta?.publisher?.trim() || null;
@@ -4147,7 +4549,8 @@ export async function handleWebExtract(
     // Stage 1b: Single-fetch direct Markdown (`text/markdown`) or Defuddle/Readability DOM -> Markdown extractor
     let stage1Result: WebExtractResponse | null = null;
     let stage1Error: unknown = null;
-    const alreadyUsedFirecrawlInResolver = Boolean(urlResolution?.firecrawlScrapeData);
+    const alreadyUsedFirecrawlInResolver =
+      Boolean(urlResolution?.firecrawlScrapeData) || (urlResolution?.creditsUsed ?? 0) > 0;
 
     try {
       let html = suppliedHtml;
@@ -4321,20 +4724,23 @@ export async function handleWebExtract(
           }
 
           if (isThinExtraction(bestResult)) {
-            const firecrawlKey = (env?.FIRECRAWL_API_KEY || "").trim();
+            const firecrawlTransport = resolveFirecrawlTransport(env);
+            const firecrawlEndpoint = firecrawlTransport.baseUrl
+              ? `${firecrawlTransport.baseUrl}/scrape`
+              : undefined;
             const firecrawlGate =
-              firecrawlKey && !alreadyUsedFirecrawlInResolver
+              firecrawlTransport.mode !== "unconfigured" && !alreadyUsedFirecrawlInResolver
                 ? admitEdgeExtractionFallback(env, {
                     skuId: "firecrawl:cloud",
                     isDiscoverContext,
                     allowPaidExtractionFallback: allowPaidCloudFallback,
-                    endpoint: "https://api.firecrawl.dev/v1/scrape",
+                    endpoint: firecrawlEndpoint,
                   })
                 : { allowed: false };
-            if (!firecrawlKey || alreadyUsedFirecrawlInResolver || !firecrawlGate.allowed) {
+            if (firecrawlTransport.mode === "unconfigured" || alreadyUsedFirecrawlInResolver || !firecrawlGate.allowed) {
               skippedProviders.push("firecrawl");
             } else {
-              const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, firecrawlKey);
+              const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, env);
               bestResult = pickRicherExtraction(bestResult, firecrawlResult);
             }
           }
@@ -4413,7 +4819,7 @@ export async function handleWebExtract(
       {
         ...bestResult,
         quality_signals: qualitySignals,
-        canonical_url: effectiveUrl,
+        canonical_url: bestResult.canonical_url || effectiveUrl,
         ...(rawUrl !== effectiveUrl ? { original_url: rawUrl } : {}),
         ...(urlResolutionSummary ? { url_resolution: urlResolutionSummary } : {}),
         access_state: resolvedAccessState,
