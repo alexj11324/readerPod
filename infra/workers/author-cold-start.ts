@@ -100,6 +100,7 @@ export interface ColdStartCandidateRejection {
 
 export interface ColdStartSelectionResult {
   selected: ColdStartCandidate[];
+  remaining: ColdStartCandidate[];
   rejected: ColdStartCandidateRejection[];
   quota_counts: Record<string, number>;
   initial_quota_counts: Record<string, number>;
@@ -537,6 +538,7 @@ export function selectColdStartCandidates(
 
   return {
     selected,
+    remaining: eligible.filter((candidate) => !selectedKeys.has(candidate.seed_key)),
     rejected,
     quota_counts: quotaCounts,
     initial_quota_counts: initialQuotaCounts,
@@ -637,7 +639,12 @@ export async function runColdStartAuthorSelection(
   let alreadyIncomplete = 0;
   let queueFailed = 0;
 
-  for (const candidate of selection.selected) {
+  const orderedCandidates = selection.selected.concat(selection.remaining);
+  const seenRegistryAuthorIds = new Set<string>();
+  let effectiveSelections = 0;
+
+  for (const candidate of orderedCandidates) {
+    if (effectiveSelections >= maxSelections) break;
     const lookup = await lookupAuthorRegistry(env, {
       domain: candidate.primary_domain,
       authorName: candidate.author_name,
@@ -646,9 +653,22 @@ export async function runColdStartAuthorSelection(
     });
     if (lookup.hit && lookup.record) {
       const record = lookup.record;
-      const hasValidWorks = (record.article_count || record.articles.length) > 0;
+      if (seenRegistryAuthorIds.has(record.author_id)) {
+        entries.push({
+          ...candidate,
+          state: "rejected",
+          canonical_author_id: record.author_id,
+          matched_by: lookup.matchedBy,
+          rejection_reason: "duplicate_registered_author",
+          identity_verification_state: "rejected",
+        });
+        continue;
+      }
+      seenRegistryAuthorIds.add(record.author_id);
       dedupedAuthorIds.add(record.author_id);
+      const hasValidWorks = (record.article_count || record.articles.length) > 0;
       if (hasValidWorks && record.enrichment_status !== "failed") {
+        effectiveSelections += 1;
         admittedExisting += 1;
         entries.push({
           ...candidate,
@@ -657,16 +677,35 @@ export async function runColdStartAuthorSelection(
           matched_by: lookup.matchedBy,
           identity_verification_state: "verified_existing",
         });
-      } else {
-        alreadyIncomplete += 1;
-        entries.push({
-          ...candidate,
-          state: "already_registered_incomplete",
-          canonical_author_id: record.author_id,
-          matched_by: lookup.matchedBy,
-          identity_verification_state: "incomplete_existing",
-        });
+        continue;
       }
+
+      const queued = await enqueueAuthorEnrichJob(env, {
+        authorId: record.author_id,
+        domain: candidate.primary_domain,
+        authorName: candidate.author_name,
+        articleUrl: candidate.article_url || null,
+        handle: candidate.handle || null,
+        profileUrl: candidate.profile_url || null,
+        homepageUrl: candidate.homepage_url || null,
+        feedUrl: candidate.feed_url || null,
+        trigger: "cold_start",
+        forceRefresh: true,
+      });
+      const queuedOrInProgress = queued.enqueued || queued.reason === "dedup_cooldown";
+      if (queued.enqueued) queuedCount += 1;
+      else if (!queuedOrInProgress) queueFailed += 1;
+      if (queuedOrInProgress) effectiveSelections += 1;
+      else alreadyIncomplete += 1;
+      entries.push({
+        ...candidate,
+        state: queuedOrInProgress ? "queued" : "already_registered_incomplete",
+        canonical_author_id: record.author_id,
+        matched_by: lookup.matchedBy,
+        queue_reason: queued.reason,
+        idempotency_key: queued.idempotencyKey || null,
+        identity_verification_state: queuedOrInProgress ? "queued_for_verification" : "incomplete_existing",
+      });
       continue;
     }
 
@@ -683,15 +722,17 @@ export async function runColdStartAuthorSelection(
       trigger: "cold_start",
       forceRefresh: false,
     });
+    const queuedOrInProgress = queued.enqueued || queued.reason === "dedup_cooldown";
     if (queued.enqueued) queuedCount += 1;
-    else queueFailed += 1;
+    else if (!queuedOrInProgress) queueFailed += 1;
+    if (queuedOrInProgress) effectiveSelections += 1;
     entries.push({
       ...candidate,
-      state: queued.enqueued ? "queued" : "queue_failed",
+      state: queuedOrInProgress ? "queued" : "queue_failed",
       canonical_author_id: authorId,
       queue_reason: queued.reason,
       idempotency_key: queued.idempotencyKey || null,
-      identity_verification_state: queued.enqueued ? "queued_for_verification" : "queue_failed",
+      identity_verification_state: queuedOrInProgress ? "queued_for_verification" : "queue_failed",
     });
   }
 

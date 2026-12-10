@@ -6,7 +6,11 @@ import {
   runColdStartAuthorSelection,
   selectColdStartCandidates,
 } from "../author-cold-start.ts";
-import { authorResolveEnvironmentForQueueTrigger } from "../author-registry.ts";
+import {
+  authorResolveEnvironmentForQueueTrigger,
+  computeCompositeAuthorId,
+  saveAuthorRegistryRecord,
+} from "../author-registry.ts";
 
 function createMemoryR2() {
   const store = new Map();
@@ -100,6 +104,73 @@ function substackMockFetch() {
       return new Response("Not Found", { status: 404 });
     },
   };
+}
+
+
+function sharedPublicationMockFetch(publications) {
+  return {
+    async fetch(input) {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://substack.com/api/v1/categories?purpose=leaderboard") {
+        return Response.json([{ id: 96, slug: "culture", name: "Culture", rank: 1 }]);
+      }
+      if (url === "https://substack.com/api/v1/category/leaderboard/96/paid?page=1") {
+        return Response.json({
+          more: false,
+          items: publications.map((publication) => ({
+            publication: {
+              name: publication.name,
+              base_url: publication.baseUrl,
+              primary_user_id: 42,
+              contributors: [{ user_id: 42, owner: true, name: "Shared Writer", handle: "sharedwriter" }],
+            },
+            user: { id: 42, name: "Shared Writer", handle: "sharedwriter" },
+          })),
+        });
+      }
+      if (url === "https://substack.com/api/v1/category/leaderboard/96/trending?page=1") {
+        return Response.json({ more: false, items: [] });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  };
+}
+
+async function saveColdStartRegistryRecord(bucket, overrides = {}) {
+  const authorId = overrides.author_id || await computeCompositeAuthorId("one.substack.com", "Shared Writer", false, "sharedwriter");
+  const nowIso = "2026-12-10T00:00:00.000Z";
+  await saveAuthorRegistryRecord(
+    { CONTENT_BUCKET: bucket },
+    {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "one.substack.com",
+      display_name: "Shared Writer",
+      normalized_name: "shared writer",
+      is_personal_site: false,
+      avatar_source_url: null,
+      avatar_r2_key: null,
+      avatar_source: "none",
+      avatar_license: null,
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://substack.com/@sharedwriter",
+      rsshub_route: null,
+      source_feeds: [],
+      bio: null,
+      same_as: ["https://substack.com/@sharedwriter"],
+      articles: [],
+      article_count: 0,
+      source: "test",
+      enrichment_layer: "none",
+      enrichment_status: "partial",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+      ...overrides,
+    }
+  );
+  return authorId;
 }
 
 describe("author cold-start selection", () => {
@@ -220,5 +291,65 @@ describe("author cold-start selection", () => {
     assert.ok(persisted.entries.filter((entry) => entry.state === "queued").every((entry) => entry.identity_verification_state === "queued_for_verification"));
     assert.equal(typeof persisted.cross_platform_candidate_count, "number");
     assert.equal(persisted.estimated_paid_cost_usd, 0);
+  });
+
+  it("does not spend multiple cold-start slots on publications that resolve to the same registered author", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const authorId = await saveColdStartRegistryRecord(bucket, {
+      articles: [{
+        title: "Existing Work",
+        url: "https://one.substack.com/p/existing-work",
+        published_at: null,
+      }],
+      article_count: 1,
+      enrichment_status: "completed",
+    });
+    const mock = sharedPublicationMockFetch([
+      { name: "One Publication", baseUrl: "https://one.substack.com" },
+      { name: "Two Publication", baseUrl: "https://two.substack.com" },
+    ]);
+    const manifest = await runColdStartAuthorSelection(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      {
+        maxSelections: 10,
+        substackMaxCategories: 1,
+        substackMaxPagesPerCategory: 1,
+        substackMinIntervalMs: 0,
+        fetchImpl: mock.fetch,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      }
+    );
+    const nonRejected = manifest.entries.filter((entry) => entry.state !== "rejected");
+    const duplicates = manifest.entries.filter((entry) => entry.rejection_reason === "duplicate_registered_author");
+    assert.equal(nonRejected.length, 1, "the second publication must not consume another effective author slot");
+    assert.equal(nonRejected[0]?.canonical_author_id, authorId);
+    assert.equal(duplicates.length, 1);
+  });
+
+  it("queues new evidence for an incomplete existing registry author instead of skipping it", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const authorId = await saveColdStartRegistryRecord(bucket);
+    const mock = sharedPublicationMockFetch([
+      { name: "One Publication", baseUrl: "https://one.substack.com" },
+    ]);
+    const manifest = await runColdStartAuthorSelection(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      {
+        maxSelections: 10,
+        substackMaxCategories: 1,
+        substackMaxPagesPerCategory: 1,
+        substackMinIntervalMs: 0,
+        fetchImpl: mock.fetch,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      }
+    );
+    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent[0]?.authorId, authorId);
+    assert.equal(queue.sent[0]?.forceRefresh, true);
+    const entry = manifest.entries.find((item) => item.author_name === "Shared Writer");
+    assert.equal(entry?.state, "queued");
+    assert.equal(entry?.canonical_author_id, authorId);
   });
 });
