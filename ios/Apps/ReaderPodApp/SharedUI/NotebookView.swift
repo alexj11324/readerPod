@@ -297,11 +297,14 @@ private struct ArticleNotebookContentView: View {
                             )
                             .padding(.top, 24)
                         } else {
+                            let resolutionContext = ArticleHighlightResolutionContext(item: liveItem)
+                            let fallbackLang = store.languagePreferences.preferredReadLanguage
                             ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
                                 highlightEntryRow(
                                     ann,
                                     percent: readingPercent(for: ann, in: liveItem, index: index),
-                                    canJump: liveItem != nil
+                                    canJump: liveItem != nil,
+                                    isUnresolved: resolutionContext?.isUnresolved(ann, fallbackLanguage: fallbackLang) ?? false
                                 )
                             }
                         }
@@ -411,11 +414,14 @@ private struct ArticleNotebookContentView: View {
                                     .padding(.vertical, 2)
                                 }
 
+                                let resolutionContext = ArticleHighlightResolutionContext(item: group.item)
+                                let fallbackLang = store.languagePreferences.preferredReadLanguage
                                 ForEach(Array(group.annotations.enumerated()), id: \.element.id) { index, ann in
                                     highlightEntryRow(
                                         ann,
                                         percent: readingPercent(for: ann, in: group.item, index: index),
-                                        canJump: group.item != nil
+                                        canJump: group.item != nil,
+                                        isUnresolved: resolutionContext?.isUnresolved(ann, fallbackLanguage: fallbackLang) ?? false
                                     )
                                 }
                             }
@@ -575,14 +581,87 @@ private struct ArticleNotebookContentView: View {
         .accessibilityLabel(isPresentedAsSheet ? "Notebook options" : "Highlights options")
     }
 
-    private func highlightEntryRow(_ ann: ReaderAnnotation, percent: Int?, canJump: Bool) -> some View {
+    @MainActor
+    private struct ArticleHighlightResolutionContext {
+        let blocksByLocator: [String: ContentBlock]
+        let aliases: [String: String]?
+        let detectedLanguage: String
+
+        init?(item: LibraryItemViewModel?) {
+            guard let item, !item.blocks.isEmpty else { return nil }
+            self.blocksByLocator = Dictionary(
+                item.blocks.map { ($0.locatorID, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            self.aliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: item.articleID)
+            self.detectedLanguage = LanguagePreferences.detectArticleLanguage(title: item.title, blocks: item.blocks)
+        }
+
+        func isUnresolved(_ ann: ReaderAnnotation, fallbackLanguage: SupportedLanguage) -> Bool {
+            let canonicalLocatorID = LocatorBuilder.resolveLocator(ann.locatorID, aliases: aliases)
+            guard let block = blocksByLocator[canonicalLocatorID] else {
+                return true
+            }
+            let anchor = ann.highlightAnchor(articleDetectedLanguage: detectedLanguage)
+            if anchor.track == .original {
+                let res = HighlightAnchorResolver.resolve(
+                    anchor: anchor,
+                    in: block.plainText,
+                    targetLocatorID: block.locatorID,
+                    targetTrack: .original,
+                    locatorAliases: aliases
+                )
+                return !res.isResolved
+            }
+            let targetLang = SupportedLanguage(rawValue: anchor.viewLanguage) ?? fallbackLanguage
+            guard let cachedTranslation = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLang),
+                  !cachedTranslation.isEmpty else {
+                return false
+            }
+            let res = HighlightAnchorResolver.resolve(
+                anchor: anchor,
+                in: cachedTranslation,
+                targetLocatorID: block.locatorID,
+                targetTrack: .translation,
+                targetLanguage: anchor.viewLanguage,
+                locatorAliases: aliases
+            )
+            return !res.isResolved
+        }
+    }
+
+    private func highlightEntryRow(
+        _ ann: ReaderAnnotation,
+        percent: Int?,
+        canJump: Bool,
+        isUnresolved: Bool = false
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Percentage + 6-item Context Menu (`...`)
-            HStack {
+            // Percentage + Style/Status + 6-item Context Menu (`...`)
+            HStack(spacing: 8) {
                 if let percent {
                     Text("\(percent)%")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
+                }
+
+                if ann.presentationStyle == .underline {
+                    Text("Underline")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+
+                if isUnresolved {
+                    Label("Unresolved location", systemImage: "exclamationmark.circle")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.12), in: Capsule())
+                        .accessibilityIdentifier("notebook_highlight_unresolved_\(ann.id)")
                 }
 
                 Spacer()
