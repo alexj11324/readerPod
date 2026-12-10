@@ -316,26 +316,36 @@ export async function recordJevUsageBatch(
   const month = currentBudgetMonth(now);
   const key = budgetLedgerKey(month);
   try {
+    let lastStorageError: unknown = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      const { object, ledger } = await readJevBudgetLedgerObject(env.CONTENT_BUCKET, month, now);
-      const updated: JevBudgetLedger = {
-        month: ledger.month,
-        input_tokens: ledger.input_tokens + totalInput,
-        output_tokens: ledger.output_tokens + totalOutput,
-        estimated_cost_usd: Number((ledger.estimated_cost_usd + totalCost).toFixed(8)),
-        calls: ledger.calls + usages.length,
-        updated_at: now.toISOString(),
-      };
-      const result = await env.CONTENT_BUCKET.put(
-        key,
-        JSON.stringify(updated),
-        budgetLedgerConditionalWriteOptions(object)
-      );
-      // Conditional R2 writes return null only when another writer won the race. Re-read and retry;
-      // any transport/write failure throws so the caller cannot mistake an unrecorded paid call for
-      // successful budget accounting.
-      if (result !== null) return totalCost;
+      try {
+        const { object, ledger } = await readJevBudgetLedgerObject(env.CONTENT_BUCKET, month, now);
+        const updated: JevBudgetLedger = {
+          month: ledger.month,
+          input_tokens: ledger.input_tokens + totalInput,
+          output_tokens: ledger.output_tokens + totalOutput,
+          estimated_cost_usd: Number((ledger.estimated_cost_usd + totalCost).toFixed(8)),
+          calls: ledger.calls + usages.length,
+          updated_at: now.toISOString(),
+        };
+        const result = await env.CONTENT_BUCKET.put(
+          key,
+          JSON.stringify(updated),
+          budgetLedgerConditionalWriteOptions(object)
+        );
+        // Conditional R2 writes return null only when another writer won the race. Re-read and retry;
+        // persistent write failure throws so the caller cannot mistake an unrecorded paid call for
+        // successful budget accounting.
+        if (result !== null) return totalCost;
+      } catch (error) {
+        if (isJevBudgetLedgerError(error)) throw error;
+        lastStorageError = error;
+        if (attempt < 4) {
+          await new Promise((resolve) => setTimeout(resolve, Math.min(600, 75 * 2 ** attempt)));
+        }
+      }
     }
+    if (lastStorageError) throw lastStorageError;
     throw new Error("jev_budget_ledger_cas_contention");
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -1320,10 +1330,23 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
   const head = candidates.slice(0, Math.min(maxCandidates, 10));
   const tail = candidates.slice(head.length);
 
-  // Read monthly budget ledger ONCE per request.
+  // Read monthly budget ledger ONCE per request. Personalized reranking is optional:
+  // if accounting storage is unavailable/corrupt, degrade to the deterministic ranked candidates
+  // rather than failing the whole Discover feed.
   const now = new Date();
   const capUsd = resolveJevBudgetCapUsd(env);
-  const preloadedLedger = await readJevBudgetLedger(env, now);
+  let preloadedLedger: JevBudgetLedger;
+  try {
+    preloadedLedger = await readJevBudgetLedger(env, now);
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        event: "jev_budget_ledger_read_failed",
+        error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+      })
+    );
+    return { ordered: candidates, usedJev: false, reason: "budget_ledger_unavailable" };
+  }
   const estimatedTokens = 350 + head.length * 140;
   if (preloadedLedger.estimated_cost_usd + estimateJevCostUsd(estimatedTokens) > capUsd) {
     return { ordered: candidates, usedJev: false, reason: "budget_exceeded" };

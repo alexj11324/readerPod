@@ -37,7 +37,7 @@ function makeMemoryR2Bucket() {
   };
 }
 
-function makeCasMemoryR2Bucket({ failFirstWrite = false } = {}) {
+function makeCasMemoryR2Bucket({ failFirstWrite = false, throwFirstWrite = false } = {}) {
   const store = new Map();
   let version = 0;
   let writes = 0;
@@ -62,6 +62,7 @@ function makeCasMemoryR2Bucket({ failFirstWrite = false } = {}) {
       const onlyIf = options.onlyIf;
       if (onlyIf?.etagMatches && existing?.etag !== onlyIf.etagMatches) return null;
       if (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && existing) return null;
+      if (throwFirstWrite && writes === 1) throw new Error("simulated_r2_throttle");
       if (failFirstWrite && writes === 1) return null;
       version += 1;
       store.set(key, {
@@ -508,6 +509,61 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     assert.equal(ledger.input_tokens, 100, "the retried write must apply the paid usage exactly once");
     assert.equal(ledger.output_tokens, 4);
     assert.equal(ledger.calls, 1);
+  });
+
+  it("retries a transient throttled ledger write before recording usage exactly once", async () => {
+    const bucket = makeCasMemoryR2Bucket({ throwFirstWrite: true });
+    const now = new Date("2026-12-10T12:00:00Z");
+
+    await recordJevUsageBatch(
+      { CONTENT_BUCKET: bucket },
+      [{ input_tokens: 100, output_tokens: 0 }],
+      now
+    );
+
+    const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket }, now);
+    assert.equal(ledger.input_tokens, 100);
+    assert.equal(ledger.calls, 1);
+  });
+
+  it("degrades optional personalized reranking instead of failing the feed when the ledger is unreadable", async () => {
+    const corruptBucket = {
+      async get() {
+        return {
+          async json() {
+            throw new Error("simulated_r2_read_failure");
+          },
+        };
+      },
+      async put() {
+        throw new Error("unreachable");
+      },
+    };
+    const candidates = [
+      {
+        id: "essay-1",
+        canonical_url: "https://example.com/essay-1",
+        title: "A real essay",
+        summary: "Substantive long-form analysis.",
+        source_name: "Example",
+        topics: ["philosophy"],
+      },
+    ];
+
+    const result = await rerankCandidatesWithJev(
+      {
+        AI: { async run() { throw new Error("must not be called"); } },
+        CONTENT_BUCKET: corruptBucket,
+        DISCOVER_JEV_PERSONALIZED_RERANK: "true",
+      },
+      ["philosophy"],
+      candidates,
+      8
+    );
+
+    assert.equal(result.usedJev, false);
+    assert.equal(result.reason, "budget_ledger_unavailable");
+    assert.deepEqual(result.ordered, candidates);
   });
 
   it("does not retry or duplicate a paid upstream call when ledger accounting fails", async () => {
