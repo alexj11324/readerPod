@@ -25,9 +25,9 @@
       "can_execute_physical_device": false,
       "verified_checks": [
         "swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread (PR required via iOS Core & Build Gate)",
-        "xcodegen generate + xcodebuild Simulator build (PR required via iOS Core & Build Gate)",
-        "xcodebuild test -testPlan RuntimeAPI -only-testing:ReaderPodUITests (PR ios-ui-tests, zero retry masking)",
-        "Nightly ios-diagnostics-nightly.yml: ReaderPodCore ASan/TSan/UBSan + iOS Simulator RuntimeAPI/ASan/TSan/UBSan with .xcresult artifacts"
+        "xcodegen generate + effective Swift 6/extension-safe -showBuildSettings + xcodebuild Simulator build (PR required via iOS Core & Build Gate)",
+        "xcodebuild test -testPlan RuntimeAPI (ReaderPodAppTests + functional ReaderPodUITests skipping ReaderPodPerformanceUITests, MTC_CRASH_ON_REPORT=1, --require-clean-runtime-log; PR required via iOS Core & Build Gate)",
+        "Nightly ios-diagnostics-nightly.yml: ReaderPodCore ASan/TSan/UBSan + iOS Simulator RuntimeAPI/ASan/TSan/UBSan with .xcresult and runtime log audits"
       ],
       "notes": "GitHub-hosted macos-26 runners execute real macOS SwiftPM tests and iOS Simulator builds/tests, but cannot execute physical-device Release performance/energy/MetricKit or Metal Apple Silicon physical-GPU validation."
     },
@@ -129,7 +129,7 @@
       "name": "RuntimeAPI",
       "path": "ios/TestPlans/RuntimeAPI.xctestplan",
       "default_in_scheme": null,
-      "purpose": "Main Thread Checker, Thread Performance Checker, and Runtime API Checking set to fail tests (severity=failure) with testRepetitionMode=none so runtime faults are never masked by retries."
+      "purpose": "Main Thread Checker (mainThreadCheckerEnabled=true, MTC_CRASH_ON_REPORT=1, severity=failure), Thread Performance Checker, and Runtime API Checking running ReaderPodAppTests + deterministic functional ReaderPodUITests (skipping noisy Simulator ReaderPodPerformanceUITests) with testRepetitionMode=none and fail-closed runtime log scanning."
     },
     {
       "name": "ASan",
@@ -174,16 +174,21 @@
       "changes",
       "architecture-guard",
       "swift-package-tests",
-      "ios-app-build"
+      "ios-app-build",
+      "ios-ui-tests"
     ],
     "ios_ui_tests_audit": {
       "workflow": ".github/workflows/ios-ci.yml",
       "job_id": "ios-ui-tests",
       "runs_on_ios_prs": true,
       "test_plan": "RuntimeAPI",
+      "runs_app_unit_and_functional_ui_tests": true,
+      "skips_noisy_simulator_perf_tests": true,
+      "mtc_crash_on_report_enabled": true,
+      "runtime_log_fail_closed_audit": true,
       "retry_masking_removed": true,
-      "included_in_required_aggregate_gate": false,
-      "rationale": "Preserves exact 4 Ruleset #29108623 Required Status Checks and fast PR merge throughput while enforcing RuntimeAPI (MTC/TPC/Runtime API fail-on-issue, zero retry masking) on every iOS PR in ios-ui-tests and archiving .xcresult bundles; nightly ios-diagnostics-nightly.yml adds full ASan/TSan/UBSan + RuntimeAPI matrix."
+      "included_in_required_aggregate_gate": true,
+      "rationale": "Preserves exact 4 Ruleset #29108623 Required Status Checks and docs-only fast skip while genuinely gating 'iOS Core & Build Gate' on deterministic RuntimeAPI unit + functional UI/accessibility tests (MTC_CRASH_ON_REPORT=1, TPC fail-closed log audit, zero retry masking, ReaderPodPerformanceUITests isolated into ReleasePerformance.xctestplan)."
     },
     "docs_only_fast_skip_preserved": true,
     "always_reporting_gate_preserved": true
