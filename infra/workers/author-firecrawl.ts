@@ -3198,7 +3198,7 @@ function profileUrlMatchesAuthorTokens(url: string, authorName: string): boolean
   return false;
 }
 
-function isHighPrecisionEditorialArchiveUrl(url: string, authorName: string): boolean {
+export function isHighPrecisionEditorialArchiveUrl(url: string, authorName: string): boolean {
   if (!profileUrlMatchesAuthorTokens(url, authorName)) return false;
   try {
     const pathname = new URL(url).pathname.toLowerCase();

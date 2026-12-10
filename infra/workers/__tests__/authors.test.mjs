@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  discoverOfficialArchiveFeedArticles,
   extractArticlesFromHtml,
   handleAuthorResolve,
   isArticleStrictlyForXAuthor,
@@ -727,6 +728,70 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(data.enrichment_layer, "rsshub_and_firecrawl");
       assert.equal(data.enrichment_status, "completed");
       assert.equal(data.articles.length, 5);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("cross-publication official archive feed discovery", () => {
+  it("uses RSSHub Radar author-archive routes for high-precision editorial profiles", async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              ".": [
+                {
+                  title: "NYT author",
+                  source: ["/by/:byline"],
+                  target: "/nytimes/author/:byline",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "https://rsshub.test/nytimes/author/sven-beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Sven Beckert - The New York Times</title>
+              <item>
+                <title>The Old Order Is Dead</title>
+                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <dc:creator>Sven Beckert</dc:creator>
+                <pubDate>Tue, 04 Nov 2025 12:00:00 GMT</pubDate>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [
+            "https://catalog-books.example/authors/47124/sven-beckert/",
+            "https://www.nytimes.com/by/sven-beckert",
+          ],
+          maxArchives: 2,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.deepEqual(result.archiveUrls, ["https://www.nytimes.com/by/sven-beckert"]);
+      assert.deepEqual(result.rsshubRoutes, ["/nytimes/author/sven-beckert"]);
+      assert.equal(result.articles.length, 1);
+      assert.equal(result.articles[0]?.url, "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html");
+      assert.ok(
+        !fetchedUrls.some((url) => url.includes("catalog-books.example")),
+        "bookstore/catalog author directories must not consume official-feed probes"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }
