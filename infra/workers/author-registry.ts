@@ -45,6 +45,12 @@ const TRACKING_QUERY_PARAMS = new Set<string>([
   "ref",
   "s",
 ]);
+const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
+  "page",
+  "pg",
+  "seq",
+  "redirectedfrom",
+]);
 
 export type AuthorContentKind = "article" | "podcast" | "newsletter" | "x_article" | "video";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
@@ -403,9 +409,46 @@ export function normalizeArchivePageUrl(rawUrl: string | null | undefined): stri
   }
 }
 
+function hasPathBasedWorkIdentifier(cleanPath: string): boolean {
+  const path = cleanPath.replace(/\/+$/, "");
+  if (!path || path === "/") return false;
+  if (/(?:^|\/)(?:article|articles|doi|papers?|stable|pii)\/[^/]+/i.test(path)) return true;
+  const leaf = path.split("/").filter(Boolean).pop() || "";
+  if (leaf.length < 8) return false;
+  return /\d/.test(leaf) || leaf.includes("-") || leaf.includes("_");
+}
+
 export function canonicalizeArticleUrlForDedup(rawUrl: string | null | undefined): string | null {
   const normalized = normalizeArchivePageUrl(rawUrl);
-  return normalized ? normalized.toLowerCase() : null;
+  if (!normalized) return null;
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+    if (!host) return null;
+    const netloc = parsed.port ? `${host}:${parsed.port}` : host;
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    const keptParams: Array<[string, string]> = [];
+    const pathHasWorkIdentifier = hasPathBasedWorkIdentifier(cleanPath);
+    for (const [k, v] of parsed.searchParams.entries()) {
+      const lowerKey = k.toLowerCase();
+      if (ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS.has(lowerKey)) {
+        // `redirectedFrom` is navigation state, but page/pg/seq are only safe to erase
+        // when the path already carries the work identifier (for example `/stable/<id>`
+        // or a deep article slug). On query-addressed endpoints such as `/article?pg=123`,
+        // those parameters are the content identifier and must remain part of the key.
+        if (lowerKey === "redirectedfrom" || pathHasWorkIdentifier) continue;
+      }
+      keptParams.push([k, v]);
+    }
+    const queryStr = keptParams.length > 0 ? `?${new URLSearchParams(keptParams).toString()}` : "";
+    const pathPart = cleanPath || (queryStr ? "/" : "");
+    // Dedupe identity is scheme-insensitive: many bibliographic/publisher sources cite the
+    // same canonical work once as `http` and once as `https`. This canonical key is never
+    // written back as the user-facing URL; it only prevents duplicate works in the registry.
+    return `https://${netloc}${pathPart}${queryStr}`.toLowerCase();
+  } catch {
+    return normalized.toLowerCase();
+  }
 }
 
 export function normalizeRegistryArticle(article: RegistryAuthorArticle): RegistryAuthorArticle {
@@ -523,6 +566,7 @@ export function healAuthorRegistryRecord(
     .find((handle): handle is string => Boolean(handle)) || null;
 
   const healedArticles: RegistryAuthorArticle[] = [];
+  const healedCanonicalKeys = new Set<string>();
   let droppedCount = 0;
   let reclassifiedCount = 0;
 
@@ -553,6 +597,12 @@ export function healAuthorRegistryRecord(
     ) {
       reclassifiedCount += 1;
     }
+    const canonicalKey = canonicalizeArticleUrlForDedup(normalized.url);
+    if (canonicalKey && healedCanonicalKeys.has(canonicalKey)) {
+      droppedCount += 1;
+      continue;
+    }
+    if (canonicalKey) healedCanonicalKeys.add(canonicalKey);
     healedArticles.push(normalized);
   }
 
