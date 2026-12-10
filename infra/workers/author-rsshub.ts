@@ -538,7 +538,8 @@ function authorNamesMatchForFeed(targetAuthor: string, candidateAuthor: string):
  */
 export function isFeedAuthoredByTarget(
   parsed: ParsedFeedDocument,
-  authorName?: string | null
+  authorName?: string | null,
+  options?: { profileScopedFeedUrl?: boolean }
 ): boolean {
   if ((parsed.scannedEntryCount ?? parsed.articles.length) === 0) return false;
   const target = (authorName || "").trim();
@@ -574,7 +575,7 @@ export function isFeedAuthoredByTarget(
   if (
     parsed.title &&
     authorNamesMatchForFeed(target, parsed.title) &&
-    isAuthorScopedFeedUrl(parsed.feedUrl, target)
+    (options?.profileScopedFeedUrl === true || isAuthorScopedFeedUrl(parsed.feedUrl, target))
   ) {
     return true;
   }
@@ -1603,9 +1604,11 @@ export async function discoverAuthorViaLayer1(
       isPersonalSite: input.isPersonalSite,
     });
     if (parsed) {
+      const profileScopedFeedUrl = profileUrl ? feedUrlMatchesProfilePrefix(parsed.feedUrl, profileUrl) : false;
       if (
         !input.isPersonalSite &&
-        (!isAuthorScopedFeedUrl(parsed.feedUrl, input.authorName) || !isFeedAuthoredByTarget(parsed, input.authorName))
+        (!(isAuthorScopedFeedUrl(parsed.feedUrl, input.authorName) || profileScopedFeedUrl) ||
+          !isFeedAuthoredByTarget(parsed, input.authorName, { profileScopedFeedUrl }))
       ) {
         continue;
       }
@@ -1649,7 +1652,10 @@ export async function discoverAuthorViaLayer1(
           const stillScoped =
             isAuthorScopedFeedUrl(p.feedUrl, input.authorName) ||
             feedUrlMatchesProfilePrefix(p.feedUrl, profileUrl!);
-          return stillScoped && isFeedAuthoredByTarget(p, input.authorName);
+          return stillScoped &&
+            isFeedAuthoredByTarget(p, input.authorName, {
+              profileScopedFeedUrl: feedUrlMatchesProfilePrefix(p.feedUrl, profileUrl!),
+            });
         }
       );
       if (winner) {

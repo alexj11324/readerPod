@@ -3363,18 +3363,25 @@ function structuredAuthorEvidenceContainsName(evidenceText: string, authorName: 
 function summaryContainsStandaloneBylineLabel(summary: string | null | undefined, authorName: string): boolean {
   if (!summary) return false;
   const cleanAuthor = authorName.trim();
-  if (!cleanAuthor) return false;
-  const escapedAuthor = escapeRegExpText(cleanAuthor);
-  const completeNameRe = new RegExp(`(^|[^\\p{L}\\p{N}])${escapedAuthor}(?![\\p{L}\\p{N}])`, "iu");
+  const normalizedTarget = normalizeAuthorEvidenceText(cleanAuthor);
+  if (!cleanAuthor || !normalizedTarget) return false;
   const mediaCreditBeforeNameRe = /\b(?:photo|photograph|photography|illustration|image|video|credit)s?\b/i;
   for (const line of summary.split(/\r?\n/)) {
     const match = /^\s*byline:\s*([^.;!?]+)\s*$/i.exec(line.trim());
     if (!match?.[1]) continue;
-    const nameMatch = completeNameRe.exec(match[1]);
-    if (!nameMatch) continue;
-    const targetIndex = nameMatch.index + nameMatch[1].length;
-    const beforeTarget = match[1].slice(0, targetIndex);
-    if (!/\bby\b/i.test(beforeTarget) && !mediaCreditBeforeNameRe.test(beforeTarget)) return true;
+    for (const part of match[1].split(/\s+\|\s+/)) {
+      if (!normalizedTextContainsCompleteName(part, cleanAuthor)) continue;
+      const normalizedPart = normalizeAuthorEvidenceText(part);
+      const targetIndex = normalizedPart.indexOf(normalizedTarget);
+      if (targetIndex < 0) continue;
+      const beforeTarget = normalizedPart.slice(0, targetIndex).trim();
+      if (mediaCreditBeforeNameRe.test(part)) {
+        continue;
+      }
+      const hasByBeforeTarget = /(?:^| )by(?: |$)/.test(beforeTarget);
+      const byIsWriterPrefix = /^(?:written )?by(?: |$)/.test(beforeTarget);
+      if (!hasByBeforeTarget || byIsWriterPrefix) return true;
+    }
   }
   return false;
 }

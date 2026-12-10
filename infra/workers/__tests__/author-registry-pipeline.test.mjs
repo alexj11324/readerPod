@@ -379,6 +379,46 @@ describe("Author Registry V2 — Layer 1 (RSSHub / Radar / Native RSS)", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("accepts an author-branded feed beneath a custom author profile path", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://brandnew-paper.example/team/claire-wu/rss") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Claire Wu</title>
+              <item><title>Report 1</title><link>https://brandnew-paper.example/2026/r1</link></item>
+              <item><title>Report 2</title><link>https://brandnew-paper.example/2026/r2</link></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const articleHtml = `<!doctype html><html><head>
+        <script type="application/ld+json">
+          {"@type":"NewsArticle","author":{"@type":"Person","name":"Claire Wu","url":"https://brandnew-paper.example/team/claire-wu"}}
+        </script>
+      </head><body><p>Story body</p></body></html>`;
+
+      const res = await discoverAuthorViaLayer1({
+        domain: "brandnew-paper.example",
+        authorName: "Claire Wu",
+        isPersonalSite: false,
+        articleUrl: "https://brandnew-paper.example/2026/r1",
+        articleHtml,
+      });
+
+      assert.equal(res.layer, "native_rss");
+      assert.equal(res.feedUrl, "https://brandnew-paper.example/team/claire-wu/rss");
+      assert.equal(res.articles.length, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
 describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", () => {

@@ -836,6 +836,30 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       false,
       "a photography segment in a byline label is not article authorship evidence"
     );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Written-by archive card article",
+          url: "https://news.example/2025/01/04/written-by-archive-card-article",
+          summary: "Byline: Written by Jane Doe",
+        },
+        "Jane Doe"
+      ),
+      true,
+      "a standalone 'Written by' label remains explicit writer evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Unicode-equivalent archive card article",
+          url: "https://news.example/2025/01/04/unicode-equivalent-archive-card-article",
+          summary: "Byline: Sinéad O’Neill",
+        },
+        "Sinead O'Neill"
+      ),
+      true,
+      "Unicode normalization and apostrophe variants must not erase equivalent byline evidence"
+    );
 
     const originalFetch = globalThis.fetch;
     try {
