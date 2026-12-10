@@ -881,6 +881,51 @@ def test_rss_feed_event_notices_are_excluded_before_sufficiency():
     assert not result.is_sufficient, "a filtered book-talk notice must not satisfy the editorial article threshold"
 
 
+def test_feed_event_recordings_with_audio_attachments_remain_media_works():
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Sven Beckert</title>
+<item><title>Book Talk: Capitalism. A Global History</title><link>https://writer.example/events/book-talk-capitalism</link><pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate><enclosure url="https://cdn.writer.example/audio/book-talk-capitalism.mp3" type="audio/mpeg"/></item>
+</channel></rss>"""
+    rss_parsed = parse_feed_payload(
+        rss_xml,
+        feed_url="https://writer.example/feed.xml",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(rss_parsed["articles"]) == 1
+    assert rss_parsed["articles"][0]["content_kind"] == "podcast"
+    assert rss_parsed["articles"][0]["audio_url"] == "https://cdn.writer.example/audio/book-talk-capitalism.mp3"
+
+    json_feed = json.dumps(
+        {
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Sven Beckert",
+            "items": [
+                {
+                    "url": "https://writer.example/events/book-talk-capitalism",
+                    "title": "Book Talk: Capitalism. A Global History",
+                    "date_published": "2026-01-05T00:00:00Z",
+                    "attachments": [
+                        {
+                            "url": "https://cdn.writer.example/audio/book-talk-capitalism.m4a",
+                            "mime_type": "audio/mp4",
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    json_parsed = parse_feed_payload(
+        json_feed,
+        feed_url="https://writer.example/feed.json",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(json_parsed["articles"]) == 1
+    assert json_parsed["articles"][0]["content_kind"] == "podcast"
+    assert json_parsed["articles"][0]["audio_url"] == "https://cdn.writer.example/audio/book-talk-capitalism.m4a"
+
+
 def test_classify_firecrawl_content_kind_publisher_audio_and_podcast_titles():
     assert (
         classify_firecrawl_content_kind(

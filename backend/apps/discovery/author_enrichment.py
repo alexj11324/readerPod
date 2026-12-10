@@ -1027,6 +1027,43 @@ def _extract_entry_cover_image(entry: Any) -> str:
     return str(entry.get("image") or "").strip()
 
 
+def _extract_entry_audio_url(entry: Any) -> str:
+    """Extract a recording enclosure/media attachment from an RSS or Atom entry."""
+    for enc in entry.get("enclosures") or []:
+        if not isinstance(enc, dict):
+            continue
+        href = str(enc.get("href") or enc.get("url") or "").strip()
+        mime = str(enc.get("type") or "").strip().lower()
+        if href and (mime.startswith("audio/") or re.search(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", href, re.IGNORECASE)):
+            return href
+    media_content = entry.get("media_content") or []
+    if isinstance(media_content, list):
+        for media in media_content:
+            if not isinstance(media, dict):
+                continue
+            url = str(media.get("url") or "").strip()
+            mime = str(media.get("type") or "").strip().lower()
+            medium = str(media.get("medium") or "").strip().lower()
+            if url and (mime.startswith("audio/") or medium == "audio"):
+                return url
+    return ""
+
+
+def _extract_json_feed_audio_url(item: dict[str, Any], *, feed_url: str) -> str:
+    """Extract a JSON Feed audio attachment without treating event pages as non-media notices."""
+    attachments = item.get("attachments") or []
+    if not isinstance(attachments, list):
+        return ""
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            continue
+        url = str(attachment.get("url") or "").strip()
+        mime = str(attachment.get("mime_type") or "").strip().lower()
+        if url and (mime.startswith("audio/") or re.search(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", url, re.IGNORECASE)):
+            return urljoin("", url)
+    return ""
+
+
 def _clean_summary_text(raw: str) -> str:
     text = re.sub(r"<[^>]+>", " ", raw or "")
     return re.sub(r"\s+", " ", text).strip()[:400]
@@ -1064,10 +1101,12 @@ def parse_feed_payload(
                 item_published_at = _parse_feed_datetime(item)
                 item_summary = _clean_summary_text(str(item.get("summary") or item.get("content_text") or ""))
                 absolute_item_url = urljoin(feed_url, item_url)
+                item_audio_url = _extract_json_feed_audio_url(item, feed_url=feed_url)
                 item_kind = classify_firecrawl_content_kind(
                     absolute_item_url,
                     title=item_title,
                     summary=item_summary,
+                    audio_url=item_audio_url,
                 )
                 if (
                     _is_retail_bookstore_catalog_url(absolute_item_url)
@@ -1090,6 +1129,7 @@ def parse_feed_payload(
                         "published_at": item_published_at,
                         "cover_image_url": str(item.get("image") or item.get("banner_image") or "").strip(),
                         "content_kind": item_kind,
+                        "audio_url": item_audio_url,
                         "acquisition_layer": acquisition_layer,
                     }
                 )
@@ -1140,10 +1180,12 @@ def parse_feed_payload(
         published_at = _parse_feed_datetime(entry)
         summary = _clean_summary_text(str(entry.get("summary") or entry.get("description") or ""))
         absolute_link = urljoin(feed_url, link)
+        entry_audio_url = _extract_entry_audio_url(entry)
         entry_kind = classify_firecrawl_content_kind(
             absolute_link,
             title=title,
             summary=summary,
+            audio_url=entry_audio_url,
         )
         if (
             _is_retail_bookstore_catalog_url(absolute_link)
@@ -1173,6 +1215,7 @@ def parse_feed_payload(
                 "published_at": published_at,
                 "cover_image_url": _extract_entry_cover_image(entry),
                 "content_kind": entry_kind,
+                "audio_url": entry_audio_url,
                 "acquisition_layer": acquisition_layer,
             }
         )
