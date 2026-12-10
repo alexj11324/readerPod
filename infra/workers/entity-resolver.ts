@@ -258,7 +258,7 @@ async function verifyFeedUrlCandidate(rawUrl: string, baseUrl: string): Promise<
     }
     const prefix = await readResponsePrefix(result.response, FEED_PROBE_BYTES);
     if (!looksLikeFeedDocument(prefix)) return null;
-    return result.finalUrl;
+    return resolved;
   } catch {
     return null;
   } finally {
@@ -285,7 +285,7 @@ async function verifyAvatarUrlCandidate(rawUrl: string, baseUrl: string): Promis
     }
     const contentType = (result.response.headers.get("content-type") || "").toLowerCase();
     await cancelResponseBody(result.response);
-    return contentType.startsWith("image/") ? result.finalUrl : null;
+    return contentType.startsWith("image/") ? resolved : null;
   } catch {
     return null;
   } finally {
