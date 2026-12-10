@@ -3,6 +3,7 @@ import {
   isEdgeCostKillSwitchActive,
   type CostGuardEnv,
 } from "./cost-budget-guard";
+import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { scheduleR2Write } from "./r2-cache";
 
 export interface FolioStreamEnv extends CostGuardEnv {
@@ -197,6 +198,7 @@ async function openVertexFolioStream(
     temperature: number;
     enableGoogleSearch: boolean;
     signal: AbortSignal;
+    isSummaryMode: boolean;
   }
 ): Promise<Response> {
   const accountId = env.CF_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
@@ -211,11 +213,13 @@ async function openVertexFolioStream(
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${params.vertexModel}:streamGenerateContent?alt=sse`;
 
   // Gate D live Edge budget & kill-switch admission BEFORE outbound Vertex fetch
+  const action = params.isSummaryMode ? "folio:summary_sse_stream" : "folio:answer_question_sse_stream";
+  const trigger = params.isSummaryMode ? "user_tap_summary" : "user_tap_folio";
   const admission = admitEdgeVertexCall(env, {
-    action: "folio:sse_stream",
+    action,
     promptChars: params.systemInstruction.length + params.userPrompt.length,
     endpoint,
-    trigger: "user_tap_folio",
+    trigger,
   });
 
   const requestBody: Record<string, unknown> = {
@@ -239,6 +243,7 @@ async function openVertexFolioStream(
         Accept: "text/event-stream",
         "cf-aig-authorization": `Bearer ${token}`,
         "cf-aig-skip-cache": "true",
+        "cf-aig-metadata": edgeAIGatewayMetadata(action, trigger),
       },
       body: JSON.stringify(requestBody),
       signal: params.signal,
@@ -290,6 +295,7 @@ async function openHedgedVertexFolioStream(
     temperature: number;
     enableGoogleSearch: boolean;
     signal?: AbortSignal;
+    isSummaryMode: boolean;
   }
 ): Promise<HedgedFolioStreamWinner> {
   const primaryRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
@@ -402,6 +408,7 @@ async function openHedgedVertexFolioStream(
             temperature: params.temperature,
             enableGoogleSearch: params.enableGoogleSearch,
             signal: ctrl.signal,
+            isSummaryMode: params.isSummaryMode,
           });
           localReader = resp.body!.getReader();
           readers[attemptIdx] = localReader;
@@ -635,6 +642,7 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
           temperature: isSummaryMode ? 0.15 : 0.25,
           enableGoogleSearch: useSearch,
           signal: upstreamAbort.signal,
+          isSummaryMode,
         });
         streamAttemptsLaunched = winner.attemptsLaunched;
         streamWinnerAttempt = winner.winnerAttempt;

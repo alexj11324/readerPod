@@ -573,6 +573,12 @@ def test_ai_gateway_vertex_generate_json_request_and_response_parsing(
     assert card.provider_model == "gemini-3.8-flash"
     assert card.input_tokens == 84
     assert card.output_tokens == 32
+    vertex_metadata = json.loads(captured["headers"]["cf-aig-metadata"])
+    assert vertex_metadata == {
+        "action": "translation:card_metadata",
+        "trigger": "user_tap_translate",
+        "surface": "django_backend",
+    }
 
     # Fallback to /compat/chat/completions when only AI_GATEWAY_COMPAT_URL is configured
     monkeypatch.delenv("CF_AI_GATEWAY_ACCOUNT_ID", raising=False)
@@ -586,6 +592,7 @@ def test_ai_gateway_vertex_generate_json_request_and_response_parsing(
 
     def fake_compat_urlopen(req, timeout=None):
         compat_captured["url"] = req.full_url
+        compat_captured["headers"] = {k.lower(): v for k, v in req.header_items()}
         return _FakeVertexResponse(
             {
                 "model": "google-ai-studio/gemini-2.5-flash",
@@ -620,3 +627,7 @@ def test_ai_gateway_vertex_generate_json_request_and_response_parsing(
     )
     assert compat_card.translated_title == "兼容模式标题"
     assert compat_card.provider_model == "google-ai-studio/gemini-2.5-flash"
+    compat_metadata = json.loads(compat_captured["headers"]["cf-aig-metadata"])
+    assert compat_metadata["action"] == "translation:card_metadata"
+    assert compat_metadata["trigger"] == "user_tap_translate"
+    assert compat_metadata["surface"] == "django_backend"

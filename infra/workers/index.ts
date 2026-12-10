@@ -53,6 +53,7 @@ import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
 import { handleListDynamicVoices } from "./voices";
 import { handleFolioSseStream } from "./folio-stream";
 import { generateArticleSummary, handleAISummarySseStream } from "./ai/summary";
+import { edgeAIGatewayMetadata, type EdgeVertexAIGatewayTrigger } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
@@ -764,6 +765,8 @@ interface VertexGeminiOptions {
   thinkingLevel?: GeminiThinkingLevel;
   temperature?: number;
   enableGoogleSearch?: boolean;
+  action?: string;
+  trigger?: EdgeVertexAIGatewayTrigger;
 }
 
 export async function callVertexGeminiDetailed(
@@ -782,11 +785,13 @@ export async function callVertexGeminiDetailed(
   }
 
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${VERTEX_MODEL}:generateContent`;
+  const action = options.action || "edge:vertex_generate_content";
+  const trigger = options.trigger || "user_tap_translate";
   const admission = admitEdgeVertexCall(env, {
-    action: "edge:vertex_generate_content",
+    action,
     promptChars: systemInstruction.length + userPrompt.length,
     endpoint,
-    trigger: "user_tap_translate",
+    trigger,
   });
   const generationConfig: Record<string, unknown> = {
     temperature: options.temperature ?? 0.15,
@@ -817,6 +822,7 @@ export async function callVertexGeminiDetailed(
         headers: {
           "Content-Type": "application/json",
           "cf-aig-authorization": `Bearer ${token}`,
+          "cf-aig-metadata": edgeAIGatewayMetadata(action, trigger),
         },
         body: serializedBody,
       });
@@ -916,6 +922,8 @@ async function callVertexGeminiStreamResponse(
     temperature?: number;
     thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
     signal?: AbortSignal;
+    action?: string;
+    trigger?: EdgeVertexAIGatewayTrigger;
   } = {}
 ): Promise<Response> {
   const accountId = env.CF_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
@@ -928,11 +936,13 @@ async function callVertexGeminiStreamResponse(
   }
 
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${VERTEX_MODEL}:streamGenerateContent?alt=sse`;
+  const action = options.action || "edge:vertex_stream_generate";
+  const trigger = options.trigger || "user_tap_translate";
   const admission = admitEdgeVertexCall(env, {
-    action: "edge:vertex_stream_generate",
+    action,
     promptChars: systemInstruction.length + userPrompt.length,
     endpoint,
-    trigger: "user_tap_translate",
+    trigger,
   });
   const requestBody = {
     systemInstruction: { parts: [{ text: systemInstruction }] },
@@ -952,6 +962,7 @@ async function callVertexGeminiStreamResponse(
         Accept: "text/event-stream",
         "cf-aig-authorization": `Bearer ${token}`,
         "cf-aig-skip-cache": "true",
+        "cf-aig-metadata": edgeAIGatewayMetadata(action, trigger),
       },
       body: JSON.stringify(requestBody),
       signal: options.signal,
@@ -1010,6 +1021,8 @@ async function openHedgedVertexGeminiStream(
     temperature?: number;
     thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
     signal?: AbortSignal;
+    action?: string;
+    trigger?: EdgeVertexAIGatewayTrigger;
   } = {}
 ): Promise<HedgedVertexStreamWinner> {
   const primaryRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
@@ -1100,6 +1113,8 @@ async function openHedgedVertexGeminiStream(
             temperature: options.temperature,
             thinkingLevel: options.thinkingLevel,
             signal: ctrl.signal,
+            action: options.action,
+            trigger: options.trigger,
           });
           localReader = resp.body?.getReader();
           if (!localReader) {
@@ -1183,12 +1198,15 @@ async function callVertexGemini(
   userPrompt: string,
   responseMimeType: string = "application/json",
   responseSchema?: Record<string, unknown>,
-  thinkingLevel: GeminiThinkingLevel = "LOW"
+  thinkingLevel: GeminiThinkingLevel = "LOW",
+  attribution: Pick<VertexGeminiOptions, "action" | "trigger"> = {}
 ): Promise<string> {
   const result = await callVertexGeminiDetailed(env, systemInstruction, userPrompt, {
     responseMimeType,
     responseSchema,
     thinkingLevel,
+    action: attribution.action,
+    trigger: attribution.trigger,
   });
   return result.text;
 }
@@ -2424,6 +2442,8 @@ export async function handleLiveCoReaderAsk(
           thinkingLevel: "LOW",
           temperature: 0.25,
           enableGoogleSearch: true,
+          action: "folio:answer_question_grounded",
+          trigger: "user_tap_folio",
         });
         const { cleanedMarkdown: withoutFollowUps, followUps } = extractSuggestedFollowUps(grounded.text);
         const { cleanedMarkdown, citations } = extractInlineLocatorCitations(
@@ -2450,7 +2470,10 @@ export async function handleLiveCoReaderAsk(
     }
 
     const qaJsonInstruction = buildFolioQaSystemInstruction(languageDirective, historyDirective, true);
-    const raw = await callVertexGemini(env, qaJsonInstruction, userPrompt, "application/json", undefined, "LOW");
+    const raw = await callVertexGemini(env, qaJsonInstruction, userPrompt, "application/json", undefined, "LOW", {
+      action: "folio:answer_question",
+      trigger: "user_tap_folio",
+    });
     const parsed = JSON.parse(stripJsonCodeFences(raw)) as {
       answer_markdown?: string;
       citations?: Array<{ locator_id: string; quoted_text?: string }>;
@@ -2963,6 +2986,7 @@ async function openFishAudioNativeStream(
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
     "cf-aig-skip-cache": "true",
+    "cf-aig-metadata": edgeAIGatewayMetadata("tts:fish_native_stream", "user_tap_tts"),
     model,
   };
   if (env.CF_AIG_BYOK_ALIAS) {
@@ -3036,6 +3060,7 @@ async function synthesizeViaVercelFishS3Pro(
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
+    "cf-aig-metadata": edgeAIGatewayMetadata("tts:vercel_fish_s3pro", "user_tap_tts"),
     "ai-gateway-protocol-version": "0.0.1",
     "ai-speech-model-specification-version": "4",
     "ai-model-id": "fish-audio/s3-pro",
@@ -3311,6 +3336,7 @@ async function openXiaomiMimoStream(
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
     "cf-aig-skip-cache": "true",
+    "cf-aig-metadata": edgeAIGatewayMetadata("tts:xiaomi_mimo_stream", "user_tap_tts"),
   };
   if (env.CF_AIG_BYOK_ALIAS) {
     headers["cf-aig-byok-alias"] = env.CF_AIG_BYOK_ALIAS;

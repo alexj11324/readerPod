@@ -452,7 +452,14 @@ def test_cloudflare_ai_gateway_provider_zone_c_skip_cache_and_timeout_and_quota(
     assert m_resp.status_code == 200
     assert m_resp.json()["assistant_message"]["verification_status"] == "all_verified"
     # Zone C private article MUST send cf-skip-cache: true and delimit blocks
-    assert captured_kwargs["extra_headers"] == {"cf-skip-cache": "true"}
+    assert captured_kwargs["extra_headers"]["cf-skip-cache"] == "true"
+    folio_metadata = json.loads(captured_kwargs["extra_headers"]["cf-aig-metadata"])
+    assert folio_metadata == {
+        "action": "folio:qa",
+        "trigger": "user_tap_folio",
+        "surface": "django_backend",
+        "privacy_zone": "private",
+    }
     assert "<article_blocks>" in captured_kwargs["messages"][-1]["content"]
 
     # Test cancel on streaming message

@@ -39,6 +39,7 @@ from typesafe_sdk import (
     TypeSafeRateLimitError,
 )
 
+from apps.core.ai_gateway import cloudflare_ai_gateway_metadata
 from apps.discovery.jev.questions import (
     ARTICLE_INTEL_QUESTION_SET_VERSION,
     PAIR_DEDUP_QUESTION_SET_VERSION,
@@ -111,6 +112,17 @@ class _CloudflareUnifiedAIRunTransport(httpx2.BaseTransport):
         raw_model = str(payload.pop("model", DEFAULT_JEV_MODEL))
         cf_model = raw_model if "/" in raw_model else f"typesafe/{raw_model}"
         wrapped_body = json.dumps({"model": cf_model, "input": payload}).encode("utf-8")
+        question_keys = set((payload.get("questions") or {}).keys()) if isinstance(payload, dict) else set()
+        if any(key == "pair_relationship" or key.endswith("_pair_relationship") for key in question_keys):
+            action = "discover:jev_pair_dedup"
+        elif any(key == "topical_relevance" or key.endswith("_topical_relevance") for key in question_keys):
+            action = "discover:jev_related_value"
+        elif any(key == "matches_reader_interests" or key.endswith("_matches_reader_interests") for key in question_keys):
+            action = "discover:jev_personalized_rerank"
+        elif any(key == "content_format" or key.endswith("_content_format") for key in question_keys):
+            action = "discover:jev_article_intel"
+        else:
+            action = "discover:jev_system_one"
 
         forwarded = httpx2.Request(
             method="POST",
@@ -118,6 +130,10 @@ class _CloudflareUnifiedAIRunTransport(httpx2.BaseTransport):
             headers={
                 "Authorization": f"Bearer {self._cf_token}",
                 "cf-aig-gateway-id": self._gateway_id,
+                "cf-aig-metadata": cloudflare_ai_gateway_metadata(
+                    action=action,
+                    trigger="system_discover_jev",
+                ),
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             },

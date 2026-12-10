@@ -379,6 +379,12 @@ def test_jev_sdk_client_persists_once_enforces_budget_cap_and_privacy_guard() ->
     assert gw_requests[0][0] == "https://api.cloudflare.com/client/v4/accounts/acct_cf_1/ai/run"
     assert gw_requests[0][1]["authorization"] == "Bearer cf_ai_run_token"
     assert gw_requests[0][1]["cf-aig-gateway-id"] == "readerpod-ai-gateway"
+    gw_metadata = json.loads(gw_requests[0][1]["cf-aig-metadata"])
+    assert gw_metadata == {
+        "action": "discover:jev_article_intel",
+        "trigger": "system_discover_jev",
+        "surface": "django_backend",
+    }
     assert gw_requests[0][2]["model"] == "typesafe/jev-1.14.0"
     assert gw_requests[0][2]["input"]["state"]["title"] == "AI Gateway Routed Article"
 
