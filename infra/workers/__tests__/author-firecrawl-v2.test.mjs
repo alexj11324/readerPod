@@ -760,6 +760,68 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     }
   });
 
+  it("continues across multiple distinct authoritative author profiles while textual works remain below 20", async () => {
+    const originalFetch = globalThis.fetch;
+    const scrapedProfileUrls = [];
+    const profileUrls = [
+      "https://primary-paper.example/author/elena-vance",
+      "https://second-magazine.example/by/elena-vance",
+      "https://third-journal.example/writers/elena-vance",
+    ];
+
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          return Response.json({
+            success: true,
+            data: {
+              web: profileUrls.map((profileUrl, i) => ({
+                title: `Elena Vance | Profile ${i + 1}`,
+                url: profileUrl,
+              })),
+              news: [],
+            },
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          scrapedProfileUrls.push(body?.url);
+          const host = new URL(body.url).hostname.replace(/^www\./, "");
+          return Response.json({
+            success: true,
+            data: {
+              markdown: buildSampleArchiveMarkdown(1, 1, host, "elena-vance"),
+              links: [],
+              metadata: { sourceURL: body.url, author: "Elena Vance" },
+            },
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Elena Vance",
+          domain: "primary-paper.example",
+          isPersonalSite: false,
+          existingArticlesCount: 0,
+        },
+        { FIRECRAWL_API_KEY: "fc-multi-profile-test" }
+      );
+
+      assert.deepEqual(scrapedProfileUrls, profileUrls);
+      assert.equal(res.articles.filter((a) => a.content_kind === "article").length, 6);
+      assert.ok(res.sameAs.includes("https://second-magazine.example/by/elena-vance"));
+      assert.ok(res.sameAs.includes("https://third-journal.example/writers/elena-vance"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("makes 0 Jev calls when all articles come from an official scraped profile page, and falls back deterministically when Jev is unconfigured", async () => {
     const originalFetch = globalThis.fetch;
     let jevCalled = 0;
