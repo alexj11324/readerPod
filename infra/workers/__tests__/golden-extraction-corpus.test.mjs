@@ -72,6 +72,39 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     assert.equal(full.hero_image_url, metadata.cover?.url);
   });
 
+  it("rejects cross-site canonical identity claims and resolves document-relative media against the fetched URL", async () => {
+    const crossSite = `<!doctype html><html><head>
+      <link rel="canonical" href="https://unrelated.example/their-article">
+      <meta property="og:title" content="Poisoned Claim">
+      </head><body></body></html>`;
+    const poisoned = extractOriginMetadataFromHtml(crossSite, "https://publisher.example/news/story");
+    assert.equal(
+      poisoned.canonical_url,
+      "https://publisher.example/news/story",
+      "publisher-controlled canonical metadata must not re-key content under another site's URL"
+    );
+
+    const sameSiteCanonicalDifferentDirectory = `<!doctype html><html><head>
+      <link rel="canonical" href="https://publisher.example/canonical/story">
+      <meta property="og:title" content="Relative Media Story">
+      <meta property="og:image" content="images/hero.jpg">
+      <script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@type": "VideoObject",
+        embedUrl: "https://www.youtube.com/embed/abc123",
+        thumbnailUrl: "images/video-poster.jpg",
+      })}</script>
+      </head><body><article><p>${"Enough editorial prose for a full extraction fixture. ".repeat(12)}</p><p>${"A second paragraph keeps extraction above threshold. ".repeat(8)}</p></article></body></html>`;
+    const effectiveUrl = "https://publisher.example/news/story";
+    const metadata = extractOriginMetadataFromHtml(sameSiteCanonicalDifferentDirectory, effectiveUrl);
+    assert.equal(metadata.canonical_url, "https://publisher.example/canonical/story");
+    assert.equal(metadata.cover?.url, "https://publisher.example/news/images/hero.jpg");
+
+    const full = await extractArticleFromHtml(sameSiteCanonicalDifferentDirectory, effectiveUrl);
+    assert.equal(full.canonical_url, "https://publisher.example/canonical/story");
+    assert.equal(full.hero_video_poster_url, "https://publisher.example/news/images/video-poster.jpg");
+  });
+
   it("metadata-only fetch reuses URL Resolver's single safe response and blocks SSRF before network access", async () => {
     const html = `<!doctype html><html lang="en"><head>
       <link rel="canonical" href="https://publisher.example/news/real-story">
@@ -223,6 +256,63 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       assert.equal(data.blocks.filter((b) => b.block_type === "image").length, 1, "Inline markdown image must be preserved");
       assert.equal(data.quality_signals.has_cover_image, true);
       assert.equal(data.quality_signals.extracted_image_count, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("Firecrawl Cloud fallback uses shared v2 AI Gateway BYOK transport with cost-gate admission", async () => {
+    const url = "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html";
+    const gatewayUrl = "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2/scrape";
+    const originalFetch = globalThis.fetch;
+    const seen = [];
+    globalThis.fetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("nytimes.com")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (target === gatewayUrl) {
+        seen.push({ target, headers: init?.headers || {}, body: JSON.parse(String(init?.body || "{}")) });
+        return Response.json({
+          success: true,
+          data: {
+            markdown: [
+              "# Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America",
+              "",
+              "WASHINGTON — For more than a decade, Senator Elizabeth Warren has built her political identity around challenging concentrated corporate power.",
+              "",
+              "Now, as the White House pursues sweeping deregulation and tariffs, Ms. Warren is stepping back into the center of the Democratic Party's economic debate.",
+              "",
+              "Allies and critics alike said her return reflects a broader shift inside the party toward economic populism and consumer protection.",
+            ].join("\n"),
+            metadata: {
+              title: "Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America",
+              author: "Shane Goldmacher",
+              ogImage: "https://static01.nyt.com/images/2026/04/05/us/00warren-facebookJumbo.jpg",
+              sourceURL: url,
+              statusCode: 200,
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    try {
+      const response = await handleWebExtract(makeExtractRequest({ url }), {
+        CF_AIG_TOKEN: "aig-test-token",
+        CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+      });
+      assert.equal(response.status, 200);
+      const data = await response.json();
+      assert.equal(data.extractor_provider, "firecrawl");
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].body.url, url);
+      assert.deepEqual(seen[0].body.formats, ["markdown", "html"]);
+      assert.equal(seen[0].body.onlyMainContent, true);
+      assert.equal(seen[0].headers["cf-aig-authorization"], "Bearer aig-test-token");
+      assert.equal(Object.hasOwn(seen[0].headers, "Authorization"), false, "AI Gateway BYOK must inject the provider key");
     } finally {
       globalThis.fetch = originalFetch;
     }

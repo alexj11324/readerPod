@@ -407,6 +407,33 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.equal(fetchCount, 1, "Second lookup must hit R2 cache without upstream HTTP fetch");
   });
 
+  it("fails closed within the total resolver deadline when a publisher stalls the response body", async () => {
+    const stalledUrl = "https://slow-publisher.example/article";
+    const mockFetch = async () => {
+      const stream = new ReadableStream({
+        start() {
+          // Headers arrive, but the body never yields or closes.
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    };
+
+    const started = Date.now();
+    const result = await resolveCanonicalUrl(
+      stalledUrl,
+      {},
+      { waitUntil() {} },
+      { fetchFn: mockFetch, totalTimeoutMs: 300 }
+    );
+
+    assert.equal(result.status, "failed");
+    assert.equal(result.fallbackReason, "body_timeout");
+    assert.ok(Date.now() - started < 2_000, "stalled body must not wait for the default 12s resolver deadline");
+  });
+
   it("invokes Firecrawl fallback ONLY when free resolution fails and ALLOW_PAID_EXTRACTION_FALLBACK=true, and does not double-bill", async () => {
     let firecrawlCalls = 0;
     const mockFetch = async (input) => {
@@ -414,7 +441,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       if (target === APPLE_NEWS_WSJ_URL) {
         return new Response("Temporarily Unavailable", { status: 503 });
       }
-      if (target === "https://api.firecrawl.dev/v1/scrape") {
+      if (target === "https://api.firecrawl.dev/v2/scrape") {
         firecrawlCalls += 1;
         return Response.json({
           success: true,

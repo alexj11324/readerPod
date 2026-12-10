@@ -2,6 +2,11 @@ import { parseHTML } from "linkedom/worker";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import { parseCanonicalFeed } from "./feed-parser";
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
+import {
+  firecrawlFetchJson,
+  resolveFirecrawlTransport,
+  type FirecrawlEnv,
+} from "./author-firecrawl";
 
 export const URL_RESOLVER_MAX_HOPS = 6;
 export const URL_RESOLVER_HOP_TIMEOUT_MS = 8_000;
@@ -72,7 +77,7 @@ export interface UrlResolutionResult {
   firecrawlScrapeData?: FirecrawlScrapePayload;
 }
 
-export interface UrlResolverEnv extends PostHogEnv {
+export interface UrlResolverEnv extends PostHogEnv, FirecrawlEnv {
   CONTENT_BUCKET?: R2Bucket;
   FIRECRAWL_API_KEY?: string;
   ALLOW_PAID_EXTRACTION_FALLBACK?: string;
@@ -85,6 +90,8 @@ export interface ResolveUrlOptions {
   fetchFn?: typeof fetch;
   /** Lower HTML capture ceiling for metadata-only callers; defaults to the full resolver cap. */
   maxHtmlBytes?: number;
+  /** Total resolution deadline including response-body streaming; defaults to 12s. */
+  totalTimeoutMs?: number;
 }
 
 export interface AdapterMatch {
@@ -834,7 +841,7 @@ async function fetchHopSafe(
   }
 }
 
-async function readBoundedHtml(resp: Response, maxBytes: number): Promise<string> {
+async function readBoundedHtml(resp: Response, maxBytes: number, timeoutMs: number): Promise<string> {
   if (!resp.body) {
     const text = await resp.text();
     return text.slice(0, maxBytes);
@@ -842,9 +849,26 @@ async function readBoundedHtml(resp: Response, maxBytes: number): Promise<string
   const reader = resp.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  const deadline = Date.now() + Math.max(1, timeoutMs);
   try {
     while (total < maxBytes) {
-      const { done, value } = await reader.read();
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new Error("body_timeout");
+      }
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const readPromise = reader.read();
+      readPromise.catch(() => {});
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("body_timeout")), remainingMs);
+      });
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await Promise.race([readPromise, timeoutPromise]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      const { done, value } = readResult;
       if (done || !value) break;
       const remaining = maxBytes - total;
       if (value.byteLength > remaining) {
@@ -874,40 +898,38 @@ async function readBoundedHtml(resp: Response, maxBytes: number): Promise<string
 async function resolveUrlViaFirecrawlFallback(
   sourceUrl: string,
   sourceHost: string,
-  apiKey: string,
+  env: UrlResolverEnv | undefined,
   fetchFn: typeof fetch
 ): Promise<{
   targetUrl: string | null;
   scrapeData?: FirecrawlScrapePayload;
   reason?: string;
 }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FIRECRAWL_RESOLVE_TIMEOUT_MS);
+  const transport = resolveFirecrawlTransport(env);
+  if (transport.mode === "unconfigured") {
+    return { targetUrl: null, reason: "firecrawl_unconfigured" };
+  }
   try {
-    const resp = await fetchFn("https://api.firecrawl.dev/v1/scrape", {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
+    const response = await firecrawlFetchJson(transport, "/scrape", {
+      timeoutMs: FIRECRAWL_RESOLVE_TIMEOUT_MS,
+      fetchFn,
+      body: {
         url: sourceUrl,
         formats: ["markdown", "html"],
         onlyMainContent: true,
-      }),
+      },
     });
-    if (!resp.ok) {
-      return { targetUrl: null, reason: `firecrawl_http_${resp.status}` };
+    if (!response.ok) {
+      return { targetUrl: null, reason: response.status ? `firecrawl_http_${response.status}` : "firecrawl_error" };
     }
-    const payload = (await resp.json()) as {
+    const payload = response.data as {
       success?: boolean;
       data?: {
         html?: string;
         markdown?: string;
         metadata?: Record<string, unknown>;
       };
-    };
+    } | null;
     const data = payload?.data;
     if (!data) {
       return { targetUrl: null, reason: "firecrawl_empty_data" };
@@ -935,8 +957,6 @@ async function resolveUrlViaFirecrawlFallback(
   } catch (err) {
     const msg = err instanceof Error ? err.name : "firecrawl_error";
     return { targetUrl: null, reason: msg === "AbortError" ? "firecrawl_timeout" : "firecrawl_error" };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1082,7 +1102,7 @@ export async function resolveCanonicalUrl(
   let firecrawlScrapeData: FirecrawlScrapePayload | undefined;
   const maxHtmlBytes = Math.max(16 * 1024, Math.min(options?.maxHtmlBytes ?? URL_RESOLVER_MAX_HTML_BYTES, URL_RESOLVER_MAX_HTML_BYTES));
 
-  const deadline = startedAt + URL_RESOLVER_TOTAL_TIMEOUT_MS;
+  const deadline = startedAt + Math.max(50, options?.totalTimeoutMs ?? URL_RESOLVER_TOTAL_TIMEOUT_MS);
 
   // 2. Optional adapter pre-fetch resolution (e.g. Techmeme RSS lookup)
   if (activeAdapter?.resolveBeforeFetch) {
@@ -1217,7 +1237,13 @@ export async function resolveCanonicalUrl(
       contentType.includes("text/markdown") || contentType.includes("text/x-markdown");
 
     if (isMarkdown) {
-      prefetchedHtml = await readBoundedHtml(resp, maxHtmlBytes);
+      try {
+        prefetchedHtml = await readBoundedHtml(resp, maxHtmlBytes, deadline - Date.now());
+      } catch {
+        status = "failed";
+        fallbackReason = "body_timeout";
+        break;
+      }
       prefetchedContentType = contentType;
       status = hops.length > 0 ? "resolved" : "direct";
       break;
@@ -1229,7 +1255,14 @@ export async function resolveCanonicalUrl(
       break;
     }
 
-    const html = await readBoundedHtml(resp, maxHtmlBytes);
+    let html: string;
+    try {
+      html = await readBoundedHtml(resp, maxHtmlBytes, deadline - Date.now());
+    } catch {
+      status = "failed";
+      fallbackReason = "body_timeout";
+      break;
+    }
 
     // 3a. Domain adapter deterministic extraction (e.g. Apple News 200 interstitial)
     if (hopAdapter?.extractFromHtml) {
@@ -1317,13 +1350,13 @@ export async function resolveCanonicalUrl(
     Boolean(activeAdapter) &&
     !isDiscoverContext &&
     (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true" &&
-    Boolean((env?.FIRECRAWL_API_KEY || "").trim());
+    resolveFirecrawlTransport(env).mode !== "unconfigured";
 
   if (shouldTryFirecrawlFallback) {
     const fc = await resolveUrlViaFirecrawlFallback(
       sourceUrl,
       initialValidation.url.hostname,
-      (env!.FIRECRAWL_API_KEY || "").trim(),
+      env,
       fetchFn
     );
     creditsUsed = 1;

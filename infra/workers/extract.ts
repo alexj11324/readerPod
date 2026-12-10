@@ -11,6 +11,11 @@ import {
   resolvePublicAvatarUrl,
 } from "./author-registry";
 import {
+  firecrawlFetchJson,
+  resolveFirecrawlTransport,
+  type FirecrawlEnv,
+} from "./author-firecrawl";
+import {
   runApifyWebsiteCrawler,
   type ApifyEnv,
 } from "./apify";
@@ -73,7 +78,7 @@ export type ExtractorProvider =
   | "apify_crawler"
   | "paywall_allowlist_policy";
 
-export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv, CostGuardEnv {
+export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv, CostGuardEnv, FirecrawlEnv {
   IMPORT_QUEUE?: Queue<unknown>;
   PUBLIC_API_ORIGIN?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
@@ -339,7 +344,18 @@ function canonicalDocumentUrl(doc: Document, effectiveUrl: string): string {
   const resolved = resolveHttpUrl(canonicalLink || ogUrl || effectiveUrl, effectiveUrl);
   if (!resolved) return effectiveUrl;
   const safe = validateSafePublicHttpUrl(resolved, effectiveUrl);
-  return safe.ok ? safe.url.toString() : effectiveUrl;
+  if (!safe.ok) return effectiveUrl;
+  try {
+    const effectiveHost = new URL(effectiveUrl).hostname.toLowerCase().replace(/^www\./, "");
+    const canonicalHost = safe.url.hostname.toLowerCase().replace(/^www\./, "");
+    // Publisher-controlled canonical/OG metadata is an identity hint, not authorization to
+    // re-key one site's extracted body under another site's URL. Cross-site canonicalization
+    // must come from URL Resolver's verified redirect/adapter chain instead.
+    if (canonicalHost !== effectiveHost) return effectiveUrl;
+  } catch {
+    return effectiveUrl;
+  }
+  return safe.url.toString();
 }
 
 function classifyOriginCoverKind(
@@ -371,7 +387,7 @@ export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: str
   const metadataInputHtml = headEnd >= 0 ? rawHtml.slice(0, headEnd + "</head>".length) : rawHtml;
   const { document: doc } = parseHTML(metadataInputHtml);
   const canonicalUrl = canonicalDocumentUrl(doc, effectiveUrl);
-  const jsonLd = extractJsonLdMetadata(doc, canonicalUrl);
+  const jsonLd = extractJsonLdMetadata(doc, effectiveUrl);
   const evidence = new Set<string>();
 
   let defuddleMeta: {
@@ -389,7 +405,7 @@ export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: str
     const metadataOnlyHtml = `<!doctype html><html${htmlLangAttr ? ` lang="${htmlLangAttr.replace(/"/g, "&quot;")}"` : ""}>${headHtml}<body></body></html>`;
     const { document: defuddleDoc } = parseHTML(metadataOnlyHtml);
     const parsed = new Defuddle(defuddleDoc, {
-      url: canonicalUrl,
+      url: effectiveUrl,
       useAsync: false,
       removeImages: false,
     }).parse();
@@ -465,17 +481,17 @@ export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: str
   const twitterImageRaw = getMetaContent(doc, ["twitter:image", "twitter:image:src"]);
   const defuddleImageRaw = defuddleMeta?.image || null;
   const rawImage = defuddleImageRaw || ogImageRaw || twitterImageRaw;
-  const resolvedImageRaw = resolveHttpUrl(rawImage, canonicalUrl);
-  const safeImage = resolvedImageRaw ? validateSafePublicHttpUrl(resolvedImageRaw, canonicalUrl) : null;
+  const resolvedImageRaw = resolveHttpUrl(rawImage, effectiveUrl);
+  const safeImage = resolvedImageRaw ? validateSafePublicHttpUrl(resolvedImageRaw, effectiveUrl) : null;
   const resolvedImage = safeImage?.ok ? safeImage.url.toString() : null;
   let cover: OriginCoverCandidate | null = null;
   if (resolvedImage && !NOISE_IMAGE_URL_RE.test(resolvedImage)) {
     let source: OriginCoverCandidate["source"] = "unknown";
-    if (ogImageRaw && normalizedImageDedupKey(resolvedImage) === normalizedImageDedupKey(resolveHttpUrl(ogImageRaw, canonicalUrl) || ogImageRaw)) {
+    if (ogImageRaw && normalizedImageDedupKey(resolvedImage) === normalizedImageDedupKey(resolveHttpUrl(ogImageRaw, effectiveUrl) || ogImageRaw)) {
       source = "open_graph";
     } else if (
       twitterImageRaw &&
-      normalizedImageDedupKey(resolvedImage) === normalizedImageDedupKey(resolveHttpUrl(twitterImageRaw, canonicalUrl) || twitterImageRaw)
+      normalizedImageDedupKey(resolvedImage) === normalizedImageDedupKey(resolveHttpUrl(twitterImageRaw, effectiveUrl) || twitterImageRaw)
     ) {
       source = "twitter_card";
     } else if (defuddleImageRaw) {
@@ -601,6 +617,7 @@ export async function fetchOriginMetadata(
       forceRefresh: options?.forceRefresh,
       context: "discover",
       maxHtmlBytes: maxBytes,
+      totalTimeoutMs: timeoutMs,
     });
     if (resolution.status === "blocked" || resolution.status === "failed" || resolution.status === "unresolved") {
       return {
@@ -2138,7 +2155,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const canonicalUrl = canonicalDocumentUrl(origDoc, effectiveUrl);
 
   // 1. Metadata & untouched-DOM media extraction (pre-Defuddle)
-  const jsonLd = extractJsonLdMetadata(origDoc, canonicalUrl);
+  const jsonLd = extractJsonLdMetadata(origDoc, effectiveUrl);
   const wechatMeta = isWeChat
     ? extractWeChatMetadata(rawHtml, origDoc, effectiveUrl)
     : { nickname: null, author: null, avatarUrl: null, publishedAt: null, title: null };
@@ -3768,29 +3785,23 @@ async function fetchExaContentsFallback(
 
 async function fetchFirecrawlFallback(
   targetUrl: string,
-  apiKey: string
+  env: ExtractEnv | undefined
 ): Promise<WebExtractResponse | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FIRECRAWL_SCRAPE_TIMEOUT_MS);
+  const transport = resolveFirecrawlTransport(env);
+  if (transport.mode === "unconfigured") return null;
 
   try {
-    const resp = await fetch("https://api.firecrawl.dev/v1/scrape", {
-      method: "POST",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
+    const response = await firecrawlFetchJson(transport, "/scrape", {
+      timeoutMs: FIRECRAWL_SCRAPE_TIMEOUT_MS,
+      body: {
         url: targetUrl,
         formats: ["markdown", "html"],
         onlyMainContent: true,
-      }),
+      },
     });
-    if (!resp.ok) return null;
+    if (!response.ok || !response.data) return null;
 
-    const payload = (await resp.json()) as {
+    const payload = response.data as {
       success?: boolean;
       data?: {
         markdown?: string;
@@ -3844,8 +3855,6 @@ async function fetchFirecrawlFallback(
     return best;
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -4700,20 +4709,23 @@ export async function handleWebExtract(
           }
 
           if (isThinExtraction(bestResult)) {
-            const firecrawlKey = (env?.FIRECRAWL_API_KEY || "").trim();
+            const firecrawlTransport = resolveFirecrawlTransport(env);
+            const firecrawlEndpoint = firecrawlTransport.baseUrl
+              ? `${firecrawlTransport.baseUrl}/scrape`
+              : undefined;
             const firecrawlGate =
-              firecrawlKey && !alreadyUsedFirecrawlInResolver
+              firecrawlTransport.mode !== "unconfigured" && !alreadyUsedFirecrawlInResolver
                 ? admitEdgeExtractionFallback(env, {
                     skuId: "firecrawl:cloud",
                     isDiscoverContext,
                     allowPaidExtractionFallback: allowPaidCloudFallback,
-                    endpoint: "https://api.firecrawl.dev/v1/scrape",
+                    endpoint: firecrawlEndpoint,
                   })
                 : { allowed: false };
-            if (!firecrawlKey || alreadyUsedFirecrawlInResolver || !firecrawlGate.allowed) {
+            if (firecrawlTransport.mode === "unconfigured" || alreadyUsedFirecrawlInResolver || !firecrawlGate.allowed) {
               skippedProviders.push("firecrawl");
             } else {
-              const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, firecrawlKey);
+              const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, env);
               bestResult = pickRicherExtraction(bestResult, firecrawlResult);
             }
           }
