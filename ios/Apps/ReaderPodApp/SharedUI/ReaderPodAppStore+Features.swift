@@ -467,8 +467,22 @@ public extension ReaderPodAppStore {
             proseBlockCount: proseCount,
             isTranscriptOrMedia: item.isTranscriptItem
         )
-        guard openAction == .showSkeletonAndFetchFull,
-              let url = URL(string: item.canonicalURL),
+        let canonicalHost = URL(string: item.canonicalURL)?.host ?? item.sourceDomain
+        let hasLegacyInterstitialBlocks = item.blocks.contains(where: {
+            LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        })
+        let isLegacyPaywallNeedingHeal = item.accessState == .paywallPreview && (
+            hasLegacyInterstitialBlocks
+                || LiveWebArticleExtractor.isAggregatorWrapperHost(canonicalHost)
+                || LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(item.title)
+                || (ArticleEditorialMetadata.heroImageURL(for: item) == nil
+                    && LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(item.summary))
+        )
+        let targetURL = isLegacyPaywallNeedingHeal
+            ? (item.appleNewsURL ?? URL(string: item.canonicalURL))
+            : URL(string: item.canonicalURL)
+        guard openAction == .showSkeletonAndFetchFull || isLegacyPaywallNeedingHeal,
+              let url = targetURL,
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             return item
@@ -508,8 +522,20 @@ public extension ReaderPodAppStore {
             if decision.blockedShorterOverwrite {
                 return updated
             }
-            if !extracted.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                updated.title = extracted.title
+            let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidateTitle = extracted.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidateURLForSlugCheck = extracted.canonicalURL ?? URL(string: updated.canonicalURL)
+            let candidateIsSlugFallback = LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(candidateTitle)
+                || (candidateURLForSlugCheck.map {
+                    candidateTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
+                } ?? false)
+            let existingTitleIsReal = !existingTitle.isEmpty
+                && !LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(existingTitle)
+                && !(candidateURLForSlugCheck.map {
+                    existingTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
+                } ?? false)
+            if !candidateTitle.isEmpty && !(candidateIsSlugFallback && existingTitleIsReal) {
+                updated.title = candidateTitle
             }
             if !extracted.authors.isEmpty {
                 updated.authors = extracted.authors
@@ -520,13 +546,36 @@ public extension ReaderPodAppStore {
             if let extractedAvatar = extracted.authorAvatarURL?.absoluteString, !extractedAvatar.isEmpty {
                 updated.authorAvatarURL = extractedAvatar
             }
-            if !extracted.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                updated.summary = extracted.summary
+            let cleanedSummary = extracted.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanedSummary.isEmpty && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(cleanedSummary) {
+                updated.summary = cleanedSummary
+            } else if LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(updated.summary) {
+                updated.summary = ""
             }
-            updated.blocks = extracted.blocks
+            if extracted.accessState == .paywallPreview {
+                let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
+                let existingCleanPreview = updated.blocks.filter {
+                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+                }
+                var mergedBlocks = extracted.blocks
+                if !mergedBlocks.contains(where: { $0.blockType == "cover" }), let existingCover {
+                    mergedBlocks.insert(existingCover, at: 0)
+                }
+                let extractedCleanPreview = mergedBlocks.filter {
+                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+                }
+                if extractedCleanPreview.isEmpty && !existingCleanPreview.isEmpty {
+                    mergedBlocks.append(contentsOf: existingCleanPreview)
+                }
+                updated.blocks = mergedBlocks
+            } else {
+                updated.blocks = extracted.blocks
+            }
             ArticleDocumentProjectionCache.shared.cacheExtracted(
                 articleID: updated.articleID,
-                blocks: extracted.blocks,
+                blocks: updated.blocks,
                 markdownBody: extracted.markdownBody,
                 contentSha256: extracted.contentSha256,
                 tables: extracted.projectedTables,
@@ -556,8 +605,8 @@ public extension ReaderPodAppStore {
             if updated.authorID != nil || extracted.authorAvatarURL != nil {
                 AuthorDirectory.hydrateFrameZeroAuthor(
                     authorID: updated.authorID,
-                    authorName: updated.authors.first ?? updated.authorsDisplay,
-                    domain: updated.sourceDomain,
+                    authorName: updated.authors.first ?? updated.effectiveBylineDisplay,
+                    domain: updated.effectivePublisherDomain,
                     avatarURL: extracted.authorAvatarURL?.absoluteString ?? updated.authorAvatarURL,
                     itemID: updated.id
                 )

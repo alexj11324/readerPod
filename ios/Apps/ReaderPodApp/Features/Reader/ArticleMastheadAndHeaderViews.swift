@@ -78,12 +78,22 @@ struct ArticlePublicationMastheadView: View {
         case .youtube: return "YouTube"
         case .podcast: return "Podcast"
         case .web:
-            let domain = AuthorIdentityMatcher.normalizedDomain(from: item.sourceDomain)
-            if let discoveredSiteName = EditorialBrandMetadataCache.siteName(for: domain),
-               !discoveredSiteName.isEmpty {
-                return discoveredSiteName
+            let effectiveDomain = item.effectivePublisherDomain
+            if !LiveWebArticleExtractor.isAggregatorWrapperHost(effectiveDomain) {
+                if let discoveredSiteName = EditorialBrandMetadataCache.siteName(for: effectiveDomain),
+                   !discoveredSiteName.isEmpty {
+                    return discoveredSiteName
+                }
+                let displayName = LiveWebArticleExtractor.publisherDisplayName(for: effectiveDomain)
+                if !displayName.isEmpty {
+                    return displayName
+                }
             }
-            return domain
+            let fallbackName = item.effectivePublisherDisplayName
+            if !fallbackName.isEmpty && !LiveWebArticleExtractor.isAggregatorWrapperHost(fallbackName) {
+                return fallbackName
+            }
+            return AuthorIdentityMatcher.normalizedDomain(from: item.sourceDomain)
         }
     }
 
@@ -484,6 +494,7 @@ struct ArticleReaderHeaderView: View {
     var authorID: String? = nil
     var preResolvedAvatarURL: URL? = nil
     let formattedPublishDate: String
+    var showReadingTime: Bool = true
     var isSummaryExpanded: Bool = false
     var isTranslating: Bool = false
     let onTapAuthor: () -> Void
@@ -499,15 +510,16 @@ struct ArticleReaderHeaderView: View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onTapAuthor) {
                 HStack(spacing: 12) {
+                    let effectiveDomain = item.effectivePublisherDomain
                     let effectiveAuthorID = authorID ?? item.authorID ?? authorProfile?.authorID
                     let resolvedAvatarURL = remotePortraitURL
                         ?? preResolvedAvatarURL
                         ?? item.authorAvatarURL.flatMap(URL.init(string:))
                         ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
-                        ?? AuthorAvatarCache.url(authorID: effectiveAuthorID, itemID: item.id, authorName: authorDisplayName, domain: item.sourceDomain)
+                        ?? AuthorAvatarCache.url(authorID: effectiveAuthorID, itemID: item.id, authorName: authorDisplayName, domain: effectiveDomain)
                     AuthorPortraitAvatarView(
                         authorName: authorDisplayName,
-                        domain: item.sourceDomain,
+                        domain: effectiveDomain,
                         avatarURL: resolvedAvatarURL,
                         isPersonalSite: authorProfile?.isPersonalSite ?? false,
                         size: 48,
@@ -519,7 +531,11 @@ struct ArticleReaderHeaderView: View {
                             .font(.headline)
                             .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                             .lineLimit(1)
-                        Text("\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read")
+                        Text(
+                            showReadingTime
+                                ? "\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read"
+                                : formattedPublishDate
+                        )
                             .font(.subheadline)
                             .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                             .lineLimit(1)
@@ -530,26 +546,37 @@ struct ArticleReaderHeaderView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
-            .task(id: "\(authorID ?? item.authorID ?? "")|\(item.sourceDomain)|\(authorDisplayName)") {
+            .accessibilityLabel(
+                showReadingTime
+                    ? "Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read"
+                    : "Publisher: \(authorDisplayName), \(formattedPublishDate)"
+            )
+            .task(id: "\(authorID ?? item.authorID ?? "")|\(item.effectivePublisherDomain)|\(authorDisplayName)") {
                 remotePortraitURL = nil
+                let effectiveDomain = item.effectivePublisherDomain
                 let effectiveAuthorID = authorID ?? item.authorID ?? authorProfile?.authorID
-                let hasFrameZeroAvatar = preResolvedAvatarURL != nil
-                    || item.authorAvatarURL.flatMap(URL.init(string:)) != nil
-                    || authorProfile?.avatarURL.flatMap(URL.init(string:)) != nil
-                    || AuthorAvatarCache.url(authorID: effectiveAuthorID, itemID: item.id, authorName: authorDisplayName, domain: item.sourceDomain) != nil
-                guard !hasFrameZeroAvatar, (effectiveAuthorID != nil || !item.sourceDomain.isEmpty) else { return }
+                let validAvatar: (URL?) -> Bool = { url in
+                    guard let url else { return false }
+                    return !LiveWebArticleExtractor.isWrapperAppIconURL(url)
+                }
+                let hasFrameZeroAvatar = validAvatar(preResolvedAvatarURL)
+                    || validAvatar(item.authorAvatarURL.flatMap(URL.init(string:)))
+                    || validAvatar(authorProfile?.avatarURL.flatMap(URL.init(string:)))
+                    || validAvatar(AuthorAvatarCache.url(authorID: effectiveAuthorID, itemID: item.id, authorName: authorDisplayName, domain: effectiveDomain))
+                guard !hasFrameZeroAvatar, (effectiveAuthorID != nil || !effectiveDomain.isEmpty) else { return }
                 let trimmed = authorDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
                 let authorHint = (trimmed.contains(".") && !trimmed.contains(" ")) ? nil : trimmed
                 if let remote = await AuthorDirectory.resolveRemote(
-                    domain: item.sourceDomain,
+                    domain: effectiveDomain,
                     sampleTitle: authorHint,
                     authorID: effectiveAuthorID,
                     xHandle: AuthorIdentityMatcher.extractXHandle(from: item.canonicalURL),
                     articleURL: item.canonicalURL,
                     refresh: false
                 ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorDisplayName, candidate: remote.displayName),
-                   let raw = remote.avatarURL, let url = URL(string: raw) {
+                   let raw = remote.avatarURL,
+                   let url = URL(string: raw),
+                   !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
                     remotePortraitURL = url
                 }
             }

@@ -229,8 +229,75 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
         return nil
     }
 
+    /// Resolves the true underlying publisher domain (e.g. `wsj.com` instead of `apple.news`)
+    /// so mastheads, brand icons, and handoff CTAs never stamp an aggregator wrapper onto a real publication.
+    public var effectivePublisherDomain: String {
+        let normalizedSource = LiveWebArticleExtractor.cleanPublisherHost(for: sourceDomain)
+        if !LiveWebArticleExtractor.isAggregatorWrapperHost(normalizedSource) {
+            return normalizedSource
+        }
+        if let canonicalHost = URL(string: canonicalURL)?.host {
+            let cleanCanonical = LiveWebArticleExtractor.cleanPublisherHost(for: canonicalHost)
+            if !cleanCanonical.isEmpty && !LiveWebArticleExtractor.isAggregatorWrapperHost(cleanCanonical) {
+                return cleanCanonical
+            }
+        }
+        for author in authors {
+            if let resolved = LiveWebArticleExtractor.canonicalPublisherDomain(forDisplayName: author) {
+                return resolved
+            }
+        }
+        return normalizedSource
+    }
+
+    /// Resolves the human-readable publication name (e.g. `"The Wall Street Journal"`),
+    /// preferring the verified underlying publisher over aggregator wrapper hosts like `apple.news`.
+    public var effectivePublisherDisplayName: String {
+        let domain = effectivePublisherDomain
+        if !LiveWebArticleExtractor.isAggregatorWrapperHost(domain) {
+            return LiveWebArticleExtractor.publisherDisplayName(for: domain)
+        }
+        if let firstAuthor = authors.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !firstAuthor.isEmpty,
+           firstAuthor.caseInsensitiveCompare("Apple News") != .orderedSame {
+            return firstAuthor
+        }
+        return LiveWebArticleExtractor.publisherDisplayName(for: domain)
+    }
+
     public var authorsDisplay: String {
         authors.isEmpty ? sourceDomain : authors.joined(separator: ", ")
+    }
+
+    /// Authentic user-facing author/publisher label across Queue, Inbox, Search, Collections,
+    /// and Reader headers — never falls back to raw wrapper hosts like `"apple.news"` or
+    /// `"Apple News"` when `authors` is empty or holds wrapper boilerplate.
+    public var effectiveBylineDisplay: String {
+        let cleanAuthors = authors
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter {
+                !$0.isEmpty
+                    && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0)
+                    && !LiveWebArticleExtractor.isAggregatorWrapperHost($0)
+            }
+        if !cleanAuthors.isEmpty {
+            return cleanAuthors.joined(separator: ", ")
+        }
+        return effectivePublisherDisplayName
+    }
+
+    /// True when reading-time metadata should be displayed in list rows and accessibility labels.
+    /// Hidden on paywalled handoff items holding fewer than 3 authentic prose blocks so `"1 min"`
+    /// never misrepresents a full magazine or newspaper piece.
+    public var shouldDisplayReadingTime: Bool {
+        guard accessState == .paywallPreview else { return true }
+        let proseBlocks = blocks.filter {
+            $0.blockType != "image"
+                && $0.blockType != "video"
+                && $0.blockType != "cover"
+                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        }
+        return proseBlocks.count >= 3
     }
 
     public var toLocalRecord: LocalLibraryRecord {

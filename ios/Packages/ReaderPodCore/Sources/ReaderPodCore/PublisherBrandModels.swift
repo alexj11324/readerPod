@@ -329,7 +329,11 @@ public enum EditorialMastheadPolicy {
         }
         let host = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
         guard !host.isEmpty else { return true }
-        if host == "podcasts.apple.com" || host == "open.spotify.com" || host == "podcasts.beehiiv.com" {
+        if host == "podcasts.apple.com"
+            || host == "open.spotify.com"
+            || host == "podcasts.beehiiv.com"
+            || host == "apple.news"
+            || host.hasSuffix(".apple.news") {
             return true
         }
         for root in rollupUnsafeSubdomainRoots where host.hasSuffix(".\(root)") {

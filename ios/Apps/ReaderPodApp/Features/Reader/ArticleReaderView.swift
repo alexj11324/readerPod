@@ -190,6 +190,7 @@ public struct ArticleReaderView: View {
     private var readerArticleTaskKey: String { liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID }
     private var isBookmarked: Bool { store.isItemSavedInQueue(liveItem) }
     private var theme: ReaderTheme { store.appearance.theme }
+    private var effectiveThemeColorScheme: ColorScheme { theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light) }
     private var hasQueuedPlaceholderBlock: Bool { liveItem.importStatus == "queued" || liveItem.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") } }
     private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
     private var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
@@ -248,7 +249,10 @@ public struct ArticleReaderView: View {
 
                 let currentItem = liveItem
                 let blocks = displayBlocks
-                let previewTextBlocks = blocks.filter { $0.blockType != "image" && $0.blockType != "video" }
+                let previewTextBlocks = blocks.filter {
+                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+                }
                 let articleRefererURL = ImageRefererPolicy.originReferer(forArticleURLString: currentItem.canonicalURL)
                 let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
                     accessState: currentItem.accessState, bodyCompleteness: currentItem.bodyCompleteness,
@@ -256,11 +260,13 @@ public struct ArticleReaderView: View {
                     isTranscriptOrMedia: currentItem.isTranscriptItem
                 )
                 let isPaywallHandoff = openAction == .showPaywallHandoff
-                let isDirectPaywallHandoff = isPaywallHandoff && previewTextBlocks.isEmpty
                 let isAwaitingExtraction = openAction == .showSkeletonAndFetchFull
                     && (isExtractingContent || !hasCompletedExtractionCheck)
-                let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isDirectPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: currentItem)
-                let heroBannerURL: URL? = (isAwaitingExtraction || isDirectPaywallHandoff || heroVideo != nil) ? nil : ArticleEditorialMetadata.heroBannerURL(for: currentItem)
+                let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: currentItem)
+                let heroBannerURL: URL? = (isAwaitingExtraction || heroVideo != nil)
+                    ? nil
+                    : (isPaywallHandoff ? ArticleEditorialMetadata.heroImageURL(for: currentItem) : ArticleEditorialMetadata.heroBannerURL(for: currentItem))
+                let mastheadDomain = currentItem.effectivePublisherDomain
                 let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
                 let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
                 let locatorAliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: currentItem.articleID)
@@ -272,15 +278,11 @@ public struct ArticleReaderView: View {
                     VStack(spacing: 0) {
                         if showBrandMasthead {
                             ArticlePublicationMastheadView(
-                                domain: currentItem.sourceDomain,
+                                domain: mastheadDomain,
                                 sourceType: currentItem.sourceType,
                                 publicationTitle: mastheadTitle,
                                 theme: theme,
-                                onSurfacePolarityChanged: { isDark in
-                                    if resolvedMastheadIsDarkSurface != isDark {
-                                        resolvedMastheadIsDarkSurface = isDark
-                                    }
-                                }
+                                onSurfacePolarityChanged: { if resolvedMastheadIsDarkSurface != $0 { resolvedMastheadIsDarkSurface = $0 } }
                             )
                         }
                         LazyVStack(alignment: .leading, spacing: 18) {
@@ -292,26 +294,26 @@ public struct ArticleReaderView: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                                 ArticleLoadingSkeletonView(theme: theme)
-                            } else if isDirectPaywallHandoff {
-                                PaywallDirectHandoffView(
-                                    item: currentItem,
-                                    theme: theme,
-                                    onOpenOriginal: { presentWebView() },
-                                    onKeepInQueue: { dismiss() }
-                                )
                             } else if isPaywallHandoff {
-                                articleHeader
-                                PaywallPreviewHandoffSection(
-                                    item: currentItem,
-                                    previewBlocks: previewTextBlocks,
-                                    appearance: store.appearance,
+                                articleHeader(isPaywallHandoff: true)
+                                ArticleReaderHeroMediaSection(
+                                    heroVideo: nil,
+                                    heroBannerURL: heroBannerURL,
+                                    heroLoadFailed: heroLoadFailed,
+                                    caption: ArticleEditorialMetadata.heroCaption(for: currentItem),
                                     theme: theme,
-                                    onOpenOriginal: { presentWebView() },
-                                    onArchive: { archiveCurrentArticle() },
-                                    onRemoveFromQueue: { deleteCurrentArticle() }
+                                    onPlayVideo: { activeFullScreenMedia = .video($0) },
+                                    onImageLoadFailed: { heroLoadFailed = true },
+                                    onOpenFullScreenImage: { activeFullScreenMedia = .image($0) }
                                 )
+                                PaywallPreviewHandoffSection(
+                                    item: currentItem, previewBlocks: previewTextBlocks, appearance: store.appearance, theme: theme,
+                                    displayText: { activeDisplayText(for: $0) }, onOpenOriginal: { presentWebView() },
+                                    onArchive: { archiveCurrentArticle() }, onRemoveFromQueue: { deleteCurrentArticle() }
+                                )
+                                .id("paywall_handoff_cta")
                             } else {
-                                articleHeader
+                                articleHeader(isPaywallHandoff: false)
 
                                 if isSummaryExpanded {
                                     InlineArticleSummaryCard(
@@ -689,7 +691,7 @@ public struct ArticleReaderView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("readerpod.audio.highlightActivePassage"))) { handleHeadphoneHighlightNotification($0) }
             .toolbar {
-                if canRunProseFeature {
+                if canRunFullArticleFeatures {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             activeSheet = .folio(selectedBlock: nil, selectedQuote: nil, initialPrompt: nil)
@@ -706,13 +708,13 @@ public struct ArticleReaderView: View {
                         readerTranslateButton
                     }
                     if !isBookmarked { readerBookmarkButton }
-                    if canRunProseFeature { readerPlayButton }
+                    if canRunFullArticleFeatures { readerPlayButton }
                     readerMoreMenuButton
                 }
             }
             .navigationDestination(isPresented: $isShowingAuthorDetail) {
                 AuthorDetailView(
-                    authorName: resolvedAuthorDisplayName, sourceDomain: liveItem.sourceDomain,
+                    authorName: resolvedAuthorDisplayName, sourceDomain: liveItem.effectivePublisherDomain,
                     sourceArticleURL: liveItem.canonicalURL, authorID: resolvedAuthorID,
                     authorAvatarURL: resolvedAuthorAvatarURL?.absoluteString, store: store,
                     onAvatarResolved: { resolvedURL in
@@ -787,6 +789,7 @@ public struct ArticleReaderView: View {
             }
             .fullScreenCover(item: $activeFullScreenMedia) { ReaderFullScreenMediaView(media: $0) }
         }
+        .environment(\.colorScheme, effectiveThemeColorScheme)
         .preferredColorScheme(theme.preferredColorScheme)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -838,7 +841,7 @@ public struct ArticleReaderView: View {
             return resolvedMastheadIsDarkSurface
         }
         return ArticlePublicationMastheadView.predictedIsDarkSurface(
-            domain: currentItem.sourceDomain,
+            domain: currentItem.effectivePublisherDomain,
             sourceType: currentItem.sourceType,
             theme: theme,
             colorScheme: systemColorScheme
@@ -953,39 +956,45 @@ public struct ArticleReaderView: View {
             ?? cachedAuthorProfile?.avatarURL.flatMap(URL.init(string:))
     }
     private var resolvedAuthorDisplayName: String {
-        let raw = liveItem.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let profile = cachedAuthorProfile, raw.isEmpty || raw.contains(".") || raw.caseInsensitiveCompare(liveItem.sourceDomain) == .orderedSame { return profile.displayName }
-        return raw.isEmpty ? liveItem.sourceDomain : raw
+        let raw = liveItem.effectiveBylineDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        let domain = liveItem.effectivePublisherDomain
+        if let profile = cachedAuthorProfile, raw.isEmpty || raw.contains(".") || raw.caseInsensitiveCompare(domain) == .orderedSame { return profile.displayName }
+        return raw.isEmpty ? liveItem.effectivePublisherDisplayName : raw
     }
     private func refreshAuthorIdentityState() {
         let current = liveItem
-        let nextProfile = AuthorDirectory.profile(forAuthorID: current.authorID, authorName: current.authorsDisplay, domain: current.sourceDomain)
-        let rawName = current.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveDomain = current.effectivePublisherDomain
+        let nextProfile = AuthorDirectory.profile(forAuthorID: current.authorID, authorName: current.effectiveBylineDisplay, domain: effectiveDomain)
+        let rawName = current.effectiveBylineDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName: String = {
-            if let profile = nextProfile, rawName.isEmpty || rawName.contains(".") || rawName.caseInsensitiveCompare(current.sourceDomain) == .orderedSame { return profile.displayName }
-            return rawName.isEmpty ? current.sourceDomain : rawName
+            if let profile = nextProfile, rawName.isEmpty || rawName.contains(".") || rawName.caseInsensitiveCompare(effectiveDomain) == .orderedSame { return profile.displayName }
+            return rawName.isEmpty ? current.effectivePublisherDisplayName : rawName
         }()
         let nextID = current.authorID ?? nextProfile?.authorID
-        let nextAvatar = current.authorAvatarURL.flatMap(URL.init(string:))
-            ?? nextProfile?.avatarURL.flatMap(URL.init(string:))
-            ?? AuthorAvatarCache.url(authorID: nextID, itemID: current.id, authorName: displayName, domain: current.sourceDomain)
+        let nextAvatar = [
+            current.authorAvatarURL.flatMap(URL.init(string:)),
+            nextProfile?.avatarURL.flatMap(URL.init(string:)),
+            AuthorAvatarCache.url(authorID: nextID, itemID: current.id, authorName: displayName, domain: effectiveDomain)
+        ].compactMap { $0 }.first { !LiveWebArticleExtractor.isWrapperAppIconURL($0) }
         if cachedAuthorProfile != nextProfile { cachedAuthorProfile = nextProfile }
         if let nextAvatar, cachedAuthorAvatarURL != nextAvatar {
             cachedAuthorAvatarURL = nextAvatar
             authorAvatarRefreshToken += 1
         }
     }
-    private var articleHeader: some View {
+    private func articleHeader(isPaywallHandoff: Bool) -> some View {
         ArticleReaderHeaderView(
             item: liveItem, languageMode: languageMode, targetLanguage: targetLanguage,
             detectedArticleLanguage: detectedArticleLanguage, appearance: store.appearance,
             authorDisplayName: resolvedAuthorDisplayName, authorProfile: resolvedAuthorProfile,
             authorID: resolvedAuthorID, preResolvedAvatarURL: resolvedAuthorAvatarURL,
-            formattedPublishDate: formattedPublishDate, isSummaryExpanded: isSummaryExpanded,
+            formattedPublishDate: formattedPublishDate,
+            showReadingTime: !isPaywallHandoff,
+            isSummaryExpanded: isSummaryExpanded,
             isTranslating: isActivelyTranslatingThisArticle,
             onTapAuthor: { isShowingAuthorDetail = true },
-            onTapSummary: { withAnimation(.snappy(duration: 0.25)) { isSummaryExpanded.toggle() } },
-            onToggleTranslate: { toggleOrStopTranslation() }
+            onTapSummary: isPaywallHandoff ? nil : { withAnimation(.snappy(duration: 0.25)) { isSummaryExpanded.toggle() } },
+            onToggleTranslate: isPaywallHandoff ? nil : { toggleOrStopTranslation() }
         )
     }
 
@@ -1040,8 +1049,9 @@ public struct ArticleReaderView: View {
         dismiss()
     }
 
+    private var canRunFullArticleFeatures: Bool { liveItem.accessState != .paywallPreview && canRunProseFeature }
     private var canRunProseFeature: Bool {
-        liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText) }
     }
     private func requestLiveTranslationsIfNeeded() async {
         guard canRunProseFeature, !(hasPlaceholderOnlyBlocks && !hasCompletedExtractionCheck), languageMode == .bilingual || languageMode == .fullTranslation, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) else { return }

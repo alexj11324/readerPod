@@ -31,7 +31,8 @@ public enum ArticleEditorialMetadata {
     public static func heroBannerURL(for item: LibraryItemViewModel) -> URL? {
         if let coverBlock = item.blocks.first(where: { $0.blockType == "cover" }),
            let mediaRef = coverBlock.mediaRef,
-           let url = URL(string: mediaRef) {
+           let url = URL(string: mediaRef),
+           !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
             return url
         }
         let hasInlineImage = item.blocks.contains(where: { $0.blockType == "image" })
@@ -40,9 +41,9 @@ public enum ArticleEditorialMetadata {
             itemID: item.id,
             canonicalURL: item.canonicalURL,
             title: item.title
-        ), !isLikelySocialShareCardURL(cached) {
+        ), !isLikelySocialShareCardURL(cached), !LiveWebArticleExtractor.isWrapperAppIconURL(cached) {
             let avatarURL = item.authorAvatarURL.flatMap(URL.init(string:))
-                ?? AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.authorsDisplay, domain: item.sourceDomain)
+                ?? AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.effectiveBylineDisplay, domain: item.effectivePublisherDomain)
             if cached != avatarURL {
                 return cached
             }
@@ -57,14 +58,15 @@ public enum ArticleEditorialMetadata {
         }
         if let imageBlock = item.blocks.first(where: { $0.blockType == "image" }),
            let mediaRef = imageBlock.mediaRef,
-           let url = URL(string: mediaRef) {
+           let url = URL(string: mediaRef),
+           !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
             return url
         }
         if let cached = PodcastArtworkCache.url(
             itemID: item.id,
             canonicalURL: item.canonicalURL,
             title: item.title
-        ) {
+        ), !LiveWebArticleExtractor.isWrapperAppIconURL(cached) {
             return cached
         }
         return nil
@@ -82,13 +84,53 @@ public enum ArticleEditorialMetadata {
         if let hero = heroImageURL(for: item) {
             return (hero, false)
         }
-        if let rawAvatar = item.authorAvatarURL, let url = URL(string: rawAvatar) {
+        let effectiveDomain = item.effectivePublisherDomain
+        let trimmedAuthor = item.effectiveBylineDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isVerifiedPersonalSite = AuthorDirectory.curatedSeedProfile(forDomain: effectiveDomain)?.isPersonalSite == true
+            || AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedAuthor)?.isPersonalSite == true
+
+        let isPublicationByline: Bool = {
+            guard !isVerifiedPersonalSite else { return false }
+            if trimmedAuthor.isEmpty { return true }
+            if LiveWebArticleExtractor.canonicalPublisherDomain(forDisplayName: trimmedAuthor) == effectiveDomain {
+                return true
+            }
+            if SourceFaviconView.hasBundledBrand(for: effectiveDomain)
+                && AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: trimmedAuthor, domain: effectiveDomain) {
+                return true
+            }
+            if let siteName = EditorialBrandMetadataCache.siteName(for: effectiveDomain), !siteName.isEmpty {
+                let normSite = siteName.lowercased().hasPrefix("the ")
+                    ? String(siteName.lowercased().dropFirst(4))
+                    : siteName.lowercased()
+                let normAuthor = trimmedAuthor.lowercased().hasPrefix("the ")
+                    ? String(trimmedAuthor.lowercased().dropFirst(4))
+                    : trimmedAuthor.lowercased()
+                if normSite == normAuthor {
+                    return true
+                }
+            }
+            return false
+        }()
+
+        if isPublicationByline {
+            return (nil, false)
+        }
+
+        if let rawAvatar = item.authorAvatarURL,
+           let url = URL(string: rawAvatar),
+           !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
             return (url, true)
         }
-        if let cached = AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.authorsDisplay, domain: item.sourceDomain) {
+        if let cached = AuthorAvatarCache.url(
+            authorID: item.authorID,
+            itemID: item.id,
+            authorName: item.authorsDisplay,
+            domain: effectiveDomain
+        ), !LiveWebArticleExtractor.isWrapperAppIconURL(cached) {
             return (cached, true)
         }
-        if let seed = AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain),
+        if let seed = AuthorDirectory.curatedSeedProfile(forDomain: effectiveDomain),
            seed.isPersonalSite,
            let raw = seed.avatarURL,
            let url = URL(string: raw) {
@@ -107,12 +149,14 @@ public enum ArticleEditorialMetadata {
         let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedSummary = cleanExcerptText(item.summary, strippingTitle: trimmedTitle)
         if !cleanedSummary.isEmpty
+            && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(cleanedSummary)
             && cleanedSummary.caseInsensitiveCompare(trimmedTitle) != .orderedSame {
             return cleanedSummary
         }
         for block in item.blocks where block.blockType == "paragraph" || block.blockType == "blockquote" {
             let cleaned = cleanExcerptText(block.plainText, strippingTitle: trimmedTitle)
             if cleaned.count >= 25
+                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(cleaned)
                 && cleaned.caseInsensitiveCompare(trimmedTitle) != .orderedSame {
                 return cleaned
             }
