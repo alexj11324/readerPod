@@ -491,6 +491,32 @@ describe("author cold-start selection", () => {
   });
 
 
+  it("does not let unresolved exact-name cross-domain duplicates consume first-wave slots", () => {
+    const candidate = (name, category, rank, domain) => ({
+      seed_key: `${category}:${domain}:${name.toLowerCase().replaceAll(" ", "-")}`,
+      author_name: name,
+      primary_domain: domain,
+      primary_category: category,
+      discovery_channel: "test",
+      feed_url: `https://${domain}/feed`,
+      evidence: [{ kind: "author_feed", url: `https://${domain}/feed` }],
+      input_priority: rank,
+    });
+    const result = selectColdStartCandidates(
+      [
+        candidate("Derek Sivers", "independent_blog", 1, "sivers.org"),
+        candidate("Derek Sivers", "independent_blog", 2, "sive.rs"),
+        candidate("Ada Writer", "independent_blog", 3, "ada.example"),
+      ],
+      { traditional_media: 0, substack: 0, medium: 0, independent_blog: 2, x_articles: 0 },
+      2
+    );
+    assert.deepEqual(result.selected.map((entry) => entry.primary_domain), ["sivers.org", "ada.example"]);
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0]?.primary_domain, "sive.rs");
+    assert.equal(result.rejected[0]?.reason, "unresolved_exact_name_duplicate");
+  });
+
   it("removes paid Firecrawl credentials from cold-start queue enrichment environments", () => {
     const baseEnv = {
       FIRECRAWL_API_KEY: "fc-live-key",

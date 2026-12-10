@@ -2188,6 +2188,61 @@ ${framedRows}
       globalThis.fetch = originalFetch;
     }
   });
+  it("follows an author-controlled new-blog migration link only after exact feed verification", async () => {
+    const originalFetch = globalThis.fetch;
+    const migrationItems = Array.from({ length: 20 }, (_, index) =>
+      `<item><title>Migration essay ${index + 1}</title><link>https://newblog.example/new-essay-${index + 1}</link><dc:creator>Scott Alexander</dc:creator></item>`
+    ).join("");
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://oldblog.example/" || url === "https://www.oldblog.example/") {
+          return new Response(
+            `<html><head><title>Old Blog</title><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head><body><p>Thanks for bearing with me. My new blog is at <A HREF="https://newblog.example/">https://newblog.example/</A>.</p><a href="/old-archive-essay">Old archive essay long enough</a></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://oldblog.example/feed.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Old Blog</title><item><title>Old essay</title><link>https://oldblog.example/old-essay</link><dc:creator>Scott Alexander</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://newblog.example/") {
+          return new Response(`<html><head><title>New Blog</title></head><body>New Blog</body></html>`, { status: 200, headers: { "Content-Type": "text/html" } });
+        }
+        if (url === "https://newblog.example/feed") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>New Blog</title>${migrationItems}</channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://oldblog.example/archive" || url === "https://www.oldblog.example/archive") {
+          return new Response(
+            `<html><body><a href="/old-archive-essay">Old archive essay long enough</a></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url.includes("itunes.apple.com/search")) return Response.json({ resultCount: 0, results: [] });
+        return new Response("Not Found", { status: 404 });
+      };
+      const response = await handleAuthorResolve(
+        new Request("https://api.readerpod.internal/v1/authors/resolve?domain=oldblog.example&author=Scott%20Alexander&refresh=1"),
+        undefined,
+        {}
+      );
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.equal(payload.display_name, "Scott Alexander");
+      assert.ok(payload.same_as.includes("https://newblog.example/"));
+      assert.ok(payload.articles.some((article) => article.url === "https://newblog.example/new-essay-1"));
+      assert.ok(payload.articles.some((article) => article.url === "https://oldblog.example/old-essay"));
+      assert.ok(payload.article_count >= 22, "a full migration feed must not crowd out the original site's archive harvest");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("seeds Layer 1 RSSHub discovery from the Wikidata author identity graph", async () => {
     const originalFetch = globalThis.fetch;
     try {

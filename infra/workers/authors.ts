@@ -17,6 +17,7 @@ import { sanitizeArticleUrlForPersistence } from "./author-url";
 import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
 import {
   buildAuthorSlug,
+  discoverAlternateFeedUrlsFromHtml,
   discoverAuthorViaLayer1,
   fetchAndParseFeed,
   feedUrlMatchesProfilePrefix,
@@ -6682,6 +6683,71 @@ async function isWikidataIdentityTrustedForAuthor(
 }
 
 
+function extractAuthorMigrationUrlsFromHtml(html: string, baseUrl: string, currentDomain: string): string[] {
+  const { document } = parseHTML(html);
+  const currentHost = normalizeRegistryDomain(currentDomain);
+  const urls: string[] = [];
+  const seenHosts = new Set<string>();
+  const anchors = Array.from(document.querySelectorAll("a")).slice(0, 500);
+  for (const anchor of anchors) {
+    // Some real legacy blogs use uppercase HREF; linkedom preserves attribute case there.
+    const href = anchor.getAttribute("href") || anchor.getAttribute("HREF");
+    const resolved = resolveAbsoluteHttpUrl(href, baseUrl);
+    if (!resolved) continue;
+    let host = "";
+    try {
+      host = normalizeRegistryDomain(new URL(resolved).hostname);
+    } catch {
+      continue;
+    }
+    if (!host || host === currentHost || seenHosts.has(host)) continue;
+    const context = `${anchor.textContent || ""} ${anchor.parentElement?.textContent || ""}`
+      .replace(/\s+/g, " ")
+      .slice(0, 500);
+    // Migration/moved-site language written on the author's own controlled page is strong
+    // source-recall evidence, but the target still must independently verify the same writer
+    // through an exact author feed before it becomes identity/source memory.
+    if (!/\b(?:my\s+)?new\s+(?:blog|site|newsletter|home)\b|\b(?:moved|moving)\s+(?:to|over\s+to)\b|\bnow\s+writing\s+at\b/i.test(context)) {
+      continue;
+    }
+    seenHosts.add(host);
+    urls.push(resolved);
+    if (urls.length >= 3) break;
+  }
+  return urls;
+}
+
+async function discoverVerifiedAuthorMigrationFeeds(
+  homepagePage: { html: string; finalUrl: string } | null,
+  domain: string,
+  authorName: string
+): Promise<Array<{ sourceUrl: string; feed: ParsedFeedDocument }>> {
+  if (!homepagePage) return [];
+  const migrationUrls = extractAuthorMigrationUrlsFromHtml(homepagePage.html, homepagePage.finalUrl, domain);
+  const verified: Array<{ sourceUrl: string; feed: ParsedFeedDocument }> = [];
+  for (const migrationUrl of migrationUrls.slice(0, 2)) {
+    const migrationPage = await fetchHtmlWithTimeout(migrationUrl, FAST_PROFILE_PROBE_TIMEOUT_MS);
+    const feedCandidates: string[] = [];
+    if (migrationPage) {
+      feedCandidates.push(...discoverAlternateFeedUrlsFromHtml(migrationPage.html, migrationPage.finalUrl));
+    }
+    try {
+      const origin = new URL(migrationPage?.finalUrl || migrationUrl).origin;
+      feedCandidates.push(`${origin}/feed`, `${origin}/feed.xml`, `${origin}/rss.xml`, `${origin}/atom.xml`);
+    } catch {
+      continue;
+    }
+    for (const feedCandidate of Array.from(new Set(feedCandidates)).slice(0, 6)) {
+      const parsed = await fetchVerifiedSeedNativeFeed(feedCandidate, authorName, true);
+      if (parsed) {
+        verified.push({ sourceUrl: migrationUrl, feed: parsed });
+        break;
+      }
+    }
+  }
+  return verified;
+}
+
 async function fetchVerifiedSeedNativeFeed(
   seedFeedUrl: string | null | undefined,
   authorName: string,
@@ -8229,8 +8295,42 @@ async function enrichPersonalSiteAuthor(
     }
   }
 
-  // Supplement with HTML article index when Layer 1 feed didn't yield a full first page (20)
-  if (countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
+  const migrationFeeds = await discoverVerifiedAuthorMigrationFeeds(homepagePage, domain, displayName);
+  for (const migration of migrationFeeds) {
+    sameAs.add(migration.sourceUrl);
+    seedSourceFeeds.push({
+      layer: "native_rss",
+      sourceUrl: migration.sourceUrl,
+      feedUrl: migration.feed.feedUrl,
+      rsshubRoute: null,
+    });
+    if (!feedUrl) feedUrl = migration.feed.feedUrl;
+    fetchedPageUrls.push(migration.feed.feedUrl);
+    for (const a of migration.feed.articles) {
+      appendArticle({
+        title: a.title,
+        url: a.url,
+        published_at: a.published_at,
+        summary: a.summary,
+        source_domain: extractArticleOwnDomain(a.url, domain),
+        source_name: a.source_name || migration.feed.title || displayName,
+        cover_image_url: a.cover_image_url,
+        content_kind: a.content_kind,
+        audio_url: a.audio_url ?? null,
+        evidence_url: migration.feed.feedUrl,
+        evidence_source_url: migration.feed.feedUrl,
+      });
+    }
+  }
+
+  // Supplement the current site's HTML article index when that site itself did not yield a full
+  // first page. Cross-platform migration feeds must not crowd out the original archive: twenty
+  // posts on a migrated newsletter do not prove that the prior site archive was covered.
+  const normalizedCurrentDomain = normalizeRegistryDomain(domain);
+  const currentDomainEditorialCount = countEditorialBibliographyWorks(
+    articles.filter((article) => normalizeRegistryDomain(article.source_domain || extractArticleOwnDomain(article.url, domain)) === normalizedCurrentDomain)
+  );
+  if (currentDomainEditorialCount < MIN_SUFFICIENT_ARTICLES) {
     const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
       canonicalOrigin,
       homepagePage,

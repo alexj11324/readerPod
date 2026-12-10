@@ -825,6 +825,30 @@ function hasVerifiedXArticleSeedEvidence(candidate: ColdStartCandidate): boolean
   });
 }
 
+function normalizeColdStartIdentityUrl(url: string | null | undefined): string {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    parsed.hash = "";
+    parsed.search = "";
+    return `${parsed.hostname.toLowerCase().replace(/^www\./, "")}${parsed.pathname.replace(/\/+$/, "")}`.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function hasStrongColdStartIdentityOverlap(a: ColdStartCandidate, b: ColdStartCandidate): boolean {
+  const handleA = (a.handle || "").trim().replace(/^@+/, "").toLowerCase();
+  const handleB = (b.handle || "").trim().replace(/^@+/, "").toLowerCase();
+  if (handleA && handleB && handleA === handleB) return true;
+  for (const field of ["profile_url", "homepage_url", "feed_url"] as const) {
+    const left = normalizeColdStartIdentityUrl(a[field]);
+    const right = normalizeColdStartIdentityUrl(b[field]);
+    if (left && right && left === right) return true;
+  }
+  return false;
+}
+
 export function selectColdStartCandidates(
   candidates: ColdStartCandidate[],
   quotas: Record<string, number> = { ...AUTHOR_COLD_START_QUOTAS },
@@ -833,6 +857,7 @@ export function selectColdStartCandidates(
   const rejected: ColdStartCandidateRejection[] = [];
   const eligible: ColdStartCandidate[] = [];
   const seenSeeds = new Set<string>();
+  const seenNames = new Map<string, ColdStartCandidate[]>();
   for (const candidate of [...candidates].sort((a, b) => a.input_priority - b.input_priority || a.seed_key.localeCompare(b.seed_key))) {
     const seedDedupe = `${normalizeHost(candidate.primary_domain)}::${normalizeNameKey(candidate.author_name)}`;
     if (!candidate.author_name.trim() || !normalizeHost(candidate.primary_domain)) {
@@ -860,6 +885,19 @@ export function selectColdStartCandidates(
     if (!candidate.article_url && !candidate.feed_url && !candidate.profile_url && !candidate.homepage_url) {
       rejected.push(rejectCandidate(candidate, "no_homepage_feed_route_or_archive_candidate"));
       continue;
+    }
+    const exactNameKey = normalizeNameKey(candidate.author_name);
+    if (exactNameKey) {
+      const priorSameName = seenNames.get(exactNameKey) || [];
+      if (priorSameName.length > 0 && !priorSameName.some((prior) => hasStrongColdStartIdentityOverlap(prior, candidate))) {
+        // Equal normalized names are weak identity evidence only. Do not let ambiguous cross-domain
+        // copies consume two first-wave slots or silently merge possible namesakes; author-controlled
+        // migration links/strong sameAs evidence can still unify them during enrichment.
+        rejected.push(rejectCandidate(candidate, "unresolved_exact_name_duplicate"));
+        continue;
+      }
+      priorSameName.push(candidate);
+      seenNames.set(exactNameKey, priorSameName);
     }
     eligible.push(candidate);
   }
