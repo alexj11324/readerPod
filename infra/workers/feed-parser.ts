@@ -712,10 +712,9 @@ export function parseCanonicalFeed(
     null;
 
   const dcFeed = feed.dc as { creators?: string[] } | undefined;
-  const managingEditor = feed.managingEditor as string | { name?: string } | undefined;
+  // RSS managingEditor is editorial contact metadata, not evidence that they wrote each item.
   const authorName =
     normalizeAuthorLabel(itunesFeed?.author) ||
-    normalizeAuthorLabel(typeof managingEditor === "string" ? managingEditor : managingEditor?.name) ||
     normalizeAuthorLabel(dcFeed?.creators?.[0]) ||
     null;
 

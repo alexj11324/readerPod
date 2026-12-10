@@ -587,7 +587,7 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
       { authorName: "Alice Chen", isPersonalSite: false }
     );
     assert.equal(parsed?.articles.length, 2);
-    assert.equal(parsed?.articles[0].author_name, "Morgan Editor");
+    assert.equal(parsed?.articles[0].author_name, null, "managingEditor must not be credited as the item writer");
     assert.equal(
       isFeedAuthoredByTarget(parsed, "Alice Chen"),
       true,
