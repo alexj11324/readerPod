@@ -14,6 +14,33 @@ const WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php";
 const WIKIDATA_TIMEOUT_MS = 4_000;
 const WIKIDATA_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 
+
+interface WikidataLanguageValue {
+  value?: unknown;
+}
+
+interface WikidataClaim {
+  mainsnak?: {
+    datavalue?: {
+      value?: unknown;
+    };
+  };
+}
+
+interface WikidataEntity {
+  id?: unknown;
+  labels?: Record<string, WikidataLanguageValue | undefined>;
+  descriptions?: Record<string, WikidataLanguageValue | undefined>;
+  sitelinks?: Record<string, { title?: unknown } | undefined>;
+  claims?: Record<string, WikidataClaim[] | undefined>;
+}
+
+function objectRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
 function normalizeIdentityName(value: string): string {
   return value
     .normalize("NFKD")
@@ -23,7 +50,7 @@ function normalizeIdentityName(value: string): string {
     .trim();
 }
 
-function stringClaimValues(entity: any, property: string): string[] {
+function stringClaimValues(entity: WikidataEntity, property: string): string[] {
   const claims = entity?.claims?.[property];
   if (!Array.isArray(claims)) return [];
   const values: string[] = [];
@@ -34,13 +61,16 @@ function stringClaimValues(entity: any, property: string): string[] {
   return Array.from(new Set(values));
 }
 
-function isHumanEntity(entity: any): boolean {
+function isHumanEntity(entity: WikidataEntity): boolean {
   const claims = entity?.claims?.P31;
   if (!Array.isArray(claims)) return false;
-  return claims.some((claim) => claim?.mainsnak?.datavalue?.value?.id === "Q5");
+  return claims.some((claim) => {
+    const value = objectRecord(claim?.mainsnak?.datavalue?.value);
+    return value?.id === "Q5";
+  });
 }
 
-async function fetchWikidataJson(params: Record<string, string>): Promise<any | null> {
+async function fetchWikidataJson(params: Record<string, string>): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), WIKIDATA_TIMEOUT_MS);
   try {
@@ -61,7 +91,7 @@ async function fetchWikidataJson(params: Record<string, string>): Promise<any | 
   }
 }
 
-function entityExactNameMatches(entity: any, normalizedTarget: string): boolean {
+function entityExactNameMatches(entity: WikidataEntity, normalizedTarget: string): boolean {
   const label = entity?.labels?.en?.value;
   return typeof label === "string" && normalizeIdentityName(label) === normalizedTarget;
 }
@@ -78,9 +108,11 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
     type: "item",
     limit: "5",
   });
-  const candidateIds = Array.isArray(search?.search)
-    ? search.search.map((item: any) => item?.id).filter((id: unknown): id is string => typeof id === "string" && /^Q\d+$/.test(id))
-    : [];
+  const searchRecord = objectRecord(search);
+  const searchItems = Array.isArray(searchRecord?.search) ? searchRecord.search : [];
+  const candidateIds = searchItems
+    .map((item: unknown) => objectRecord(item)?.id)
+    .filter((id: unknown): id is string => typeof id === "string" && /^Q\d+$/.test(id));
   if (candidateIds.length === 0) return null;
 
   const entitiesResponse = await fetchWikidataJson({
@@ -90,12 +122,15 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
     languages: "en",
     sitefilter: "enwiki",
   });
-  const entities = entitiesResponse?.entities;
-  if (!entities || typeof entities !== "object") return null;
+  const entitiesRecord = objectRecord(entitiesResponse);
+  const entities = objectRecord(entitiesRecord?.entities) as Record<string, WikidataEntity | undefined> | null;
+  if (!entities) return null;
 
   const exactHumanEntities = candidateIds
     .map((id: string) => entities[id])
-    .filter((entity: any) => entity && isHumanEntity(entity) && entityExactNameMatches(entity, normalizedTarget));
+    .filter((entity: WikidataEntity | undefined): entity is WikidataEntity =>
+      Boolean(entity && isHumanEntity(entity) && entityExactNameMatches(entity, normalizedTarget))
+    );
   if (exactHumanEntities.length !== 1) {
     if (exactHumanEntities.length > 1) {
       return {
@@ -115,8 +150,10 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
 
   const entity = exactHumanEntities[0];
   const qid = typeof entity.id === "string" ? entity.id : candidateIds[0];
-  const label = entity.labels?.en?.value || cleanAuthor;
-  const description = entity.descriptions?.en?.value || null;
+  const labelValue = entity.labels?.en?.value;
+  const descriptionValue = entity.descriptions?.en?.value;
+  const label = typeof labelValue === "string" && labelValue.trim() ? labelValue : cleanAuthor;
+  const description = typeof descriptionValue === "string" && descriptionValue.trim() ? descriptionValue : null;
   const wikipediaTitle = entity.sitelinks?.enwiki?.title;
   const wikipediaUrl = typeof wikipediaTitle === "string" && wikipediaTitle
     ? `https://en.wikipedia.org/wiki/${encodeURIComponent(wikipediaTitle.replace(/ /g, "_"))}`
