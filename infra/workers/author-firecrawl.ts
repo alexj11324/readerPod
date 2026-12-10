@@ -4660,10 +4660,18 @@ export async function enrichAuthorViaFirecrawl(
       return bibliographicRes.results.length;
     };
 
-    const countExplicitlyAttributedTextualSearchHits = () =>
-      countTextualFirecrawlWorks(
-        rawSearchCandidates.filter((candidate) => hasExplicitAuthorAttribution(candidate, cleanAuthor))
+    const countExplicitlyAttributedTextualSearchHits = () => {
+      const countedCandidateKeys = new Set<string>();
+      return countTextualFirecrawlWorks(
+        rawSearchCandidates.filter((candidate) => {
+          if (!hasExplicitAuthorAttribution(candidate, cleanAuthor)) return false;
+          const key = canonicalizeFirecrawlUrl(candidate.url);
+          if (!key || seenArticleUrls.has(key) || countedCandidateKeys.has(key)) return false;
+          countedCandidateKeys.add(key);
+          return true;
+        })
       );
+    };
     const needsTargetedBibliography = () =>
       !isX &&
       Boolean(cleanAuthor) &&

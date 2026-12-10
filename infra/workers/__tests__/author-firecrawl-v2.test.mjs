@@ -1411,6 +1411,57 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     }
   });
 
+  it("does not count duplicate search hits toward the targeted bibliography target", async () => {
+    const originalFetch = globalThis.fetch;
+    const searchQueries = [];
+    const duplicateUrl = "https://opinion.example/essays/existing-sven-essay";
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchQueries.push(body?.query);
+          if (body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [{ title: "Existing essay by Sven Beckert", url: duplicateUrl }],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          forceTrigger: true,
+          existingArticlesCount: 19,
+          existingArticleUrls: [duplicateUrl],
+        },
+        { FIRECRAWL_API_KEY: "fc-duplicate-target-test" }
+      );
+
+      assert.ok(
+        searchQueries.includes('"Sven Beckert" guest columnist'),
+        "a duplicate hit already present in the bibliography must not satisfy the target and suppress the next facet"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("rejects site-wide PBS recommendations unless the candidate page carries exact author evidence", async () => {
     const originalFetch = globalThis.fetch;
     const correctCapitalism = "https://www.pbs.org/newshour/nation/west-got-rich-modern-capitalism-born";
