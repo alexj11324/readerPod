@@ -1073,12 +1073,15 @@ public extension ReaderPodAppStore {
         }
         RemoteImageCache.shared.clearMemoryCache()
         URLCache.shared.removeAllCachedResponses()
+        scheduleSpotlightCacheClear()
     }
 
     func deleteAccountAndWipeLocalData() {
+        let previousAccountID = lastReconciledSpotlightAccountID ?? activeSpotlightAccountID
         audioPlayer.stop()
         dismissUndo()
         wipeAllPersistedLocalDataForAccountDeletion()
+        scheduleSpotlightAccountDeletion(previousAccountID: previousAccountID)
 
         // Wipe all integration credentials stored in Keychain.
         let credentialKeys: [IntegrationCredentialKey] = [
