@@ -477,6 +477,75 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.equal(fallbackOk.creditsUsed, 1);
     assert.equal(firecrawlCalls, 1);
     assert.ok(fallbackOk.firecrawlScrapeData?.markdown?.includes("Recovered paragraph"));
+
+    // Cost kill switch is a hard fail-closed gate even when paid fallback is explicitly enabled.
+    const killSwitchBlocked = await resolveCanonicalUrl(
+      APPLE_NEWS_WSJ_URL,
+      {
+        FIRECRAWL_API_KEY: "fc-test-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+        COST_KILL_SWITCH: "true",
+      },
+      { waitUntil() {} },
+      { fetchFn: mockFetch }
+    );
+    assert.equal(killSwitchBlocked.status, "failed");
+    assert.equal(killSwitchBlocked.creditsUsed, 0);
+    assert.equal(firecrawlCalls, 1, "cost kill switch must prevent a second paid Firecrawl scrape");
+  });
+
+  it("does not start or overrun the paid wrapper scrape after the resolver deadline is exhausted", async () => {
+    let firecrawlCalls = 0;
+    const delayedFailureFetch = async (input) => {
+      const target = typeof input === "string" ? input : input.toString();
+      if (target === APPLE_NEWS_WSJ_URL) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return new Response("Temporarily Unavailable", { status: 503 });
+      }
+      if (target === "https://api.firecrawl.dev/v2/scrape") {
+        firecrawlCalls += 1;
+        return Response.json({ success: true, data: { markdown: "late", metadata: {} } });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    };
+
+    const noTimeLeft = await resolveCanonicalUrl(
+      APPLE_NEWS_WSJ_URL,
+      { FIRECRAWL_API_KEY: "fc-test-key", ALLOW_PAID_EXTRACTION_FALLBACK: "true" },
+      { waitUntil() {} },
+      { fetchFn: delayedFailureFetch, totalTimeoutMs: 300 }
+    );
+    assert.equal(noTimeLeft.status, "failed");
+    assert.equal(noTimeLeft.fallbackReason, "resolver_timeout");
+    assert.equal(noTimeLeft.creditsUsed, 0);
+    assert.equal(firecrawlCalls, 0, "paid fallback must not start when the total resolver deadline has effectively expired");
+
+    const hangingFirecrawlFetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input.toString();
+      if (target === APPLE_NEWS_WSJ_URL) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return new Response("Temporarily Unavailable", { status: 503 });
+      }
+      if (target === "https://api.firecrawl.dev/v2/scrape") {
+        firecrawlCalls += 1;
+        return await new Promise((resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    };
+
+    const started = Date.now();
+    const bounded = await resolveCanonicalUrl(
+      APPLE_NEWS_WSJ_URL,
+      { FIRECRAWL_API_KEY: "fc-test-key", ALLOW_PAID_EXTRACTION_FALLBACK: "true" },
+      { waitUntil() {} },
+      { fetchFn: hangingFirecrawlFetch, totalTimeoutMs: 600 }
+    );
+    assert.equal(bounded.status, "failed");
+    assert.equal(bounded.creditsUsed, 1);
+    assert.equal(firecrawlCalls, 1);
+    assert.ok(Date.now() - started < 1_500, "paid wrapper scrape must inherit the remaining resolver deadline rather than its own 18s timeout");
   });
 
   it("marks Apple News interstitial with no external URL as unresolved/fetch_failed and NEVER ingests interstitial text", async () => {

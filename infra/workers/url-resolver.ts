@@ -7,6 +7,7 @@ import {
   resolveFirecrawlTransport,
   type FirecrawlEnv,
 } from "./author-firecrawl";
+import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-guard";
 
 export const URL_RESOLVER_MAX_HOPS = 6;
 export const URL_RESOLVER_HOP_TIMEOUT_MS = 8_000;
@@ -77,7 +78,7 @@ export interface UrlResolutionResult {
   firecrawlScrapeData?: FirecrawlScrapePayload;
 }
 
-export interface UrlResolverEnv extends PostHogEnv, FirecrawlEnv {
+export interface UrlResolverEnv extends PostHogEnv, FirecrawlEnv, CostGuardEnv {
   CONTENT_BUCKET?: R2Bucket;
   FIRECRAWL_API_KEY?: string;
   ALLOW_PAID_EXTRACTION_FALLBACK?: string;
@@ -899,7 +900,8 @@ async function resolveUrlViaFirecrawlFallback(
   sourceUrl: string,
   sourceHost: string,
   env: UrlResolverEnv | undefined,
-  fetchFn: typeof fetch
+  fetchFn: typeof fetch,
+  timeoutMs: number = FIRECRAWL_RESOLVE_TIMEOUT_MS
 ): Promise<{
   targetUrl: string | null;
   scrapeData?: FirecrawlScrapePayload;
@@ -911,7 +913,7 @@ async function resolveUrlViaFirecrawlFallback(
   }
   try {
     const response = await firecrawlFetchJson(transport, "/scrape", {
-      timeoutMs: FIRECRAWL_RESOLVE_TIMEOUT_MS,
+      timeoutMs,
       fetchFn,
       body: {
         url: sourceUrl,
@@ -1345,40 +1347,62 @@ export async function resolveCanonicalUrl(
 
   // 4. Paid Firecrawl Fallback — ONLY when free resolution failed/unresolved on an adapter/interstitial URL
   //    AND budget/policy gate explicitly allows paid fallback.
-  const shouldTryFirecrawlFallback =
+  const allowPaidFallback =
+    (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true";
+  const firecrawlTransport = resolveFirecrawlTransport(env);
+  const firecrawlEndpoint = firecrawlTransport.baseUrl
+    ? `${firecrawlTransport.baseUrl}/scrape`
+    : undefined;
+  const firecrawlFallbackEligible =
     (status === "unresolved" || status === "failed") &&
     Boolean(activeAdapter) &&
     !isDiscoverContext &&
-    (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true" &&
-    resolveFirecrawlTransport(env).mode !== "unconfigured";
+    allowPaidFallback;
+  const firecrawlGate =
+    firecrawlFallbackEligible && firecrawlTransport.mode !== "unconfigured"
+      ? admitEdgeExtractionFallback(env, {
+          skuId: "firecrawl:cloud",
+          isDiscoverContext,
+          allowPaidExtractionFallback: allowPaidFallback,
+          endpoint: firecrawlEndpoint,
+        })
+      : { allowed: false as const };
+  const firecrawlRemainingMs = deadline - Date.now();
+  const shouldTryFirecrawlFallback = firecrawlFallbackEligible && firecrawlGate.allowed;
 
   if (shouldTryFirecrawlFallback) {
-    const fc = await resolveUrlViaFirecrawlFallback(
-      sourceUrl,
-      initialValidation.url.hostname,
-      env,
-      fetchFn
-    );
-    creditsUsed = 1;
-    if (fc.targetUrl) {
-      const nextValidation = validateSafePublicHttpUrl(fc.targetUrl, sourceUrl);
-      if (nextValidation.ok) {
-        hops.push({
-          url: nextValidation.url.toString(),
-          status: 200,
-          kind: "firecrawl_metadata",
-        });
-        currentUrl = nextValidation.url;
-        providerUsed = "firecrawl_fallback";
-        status = "resolved";
-        fallbackReason = null;
-        firecrawlScrapeData = fc.scrapeData;
-      } else {
-        status = "blocked";
-        fallbackReason = `unsafe_firecrawl_target_${nextValidation.reason}`;
-      }
+    if (firecrawlRemainingMs <= 200) {
+      status = "failed";
+      fallbackReason = "resolver_timeout";
     } else {
-      fallbackReason = fc.reason || fallbackReason || "firecrawl_fallback_failed";
+      const fc = await resolveUrlViaFirecrawlFallback(
+        sourceUrl,
+        initialValidation.url.hostname,
+        env,
+        fetchFn,
+        Math.min(FIRECRAWL_RESOLVE_TIMEOUT_MS, firecrawlRemainingMs)
+      );
+      creditsUsed = 1;
+      if (fc.targetUrl) {
+        const nextValidation = validateSafePublicHttpUrl(fc.targetUrl, sourceUrl);
+        if (nextValidation.ok) {
+          hops.push({
+            url: nextValidation.url.toString(),
+            status: 200,
+            kind: "firecrawl_metadata",
+          });
+          currentUrl = nextValidation.url;
+          providerUsed = "firecrawl_fallback";
+          status = "resolved";
+          fallbackReason = null;
+          firecrawlScrapeData = fc.scrapeData;
+        } else {
+          status = "blocked";
+          fallbackReason = `unsafe_firecrawl_target_${nextValidation.reason}`;
+        }
+      } else {
+        fallbackReason = fc.reason || fallbackReason || "firecrawl_fallback_failed";
+      }
     }
   }
 
