@@ -613,6 +613,25 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     assert.equal(parsed?.articles[0].audio_url, "https://cdn.writer.example/audio/book-talk-capitalism.mp3");
   });
 
+
+  it("preserves extensionless Media RSS recordings marked only by medium", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel><title>Writer Feed</title>
+          <item>
+            <title>Book Talk: Extensionless Recording</title>
+            <link>https://writer.example/events/extensionless-recording</link>
+            <pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate>
+            <media:content url="https://cdn.writer.example/audio/book-talk-capitalism" medium="audio" />
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://writer.example/feed.xml", "application/rss+xml");
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(parsed?.articles[0].content_kind, "podcast");
+    assert.equal(parsed?.articles[0].audio_url, "https://cdn.writer.example/audio/book-talk-capitalism");
+  });
+
   it("rejects misconfigured CMS feeds that serve unrelated site-wide authors on an author slug URL", async () => {
     const originalFetch = globalThis.fetch;
     try {

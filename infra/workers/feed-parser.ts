@@ -279,9 +279,15 @@ function appendMediaNamespacePlaybackEnclosures(
       const resolved = resolveFeedUrl(rawUrl, baseUrl);
       if (!resolved) continue;
       if (enclosures.some((existing) => existing.url === resolved)) continue;
+      const normalizedType =
+        typeof rec.type === "string" && rec.type.trim()
+          ? rec.type
+          : medium === "audio" || medium === "video"
+            ? `${medium}/*`
+            : medium || null;
       enclosures.push({
         url: resolved,
-        type: typeof rec.type === "string" ? rec.type : medium || null,
+        type: normalizedType,
         length: typeof rec.fileSize === "number" ? rec.fileSize : null,
       });
     }
