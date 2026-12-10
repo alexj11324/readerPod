@@ -23,7 +23,7 @@ import {
   handleAuthorResolve,
   type AuthorEnrichQueueMessage,
 } from "./authors";
-import { handleAuthorColdStartRun } from "./author-cold-start";
+import { handleAuthorColdStartQueue, handleAuthorColdStartRun, type AuthorColdStartQueueMessage } from "./author-cold-start";
 import { normalizeRssHubBaseUrl } from "./author-rsshub";
 import { RssHubContainer, stopRssHubContainer } from "./rsshub-container";
 import {
@@ -3055,7 +3055,7 @@ export default {
       if (limited) return limited;
       return handleAuthorBatchLookup(request, env);
     }
-    if (request.method === "POST" && url.pathname === "/v1/authors/cold-start/run") {
+    if ((request.method === "POST" || request.method === "GET") && url.pathname === "/v1/authors/cold-start/run") {
       if (!hasValidWorkerSecret(request, env)) {
         return Response.json(
           { code: "UNAUTHORIZED", message: "Valid worker secret required" },
@@ -3456,6 +3456,7 @@ export default {
       | IngestionQueueMessage
       | DiscoverPrewarmQueueMessage
       | AuthorEnrichQueueMessage
+      | AuthorColdStartQueueMessage
       | PublisherBrandEnrichQueueMessage
       | DiscoverMetadataEnrichQueueMessage
       | DiscoverCatalogPgSyncQueueMessage
@@ -3466,6 +3467,7 @@ export default {
   ): Promise<void> {
     const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
     const authorEnrichMessages: Message<AuthorEnrichQueueMessage>[] = [];
+    const authorColdStartMessages: Message<AuthorColdStartQueueMessage>[] = [];
     const publisherBrandEnrichMessages: Message<PublisherBrandEnrichQueueMessage>[] = [];
     const discoverMetadataMessages: Message<DiscoverMetadataEnrichQueueMessage>[] = [];
     const discoverCatalogSyncMessages: Message<DiscoverCatalogPgSyncQueueMessage>[] = [];
@@ -3478,6 +3480,8 @@ export default {
         prewarmMessages.push(message as Message<DiscoverPrewarmQueueMessage>);
       } else if (body && body.kind === "author_enrich") {
         authorEnrichMessages.push(message as Message<AuthorEnrichQueueMessage>);
+      } else if (body && body.kind === "author_cold_start") {
+        authorColdStartMessages.push(message as Message<AuthorColdStartQueueMessage>);
       } else if (body && body.kind === "publisher_brand_enrich") {
         publisherBrandEnrichMessages.push(message as Message<PublisherBrandEnrichQueueMessage>);
       } else if (body && body.kind === "discover_metadata_enrich") {
@@ -3495,6 +3499,13 @@ export default {
     // providers and without deleting the shared `IMPORT_QUEUE` or affecting `import_job` messages.
     if (prewarmMessages.length > 0) {
       drainLegacyPrewarmMessages(prewarmMessages);
+    }
+
+
+    // First-1,000-author cold-start orchestration is itself queue-backed because source
+    // harvesting is a long-running operator job; it fans out author_enrich messages.
+    if (authorColdStartMessages.length > 0) {
+      await handleAuthorColdStartQueue(authorColdStartMessages, env);
     }
 
     // Author Registry V2 async metadata/avatar/bibliography enrichment (`kind: "author_enrich"`).

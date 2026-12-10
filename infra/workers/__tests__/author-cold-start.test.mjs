@@ -8,7 +8,9 @@ import {
   fetchTraditionalMediaSitemapCandidates,
   fetchKagiSmallWebCandidates,
   fetchXWorkMindArticleCandidates,
+  handleAuthorColdStartRun,
   parseXWorkMindArticleRankingEntries,
+  processAuthorColdStartQueueMessage,
   runColdStartAuthorSelection,
   selectColdStartCandidates,
 } from "../author-cold-start.ts";
@@ -697,6 +699,49 @@ describe("author cold-start selection", () => {
     assert.equal(queue.sent[1]?.feedUrl, "https://writer.example/new-feed.xml");
   });
 
+
+
+  it("queues long-running cold-start harvests and records resumable run status", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const response = await handleAuthorColdStartRun(
+      new Request("https://worker.test/v1/authors/cold-start/run", {
+        method: "POST",
+        body: JSON.stringify({
+          max_selections: 1,
+          include_substack: false,
+          include_medium: false,
+          include_traditional_sitemaps: false,
+          include_xworkmind: false,
+          include_kagi_small_web: false,
+        }),
+      }),
+      undefined,
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }
+    );
+    assert.equal(response.status, 202);
+    const accepted = await response.json();
+    assert.equal(accepted.state, "queued");
+    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent[0]?.kind, "author_cold_start");
+    const message = {
+      body: queue.sent[0],
+      attempts: 1,
+      ack() { this.acked = true; },
+      retry() { this.retried = true; },
+    };
+    await processAuthorColdStartQueueMessage(message, { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue });
+    assert.equal(message.acked, true);
+    const statusResponse = await handleAuthorColdStartRun(
+      new Request(`https://worker.test/v1/authors/cold-start/run?run_id=${encodeURIComponent(accepted.run_id)}`),
+      undefined,
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }
+    );
+    const status = await statusResponse.json();
+    assert.equal(status.state, "completed");
+    assert.equal(status.selected_count, 0);
+    assert.equal(status.queued_count, 0);
+  });
 
   it("does not let a finished no-work dedup cooldown consume a cold-start slot", async () => {
     const bucket = createMemoryR2();

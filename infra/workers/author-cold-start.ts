@@ -31,6 +31,59 @@ type ColdStartCategory = (typeof CATEGORY_ORDER)[number];
 
 type FetchLike = typeof fetch;
 
+export interface ColdStartRunOptions {
+  maxSelections?: number;
+  catalogLimit?: number;
+  substackMaxCategories?: number;
+  substackMaxPagesPerCategory?: number;
+  substackMinIntervalMs?: number;
+  includeSubstack?: boolean;
+  includeMedium?: boolean;
+  includeTraditionalSitemaps?: boolean;
+  traditionalMaxProfilesPerSource?: number;
+  traditionalMinIntervalMs?: number;
+  includeXWorkMind?: boolean;
+  xworkmindMaxEntriesPerSort?: number;
+  includeKagiSmallWeb?: boolean;
+  kagiMaxEntries?: number;
+  kagiMaxAuthors?: number;
+  mediumMaxTags?: number;
+  mediumMinIntervalMs?: number;
+  quotas?: Partial<Record<string, number>>;
+}
+
+export interface AuthorColdStartQueueMessage {
+  kind: "author_cold_start";
+  runId: string;
+  requestedAt: string;
+  options?: ColdStartRunOptions;
+}
+
+interface ColdStartRunStatus {
+  schema_version: 1;
+  run_id: string;
+  state: "queued" | "running" | "completed" | "failed";
+  requested_at: string;
+  started_at?: string;
+  completed_at?: string;
+  failed_at?: string;
+  error?: string;
+  selected_count?: number;
+  queued_count?: number;
+  manifest_key?: string;
+}
+
+function coldStartRunStatusKey(runId: string): string {
+  return `${AUTHOR_COLD_START_MANIFEST_PREFIX}runs/${runId}.status.json`;
+}
+
+async function writeColdStartRunStatus(bucket: R2Bucket | undefined, status: ColdStartRunStatus): Promise<void> {
+  if (!bucket) return;
+  await bucket.put(coldStartRunStatusKey(status.run_id), JSON.stringify(status), {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+  });
+}
+
 
 interface SubstackPerson {
   id?: unknown;
@@ -1659,27 +1712,11 @@ function enrichmentJobQueuedOrInProgress(result: {
 
 export async function runColdStartAuthorSelection(
   env: AuthorRegistryEnv,
-  options: {
-    maxSelections?: number;
-    catalogLimit?: number;
-    substackMaxCategories?: number;
-    substackMaxPagesPerCategory?: number;
-    substackMinIntervalMs?: number;
-    includeSubstack?: boolean;
-    includeMedium?: boolean;
-    includeTraditionalSitemaps?: boolean;
-    traditionalMaxProfilesPerSource?: number;
-    traditionalMinIntervalMs?: number;
-    includeXWorkMind?: boolean;
-    xworkmindMaxEntriesPerSort?: number;
-    includeKagiSmallWeb?: boolean;
-    kagiMaxEntries?: number;
-    kagiMaxAuthors?: number;
-    mediumMaxTags?: number;
-    mediumMinIntervalMs?: number;
+  options: ColdStartRunOptions & {
     quotas?: Partial<Record<ColdStartCategory, number>>;
     fetchImpl?: FetchLike;
     nowIso?: string;
+    runId?: string;
   } = {}
 ): Promise<ColdStartManifest> {
   const nowIso = options.nowIso || new Date().toISOString();
@@ -1945,7 +1982,7 @@ export async function runColdStartAuthorSelection(
   const runHash = await sha256Hex(`${nowIso}:${selection.selected.map((candidate) => candidate.seed_key).join(",")}`);
   const manifest: ColdStartManifest = {
     schema_version: 1,
-    run_id: `${nowIso.slice(0, 10)}-${runHash.slice(0, 12)}`,
+    run_id: options.runId || `${nowIso.slice(0, 10)}-${runHash.slice(0, 12)}`,
     generated_at: nowIso,
     target_total: AUTHOR_COLD_START_TARGET,
     quota_targets: { ...selection.quota_targets },
@@ -1979,45 +2016,195 @@ export async function runColdStartAuthorSelection(
   return manifest;
 }
 
+function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL): ColdStartRunOptions {
+  const numeric = (value: unknown): number | undefined => {
+    const parsed = Number.parseInt(String(value ?? ""), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  };
+  const flag = (bodyValue: unknown, queryName: string): boolean | undefined => {
+    if (typeof bodyValue === "boolean") return bodyValue;
+    const queryValue = url.searchParams.get(queryName);
+    if (queryValue === "true") return true;
+    if (queryValue === "false") return false;
+    return undefined;
+  };
+  const quotas = body.quotas && typeof body.quotas === "object" && !Array.isArray(body.quotas)
+    ? Object.fromEntries(
+        Object.entries(body.quotas as Record<string, unknown>)
+          .map(([key, value]) => [key, Number.parseInt(String(value ?? ""), 10)] as const)
+          .filter(([, value]) => Number.isFinite(value) && value >= 0)
+      )
+    : undefined;
+  return {
+    maxSelections: numeric(body.max_selections ?? url.searchParams.get("max_selections")),
+    catalogLimit: numeric(body.catalog_limit ?? url.searchParams.get("catalog_limit")),
+    substackMaxCategories: numeric(body.substack_max_categories ?? url.searchParams.get("substack_max_categories")),
+    substackMaxPagesPerCategory: numeric(body.substack_max_pages ?? url.searchParams.get("substack_max_pages")),
+    substackMinIntervalMs: numeric(body.substack_min_interval_ms ?? url.searchParams.get("substack_min_interval_ms")),
+    includeSubstack: flag(body.include_substack, "include_substack"),
+    includeMedium: flag(body.include_medium, "include_medium"),
+    includeTraditionalSitemaps: flag(body.include_traditional_sitemaps, "include_traditional_sitemaps"),
+    traditionalMaxProfilesPerSource: numeric(
+      body.traditional_max_profiles_per_source ?? url.searchParams.get("traditional_max_profiles_per_source")
+    ),
+    traditionalMinIntervalMs: numeric(body.traditional_min_interval_ms ?? url.searchParams.get("traditional_min_interval_ms")),
+    includeXWorkMind: flag(body.include_xworkmind, "include_xworkmind"),
+    xworkmindMaxEntriesPerSort: numeric(body.xworkmind_max_entries_per_sort ?? url.searchParams.get("xworkmind_max_entries_per_sort")),
+    includeKagiSmallWeb: flag(body.include_kagi_small_web, "include_kagi_small_web"),
+    kagiMaxEntries: numeric(body.kagi_max_entries ?? url.searchParams.get("kagi_max_entries")),
+    kagiMaxAuthors: numeric(body.kagi_max_authors ?? url.searchParams.get("kagi_max_authors")),
+    mediumMaxTags: numeric(body.medium_max_tags ?? url.searchParams.get("medium_max_tags")),
+    mediumMinIntervalMs: numeric(body.medium_min_interval_ms ?? url.searchParams.get("medium_min_interval_ms")),
+    quotas,
+  };
+}
+
+export async function processAuthorColdStartQueueMessage(
+  message: Message<AuthorColdStartQueueMessage>,
+  env: AuthorRegistryEnv
+): Promise<void> {
+  const body = message.body;
+  if (!body || body.kind !== "author_cold_start" || !body.runId) {
+    message.ack();
+    return;
+  }
+  const bucket = env.CONTENT_BUCKET;
+  if (bucket) {
+    try {
+      const existingObject = await bucket.get(coldStartRunStatusKey(body.runId));
+      const existing = existingObject ? await existingObject.json() as ColdStartRunStatus : null;
+      if (existing?.state === "completed") {
+        message.ack();
+        return;
+      }
+    } catch {
+      // A malformed or unavailable status object must not prevent the queued run from executing.
+    }
+  }
+  const startedAt = new Date().toISOString();
+  await writeColdStartRunStatus(bucket, {
+    schema_version: 1,
+    run_id: body.runId,
+    state: "running",
+    requested_at: body.requestedAt || startedAt,
+    started_at: startedAt,
+  });
+  try {
+    const manifest = await runColdStartAuthorSelection(env, {
+      ...(body.options || {}),
+      runId: body.runId,
+    });
+    const completedAt = new Date().toISOString();
+    await writeColdStartRunStatus(bucket, {
+      schema_version: 1,
+      run_id: body.runId,
+      state: "completed",
+      requested_at: body.requestedAt || startedAt,
+      started_at: startedAt,
+      completed_at: completedAt,
+      selected_count: manifest.selected_count,
+      queued_count: manifest.queued_count,
+      manifest_key: `${AUTHOR_COLD_START_MANIFEST_PREFIX}runs/${manifest.run_id}.json`,
+    });
+    message.ack();
+  } catch (err) {
+    const failedAt = new Date().toISOString();
+    await writeColdStartRunStatus(bucket, {
+      schema_version: 1,
+      run_id: body.runId,
+      state: "failed",
+      requested_at: body.requestedAt || startedAt,
+      started_at: startedAt,
+      failed_at: failedAt,
+      error: err instanceof Error ? err.message : "cold_start_run_failed",
+    });
+    const attempts = typeof message.attempts === "number" ? message.attempts : 1;
+    if (attempts >= 2) message.ack();
+    else message.retry({ delaySeconds: 60 });
+  }
+}
+
+export async function handleAuthorColdStartQueue(
+  messages: ReadonlyArray<Message<AuthorColdStartQueueMessage>>,
+  env: AuthorRegistryEnv
+): Promise<void> {
+  for (const message of messages) {
+    await processAuthorColdStartQueueMessage(message, env);
+  }
+}
+
 export async function handleAuthorColdStartRun(
   request: Request,
   _ctx: ExecutionContext | undefined,
   env: AuthorRegistryEnv
 ): Promise<Response> {
-  let body: Record<string, unknown> = {};
-  if (request.method !== "GET") {
-    try {
-      body = await request.json();
-    } catch {
-      body = {};
-    }
-  }
   const url = new URL(request.url);
-  const numeric = (value: unknown): number | undefined => {
-    const parsed = Number.parseInt(String(value ?? ""), 10);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-  };
-  const manifest = await runColdStartAuthorSelection(env, {
-    maxSelections: numeric(body.max_selections ?? url.searchParams.get("max_selections")),
-    catalogLimit: numeric(body.catalog_limit ?? url.searchParams.get("catalog_limit")),
-    substackMaxCategories: numeric(body.substack_max_categories ?? url.searchParams.get("substack_max_categories")),
-    substackMaxPagesPerCategory: numeric(body.substack_max_pages ?? url.searchParams.get("substack_max_pages")),
-    includeSubstack: body.include_substack !== false && url.searchParams.get("include_substack") !== "false",
-    includeMedium: body.include_medium !== false && url.searchParams.get("include_medium") !== "false",
-    includeTraditionalSitemaps:
-      body.include_traditional_sitemaps !== false && url.searchParams.get("include_traditional_sitemaps") !== "false",
-    includeXWorkMind: body.include_xworkmind !== false && url.searchParams.get("include_xworkmind") !== "false",
-    xworkmindMaxEntriesPerSort: numeric(body.xworkmind_max_entries_per_sort ?? url.searchParams.get("xworkmind_max_entries_per_sort")),
-    includeKagiSmallWeb: body.include_kagi_small_web !== false && url.searchParams.get("include_kagi_small_web") !== "false",
-    kagiMaxEntries: numeric(body.kagi_max_entries ?? url.searchParams.get("kagi_max_entries")),
-    kagiMaxAuthors: numeric(body.kagi_max_authors ?? url.searchParams.get("kagi_max_authors")),
-    traditionalMaxProfilesPerSource: numeric(
-      body.traditional_max_profiles_per_source ?? url.searchParams.get("traditional_max_profiles_per_source")
-    ),
-    mediumMaxTags: numeric(body.medium_max_tags ?? url.searchParams.get("medium_max_tags")),
+  if (request.method === "GET") {
+    const runId = (url.searchParams.get("run_id") || "").trim();
+    if (!env.CONTENT_BUCKET) {
+      return Response.json({ code: "COLD_START_STORAGE_UNAVAILABLE", message: "R2 content bucket is not configured" }, { status: 503 });
+    }
+    if (runId) {
+      const statusObject = await env.CONTENT_BUCKET.get(coldStartRunStatusKey(runId));
+      if (!statusObject) {
+        return Response.json({ code: "COLD_START_RUN_NOT_FOUND", message: "Cold-start run not found" }, { status: 404 });
+      }
+      return Response.json(await statusObject.json(), { headers: { "Cache-Control": "no-store" } });
+    }
+    const latest = await env.CONTENT_BUCKET.get(`${AUTHOR_COLD_START_MANIFEST_PREFIX}latest.json`);
+    if (!latest) {
+      return Response.json({ code: "COLD_START_MANIFEST_NOT_FOUND", message: "No cold-start manifest has completed" }, { status: 404 });
+    }
+    return Response.json(await latest.json(), { headers: { "Cache-Control": "no-store" } });
+  }
+
+  let body: Record<string, unknown> = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+  if (!env.CONTENT_BUCKET || !env.IMPORT_QUEUE) {
+    return Response.json(
+      { code: "COLD_START_QUEUE_UNAVAILABLE", message: "R2 content bucket and import queue are required" },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  const requestedAt = new Date().toISOString();
+  const randomPart = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  const runId = `${requestedAt.slice(0, 10)}-${randomPart}`;
+  const options = coldStartRunOptionsFromRequest(body, url);
+  await writeColdStartRunStatus(env.CONTENT_BUCKET, {
+    schema_version: 1,
+    run_id: runId,
+    state: "queued",
+    requested_at: requestedAt,
   });
-  return Response.json(manifest, {
-    status: 200,
-    headers: { "Cache-Control": "no-store" },
-  });
+  try {
+    await env.IMPORT_QUEUE.send({
+      kind: "author_cold_start",
+      runId,
+      requestedAt,
+      options,
+    } satisfies AuthorColdStartQueueMessage);
+  } catch (err) {
+    await writeColdStartRunStatus(env.CONTENT_BUCKET, {
+      schema_version: 1,
+      run_id: runId,
+      state: "failed",
+      requested_at: requestedAt,
+      failed_at: new Date().toISOString(),
+      error: err instanceof Error ? err.message : "queue_send_failed",
+    });
+    throw err;
+  }
+  return Response.json(
+    {
+      run_id: runId,
+      state: "queued",
+      requested_at: requestedAt,
+      status_url: `/v1/authors/cold-start/run?run_id=${encodeURIComponent(runId)}`,
+    },
+    { status: 202, headers: { "Cache-Control": "no-store" } }
+  );
 }
