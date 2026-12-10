@@ -532,11 +532,15 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     and incoming_projection_version is not None
                     and incoming_projection_version < stored_projection_version
                 )
+                metadata_completion_is_newer = incoming_metadata_version is not None and (
+                    stored_metadata_version is None or incoming_metadata_version > stored_metadata_version
+                )
+                metadata_projection_stale = stale_projection_replay and not metadata_completion_is_newer
                 # The Edge snapshot is normally the freshest Zone A metadata projection, but queue/outbox
                 # replay is at-least-once and can arrive after selective metadata enrichment or a newer
-                # same-day refresh. Compare both the per-item enrichment version and the sync projection
-                # version before allowing replayed sparse metadata to overwrite fresher PostgreSQL fields.
-                if not stale_metadata_replay and not stale_projection_replay:
+                # same-day refresh. Batch projection ordering guards feed-owned fields, while an explicitly
+                # newer per-item metadata completion still wins because refresh capture can race enrichment.
+                if not stale_metadata_replay and not metadata_projection_stale:
                     if item_payload.title.strip():
                         catalog_item.title = item_payload.title.strip()[:500]
                     if item_payload.summary.strip():
@@ -622,7 +626,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     ranking_features["edge_stale_projection_replay_skipped"] = True
                 else:
                     ranking_features.pop("edge_stale_projection_replay_skipped", None)
-                if stale_metadata_replay or stale_projection_replay:
+                if stale_metadata_replay or metadata_projection_stale:
                     ranking_features["edge_stale_metadata_replay_skipped"] = True
                 else:
                     ranking_features.update(
@@ -635,10 +639,11 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     if incoming_metadata_version is not None:
                         ranking_features["edge_metadata_enriched_at"] = incoming_metadata_version.isoformat()
                     ranking_features.pop("edge_stale_metadata_replay_skipped", None)
-                if item_payload.quality_weight is not None:
-                    ranking_features["source_prior"] = max(0.0, min(1.0, item_payload.quality_weight))
-                if item_payload.external_bookmarks is not None:
-                    ranking_features["external_bookmarks"] = max(0, item_payload.external_bookmarks)
+                if not stale_projection_replay:
+                    if item_payload.quality_weight is not None:
+                        ranking_features["source_prior"] = max(0.0, min(1.0, item_payload.quality_weight))
+                    if item_payload.external_bookmarks is not None:
+                        ranking_features["external_bookmarks"] = max(0, item_payload.external_bookmarks)
                 if stale_jev_replay:
                     ranking_features["edge_stale_jev_replay_skipped"] = True
                 else:
