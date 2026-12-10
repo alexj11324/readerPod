@@ -107,3 +107,41 @@ Stored in the shared App Group container for offline read-only history:
     - Re-checks every `citation.locator_id` against local `ContentBlock` / `TranscriptSegment` set
     - Drops any stale/unresolvable chip before SwiftUI render (0 broken taps possible)
 ```
+
+## 5. AI SDK Structured Output Schemas (Issue #107 Migration)
+
+These are validated generation contracts, not new persisted entities. Cache storage remains keyed by the existing translation/Summary/entity cache namespaces.
+
+### `block_translations` (`Output.array`)
+
+AI SDK serializes root arrays as an object containing an `elements` array. Each element is validated before use:
+
+```json
+{
+  "elements": [
+    {
+      "locator_id": "blk_v1_0001_47000001",
+      "translated_text": "完整的译文段落……"
+    }
+  ]
+}
+```
+
+- `locator_id`: exact canonical source block locator, non-empty, max 160 chars.
+- `translated_text`: complete translated block text, non-empty.
+- Elements are emitted progressively only after schema validation through `elementStream`; malformed or omitted elements never enter R2 cache.
+
+### `entity_resolution` (`Output.object`)
+
+```json
+{
+  "display_name": "Example Author",
+  "is_personal_site": true,
+  "feed_url": "https://example.com/feed.xml",
+  "avatar_url": "https://example.com/avatar.png"
+}
+```
+
+- `display_name`: canonical person/publication display name, 2–80 chars.
+- `is_personal_site`: boolean classification used by author/publication registry logic.
+- `feed_url` / `avatar_url`: optional bounded URL strings; invalid or unavailable structured output falls back to deterministic HTML metadata extraction.
