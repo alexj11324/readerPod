@@ -1,6 +1,7 @@
 # Generated for ordered Discover feedback replication.
 
 from django.db import migrations, models
+from django.db.models.functions import Now
 
 
 class Migration(migrations.Migration):
@@ -18,6 +19,6 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name="userdiscoveryfeedback",
             name="updated_at",
-            field=models.DateTimeField(auto_now=True),
+            field=models.DateTimeField(auto_now=True, db_default=Now()),
         ),
     ]
