@@ -12,7 +12,10 @@ This verification plan covers the Phase 1 migration bounded by `ADR-0107`: Edge 
 2. **Worker regression suite**
    - Command: `cd infra && npm test`
    - Must pass with zero failures.
-3. **Targeted AI handler assertions**
+3. **Golden prompt eval gate**
+   - Command: `node scripts/ai-eval-gate.mjs`
+   - Must pass with 100% prompt/dataset/golden-case success, including clean 4–5-bullet structured Summary examples with zero citation/control markers.
+4. **Targeted AI handler assertions**
    - `/compat/chat/completions` is used for migrated Summary calls.
    - Request body uses OpenAI `response_format: json_schema` named `article_summary` and low reasoning effort.
    - Summary user messages are server-authoritative and contain no fake `Reader Question` or client-supplied prompt instructions.
@@ -22,7 +25,7 @@ This verification plan covers the Phase 1 migration bounded by `ADR-0107`: Edge 
    - Marker-contaminated structured output fails schema validation and is not written to R2.
    - R2 cache HIT avoids outbound model calls; `force_refresh` creates a fresh v2 cache entry.
    - Kill-switch activation returns HTTP 503 before any outbound `/compat` fetch.
-4. **Cache-version assertions**
+5. **Cache-version assertions**
    - Worker keys use `cache/summaries/v2/`.
    - iOS disk cache uses `folio_summaries_v3.json`.
 

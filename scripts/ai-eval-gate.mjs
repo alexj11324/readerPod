@@ -23,12 +23,6 @@ const EDGE_BASE_URL = (
   process.env.EDGE_BASE_URL || "https://readerpod-edge-gateway.orvilo-preview.workers.dev"
 ).replace(/\/$/, "");
 
-function stripJsonCodeFences(raw) {
-  const trimmed = String(raw || "").trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
-  return fenced ? fenced[1].trim() : trimmed;
-}
-
 function isTranslationQualityValid(sourceText, translatedText, targetLang) {
   const src = String(sourceText || "").trim();
   const dst = String(translatedText || "").trim();
@@ -106,8 +100,12 @@ function verifyPromptModules() {
   });
   checks.push({
     name: "summary_zero_filler_guard",
-    ok: sumSrc.includes("本文主要讲述了") && sumSrc.includes("In this article") && sumSrc.includes("never fabricate locator_ids"),
-    detail: "zero-filler + citation grounding",
+    ok:
+      sumSrc.includes("本文主要讲述了") &&
+      sumSrc.includes("In this article") &&
+      sumSrc.includes("structured output schema") &&
+      sumSrc.includes("never include locator IDs"),
+    detail: "zero-filler + structured clean-output contract",
   });
   checks.push({
     name: "qa_non_refusal_and_hybrid_grounding",
@@ -191,9 +189,20 @@ function evaluateCaseOffline(item) {
       }
     }
   } else if (item.category === "summary") {
-    const sample = String(item.expected.sample_output || "");
+    const bullets = Array.isArray(item.expected.sample_bullets) ? item.expected.sample_bullets.map(String) : [];
+    if (bullets.length < 4 || bullets.length > 5) {
+      failures.push(`expected 4-5 structured summary bullets, got ${bullets.length}`);
+    }
+    const sample = bullets.join("\n");
     for (const opener of item.expected.forbidden_openers || []) {
-      if (sample.startsWith(opener)) failures.push(`forbidden AI filler opener: ${opener}`);
+      if ((bullets[0] || "").startsWith(opener)) failures.push(`forbidden AI filler opener: ${opener}`);
+    }
+    const forbiddenMarker = /\[\[|<<<|>>>|\b(?:blk|seg)_v\d+_[A-Za-z0-9_]+\b/i;
+    for (const bullet of bullets) {
+      if (forbiddenMarker.test(bullet)) failures.push(`inline citation/control marker in bullet: ${bullet}`);
+      if (/^#{1,3}\s*(?:Key Entities|Related Questions|关键实体|相关问题)/i.test(bullet)) {
+        failures.push(`legacy summary section leaked into bullet: ${bullet}`);
+      }
     }
     const validIds = new Set((item.input.blocks || []).map((b) => b.locator_id));
     for (const reqId of item.expected.required_locators || []) {
@@ -202,10 +211,6 @@ function evaluateCaseOffline(item) {
     for (const needle of item.expected.must_contain || []) {
       if (!sample.includes(needle)) failures.push(`missing expected summary substance: ${needle}`);
     }
-    // Verify fenced JSON round-trip contract
-    const simulated = "```json\n" + JSON.stringify({ answer_markdown: sample, citations: [] }) + "\n```";
-    const parsed = JSON.parse(stripJsonCodeFences(simulated));
-    if (parsed.answer_markdown !== sample) failures.push("JSON fence round-trip mismatch");
   } else if (item.category === "entities") {
     const allowedTypes = new Set(["person", "organization", "product", "concept", "publication", "place", "event"]);
     if (!allowedTypes.has(item.expected.entity_type)) {
