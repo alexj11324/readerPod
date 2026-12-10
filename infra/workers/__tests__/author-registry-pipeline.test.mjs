@@ -3107,6 +3107,10 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         false,
         "a Google RSS 429 must remain retryable incomplete rather than becoming terminal exhaustion"
       );
+      assert.ok(
+        persistedAfterFailure.record?.bibliography_continuation_incomplete_at,
+        "a transient continuation failure must use the short incomplete retry ledger"
+      );
 
       const retryableRecord = persistedAfterFailure.record;
       assert.ok(retryableRecord);
@@ -3114,7 +3118,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         { CONTENT_BUCKET: bucket },
         {
           ...retryableRecord,
-          bibliography_continuation_attempted_at: new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString(),
+          bibliography_continuation_incomplete_at: new Date(Date.now() - 11 * 60 * 1000).toISOString(),
         }
       );
       const secondResp = await handleAuthorArticlesPage(
@@ -3127,8 +3131,12 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       const persistedAfterRetry = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
       assert.equal(
         persistedAfterRetry.record?.bibliography_exhausted,
-        true,
-        "after the negative-cache window, a successful empty Google continuation may terminate"
+        false,
+        "successful empty Google continuation is only a bounded recall negative, not proof of global bibliography exhaustion"
+      );
+      assert.ok(
+        persistedAfterRetry.record?.bibliography_continuation_attempted_at,
+        "a deterministic empty continuation may still negative-cache the bounded retry window"
       );
       assert.ok(googleCalls >= 3, "the retry must actually query Google again after the negative-cache window");
     } finally {

@@ -156,6 +156,31 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     assert.equal(merged[0]?.feedUrl, "https://publisher.example/author/jane-doe/rss.xml");
   });
 
+  it("does not let archive-only fallback erase a verified feed transport for the same source", () => {
+    const existingRssHub = {
+      layer: "rsshub",
+      sourceUrl: "https://publisher.example/author/jane-doe",
+      feedUrl: "https://rsshub.test/publisher/author/jane-doe",
+      rsshubRoute: "/publisher/author/jane-doe",
+      rsshubRouteSourceUrl: "https://publisher.example/author/jane-doe",
+    };
+    const merged = mergeAuthorSourceFeedReferences(
+      [
+        {
+          layer: "native_rss",
+          sourceUrl: "https://publisher.example/author/jane-doe",
+          feedUrl: null,
+          rsshubRoute: null,
+          rsshubRouteSourceUrl: "https://publisher.example/author/jane-doe",
+        },
+      ],
+      [existingRssHub]
+    );
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0]?.layer, "rsshub");
+    assert.equal(merged[0]?.rsshubRoute, "/publisher/author/jane-doe");
+  });
+
   it("caches positive and transient-negative Google News decode results in R2", async () => {
     const originalFetch = globalThis.fetch;
     const store = new Map();
@@ -249,6 +274,58 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(failed.length, 3);
       assert.ok(failed.some((article) => article.google_news_decode_reason === "google_news_decode_http_429"));
       assert.ok(failed.some((article) => article.google_news_decode_reason === "google_news_decode_budget_exhausted"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not spend the Google decode budget on positive or negative cache hits", async () => {
+    const originalFetch = globalThis.fetch;
+    const store = new Map();
+    const bucket = {
+      async get(key) {
+        const value = store.get(key);
+        if (value === undefined) return null;
+        return { async json() { return JSON.parse(value); } };
+      },
+      async put(key, value) { store.set(key, String(value)); },
+    };
+    const wrapperUrl = "https://news.google.com/rss/articles/cachebudget?oc=5";
+    const publisherUrl = "https://example.com/articles/cache-budget-hit";
+    const dataP = '%.@.&quot;en-US&quot;,&quot;US&quot;,null,null,1,1,&quot;cachebudget&quot;,1,&quot;signature&quot;]';
+    const wrapperHtml = `<!doctype html><html><body><c-wiz data-p="${dataP}"></c-wiz></body></html>`;
+    let decodeCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://news.google.com/rss/search?")) {
+          return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><title>Google News</title><item><title>Cache Budget Work - Example</title><link>${wrapperUrl}</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate></item></channel></rss>`, {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (url === wrapperUrl) return new Response(wrapperHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+        if (url === "https://news.google.com/_/DotsSplashUi/data/batchexecute") {
+          decodeCalls += 1;
+          const inner = JSON.stringify(["garturlres", publisherUrl]);
+          return new Response(`')]}'\n${JSON.stringify([["wrb.fr", "Fbv4je", inner, null, null, "generic"]])}`, {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const firstBudget = { remaining: 1, inFlightByUrl: new Map() };
+      const first = await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 1, { CONTENT_BUCKET: bucket }, firstBudget);
+      assert.equal(first[0]?.url, publisherUrl);
+      assert.equal(decodeCalls, 1);
+      assert.equal(firstBudget.remaining, 0);
+
+      const secondBudget = { remaining: 0, inFlightByUrl: new Map() };
+      const second = await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 1, { CONTENT_BUCKET: bucket }, secondBudget);
+      assert.equal(second[0]?.url, publisherUrl, "a positive cache hit must resolve even when the network decode budget is exhausted");
+      assert.equal(second[0]?.google_news_decode_reason, undefined);
+      assert.equal(decodeCalls, 1, "cache hits must not trigger another network decode");
     } finally {
       globalThis.fetch = originalFetch;
     }

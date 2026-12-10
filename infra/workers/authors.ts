@@ -279,6 +279,7 @@ const MIN_SUFFICIENT_ARTICLES = DEFAULT_AUTHOR_PAGE_SIZE;
 const MIN_COMPLETED_ARTICLES = 3;
 const INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const CONTINUATION_NEGATIVE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const CONTINUATION_INCOMPLETE_RETRY_TTL_MS = 10 * 60 * 1000;
 const MAX_INCREMENTAL_ARCHIVE_PAGES_PER_CALL = 3;
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 
@@ -2847,9 +2848,15 @@ const GOOGLE_NEWS_DECODE_TRANSIENT_TTL_MS = 10 * 60 * 1000;
 const GOOGLE_NEWS_DECODE_PER_AUTHOR_BUDGET = 16;
 const GOOGLE_NEWS_DECODE_CONCURRENCY = 2;
 
+interface GoogleNewsDecodeResult {
+  targetUrl: string | null;
+  reason?: string;
+  cacheHit?: boolean;
+}
+
 interface GoogleNewsDecodeBudget {
   remaining: number;
-  inFlightByUrl: Map<string, Promise<{ targetUrl: string | null; reason?: string }>>;
+  inFlightByUrl: Map<string, Promise<GoogleNewsDecodeResult>>;
 }
 
 function createGoogleNewsDecodeBudget(maxDecodes = GOOGLE_NEWS_DECODE_PER_AUTHOR_BUDGET): GoogleNewsDecodeBudget {
@@ -2860,33 +2867,42 @@ function isTransientGoogleNewsDecodeReason(reason: string | undefined): boolean 
   return Boolean(reason && (/google_news_(?:wrapper|decode)_http_(?:429|5\d\d)/.test(reason) || /timeout|error/.test(reason)));
 }
 
-export async function resolveGoogleNewsArticleUrlCachedForAuthorRecall(
-  articleUrl: string,
+async function googleNewsDecodeCacheKey(articleUrl: string): Promise<string> {
+  return `${GOOGLE_NEWS_DECODE_CACHE_PREFIX}${await sha256Hex(articleUrl)}.json`;
+}
+
+async function readGoogleNewsDecodeCache(
+  key: string,
   env?: AuthorResolveEnv
-): Promise<{ targetUrl: string | null; reason?: string }> {
+): Promise<GoogleNewsDecodeResult | null> {
   const bucket = env?.CONTENT_BUCKET;
-  if (!bucket) return resolveGoogleNewsArticleUrl(articleUrl);
-  const hash = await sha256Hex(articleUrl);
-  const key = `${GOOGLE_NEWS_DECODE_CACHE_PREFIX}${hash}.json`;
+  if (!bucket) return null;
   try {
     const cachedObject = await bucket.get(key);
-    if (cachedObject) {
-      const cached = (await cachedObject.json()) as { targetUrl?: string | null; reason?: string; cachedAt?: string };
-      const ageMs = Date.now() - Date.parse(cached.cachedAt || "");
-      const ttlMs = cached.targetUrl
-        ? GOOGLE_NEWS_DECODE_POSITIVE_TTL_MS
-        : isTransientGoogleNewsDecodeReason(cached.reason)
-          ? GOOGLE_NEWS_DECODE_TRANSIENT_TTL_MS
-          : GOOGLE_NEWS_DECODE_NEGATIVE_TTL_MS;
-      if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < ttlMs) {
-        return { targetUrl: cached.targetUrl || null, reason: cached.reason };
-      }
+    if (!cachedObject) return null;
+    const cached = (await cachedObject.json()) as { targetUrl?: string | null; reason?: string; cachedAt?: string };
+    const ageMs = Date.now() - Date.parse(cached.cachedAt || "");
+    const ttlMs = cached.targetUrl
+      ? GOOGLE_NEWS_DECODE_POSITIVE_TTL_MS
+      : isTransientGoogleNewsDecodeReason(cached.reason)
+        ? GOOGLE_NEWS_DECODE_TRANSIENT_TTL_MS
+        : GOOGLE_NEWS_DECODE_NEGATIVE_TTL_MS;
+    if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < ttlMs) {
+      return { targetUrl: cached.targetUrl || null, reason: cached.reason, cacheHit: true };
     }
   } catch {
     // Cache reads are an optimization; never let them disable recall.
   }
+  return null;
+}
 
-  const decoded = await resolveGoogleNewsArticleUrl(articleUrl);
+async function writeGoogleNewsDecodeCache(
+  key: string,
+  decoded: { targetUrl: string | null; reason?: string },
+  env?: AuthorResolveEnv
+): Promise<void> {
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return;
   try {
     await bucket.put(
       key,
@@ -2896,22 +2912,45 @@ export async function resolveGoogleNewsArticleUrlCachedForAuthorRecall(
   } catch {
     // Cache writes are best-effort; the decode result itself is still usable.
   }
-  return decoded;
+}
+
+async function resolveAndCacheGoogleNewsArticleUrl(
+  articleUrl: string,
+  key: string,
+  env?: AuthorResolveEnv
+): Promise<GoogleNewsDecodeResult> {
+  const decoded = await resolveGoogleNewsArticleUrl(articleUrl);
+  await writeGoogleNewsDecodeCache(key, decoded, env);
+  return { ...decoded, cacheHit: false };
+}
+
+export async function resolveGoogleNewsArticleUrlCachedForAuthorRecall(
+  articleUrl: string,
+  env?: AuthorResolveEnv
+): Promise<GoogleNewsDecodeResult> {
+  const key = await googleNewsDecodeCacheKey(articleUrl);
+  const cached = await readGoogleNewsDecodeCache(key, env);
+  if (cached) return cached;
+  return resolveAndCacheGoogleNewsArticleUrl(articleUrl, key, env);
 }
 
 async function resolveGoogleNewsWrapperWithBudget(
   articleUrl: string,
   env: AuthorResolveEnv | undefined,
   budget: GoogleNewsDecodeBudget | undefined
-): Promise<{ targetUrl: string | null; reason?: string }> {
+): Promise<GoogleNewsDecodeResult> {
   if (!budget) return resolveGoogleNewsArticleUrlCachedForAuthorRecall(articleUrl, env);
   const existing = budget.inFlightByUrl.get(articleUrl);
   if (existing) return existing;
+  const key = await googleNewsDecodeCacheKey(articleUrl);
+  const cached = await readGoogleNewsDecodeCache(key, env);
+  if (cached) return cached;
   if (budget.remaining <= 0) return { targetUrl: null, reason: "google_news_decode_budget_exhausted" };
   budget.remaining -= 1;
-  const pending = resolveGoogleNewsArticleUrlCachedForAuthorRecall(articleUrl, env).catch(() => ({
+  const pending = resolveAndCacheGoogleNewsArticleUrl(articleUrl, key, env).catch(() => ({
     targetUrl: null,
     reason: "google_news_decode_error",
+    cacheHit: false,
   }));
   budget.inFlightByUrl.set(articleUrl, pending);
   return pending;
@@ -4299,8 +4338,12 @@ function registryContinuationChannelAvailable(record: AuthorRegistryRecord, env?
 
 function canRunRegistryContinuationDiscovery(record: AuthorRegistryRecord, catalogCount: number): boolean {
   const lastCount = record.bibliography_continuation_article_count;
+  if (typeof lastCount === "number" && Number.isFinite(lastCount) && catalogCount > lastCount) return true;
+  const incompleteMs = Date.parse(record.bibliography_continuation_incomplete_at || "");
+  if (Number.isFinite(incompleteMs)) {
+    return Date.now() - incompleteMs >= CONTINUATION_INCOMPLETE_RETRY_TTL_MS;
+  }
   if (typeof lastCount !== "number" || !Number.isFinite(lastCount)) return true;
-  if (catalogCount > lastCount) return true;
   const lastAttemptMs = Date.parse(record.bibliography_continuation_attempted_at || "");
   if (!Number.isFinite(lastAttemptMs)) return true;
   return Date.now() - lastAttemptMs >= CONTINUATION_NEGATIVE_CACHE_TTL_MS;
@@ -5149,12 +5192,24 @@ export function mergeAuthorSourceFeedReferences(
   const exactKeyFor = (sourceFeed: AuthorSourceFeedReference): string =>
     `${identityKeyFor(sourceFeed)}:${sourceFeed.feedUrl || ""}:${sourceFeed.rsshubRoute || ""}`.toLowerCase();
 
+  const existingTransportByIdentity = new Map<string, AuthorSourceFeedReference>();
+  for (const raw of existingFeeds) {
+    const sourceFeed = normalized(raw);
+    if (!sourceFeed || (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) continue;
+    const identityKey = identityKeyFor(sourceFeed);
+    if (!existingTransportByIdentity.has(identityKey)) existingTransportByIdentity.set(identityKey, sourceFeed);
+  }
+
   const merged: AuthorSourceFeedReference[] = [];
   const seenExactKeys = new Set<string>();
   const currentIdentityKeys = new Set<string>();
   for (const raw of currentFeeds) {
     const sourceFeed = normalized(raw);
     if (!sourceFeed) continue;
+    const identityKey = identityKeyFor(sourceFeed);
+    if (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute && existingTransportByIdentity.has(identityKey)) {
+      continue;
+    }
     const exactKey = exactKeyFor(sourceFeed);
     if (seenExactKeys.has(exactKey)) continue;
     seenExactKeys.add(exactKey);
@@ -8354,6 +8409,7 @@ export async function handleAuthorArticlesPage(
   }
 
   let continuationDeepSearchSucceeded = false;
+  let continuationEvidenceIncomplete = false;
   let continuationXEnumerationComplete: boolean | null = null;
   const continuationIncomingArticles: ResolvedAuthorArticle[] = [];
   if (shouldRunContinuationDiscovery) {
@@ -8394,7 +8450,8 @@ export async function handleAuthorArticlesPage(
     ]);
     continuationDeepSearchSucceeded = isFirecrawlConfigured(env)
       ? Boolean(continuation && didFirecrawlDeepSearchSucceed(continuation))
-      : true;
+      : false;
+    continuationEvidenceIncomplete = isFirecrawlConfigured(env) && !continuationDeepSearchSucceeded;
     const googleContinuationCandidates = googleContinuationResults.flatMap((result) => result.articles);
     const googleContinuationDecodeIncomplete =
       googleContinuationResults.some((result) => result.incomplete) ||
@@ -8403,11 +8460,17 @@ export async function handleAuthorArticlesPage(
           candidate.google_news_decode_failed === true &&
           candidate.google_news_decode_reason !== "google_news_decode_not_requested"
       );
-    if (googleContinuationDecodeIncomplete) continuationDeepSearchSucceeded = false;
+    if (googleContinuationDecodeIncomplete) {
+      continuationDeepSearchSucceeded = false;
+      continuationEvidenceIncomplete = true;
+    }
     if (recordXHandle) {
       continuationXEnumerationComplete =
         xContinuation?.enumerationComplete ?? record.x_articles_enumeration_complete === true;
-      if (!continuationXEnumerationComplete) continuationDeepSearchSucceeded = false;
+      if (!continuationXEnumerationComplete) {
+        continuationDeepSearchSucceeded = false;
+        continuationEvidenceIncomplete = true;
+      }
       for (const article of xContinuation?.articles || []) {
         if (isCleanAuthorWorkItem(article, pageCleanOptions)) continuationIncomingArticles.push(article);
       }
@@ -8448,6 +8511,10 @@ export async function handleAuthorArticlesPage(
         knownTitles: archiveMerge.merged.slice(0, 5).map((article) => article.title),
       }
     );
+    if (verifiedGoogleContinuation.incomplete) {
+      continuationDeepSearchSucceeded = false;
+      continuationEvidenceIncomplete = true;
+    }
     for (const article of verifiedGoogleContinuation.accepted) {
       if (isCleanAuthorWorkItem(article, pageCleanOptions)) continuationIncomingArticles.push(article);
     }
@@ -8482,7 +8549,15 @@ export async function handleAuthorArticlesPage(
     ...(shouldRunContinuationDiscovery
       ? {
           bibliography_continuation_article_count: archiveMerge.merged.length,
-          bibliography_continuation_attempted_at: nowIso,
+          ...(continuationEvidenceIncomplete
+            ? {
+                bibliography_continuation_incomplete_at: nowIso,
+                bibliography_continuation_attempted_at: undefined,
+              }
+            : {
+                bibliography_continuation_attempted_at: nowIso,
+                bibliography_continuation_incomplete_at: undefined,
+              }),
         }
       : {}),
     ...(continuationXEnumerationComplete !== null

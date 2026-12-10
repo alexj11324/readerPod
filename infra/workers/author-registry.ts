@@ -155,6 +155,7 @@ export interface AuthorRegistryRecord {
   bibliography_continuation_article_count?: number;
   /** Cost guard for bottom-scroll cross-web continuation: last paid attempt start time. */
   bibliography_continuation_attempted_at?: string;
+  bibliography_continuation_incomplete_at?: string;
   /** Whether the current X articles-only enumeration reached a successful terminal page. */
   x_articles_enumeration_complete?: boolean;
   /** User-supplied direct article input preserved as incomplete because authorship could not yet be verified. */
