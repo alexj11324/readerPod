@@ -3642,6 +3642,26 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     });
     assert.notEqual(escapedQuestionTitle, queryVariant, "escaped title punctuation must not collide with query strings");
 
+    const strongIdentitySameAs = [
+      "https://www.wikidata.org/wiki/Q7651945",
+      "https://en.wikipedia.org/wiki/Sven_Beckert",
+      "https://x.com/Sven_Beckert",
+      "https://www.svenbeckert.com/",
+    ];
+    const withoutPublisherProfile = await computeDeterministicAuthorId({
+      domain: "aeon.co",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: strongIdentitySameAs,
+    });
+    const withPublisherProfile = await computeDeterministicAuthorId({
+      domain: "aeon.co",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: [...strongIdentitySameAs, "https://aeon.co/users/sven-beckert"],
+    });
+    assert.equal(withPublisherProfile, withoutPublisherProfile, "publisher-profile discovery must not replace a stronger stable identity seed");
+
     const wikiAliasOrderA = await computeDeterministicAuthorId({
       domain: "publisher.example",
       authorName: "Jane Smith",
