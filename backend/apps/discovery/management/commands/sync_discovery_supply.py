@@ -259,9 +259,11 @@ def seed_curated_sources(
                 host for host in (normalize_domain(url) for url in curated.author_same_as_urls) if host
             }
             existing_feed_is_migration_alias = normalize_domain(existing_author_feed) in migration_hosts
+            existing_author_feed_priority = curated_author_feed_priority(existing_author_feed)
             should_replace_migration_feed = (
                 existing_feed_is_migration_alias
-                and curated_author_feed_priority(existing_author_feed) < curated.author_feed_priority
+                and existing_author_feed_priority > 0
+                and existing_author_feed_priority < curated.author_feed_priority
             )
             if not existing_author_feed or should_replace_migration_feed:
                 author_result.author.feed_url = curated.feed_url

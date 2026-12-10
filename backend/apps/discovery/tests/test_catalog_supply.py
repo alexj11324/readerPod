@@ -260,6 +260,26 @@ def test_scott_alexander_migration_sources_share_one_author():
     assert authors[0].feed_url == "https://www.astralcodexten.com/feed"
 
 
+def test_scott_migration_seed_does_not_overwrite_unlisted_verified_feed():
+    custom_feed = "https://slatestarcodex.com/verified-custom-feed.xml"
+    existing = AuthorProfile.objects.create(
+        display_name="Scott Alexander",
+        normalized_name="scott alexander",
+        primary_domain="slatestarcodex.com",
+        personal_website="https://slatestarcodex.com/",
+        same_as_urls=[],
+        feed_url=custom_feed,
+    )
+
+    seed_curated_sources(sources=[
+        CURATED_SOURCES_BY_SLUG["slate-star-codex"],
+        CURATED_SOURCES_BY_SLUG["astral-codex-ten"],
+    ])
+
+    existing.refresh_from_db()
+    assert existing.feed_url == custom_feed
+
+
 def test_scott_migration_aliases_attach_to_preexisting_astral_profile_before_slate_seed():
     existing = AuthorProfile.objects.create(
         display_name="Scott Alexander",
