@@ -3592,7 +3592,7 @@ def enrich_author(
             author,
             final_result.articles,
             acquisition_layer="firecrawl" if "firecrawl" in (final_result.layer_used or "") else (final_result.layer_used or "rsshub"),
-            reconcile_snapshot=True,
+            reconcile_snapshot=False,
         )
 
         job.author = author
