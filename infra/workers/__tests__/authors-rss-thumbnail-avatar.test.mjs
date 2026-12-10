@@ -18,6 +18,7 @@ import {
   extractProfileBioFromHtml,
   handleAuthorResolve,
   isUsableArticleCoverUrl,
+  layer1RecoveredWorksForProfile,
 } from "../authors.ts";
 
 function buildRssPageXml({ channelTitle, channelImageUrl, channelImageSize, items }) {
@@ -856,11 +857,193 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         { RSSHUB_BASE_URL: "https://rsshub.test" }
       );
       assert.equal(discovered.layer, "rsshub");
-      assert.deepEqual(discovered.articles.map((article) => article.title), ["X Longform", "Medium Essay"]);
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["Medium Essay", "X Longform"]);
       assert.deepEqual(
         discovered.articles.map((article) => article.evidence_url),
-        ["https://rsshub.test/twitter/user/alicechen", "https://rsshub.test/medium/user/alicechen"]
+        ["https://rsshub.test/medium/user/alicechen", "https://rsshub.test/twitter/user/alicechen"]
       );
+      assert.equal(discovered.feedUrl, "https://rsshub.test/medium/user/alicechen");
+      assert.equal(discovered.rsshubRoute, "/medium/user/alicechen");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses an X timeline only as discovery evidence and never as the canonical author feed", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item><title>X Longform</title><link>https://x.com/alicechen/article/1</link><dc:creator>Alice Chen</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "rsshub");
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["X Longform"]);
+      assert.equal(discovered.articles[0]?.evidence_url, "https://rsshub.test/twitter/user/alicechen");
+      assert.equal(discovered.feedUrl, null);
+      assert.equal(discovered.rsshubRoute, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not credit merged cross-platform RSSHub works as publisher archive recovery", () => {
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        {
+          layer: "native_rss",
+          articles: [
+            {
+              url: "https://x.com/alicechen/article/1",
+              evidence_source_url: "https://x.com/alicechen",
+            },
+          ],
+        },
+        ["https://editorial.example/author/alice-chen"]
+      ),
+      false
+    );
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        {
+          layer: "native_rss",
+          articles: [
+            { url: "https://editorial.example/articles/native-work" },
+            {
+              url: "https://x.com/alicechen/article/1",
+              evidence_source_url: "https://x.com/alicechen",
+            },
+          ],
+        },
+        ["https://editorial.example/author/alice-chen"]
+      ),
+      true
+    );
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        {
+          layer: "rsshub",
+          articles: [
+            {
+              url: "https://www.nytimes.com/essays/work",
+              evidence_source_url: "https://www.nytimes.com/by/alice-chen",
+            },
+          ],
+        },
+        ["https://www.nytimes.com/by/alice-chen"]
+      ),
+      true
+    );
+  });
+
+  it("does not collapse distinct query-addressed works when merging multiple sources", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        const itemFeed = (title, link) => `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+          <title>Alice Chen</title>
+          <item><title>${title}</title><link>${link}</link><dc:creator>Alice Chen</dc:creator></item>
+        </channel></rss>`;
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(itemFeed("Query Work One", "https://editorial.example/article?pg=1"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (url === "https://rsshub.test/medium/user/alicechen") {
+          return new Response(itemFeed("Query Work Two", "https://editorial.example/article?pg=2"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen", "https://medium.com/@alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.deepEqual(
+        discovered.articles.map((article) => article.url),
+        ["https://editorial.example/article?pg=2", "https://editorial.example/article?pg=1"]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("aggregates RSSHub Radar matches across every verified author archive identity", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              www: [{ title: "New York Times author", source: ["/by/:byline"], target: "/nytimes/author/:byline" }],
+            },
+            "theatlantic.com": {
+              www: [{ title: "Atlantic author", source: ["/author/:byline/"], target: "/theatlantic/author/:byline" }],
+            },
+          });
+        }
+        const itemFeed = (title, link) => `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+          <title>Alice Chen</title>
+          <item><title>${title}</title><link>${link}</link><dc:creator>Alice Chen</dc:creator></item>
+        </channel></rss>`;
+        if (url === "https://rsshub.test/nytimes/author/alice-chen") {
+          return new Response(itemFeed("NYT Essay", "https://www.nytimes.com/essays/nyt-essay"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (url === "https://rsshub.test/theatlantic/author/alice-chen") {
+          return new Response(itemFeed("Atlantic Essay", "https://www.theatlantic.com/essays/atlantic-essay"), {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "aeon.co",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: [
+            "https://www.nytimes.com/by/alice-chen",
+            "https://www.theatlantic.com/author/alice-chen/",
+          ],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "rsshub");
+      assert.deepEqual(discovered.articles.map((article) => article.title), ["NYT Essay", "Atlantic Essay"]);
+      assert.equal(discovered.rsshubRoute, "/nytimes/author/alice-chen");
     } finally {
       globalThis.fetch = originalFetch;
     }

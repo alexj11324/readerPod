@@ -24,6 +24,7 @@
  */
 
 import { parseCanonicalFeed } from "./feed-parser";
+import { canonicalizeArticleUrlForDedup } from "./author-registry";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import {
@@ -63,6 +64,8 @@ export interface Layer1Article {
   audio_url?: string | null;
   /** Exact feed/archive entrance that surfaced this work; used for catalog provenance only. */
   evidence_url?: string | null;
+  /** Author archive/profile identity that caused an RSSHub route to be tried; used to keep cross-platform works from impersonating publisher-archive recovery. */
+  evidence_source_url?: string | null;
   /** Explicit per-entry bylines before feed-level fallback; used only for author isolation. */
   byline_authors?: string[];
 }
@@ -108,6 +111,9 @@ export interface Layer1AuthorDiscoveryResult {
   rsshubRoute: string | null;
   /** Source page whose Radar match produced rsshubRoute; present whether transport is HTTP or container. */
   rsshubRouteSourceUrl?: string | null;
+  /** Exact RSSHub transport feed used as discovery evidence; unlike feedUrl this is never exposed as the canonical author subscription feed. */
+  discoveryFeedUrl?: string | null;
+  discoverySourceUrl?: string | null;
   profileUrl: string | null;
   avatarUrl: string | null;
   bio: string | null;
@@ -991,6 +997,14 @@ function buildStandardRssHubRouteMatch(input: {
   return buildStandardRssHubRouteMatches(input)[0] ?? null;
 }
 
+function isXTimelineRssHubRoute(route: string | null | undefined): boolean {
+  return Boolean(route && /^\/twitter\/user\//i.test(route));
+}
+
+function layer1ArticleDedupKey(url: string): string {
+  return canonicalizeArticleUrlForDedup(url) || url.trim().toLowerCase().replace(/\/+$/, "");
+}
+
 export function buildStandardRssHubRoute(input: {
   domain: string;
   handle?: string | null;
@@ -1493,17 +1507,19 @@ export async function discoverAuthorViaLayer1(
   const mergeRssHubDiscovery = (result: Layer1AuthorDiscoveryResult): Layer1AuthorDiscoveryResult => {
     if (!fallbackRssHubResult) return result;
     const seenArticleUrls = new Set(
-      result.articles.map((article) => article.url.trim().toLowerCase().replace(/[?#].*$/, "").replace(/\/+$/, "")).filter(Boolean)
+      result.articles.map((article) => layer1ArticleDedupKey(article.url)).filter(Boolean)
     );
     const mergedArticles = [...result.articles];
     for (const article of fallbackRssHubResult.articles) {
       if (mergedArticles.length >= maxArticles) break;
-      const key = article.url.trim().toLowerCase().replace(/[?#].*$/, "").replace(/\/+$/, "");
+      const key = layer1ArticleDedupKey(article.url);
       if (!key || seenArticleUrls.has(key)) continue;
       seenArticleUrls.add(key);
       mergedArticles.push({
         ...article,
-        evidence_url: article.evidence_url || fallbackRssHubResult.feedUrl || null,
+        evidence_url: article.evidence_url || fallbackRssHubResult.discoveryFeedUrl || fallbackRssHubResult.feedUrl || null,
+        evidence_source_url:
+          article.evidence_source_url || fallbackRssHubResult.discoverySourceUrl || fallbackRssHubResult.rsshubRouteSourceUrl || null,
       });
     }
     return {
@@ -1536,17 +1552,24 @@ export async function discoverAuthorViaLayer1(
         }
       }
 
+      const radarRouteMatches: Array<{ route: string; sourceUrl: string | null }> = [];
       if (radarRules) {
-        const targetCandidates = [profileUrl, input.articleUrl, input.homepageUrl].filter(
-          (u): u is string => Boolean(u)
-        );
+        const targetCandidates = [
+          profileUrl,
+          input.articleUrl,
+          input.homepageUrl,
+          ...(input.sameAs || []),
+        ].filter((u): u is string => Boolean(u));
+        const seenRadarRoutes = new Set<string>();
         for (const target of targetCandidates) {
-          matchedRoute = matchRssHubRadarRoute(radarRules, target);
-          if (matchedRoute) {
-            matchedRouteSourceUrl = target;
-            break;
+          const route = matchRssHubRadarRoute(radarRules, target);
+          if (route && !seenRadarRoutes.has(route)) {
+            seenRadarRoutes.add(route);
+            radarRouteMatches.push({ route, sourceUrl: target });
           }
         }
+        matchedRoute = radarRouteMatches[0]?.route ?? null;
+        matchedRouteSourceUrl = radarRouteMatches[0]?.sourceUrl ?? null;
       }
       const routeMatches: Array<{ route: string; sourceUrl: string | null }> = [];
       const seenRouteMatches = new Set<string>();
@@ -1555,6 +1578,9 @@ export async function discoverAuthorViaLayer1(
         seenRouteMatches.add(route);
         routeMatches.push({ route, sourceUrl });
       };
+      for (const radarMatch of radarRouteMatches) {
+        addRouteMatch(radarMatch.route, radarMatch.sourceUrl);
+      }
       addRouteMatch(matchedRoute, matchedRouteSourceUrl);
       for (const standardMatch of buildStandardRssHubRouteMatches({
         domain: input.domain,
@@ -1593,11 +1619,14 @@ export async function discoverAuthorViaLayer1(
         if (!parsed) continue;
         const filteredArticles = filterLayer1ArticlesForTargetByline(parsed.articles, input).slice(0, maxArticles);
         if (filteredArticles.length === 0 && !parsed.avatarUrl && !parsed.bio) continue;
+        const xTimelineRoute = isXTimelineRssHubRoute(routeMatch.route);
         rssHubResults.push({
           layer: "rsshub",
-          feedUrl: reportedFeedUrl,
-          rsshubRoute: routeMatch.route,
-          rsshubRouteSourceUrl: routeMatch.sourceUrl,
+          feedUrl: xTimelineRoute ? null : reportedFeedUrl,
+          discoveryFeedUrl: reportedFeedUrl,
+          discoverySourceUrl: routeMatch.sourceUrl,
+          rsshubRoute: xTimelineRoute ? null : routeMatch.route,
+          rsshubRouteSourceUrl: xTimelineRoute ? null : routeMatch.sourceUrl,
           profileUrl,
           avatarUrl: parsed.avatarUrl,
           bio: parsed.bio,
@@ -1611,16 +1640,21 @@ export async function discoverAuthorViaLayer1(
         const inputDomain = input.domain.trim().toLowerCase().replace(/^www\./, "");
         const resultSourceHost = (result: Layer1AuthorDiscoveryResult): string => {
           try {
-            return result.rsshubRouteSourceUrl
-              ? new URL(result.rsshubRouteSourceUrl).hostname.toLowerCase().replace(/^www\./, "")
+            const sourceUrl = result.rsshubRouteSourceUrl || result.discoverySourceUrl;
+            return sourceUrl
+              ? new URL(sourceUrl).hostname.toLowerCase().replace(/^www\./, "")
               : "";
           } catch {
             return "";
           }
         };
         const articleResults = rssHubResults.filter((result) => result.articles.length > 0);
+        const canonicalArticleResults = articleResults.filter((result) => Boolean(result.rsshubRoute));
+        const canonicalMetadataResult = rssHubResults.find((result) => Boolean(result.rsshubRoute));
         const primary =
-          articleResults.find((result) => resultSourceHost(result) === inputDomain) ||
+          canonicalArticleResults.find((result) => resultSourceHost(result) === inputDomain) ||
+          canonicalArticleResults[0] ||
+          canonicalMetadataResult ||
           articleResults[0] ||
           rssHubResults[0];
         const seenArticleUrls = new Set<string>();
@@ -1628,12 +1662,13 @@ export async function discoverAuthorViaLayer1(
         const mergeArticlesFrom = (result: Layer1AuthorDiscoveryResult) => {
           for (const article of result.articles) {
             if (mergedArticles.length >= maxArticles) break;
-            const key = article.url.trim().toLowerCase().replace(/[?#].*$/, "").replace(/\/+$/, "");
+            const key = layer1ArticleDedupKey(article.url);
             if (!key || seenArticleUrls.has(key)) continue;
             seenArticleUrls.add(key);
             mergedArticles.push({
               ...article,
-              evidence_url: article.evidence_url || result.feedUrl || null,
+              evidence_url: article.evidence_url || result.discoveryFeedUrl || result.feedUrl || null,
+              evidence_source_url: article.evidence_source_url || result.discoverySourceUrl || result.rsshubRouteSourceUrl || null,
             });
           }
         };

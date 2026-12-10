@@ -850,7 +850,7 @@ describe("primary bibliography source provenance", () => {
         if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
         if (url === "https://rsshub.test/twitter/user/svenbeckert") {
           return new Response(
-            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>X</title><item><title>Post</title><link>https://x.com/svenbeckert/status/1</link><dc:creator>Sven Beckert</dc:creator></item></channel></rss>`,
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>X</title><item><title>Post</title><link>https://x.com/svenbeckert/article/1</link><dc:creator>Sven Beckert</dc:creator></item></channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
         }
@@ -866,8 +866,9 @@ describe("primary bibliography source provenance", () => {
         },
         { RSSHUB_BASE_URL: "https://rsshub.test" }
       );
-      assert.equal(result.rsshubRoute, "/twitter/user/svenbeckert");
-      assert.equal(result.rsshubRouteSourceUrl, xUrl);
+      assert.equal(result.rsshubRoute, null);
+      assert.equal(result.rsshubRouteSourceUrl, null);
+      assert.equal(result.articles[0]?.evidence_source_url, xUrl);
       assert.ok(result.articles.length > 0, "the regression requires route items so metadata-only filtering is not the reason for rejection");
       assert.equal(
         didFetchPrimaryBibliographySource({

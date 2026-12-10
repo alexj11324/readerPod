@@ -3793,12 +3793,27 @@ export function layer1RecoveredWorksForProfile(
   profileUrls: ReadonlyArray<string | null | undefined>
 ): boolean {
   if (!layer1DiscoveryRecoveredWorks(layer1)) return false;
-  if (layer1.layer !== "rsshub") return true;
+  const profileKeys = new Set(
+    profileUrls
+      .map((profileUrl) => (profileUrl ? canonicalizeArticleUrlForDedup(profileUrl) : null))
+      .filter((key): key is string => Boolean(key))
+  );
+  const evidenceSourceKey = (article: unknown): string | null => {
+    if (!article || typeof article !== "object") return null;
+    const raw = (article as { evidence_source_url?: unknown }).evidence_source_url;
+    return typeof raw === "string" && raw.trim() ? canonicalizeArticleUrlForDedup(raw) : null;
+  };
+  if (layer1.layer !== "rsshub") {
+    // Native-feed entries carry no RSSHub evidence source. When a native probe is empty and
+    // cross-platform RSSHub works were merged in, every entry is explicitly sourced; those
+    // supplemental works must not impersonate recovery of the publisher archive itself.
+    return layer1.articles.some((article) => !evidenceSourceKey(article));
+  }
   const sourceKey = layer1.rsshubRouteSourceUrl ? canonicalizeArticleUrlForDedup(layer1.rsshubRouteSourceUrl) : null;
-  if (!sourceKey) return false;
-  return profileUrls.some((profileUrl) => {
-    const profileKey = profileUrl ? canonicalizeArticleUrlForDedup(profileUrl) : null;
-    return Boolean(profileKey && profileKey === sourceKey);
+  if (sourceKey && profileKeys.has(sourceKey)) return true;
+  return layer1.articles.some((article) => {
+    const articleSourceKey = evidenceSourceKey(article);
+    return Boolean(articleSourceKey && profileKeys.has(articleSourceKey));
   });
 }
 
