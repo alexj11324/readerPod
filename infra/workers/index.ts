@@ -33,6 +33,7 @@ import {
   type PublisherBrandEnrichQueueMessage,
 } from "./publisher-brand";
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse } from "./extract";
+import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import { handleClassifyArticle } from "./classify";
 import {
   extractPersonalApiToken,
@@ -62,6 +63,7 @@ import {
   handleAIFolioChatUIMessageStream,
 } from "./ai/folio-chat";
 import type { ModelMessage } from "ai";
+import { edgeAIGatewayMetadata, type EdgeVertexAIGatewayTrigger } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
@@ -89,6 +91,7 @@ import {
   enqueueDiscoverUserSignal,
   handleDiscoverCatalogPgSyncQueue,
   handleDiscoverUserSignalQueue,
+  reconcileDiscoverCatalogPgSync,
   type DiscoverCatalogPgSyncQueueMessage,
   type DiscoverUserSignalQueueMessage,
 } from "./discover-catalog-sync";
@@ -204,6 +207,7 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   integrations: 40,
   authors: 40,
   publishers: 40,
+  feeds: 60,
 };
 
 const edgeRateLimitBuckets = new Map<string, number[]>();
@@ -375,6 +379,7 @@ export function buildContainerForwardRequest(
   const headers = new Headers(request.headers);
   headers.delete("X-ReaderPod-Api-User-Id");
   headers.delete("X-Worker-Secret");
+  headers.set("X-Request-Id", resolveSafeRequestId(request));
   const workerSecret = (options.workerSecret || "").trim();
   if (options.verifiedApiUserId) {
     headers.set("X-ReaderPod-Api-User-Id", options.verifiedApiUserId);
@@ -661,7 +666,8 @@ export function checkEdgeRateLimit(
     | "classify"
     | "integrations"
     | "authors"
-    | "publishers",
+    | "publishers"
+    | "feeds",
   nowMs: number = Date.now()
 ): Response | null {
   if (hasValidWorkerSecret(request, env)) {
@@ -769,6 +775,8 @@ interface VertexGeminiOptions {
   thinkingLevel?: GeminiThinkingLevel;
   temperature?: number;
   enableGoogleSearch?: boolean;
+  action?: string;
+  trigger?: EdgeVertexAIGatewayTrigger;
 }
 
 export async function callVertexGeminiDetailed(
@@ -787,11 +795,13 @@ export async function callVertexGeminiDetailed(
   }
 
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${VERTEX_MODEL}:generateContent`;
+  const action = options.action || "edge:vertex_generate_content";
+  const trigger = options.trigger || "user_tap_translate";
   const admission = admitEdgeVertexCall(env, {
-    action: "edge:vertex_generate_content",
+    action,
     promptChars: systemInstruction.length + userPrompt.length,
     endpoint,
-    trigger: "user_tap_translate",
+    trigger,
   });
   const generationConfig: Record<string, unknown> = {
     temperature: options.temperature ?? 0.15,
@@ -822,6 +832,7 @@ export async function callVertexGeminiDetailed(
         headers: {
           "Content-Type": "application/json",
           "cf-aig-authorization": `Bearer ${token}`,
+          "cf-aig-metadata": edgeAIGatewayMetadata(action, trigger),
         },
         body: serializedBody,
       });
@@ -921,6 +932,8 @@ async function callVertexGeminiStreamResponse(
     temperature?: number;
     thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
     signal?: AbortSignal;
+    action?: string;
+    trigger?: EdgeVertexAIGatewayTrigger;
   } = {}
 ): Promise<Response> {
   const accountId = env.CF_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
@@ -933,11 +946,13 @@ async function callVertexGeminiStreamResponse(
   }
 
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${VERTEX_MODEL}:streamGenerateContent?alt=sse`;
+  const action = options.action || "edge:vertex_stream_generate";
+  const trigger = options.trigger || "user_tap_translate";
   const admission = admitEdgeVertexCall(env, {
-    action: "edge:vertex_stream_generate",
+    action,
     promptChars: systemInstruction.length + userPrompt.length,
     endpoint,
-    trigger: "user_tap_translate",
+    trigger,
   });
   const requestBody = {
     systemInstruction: { parts: [{ text: systemInstruction }] },
@@ -957,6 +972,7 @@ async function callVertexGeminiStreamResponse(
         Accept: "text/event-stream",
         "cf-aig-authorization": `Bearer ${token}`,
         "cf-aig-skip-cache": "true",
+        "cf-aig-metadata": edgeAIGatewayMetadata(action, trigger),
       },
       body: JSON.stringify(requestBody),
       signal: options.signal,
@@ -1015,6 +1031,8 @@ async function openHedgedVertexGeminiStream(
     temperature?: number;
     thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
     signal?: AbortSignal;
+    action?: string;
+    trigger?: EdgeVertexAIGatewayTrigger;
   } = {}
 ): Promise<HedgedVertexStreamWinner> {
   const primaryRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
@@ -1105,6 +1123,8 @@ async function openHedgedVertexGeminiStream(
             temperature: options.temperature,
             thinkingLevel: options.thinkingLevel,
             signal: ctrl.signal,
+            action: options.action,
+            trigger: options.trigger,
           });
           localReader = resp.body?.getReader();
           if (!localReader) {
@@ -1188,12 +1208,15 @@ async function callVertexGemini(
   userPrompt: string,
   responseMimeType: string = "application/json",
   responseSchema?: Record<string, unknown>,
-  thinkingLevel: GeminiThinkingLevel = "LOW"
+  thinkingLevel: GeminiThinkingLevel = "LOW",
+  attribution: Pick<VertexGeminiOptions, "action" | "trigger"> = {}
 ): Promise<string> {
   const result = await callVertexGeminiDetailed(env, systemInstruction, userPrompt, {
     responseMimeType,
     responseSchema,
     thinkingLevel,
+    action: attribution.action,
+    trigger: attribution.trigger,
   });
   return result.text;
 }
@@ -2803,6 +2826,7 @@ async function openFishAudioNativeStream(
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
     "cf-aig-skip-cache": "true",
+    "cf-aig-metadata": edgeAIGatewayMetadata("tts:fish_native_stream", "user_tap_tts"),
     model,
   };
   if (env.CF_AIG_BYOK_ALIAS) {
@@ -2876,6 +2900,7 @@ async function synthesizeViaVercelFishS3Pro(
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
+    "cf-aig-metadata": edgeAIGatewayMetadata("tts:vercel_fish_s3pro", "user_tap_tts"),
     "ai-gateway-protocol-version": "0.0.1",
     "ai-speech-model-specification-version": "4",
     "ai-model-id": "fish-audio/s3-pro",
@@ -3151,6 +3176,7 @@ async function openXiaomiMimoStream(
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
     "cf-aig-skip-cache": "true",
+    "cf-aig-metadata": edgeAIGatewayMetadata("tts:xiaomi_mimo_stream", "user_tap_tts"),
   };
   if (env.CF_AIG_BYOK_ALIAS) {
     headers["cf-aig-byok-alias"] = env.CF_AIG_BYOK_ALIAS;
@@ -3490,6 +3516,12 @@ export { RssHubContainer, RssIngestionWorkflow };
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const requestId = resolveSafeRequestId(request);
+    const response = await this.handleFetch(request, env, ctx);
+    return withRequestIdHeader(response, requestId);
+  },
+
+  async handleFetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") {
       return Response.json({
@@ -3734,6 +3766,13 @@ export default {
       const limited = checkEdgeRateLimit(request, env, "extract");
       if (limited) return limited;
       return handleWebExtract(request, env, ctx);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/feeds/fetch") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "feeds");
+      if (limited) return limited;
+      return handleFeedFetch(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/articles/classify") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
@@ -4010,7 +4049,34 @@ export default {
       idempotencyKey: `cron-rss-due-${bucket}`,
     });
 
-    // 3. L3 synthetic canary on :00 and :30 ticks (non-AI extraction health check)
+    // 3. Reconcile the already-published Discover serving snapshot into PostgreSQL. This only
+    //    republishes durable catalog metadata; it never crawls upstream sources or invokes Jev/AI.
+    try {
+      const reconcileStatus = await reconcileDiscoverCatalogPgSync(env);
+      if (reconcileStatus === "queued" || reconcileStatus === "outbox_write_failed") {
+        capturePostHogEvent(
+          env,
+          "discover_catalog_pg_sync_reconcile",
+          {
+            distinct_id: "readerpod-discover-catalog-sync",
+            status: reconcileStatus,
+          },
+          ctx
+        );
+      }
+    } catch (error) {
+      capturePostHogEvent(
+        env,
+        "discover_catalog_pg_sync_reconcile_failed",
+        {
+          distinct_id: "readerpod-discover-catalog-sync",
+          error: error instanceof Error ? error.message : String(error),
+        },
+        ctx
+      );
+    }
+
+    // 4. L3 synthetic canary on :00 and :30 ticks (non-AI extraction health check)
     if (scheduledDate.getUTCMinutes() % 30 === 0) {
       try {
         await runScheduledSyntheticCanary(controller, env, ctx);

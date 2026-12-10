@@ -23,6 +23,7 @@ import {
   MICROUSD_PER_USD,
   type CostGuardEnv,
 } from "./cost-budget-guard";
+import { edgeAIGatewayMetadataFields } from "./ai/gateway-metadata";
 
 export const DEFAULT_JEV_BASE_URL = "https://api.typesafe.ai";
 export const DEFAULT_CF_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace";
@@ -40,7 +41,7 @@ export interface AiBindingLike {
   run: (
     model: string,
     inputs: Record<string, unknown>,
-    options?: { gateway?: { id: string } }
+    options?: { gateway?: { id: string; metadata?: Record<string, string> } }
   ) => Promise<unknown>;
 }
 
@@ -350,6 +351,7 @@ export async function callJevSystemOne(
     now?: Date;
     preloadedLedger?: JevBudgetLedger;
     skipBudgetWrite?: boolean;
+    action?: string;
   }
 ): Promise<JevCallOutcome> {
   const transport = resolveJevTransport(env);
@@ -404,7 +406,15 @@ export async function callJevSystemOne(
         const raw = await env.AI.run(
           bindingModel,
           { state, questions },
-          { gateway: { id: transport.gatewayId } }
+          {
+            gateway: {
+              id: transport.gatewayId,
+              metadata: edgeAIGatewayMetadataFields(
+                options?.action || "discover:jev_system_one",
+                "system_discover_jev"
+              ),
+            },
+          }
         );
         const parsed = unwrapBindingResponse(raw);
         if (!parsed) {
@@ -890,6 +900,7 @@ export async function classifyDiscoverArticleWithJev(
       estimatedInputTokens: 1_050,
       preloadedLedger: options?.preloadedLedger,
       skipBudgetWrite: options?.skipBudgetWrite,
+      action: "discover:jev_article_intel",
     }
   );
 
@@ -1066,6 +1077,7 @@ export async function classifyDiscoverArticleBatchWithJev(
             estimatedInputTokens,
             preloadedLedger,
             skipBudgetWrite: true,
+            action: "discover:jev_article_intel_batch",
           }
         );
         return { chunk, hasSummaryFlags, outcome };
@@ -1275,6 +1287,7 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
       now,
       preloadedLedger,
       skipBudgetWrite: true,
+      action: "discover:jev_personalized_rerank",
     }
   );
 

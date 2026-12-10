@@ -21,10 +21,12 @@ import {
 } from "../author-firecrawl.ts";
 import {
   AUTHOR_AVATAR_CACHE_CONTROL,
+  AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_AVATAR_MAX_BYTES,
   authorRegistryByCompositeKey,
   authorRegistryByIdKey,
   authorRegistryPersonalSiteKey,
+  canonicalizeArticleUrlForDedup,
   computeDeterministicAuthorId,
   detectImageMagicBytes,
   disambiguateAuthorIdentityWithJev,
@@ -643,14 +645,17 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
                   {
                     title: "This primary school is the heart of a Welsh village",
                     url: "https://example-daily.org/education/2026/nov/primary-school-wales",
+                    author_name: "Oliver Bullough",
                   },
                   {
                     title: "How offshore trusts reshaped London property",
                     url: "https://example-daily.org/world/2026/oct/offshore-trusts-london",
+                    author_name: "Oliver Bullough",
                   },
                   {
                     title: "Inside the hidden economy of golden visas",
                     url: "https://example-daily.org/world/2026/sep/golden-visas",
+                    author_name: "Oliver Bullough",
                   },
                 ],
               },
@@ -773,9 +778,9 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
                 bio: "Journalist and author of Moneyland.",
                 avatar_url: "https://cdn.multi-paper.example/oliver-headshot.png",
                 articles: [
-                  { title: "Essay Two", url: "https://multi-paper.example/2026/essay-two" },
-                  { title: "Essay Three", url: "https://multi-paper.example/2026/essay-three" },
-                  { title: "Essay Four", url: "https://multi-paper.example/2026/essay-four" },
+                  { title: "Essay Two", url: "https://multi-paper.example/2026/essay-two", author_name: "Oliver Bullough" },
+                  { title: "Essay Three", url: "https://multi-paper.example/2026/essay-three", author_name: "Oliver Bullough" },
+                  { title: "Essay Four", url: "https://multi-paper.example/2026/essay-four", author_name: "Oliver Bullough" },
                 ],
               },
             },
@@ -862,6 +867,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
+        bibliography_precision_version: 1,
         author_id: idOliver,
         domain: "multi-outlet.example",
         display_name: "Oliver Bullough",
@@ -892,6 +898,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
+        bibliography_precision_version: 1,
         author_id: idHannah,
         domain: "multi-outlet.example",
         display_name: "Hannah Wohl",
@@ -971,6 +978,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
+        bibliography_precision_version: 1,
         author_id: freshId,
         domain: "writer-cache.example",
         display_name: "Ada Lovelace",
@@ -1005,6 +1013,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
+        bibliography_precision_version: 1,
         author_id: staleId,
         domain: "writer-cache.example",
         display_name: "Grace Hopper",
@@ -1100,6 +1109,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const nowIso = new Date().toISOString();
     const baseRecord = {
       schema_version: 2,
+        bibliography_precision_version: 1,
       author_id: authorId,
       domain: "partial-outlet.example",
       display_name: "Sparse Writer",
@@ -1164,15 +1174,97 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         { CONTENT_BUCKET: bucket },
         { ...baseRecord, bibliography_exhausted: true }
       );
+      const legacyExhaustedResp = await worker.fetch(new Request(url), env, ctx);
+      await ctx.flush();
+      const legacyExhaustedData = await legacyExhaustedResp.json();
+      assert.equal(legacyExhaustedData.bibliography_exhausted, true);
+      assert.equal(
+        queue.sent.length,
+        2,
+        "legacy exhausted sparse bibliographies written before targeted bibliographic discovery must revalidate once"
+      );
+
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        {
+          ...baseRecord,
+          bibliography_exhausted: true,
+          bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+        }
+      );
       const exhaustedResp = await worker.fetch(new Request(url), env, ctx);
       await ctx.flush();
       const exhaustedData = await exhaustedResp.json();
       assert.equal(exhaustedData.bibliography_exhausted, true);
-      assert.equal(queue.sent.length, 1, "legitimately exhausted sparse bibliographies must terminate without requeueing");
+      assert.equal(queue.sent.length, 2, "current-version legitimately exhausted sparse bibliographies must terminate without requeueing");
       assert.equal(externalFetchCount, 0);
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("precision-outdated completed records revalidate even when textual count already reaches 20", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "precision-outlet.example",
+      authorName: "Inflated Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    const record = {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "precision-outlet.example",
+      display_name: "Inflated Writer",
+      normalized_name: "inflated writer",
+      is_personal_site: false,
+      avatar_source_url: "https://cdn.precision-outlet.example/writer.jpg",
+      avatar_r2_key: `authors/avatars/${"d".repeat(64)}.jpg`,
+      avatar_source: "json_ld_author_image",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://precision-outlet.example/authors/inflated-writer",
+      rsshub_route: null,
+      bio: null,
+      same_as: [],
+      articles: Array.from({ length: 20 }, (_, index) => ({
+        title: `Inflated Writer article ${index + 1}`,
+        url: `https://precision-outlet.example/2026/01/${String(index + 1).padStart(2, "0")}/inflated-writer-article-${index + 1}`,
+        published_at: nowIso,
+        content_kind: "article",
+      })),
+      article_count: 20,
+      bibliography_exhausted: true,
+      bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+      source: "firecrawl_scrape",
+      enrichment_layer: "firecrawl",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+    await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, record);
+
+    const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+    const url = "https://api.readerpod.app/v1/authors/resolve?domain=precision-outlet.example&author=Inflated%20Writer";
+    const firstResp = await worker.fetch(new Request(url), env, ctx);
+    await ctx.flush();
+    assert.equal(firstResp.status, 200);
+    assert.equal(queue.sent.length, 1, "missing precision version must force one attribution-heal revalidation even at count=20");
+    assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+    assert.equal(queue.sent[0].forceRefresh, true);
+
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      { ...record, bibliography_precision_version: 1 }
+    );
+    const secondResp = await worker.fetch(new Request(url), env, ctx);
+    await ctx.flush();
+    assert.equal(secondResp.status, 200);
+    assert.equal(queue.sent.length, 1, "current precision version must not revalidate merely because the record was once inflated");
   });
 
   it("completed cross-platform records still revalidate when the primary publisher bibliography is sparse", async () => {
@@ -1189,6 +1281,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
+        bibliography_precision_version: 1,
         author_id: authorId,
         domain: "aeon.example",
         display_name: "Sparse Essayist",
@@ -1285,6 +1378,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
+        bibliography_precision_version: 1,
         author_id: authorId,
         domain: "aeon.example",
         display_name: "Sparse Essayist",
@@ -1474,6 +1568,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         { CONTENT_BUCKET: bucket },
         {
           schema_version: 2,
+        bibliography_precision_version: 1,
           author_id: failedAuthorId,
           domain: "aeon.example",
           display_name: "Missing Essayist",
@@ -1541,6 +1636,272 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
   });
 
 
+  it("precision-heals inflated legacy registries by deleting PBS site-wide rows while preserving exact-evidence PBS works", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = new Date().toISOString();
+    const authorId = "sven-precision-heal-test";
+    const correctCapitalism = "https://www.pbs.org/newshour/nation/west-got-rich-modern-capitalism-born";
+    const correctSlavery = "https://www.pbs.org/newshour/nation/americas-first-big-business-railroads-slavery";
+    const negativePbs = [
+      "https://www.pbs.org/my-station/",
+      "https://www.pbs.org/newshour/politics/senate-turns-down-resolution-to-reject-trumps-nuclear-deal-with-saudi-arabia",
+      "https://www.pbs.org/newshour/politics/shamed-for-slow-election-results-california-sped-up-vote-counting-this-year-heres-how",
+      "https://www.pbs.org/newshour/world/syria-faces-multiple-crises-and-slow-progress-two-years-after-assads-regime-ended",
+      "https://www.pbs.org/newshour/world/lawsuit-says-chatgpt-helped-canada-school-shooter-avoid-detection-as-she-plotted-killings",
+      "https://www.pbs.org/newshour/nation/nypd-and-national-guard-increase-subway-presence-after-fatal-attack-on-chinese-chef",
+    ];
+    const explicitArticles = Array.from({ length: 18 }, (_, index) => ({
+      title: `Sven Beckert capitalism essay ${index + 1}`,
+      url: `https://journal.example/2026/01/${String(index + 1).padStart(2, "0")}/sven-beckert-capitalism-essay-${index + 1}`,
+      published_at: nowIso,
+      summary: "By Sven Beckert",
+      source_domain: "journal.example",
+      content_kind: "article",
+    }));
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 0,
+        author_id: authorId,
+        domain: "aeon.example",
+        display_name: "Sven Beckert",
+        normalized_name: "sven beckert",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.aeon.example/sven.jpg",
+        avatar_r2_key: `authors/avatars/${"c".repeat(64)}.jpg`,
+        avatar_source: "rsshub_feed",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://aeon.example/users/sven-beckert",
+        rsshub_route: null,
+        bio: "Harvard historian and author of Empire of Cotton.",
+        same_as: ["https://www.pbs.org/newshour/author/sven-beckert"],
+        articles: [
+          ...explicitArticles,
+          {
+            title: "How the West got rich and modern capitalism was born",
+            url: correctCapitalism,
+            published_at: nowIso,
+            source_domain: "pbs.org",
+            content_kind: "article",
+          },
+          {
+            title: "America's first big business? Not the railroads, but slavery",
+            url: correctSlavery,
+            published_at: nowIso,
+            source_domain: "pbs.org",
+            content_kind: "article",
+          },
+          ...negativePbs.map((url, index) => ({
+            title: [
+              "Explore More from My Station",
+              "Senate turns down resolution to reject Trump's nuclear deal with Saudi Arabia",
+              "Shamed for slow election results, California sped up vote counting this year. Here's how",
+              "Syria faces multiple crises and slow progress two years after Assad's regime ended",
+              "Lawsuit says ChatGPT helped Canada school shooter avoid detection as she plotted killings",
+              "NYPD and National Guard increase subway presence after fatal attack on Chinese chef",
+            ][index],
+            url,
+            published_at: nowIso,
+            source_domain: "pbs.org",
+            content_kind: "article",
+          })),
+        ],
+        article_count: 26,
+        bibliography_exhausted: true,
+        bibliography_discovery_version: 2,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+    await bucket.put(
+      "discover/catalog_v1.json",
+      JSON.stringify({
+        items: [
+          {
+            canonical_url: "https://aeon.example/essays/sven-beckert-aeon-essay",
+            title: "Sven Beckert Aeon essay",
+            author_name: "Sven Beckert",
+            source_domain: "aeon.example",
+          },
+          {
+            canonical_url: "https://aeon.example/essays/other-writer",
+            title: "Other writer piece",
+            author_name: "Other Writer",
+            source_domain: "aeon.example",
+          },
+        ],
+      })
+    );
+
+    const originalFetch = globalThis.fetch;
+    const jevCalls = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === correctCapitalism || url === correctSlavery) {
+          const phrase = url === correctCapitalism
+            ? "argues Harvard historian Sven Beckert, author of Empire of Cotton"
+            : "For too long, historian Sven Beckert argues, historians have depicted slavery as a non-capitalist Southern pathology";
+          return new Response(
+            `<html><head><title>PBS transcript</title><meta name="description" content="${phrase}"></head><body>${phrase}</body></html>`,
+            { status: 200, headers: { "content-type": "text/html" } }
+          );
+        }
+        if (negativePbs.includes(url)) {
+          return new Response(
+            "<html><head><title>PBS NewsHour</title><meta name=\"description\" content=\"Unrelated news report\"></head><body>Unrelated news report</body></html>",
+            { status: 200, headers: { "content-type": "text/html" } }
+          );
+        }
+        if (url.includes("itunes.apple.com/search")) {
+          return Response.json({ resultCount: 0, results: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      let acked = 0;
+      const result = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-precision-heal",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId,
+              domain: "aeon.example",
+              authorName: "Sven Beckert",
+              trigger: "incomplete_revalidate",
+              forceRefresh: true,
+              idempotencyKey: "test-precision-heal",
+              enqueuedAt: nowIso,
+            },
+            ack() {
+              acked += 1;
+            },
+            retry() {
+              assert.fail("precision heal queue run should not retry");
+            },
+          },
+        ],
+        {
+          CONTENT_BUCKET: bucket,
+          AI: {
+            async run(model, inputs) {
+              jevCalls.push({ model, inputs });
+              const answers = {};
+              for (const questionKey of Object.keys(inputs.questions || {})) {
+                const candidateKey = questionKey.replace("_authored_or_featured", "");
+                const candidate = inputs.state.candidates[candidateKey];
+                const hasSvenEvidence = String(candidate?.page_evidence || "").includes("Sven Beckert");
+                answers[questionKey] = { type: "noul", noul: hasSvenEvidence ? 0.95 : 0.05 };
+              }
+              return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+            },
+          },
+        },
+        createWaitUntilCtx()
+      );
+      assert.equal(result.succeeded, 1);
+      assert.equal(acked, 1);
+      assert.ok(jevCalls.length >= 1, "ambiguous legacy rows must receive batched Jev attribution verification");
+
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      const urls = new Set((persisted.record?.articles || []).map((article) => article.url));
+      assert.ok(urls.has(correctCapitalism), "exact-evidence PBS capitalism work must be preserved");
+      assert.ok(urls.has(correctSlavery), "exact-evidence PBS slavery work must be preserved");
+      for (const forbidden of negativePbs) {
+        assert.equal(urls.has(forbidden), false, `poisoned PBS row must be deleted: ${forbidden}`);
+      }
+      assert.equal(persisted.record?.articles.length, 21, "precision healing shrinks the inflated 26-row registry while newly verified catalog work may be merged");
+      assert.equal(persisted.record?.bibliography_precision_version, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("archive-only pagination preserves a legacy discovery version instead of upgrading exhaustion to current-strategy terminal state", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "legacy-writer.example",
+      authorName: "Legacy Sparse Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 1,
+        author_id: authorId,
+        domain: "legacy-writer.example",
+        display_name: "Legacy Sparse Writer",
+        normalized_name: "legacy sparse writer",
+        is_personal_site: false,
+        avatar_source_url: "https://legacy-writer.example/portrait.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://legacy-writer.example/authors/legacy-sparse-writer",
+        bio: "Writer.",
+        same_as: [],
+        articles: Array.from({ length: 6 }, (_, i) => ({
+          title: `Legacy sparse work ${i + 1}`,
+          url: `https://legacy-writer.example/work-${i + 1}`,
+          source_domain: "legacy-writer.example",
+          content_kind: "article",
+        })),
+        article_count: 6,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://legacy-writer.example/authors/legacy-sparse-writer"],
+        next_archive_urls: ["https://legacy-writer.example/authors/legacy-sparse-writer/page/2"],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const resp = await handleAuthorArticlesPage(
+      new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=0&limit=20`),
+      authorId,
+      createWaitUntilCtx(),
+      { CONTENT_BUCKET: bucket },
+      {
+        pageFetcher: async (pageUrl) => ({
+          pageUrl,
+          finalUrl: pageUrl,
+          discoveredNextUrls: [],
+          articles: [
+            {
+              title: "Legacy sparse work 7",
+              url: "https://legacy-writer.example/work-7",
+              source_domain: "legacy-writer.example",
+              content_kind: "article",
+            },
+          ],
+        }),
+      }
+    );
+    assert.equal(resp.status, 200);
+    const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+    assert.equal(persisted.record?.article_count, 7);
+    assert.notEqual(
+      persisted.record?.bibliography_discovery_version,
+      AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+      "archive-only pagination must not upgrade a legacy sparse record to the current discovery strategy"
+    );
+  });
+
   it("bottom-scroll continuation searches beyond the initial 20-work page and exhausts only after a duplicate-free deep search", async () => {
     const bucket = createMemoryR2();
     const authorId = await computeDeterministicAuthorId({
@@ -1553,6 +1914,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
+        bibliography_precision_version: 1,
         author_id: authorId,
         domain: "writer-cache.example",
         display_name: "Ada Lovelace",
@@ -1962,6 +2324,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
+        bibliography_precision_version: 1,
         author_id: knownAuthorId,
         domain: "essay-pub.example",
         display_name: "Clara Bell",
@@ -2162,6 +2525,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
+        bibliography_precision_version: 1,
         author_id: authorId,
         domain: "longform-demo.example",
         display_name: "Elena Vance",
@@ -2221,6 +2585,119 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     assert.equal(queue.sent[0].kind, "author_enrich");
     assert.equal(queue.sent[0].trigger, "extract");
     assert.equal(queue.sent[0].authorName, "Elena Vance");
+  });
+
+  it("canonical dedupe strips pagination state only when the path already identifies the work", () => {
+    assert.equal(
+      canonicalizeArticleUrlForDedup("https://www.jstor.org/stable/3659276?seq=1"),
+      canonicalizeArticleUrlForDedup("http://www.jstor.org/stable/3659276")
+    );
+    assert.equal(
+      canonicalizeArticleUrlForDedup("https://publisher.example/news/deep-article-slug?page=2"),
+      canonicalizeArticleUrlForDedup("https://publisher.example/news/deep-article-slug")
+    );
+    assert.notEqual(
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?pg=123"),
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?pg=456"),
+      "query-addressed endpoints can use pg as the article identifier"
+    );
+    assert.notEqual(
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?seq=1"),
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?seq=2"),
+      "query-addressed endpoints can use seq as the article identifier"
+    );
+  });
+
+  it("auto-heals production-shaped canonical duplicates, subscription utility links, and award-news mentions", async () => {
+    const bucket = createMemoryR2();
+    const authorId = "a0256bef-f4ad-581c-8711-0e58623c873a";
+    const nowIso = new Date().toISOString();
+    const poisonedRecord = {
+      schema_version: 2,
+        bibliography_precision_version: 1,
+      author_id: authorId,
+      domain: "aeon.example",
+      display_name: "Sven Beckert",
+      normalized_name: "sven beckert",
+      is_personal_site: false,
+      avatar_source_url: "https://cdn.example/sven.jpg",
+      avatar_r2_key: null,
+      avatar_source: "html_avatar_img",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://aeon.example/users/sven-beckert",
+      rsshub_route: null,
+      bio: "Historian.",
+      same_as: ["https://x.com/Sven_Beckert"],
+      articles: [
+        {
+          title: "From Tuskegee to Togo: The Problem of Freedom in the Empire of Cotton",
+          url: "https://www.jstor.org/stable/3659276?seq=1",
+          content_kind: "article",
+        },
+        {
+          title: "From Tuskegee to Togo",
+          url: "http://www.jstor.org/stable/3659276",
+          content_kind: "article",
+        },
+        {
+          title: "to subscribe to The Good Fight",
+          url: "https://yaschamounk.substack.com/account/add-podcast?utm_source=all-podcasts",
+          content_kind: "podcast",
+        },
+        {
+          title: "Winner of the Bancroft Prize",
+          url: "https://history.fas.harvard.edu/news/beckerts-book-empire-cotton-named-bancroft-award",
+          content_kind: "article",
+        },
+        {
+          title: "Sven Beckert on Capitalism",
+          url: "https://podcast-network.example/authors/sven-beckert/on-capitalism",
+          content_kind: "podcast",
+        },
+        {
+          title: "How I Won a Pulitzer Prize",
+          url: "https://magazine.example/essays/how-i-won-a-pulitzer-prize",
+          content_kind: "article",
+        },
+      ],
+      article_count: 6,
+      source: "html_avatar_img",
+      enrichment_layer: "firecrawl",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+    await bucket.put(authorRegistryByIdKey(authorId), JSON.stringify(poisonedRecord));
+
+    const lookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+    assert.equal(lookup.hit, true);
+    assert.equal(lookup.didAutoHeal, true);
+    assert.equal(lookup.record?.article_count, 3);
+    assert.equal(lookup.record?.articles.length, 3);
+    assert.equal(lookup.record?.articles[0].url, "https://www.jstor.org/stable/3659276?seq=1");
+    assert.equal(
+      lookup.record?.articles.some((article) => article.url === "https://podcast-network.example/authors/sven-beckert/on-capitalism"),
+      true,
+      "real podcast episodes under author directories must survive utility-route filtering"
+    );
+    assert.equal(
+      lookup.record?.articles.some((article) => article.url.includes("/account/add-podcast")),
+      false,
+      "podcast subscription utility routes must not survive registry healing as works"
+    );
+    assert.equal(
+      lookup.record?.articles.some((article) => article.url.includes("bancroft-award")),
+      false,
+      "institutional award/news mentions are not author-written bibliography works"
+    );
+    assert.equal(
+      lookup.record?.articles.some((article) => article.url === "https://magazine.example/essays/how-i-won-a-pulitzer-prize"),
+      true,
+      "first-person award essays must not be mistaken for institutional award news"
+    );
   });
 
   it("static architecture guard: Author V2 pipeline modules contain ZERO Exa, ZERO Firecrawl Local, and ZERO hardcoded editorial domain lists", () => {

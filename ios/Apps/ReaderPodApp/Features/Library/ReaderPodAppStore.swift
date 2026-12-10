@@ -1867,56 +1867,48 @@ public final class ReaderPodAppStore {
         let isReadyPaywallHandoff = refreshedItemForCheck.accessState == .paywallPreview
             && refreshedItemForCheck.importStatus == "ready"
             && !isLegacyPaywallNeedingHeal
+        let proseBlockCount = refreshedItemForCheck.blocks.filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !$0.plainText.hasPrefix("Queued for extraction")
+        }.count
+        let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: refreshedItemForCheck.accessState,
+            bodyCompleteness: refreshedItemForCheck.bodyCompleteness,
+            importStatus: refreshedItemForCheck.importStatus,
+            proseBlockCount: proseBlockCount,
+            isTranscriptOrMedia: refreshedItemForCheck.isTranscriptItem
+        )
         let needsPodcastTranscript = (refreshedItemForCheck.sourceType == .podcast || refreshedItemForCheck.sourceType == .youtube)
             && refreshedItemForCheck.transcriptSegments.isEmpty
             && !hasSubstantialContent
-        let existingHasCoverOrVideo = refreshedItemForCheck.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
-        let existingImageCount = refreshedItemForCheck.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-        let hasCachedEditorialArtwork = PodcastArtworkCache.url(
-            itemID: refreshedItemForCheck.id,
-            canonicalURL: refreshedItemForCheck.canonicalURL,
-            title: refreshedItemForCheck.title
-        ) != nil
-        // One-time signal-driven self-heal for previously saved web articles missing their cover block or
-        // stripped of inline images by an earlier extractor version (zero hardcoded domain checks).
-        let needsMediaHeal = !isReadyPaywallHandoff
-            && refreshedItemForCheck.sourceType == .web
-            && hasSubstantialContent
-            && !existingHasCoverOrVideo
-            && !mediaHealAttemptedItemIDs.contains(itemID)
-            && (hasCachedEditorialArtwork || existingImageCount == 0)
-        let needsExtraction = !isReadyPaywallHandoff && (isLegacyPaywallNeedingHeal || isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || hasNoiseAvatarBlock || isVideoArticleMissingVideoBlock || (!hasSubstantialContent && (
-            refreshedItemForCheck.importStatus == "queued"
+        // Issue #49: NEVER trigger full-article refetch solely because an inline image failed or is missing.
+        let needsExtraction = !isReadyPaywallHandoff && (
+            openAction == .showSkeletonAndFetchFull
+                || isLegacyPaywallNeedingHeal
+                || isLegacyXScrape
+                || isXArticleMissingEmbeddedTweets
+                || isLegacyWeChatScrape
+                || hasNoiseAvatarBlock
+                || isVideoArticleMissingVideoBlock
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript
-                || refreshedItemForCheck.blocks.isEmpty
-                || refreshedItemForCheck.blocks.count <= 1
-                || totalTextLength < 180
-        )))
-        if (needsExtraction || needsMediaHeal),
-           let targetURL = (isLegacyPaywallNeedingHeal ? (refreshedItemForCheck.appleNewsURL ?? URL(string: item.canonicalURL)) : URL(string: item.canonicalURL)),
+        )
+        if needsExtraction,
+           let targetURL = isLegacyPaywallNeedingHeal
+            ? (refreshedItemForCheck.appleNewsURL ?? URL(string: item.canonicalURL))
+            : URL(string: item.canonicalURL),
            let scheme = targetURL.scheme?.lowercased(),
            scheme == "http" || scheme == "https" {
-            if needsMediaHeal || isLegacyPaywallNeedingHeal {
+            if isLegacyPaywallNeedingHeal {
                 mediaHealAttemptedItemIDs.insert(itemID)
             }
             switch await LiveWebArticleExtractor.fetchAndExtractResult(url: targetURL) {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
-                let extractedHasCoverOrVideo = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
-                let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                let improvesMedia = (extractedHasCoverOrVideo && !existingHasCoverOrVideo)
-                    || extractedImageCount > existingImageCount
-                if needsExtraction || improvesMedia {
-                    applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
-                }
+                applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
             case .success:
-                if needsExtraction {
-                    markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
-                }
+                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
             case .failure(let error):
-                if needsExtraction {
-                    markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
-                }
+                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
             }
         }
 
@@ -2138,6 +2130,44 @@ public final class ReaderPodAppStore {
             || extracted.paywallPolicy == "allowlist_handoff"
             || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
         let previousTextCount = updated.blocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
+        let previousChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
+        let extractedTextBlocks = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover" }
+        let extractedChars = extractedTextBlocks.reduce(0) { $0 + $1.plainText.count }
+        let incomingCompleteness: BodyCompleteness = {
+            if isPaywallHandoff { return .partial }
+            if extracted.accessState == .fetchFailed { return .empty }
+            if extracted.accessState == .partialExtraction { return .partial }
+            if extracted.isPodcast || extractedTextBlocks.count >= 2 || extractedChars >= 240 {
+                return .full
+            }
+            return extractedTextBlocks.isEmpty ? .empty : .partial
+        }()
+        let updateDecision = BodyCompletenessPolicy.evaluateUpdate(
+            currentCompleteness: updated.bodyCompleteness,
+            currentBlockCount: updated.blocks.count,
+            currentCharCount: previousChars,
+            currentContentVersion: updated.contentVersion,
+            hasRenderedNonPlaceholderBody: updated.bodyCompleteness == .full && previousTextCount > 0,
+            incomingCompleteness: incomingCompleteness,
+            incomingBlockCount: extracted.blocks.count,
+            incomingCharCount: extractedChars,
+            incomingIsPaywall: isPaywallHandoff
+        )
+        if updateDecision.blockedShorterOverwrite {
+            LiveServicesManager.reliabilityTelemetry.recordReaderUnexpectedContentReplace(
+                operationID: UUID().uuidString.lowercased(),
+                sourceType: ReliabilitySourceType(sourceType: updated.sourceType, isRSS: updated.savedVia == .rss),
+                previousCompleteness: updated.bodyCompleteness,
+                newCompleteness: incomingCompleteness,
+                previousBlockCount: updated.blocks.count,
+                newBlockCount: extracted.blocks.count,
+                contentVersion: updated.contentVersion,
+                preservedScrollAnchor: true,
+                blockedDowngrade: true,
+                networkState: ReliabilityNetworkState(isOffline: isOfflineMode)
+            )
+            return
+        }
         if isPaywallHandoff {
             let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
             let existingCleanPreview = updated.blocks.filter {
@@ -2158,17 +2188,24 @@ public final class ReaderPodAppStore {
             updated.blocks = mergedPaywallBlocks
             updated.accessState = .paywallPreview
             updated.fallbackReason = extracted.fallbackReason
+            updated.bodyCompleteness = .partial
+            updated.contentVersion = updateDecision.nextContentVersion
         } else if extracted.accessState == .fetchFailed {
             updated.blocks = []
             updated.accessState = .fetchFailed
             updated.fallbackReason = extracted.fallbackReason ?? "fetch_failed"
+            updated.bodyCompleteness = .empty
         } else if extracted.accessState == .partialExtraction {
             updated.blocks = extracted.blocks
             updated.accessState = .partialExtraction
             updated.fallbackReason = extracted.fallbackReason ?? "http200_incomplete"
+            updated.bodyCompleteness = .partial
+            updated.contentVersion = updateDecision.nextContentVersion
         } else {
             if !extracted.blocks.isEmpty {
                 updated.blocks = extracted.blocks
+                updated.bodyCompleteness = updateDecision.nextCompleteness
+                updated.contentVersion = updateDecision.nextContentVersion
                 ArticleDocumentProjectionCache.shared.cacheExtracted(
                     articleID: updated.articleID,
                     blocks: extracted.blocks,
@@ -2184,8 +2221,7 @@ public final class ReaderPodAppStore {
                     updated.progressLocatorID = nil
                 }
             }
-            let extractedTextBlocks = extracted.blocks.filter { $0.blockType != "image" }.count
-            if extracted.isPodcast || extractedTextBlocks >= 2 {
+            if extracted.isPodcast || extractedTextBlocks.count >= 2 || extractedChars >= 240 {
                 updated.accessState = .publicFull
                 updated.fallbackReason = nil
             }
@@ -2380,8 +2416,15 @@ public final class ReaderPodAppStore {
 
     public func updateReadingProgress(itemID: String, locatorID: String, ratio: Double) {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
-        let previousRatio = items[index].progressRatio
-        let clamped = min(max(ratio, 0), 1)
+        let current = items[index]
+        let canComplete = BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
+            bodyCompleteness: current.bodyCompleteness,
+            accessState: current.accessState,
+            isTranscriptItem: current.isTranscriptItem
+        )
+        let previousRatio = current.progressRatio
+        let maxAllowedRatio = canComplete ? 1.0 : 0.85
+        let clamped = min(max(ratio, 0), maxAllowedRatio)
         items[index].progressLocatorID = locatorID
         items[index].progressRatio = clamped
         if clamped > previousRatio || (clamped > 0 && lastReadTimestamps[itemID] == nil) {
@@ -2546,33 +2589,12 @@ public final class ReaderPodAppStore {
 
     public static func friendlyFeedErrorMessage(for error: Error) -> String {
         if let feedError = error as? RSSFeedFetcherError {
-            switch feedError {
-            case .invalidURL:
-                return "This feed address isn't valid. Check the URL and try again."
-            case .httpError(let status):
-                if status == 404 {
-                    return "This feed couldn't be found right now."
-                } else if status == 403 || status == 401 {
-                    return "This feed requires access permissions and couldn't be loaded."
-                } else if (500...599).contains(status) {
-                    return "The publisher's server is temporarily unavailable. Try again later."
-                }
-                return "Couldn't reach this feed right now. Try again later."
-            case .parseFailed:
-                return "No readable RSS or Atom feed was found at this URL."
-            }
+            return feedError.errorCategory.feedUserFacingMessage
+                ?? "Couldn't refresh this feed right now. Tap Retry to try again."
         }
-        if let urlError = error as? URLError {
-            switch urlError.code {
-            case .notConnectedToInternet, .networkConnectionLost:
-                return "You're offline. Connect to the internet to load this feed."
-            case .timedOut:
-                return "The feed took too long to respond. Try again."
-            default:
-                return "Couldn't reach this feed right now. Check your connection and try again."
-            }
-        }
-        return "Couldn't load this feed right now. Try again later."
+        let category = FeedRefreshErrorCategory.classify(error)
+        return category.feedUserFacingMessage
+            ?? "Couldn't refresh this feed right now. Tap Retry to try again."
     }
 
     public func validateAndSubscribeFeed(
@@ -2908,6 +2930,37 @@ public final class ReaderPodAppStore {
         }
     }
 
+    public func clearSubscriptionFeedError(id subscriptionID: String) {
+        guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return }
+        subscriptions[idx].status = .active
+        subscriptions[idx].consecutiveFailures = 0
+        subscriptions[idx].lastErrorCode = nil
+    }
+
+    /// Reuses an already-fetched `ParsedRSSFeed` from `FeedDetailView` so pulling to refresh or retrying
+    /// never triggers duplicate network fetches while still updating Inbox items and clearing stale errors.
+    @discardableResult
+    public func ingestAlreadyParsedFeed(
+        _ parsed: ParsedRSSFeed,
+        subscriptionID: String,
+        resolvedFeedURL: String? = nil
+    ) -> Int {
+        guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else {
+            return 0
+        }
+        if let resolvedFeedURL, !resolvedFeedURL.isEmpty {
+            subscriptions[idx].feedURL = resolvedFeedURL
+        }
+        let sub = subscriptions[idx]
+        return ingestParsedFeed(
+            parsed,
+            subscriptionID: sub.id,
+            fallbackDomain: sub.siteDomain,
+            fallbackTitle: sub.title,
+            allowTitleUpdate: false
+        )
+    }
+
     @discardableResult
     private func ingestParsedFeed(
         _ parsed: ParsedRSSFeed,
@@ -2957,9 +3010,10 @@ public final class ReaderPodAppStore {
             }
             existingCanonicalURLs.insert(canonical.lowercased())
             let stableID = "rss-\(UUID().uuidString.prefix(12))"
-            let blocks = entry.contentBlocks(idPrefix: stableID)
+            let isVerifiedFull = entry.bodyCompleteness == .full
+            let blocks = isVerifiedFull ? entry.contentBlocks(idPrefix: stableID) : []
             let wordCount = blocks.reduce(0) { $0 + $1.plainText.split(whereSeparator: \.isWhitespace).count }
-            let estimatedMinutes = max(2, min(45, max(1, wordCount / 220)))
+            let estimatedMinutes = isVerifiedFull ? max(2, min(45, max(1, wordCount / 220))) : 3
 
             let newItem = normalizeAuthors(for: LibraryItemViewModel(
                 id: stableID,
@@ -2976,9 +3030,9 @@ public final class ReaderPodAppStore {
                 isFavorite: false,
                 tags: [],
                 note: "",
-                accessState: .publicFull,
+                accessState: isVerifiedFull ? .publicFull : .partialExtraction,
                 fallbackReason: nil,
-                importStatus: "ready",
+                importStatus: isVerifiedFull ? "ready" : "queued",
                 estimatedMinutes: estimatedMinutes,
                 publishedAt: entry.publishedAt ?? Date(),
                 savedAt: Date(),
@@ -2986,11 +3040,14 @@ public final class ReaderPodAppStore {
                 progressRatio: 0,
                 blocks: blocks,
                 transcriptMetadata: nil,
-                transcriptSegments: []
+                transcriptSegments: [],
+                savedVia: .rss,
+                bodyCompleteness: entry.bodyCompleteness,
+                contentVersion: entry.contentVersion
             ))
             nextInboxOrder -= 10.0
             items.insert(newItem, at: 0)
-            persist(newItem, includeContent: true)
+            persist(newItem, includeContent: isVerifiedFull && !blocks.isEmpty)
             insertedCount += 1
         }
 

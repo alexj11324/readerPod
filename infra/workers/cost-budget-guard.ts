@@ -1769,7 +1769,7 @@ export function admitEdgeVertexCall(
     action: string;
     promptChars: number;
     endpoint: string;
-    trigger: "user_tap_translate" | "user_tap_folio" | "user_tap_summary";
+    trigger: "user_tap_translate" | "user_tap_folio" | "user_tap_summary" | "user_request_entity_resolve";
     userId?: string;
     cacheHit?: boolean;
     nowMs?: number;

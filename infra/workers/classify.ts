@@ -1,4 +1,5 @@
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
+import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 
 export const CANONICAL_TOPICS = [
   "ai",
@@ -324,6 +325,7 @@ export async function classifyArticleTopics(
       headers: {
         "Content-Type": "application/json",
         "cf-aig-authorization": `Bearer ${cfAigToken}`,
+        "cf-aig-metadata": edgeAIGatewayMetadata("classify:article", "system_library_backfill"),
       },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(timeoutMs),

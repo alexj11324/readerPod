@@ -1,7 +1,9 @@
 import { getContainer } from "@cloudflare/containers";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSourceDef } from "./discover";
+import { sha256Hex } from "./r2-cache";
 
-const DJANGO_SYNC_TIMEOUT_MS = 6_000;
+export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 60_000;
+const DJANGO_SIGNAL_SYNC_TIMEOUT_MS = 6_000;
 const DJANGO_SYNC_BATCH_SIZE = 100;
 
 export interface DiscoverCatalogPgSyncEnv {
@@ -19,6 +21,7 @@ export interface DiscoverCatalogPgSyncQueueMessage {
   run_date: string;
   queued_at: string;
   canonical_urls?: string[];
+  items_fingerprint?: string;
 }
 
 
@@ -26,8 +29,25 @@ function catalogSyncOutboxKey(syncKey: string): string {
   return `discover/pg_sync_outbox/${encodeURIComponent(syncKey)}.json`;
 }
 
+function catalogSyncSuccessKey(syncKey: string): string {
+  return `discover/pg_sync_success/${encodeURIComponent(syncKey)}.json`;
+}
+
 interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMessage {
   captured_items?: DiscoverCatalogArticle[];
+  queue_publish_state?: "pending" | "sent";
+  last_enqueued_at?: string;
+}
+
+const CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS = 10 * 60 * 1000;
+
+interface DiscoverCatalogSyncSuccessRecord {
+  kind: "discover_catalog_pg_sync_success";
+  sync_key: string;
+  run_date: string;
+  item_count: number;
+  items_fingerprint?: string;
+  synced_at: string;
 }
 
 async function captureCatalogItemsForOutbox(
@@ -55,6 +75,60 @@ async function readCatalogSyncOutboxRecord(
   if (!object) return null;
   const parsed = (await object.json()) as DiscoverCatalogSyncOutboxRecord;
   return parsed && parsed.kind === "discover_catalog_pg_sync" ? parsed : null;
+}
+
+function catalogSyncOutboxDueForRepublish(payload: DiscoverCatalogSyncOutboxRecord, nowMs = Date.now()): boolean {
+  if (payload.queue_publish_state !== "sent") return true;
+  const lastEnqueuedAt = Date.parse(payload.last_enqueued_at || "");
+  return !Number.isFinite(lastEnqueuedAt) || nowMs - lastEnqueuedAt >= CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS;
+}
+
+async function markCatalogSyncOutboxSent(
+  env: DiscoverCatalogPgSyncEnv,
+  syncKey: string
+): Promise<void> {
+  if (!env.CONTENT_BUCKET) return;
+  const record = await readCatalogSyncOutboxRecord(env, syncKey);
+  if (!record) return;
+  await env.CONTENT_BUCKET.put(
+    catalogSyncOutboxKey(syncKey),
+    JSON.stringify({
+      ...record,
+      queue_publish_state: "sent",
+      last_enqueued_at: new Date().toISOString(),
+    })
+  );
+}
+
+async function readCatalogSyncSuccessRecord(
+  env: DiscoverCatalogPgSyncEnv,
+  syncKey: string
+): Promise<DiscoverCatalogSyncSuccessRecord | null> {
+  if (!env.CONTENT_BUCKET) return null;
+  const object = await env.CONTENT_BUCKET.get(catalogSyncSuccessKey(syncKey));
+  if (!object) return null;
+  const parsed = (await object.json()) as DiscoverCatalogSyncSuccessRecord;
+  return parsed && parsed.kind === "discover_catalog_pg_sync_success" && parsed.sync_key === syncKey ? parsed : null;
+}
+
+async function catalogItemsFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
+  const payloads = items
+    .map((item) => itemPayload(item))
+    .sort((left, right) => String(left.canonical_url).localeCompare(String(right.canonical_url)));
+  return sha256Hex(JSON.stringify(payloads));
+}
+
+function isCompletedCatalogSyncRedelivery(
+  message: DiscoverCatalogPgSyncQueueMessage,
+  successRecord: DiscoverCatalogSyncSuccessRecord | null
+): boolean {
+  if (!successRecord) return false;
+  if (message.items_fingerprint && successRecord.items_fingerprint) {
+    return message.items_fingerprint === successRecord.items_fingerprint;
+  }
+  const queuedAtMs = Date.parse(message.queued_at || "");
+  const syncedAtMs = Date.parse(successRecord.synced_at || "");
+  return Number.isFinite(queuedAtMs) && Number.isFinite(syncedAtMs) && queuedAtMs <= syncedAtMs;
 }
 
 export interface DiscoverUserSignalQueueMessage {
@@ -98,9 +172,11 @@ async function writeCatalogSyncOutbox(
   // message unless the point-in-time item projection is durably written first: a worker crash or a
   // rotated serving snapshot must not leave PostgreSQL without a recoverable copy.
   try {
+    const pointInTimeItems = capturedItems ?? (await captureCatalogItemsForOutbox(env, payload.canonical_urls));
+    payload.items_fingerprint = await catalogItemsFingerprint(pointInTimeItems);
     const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
       ...payload,
-      captured_items: capturedItems ?? (await captureCatalogItemsForOutbox(env, payload.canonical_urls)),
+      captured_items: pointInTimeItems,
     };
     await env.CONTENT_BUCKET.put(outboxKey, JSON.stringify(outboxRecord));
     return true;
@@ -132,6 +208,7 @@ export async function enqueueDiscoverCatalogPgSync(
   }
   try {
     await queue.send(payload);
+    await markCatalogSyncOutboxSent(env, payload.sync_key).catch(() => undefined);
     return true;
   } catch {
     return false;
@@ -152,15 +229,19 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
       try {
         const stored = await env.CONTENT_BUCKET.get(object.key);
         if (!stored) continue;
-        const payload = (await stored.json()) as DiscoverCatalogPgSyncQueueMessage;
+        const payload = (await stored.json()) as DiscoverCatalogSyncOutboxRecord;
         if (payload.kind !== "discover_catalog_pg_sync" || !payload.sync_key || !payload.run_date) {
           await env.CONTENT_BUCKET.delete(object.key).catch(() => undefined);
           continue;
         }
+        if (!catalogSyncOutboxDueForRepublish(payload)) continue;
         const queueMessage = { ...payload } as Record<string, unknown>;
         delete queueMessage.captured_items;
+        delete queueMessage.queue_publish_state;
+        delete queueMessage.last_enqueued_at;
         await env.IMPORT_QUEUE.send(queueMessage);
         drained += 1;
+        await markCatalogSyncOutboxSent(env, payload.sync_key).catch(() => undefined);
       } catch {
         // Leave the object in place for the next drain; poison/transport failures must not be acked away.
       }
@@ -168,6 +249,60 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return drained;
+}
+
+async function writeCatalogSyncSuccess(
+  env: DiscoverCatalogPgSyncEnv,
+  message: DiscoverCatalogPgSyncQueueMessage,
+  itemCount: number,
+  itemsFingerprint: string
+): Promise<void> {
+  if (!env.CONTENT_BUCKET) return;
+  const record: DiscoverCatalogSyncSuccessRecord = {
+    kind: "discover_catalog_pg_sync_success",
+    sync_key: message.sync_key,
+    run_date: message.run_date,
+    item_count: itemCount,
+    items_fingerprint: itemsFingerprint,
+    synced_at: new Date().toISOString(),
+  };
+  await env.CONTENT_BUCKET.put(catalogSyncSuccessKey(message.sync_key), JSON.stringify(record));
+}
+
+export type DiscoverCatalogPgSyncReconcileStatus =
+  | "disabled"
+  | "missing_snapshot"
+  | "already_synced"
+  | "outbox_pending"
+  | "queued"
+  | "outbox_write_failed";
+
+export async function reconcileDiscoverCatalogPgSync(
+  env: DiscoverCatalogPgSyncEnv
+): Promise<DiscoverCatalogPgSyncReconcileStatus> {
+  if (!isDiscoverCatalogPgSyncConfigured(env) || !env.CONTENT_BUCKET) return "disabled";
+  const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
+  if (!object) return "missing_snapshot";
+  const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
+  const items = Array.isArray(snapshot.items) ? snapshot.items : [];
+  const runDate = (snapshot.daily_run_date || snapshot.generated_at || "").slice(0, 10);
+  if (items.length === 0 || !/^\d{4}-\d{2}-\d{2}$/.test(runDate)) return "missing_snapshot";
+
+  const syncKey = `full:${runDate}`;
+  await drainDiscoverCatalogPgSyncOutbox(env);
+  if (await env.CONTENT_BUCKET.get(catalogSyncSuccessKey(syncKey))) return "already_synced";
+  if (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) return "outbox_pending";
+
+  const sent = await enqueueDiscoverCatalogPgSync(
+    env,
+    {
+      sync_key: syncKey,
+      run_date: runDate,
+    },
+    { capturedItems: items }
+  );
+  if (sent) return "queued";
+  return (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) ? "outbox_pending" : "outbox_write_failed";
 }
 
 
@@ -233,14 +368,15 @@ async function postBatchToDjango(
   payload: Record<string, unknown>
 ): Promise<void> {
   const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (!workerSecret) throw new Error("missing_worker_secret");
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "application/json",
   };
-  if (workerSecret) headers["X-Worker-Secret"] = workerSecret;
+  headers["X-Worker-Secret"] = workerSecret;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DJANGO_SYNC_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), DJANGO_CATALOG_SYNC_TIMEOUT_MS);
   try {
     let resp: Response;
     const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
@@ -256,6 +392,7 @@ async function postBatchToDjango(
       resp = await container.fetch(
         new Request("https://django.readerpod.internal/v1/discover/catalog/upsert-batch", {
           method: "POST",
+          signal: controller.signal,
           headers,
           body: JSON.stringify(payload),
         })
@@ -268,9 +405,12 @@ async function postBatchToDjango(
       const body = await resp.text().catch(() => "");
       throw new Error(`django_catalog_sync_http_${resp.status}:${body.slice(0, 160)}`);
     }
-    const result = (await resp.json().catch(() => null)) as { skipped_items?: number } | null;
-    if ((result?.skipped_items || 0) > 0) {
-      throw new Error(`django_catalog_sync_skipped_items_${result?.skipped_items}`);
+    const result = (await resp.json().catch(() => null)) as { skipped_items?: unknown } | null;
+    if (!result || typeof result.skipped_items !== "number") {
+      throw new Error("django_catalog_sync_invalid_response");
+    }
+    if (result.skipped_items > 0) {
+      throw new Error(`django_catalog_sync_skipped_items_${result.skipped_items}`);
     }
   } finally {
     clearTimeout(timer);
@@ -329,7 +469,7 @@ async function postUserSignalToDjango(
   };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DJANGO_SYNC_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), DJANGO_SIGNAL_SYNC_TIMEOUT_MS);
   try {
     let resp: Response;
     const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
@@ -345,6 +485,7 @@ async function postUserSignalToDjango(
       resp = await container.fetch(
         new Request("https://django.readerpod.internal/v1/discover/signals", {
           method: "POST",
+          signal: controller.signal,
           headers,
           body: JSON.stringify(payload),
         })
@@ -408,6 +549,12 @@ export async function handleDiscoverCatalogPgSyncQueue(
   for (const message of messages) {
     try {
       const body = message.body;
+      const successRecord = await readCatalogSyncSuccessRecord(env, body.sync_key);
+      if (isCompletedCatalogSyncRedelivery(body, successRecord)) {
+        await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
+        message.ack();
+        continue;
+      }
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;
@@ -431,9 +578,16 @@ export async function handleDiscoverCatalogPgSyncQueue(
       if (items.length === 0) {
         throw new Error("catalog_sync_items_unavailable");
       }
+      const itemsFingerprint = await catalogItemsFingerprint(items);
+      if (successRecord?.items_fingerprint === itemsFingerprint) {
+        await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
+        message.ack();
+        continue;
+      }
       await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key);
-      // Cleanup is part of successful completion. If R2 delete fails, retrying the idempotent batch is
-      // safer than leaving a stale outbox record that would be republished indefinitely.
+      await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint);
+      // Cleanup is part of successful completion. If R2 delete fails, the success marker lets a retry
+      // finish cleanup without rewriting every PostgreSQL row.
       await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
       message.ack();
     } catch {
