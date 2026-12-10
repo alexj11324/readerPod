@@ -15,6 +15,7 @@ from apps.discovery.author_api import worker_secret_auth
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
 from apps.discovery.models import CatalogItem, DiscoverySource
 from apps.discovery.service import _upsert_public_catalog_item
+from apps.discovery.slugs import author_slug
 from apps.library.api import ErrorResponseSchema
 
 router = Router(tags=["discovery-catalog-sync"])
@@ -87,6 +88,28 @@ class DiscoverCatalogSyncResponseSchema(Schema):
 
 def _aware_datetime(value: datetime) -> datetime:
     return timezone.make_aware(value, UTC) if timezone.is_naive(value) else value
+
+
+def _merge_author_entries(
+    existing: list[Any] | None,
+    incoming: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Union catalog bylines without letting snapshot replication erase merged coauthors."""
+    merged: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    for entry in [*(existing or []), *incoming]:
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or "").strip()
+            slug = str(entry.get("slug") or "").strip() or author_slug(name)
+        else:
+            name = str(entry).strip()
+            slug = author_slug(name)
+        key = name.casefold()
+        if not name or key in seen_names:
+            continue
+        seen_names.add(key)
+        merged.append({"name": name, "slug": slug})
+    return merged
 
 
 def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
@@ -223,9 +246,10 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     if item_payload.cover_image_url:
                         catalog_item.cover_image_url = item_payload.cover_image_url
                     if item_payload.author_name:
-                        catalog_item.authors = [
-                            {"name": item_payload.author_name, "slug": item_payload.author_name.lower().replace(" ", "-")}
-                        ]
+                        catalog_item.authors = _merge_author_entries(
+                            catalog_item.authors,
+                            [{"name": item_payload.author_name, "slug": author_slug(item_payload.author_name)}],
+                        )
                     catalog_item.source = source_by_slug.get(item_payload.source_slug)
                     catalog_item.source_name = item_payload.source_name[:255]
                     catalog_item.source_domain = item_payload.source_domain[:255]

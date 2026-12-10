@@ -143,6 +143,7 @@ export interface ResolvedAuthorArticle {
   source_name?: string | null;
   content_kind?: AuthorContentKind;
   audio_url?: string | null;
+  evidence_url?: string | null;
   x_article_verified?: boolean;
   author_attribution_precision_version?: number;
   author_attribution_evidence_attempted_version?: number;
@@ -3581,6 +3582,7 @@ async function discoverPersonalWebsiteForWriter(
         cover_image_url: a.cover_image_url,
         content_kind: a.content_kind,
         audio_url: a.audio_url ?? null,
+        evidence_url: a.evidence_url ?? null,
       })
     );
   }

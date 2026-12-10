@@ -40,6 +40,7 @@ from apps.discovery.registry import (
     resolve_author_avatar_url,
 )
 from apps.discovery.reranker import apply_publisher_diversity_cap
+from apps.discovery.slugs import author_slug
 from apps.discovery.supply import is_non_essay_discover_candidate
 from apps.extraction.security import (
     UnsafeURLError,
@@ -95,10 +96,10 @@ def normalize_authors(raw_authors: list[Any] | None) -> list[dict[str, str]]:
     for entry in raw_authors or []:
         if isinstance(entry, dict):
             name = str(entry.get("name") or "").strip()
-            slug = str(entry.get("slug") or "").strip() or slugify_token(name)
+            slug = str(entry.get("slug") or "").strip() or author_slug(name)
         else:
             name = str(entry).strip()
-            slug = slugify_token(name)
+            slug = author_slug(name)
         if name and slug not in seen:
             seen.add(slug)
             result.append({"name": name, "slug": slug})
