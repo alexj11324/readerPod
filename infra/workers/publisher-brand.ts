@@ -16,7 +16,7 @@
  *   - 2-Layer Waterfall:
  *       - Layer 0 ($0): First-party HTML `theme-color` + `og:site_name` hints (chromaticity-validated).
  *       - Layer 1 (1 Firecrawl Credit, ONLY when chromatic `brand_color_hex` OR logo is missing):
- *                       Firecrawl Cloud `/v1/scrape` on `https://brandfetch.com/<domain>` via
+ *                       Firecrawl Cloud `/v2/scrape` on `https://brandfetch.com/<domain>` via
  *                       CF AI Gateway BYOK (`custom-firecrawl`) first -> direct `FIRECRAWL_API_KEY` fallback;
  *                       permanently archives SVG/PNG assets + converts SVGs to Retina PNG in R2.
  *   - Security:

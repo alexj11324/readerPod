@@ -852,7 +852,8 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         domain="essay-house.example",
     )
     assert monitor_meta["endpoint"] == "https://api.firecrawl.dev/v2/scrape"
-    assert "changeTracking" in monitor_meta["formats"]
+    assert monitor_meta["formats"][0] == "markdown"
+    assert monitor_meta["formats"][1]["type"] == "changeTracking"
 
 
 def test_layer2_fail_closed_when_firecrawl_key_unset():

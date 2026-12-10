@@ -1086,6 +1086,17 @@ def test_wave5_rejects_live_nav_corporate_and_academic_department_junk_while_kee
 def test_author_enrichment_static_d9_and_v2_guards():
     src = (Path(__file__).resolve().parent.parent / "author_enrichment.py").read_text(encoding="utf-8").lower()
     assert "api.firecrawl.dev/v1" not in src
+    extraction_src = (
+        Path(__file__).resolve().parents[2] / "extraction" / "service.py"
+    ).read_text(encoding="utf-8").lower()
+    assert "api.firecrawl.dev/v1" not in extraction_src
+    pricing_src = (
+        Path(__file__).resolve().parents[2] / "core" / "provider_pricing_registry.json"
+    ).read_text(encoding="utf-8").lower()
+    assert "firecrawl-v1-scrape" not in pricing_src
+    for legacy_v1_field in ("jsonoptions", "changetrackingoptions", "screenshot@fullpage"):
+        assert legacy_v1_field not in src
+        assert legacy_v1_field not in extraction_src
     assert "api.exa.ai" not in src
     assert "exa_api_key" not in src
     assert "firecrawl_local_url" not in src
