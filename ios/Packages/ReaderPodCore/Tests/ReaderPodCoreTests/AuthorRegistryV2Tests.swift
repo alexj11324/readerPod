@@ -578,7 +578,9 @@ struct AuthorRegistryV2Tests {
           "fetched_new_count": 2,
           "served_from_cache": false,
           "content_kinds": ["article", "podcast"],
-          "source_domains": ["theguardian.com", "nytimes.com", "podcasts.apple.com"]
+          "source_domains": ["theguardian.com", "nytimes.com", "podcasts.apple.com"],
+          "continuation_incomplete": true,
+          "retry_after_seconds": 600
         }
         """
 
@@ -594,6 +596,8 @@ struct AuthorRegistryV2Tests {
         #expect(page.servedFromCache == false)
         #expect(page.contentKinds == ["article", "podcast"])
         #expect(page.sourceDomains == ["theguardian.com", "nytimes.com", "podcasts.apple.com"])
+        #expect(page.continuationIncomplete == true)
+        #expect(page.retryAfterSeconds == 600)
         #expect(page.articles[0].sourceDomain == "nytimes.com")
         #expect(page.articles[0].sourceName == "The New York Times")
         #expect(page.articles[1].isPodcast == true)

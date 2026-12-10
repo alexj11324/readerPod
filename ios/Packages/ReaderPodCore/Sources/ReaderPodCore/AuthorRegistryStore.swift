@@ -426,6 +426,8 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
     public let servedFromCache: Bool?
     public let contentKinds: [String]?
     public let sourceDomains: [String]?
+    public let continuationIncomplete: Bool?
+    public let retryAfterSeconds: Int?
 
     enum CodingKeys: String, CodingKey {
         case authorID = "author_id"
@@ -439,6 +441,8 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
         case servedFromCache = "served_from_cache"
         case contentKinds = "content_kinds"
         case sourceDomains = "source_domains"
+        case continuationIncomplete = "continuation_incomplete"
+        case retryAfterSeconds = "retry_after_seconds"
     }
 
     public init(
@@ -452,7 +456,9 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
         fetchedNewCount: Int? = nil,
         servedFromCache: Bool? = nil,
         contentKinds: [String]? = nil,
-        sourceDomains: [String]? = nil
+        sourceDomains: [String]? = nil,
+        continuationIncomplete: Bool? = nil,
+        retryAfterSeconds: Int? = nil
     ) {
         self.authorID = authorID
         self.articles = articles
@@ -465,6 +471,8 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
         self.servedFromCache = servedFromCache
         self.contentKinds = contentKinds
         self.sourceDomains = sourceDomains
+        self.continuationIncomplete = continuationIncomplete
+        self.retryAfterSeconds = retryAfterSeconds
     }
 
     public init(from decoder: any Decoder) throws {
@@ -481,6 +489,8 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
         servedFromCache = try container.decodeIfPresent(Bool.self, forKey: .servedFromCache)
         contentKinds = try container.decodeIfPresent([String].self, forKey: .contentKinds)
         sourceDomains = try container.decodeIfPresent([String].self, forKey: .sourceDomains)
+        continuationIncomplete = try container.decodeIfPresent(Bool.self, forKey: .continuationIncomplete)
+        retryAfterSeconds = try container.decodeIfPresent(Int.self, forKey: .retryAfterSeconds)
     }
 }
 

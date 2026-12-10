@@ -49,6 +49,8 @@ public struct AuthorDetailView: View {
     @State private var filterHasMore: [AuthorWorkFilter: Bool] = [:]
     @State private var filterNextCursor: [AuthorWorkFilter: String?] = [:]
     @State private var paginationTask: Task<Void, Never>? = nil
+    @State private var paginationRetryTask: Task<Void, Never>? = nil
+    @State private var paginationRetryAt: Date? = nil
 
     // Precomputed display state — ZERO heavy scans, lock reads, or date formatting inside `body`/`ForEach`.
     @State private var displayEssays: [AuthorEssayRowModel] = []
@@ -410,6 +412,9 @@ public struct AuthorDetailView: View {
     private func resetPaginationState(resetFilter: Bool = false) {
         paginationTask?.cancel()
         paginationTask = nil
+        paginationRetryTask?.cancel()
+        paginationRetryTask = nil
+        paginationRetryAt = nil
         isLoadingMoreArticles = false
         if resetFilter {
             isBioExpanded = false
@@ -483,7 +488,12 @@ public struct AuthorDetailView: View {
             syncNotificationPreference()
             if hasPreparedInitialState { refreshSavedStates() }
         }
-        .onDisappear { paginationTask?.cancel(); paginationTask = nil }
+        .onDisappear {
+            paginationTask?.cancel()
+            paginationTask = nil
+            paginationRetryTask?.cancel()
+            paginationRetryTask = nil
+        }
         .onChange(of: store.items.count) { _, _ in if hasPreparedInitialState { rebuildDerivedState() } }
         .onChange(of: pushedArticle == nil) { _, isDismissed in if isDismissed && hasPreparedInitialState { refreshSavedStates() } }
         .task(id: "\(authorID ?? "")|\(authorName)|\(sourceDomainHint ?? "")") {
@@ -1038,6 +1048,10 @@ public struct AuthorDetailView: View {
     private func triggerLoadMoreIfNeeded() {
         guard activeHasMore, !isLoadingMoreArticles, !isLoadingFeed,
               let resolvedAuthorID = effectiveAuthorID, !resolvedAuthorID.isEmpty else { return }
+        if let paginationRetryAt, paginationRetryAt > Date() {
+            schedulePaginationRetry()
+            return
+        }
         let filter = selectedFilter
         let requestCursor = activeNextCursor ?? String(visibleEssays.count)
         isLoadingMoreArticles = true
@@ -1045,6 +1059,20 @@ public struct AuthorDetailView: View {
         paginationTask?.cancel()
         paginationTask = Task { @MainActor in
             await loadMoreArticlesIfNeeded(authorID: resolvedAuthorID, cursor: requestCursor, filter: filter)
+        }
+    }
+
+    private func schedulePaginationRetry() {
+        guard paginationRetryTask == nil, let paginationRetryAt else { return }
+        let retryDelay = max(0, paginationRetryAt.timeIntervalSinceNow)
+        paginationRetryTask = Task { @MainActor in
+            if retryDelay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000))
+            }
+            guard !Task.isCancelled else { return }
+            self.paginationRetryTask = nil
+            self.paginationRetryAt = nil
+            triggerLoadMoreIfNeeded()
         }
     }
 
@@ -1084,7 +1112,14 @@ public struct AuthorDetailView: View {
         let rawNext = page.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextCursorValue = (rawNext?.isEmpty == false) ? rawNext : nil
         let advancedCursor = (nextCursorValue != nil && nextCursorValue != cursor)
-        let effectiveHasMore = page.hasMore && (appendedCount > 0 || advancedCursor)
+        let retryableContinuation = page.continuationIncomplete == true
+        let effectiveHasMore = page.hasMore && (appendedCount > 0 || advancedCursor || retryableContinuation)
+        if retryableContinuation {
+            paginationRetryAt = Date().addingTimeInterval(TimeInterval(max(page.retryAfterSeconds ?? 60, 1)))
+            schedulePaginationRetry()
+        } else {
+            paginationRetryAt = nil
+        }
 
         if filter == .all {
             hasMoreArticles = effectiveHasMore
