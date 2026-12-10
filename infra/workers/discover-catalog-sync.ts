@@ -392,6 +392,7 @@ async function postBatchToDjango(
       resp = await container.fetch(
         new Request("https://django.readerpod.internal/v1/discover/catalog/upsert-batch", {
           method: "POST",
+          signal: controller.signal,
           headers,
           body: JSON.stringify(payload),
         })
@@ -481,6 +482,7 @@ async function postUserSignalToDjango(
       resp = await container.fetch(
         new Request("https://django.readerpod.internal/v1/discover/signals", {
           method: "POST",
+          signal: controller.signal,
           headers,
           body: JSON.stringify(payload),
         })
