@@ -1648,6 +1648,9 @@ export async function disambiguateAuthorIdentityWithJev(
           "Different individuals who merely share a name, conflicting professions/beats/affiliations, or insufficient evidence to safely merge.",
       },
     },
+  }, {
+    action: "authors:jev_identity_resolution",
+    trigger: "system_author_enrichment",
   });
 
   if (!outcome.ok || !outcome.response) {

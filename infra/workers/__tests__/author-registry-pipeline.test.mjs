@@ -1872,8 +1872,8 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         {
           CONTENT_BUCKET: bucket,
           AI: {
-            async run(model, inputs) {
-              jevCalls.push({ model, inputs });
+            async run(model, inputs, options) {
+              jevCalls.push({ model, inputs, options });
               const answers = {};
               for (const questionKey of Object.keys(inputs.questions || {})) {
                 const candidateKey = questionKey.replace("_authored_or_featured", "");
@@ -1890,6 +1890,11 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(result.succeeded, 1);
       assert.equal(acked, 1);
       assert.ok(jevCalls.length >= 1, "ambiguous legacy rows must receive batched Jev attribution verification");
+      assert.deepEqual(jevCalls[0].options?.gateway?.metadata, {
+        action: "authors:jev_attribution_verification",
+        trigger: "system_author_enrichment",
+        surface: "edge_worker",
+      });
 
       const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
       const urls = new Set((persisted.record?.articles || []).map((article) => article.url));
@@ -2260,8 +2265,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     // 3. Jev high confidence (>=0.80) -> same_person
     const jevSame = await disambiguateAuthorIdentityWithJev(a, b, {
       AI: {
-        async run(model) {
+        async run(model, inputs, options) {
           assert.equal(model, "typesafe/jev-1.14.0");
+          assert.deepEqual(options?.gateway?.metadata, {
+            action: "authors:jev_identity_resolution",
+            trigger: "system_author_enrichment",
+            surface: "edge_worker",
+          });
           return { answers: { is_same_person: { type: "noul", noul: 0.93 } }, usage: { input_tokens: 100, output_tokens: 0 } };
         },
       },
