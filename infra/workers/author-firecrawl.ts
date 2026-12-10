@@ -3424,8 +3424,10 @@ function assessStructuredAuthorEvidence(
     const value = match[2].trim();
     if (kind === "byline") {
       weakValues.push(value);
-    } else if (!isLikelyAttributionUrl(value)) {
-      strongValues.push(value);
+    } else {
+      for (const part of value.split(/\s+\|\s+/)) {
+        if (part.trim() && !isLikelyAttributionUrl(part.trim())) strongValues.push(part.trim());
+      }
     }
   }
   if (strongValues.length === 0) return "none";
