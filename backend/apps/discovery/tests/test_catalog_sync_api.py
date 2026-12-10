@@ -209,6 +209,39 @@ def test_catalog_sync_real_byline_replaces_publisher_placeholder_and_placeholder
     assert item.authors == [{"name": "Real Byline", "slug": "real-byline"}]
 
 
+def test_catalog_sync_preserves_podcast_artist_when_it_matches_source_name(catalog_sync_client):
+    url = "https://podcasts.apple.com/us/podcast/example-episode/id123"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    artist_payload = _payload(url)
+    artist_payload["sources"][0]["adapter"] = "apple_podcasts_episodes"
+    artist_payload["sources"][0]["source_category"] = "podcast_episodes"
+    artist_payload["items"][0]["author_name"] = "Actual Artist"
+    artist_payload["items"][0]["source_name"] = "Actual Artist"
+    artist_payload["items"][0]["source_domain"] = "podcasts.apple.com"
+    artist_payload["items"][0]["content_kind"] = "podcast_episode"
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=artist_payload)
+    assert first.status_code == 200, first.content
+    assert CatalogItem.objects.get(canonical_url=url).authors == [
+        {"name": "Actual Artist", "slug": "actual-artist"}
+    ]
+
+    guest_payload = _payload(url)
+    guest_payload["sources"][0]["adapter"] = "apple_podcasts_episodes"
+    guest_payload["sources"][0]["source_category"] = "podcast_episodes"
+    guest_payload["items"][0]["author_name"] = "Guest Host"
+    guest_payload["items"][0]["source_name"] = "Actual Artist"
+    guest_payload["items"][0]["source_domain"] = "podcasts.apple.com"
+    guest_payload["items"][0]["content_kind"] = "podcast_episode"
+    second = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=guest_payload)
+    assert second.status_code == 200, second.content
+
+    assert CatalogItem.objects.get(canonical_url=url).authors == [
+        {"name": "Actual Artist", "slug": "actual-artist"},
+        {"name": "Guest Host", "slug": "guest-host"},
+    ]
+
+
 def test_catalog_sync_replay_preserves_merged_coauthors(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/sync-coauthors"
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
