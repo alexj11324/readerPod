@@ -3556,17 +3556,46 @@ function buildAuthorJsonResponse(
   });
 }
 
+function countPrimaryDomainArticles(
+  articles: ReadonlyArray<{ source_domain?: string | null; url?: string | null }> | undefined,
+  domain: string
+): number {
+  const recordDomain = normalizeRegistryDomain(domain);
+  if (!recordDomain || !Array.isArray(articles)) return 0;
+  return articles.filter((article) => {
+    const articleDomain = normalizeRegistryDomain(article.source_domain || article.url);
+    return articleDomain === recordDomain;
+  }).length;
+}
+
 function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
   if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
   if (record.bibliography_exhausted === true) return false;
   if (mergePaginationLedgers({ existingNext: record.next_archive_urls }).nextArchiveUrls.length > 0) return false;
-  const recordDomain = normalizeRegistryDomain(record.domain);
-  const primaryDomainWorkCount = (Array.isArray(record.articles) ? record.articles : []).filter((article) => {
-    const articleDomain = normalizeRegistryDomain(article.source_domain || article.url);
-    return Boolean(recordDomain) && articleDomain === recordDomain;
-  }).length;
+  const primaryDomainWorkCount = countPrimaryDomainArticles(record.articles, record.domain);
   const missingPortrait = !record.avatar_r2_key && !record.avatar_source_url;
   return primaryDomainWorkCount < MIN_COMPLETED_ARTICLES || missingPortrait;
+}
+
+function didFetchPrimaryBibliographySource(params: {
+  domain: string;
+  feedUrl: string | null;
+  profileUrl: string | null;
+  fetchedPageUrls?: string[];
+}): boolean {
+  const recordDomain = normalizeRegistryDomain(params.domain);
+  if (!recordDomain) return false;
+  const fetched = new Set(
+    (params.fetchedPageUrls || [])
+      .map((url) => normalizeArchivePageUrl(url))
+      .filter((url): url is string => Boolean(url))
+  );
+  for (const candidate of [params.profileUrl, params.feedUrl]) {
+    if (!candidate || normalizeRegistryDomain(candidate) !== recordDomain) continue;
+    const canonical = normalizeArchivePageUrl(candidate);
+    if (canonical && fetched.has(canonical)) return true;
+  }
+  return false;
 }
 
 async function enqueueIncompleteAuthorRevalidation(
@@ -3889,7 +3918,15 @@ async function finalizeAndPersistAuthorRecord(
     article_count: persistedArticles.length,
     fetched_page_urls: mergedLedgers.fetchedPageUrls,
     next_archive_urls: mergedLedgers.nextArchiveUrls,
-    bibliography_exhausted: mergedLedgers.nextArchiveUrls.length === 0 && persistedArticles.length > 0,
+    bibliography_exhausted:
+      mergedLedgers.nextArchiveUrls.length === 0 &&
+      countPrimaryDomainArticles(persistedArticles, params.domain) > 0 &&
+      didFetchPrimaryBibliographySource({
+        domain: params.domain,
+        feedUrl: resolvedFeedUrl,
+        profileUrl: resolvedProfileUrl,
+        fetchedPageUrls: mergedLedgers.fetchedPageUrls,
+      }),
     source: resolvedAvatarSource,
     enrichment_layer: params.enrichmentLayer,
     enrichment_status: params.enrichmentStatus,
@@ -4607,6 +4644,10 @@ async function enrichMultiAuthorWriter(
           : await fetchHtmlWithTimeout(layer1.profileUrl, 3_000);
       fetchedProfileUrl = profilePage?.finalUrl || layer1.profileUrl;
       if (profilePage) {
+        fetchedPageUrls.push(layer1.profileUrl, profilePage.finalUrl);
+        nextArchiveUrls.push(
+          ...extractPaginationLinksFromHtml(profilePage.html, profilePage.finalUrl, domain)
+        );
         applyProfilePageSignals(profilePage);
       }
     }
@@ -4626,6 +4667,10 @@ async function enrichMultiAuthorWriter(
       publisherAuthorProfileUrl = probedProfile.finalUrl;
       fetchedProfileUrl = probedProfile.finalUrl;
       sameAs.add(probedProfile.finalUrl);
+      fetchedPageUrls.push(probedProfile.finalUrl);
+      nextArchiveUrls.push(
+        ...extractPaginationLinksFromHtml(probedProfile.html, probedProfile.finalUrl, domain)
+      );
       applyProfilePageSignals(probedProfile);
 
       const fromProbedProfile = await discoverAuthorViaLayer1(
@@ -5939,7 +5984,9 @@ export async function handleAuthorArticlesPage(
     article_count: Math.max(record.article_count || 0, mergedArticles.length),
     fetched_page_urls: updatedLedgers.fetchedPageUrls,
     next_archive_urls: updatedLedgers.nextArchiveUrls,
-    bibliography_exhausted: updatedLedgers.nextArchiveUrls.length === 0 && mergedArticles.length > 0,
+    bibliography_exhausted:
+      updatedLedgers.nextArchiveUrls.length === 0 &&
+      countPrimaryDomainArticles(mergedArticles, record.domain) > 0,
     updated_at: nowIso,
   };
 

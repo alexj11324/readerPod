@@ -1388,6 +1388,82 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         ),
         "seeded registry profile_url must drive incomplete bibliography backfill"
       );
+      assert.equal(
+        persisted.record?.bibliography_exhausted,
+        true,
+        "a fetched single-page primary author bibliography with no next cursor is a legitimate terminal state"
+      );
+
+      const failedAuthorId = await computeDeterministicAuthorId({
+        domain: "aeon.example",
+        authorName: "Missing Essayist",
+        isPersonalSite: false,
+      });
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        {
+          schema_version: 2,
+          author_id: failedAuthorId,
+          domain: "aeon.example",
+          display_name: "Missing Essayist",
+          normalized_name: "missing essayist",
+          is_personal_site: false,
+          avatar_source_url: "https://cdn.aeon.example/missing.jpg",
+          avatar_r2_key: null,
+          avatar_source: "rsshub_feed",
+          feed_url: null,
+          profile_url: "https://aeon.example/users/missing-essayist",
+          bio: null,
+          same_as: [],
+          articles: [
+            {
+              title: "The only known essay",
+              url: "https://aeon.example/essays/the-only-known-essay",
+              published_at: "2026-01-02T10:00:00Z",
+              source_domain: "aeon.example",
+              content_kind: "article",
+            },
+          ],
+          article_count: 1,
+          source: "rsshub_feed",
+          enrichment_layer: "rsshub",
+          enrichment_status: "partial",
+          identity_conflict: false,
+          cached_at: nowIso,
+          updated_at: nowIso,
+        }
+      );
+      const failedResult = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-incomplete-fetch-failure",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId: failedAuthorId,
+              domain: "aeon.example",
+              authorName: "Missing Essayist",
+              trigger: "incomplete_revalidate",
+              idempotencyKey: "test-incomplete-fetch-failure",
+              enqueuedAt: nowIso,
+            },
+            ack() {},
+            retry() {
+              assert.fail("404-only upstream should fail closed without throwing");
+            },
+          },
+        ],
+        { CONTENT_BUCKET: bucket },
+        createWaitUntilCtx()
+      );
+      assert.equal(failedResult.succeeded, 1);
+      const failedPersisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId: failedAuthorId });
+      assert.notEqual(
+        failedPersisted.record?.bibliography_exhausted,
+        true,
+        "failed bibliography discovery must not be mislabeled as legitimate exhaustion"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }
