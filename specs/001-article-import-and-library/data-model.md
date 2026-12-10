@@ -130,7 +130,7 @@ Legacy `r2_content_key` (`v<n>.json`) is retained strictly as an untouched rollb
 **Uniqueness**: `UNIQUE (user_id, article_id)`.
 
 ### `ImportJob` (PostgreSQL: `extraction_import_job`)
-- `id` (UUID PK), `idempotency_key` (VARCHAR 128, UNIQUE per user), `user_id`, `submitted_url`, `source_type`, `provider_used` (`defuddle` \| `readability` \| `firecrawl` \| `alexandria` \| `rss_transcript` \| `stt`), `status` (`queued` \| `fetching` \| `parsing` \| `completed` \| `fallback` \| `failed`), `retry_count`, `error_category`, `latency_ms`, `cost_units`, `created_at`, `completed_at`.
+- `id` (UUID PK), `idempotency_key` (VARCHAR 128, UNIQUE per user), `user_id`, `submitted_url`, `source_type`, `provider_used` (`defuddle` \| `readability` \| `firecrawl` \| `alexandria` \| `rss_transcript` \| `stt`), `status` (`queued` \| `fetching` \| `parsing` \| `completed` \| `fallback` \| `failed`), `retry_count`, `processing_started_at` (short crash-recoverable queue-processing lease), `error_category`, `latency_ms`, `cost_units`, `created_at`, `completed_at`.
 
 ### `FeedSource` & `FeedSubscription` (PostgreSQL: `ingestion_feed_source`, `ingestion_feed_subscription`)
 - `FeedSource`: `id`, `canonical_feed_url` (UNIQUE), `title`, `site_url`, `etag`, `last_modified`, `poll_interval_minutes`, `next_poll_at`, `consecutive_failures`, `last_error_code`, `last_polled_at`.
