@@ -13,7 +13,7 @@ from uuid import UUID
 import feedparser
 import httpx
 from django.db import DatabaseError, connection, transaction
-from django.db.models import Q, QuerySet
+from django.db.models import F, Q, QuerySet
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
@@ -1198,7 +1198,9 @@ def _sql_bounded_candidate_recall(
         ref_now = now or timezone.now()
         cutoff = ref_now - timedelta(days=max_age_days)
         qs = qs.filter(Q(published_at__gte=cutoff) | Q(published_at__isnull=True, discovered_at__gte=cutoff))
-    bounded_rows = list(qs.order_by("-published_at", "-discovered_at")[: max(1, min(limit, 250))])
+    bounded_rows = list(
+        qs.order_by(F("published_at").desc(nulls_last=True), "-discovered_at")[: max(1, min(limit, 250))]
+    )
     return [item for item in bounded_rows if not suppression.is_suppressed(item)]
 
 
@@ -1233,7 +1235,9 @@ def _json_metadata_candidate_recall(
     qs = base_qs.filter(condition)
     if exclude_ids:
         qs = qs.exclude(id__in=list(exclude_ids))
-    rows = list(qs.order_by("-published_at", "-discovered_at")[: max(1, min(limit, 250))])
+    rows = list(
+        qs.order_by(F("published_at").desc(nulls_last=True), "-discovered_at")[: max(1, min(limit, 250))]
+    )
     return [item for item in rows if not suppression.is_suppressed(item)]
 
 
