@@ -784,7 +784,7 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
         if (url === "https://rsshub.test/twitter/user/alicechen") {
           return new Response(
-            `<?xml version="1.0"?><rss version="2.0"><channel><title>Alice Chen</title></channel></rss>`,
+            `<?xml version="1.0"?><rss version="2.0"><channel><title>Alice Chen</title><description>Essays by Alice Chen.</description><image><url>https://cdn.example/alice.jpg</url></image></channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
         }
@@ -815,6 +815,39 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
       assert.equal(discovered.layer, "native_rss");
       assert.equal(discovered.feedUrl, "https://editorial.example/author/alice-chen/feed/");
       assert.deepEqual(discovered.articles.map((article) => article.title), ["Native Essay"]);
+      assert.equal(discovered.avatarUrl, "https://cdn.example/alice.jpg");
+      assert.equal(discovered.bio, "Essays by Alice Chen.");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("treats an empty RSSHub feed without profile metadata as no match", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel><title>Alice Chen</title></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1(
+        {
+          domain: "editorial.example",
+          authorName: "Alice Chen",
+          isPersonalSite: false,
+          sameAs: ["https://x.com/alicechen"],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(discovered.layer, "none");
+      assert.equal(discovered.avatarUrl, null);
+      assert.equal(discovered.bio, null);
     } finally {
       globalThis.fetch = originalFetch;
     }
