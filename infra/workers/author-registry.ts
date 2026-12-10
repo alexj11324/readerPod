@@ -1838,7 +1838,7 @@ export async function enqueueAuthorEnrichJob(
     /** Explicit user-initiated refresh may bypass dedup; automatic force refreshes may not. */
     bypassDedup?: boolean;
   },
-  ctx?: ExecutionContext
+  _ctx?: ExecutionContext
 ): Promise<{ enqueued: boolean; reason: string; idempotencyKey?: string }> {
   const queue = env?.IMPORT_QUEUE;
   const cleanDomain = normalizeRegistryDomain(job.domain);

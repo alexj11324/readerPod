@@ -4003,12 +4003,37 @@ export async function discoverOfficialArchiveFeedArticles(
         },
         env
       );
-      if (layer1.layer === "none" || layer1.articles.length === 0) continue;
+      let archiveArticles = layer1.articles;
+      let archiveLayer: "rsshub" | "native_rss" | "none" = layer1.layer;
+      if (archiveLayer === "none" || archiveArticles.length === 0) {
+        // High-precision author archive HTML already contains dated work cards on many modern
+        // publisher sites. If neither RSSHub nor an author-scoped feed can adapt the archive,
+        // use the generic HTML work-card extraction path rather than losing the archive entirely.
+        archiveArticles = archiveHtml
+          ? extractArticlesFromHtml(archiveHtml, archiveFinalUrl, host, host, { isPersonalSite: false })
+              .slice(0, maxArticlesPerArchive)
+              .map((article) => ({
+                title: article.title,
+                url: article.url,
+                published_at: article.published_at ?? null,
+                summary: article.summary ?? null,
+                source_name: article.source_name ?? host,
+                cover_image_url: article.cover_image_url ?? null,
+                author_name: input.authorName,
+                ...(article.content_kind === "podcast" || article.content_kind === "video"
+                  ? { content_kind: article.content_kind }
+                  : {}),
+                audio_url: article.audio_url ?? null,
+              }))
+          : [];
+        archiveLayer = archiveArticles.length > 0 ? "native_rss" : "none";
+      }
+      if (archiveLayer === "none" || archiveArticles.length === 0) continue;
       archiveUrls.push(rawArchiveUrl);
-      layers.push(layer1.layer);
+      layers.push(archiveLayer);
       if (layer1.feedUrl) feedUrls.push(layer1.feedUrl);
       if (layer1.rsshubRoute) rsshubRoutes.push(layer1.rsshubRoute);
-      articles.push(...layer1.articles.slice(0, maxArticlesPerArchive));
+      articles.push(...archiveArticles.slice(0, maxArticlesPerArchive));
     } catch {
       // Official-feed discovery is a supplemental recall path. A failing adapter on one
       // publication must not prevent other archives or Firecrawl evidence from being used.
