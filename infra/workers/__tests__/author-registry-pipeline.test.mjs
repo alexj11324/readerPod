@@ -1489,7 +1489,19 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             },
           },
         ],
-        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-test-deep-check" },
+        {
+          CONTENT_BUCKET: bucket,
+          FIRECRAWL_API_KEY: "fc-test-deep-check",
+          AI: {
+            async run(model, inputs) {
+              const answers = {};
+              for (const questionKey of Object.keys(inputs.questions || {})) {
+                answers[questionKey] = { type: "noul", noul: 0.95 };
+              }
+              return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+            },
+          },
+        },
         createWaitUntilCtx()
       );
       assert.equal(result.succeeded, 1);
@@ -1822,6 +1834,136 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       }
       assert.equal(persisted.record?.articles.length, 21, "precision healing shrinks the inflated 26-row registry while newly verified catalog work may be merged");
       assert.equal(persisted.record?.bibliography_precision_version, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("preserves unevaluated legacy rows when a Jev batch fails or the evidence budget is exceeded", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = new Date().toISOString();
+    const authorId = "sven-partial-jev-heal-test";
+    const legacyArticles = Array.from({ length: 31 }, (_, index) => {
+      const n = index + 1;
+      const isTrue = [1, 10, 11, 20, 21, 30, 31].includes(n);
+      return {
+        title: `Capitalism archive item ${n}`,
+        url: `https://archive.example/sven/${isTrue ? "true" : "false"}-${n}`,
+        published_at: nowIso,
+        source_domain: "archive.example",
+        content_kind: "article",
+      };
+    });
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 0,
+        author_id: authorId,
+        domain: "aeon.example",
+        display_name: "Sven Beckert",
+        normalized_name: "sven beckert",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.aeon.example/sven.jpg",
+        avatar_r2_key: `authors/avatars/${"e".repeat(64)}.jpg`,
+        avatar_source: "rsshub_feed",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://aeon.example/users/sven-beckert",
+        rsshub_route: null,
+        bio: "Harvard historian and author of Empire of Cotton.",
+        same_as: [],
+        articles: legacyArticles,
+        article_count: legacyArticles.length,
+        bibliography_exhausted: true,
+        bibliography_discovery_version: 2,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let jevCallCount = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.includes("itunes.apple.com/search")) {
+          return Response.json({ resultCount: 0, results: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-partial-jev-heal",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId,
+              domain: "aeon.example",
+              authorName: "Sven Beckert",
+              trigger: "incomplete_revalidate",
+              forceRefresh: true,
+              idempotencyKey: "test-partial-jev-heal",
+              enqueuedAt: nowIso,
+            },
+            ack() {},
+            retry() {
+              assert.fail("partial Jev failure must fail closed without retrying the whole queue item");
+            },
+          },
+        ],
+        {
+          CONTENT_BUCKET: bucket,
+          AI: {
+            async run(model, inputs) {
+              jevCallCount += 1;
+              if (jevCallCount === 2) {
+                throw new Error("simulated TypeSafe batch outage");
+              }
+              const answers = {};
+              for (const questionKey of Object.keys(inputs.questions || {})) {
+                const candidateKey = questionKey.replace("_authored_or_featured", "");
+                const candidate = inputs.state.candidates[candidateKey];
+                const isTrue = String(candidate?.url || "").includes("/true-");
+                answers[questionKey] = { type: "noul", noul: isTrue ? 0.95 : 0.05 };
+              }
+              return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+            },
+          },
+        },
+        createWaitUntilCtx()
+      );
+      assert.equal(result.succeeded, 1);
+      assert.equal(jevCallCount, 3, "thirty evidence-budgeted rows must be evaluated in three batches");
+
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      const urls = new Set((persisted.record?.articles || []).map((article) => article.url));
+      for (const n of [1, 10, 21, 30]) {
+        assert.ok(urls.has(`https://archive.example/sven/true-${n}`), `successful-batch true row ${n} must be preserved`);
+      }
+      for (const n of [11, 20, 31]) {
+        assert.ok(urls.has(`https://archive.example/sven/true-${n}`), `unevaluated true row ${n} must not be deleted`);
+      }
+      for (const n of [12, 19]) {
+        assert.ok(urls.has(`https://archive.example/sven/false-${n}`), `unevaluated false row ${n} must fail closed and remain for a later pass`);
+      }
+      assert.equal(
+        urls.has("https://archive.example/sven/false-2"),
+        false,
+        "rows explicitly rejected in a successful batch may be deleted"
+      );
+      assert.equal(
+        persisted.record?.bibliography_precision_version ?? 0,
+        0,
+        "partial/outstanding attribution verification must not stamp the record as precision-current"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

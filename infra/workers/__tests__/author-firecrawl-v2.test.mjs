@@ -18,6 +18,7 @@ import {
   firecrawlMap,
   firecrawlScrapeAuthor,
   firecrawlSearch,
+  hasExplicitAuthorAttribution,
   isCleanAuthorWorkItem,
   isFirecrawlConfigured,
   parseArchivePageMarkdownAndLinks,
@@ -496,6 +497,72 @@ describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Determin
 });
 
 describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discovery, Jev Batch & Zero Duplicate Credits", () => {
+  it("does not treat quotations as authorship but preserves explicit guest/interview evidence", () => {
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Markets reassess industrial policy",
+          url: "https://news.example/markets-reassess-industrial-policy",
+          summary: "According to Sven Beckert, capitalism reshaped the modern world.",
+        },
+        "Sven Beckert"
+      ),
+      false,
+      "a quotation of the author in a third-party report must not bypass attribution verification"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Podcast Episode 9: Empire of Cotton with Sven Beckert",
+          url: "https://podcasts.example/empire-of-cotton-sven-beckert",
+          summary: null,
+        },
+        "Sven Beckert"
+      ),
+      true,
+      "podcast/interview context may count as explicit featuring evidence"
+    );
+  });
+
+  it("refuses attribution evidence redirects into private or metadata destinations", async () => {
+    const originalFetch = globalThis.fetch;
+    const requestedUrls = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        requestedUrls.push(url);
+        if (url === "https://publisher.example/redirecting-work") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "http://169.254.169.254/latest/meta-data" },
+          });
+        }
+        return new Response("metadata", { status: 200, headers: { "content-type": "text/html" } });
+      };
+      const result = await verifyCrossWebCandidatesWithJev(
+        { },
+        [{
+          title: "Redirecting work",
+          url: "https://publisher.example/redirecting-work",
+          published_at: null,
+          summary: null,
+          source_name: null,
+          cover_image_url: null,
+        }],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.co" },
+        { unattributedFallback: "reject", fetchPageEvidence: true }
+      );
+      assert.equal(result.accepted.length, 0);
+      assert.equal(
+        requestedUrls.some((url) => url.includes("169.254.169.254")),
+        false,
+        "redirect validation must happen before following each attribution-evidence hop"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("caps /v2/search strictly at <= 10 total results (2 credits max) and splits per-source limit across v2 sources", async () => {
     const originalFetch = globalThis.fetch;
     const bodies = [];

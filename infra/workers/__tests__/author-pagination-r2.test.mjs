@@ -107,6 +107,18 @@ function createWaitUntilCtx() {
   };
 }
 
+function createAcceptingJevBinding() {
+  return {
+    async run(model, inputs) {
+      const answers = {};
+      for (const questionKey of Object.keys(inputs.questions || {})) {
+        answers[questionKey] = { type: "noul", noul: 0.95 };
+      }
+      return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+    },
+  };
+}
+
 function makeSampleArticle(idx, overrides = {}) {
   const day = String(28 - (idx % 27)).padStart(2, "0");
   return {
@@ -728,7 +740,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
           "https://api.readerpod.app/v1/authors/resolve?domain=fresh-journal.example&author=Claire%20Wu&url=https%3A%2F%2Ffresh-journal.example%2F2026%2Flead-story&refresh=1"
         ),
         undefined,
-        { CONTENT_BUCKET: bucket }
+        { CONTENT_BUCKET: bucket, AI: createAcceptingJevBinding() }
       );
       assert.equal(resp.status, 200);
       const data = await resp.json();
@@ -747,6 +759,81 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
         "https://fresh-journal.example/profile/claire-wu?page=2",
       ]);
       assert.ok(bucket.store.has(authorRegistryByIdKey(data.author_id)));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("verifies native profile-page links per item before ingestion", async () => {
+    const bucket = createMemoryR2();
+    const correctUrl = "https://fresh-journal.example/essays/capitalism-and-slavery";
+    const negativeUrl = "https://fresh-journal.example/politics/unrelated-election-news";
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://fresh-journal.example/" || url === "https://www.fresh-journal.example/") {
+          return new Response(
+            `<!doctype html><html><head><script type="application/ld+json">{"@type":"NewsMediaOrganization","name":"Fresh Journal"}</script></head><body></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://fresh-journal.example/2026/lead-story") {
+          return new Response(
+            `<!doctype html><html><head><script type="application/ld+json">{"@type":"NewsArticle","publisher":{"@type":"NewsMediaOrganization","name":"Fresh Journal"},"author":{"@type":"Person","name":"Sven Beckert","url":"https://fresh-journal.example/profile/sven-beckert"}}</script></head><body><h1>Lead Story</h1></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://fresh-journal.example/profile/sven-beckert") {
+          return new Response(
+            `<!doctype html><html><body><main>
+              <article><a href="/essays/capitalism-and-slavery">Capitalism and slavery reshaped the modern world</a></article>
+              <article><a href="/politics/unrelated-election-news">Unrelated election news reshape campaign expectations</a></article>
+            </main></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === correctUrl) {
+          return new Response(
+            `<html><head><meta name="description" content="Sven Beckert argues that slavery shaped modern capitalism."></head><body>Sven Beckert argues that slavery shaped modern capitalism.</body></html>`,
+            { status: 200, headers: { "content-type": "text/html" } }
+          );
+        }
+        if (url === negativeUrl) {
+          return new Response(
+            `<html><head><meta name="description" content="Campaign staff disclosed new election timing."></head><body>Unrelated politics report.</body></html>`,
+            { status: 200, headers: { "content-type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const resp = await handleAuthorResolve(
+        new Request(
+          "https://api.readerpod.app/v1/authors/resolve?domain=fresh-journal.example&author=Sven%20Beckert&url=https%3A%2F%2Ffresh-journal.example%2F2026%2Flead-story&refresh=1"
+        ),
+        undefined,
+        {
+          CONTENT_BUCKET: bucket,
+          AI: {
+            async run(model, inputs) {
+              const answers = {};
+              for (const questionKey of Object.keys(inputs.questions || {})) {
+                const candidateKey = questionKey.replace("_authored_or_featured", "");
+                const candidate = inputs.state.candidates[candidateKey];
+                const hasExactEvidence = String(candidate?.page_evidence || "").includes("Sven Beckert");
+                answers[questionKey] = { type: "noul", noul: hasExactEvidence ? 0.95 : 0.05 };
+              }
+              return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+            },
+          },
+        }
+      );
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      const urls = new Set(data.articles.map((article) => article.url));
+      assert.ok(urls.has(correctUrl), "exact-evidence native profile work must be ingested");
+      assert.equal(urls.has(negativeUrl), false, "site-wide native profile recommendation must not be ingested");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1312,7 +1399,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
           "https://api.readerpod.app/v1/authors/resolve?domain=fresh-daily.example&author=Oliver%20Bullough&url=https%3A%2F%2Ffresh-daily.example%2F2026%2Flead-investigation&refresh=1"
         ),
         undefined,
-        { CONTENT_BUCKET: bucket }
+        { CONTENT_BUCKET: bucket, AI: createAcceptingJevBinding() }
       );
       assert.equal(resp.status, 200);
       const data = await resp.json();
