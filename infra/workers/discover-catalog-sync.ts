@@ -392,6 +392,7 @@ async function postBatchToDjango(
       resp = await container.fetch(
         new Request("https://django.readerpod.internal/v1/discover/catalog/upsert-batch", {
           method: "POST",
+          signal: controller.signal,
           headers,
           body: JSON.stringify(payload),
         })
@@ -404,9 +405,12 @@ async function postBatchToDjango(
       const body = await resp.text().catch(() => "");
       throw new Error(`django_catalog_sync_http_${resp.status}:${body.slice(0, 160)}`);
     }
-    const result = (await resp.json().catch(() => null)) as { skipped_items?: number } | null;
-    if ((result?.skipped_items || 0) > 0) {
-      throw new Error(`django_catalog_sync_skipped_items_${result?.skipped_items}`);
+    const result = (await resp.json().catch(() => null)) as { skipped_items?: unknown } | null;
+    if (!result || typeof result.skipped_items !== "number") {
+      throw new Error("django_catalog_sync_invalid_response");
+    }
+    if (result.skipped_items > 0) {
+      throw new Error(`django_catalog_sync_skipped_items_${result.skipped_items}`);
     }
   } finally {
     clearTimeout(timer);
@@ -481,6 +485,7 @@ async function postUserSignalToDjango(
       resp = await container.fetch(
         new Request("https://django.readerpod.internal/v1/discover/signals", {
           method: "POST",
+          signal: controller.signal,
           headers,
           body: JSON.stringify(payload),
         })

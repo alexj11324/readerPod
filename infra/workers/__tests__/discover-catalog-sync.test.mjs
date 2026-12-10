@@ -242,7 +242,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
     };
     const events = [];
     const message = {
@@ -318,7 +318,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
     };
     const events = [];
     const message = {
@@ -359,7 +359,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     let fetchCalls = 0;
     globalThis.fetch = async () => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
     };
     const makeMessage = (events) => ({
       body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
@@ -405,7 +405,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     let fetchCalls = 0;
     globalThis.fetch = async () => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
     };
     const makeMessage = (events) => ({
       body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
@@ -461,7 +461,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     let fetchCalls = 0;
     globalThis.fetch = async () => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
     };
     const makeMessage = (events) => ({
       body: originalBody,
@@ -507,7 +507,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalBody = queue.messages[0].body;
 
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
     const makeMessage = (events) => ({
       body: originalBody,
       ack() { events.push("ack"); },
@@ -556,7 +556,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     let fetchCalls = 0;
     globalThis.fetch = async () => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
     };
     const events = [];
     const message = {
@@ -588,7 +588,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
       calls.push({ url, init, body: JSON.parse(init.body) });
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
     };
     const events = [];
     const message = {
@@ -641,6 +641,29 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       await handleDiscoverCatalogPgSyncQueue(
         [message],
         { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.deepEqual(events, ["retry:60"]);
+  });
+
+  it("retries instead of acknowledging an unreadable Django success body", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response("not-json", { status: 200 });
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
         [source]
       );
     } finally {
