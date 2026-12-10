@@ -31,6 +31,18 @@ on:
         description: "Enforce HTTP 200 on GET /v1/health/deep (DB + 0 pending migrations + R2)"
         type: boolean
         default: true
+      sync_discovery_seed:
+        description: "Approved production write: sync curated discovery source seed rows"
+        type: boolean
+        default: false
+      production_change_id:
+        description: "Required approved Change ID when sync_discovery_seed is true"
+        type: string
+        default: ""
+      production_rollback_plan:
+        description: "Required rollback plan when sync_discovery_seed is true"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -170,6 +182,7 @@ jobs:
     needs: [edge-pre-deploy-gate, django-pre-deploy-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: production
     steps:
       - uses: actions/checkout@v7
 
@@ -195,9 +208,18 @@ jobs:
           pip install -e .
           DATABASE_URL="${PROD_DATABASE_URL}" python manage.py ensure_db_migrations --apply
           DATABASE_URL="${PROD_DATABASE_URL}" python manage.py ensure_db_migrations --check
-          # Keep the curated discovery source startup registry present without fetching feeds.
-          # Runtime withdrawal/polling state is authoritative and is not reactivated by seeding.
-          DATABASE_URL="${PROD_DATABASE_URL}" python manage.py sync_discovery_supply --seed-only
+          # Curated source seeding is a production data write, not a schema migration. It runs only
+          # for an explicitly approved manual deployment carrying a Change ID and rollback plan.
+          if [ "${{ inputs.sync_discovery_seed }}" = "true" ]; then
+            if [ -z "${{ inputs.production_change_id }}" ] || [ -z "${{ inputs.production_rollback_plan }}" ]; then
+              echo "::error::sync_discovery_seed requires production_change_id and production_rollback_plan."
+              exit 1
+            fi
+            echo "Running approved discovery seed sync: change_id=${{ inputs.production_change_id }}"
+            DATABASE_URL="${PROD_DATABASE_URL}" python manage.py sync_discovery_supply --seed-only
+          else
+            echo "Skipping discovery seed sync: no explicit approved production data-write input."
+          fi
 
   deploy:
     name: Build Container (Cloud Docker) & Deploy to Cloudflare
