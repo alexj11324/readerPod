@@ -1717,8 +1717,8 @@ export class EdgeBudgetAdmissionGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Live Edge Worker Entrypoint Admission Helpers (index.ts, folio-stream.ts,
-// extract.ts, discover.ts, jev.ts)
+// Live Edge Worker Entrypoint Admission Helpers (index.ts, ai/summary.ts,
+// ai/folio-chat.ts, extract.ts, discover.ts, jev.ts)
 // ---------------------------------------------------------------------------
 
 export interface CostGuardEnv {
@@ -1760,7 +1760,7 @@ export interface EdgeLiveAdmissionHandle {
 
 /**
  * Live Edge admission guard for explicit user-triggered Vertex AI calls
- * (`index.ts` translation/Folio and `folio-stream.ts` SSE streaming).
+ * (`index.ts` translation and AI SDK Folio Summary/Q&A streaming).
  */
 export function admitEdgeVertexCall(
   env: CostGuardEnv | undefined,

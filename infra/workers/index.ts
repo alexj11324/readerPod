@@ -50,8 +50,18 @@ import {
 import { capturePostHogEvent } from "./authors";
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
 import { handleListDynamicVoices } from "./voices";
-import { handleFolioSseStream } from "./folio-stream";
-import { generateArticleSummary, handleAISummarySseStream } from "./ai/summary";
+import {
+  generateArticleSummary,
+  handleAISummarySseStream,
+  handleCachedAISummarySseReplay,
+} from "./ai/summary";
+import {
+  folioChatModelId,
+  generateFolioChatStructured,
+  handleAIFolioChatLegacySseStream,
+  handleAIFolioChatUIMessageStream,
+} from "./ai/folio-chat";
+import type { ModelMessage } from "ai";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
@@ -96,14 +106,14 @@ import {
 } from "./markdown-content";
 import {
   BLOCK_TRANSLATION_SCHEMA,
-  FOLIO_QA_PROMPT_VERSION,
+  FOLIO_QA_AI_PROMPT_VERSION,
   FOLIO_SUMMARY_PROMPT_VERSION,
   NO_TRANSLATION_NEEDED_SENTINEL,
   STREAM_BATCH_SEPARATOR,
   TRANSLATION_PROMPT_VERSION,
   buildBlockTranslationSystemInstruction,
   buildBlockTranslationUserPrompt,
-  buildFolioQaSystemInstruction,
+  buildFolioQaAISystemInstruction,
   buildStreamTranslationSystemInstruction,
   buildStreamTranslationUserPrompt,
   buildSummarySystemInstruction,
@@ -2032,64 +2042,6 @@ export async function handleLiveBlockTranslation(
   }
 }
 
-export function extractInlineLocatorCitations(
-  markdown: string,
-  blockTextById: Map<string, string>,
-  locatorAliases?: ReadonlyMap<string, string>
-): { cleanedMarkdown: string; citations: Array<{ locator_id: string; quoted_text: string }> } {
-  const citations: Array<{ locator_id: string; quoted_text: string }> = [];
-  const seen = new Set<string>();
-  const recordCitation = (rawId: string): void => {
-    const trimmed = rawId.trim();
-    const canonicalId = locatorAliases?.get(trimmed) ?? trimmed;
-    const text = blockTextById.get(canonicalId);
-    if (text && !seen.has(canonicalId) && citations.length < 3) {
-      seen.add(canonicalId);
-      citations.push({ locator_id: canonicalId, quoted_text: text.slice(0, 140) });
-    }
-  };
-  const recordMulti = (rawList: string): void => {
-    for (const part of rawList.split(/[,;、\s]+/)) {
-      if (part.trim()) recordCitation(part);
-    }
-  };
-
-  const cleanedMarkdown = markdown
-    // Double-bracket citations (single or comma-separated)
-    .replace(/[ \t]*\[\[([A-Za-z0-9_:,;\s-]+)\]\](?=[，。！？；：、.,!?;:])/g, (_match, rawList: string) => {
-      recordMulti(rawList);
-      return "";
-    })
-    .replace(/\[\[([A-Za-z0-9_:,;\s-]+)\]\]/g, (_match, rawList: string) => {
-      recordMulti(rawList);
-      return "";
-    })
-    // Single-bracket / parenthesized / backticked / bare internal blk_v* or seg_v* locator IDs
-    .replace(
-      /[ \t]*(?:\[|\(|`)\s*((?:blk|seg)_v\d+_[A-Za-z0-9_]+(?:\s*[,;、]\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+)*)\s*(?:\]|\)|`)(?=[，。！？；：、.,!?;:])/gi,
-      (_match, rawList: string) => {
-        recordMulti(rawList);
-        return "";
-      }
-    )
-    .replace(
-      /(?:\[|\(|`)\s*((?:blk|seg)_v\d+_[A-Za-z0-9_]+(?:\s*[,;、]\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+)*)\s*(?:\]|\)|`)/gi,
-      (_match, rawList: string) => {
-        recordMulti(rawList);
-        return "";
-      }
-    )
-    .replace(/\b(?:blk|seg)_v\d+_[A-Za-z0-9_]+\b/gi, (match: string) => {
-      recordCitation(match);
-      return "";
-    })
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-
-  return { cleanedMarkdown, citations };
-}
-
 export interface FolioContextBlockInput {
   locator_id: string;
   plain_text?: string;
@@ -2118,62 +2070,6 @@ export function buildFolioMarkdownContext(blocks: ReadonlyArray<FolioContextBloc
     lines.push(`[${b.locator_id}] ${formatted}`);
   }
   return lines.join("\n");
-}
-
-function cleanFollowUpItem(raw: string): string {
-  return raw
-    .replace(/\[\[[A-Za-z0-9_:-]+\]\]/g, "")
-    .replace(/^\s*(?:[-*•–—]+|\d+\s*[.)、:])\s*/, "")
-    .replace(/^\s*["'“”‘’](.*)["'“”‘’]\s*$/, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function normalizeSuggestedFollowUps(items: unknown): string[] {
-  if (!Array.isArray(items)) return [];
-  const result: string[] = [];
-  const seen = new Set<string>();
-  for (const item of items) {
-    if (typeof item !== "string") continue;
-    const cleaned = cleanFollowUpItem(item);
-    if (cleaned.length < 3) continue;
-    const key = cleaned.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(cleaned);
-    if (result.length >= 3) break;
-  }
-  return result;
-}
-
-export function extractSuggestedFollowUps(markdown: string): {
-  cleanedMarkdown: string;
-  followUps: string[];
-} {
-  const rawLines: string[] = [];
-  let working = markdown;
-
-  // Match closed <<<FOLLOW_UPS>>>...<<<END_FOLLOW_UPS>>> blocks
-  working = working.replace(
-    /<<<\s*FOLLOW_UPS\s*>>>([\s\S]*?)<<<\s*END_FOLLOW_UPS\s*>>>/gi,
-    (_match, inner: string) => {
-      rawLines.push(...inner.split(/\r?\n/));
-      return "";
-    }
-  );
-
-  // Match unclosed <<<FOLLOW_UPS>>> block at end of output so raw markers never leak
-  working = working.replace(/<<<\s*FOLLOW_UPS\s*>>>([\s\S]*)$/i, (_match, inner: string) => {
-    rawLines.push(...inner.split(/\r?\n/));
-    return "";
-  });
-
-  // Strip any stray lone markers
-  working = working.replace(/<<<\s*(?:END_)?FOLLOW_UPS\s*>>>/gi, "");
-
-  const cleanedMarkdown = working.replace(/\n{3,}/g, "\n\n").trim();
-  const followUps = normalizeSuggestedFollowUps(rawLines);
-  return { cleanedMarkdown, followUps };
 }
 
 export async function handleLiveCoReaderAsk(
@@ -2254,19 +2150,11 @@ export async function handleLiveCoReaderAsk(
     const languageDirective = responseLanguage
       ? `Always respond in ${responseLanguage}. `
       : "Always respond in the exact language of the reader's question. ";
-    const historyDirective =
-      history.length > 0
-        ? "Use conversation_history to maintain natural multi-turn follow-up context. "
-        : "";
-
     const compactArticleBlocks = buildFolioMarkdownContext(resolvedBlocks);
     const userPrompt =
       `Article Title: ${body.article_title || "(Untitled)"}\n` +
-      (!isSummaryMode && history.length > 0 ? `<conversation_history>\n${JSON.stringify(history)}\n</conversation_history>\n` : "") +
       `<article_blocks>\n${compactArticleBlocks}\n</article_blocks>\n` +
-      (isSummaryMode
-        ? "Task: Produce the structured article brief requested by the system instructions."
-        : `Reader Question: ${question}`);
+      "Task: Produce the structured article brief requested by the system instructions.";
 
     const wantsSseStream = (request.headers.get("Accept") || "").toLowerCase().includes("text/event-stream");
 
@@ -2298,25 +2186,12 @@ export async function handleLiveCoReaderAsk(
               };
               if (cached.answer_markdown?.trim()) {
                 if (wantsSseStream) {
-                  return handleFolioSseStream({
-                    env,
-                    ctx,
-                    isSummaryMode: true,
-                    systemInstruction: buildSummarySystemInstruction(languageDirective),
-                    userPrompt,
-                    enableGoogleSearch: false,
-                    vertexModel: VERTEX_MODEL,
-                    blockTextById,
+                  return handleCachedAISummarySseReplay({
+                    providerModel: cached.provider_model || `google-vertex-ai/google/${VERTEX_MODEL}`,
+                    answerMarkdown: cached.answer_markdown,
+                    citations: cached.citations,
                     validIds,
-                    locatorAliases,
-                    summaryCacheHit: {
-                      provider_model: cached.provider_model || `google-vertex-ai/google/${VERTEX_MODEL}`,
-                      answer_markdown: cached.answer_markdown,
-                      citations: cached.citations,
-                    },
-                    summaryCacheKey,
-                    extractInlineLocatorCitations,
-                    extractSuggestedFollowUps,
+                    resolveBlockId: resolveCanonicalCitation,
                   });
                 }
                 return Response.json(
@@ -2389,83 +2264,53 @@ export async function handleLiveCoReaderAsk(
       );
     }
 
-    // Folio Q&A mode: enable Vertex AI Grounding with Google Search (unless explicitly disabled)
-    const allowSearch = body.allow_external_context !== false;
-    if (wantsSseStream) {
-      const qaMarkdownInstruction = buildFolioQaSystemInstruction(languageDirective, historyDirective, false);
-      return handleFolioSseStream({
-        env,
-        ctx,
-        isSummaryMode: false,
-        systemInstruction: qaMarkdownInstruction,
-        fallbackSystemInstruction: qaMarkdownInstruction,
-        userPrompt,
-        enableGoogleSearch: allowSearch,
-        vertexModel: VERTEX_MODEL,
-        blockTextById,
-        validIds,
-        locatorAliases,
-        summaryCacheHit: null,
-        summaryCacheKey: null,
-        extractInlineLocatorCitations,
-        extractSuggestedFollowUps,
+    // Folio Q&A mode: native multi-turn messages + schema-validated structured output.
+    // The legacy outbound SSE adapter below is only an iOS compatibility bridge; upstream
+    // Vertex/OpenAI-compatible SSE parsing and marker extraction are no longer used here.
+    const allowExternalContext = body.allow_external_context !== false;
+    const qaInstructions = buildFolioQaAISystemInstruction(languageDirective, allowExternalContext);
+    const qaMessages: ModelMessage[] = [];
+    for (const turn of history) {
+      qaMessages.push({
+        role: turn.role === "assistant" ? "assistant" : "user",
+        content: turn.content,
       });
     }
+    qaMessages.push({
+      role: "user",
+      content:
+        `Article Title: ${body.article_title || "(Untitled)"}\n` +
+        `<article_blocks>\n${compactArticleBlocks}\n</article_blocks>\n\n` +
+        `Reader Question: ${question}`,
+    });
 
-    if (allowSearch) {
-      try {
-        const qaMarkdownInstruction = buildFolioQaSystemInstruction(languageDirective, historyDirective, false);
-        const grounded = await callVertexGeminiDetailed(env, qaMarkdownInstruction, userPrompt, {
-          thinkingLevel: "LOW",
-          temperature: 0.25,
-          enableGoogleSearch: true,
-        });
-        const { cleanedMarkdown: withoutFollowUps, followUps } = extractSuggestedFollowUps(grounded.text);
-        const { cleanedMarkdown, citations } = extractInlineLocatorCitations(
-          withoutFollowUps,
-          blockTextById,
-          locatorAliases
-        );
-        return Response.json({
-          provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
-          mode: "qa",
-          answer_markdown: cleanedMarkdown,
-          citations,
-          grounding_used: grounded.groundingUsed,
-          grounding_queries: grounded.groundingQueries,
-          grounding_sources: grounded.groundingSources,
-          suggested_follow_ups: followUps,
-        });
-      } catch (searchErr) {
-        if (searchErr instanceof EdgeBudgetAdmissionError) {
-          throw searchErr;
-        }
-        // Graceful fallback without Google Search so Folio Q&A never fails
+    const generationParams = {
+      env,
+      instructions: qaInstructions,
+      messages: qaMessages,
+      blockTextById,
+      resolveBlockId: resolveCanonicalCitation,
+    };
+
+    if (wantsSseStream) {
+      const requestedProtocol = (request.headers.get("X-ReaderPod-AI-Protocol") || "").trim().toLowerCase();
+      if (requestedProtocol === "vercel-ui-v1") {
+        return handleAIFolioChatUIMessageStream(generationParams);
       }
+      return handleAIFolioChatLegacySseStream(generationParams);
     }
 
-    const qaJsonInstruction = buildFolioQaSystemInstruction(languageDirective, historyDirective, true);
-    const raw = await callVertexGemini(env, qaJsonInstruction, userPrompt, "application/json", undefined, "LOW");
-    const parsed = JSON.parse(stripJsonCodeFences(raw)) as {
-      answer_markdown?: string;
-      citations?: Array<{ locator_id: string; quoted_text?: string }>;
-      suggested_follow_ups?: unknown;
-    };
-    const groundedCitations = (parsed.citations || [])
-      .map((c) => ({ ...c, locator_id: resolveCanonicalCitation(c.locator_id) }))
-      .filter((c) => validIds.has(c.locator_id));
-    const { cleanedMarkdown, followUps: markerFollowUps } = extractSuggestedFollowUps(parsed.answer_markdown || "");
-    const structuredFollowUps = normalizeSuggestedFollowUps(parsed.suggested_follow_ups);
-    const suggestedFollowUps = structuredFollowUps.length > 0 ? structuredFollowUps : markerFollowUps;
-
+    const output = await generateFolioChatStructured(generationParams);
     return Response.json({
-      provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+      provider_model: folioChatModelId(env),
       mode: "qa",
-      answer_markdown: cleanedMarkdown,
-      citations: groundedCitations,
+      answer_markdown: output.answerMarkdown,
+      citations: output.citations,
       grounding_used: false,
+      grounding_queries: [],
       grounding_sources: [],
-      suggested_follow_ups: suggestedFollowUps,
+      suggested_follow_ups: output.suggestedFollowUps,
+      ai_sdk_structured: true,
     });
   } catch (err) {
     if (err instanceof EdgeBudgetAdmissionError) {
@@ -3656,7 +3501,7 @@ export default {
         prompt_versions: {
           translation: TRANSLATION_PROMPT_VERSION,
           folio_summary: FOLIO_SUMMARY_PROMPT_VERSION,
-          folio_qa: FOLIO_QA_PROMPT_VERSION,
+          folio_qa: FOLIO_QA_AI_PROMPT_VERSION,
         },
       });
     }
