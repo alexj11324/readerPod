@@ -28,6 +28,8 @@ def test_canonicalize_url_strips_tracking_params():
     assert dotted == "https://example.com/post/hello?id=42&z=2"
     blank_filtered, _ = canonicalize_url("https://example.com/post/hello?z=2&empty=&id=42")
     assert blank_filtered == "https://example.com/post/hello?id=42&z=2"
+    double_slash, _ = canonicalize_url("https://example.com//foo/../bar")
+    assert double_slash == "https://example.com//bar"
 
 
 @pytest.mark.parametrize(
