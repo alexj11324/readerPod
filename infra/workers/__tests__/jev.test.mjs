@@ -104,6 +104,15 @@ function makeEssayAnswers(overrides = {}) {
         philosophy: 0.25,
       },
     },
+    timeliness_type: {
+      type: "choice",
+      choice: overrides.timelinessType || "timely_discussion",
+      confidence: 0.84,
+      probabilities: {
+        [overrides.timelinessType || "timely_discussion"]: 0.84,
+        evergreen_deep: overrides.timelinessType === "evergreen_deep" ? 0.84 : 0.1,
+      },
+    },
     substantive_depth_score: {
       type: "score",
       score: overrides.depth ?? 2.6,
@@ -123,6 +132,8 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     assert.ok(questions.content_format.instructions.includes("`articles.a0`"));
     assert.ok(questions.is_standalone_reading.criteria?.true);
     assert.ok(questions.is_standalone_reading.criteria?.false);
+    assert.ok(questions.timeliness_type && questions.timeliness_type.type === "choice");
+    assert.ok("evergreen_deep" in (questions.timeliness_type.criteria || {}));
     assert.ok("community_open_thread_or_ama" in JEV_CONTENT_FORMAT_CRITERIA);
     assert.ok(NON_STANDALONE_JEV_FORMATS.has("community_open_thread_or_ama"));
     assert.ok(NON_STANDALONE_JEV_FORMATS.has("classifieds_or_job_board"));
@@ -351,8 +362,10 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
       trigger: "system_discover_jev",
       surface: "edge_worker",
     });
+    assert.ok(bindingCalls[0].inputs.questions.a0_timeliness_type);
     assert.equal(res10.enrichedCount, 10);
     assert.equal(res10.decisions[0].triageAction, "suppress_from_discover");
+    assert.equal(res10.decisions[0].timelinessType, "timely_discussion");
     assert.equal(res10.decisions[0].contentFormat, "community_open_thread_or_ama");
     assert.equal(res10.decisions[1].triageAction, "suppress_from_discover");
     assert.equal(res10.decisions[1].contentFormat, "classifieds_or_job_board");
