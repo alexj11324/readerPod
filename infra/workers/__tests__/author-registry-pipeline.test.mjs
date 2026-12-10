@@ -332,7 +332,7 @@ describe("Author Registry V2 — Layer 1 (RSSHub / Radar / Native RSS)", () => {
       assert.equal(rsshubRes.rsshubRoute, "/example-journal/author/oliver-bullough");
       assert.equal(rsshubRes.articles.length, 3);
       assert.equal(rsshubRes.avatarUrl, "https://cdn.example-journal.org/oliver.jpg");
-      assert.ok(bucket.store.has("authors/rsshub-radar-rules/v1.json"));
+      assert.ok(bucket.store.has("authors/rsshub-radar-rules/v2.json"));
     } finally {
       globalThis.fetch = originalFetch;
     }
