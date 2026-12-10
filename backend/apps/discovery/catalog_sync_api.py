@@ -15,6 +15,7 @@ from apps.discovery.author_api import worker_secret_auth
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
 from apps.discovery.models import CatalogItem, DiscoverySource
 from apps.discovery.service import _upsert_public_catalog_item
+from apps.discovery.slugs import author_slug
 from apps.library.api import ErrorResponseSchema
 
 router = Router(tags=["discovery-catalog-sync"])
@@ -87,6 +88,68 @@ class DiscoverCatalogSyncResponseSchema(Schema):
 
 def _aware_datetime(value: datetime) -> datetime:
     return timezone.make_aware(value, UTC) if timezone.is_naive(value) else value
+
+
+def _author_name_key(name: str) -> str:
+    return " ".join(name.casefold().split())
+
+
+def _canonical_author_entry(entry: Any) -> dict[str, str] | None:
+    if isinstance(entry, dict):
+        name = str(entry.get("name") or "").strip()
+    else:
+        name = str(entry).strip()
+    if not name:
+        return None
+    return {"name": name, "slug": author_slug(name)}
+
+
+def _merge_author_entries(
+    existing: list[Any] | None,
+    incoming: list[dict[str, str]],
+    *,
+    placeholder_names: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Union catalog bylines while allowing a real byline to replace a publisher placeholder."""
+    placeholder_keys = {
+        _author_name_key(name)
+        for name in (placeholder_names or [])
+        if _author_name_key(name)
+    }
+    incoming_entries = [
+        entry for entry in (_canonical_author_entry(raw) for raw in incoming) if entry is not None
+    ]
+    incoming_has_real_byline = any(
+        _author_name_key(entry["name"]) not in placeholder_keys for entry in incoming_entries
+    )
+
+    merged: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    existing_entries = [
+        entry for entry in (_canonical_author_entry(raw) for raw in (existing or [])) if entry is not None
+    ]
+    existing_has_real_byline = any(
+        _author_name_key(entry["name"]) not in placeholder_keys for entry in existing_entries
+    )
+    if incoming_has_real_byline:
+        existing_entries = [
+            entry
+            for entry in existing_entries
+            if _author_name_key(entry["name"]) not in placeholder_keys
+        ]
+    elif existing_has_real_byline:
+        incoming_entries = [
+            entry
+            for entry in incoming_entries
+            if _author_name_key(entry["name"]) not in placeholder_keys
+        ]
+    for entry in [*existing_entries, *incoming_entries]:
+        key = _author_name_key(entry["name"])
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+        merged.append(entry)
+    return merged
 
 
 def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
@@ -223,9 +286,11 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     if item_payload.cover_image_url:
                         catalog_item.cover_image_url = item_payload.cover_image_url
                     if item_payload.author_name:
-                        catalog_item.authors = [
-                            {"name": item_payload.author_name, "slug": item_payload.author_name.lower().replace(" ", "-")}
-                        ]
+                        catalog_item.authors = _merge_author_entries(
+                            catalog_item.authors,
+                            [{"name": item_payload.author_name, "slug": author_slug(item_payload.author_name)}],
+                            placeholder_names=[item_payload.source_name, catalog_item.source_name],
+                        )
                     catalog_item.source = source_by_slug.get(item_payload.source_slug)
                     catalog_item.source_name = item_payload.source_name[:255]
                     catalog_item.source_domain = item_payload.source_domain[:255]

@@ -682,6 +682,7 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     );
     assert.equal(parsed?.articles.length, 1, "source byline must not be replaced by the enclosing feed default");
     assert.equal(parsed?.articles[0].author_name, "Alice Chen");
+    assert.equal(parsed?.articles[0].evidence_url, "https://aggregate.example/feed.atom");
     assert.deepEqual(parsed?.articles[0].byline_authors, ["Alice Chen"]);
   });
 

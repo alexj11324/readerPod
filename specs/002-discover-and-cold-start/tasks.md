@@ -20,6 +20,7 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 - [ ] V2-008 Implement free-first daily supply pipeline (`backend/apps/discovery/supply.py`), bounded SQL recall (`backend/apps/discovery/service.py`), snapshot caching, and offline eval + 7-day zero-background-AI verification gate (`backend/apps/discovery/evals.py`, `scripts/discover-v2-gate.sh`)
 - [ ] V2-009 Verify iOS client DTO compatibility (`published_at: null`, empty `summary`, `content_kind`, zero background AI on save/open/refresh/sync) and run all architecture/contract/test gates
 - [ ] V2-010 Implement managed PlanetScale TIN BM25 long-term catalog recall (`backend/apps/discovery/migrations/0009_catalog_tin_bm25.py`, `backend/apps/discovery/service.py`) merged with SQL channels for `For You` / `Because You Read`, including deterministic fallback tests, hybrid Edge/PostgreSQL serving continuity, durable canonical URL signal replication, stable client card identity, and post-deploy live TIN verification
+- [x] V2-011 Upsert approved author/media bibliography metadata into the authoritative PostgreSQL catalog with canonical-URL dedupe, merged multi-author attribution, provenance evidence, bounded independent author-backfill source channel excluded from the 420–700 recommendation budget, and an idempotent migration for existing `AuthorArticle` rows
 **Prerequisites**: `spec.md`, `plan.md`, `data-model.md`, `contracts/discover-api.yaml`, and `001-article-import-and-library` canonical article & `Queue` contracts
 
 ## Format: `[ID] [P?] [Story] Description`
