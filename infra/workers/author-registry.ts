@@ -306,7 +306,17 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
     // Normalize twitter.com -> x.com so identical handles unify cleanly
     const canonicalHost = host === "twitter.com" ? "x.com" : host;
     const path = parsed.pathname.replace(/\/+$/, "").toLowerCase();
-    return `https://${canonicalHost}${path}`;
+    const trackingParams = new Set(["fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "source", "spm"]);
+    const semanticParams = new URLSearchParams();
+    Array.from(parsed.searchParams.keys()).sort().forEach((key) => {
+      const lower = key.toLowerCase();
+      if (lower.startsWith("utm_") || trackingParams.has(lower)) return;
+      for (const value of parsed.searchParams.getAll(key)) {
+        semanticParams.append(key, value);
+      }
+    });
+    const query = semanticParams.toString();
+    return `https://${canonicalHost}${path}${query ? `?${query}` : ""}`;
   } catch {
     return null;
   }
@@ -1042,7 +1052,7 @@ function strongIdentityConflict(
   return disjointNonEmptySets(a.wikidata, b.wikidata);
 }
 
-function isStrongPersonalIdentityUrl(url: string): boolean {
+function isStrongPersonalIdentityUrl(url: string, publisherDomains: ReadonlySet<string> = new Set()): boolean {
   try {
     const parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
@@ -1050,7 +1060,7 @@ function isStrongPersonalIdentityUrl(url: string): boolean {
     const segments = path.split("/").filter(Boolean);
     if (xHandleFromCanonicalIdentityUrl(url) || wikidataIdFromCanonicalIdentityUrl(url)) return true;
     if ((host === "en.wikipedia.org" || host.endsWith(".wikipedia.org")) && path.startsWith("/wiki/")) return true;
-    if (!segments.length) return true;
+    if (!segments.length) return !publisherDomains.has(host);
     if (segments[0].startsWith("@") && segments[0].length > 3) return true;
     return false;
   } catch {
@@ -1747,16 +1757,19 @@ export async function disambiguateAuthorIdentityWithJev(
     };
   }
 
+  const publisherDomains = new Set(
+    [candidateA.domain, candidateB.domain].map((domain) => normalizeRegistryDomain(domain)).filter(Boolean)
+  );
   let hasOverlappingSameAs = false;
   let hasStrongOverlappingSameAs = false;
   for (const canonB of sameAsB) {
     if (!sameAsA.has(canonB)) continue;
     hasOverlappingSameAs = true;
-    if (isStrongPersonalIdentityUrl(canonB)) {
+    if (isStrongPersonalIdentityUrl(canonB, publisherDomains)) {
       hasStrongOverlappingSameAs = true;
     }
   }
-  if (hasOverlappingSameAs && (nameCompatibility === "equivalent" || hasStrongOverlappingSameAs)) {
+  if (hasOverlappingSameAs && hasStrongOverlappingSameAs) {
     return {
       decision: "same_person",
       identityConflict: false,

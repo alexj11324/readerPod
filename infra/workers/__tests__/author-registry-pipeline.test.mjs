@@ -3305,19 +3305,59 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "same_as_overlap");
   });
 
+  it("preserves query parameters that distinguish query-based author profiles", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jane Smith",
+        domain: "directory.example",
+        bio: null,
+        sameAs: ["https://profiles.example/author?id=123"],
+      },
+      {
+        displayName: "Jane Smith",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://profiles.example/author?id=456"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.method, "unconfigured_fail_closed");
+  });
+
+  it("does not treat a publisher homepage as strong personal identity evidence", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jane Smith",
+        domain: "publisher.example",
+        bio: null,
+        sameAs: ["https://publisher.example", "https://x.com/jane_smith_one"],
+      },
+      {
+        displayName: "Jane Smith",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://publisher.example", "https://x.com/jane_smith_two"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.method, "unconfigured_fail_closed");
+  });
+
   it("accepts decomposed accents inside byline words", async () => {
     const result = await disambiguateAuthorIdentityWithJev(
       {
         displayName: "Jose A\u0301lvarez",
         domain: "editorial.example",
         bio: null,
-        sameAs: ["https://shared-publication.example/authors/shared"],
+        sameAs: ["https://josealvarez.example"],
       },
       {
         displayName: "Jose Álvarez",
         domain: "wikidata.org",
         bio: null,
-        sameAs: ["https://shared-publication.example/authors/shared"],
+        sameAs: ["https://josealvarez.example"],
       },
       {}
     );
@@ -3331,13 +3371,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         displayName: "Jose Alvarez",
         domain: "editorial.example",
         bio: null,
-        sameAs: ["https://shared-publication.example/authors/shared"],
+        sameAs: ["https://josealvarez.example"],
       },
       {
         displayName: "Álvarez, José",
         domain: "wikidata.org",
         bio: null,
-        sameAs: ["https://shared-publication.example/authors/shared"],
+        sameAs: ["https://josealvarez.example"],
       },
       {}
     );
@@ -3351,13 +3391,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         displayName: composed,
         domain: "editorial.example",
         bio: null,
-        sameAs: ["https://shared-publication.example/authors/shared"],
+        sameAs: ["https://josealvarez.example"],
       },
       {
         displayName: decomposed,
         domain: "wikidata.org",
         bio: null,
-        sameAs: ["https://shared-publication.example/authors/shared"],
+        sameAs: ["https://josealvarez.example"],
       },
       {}
     );
