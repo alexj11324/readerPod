@@ -18,7 +18,6 @@ from apps.accounts.models import UserProfile
 from apps.discovery.api import optional_clerk_auth
 from apps.discovery.author_enrichment import enrich_author
 from apps.discovery.models import AuthorProfile, CatalogItem
-from apps.discovery.slugs import author_slug
 from apps.discovery.registry import (
     DEFAULT_AUTHOR_PAGE_SIZE,
     MAX_AUTHOR_PAGE_SIZE,
@@ -33,6 +32,7 @@ from apps.discovery.registry import (
     upsert_author_articles,
     upsert_author_identity,
 )
+from apps.discovery.slugs import author_slug
 from apps.library.api import ErrorResponseSchema
 
 router = Router(tags=["authors"])
