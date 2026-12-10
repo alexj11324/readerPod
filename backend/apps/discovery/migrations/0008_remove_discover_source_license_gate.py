@@ -3,17 +3,38 @@
 from django.db import migrations, models
 
 
-def set_legacy_column_defaults(apps, schema_editor) -> None:
-    """Make retained legacy columns writable when omitted by the new ORM schema."""
-    if schema_editor.connection.vendor != "postgresql":
+def adapt_legacy_columns_for_current_schema(apps, schema_editor) -> None:
+    """Keep zero-downtime PostgreSQL compatibility and make SQLite dev/test inserts valid."""
+    vendor = schema_editor.connection.vendor
+    if vendor == "postgresql":
+        statements = [
+            "ALTER TABLE discovery_catalog_item ALTER COLUMN embedding_model SET DEFAULT ''",
+            "ALTER TABLE discovery_source ALTER COLUMN license_evidence_url SET DEFAULT ''",
+            "ALTER TABLE discovery_source ALTER COLUMN license_status SET DEFAULT 'unverified'",
+        ]
+        for statement in statements:
+            schema_editor.execute(statement)
         return
-    statements = [
-        "ALTER TABLE discovery_catalog_item ALTER COLUMN embedding_model SET DEFAULT ''",
-        "ALTER TABLE discovery_source ALTER COLUMN license_evidence_url SET DEFAULT ''",
-        "ALTER TABLE discovery_source ALTER COLUMN license_status SET DEFAULT 'unverified'",
-    ]
-    for statement in statements:
-        schema_editor.execute(statement)
+    if vendor != "sqlite":
+        return
+
+    # SQLite is used only for single-process local/dev tests, not the rolling production
+    # deployment. Dropping the retired columns there is safe and avoids NOT NULL inserts
+    # failing because SQLite cannot alter legacy column defaults in place.
+    schema_editor.execute("DROP INDEX IF EXISTS discovery_catalog_item_embedding_updated_at_450642da")
+    schema_editor.execute("DROP INDEX IF EXISTS discovery_source_license_status_cd3ca496")
+    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
+    schema_editor.execute("ALTER TABLE discovery_catalog_item DROP COLUMN embedding")
+    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
+    schema_editor.execute("ALTER TABLE discovery_catalog_item DROP COLUMN embedding_model")
+    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
+    schema_editor.execute("ALTER TABLE discovery_catalog_item DROP COLUMN embedding_updated_at")
+    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
+    schema_editor.execute("ALTER TABLE discovery_user_preference DROP COLUMN interest_embedding")
+    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
+    schema_editor.execute("ALTER TABLE discovery_source DROP COLUMN license_evidence_url")
+    # migration-safety-ignore: sqlite-only contract phase; production PostgreSQL columns are retained for N-1 containers
+    schema_editor.execute("ALTER TABLE discovery_source DROP COLUMN license_status")
 
 
 def noop_reverse(apps, schema_editor) -> None:
@@ -37,7 +58,7 @@ class Migration(migrations.Migration):
     operations = [
         migrations.SeparateDatabaseAndState(
             database_operations=[
-                migrations.RunPython(set_legacy_column_defaults, reverse_code=noop_reverse),
+                migrations.RunPython(adapt_legacy_columns_for_current_schema, reverse_code=noop_reverse),
             ],
             state_operations=[
                 # migration-safety-ignore: state-only expand phase; physical embedding column remains for N-1 containers
