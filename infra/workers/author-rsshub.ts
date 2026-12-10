@@ -509,7 +509,6 @@ export function deriveProfileUrlFromAuthorFeedUrl(feedUrl: string): string | nul
 function authorNameTokens(rawName: string): string[] {
   return rawName
     .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}\s]+/gu, " ")
     .split(/\s+/)
@@ -533,8 +532,9 @@ function authorChannelTitleMatchesTarget(targetAuthor: string, channelTitle: str
 
 function authorNamesMatchForFeed(targetAuthor: string, candidateAuthor: string): boolean {
   const normTarget = normalizedAuthorNameForFeed(targetAuthor);
-  const normCandidate = normalizedAuthorNameForFeed(candidateAuthor);
-  return Boolean(normTarget) && normTarget === normCandidate;
+  if (!normTarget) return false;
+  const candidates = [candidateAuthor, ...candidateAuthor.split(/\s*(?:\||;|,|\/|&|\s+and\s+)\s*/i)];
+  return candidates.some((candidate) => normalizedAuthorNameForFeed(candidate) === normTarget);
 }
 
 /**
