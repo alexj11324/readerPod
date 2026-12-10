@@ -867,7 +867,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: idOliver,
         domain: "multi-outlet.example",
         display_name: "Oliver Bullough",
@@ -898,7 +898,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: idHannah,
         domain: "multi-outlet.example",
         display_name: "Hannah Wohl",
@@ -978,7 +978,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: freshId,
         domain: "writer-cache.example",
         display_name: "Ada Lovelace",
@@ -1013,7 +1013,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: staleId,
         domain: "writer-cache.example",
         display_name: "Grace Hopper",
@@ -1109,7 +1109,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const nowIso = new Date().toISOString();
     const baseRecord = {
       schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
       author_id: authorId,
       domain: "partial-outlet.example",
       display_name: "Sparse Writer",
@@ -1239,6 +1239,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       article_count: 20,
       bibliography_exhausted: true,
       bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+      bibliography_precision_version: 1,
       source: "firecrawl_scrape",
       enrichment_layer: "firecrawl",
       enrichment_status: "completed",
@@ -1253,13 +1254,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const firstResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
-    assert.equal(queue.sent.length, 1, "missing precision version must force one attribution-heal revalidation even at count=20");
+    assert.equal(queue.sent.length, 1, "legacy v1 precision version must force one attribution-heal revalidation even at count=20");
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, true);
 
     await saveAuthorRegistryRecord(
       { CONTENT_BUCKET: bucket },
-      { ...record, bibliography_precision_version: 1 }
+      { ...record, bibliography_precision_version: 2 }
     );
     const secondResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
@@ -1281,7 +1282,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "aeon.example",
         display_name: "Sparse Essayist",
@@ -1378,7 +1379,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "aeon.example",
         display_name: "Sparse Essayist",
@@ -1580,7 +1581,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         { CONTENT_BUCKET: bucket },
         {
           schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
           author_id: failedAuthorId,
           domain: "aeon.example",
           display_name: "Missing Essayist",
@@ -1833,7 +1834,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         assert.equal(urls.has(forbidden), false, `poisoned PBS row must be deleted: ${forbidden}`);
       }
       assert.equal(persisted.record?.articles.length, 21, "precision healing shrinks the inflated 26-row registry while newly verified catalog work may be merged");
-      assert.equal(persisted.record?.bibliography_precision_version, 1);
+      assert.equal(persisted.record?.bibliography_precision_version, 2);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1981,7 +1982,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "legacy-writer.example",
         display_name: "Legacy Sparse Writer",
@@ -2056,7 +2057,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "writer-cache.example",
         display_name: "Ada Lovelace",
@@ -2466,7 +2467,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: knownAuthorId,
         domain: "essay-pub.example",
         display_name: "Clara Bell",
@@ -2667,7 +2668,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "longform-demo.example",
         display_name: "Elena Vance",
@@ -2756,7 +2757,7 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     const nowIso = new Date().toISOString();
     const poisonedRecord = {
       schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
       author_id: authorId,
       domain: "aeon.example",
       display_name: "Sven Beckert",

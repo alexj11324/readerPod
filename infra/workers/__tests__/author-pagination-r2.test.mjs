@@ -171,7 +171,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "outlet-a.example",
         display_name: "Elena Vance",
@@ -358,7 +358,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "archive-pub.example",
         display_name: "Maya Chen",
@@ -580,7 +580,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "primary-outlet.example",
         display_name: "Tariq Al-Mansoor",
@@ -1025,7 +1025,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       { CONTENT_BUCKET: bucket },
       {
         schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
         author_id: authorId,
         domain: "syndicate-news.example",
         display_name: "Elena Vance",
@@ -1194,7 +1194,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
 
     const preFixPoisonedRecord = {
       schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
       author_id: authorId,
       domain: "daily-paper.example",
       display_name: "Oliver Bullough",
@@ -1300,7 +1300,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     // Seed pre-fix R2 record with 2 real historical works (1 article + 1 /audio/ podcast misclassified as article) + 6 junk items
     const preFixPoisoned = {
       schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
       author_id: authorId,
       domain: "fresh-daily.example",
       display_name: "Oliver Bullough",
@@ -1595,7 +1595,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
 
     const poisonedRecord = {
       schema_version: 2,
-        bibliography_precision_version: 1,
+        bibliography_precision_version: 2,
       author_id: authorId,
       domain: "daily-news.example",
       display_name: "Hannah Wohl",

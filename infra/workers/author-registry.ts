@@ -53,7 +53,8 @@ const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
 ]);
 
 export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 2 as const;
-export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 1 as const;
+// v2 revalidates registries that may have been healed by the fail-open v1 attribution pass.
+export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 2 as const;
 
 export type AuthorContentKind = "article" | "podcast" | "newsletter" | "x_article" | "video";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
