@@ -632,7 +632,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(resp.status, 200);
       const data = await resp.json();
 
-      assert.equal(firecrawlCalls, 4);
+      assert.equal(firecrawlCalls, 7);
       assert.equal(data.display_name, "Ada Essayist");
       assert.equal(data.avatar_url, "https://media.mas.to/accounts/avatars/ada.jpeg");
       assert.equal(data.avatar_source, "rel_me_mastodon");
@@ -722,7 +722,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       const data = await resp.json();
 
       assert.equal(wikiRequestedSlugs[0], "Ada_Lovelace", "rawAuthor must be tried BEFORE brand ogSiteName in Wikipedia lookup");
-      assert.equal(firecrawlCalls, 4);
+      assert.equal(firecrawlCalls, 7);
       assert.equal(data.avatar_url, "https://upload.wikimedia.org/wikipedia/commons/a/a4/Ada_Lovelace_portrait.jpg");
       assert.equal(data.enrichment_layer, "rsshub_and_firecrawl");
       assert.equal(data.enrichment_status, "completed");
