@@ -11,7 +11,6 @@ import {
   isXHost,
   layer1DiscoveryRecoveredWorks,
   layer1RecoveredWorksForProfile,
-  parsePublicXArticlesHtml,
   resolvePersistedAuthorSubscriptionReferences,
   resolveXBioWebsiteIdentity,
 } from "../authors.ts";
