@@ -369,6 +369,12 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     assert.equal(res10.decisions[0].contentFormat, "community_open_thread_or_ama");
     assert.equal(res10.decisions[1].triageAction, "suppress_from_discover");
     assert.equal(res10.decisions[1].contentFormat, "classifieds_or_job_board");
+    assert.equal(res10.decisions[0].evidenceLevel, "excerpt");
+    assert.equal(res10.decisions[0].answers.content_format.type, "choice");
+    assert.equal(res10.decisions[0].inputTokens, 240);
+    assert.equal(res10.decisions[0].modelId, "jev-1.14.0");
+    assert.equal(typeof res10.decisions[0].requestCorrelationId, "string");
+    assert.equal(res10.decisions[1].requestCorrelationId, res10.decisions[0].requestCorrelationId);
     for (let i = 2; i < 10; i += 1) {
       assert.equal(res10.decisions[i].triageAction, "pass");
       assert.equal(res10.decisions[i].contentFormat, "standalone_essay_or_report");

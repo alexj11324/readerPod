@@ -94,6 +94,24 @@ const catalogItem = {
   jev_assessed_at: "2026-12-10T01:06:00.000Z",
   jev_composite_score: 0.86,
   jev_triage_action: "pass",
+  jev_evidence_level: "metadata_only",
+  jev_evidence_hash: "a".repeat(64),
+  jev_answers: {
+    is_standalone_reading: { type: "noul", noul: 0.94 },
+    content_format: {
+      type: "choice",
+      choice: "standalone_essay_or_report",
+      confidence: 0.91,
+      probabilities: { standalone_essay_or_report: 0.91 },
+    },
+  },
+  jev_primary_topic: "science",
+  jev_secondary_topics: ["technology"],
+  jev_input_tokens: 1512,
+  jev_output_tokens: 0,
+  jev_estimated_cost_usd: 0.0000635,
+  jev_request_correlation_id: "edge-batch-correlation-1",
+  jev_model_id: "jev-1.14.0",
   content_kind: "article",
   rights_state: "metadata_only",
   metadata_enrichment_state: "succeeded",
@@ -1110,6 +1128,14 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(calls[0].body.items[0].jev_assessed_at, "2026-12-10T01:06:00.000Z");
     assert.equal(calls[0].body.items[0].jev_composite_score, 0.86);
     assert.equal(calls[0].body.items[0].jev_triage_action, "pass");
+    assert.equal(calls[0].body.items[0].jev_evidence_hash, "a".repeat(64));
+    assert.equal(calls[0].body.items[0].jev_answers.is_standalone_reading.noul, 0.94);
+    assert.equal(calls[0].body.items[0].jev_primary_topic, "science");
+    assert.deepEqual(calls[0].body.items[0].jev_secondary_topics, ["technology"]);
+    assert.equal(calls[0].body.items[0].jev_input_tokens, 1512);
+    assert.equal(calls[0].body.items[0].jev_estimated_cost_usd, 0.0000635);
+    assert.equal(calls[0].body.items[0].jev_request_correlation_id, "edge-batch-correlation-1");
+    assert.equal(calls[0].body.items[0].jev_model_id, "jev-1.14.0");
   });
 
   it("retries the queue message when Django sync fails instead of acknowledging data loss", async () => {

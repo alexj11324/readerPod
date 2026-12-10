@@ -10,7 +10,12 @@ from ninja.testing import TestClient
 
 from apps.accounts.auth import ClerkBearerAuth
 from apps.discovery.catalog_sync_api import router as catalog_sync_router
-from apps.discovery.models import CatalogItem, DiscoverDailyRunLedger, DiscoverySource
+from apps.discovery.models import (
+    ArticleDecision,
+    CatalogItem,
+    DiscoverDailyRunLedger,
+    DiscoverySource,
+)
 from apps.discovery.service import _active_discover_base_qs
 from apps.library.api import ArticleSummarySchema
 
@@ -245,6 +250,100 @@ def test_catalog_sync_older_trusted_run_cannot_erase_newer_different_projection(
     assert ledger.completed_at == datetime(2026, 12, 10, 6, 30, tzinfo=UTC)
     assert ledger.items_created == 13
     assert ledger.jev_input_tokens == 1600
+
+
+
+
+def test_catalog_sync_persists_complete_edge_jev_article_decision_idempotently(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/jev-decision-replication"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    item = payload["items"][0]
+    item["summary"] = "A long enough public metadata summary with concrete substantive context."
+    answers = {
+        "content_format": {
+            "type": "choice",
+            "choice": "standalone_essay_or_report",
+            "confidence": 0.91,
+            "probabilities": {"standalone_essay_or_report": 0.91, "link_roundup_or_stub": 0.09},
+        },
+        "is_standalone_reading": {"type": "noul", "noul": 0.94},
+        "primary_topic": {
+            "type": "choice",
+            "choice": "science",
+            "confidence": 0.82,
+            "probabilities": {"science": 0.82, "technology": 0.18},
+        },
+    }
+    item.update(
+        {
+            "jev_evidence_level": "excerpt",
+            "jev_evidence_hash": "b" * 64,
+            "jev_answers": answers,
+            "jev_primary_topic": "science",
+            "jev_secondary_topics": ["technology"],
+            "jev_input_tokens": 1512,
+            "jev_output_tokens": 0,
+            "jev_estimated_cost_usd": 0.0000635,
+            "jev_request_correlation_id": "edge-batch-correlation-1",
+            "jev_model_id": "jev-1.14.0",
+        }
+    )
+
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert first.status_code == 200, first.content
+    second = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert second.status_code == 200, second.content
+
+    catalog_item = CatalogItem.objects.get(canonical_url=url)
+    decisions = ArticleDecision.objects.filter(catalog_item=catalog_item)
+    assert decisions.count() == 1
+    decision = decisions.get()
+    assert decision.question_set_version == "article_intel_v2"
+    assert decision.evidence_level == ArticleDecision.EvidenceLevel.EXCERPT
+    assert decision.answers_json == answers
+    assert decision.content_hash == catalog_item.content_hash
+    assert decision.evidence_hash == "b" * 64
+    assert decision.composite_score == pytest.approx(0.86)
+    assert decision.triage_action == CatalogItem.TriageAction.PASS
+    assert decision.primary_topic == "science"
+    assert decision.secondary_topics == ["technology"]
+    assert decision.content_type == "standalone_essay_or_report"
+    assert decision.timeliness_type == "evergreen_deep"
+    assert decision.input_tokens == 1512
+    assert decision.output_tokens == 0
+    assert decision.estimated_cost_usd == pytest.approx(0.0000635)
+    assert decision.request_correlation_id == "edge-batch-correlation-1"
+    assert decision.model_id == "jev-1.14.0"
+    assert decision.status == ArticleDecision.DecisionStatus.COMPLETED
+
+
+
+
+def test_catalog_sync_edge_jev_decision_replay_never_overwrites_manual_review(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/jev-decision-manual-review"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    item = payload["items"][0]
+    item.update(
+        {
+            "jev_evidence_hash": "c" * 64,
+            "jev_answers": {"is_standalone_reading": {"type": "noul", "noul": 0.94}},
+            "jev_request_correlation_id": "edge-batch-correlation-manual",
+        }
+    )
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert first.status_code == 200, first.content
+    decision = ArticleDecision.objects.get(catalog_item__canonical_url=url)
+    decision.manually_overridden = True
+    decision.save(update_fields=["manually_overridden"])
+
+    payload["items"][0]["jev_answers"] = {"is_standalone_reading": {"type": "noul", "noul": 0.01}}
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert replay.status_code == 200, replay.content
+    decision.refresh_from_db()
+    assert decision.answers_json["is_standalone_reading"]["noul"] == 0.94
+    assert decision.manually_overridden is True
 
 
 def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sync_client, monkeypatch):
