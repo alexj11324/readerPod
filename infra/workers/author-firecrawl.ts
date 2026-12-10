@@ -3635,13 +3635,24 @@ function extractJsonLdAuthorNames(html: string, pageUrl?: string): string[] {
   if (!entities.length) return [];
 
   const targetKey = pageUrl ? canonicalizeFirecrawlUrl(pageUrl) : null;
-  const selected =
-    (targetKey
-      ? entities.find((entity) =>
-          entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === targetKey)
-        )
-      : undefined) || entities[0];
-  return selected.authors.slice(0, 4);
+  const matchingEntities = targetKey
+    ? entities.filter((entity) =>
+        entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === targetKey)
+      )
+    : [];
+  const mergedMatchingAuthors: string[] = [];
+  for (const entity of matchingEntities) {
+    for (const author of entity.authors) {
+      if (!mergedMatchingAuthors.includes(author)) mergedMatchingAuthors.push(author);
+    }
+  }
+  if (mergedMatchingAuthors.length > 0) return mergedMatchingAuthors.slice(0, 4);
+
+  // Publishers sometimes split one article across adjacent JSON-LD nodes: one carries the page
+  // identity and another carries the byline. Prefer the first editorial node that actually has
+  // authors rather than discarding the evidence merely because an earlier metadata-only node
+  // had none. `itemListElement` related-article lists are still excluded above.
+  return (entities.find((entity) => entity.authors.length > 0)?.authors || []).slice(0, 4);
 }
 
 function extractAttributionEvidenceFromHtml(html: string, authorName: string, pageUrl?: string): string {
