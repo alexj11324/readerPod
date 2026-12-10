@@ -592,3 +592,42 @@ def test_for_you_structured_recall_prioritizes_strongest_interest_keys(monkeypat
     assert captured["topic_slugs"][0] == "strongest-interest", (
         "the highest-weighted interest must not be truncated away when more than twelve interests exist"
     )
+
+
+@pytest.mark.django_db
+def test_sql_bounded_recall_uses_discovery_recency_for_undated_items() -> None:
+    now = timezone.now()
+    undated_new = _make_item(
+        slug="undated-newly-discovered",
+        title="Undated Newly Discovered Essay",
+        domain="undated.example.org",
+        topics=["ai"],
+        published_at=None,
+    )
+    undated_new.discovered_at = now - timedelta(hours=1)
+    undated_new.save(update_fields=["discovered_at"])
+    dated_newer = _make_item(
+        slug="dated-newer",
+        title="Dated Newer Essay",
+        domain="datednew.example.org",
+        topics=["ai"],
+        published_at=now - timedelta(hours=2),
+    )
+    _make_item(
+        slug="dated-older",
+        title="Dated Older Essay",
+        domain="datedold.example.org",
+        topics=["ai"],
+        published_at=now - timedelta(hours=3),
+    )
+
+    rows = service_module._sql_bounded_candidate_recall(
+        base_qs=service_module._active_discover_base_qs(),
+        exclude_ids=set(),
+        suppression=service_module._SuppressionFilter(set(), set(), set(), set()),
+        limit=2,
+    )
+
+    assert [item.id for item in rows] == [undated_new.id, dated_newer.id], (
+        "undated articles must compete by discovery recency instead of being dropped after all dated rows"
+    )
