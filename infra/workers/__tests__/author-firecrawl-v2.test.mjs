@@ -2417,6 +2417,58 @@ describe("Attribution verification fail-closed hardening", () => {
     }
   });
 
+  it("does not treat a byline-free Firecrawl preview as negative attribution evidence", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({
+            success: true,
+            data: {
+              markdown: "# The Old Order Is Dead\\n\\nCapitalism is changing.",
+              metadata: { statusCode: 200 },
+            },
+          });
+        }
+        return new Response("Forbidden", { status: 403 });
+      };
+      const result = await verifyCrossWebCandidatesWithJev(
+        {
+          FIRECRAWL_API_KEY: "fc-evidence-test",
+          AI: {
+            async run() {
+              return {
+                model: "jev-1.14.0",
+                answers: { c0_authored_or_featured: { type: "noul", noul: 0.05 } },
+                usage: { input_tokens: 1, output_tokens: 0 },
+              };
+            },
+          },
+        },
+        [
+          {
+            title: "The Old Order Is Dead",
+            url: "https://nyt-like.example/opinion/the-old-order-is-dead",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0);
+      assert.equal(result.rejectedCount, 0, "a partial markdown preview without a byline must not become destructive negative evidence");
+      assert.equal(result.unevaluated.length, 1);
+      assert.equal(result.incomplete, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("accepts structured JSON-LD article author evidence", async () => {
     const originalFetch = globalThis.fetch;
     try {

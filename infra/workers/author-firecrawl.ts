@@ -3782,12 +3782,19 @@ function extractFirecrawlAttributionEvidence(
   if (metaAuthor) evidenceParts.push(`meta_author: ${metaAuthor}`);
 
   const markdown = typeof dataObj.markdown === "string" ? dataObj.markdown : "";
+  let immediateByline: string | null = null;
   if (markdown) {
-    const immediateByline = extractImmediateItemAuthorByline(markdown, authorName);
+    immediateByline = extractImmediateItemAuthorByline(markdown, authorName);
     if (immediateByline) evidenceParts.push(`byline: ${immediateByline}`);
+  }
+  // Firecrawl's main-content markdown can omit publisher bylines even when the full article is
+  // available. A byline-free preview is therefore incomplete evidence, not negative evidence:
+  // only explicit metadata or an exact byline may replace the unavailable direct fetch.
+  if (!metaAuthor && !immediateByline) return null;
+  if (markdown) {
     evidenceParts.push(`firecrawl_markdown: ${markdown.split(/\r?\n/).slice(0, 5).join("\n").slice(0, 1200)}`);
   }
-  return evidenceParts.length ? evidenceParts.join("\n") : null;
+  return evidenceParts.join("\n");
 }
 
 async function fetchFirecrawlAttributionPageEvidence(
