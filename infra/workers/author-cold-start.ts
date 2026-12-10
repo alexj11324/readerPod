@@ -1391,8 +1391,22 @@ export async function fetchXWorkMindArticleCandidates(options: {
             sameArticleEvidence.topic = sort;
             sameArticleEvidence.observed_at = observedAt;
           }
-        } else if (existing.evidence.length < 5) {
-          existing.evidence.push(evidence);
+        } else {
+          const isBestRankedAppearance = rank < (existing.original_rank || Number.MAX_SAFE_INTEGER);
+          if (existing.evidence.length < 5) {
+            existing.evidence.push(evidence);
+          } else if (isBestRankedAppearance) {
+            let worstIndex = 0;
+            let worstRank = -1;
+            existing.evidence.forEach((item, index) => {
+              const itemRank = item.original_rank || Number.MAX_SAFE_INTEGER;
+              if (itemRank >= worstRank) {
+                worstRank = itemRank;
+                worstIndex = index;
+              }
+            });
+            existing.evidence.splice(worstIndex, 1, evidence);
+          }
         }
         existing.input_priority = Math.min(existing.input_priority, 25_000 + rank);
         if (rank < (existing.original_rank || Number.MAX_SAFE_INTEGER)) {

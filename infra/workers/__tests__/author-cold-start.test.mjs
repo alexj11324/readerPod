@@ -572,6 +572,43 @@ describe("author cold-start selection", () => {
     assert.equal(targetEvidence[0]?.topic, "likes");
   });
 
+
+  it("keeps the evidence for a sixth XWorkMind article when it becomes the best-ranked seed", async () => {
+    const authorEntries = [2, 3, 4, 5, 6].map((suffix) => ({
+      postId: `12345678901234567${suffix}`,
+      handle: "janewriter",
+      name: "Jane Writer",
+      title: `Earlier Essay ${suffix}`,
+    }));
+    const best = {
+      postId: "1234567890123456789",
+      handle: "janewriter",
+      name: "Jane Writer",
+      title: "Best Essay",
+    };
+    const other = {
+      postId: "2234567890123456789",
+      handle: "otherwriter",
+      name: "Other Writer",
+      title: "Other Essay",
+    };
+    const result = await fetchXWorkMindArticleCandidates({
+      sorts: ["bookmarks", "likes"],
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes("sort=bookmarks")) return new Response(xworkmindFlight([other, ...authorEntries]), { status: 200 });
+        if (url.includes("sort=likes")) return new Response(xworkmindFlight([best]), { status: 200 });
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    const candidate = result.candidates.find((entry) => entry.handle === "janewriter");
+    assert.equal(candidate.article_url, "https://x.com/janewriter/status/1234567890123456789");
+    assert.ok(candidate.evidence.some((entry) => entry.canonical_url === candidate.article_url));
+    assert.equal(candidate.evidence.find((entry) => entry.canonical_url === candidate.article_url)?.original_rank, 1);
+  });
+
   it("does not count handle-only or organization X Article accounts as verified natural-person writers", () => {
     const xCandidate = (seedKey, authorName, handle, priority) => ({
       seed_key: seedKey,
