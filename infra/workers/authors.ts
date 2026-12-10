@@ -5854,9 +5854,18 @@ async function finalizeAndPersistAuthorRecord(
     params.isPersonalSite,
     params.requestedHandle
   );
+  const requestedPublisherCompositeId = params.isPersonalSite
+    ? await computeCompositeAuthorId(
+        params.requestedDomain || params.domain,
+        params.requestedAuthor || params.displayName,
+        false,
+        params.requestedHandle
+      )
+    : requestedCompositeId;
   const suppliedExistingAuthorId = params.existingAuthorId?.trim() || "";
   let suppliedExistingAuthorIdTrusted = Boolean(
-    suppliedExistingAuthorId && suppliedExistingAuthorId === requestedCompositeId
+    suppliedExistingAuthorId &&
+      (suppliedExistingAuthorId === requestedCompositeId || suppliedExistingAuthorId === requestedPublisherCompositeId)
   );
   if (suppliedExistingAuthorId && !suppliedExistingAuthorIdTrusted && env?.CONTENT_BUCKET) {
     try {
@@ -5933,6 +5942,9 @@ async function finalizeAndPersistAuthorRecord(
   }
   if (compositeId !== canonicalAuthorId && !aliasIds.includes(compositeId)) {
     aliasIds.push(compositeId);
+  }
+  if (requestedPublisherCompositeId !== canonicalAuthorId && !aliasIds.includes(requestedPublisherCompositeId)) {
+    aliasIds.push(requestedPublisherCompositeId);
   }
   if (params.requestedDomain && params.requestedDomain !== params.domain) {
     const domainCompositeId = await computeCompositeAuthorId(
