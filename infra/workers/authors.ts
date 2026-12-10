@@ -5700,11 +5700,17 @@ export function mergeAuthorSourceFeedReferences(
 ): AuthorSourceFeedReference[] {
   const normalized = (sourceFeed: AuthorSourceFeedReference): AuthorSourceFeedReference | null => {
     if (!sourceFeed || (!sourceFeed.sourceUrl && !sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) return null;
+    const feedUrl = sourceFeed.feedUrl || null;
+    const rsshubRoute = sourceFeed.rsshubRoute || null;
+    // X social timelines are controlled discovery evidence only, never canonical
+    // subscription transports. This also heals legacy rows that saved them before
+    // the articles-only enumeration contract existed.
+    if (isXTimelineFeedUrl(feedUrl) || isXTimelineRssHubRoute(rsshubRoute)) return null;
     return {
       layer: sourceFeed.layer,
       sourceUrl: sourceFeed.sourceUrl || null,
-      feedUrl: sourceFeed.feedUrl || null,
-      rsshubRoute: sourceFeed.rsshubRoute || null,
+      feedUrl,
+      rsshubRoute,
       rsshubRouteSourceUrl: sourceFeed.rsshubRouteSourceUrl || null,
     };
   };

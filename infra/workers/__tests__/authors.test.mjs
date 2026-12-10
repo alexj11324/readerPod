@@ -1683,6 +1683,15 @@ ${framedRows}
         feed_url: "https://rsshub.test/twitter/user/ryangrowthh",
         profile_url: "https://x.com/ryangrowthh",
         rsshub_route: "/twitter/user/ryangrowthh",
+        source_feeds: [
+          {
+            layer: "rsshub",
+            sourceUrl: "https://x.com/ryangrowthh",
+            feedUrl: null,
+            rsshubRoute: "/twitter/user/ryangrowthh",
+            rsshubRouteSourceUrl: "https://x.com/ryangrowthh",
+          },
+        ],
         bio: null,
         same_as: sameAs,
         articles: [
@@ -1752,6 +1761,7 @@ ${framedRows}
       const persisted = JSON.parse(store.get(`authors/by-id/${authorId}.json`));
       assert.equal(persisted.feed_url, null);
       assert.equal(persisted.rsshub_route, null);
+      assert.deepEqual(persisted.source_feeds || [], []);
       assert.equal(persisted.article_count, 1);
       assert.equal(persisted.articles[0].url, "https://x.com/ryangrowthh/article/1900000000000000201");
       assert.equal(persisted.articles[0].x_article_id, "1900000000000000299");
