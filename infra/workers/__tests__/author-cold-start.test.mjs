@@ -6,6 +6,8 @@ import {
   fetchMediumTagCandidates,
   fetchSubstackLeaderboardCandidates,
   fetchTraditionalMediaSitemapCandidates,
+  fetchXWorkMindArticleCandidates,
+  parseXWorkMindArticleRankingEntries,
   runColdStartAuthorSelection,
   selectColdStartCandidates,
 } from "../author-cold-start.ts";
@@ -301,6 +303,7 @@ describe("author cold-start selection", () => {
         substackMinIntervalMs: 0,
         includeMedium: false,
         includeTraditionalSitemaps: false,
+        includeXWorkMind: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }
@@ -423,6 +426,40 @@ describe("author cold-start selection", () => {
     }, 1);
     assert.equal(unresolved.handle, null);
     assert.equal(unresolved.profile_url, null);
+  });
+
+
+  it("extracts auditable natural-person X long-form candidates from XWorkMind rankings", async () => {
+    const escapeFlight = (value) => value.replaceAll('"', '\\"');
+    const flight = [
+      '62:["$","li","1234567890123456789",{"data-card":"article"}]',
+      'a1:["$","$L3d",null,{"href":"/en/rankings/articles/overseas/1234567890123456789","prefetch":false,"title":"A Real Long-form Essay","className":"line-clamp"}]',
+      'a2:{"src":"https://pbs.twimg.com/profile_images/example_normal.jpg","name":"Jane Writer","size":"xs","hiRes":false}],["$","$L3d",null,{"href":"/en/u/janewriter","className":"x"}]',
+      'a3:["$","a",null,{"href":"https://x.com/janewriter/status/1234567890123456789","target":"_blank"}]',
+    ].map(escapeFlight).join("\n");
+    const entries = parseXWorkMindArticleRankingEntries(flight);
+    assert.equal(entries.length, 1);
+    assert.deepEqual(entries[0], {
+      postId: "1234567890123456789",
+      handle: "janewriter",
+      displayName: "Jane Writer",
+      title: "A Real Long-form Essay",
+      articleUrl: "https://x.com/janewriter/status/1234567890123456789",
+    });
+
+    const result = await fetchXWorkMindArticleCandidates({
+      sorts: ["bookmarks"],
+      maxEntriesPerSort: 10,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async () => new Response(flight, { status: 200 }),
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Jane Writer");
+    assert.equal(result.candidates[0]?.handle, "janewriter");
+    assert.equal(result.candidates[0]?.primary_category, "x_articles");
+    assert.equal(result.candidates[0]?.evidence[0]?.kind, "xworkmind_article");
   });
 
   it("does not count handle-only or organization X Article accounts as verified natural-person writers", () => {
@@ -579,6 +616,7 @@ describe("author cold-start selection", () => {
         substackMinIntervalMs: 0,
         includeMedium: false,
         includeTraditionalSitemaps: false,
+        includeXWorkMind: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }
@@ -606,6 +644,7 @@ describe("author cold-start selection", () => {
         substackMinIntervalMs: 0,
         includeMedium: false,
         includeTraditionalSitemaps: false,
+        includeXWorkMind: false,
         fetchImpl: mock.fetch,
         nowIso: "2026-12-10T00:00:00.000Z",
       }

@@ -102,7 +102,7 @@ interface CatalogCandidatesResponse {
 }
 
 export interface ColdStartEvidence {
-  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile" | "author_archive";
+  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile" | "author_archive" | "xworkmind_article";
   url: string;
   title?: string | null;
   source_name?: string | null;
@@ -250,8 +250,11 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "company",
     "corp",
     "corporation",
+    "cloud",
     "daily",
+    "games",
     "institute",
+    "letter",
     "lab",
     "labs",
     "media",
@@ -264,6 +267,7 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "stories",
     "studio",
     "team",
+    "tech",
     "ventures",
   ]);
   if (clean.split(/\s+/).some((token) => organizationTokens.has(token))) return true;
@@ -1007,6 +1011,132 @@ export async function fetchTraditionalMediaSitemapCandidates(options: {
   };
 }
 
+
+export const XWORKMIND_ARTICLE_RANKING_SORTS = ["bookmarks", "likes", "quotes", "reposts"] as const;
+
+function decodeXWorkMindFlightText(raw: string): string {
+  try {
+    return JSON.parse(`"${raw}"`) as string;
+  } catch {
+    return raw.replace(/\\u0026/g, "&").replace(/\\u0027/g, "'").replace(/\\"/g, '"').replace(/\\'/g, "'");
+  }
+}
+
+interface XWorkMindRankingEntry {
+  postId: string;
+  handle: string;
+  displayName: string;
+  title: string;
+  articleUrl: string;
+}
+
+export function parseXWorkMindArticleRankingEntries(html: string): XWorkMindRankingEntry[] {
+  const postIds = Array.from(
+    html.matchAll(/\[\\"\$\\",\\"li\\",\\"(\d{15,25})\\"/g),
+    (match) => match[1]
+  );
+  const xLinks = Array.from(
+    html.matchAll(/href\\":\\"https:\/\/x\.com\/([A-Za-z0-9_]+)\/status\/(\d{15,25})\\"/g),
+    (match) => ({ handle: match[1], postId: match[2] })
+  );
+  const titles = Array.from(
+    html.matchAll(/href\\":\\"\/en\/rankings\/articles\/overseas\/(\d{15,25})\\",\\"prefetch\\":false,\\"title\\":\\"(.*?)\\",\\"className\\":\\"line-clamp/g),
+    (match) => ({ postId: match[1], title: decodeXWorkMindFlightText(match[2]) })
+  );
+  const authors = Array.from(
+    html.matchAll(/\{\\"src\\":\\"https:\/\/pbs\.twimg\.com\/profile_images\/.*?\\"name\\":\\"(.*?)\\",\\"size\\":\\"xs\\".*?\}\],\[\\"\$\\",\\"\$L3d\\",null,\{\\"href\\":\\"\/en\/u\/([A-Za-z0-9_]+)\\"/gs),
+    (match) => ({ displayName: decodeXWorkMindFlightText(match[1]), handle: match[2] })
+  );
+  const count = Math.min(postIds.length, xLinks.length, titles.length, authors.length);
+  const entries: XWorkMindRankingEntry[] = [];
+  for (let index = 0; index < count; index += 1) {
+    if (postIds[index] !== xLinks[index].postId || postIds[index] !== titles[index].postId) continue;
+    if (xLinks[index].handle.toLowerCase() !== authors[index].handle.toLowerCase()) continue;
+    entries.push({
+      postId: postIds[index],
+      handle: xLinks[index].handle,
+      displayName: authors[index].displayName,
+      title: titles[index].title,
+      articleUrl: `https://x.com/${xLinks[index].handle}/status/${postIds[index]}`,
+    });
+  }
+  return entries;
+}
+
+export async function fetchXWorkMindArticleCandidates(options: {
+  sorts?: readonly string[];
+  maxEntriesPerSort?: number;
+  minIntervalMs?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}): Promise<{ candidates: ColdStartCandidate[]; rejected: ColdStartCandidateRejection[]; errors: string[] }> {
+  const fetchImpl = options.fetchImpl || fetch;
+  const requestCounts = options.requestCounts || {};
+  const observedAt = options.nowIso || new Date().toISOString();
+  const sorts = (options.sorts || XWORKMIND_ARTICLE_RANKING_SORTS).slice(0, 6);
+  const maxEntriesPerSort = Math.max(1, Math.min(100, options.maxEntriesPerSort ?? 100));
+  const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 150) };
+  const errors: string[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  const byHandle = new Map<string, ColdStartCandidate & { evidence: ColdStartEvidence[] }>();
+
+  for (const sort of sorts) {
+    const url = `https://xworkmind.com/en/rankings/articles?sort=${encodeURIComponent(sort)}&zone=overseas`;
+    requestCounts.xworkmind_ranking = (requestCounts.xworkmind_ranking || 0) + 1;
+    let page: { status: number; text: string };
+    try {
+      page = await fetchTextWithThrottle(url, fetchImpl, throttleState, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1");
+      if (page.status !== 200) throw new Error(`xworkmind_http_${page.status}`);
+    } catch (err) {
+      errors.push(`${sort}:${err instanceof Error ? err.message : "xworkmind_fetch_failed"}`);
+      continue;
+    }
+    const entries = parseXWorkMindArticleRankingEntries(page.text).slice(0, maxEntriesPerSort);
+    entries.forEach((entry, index) => {
+      const rank = index + 1;
+      const handleKey = entry.handle.toLowerCase();
+      const evidence: ColdStartEvidence = {
+        kind: "xworkmind_article",
+        url: entry.articleUrl,
+        canonical_url: entry.articleUrl,
+        title: entry.title,
+        source_name: "XWorkMind Overseas Articles",
+        original_rank: rank,
+        topic: sort,
+        observed_at: observedAt,
+        content_kind: "x_article",
+      };
+      const existing = byHandle.get(handleKey);
+      if (existing) {
+        if (existing.evidence.length < 5 && !existing.evidence.some((item) => item.canonical_url === evidence.canonical_url)) {
+          existing.evidence.push(evidence);
+        }
+        existing.input_priority = Math.min(existing.input_priority, 25_000 + rank);
+        existing.original_rank = Math.min(existing.original_rank || rank, rank);
+        return;
+      }
+      byHandle.set(handleKey, {
+        seed_key: `xworkmind:${handleKey}`,
+        author_name: entry.displayName,
+        primary_domain: "x.com",
+        primary_category: "x_articles",
+        discovery_channel: "xworkmind_article_rankings",
+        article_url: entry.articleUrl,
+        profile_url: `https://x.com/${encodeURIComponent(entry.handle)}`,
+        feed_url: null,
+        handle: entry.handle,
+        original_rank: rank,
+        topic: sort,
+        observed_at: observedAt,
+        evidence: [evidence],
+        input_priority: 25_000 + rank,
+      });
+    });
+  }
+  return { candidates: Array.from(byHandle.values()), rejected, errors };
+}
+
 export const MEDIUM_COLD_START_TAGS = [
   "technology",
   "culture",
@@ -1206,6 +1336,8 @@ export async function runColdStartAuthorSelection(
     includeTraditionalSitemaps?: boolean;
     traditionalMaxProfilesPerSource?: number;
     traditionalMinIntervalMs?: number;
+    includeXWorkMind?: boolean;
+    xworkmindMaxEntriesPerSort?: number;
     mediumMaxTags?: number;
     mediumMinIntervalMs?: number;
     quotas?: Partial<Record<ColdStartCategory, number>>;
@@ -1251,6 +1383,21 @@ export async function runColdStartAuthorSelection(
     inputErrors.push(...traditional.errors.map((error) => `traditional:${error}`));
   } else {
     inputCounts.traditional_media_sitemaps = 0;
+  }
+
+  if (options.includeXWorkMind !== false) {
+    const xworkmind = await fetchXWorkMindArticleCandidates({
+      maxEntriesPerSort: options.xworkmindMaxEntriesPerSort,
+      fetchImpl: options.fetchImpl,
+      requestCounts,
+      nowIso,
+    });
+    inputCounts.xworkmind = xworkmind.candidates.length;
+    rawCandidates.push(...xworkmind.candidates);
+    rejectedInputs.push(...xworkmind.rejected);
+    inputErrors.push(...xworkmind.errors.map((error) => `xworkmind:${error}`));
+  } else {
+    inputCounts.xworkmind = 0;
   }
 
   if (options.includeSubstack !== false) {
@@ -1504,6 +1651,8 @@ export async function handleAuthorColdStartRun(
     includeMedium: body.include_medium !== false && url.searchParams.get("include_medium") !== "false",
     includeTraditionalSitemaps:
       body.include_traditional_sitemaps !== false && url.searchParams.get("include_traditional_sitemaps") !== "false",
+    includeXWorkMind: body.include_xworkmind !== false && url.searchParams.get("include_xworkmind") !== "false",
+    xworkmindMaxEntriesPerSort: numeric(body.xworkmind_max_entries_per_sort ?? url.searchParams.get("xworkmind_max_entries_per_sort")),
     traditionalMaxProfilesPerSource: numeric(
       body.traditional_max_profiles_per_source ?? url.searchParams.get("traditional_max_profiles_per_source")
     ),
