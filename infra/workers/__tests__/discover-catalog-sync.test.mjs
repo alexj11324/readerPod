@@ -94,14 +94,27 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(unsent, false);
     assert.equal(queue.messages.length, 0);
 
-    const sent = await enqueueDiscoverCatalogPgSync(
+    const withoutBucket = await enqueueDiscoverCatalogPgSync(
       { IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" }
+    );
+    assert.equal(withoutBucket, false);
+    assert.equal(queue.messages.length, 0);
+
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const sent = await enqueueDiscoverCatalogPgSync(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
       { sync_key: "full:2026-12-10", run_date: "2026-12-10" }
     );
     assert.equal(sent, true);
     assert.equal(queue.messages.length, 1);
     assert.equal(queue.messages[0].body.kind, "discover_catalog_pg_sync");
     assert.equal(queue.messages[0].body.sync_key, "full:2026-12-10");
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    assert.equal(bucket.store.has(outboxKey), true, "successful queue sends must retain the outbox until PostgreSQL acknowledges it");
+    const outbox = JSON.parse(bucket.store.get(outboxKey));
+    assert.equal(outbox.captured_items.length, 1);
   });
 
 

@@ -35,17 +35,13 @@ async function captureCatalogItemsForOutbox(
   canonicalUrls?: string[]
 ): Promise<DiscoverCatalogArticle[]> {
   if (!env.CONTENT_BUCKET) return [];
-  try {
-    const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
-    if (!object) return [];
-    const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
-    const items = Array.isArray(snapshot.items) ? snapshot.items : [];
-    if (!canonicalUrls || canonicalUrls.length === 0) return items;
-    const wanted = new Set(canonicalUrls);
-    return items.filter((item) => wanted.has(item.canonical_url));
-  } catch {
-    return [];
-  }
+  const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
+  if (!object) return [];
+  const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
+  const items = Array.isArray(snapshot.items) ? snapshot.items : [];
+  if (!canonicalUrls || canonicalUrls.length === 0) return items;
+  const wanted = new Set(canonicalUrls);
+  return items.filter((item) => wanted.has(item.canonical_url));
 }
 
 async function readCatalogSyncOutboxRecord(
@@ -81,24 +77,27 @@ export async function enqueueDiscoverCatalogPgSync(
   env: DiscoverCatalogPgSyncEnv,
   message: Omit<DiscoverCatalogPgSyncQueueMessage, "kind" | "queued_at">
 ): Promise<boolean> {
-  if (!env.IMPORT_QUEUE || !backendConfigured(env)) return false;
+  if (!env.IMPORT_QUEUE || !env.CONTENT_BUCKET || !backendConfigured(env)) return false;
   const payload = {
     kind: "discover_catalog_pg_sync",
     queued_at: new Date().toISOString(),
     ...message,
   } satisfies DiscoverCatalogPgSyncQueueMessage;
   const outboxKey = catalogSyncOutboxKey(payload.sync_key);
-  // R2 is the durable outbox for the authoritative PostgreSQL projection. Queue sends are fast but
-  // not transactional; capture the current item projection so replay can still preserve articles
-  // that later rotate out of the bounded serving snapshot.
-  const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
-    ...payload,
-    captured_items: await captureCatalogItemsForOutbox(env, payload.canonical_urls),
-  };
-  await env.CONTENT_BUCKET?.put(outboxKey, JSON.stringify(outboxRecord)).catch(() => undefined);
+  // R2 is the durable outbox for the authoritative PostgreSQL projection. Never send the queue
+  // message unless the point-in-time item projection is durably written first: a worker crash or a
+  // rotated serving snapshot must not leave PostgreSQL without a recoverable copy.
+  try {
+    const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
+      ...payload,
+      captured_items: await captureCatalogItemsForOutbox(env, payload.canonical_urls),
+    };
+    await env.CONTENT_BUCKET.put(outboxKey, JSON.stringify(outboxRecord));
+  } catch {
+    return false;
+  }
   try {
     await env.IMPORT_QUEUE.send(payload);
-    await env.CONTENT_BUCKET?.delete(outboxKey).catch(() => undefined);
     return true;
   } catch {
     return false;
