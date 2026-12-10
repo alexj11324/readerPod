@@ -433,6 +433,38 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       visibleChatAnswerFromPartial({ answerMarkdown: "Clean prefix [[p1]] trailing" }),
       "Clean prefix "
     );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Internal blk_v1_0001_abc must stay hidden." }),
+      "Internal  must stay hidden."
+    );
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Partial locator blk_v1_" }),
+      "Partial locator "
+    );
+
+    const hostilePartial = `[${"1".repeat(3900)}`;
+    assert.equal(visibleChatAnswerFromPartial({ answerMarkdown: hostilePartial }), "");
+  });
+
+  it("Folio Q&A schema allows numeric indexing inside Markdown code spans", () => {
+    const inlineCode = FolioChatResponseSchema.safeParse({
+      answerMarkdown: "Use `items[0]` to read the first element.",
+      citedBlockIds: ["b1"],
+      suggestedFollowUps: ["How does indexing work?", "What happens when the array is empty?"],
+    });
+    assert.equal(inlineCode.success, true);
+
+    const fencedCode = FolioChatResponseSchema.safeParse({
+      answerMarkdown: "Example:\n```swift\nlet first = items[0]\n```\nUse it carefully.",
+      citedBlockIds: ["b1"],
+      suggestedFollowUps: ["How does indexing work?", "What happens when the array is empty?"],
+    });
+    assert.equal(fencedCode.success, true);
+
+    assert.equal(
+      visibleChatAnswerFromPartial({ answerMarkdown: "Use `items[0]` to read the first element." }),
+      "Use `items[0]` to read the first element."
+    );
   });
 
   it("handleLiveCoReaderAsk (Q&A nonstream mode) returns normalized structured follow-ups without marker parsing", async () => {
