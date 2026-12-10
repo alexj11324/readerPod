@@ -970,6 +970,29 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
   });
 
 
+
+  it("uses the durable daily run marker for legacy snapshots whose catalog timestamp was metadata-patch time", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/daily-run/v1/2026-12-10.json", JSON.stringify({
+      run_date: "2026-12-10",
+      completed_at: "2026-12-10T05:00:00.000Z",
+    }));
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T06:30:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "queued");
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.run.generated_at, "2026-12-10T05:00:00.000Z");
+  });
+
   it("heals a legacy successful catalog sync whose daily run audit was never replicated", async () => {
     const bucket = makeMemoryR2Bucket();
     const queue = makeQueue();
