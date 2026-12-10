@@ -6736,7 +6736,12 @@ async function enrichXAuthor(
       feedUrl,
       profileUrl: handle ? `https://x.com/${handle}` : null,
       rsshubRoute,
-      sourceFeeds: layer1SourceFeeds,
+      sourceFeeds: mergeAuthorSourceFeedReferences(
+        handle && articles.some((article) => article.content_kind === "x_article")
+          ? [{ layer: "native_rss", sourceUrl: `https://x.com/${handle}`, feedUrl: null, rsshubRoute: null }]
+          : [],
+        layer1SourceFeeds
+      ),
       bio,
       sameAs: Array.from(sameAs).slice(0, 15),
       articles,

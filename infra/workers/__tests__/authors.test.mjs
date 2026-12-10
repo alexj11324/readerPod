@@ -1221,6 +1221,20 @@ ${framedRows}
   it("handleAuthorResolve resolves X author articles WITHOUT EXA_API_KEY via public articles tab", async () => {
     const originalFetch = globalThis.fetch;
     const fetchedUrls = [];
+    const store = new Map();
+    const bucket = {
+      async get(key) {
+        const value = store.get(key);
+        if (value === undefined) return null;
+        return {
+          async json() { return JSON.parse(value); },
+          async text() { return value; },
+          async arrayBuffer() { return new TextEncoder().encode(value).buffer; },
+        };
+      },
+      async put(key, value) { store.set(key, String(value)); },
+      async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+    };
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -1274,7 +1288,7 @@ ${framedRows}
       const req = new Request(
         "https://api.readerpod.internal/v1/authors/resolve?domain=x.com&author=Ryan&handle=ryangrowthh&refresh=1"
       );
-      const resp = await handleAuthorResolve(req, undefined, {});
+      const resp = await handleAuthorResolve(req, undefined, { CONTENT_BUCKET: bucket });
       assert.equal(resp.status, 200);
       const data = await resp.json();
       assert.equal(data.display_name, "Ryan");
@@ -1286,6 +1300,19 @@ ${framedRows}
       assert.equal(data.articles[0].x_discovery_endpoint, "https://api.fxtwitter.com/2/profile/ryangrowthh/articles");
       assert.equal(data.articles[0].evidence_url, "https://api.fxtwitter.com/2/profile/ryangrowthh/articles");
       assert.equal(data.articles[0].cover_image_url, "https://pbs.twimg.com/media/HYfjaqAbIAA075_.jpg");
+      const persisted = [...store.values()]
+        .map((value) => {
+          try { return JSON.parse(value); } catch { return null; }
+        })
+        .find((record) => record?.display_name === "Ryan" && Array.isArray(record?.articles));
+      assert.ok(persisted, "the verified X author should persist to the registry");
+      assert.ok(
+        persisted.source_feeds.some((source) =>
+          source.sourceUrl === "https://x.com/ryangrowthh" && source.feedUrl === null && source.rsshubRoute === null
+        ),
+        "verified X Articles should leave archive-only source memory without making the social timeline subscribable"
+      );
+      assert.ok(!persisted.source_feeds.some((source) => /twitter\/user/.test(source.rsshubRoute || source.feedUrl || "")));
     } finally {
       globalThis.fetch = originalFetch;
     }
