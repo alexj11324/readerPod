@@ -57,6 +57,7 @@ import {
 import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+  authorRegistryByIdKey,
   canonicalizeIdentityUrl,
   DEFAULT_AUTHOR_PAGE_SIZE,
   MAX_AUTHOR_PAGE_SIZE,
@@ -5866,7 +5867,10 @@ async function finalizeAndPersistAuthorRecord(
     params.isPersonalSite,
     params.requestedHandle
   );
-  if (compositeId !== canonicalAuthorId) {
+  if (params.existingAuthorId && params.existingAuthorId !== canonicalAuthorId) {
+    aliasIds.push(params.existingAuthorId);
+  }
+  if (compositeId !== canonicalAuthorId && !aliasIds.includes(compositeId)) {
     aliasIds.push(compositeId);
   }
   if (params.requestedDomain && params.requestedDomain !== params.domain) {
@@ -5881,14 +5885,51 @@ async function finalizeAndPersistAuthorRecord(
     }
   }
 
-  // Merge with any previously persisted R2 record so historical paginated works and fetched_page_urls are never lost
+  // Merge with every previously persisted representation of this identity before overwriting
+  // seed/composite ids with alias pointers. The canonical destination record alone is not enough:
+  // a cold-start seed record may hold older archive works that are absent from the destination
+  // and from the current single-input refresh.
   let existingRecord: AuthorRegistryRecord | null = null;
+  const historicalRecords: AuthorRegistryRecord[] = [];
+  const seenHistoricalRecordKeys = new Set<string>();
+  const addHistoricalRecord = (record: AuthorRegistryRecord | null | undefined) => {
+    if (!record) return;
+    const key = `${record.author_id}:${record.domain}:${record.normalized_name || record.display_name}`;
+    if (seenHistoricalRecordKeys.has(key)) return;
+    seenHistoricalRecordKeys.add(key);
+    historicalRecords.push(record);
+  };
   if (params.persistToRegistry && env?.CONTENT_BUCKET) {
     const prevLookup = await lookupAuthorRegistry(env, { authorId: canonicalAuthorId });
     if (prevLookup.hit && prevLookup.record) {
       existingRecord = prevLookup.record;
+      addHistoricalRecord(existingRecord);
+    }
+    for (const aliasId of aliasIds) {
+      try {
+        const object = await env.CONTENT_BUCKET.get(authorRegistryByIdKey(aliasId));
+        if (!object) continue;
+        const parsed = (await object.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
+        if (!parsed || typeof parsed.alias_of === "string") continue;
+        if (typeof parsed.author_id !== "string" || typeof parsed.domain !== "string") continue;
+        if (parsed.author_id.toLowerCase() === canonicalAuthorId.toLowerCase()) continue;
+        addHistoricalRecord(parsed as AuthorRegistryRecord);
+      } catch {
+        // A missing/corrupt pre-alias record must not block the verified refresh.
+      }
     }
   }
+  const existingArticleInputs = historicalRecords
+    .flatMap((record) => Array.isArray(record.articles) ? record.articles : [])
+    .slice(0, MAX_PERSISTED_AUTHOR_ARTICLES * 2);
+  const existingSourceFeedInputs = historicalRecords
+    .flatMap((record) => Array.isArray(record.source_feeds) ? record.source_feeds : []);
+  const existingSameAsInputs = historicalRecords
+    .flatMap((record) => Array.isArray(record.same_as) ? record.same_as : []);
+  const existingFetchedPageUrlInputs = historicalRecords
+    .flatMap((record) => Array.isArray(record.fetched_page_urls) ? record.fetched_page_urls : []);
+  const existingNextArchiveUrlInputs = historicalRecords
+    .flatMap((record) => Array.isArray(record.next_archive_urls) ? record.next_archive_urls : []);
 
   const cleanOptions = {
     authorName: params.displayName || params.requestedAuthor || null,
@@ -5902,8 +5943,8 @@ async function finalizeAndPersistAuthorRecord(
   const cleanIncomingArticles = verifiedIncomingArticles
     .filter((article) => !isUnverifiedXWork(article) && isCleanAuthorWorkItem(article, cleanOptions))
     .map(normalizeRegistryArticle);
-  const verifiedExistingArticles = existingRecord?.articles?.length
-    ? await verifyMixedXWorkItems(existingRecord.articles, verificationXHandle)
+  const verifiedExistingArticles = existingArticleInputs.length
+    ? await verifyMixedXWorkItems(existingArticleInputs, verificationXHandle)
     : [];
   const genericallyCleanExistingArticles = verifiedExistingArticles
     .filter((article) => !isUnverifiedXWork(article) && isCleanAuthorWorkItem(article, cleanOptions))
@@ -5967,15 +6008,15 @@ async function finalizeAndPersistAuthorRecord(
   })();
 
   const mergedLedgers = mergePaginationLedgers({
-    existingFetched: existingRecord?.fetched_page_urls,
+    existingFetched: existingFetchedPageUrlInputs,
     incomingFetched: params.fetchedPageUrls,
-    existingNext: existingRecord?.next_archive_urls,
+    existingNext: existingNextArchiveUrlInputs,
     incomingNext: params.nextArchiveUrls,
   });
 
   const mergedSameAs = mergeSameAsWithIdentityRevalidation(
     params.sameAs,
-    existingRecord?.same_as || [],
+    existingSameAsInputs,
     25
   );
   const existingAvatarSource = (existingRecord?.avatar_source || existingRecord?.source || "")
@@ -6002,8 +6043,8 @@ async function finalizeAndPersistAuthorRecord(
   const resolvedFeedUrl = subscriptionRefs.feedUrl;
   const resolvedProfileUrl = params.profileUrl ?? existingRecord?.profile_url ?? null;
   const resolvedRsshubRoute = subscriptionRefs.rsshubRoute;
-  const verifiedExistingSourceFeeds = (existingRecord?.source_feeds || []).filter((sourceFeed) =>
-    authorSourceFeedHasVerifiedWork(sourceFeed, existingRecord?.articles || [])
+  const verifiedExistingSourceFeeds = existingSourceFeedInputs.filter((sourceFeed) =>
+    authorSourceFeedHasVerifiedWork(sourceFeed, existingArticleInputs)
   );
   const mergedSourceFeeds = mergeAuthorSourceFeedReferences(
     params.sourceFeeds || [],

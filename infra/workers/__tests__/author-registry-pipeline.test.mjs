@@ -30,6 +30,7 @@ import {
   authorRegistryPersonalSiteKey,
   canonicalizeArticleUrlForDedup,
   canonicalizeIdentityUrl,
+  computeCompositeAuthorId,
   computeDeterministicAuthorId,
   deduplicateAndMergeArticles,
   detectImageMagicBytes,
@@ -3807,7 +3808,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const bucket = createMemoryR2();
     const nowIso = "2026-12-10T00:00:00.000Z";
     const existingAuthorId = "88888888-8888-5888-8888-888888888888";
-    const seedAuthorId = "99999999-9999-5999-8999-999999999999";
+    const seedAuthorId = await computeCompositeAuthorId("publisher.example", "Same Writer", false);
     const inputUrl = "https://publisher.example/articles/same-writer-verified";
     await saveAuthorRegistryRecord(
       { CONTENT_BUCKET: bucket },
@@ -3831,6 +3832,45 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         same_as: ["https://writer.example"],
         articles: [],
         article_count: 0,
+        source: "test",
+        enrichment_layer: "none",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: seedAuthorId,
+        domain: "publisher.example",
+        display_name: "Same Writer",
+        normalized_name: "same writer",
+        is_personal_site: false,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        avatar_license: null,
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://publisher.example/@same-writer",
+        rsshub_route: null,
+        source_feeds: [],
+        bio: null,
+        same_as: [],
+        articles: [{
+          title: "Seed archive history",
+          url: "https://publisher.example/articles/seed-archive-history",
+          published_at: "2025-01-01T00:00:00.000Z",
+          source_domain: "publisher.example",
+          source_name: "Publisher Example",
+          content_kind: "article",
+        }],
+        article_count: 1,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
         source: "test",
         enrichment_layer: "none",
         enrichment_status: "partial",
@@ -3889,6 +3929,10 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.ok(
         merged.record.articles.some((article) => article.url === inputUrl),
         "the cold-start work must merge into the existing strong-identity author instead of a separate seed-id record"
+      );
+      assert.ok(
+        merged.record.articles.some((article) => article.url === "https://publisher.example/articles/seed-archive-history"),
+        "overwriting the seed id with an alias must not drop archive history that only existed on the seed record"
       );
     } finally {
       globalThis.fetch = originalFetch;
