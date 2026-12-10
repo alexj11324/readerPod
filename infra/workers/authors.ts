@@ -4552,6 +4552,7 @@ export async function discoverOfficialArchiveFeedArticles(
   rsshubRoutes: string[];
   archiveUrls: string[];
   layers: Array<"rsshub" | "native_rss">;
+  sourceFeeds: AuthorSourceFeedReference[];
 }> {
   const maxArchives = input.maxArchives ?? 2;
   const maxArticlesPerArchive = input.maxArticlesPerArchive ?? 20;
@@ -4560,6 +4561,7 @@ export async function discoverOfficialArchiveFeedArticles(
   const rsshubRoutes: string[] = [];
   const archiveUrls: string[] = [];
   const layers: Array<"rsshub" | "native_rss"> = [];
+  const sourceFeeds: AuthorSourceFeedReference[] = [];
   const seenArchiveKeys = new Set<string>();
   const seenHosts = new Set<string>();
   let probes = 0;
@@ -4635,6 +4637,8 @@ export async function discoverOfficialArchiveFeedArticles(
                 source_name: article.source_name ?? host,
                 cover_image_url: article.cover_image_url ?? null,
                 author_name: input.authorName,
+                evidence_url: archiveFinalUrl,
+                evidence_source_url: archiveFinalUrl,
                 ...(article.content_kind === "podcast" || article.content_kind === "video"
                   ? { content_kind: article.content_kind }
                   : {}),
@@ -4651,6 +4655,28 @@ export async function discoverOfficialArchiveFeedArticles(
       layers.push(archiveLayer);
       if (layer1Succeeded && layer1.feedUrl) feedUrls.push(layer1.feedUrl);
       if (layer1Succeeded && layer1.rsshubRoute) rsshubRoutes.push(layer1.rsshubRoute);
+      const archiveSourceFeeds = layer1Succeeded ? [...(layer1.sourceFeeds || [])] : [];
+      if (archiveSourceFeeds.length === 0) {
+        archiveSourceFeeds.push({
+          layer: archiveLayer,
+          sourceUrl: archiveFinalUrl,
+          feedUrl: layer1.feedUrl || layer1.discoveryFeedUrl || null,
+          rsshubRoute: layer1.rsshubRoute || layer1.discoveryRsshubRoute || null,
+          rsshubRouteSourceUrl: layer1.rsshubRouteSourceUrl || layer1.discoveryRsshubRouteSourceUrl || archiveFinalUrl,
+        });
+      }
+      for (const sourceFeed of archiveSourceFeeds) {
+        sourceFeeds.push({
+          layer: sourceFeed.layer,
+          // The archive/profile page is the durable provenance even when the transport feed is
+          // a local RSSHub/container URL. Without this, sequential enrichment cannot re-harvest
+          // the verified cross-platform source after the current run ends.
+          sourceUrl: sourceFeed.sourceUrl || archiveFinalUrl,
+          feedUrl: sourceFeed.feedUrl || null,
+          rsshubRoute: sourceFeed.rsshubRoute || null,
+          rsshubRouteSourceUrl: sourceFeed.rsshubRouteSourceUrl || archiveFinalUrl,
+        });
+      }
       articles.push(...archiveArticles.slice(0, maxArticlesPerArchive));
     } catch {
       // Official-feed discovery is a supplemental recall path. A failing adapter on one
@@ -4658,7 +4684,7 @@ export async function discoverOfficialArchiveFeedArticles(
     }
   }
 
-  return { articles, feedUrls, rsshubRoutes, archiveUrls, layers };
+  return { articles, feedUrls, rsshubRoutes, archiveUrls, layers, sourceFeeds };
 }
 
 function determineEnrichmentLayer(
@@ -4940,13 +4966,31 @@ export function mergeSameAsWithIdentityRevalidation(
   return merged.slice(0, maxCount);
 }
 
+function authorSourceFeedHasVerifiedWork(
+  sourceFeed: AuthorSourceFeedReference,
+  articles: ReadonlyArray<Pick<RegistryAuthorArticle, "evidence_url" | "evidence_source_url">>
+): boolean {
+  const sourceKeys = new Set(
+    [sourceFeed.sourceUrl, sourceFeed.rsshubRouteSourceUrl, sourceFeed.feedUrl]
+      .map((url) => canonicalIdentityComparisonKey(url))
+      .filter(Boolean)
+  );
+  if (sourceKeys.size === 0) return false;
+  return articles.some((article) =>
+    [article.evidence_source_url, article.evidence_url].some((url) => {
+      const key = canonicalIdentityComparisonKey(url);
+      return Boolean(key && sourceKeys.has(key));
+    })
+  );
+}
+
 export function mergeAuthorSourceFeedReferences(
   currentFeeds: ReadonlyArray<AuthorSourceFeedReference> = [],
   existingFeeds: ReadonlyArray<AuthorSourceFeedReference> = [],
   maxCount = 12
 ): AuthorSourceFeedReference[] {
   const normalized = (sourceFeed: AuthorSourceFeedReference): AuthorSourceFeedReference | null => {
-    if (!sourceFeed || (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) return null;
+    if (!sourceFeed || (!sourceFeed.sourceUrl && !sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) return null;
     return {
       layer: sourceFeed.layer,
       sourceUrl: sourceFeed.sourceUrl || null,
@@ -5220,10 +5264,13 @@ async function finalizeAndPersistAuthorRecord(
   const resolvedFeedUrl = subscriptionRefs.feedUrl;
   const resolvedProfileUrl = params.profileUrl ?? existingRecord?.profile_url ?? null;
   const resolvedRsshubRoute = subscriptionRefs.rsshubRoute;
-  const mergedSourceFeeds =
-    (params.sourceFeeds || []).length > 0
-      ? mergeAuthorSourceFeedReferences(params.sourceFeeds || [], [])
-      : mergeAuthorSourceFeedReferences(params.sourceFeeds || [], existingRecord?.source_feeds || []);
+  const verifiedExistingSourceFeeds = (existingRecord?.source_feeds || []).filter((sourceFeed) =>
+    authorSourceFeedHasVerifiedWork(sourceFeed, existingRecord?.articles || [])
+  );
+  const mergedSourceFeeds = mergeAuthorSourceFeedReferences(
+    params.sourceFeeds || [],
+    verifiedExistingSourceFeeds
+  );
   const resolvedBio = params.bio ?? existingRecord?.bio ?? null;
 
   // Mirror portrait to R2 (`authors/avatars/<sha256>.<ext>`) with magic-byte, Content-Type & <=2MB validation
@@ -5898,6 +5945,7 @@ async function enrichMultiAuthorWriter(
     existingAuthorId?: string | null;
     existingProfileUrl?: string | null;
     existingSameAs?: ReadonlyArray<string> | null;
+    existingSourceFeeds?: ReadonlyArray<AuthorSourceFeedReference> | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -6072,6 +6120,7 @@ async function enrichMultiAuthorWriter(
   });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
+  const archiveSourceFeeds: AuthorSourceFeedReference[] = [];
   let googleNewsCandidates: ResolvedAuthorArticle[] = [];
 
   const normalizeComparableUrl = (u?: string | null): string =>
@@ -6474,7 +6523,10 @@ async function enrichMultiAuthorWriter(
   // Independently discovered author archives must be harvested even when neither Firecrawl
   // nor RSSHub is available. The archive adapter first tries author-scoped feeds/RSSHub and
   // then falls back to exact per-card author evidence in the archive HTML itself.
-  const independentArchiveUrls = Array.from(sameAs).filter((identityUrl) =>
+  const rememberedArchiveUrls = (params.existingSourceFeeds || [])
+    .flatMap((sourceFeed) => [sourceFeed.sourceUrl, sourceFeed.rsshubRouteSourceUrl])
+    .filter((url): url is string => typeof url === "string" && Boolean(url.trim()));
+  const independentArchiveUrls = Array.from(new Set([...Array.from(sameAs), ...rememberedArchiveUrls])).filter((identityUrl) =>
     isHighPrecisionEditorialArchiveUrl(identityUrl, rawAuthor)
   );
   if (independentArchiveUrls.length > 0) {
@@ -6497,6 +6549,7 @@ async function enrichMultiAuthorWriter(
     if (effectiveLayer1Kind === "none" && independentArchiveFeeds.layers.length > 0) {
       effectiveLayer1Kind = independentArchiveFeeds.layers[0];
     }
+    archiveSourceFeeds.push(...independentArchiveFeeds.sourceFeeds);
     for (const a of independentArchiveFeeds.articles) {
       appendArticle({
         title: a.title,
@@ -6879,6 +6932,7 @@ async function enrichMultiAuthorWriter(
         if (effectiveLayer1Kind === "none" && officialArchiveFeeds.layers.length > 0) {
           effectiveLayer1Kind = officialArchiveFeeds.layers[0];
         }
+        archiveSourceFeeds.push(...officialArchiveFeeds.sourceFeeds);
         for (const a of officialArchiveFeeds.articles) {
           appendArticle({
             title: a.title,
@@ -6955,7 +7009,7 @@ async function enrichMultiAuthorWriter(
       profileUrl: publisherAuthorProfileUrl,
       rsshubRoute,
       rsshubRouteSourceUrl,
-      sourceFeeds: layer1.sourceFeeds || [],
+      sourceFeeds: mergeAuthorSourceFeedReferences(archiveSourceFeeds, layer1.sourceFeeds || []),
       bio,
       sameAs: Array.from(observedSameAs).slice(0, 20),
       articles: finalArticles,
@@ -7425,12 +7479,25 @@ export async function enrichAuthorAndPersist(
   }
 
   if (isMultiTenantUgcHost(domain)) {
+    const existingUgcRegistryRecord = env?.CONTENT_BUCKET
+      ? (
+          await lookupAuthorRegistry(env, {
+            authorId: params.existingAuthorId,
+            domain,
+            authorName: rawAuthor || null,
+            handle: rawHandle,
+          })
+        ).record
+      : null;
     return enrichMultiAuthorWriter(
       {
         domain,
         rawAuthor,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
+        existingProfileUrl: existingUgcRegistryRecord?.profile_url || null,
+        existingSameAs: existingUgcRegistryRecord?.same_as || [],
+        existingSourceFeeds: existingUgcRegistryRecord?.source_feeds || [],
       },
       env,
       ctx,
@@ -7469,6 +7536,7 @@ export async function enrichAuthorAndPersist(
         existingAuthorId: params.existingAuthorId,
         existingProfileUrl,
         existingSameAs,
+        existingSourceFeeds: existingRegistryRecord?.source_feeds || [],
       },
       env,
       ctx,
@@ -7542,6 +7610,7 @@ export async function enrichAuthorAndPersist(
         existingAuthorId: params.existingAuthorId,
         existingProfileUrl,
         existingSameAs,
+        existingSourceFeeds: existingRegistryRecord?.source_feeds || [],
       },
       env,
       ctx,

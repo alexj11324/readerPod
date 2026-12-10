@@ -19,6 +19,7 @@ import {
 import { discoverAuthorViaLayer1, fetchAndParseFeed, mergeLayer1AuthorDiscoveryResults, parseFeedDocument } from "../author-rsshub.ts";
 import {
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+  computeCompositeAuthorId,
   computeDeterministicAuthorId,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
@@ -125,6 +126,165 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     assert.equal(merged.length, 2);
     assert.equal(merged[0].feedUrl, "https://newsletter.example.com/feed.xml");
     assert.equal(merged[1].feedUrl, "https://newsletter.example.com/feed-comments.xml");
+  });
+
+  it("accumulates verified publisher source feeds across sequential single-publisher refreshes", async () => {
+    const originalFetch = globalThis.fetch;
+    const store = new Map();
+    const bucket = {
+      async get(key) {
+        if (key === "discover/catalog_v1.json") {
+          return {
+            async json() {
+              return {
+                items: [
+                  {
+                    canonical_url: "https://www.theatlantic.com/business/archive/2014/12/atlantic-input/383660/",
+                    title: "Atlantic Input Essay",
+                    author_name: "Jane Doe",
+                    source_domain: "theatlantic.com",
+                  },
+                  {
+                    canonical_url: "https://www.theatlantic.com/business/archive/2014/12/other/383661/",
+                    title: "Other Writer Essay",
+                    author_name: "Other Writer",
+                    source_domain: "theatlantic.com",
+                  },
+                ],
+              };
+            },
+          };
+        }
+        const value = store.get(key);
+        if (value === undefined) return null;
+        return {
+          async json() { return JSON.parse(value); },
+          async text() { return value; },
+          async arrayBuffer() { return new TextEncoder().encode(value).buffer; },
+        };
+      },
+      async put(key, value) { store.set(key, String(value)); },
+      async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+    };
+
+    const authorId = await computeCompositeAuthorId("theatlantic.com", "Jane Doe", false);
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "theatlantic.com",
+        display_name: "Jane Doe",
+        normalized_name: "jane doe",
+        is_personal_site: false,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        avatar_license: null,
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: null,
+        rsshub_route: null,
+        source_feeds: [
+          {
+            layer: "native_rss",
+            sourceUrl: "https://www.nytimes.com/by/jane-doe",
+            feedUrl: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/by/jane-doe/rss.xml",
+            rsshubRoute: null,
+            rsshubRouteSourceUrl: null,
+          },
+        ],
+        bio: null,
+        same_as: [],
+        articles: [
+          {
+            title: "NYT Verified Essay",
+            url: "https://www.nytimes.com/2026/01/01/opinion/nyt-verified-essay.html",
+            published_at: "2026-01-01T00:00:00.000Z",
+            summary: null,
+            cover_image_url: null,
+            reading_time_minutes: null,
+            source_domain: "nytimes.com",
+            source_name: "NYT",
+            content_kind: "article",
+            audio_url: null,
+            evidence_url: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/by/jane-doe/rss.xml",
+            evidence_source_url: "https://www.nytimes.com/by/jane-doe",
+          },
+        ],
+        article_count: 1,
+        fetched_page_urls: [],
+        next_archive_urls: [],
+        enrichment_layer: "native_rss",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const atlanticInput = "https://www.theatlantic.com/business/archive/2014/12/atlantic-input/383660/";
+    const atlanticArchive = "https://www.theatlantic.com/author/jane-doe/";
+    const nytArchive = "https://www.nytimes.com/by/jane-doe";
+    const nytFeed = "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/by/jane-doe/rss.xml";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === atlanticInput) {
+          return new Response(
+            `<!doctype html><html><head><title>Atlantic Input Essay</title><meta name="author" content="Jane Doe"></head><body><a rel="author" href="${atlanticArchive}">Jane Doe</a></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === atlanticArchive) {
+          return new Response(
+            `<!doctype html><html><head><title>Jane Doe</title></head><body><article><a href="${atlanticInput}">Atlantic Input Essay</a><span>By Jane Doe</span></article></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === nytArchive) {
+          return new Response(
+            `<!doctype html><html><head><title>Jane Doe</title><link rel="alternate" type="application/rss+xml" href="${nytFeed}"></head><body>Jane Doe</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === nytFeed) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Jane Doe - NYT</title><item><title>NYT Verified Essay</title><link>https://www.nytimes.com/2026/01/01/opinion/nyt-verified-essay.html</link><dc:creator>Jane Doe</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const env = { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" };
+      const first = await handleAuthorResolve(
+        new Request(`https://api.readerpod.internal/v1/authors/resolve?domain=theatlantic.com&author=Jane%20Doe&url=${encodeURIComponent(atlanticInput)}&refresh=1`),
+        undefined,
+        env
+      );
+      assert.equal(first.status, 200);
+      const firstPayload = await first.json();
+      assert.ok(firstPayload.articles.some((article) => article.url === atlanticInput));
+
+      const second = await handleAuthorResolve(
+        new Request("https://api.readerpod.internal/v1/authors/resolve?domain=theatlantic.com&author=Jane%20Doe&refresh=1"),
+        undefined,
+        env
+      );
+      assert.equal(second.status, 200);
+      const secondPayload = await second.json();
+      const persisted = JSON.parse(store.get(`authors/by-id/${secondPayload.author_id}.json`));
+      const sourceKeys = (persisted.source_feeds || []).map((source) => source.sourceUrl);
+      assert.ok(sourceKeys.includes(nytArchive), "the NYT verified source must survive a later Atlantic-only refresh");
+      assert.ok(sourceKeys.includes(atlanticArchive), "the Atlantic source discovered in the first refresh must remain available");
+      assert.ok(secondPayload.articles.some((article) => article.url === atlanticInput));
+      assert.ok(secondPayload.articles.some((article) => article.url === "https://www.nytimes.com/2026/01/01/opinion/nyt-verified-essay.html"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("isArticleStrictlyForXAuthor rejects foreign X authors (Thariq, OpenAI Developers) for dominik kundel", () => {
