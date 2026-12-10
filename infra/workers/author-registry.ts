@@ -210,6 +210,9 @@ export interface AuthorEnrichQueueMessage {
   authorName: string;
   articleUrl?: string | null;
   handle?: string | null;
+  profileUrl?: string | null;
+  homepageUrl?: string | null;
+  feedUrl?: string | null;
   trigger:
     | "stale_revalidate"
     | "discover_refresh"
@@ -2267,6 +2270,9 @@ export async function enqueueAuthorEnrichJob(
     authorName: string;
     articleUrl?: string | null;
     handle?: string | null;
+    profileUrl?: string | null;
+    homepageUrl?: string | null;
+    feedUrl?: string | null;
     trigger: AuthorEnrichQueueMessage["trigger"];
     forceRefresh?: boolean;
     dedupTtlMs?: number;
@@ -2314,6 +2320,9 @@ export async function enqueueAuthorEnrichJob(
     authorName: cleanName,
     ...(job.articleUrl ? { articleUrl: job.articleUrl } : {}),
     ...(job.handle ? { handle: job.handle } : {}),
+    ...(job.profileUrl ? { profileUrl: job.profileUrl } : {}),
+    ...(job.homepageUrl ? { homepageUrl: job.homepageUrl } : {}),
+    ...(job.feedUrl ? { feedUrl: job.feedUrl } : {}),
     trigger: job.trigger,
     ...(job.forceRefresh ? { forceRefresh: true } : {}),
     idempotencyKey,

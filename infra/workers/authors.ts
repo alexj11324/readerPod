@@ -18,13 +18,16 @@ import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./aut
 import {
   buildAuthorSlug,
   discoverAuthorViaLayer1,
+  fetchAndParseFeed,
   feedUrlMatchesProfilePrefix,
   isAuthorScopedFeedUrl,
+  isFeedAuthoredByTarget,
   isXTimelineRssHubRoute,
   mergeLayer1AuthorDiscoveryResults,
   parseFeedDocument,
   type Layer1Article,
   type Layer1AuthorDiscoveryResult,
+  type ParsedFeedDocument,
   type RssHubEnv,
 } from "./author-rsshub";
 import {
@@ -6655,6 +6658,31 @@ async function isWikidataIdentityTrustedForAuthor(
   return disambiguation.decision === "same_person";
 }
 
+
+async function fetchVerifiedSeedNativeFeed(
+  seedFeedUrl: string | null | undefined,
+  authorName: string,
+  isPersonalSite: boolean,
+  alreadyDiscoveredFeedUrl?: string | null
+): Promise<ParsedFeedDocument | null> {
+  const clean = (seedFeedUrl || "").trim();
+  if (!clean) return null;
+  if (
+    alreadyDiscoveredFeedUrl &&
+    canonicalizeArticleUrlForDedup(alreadyDiscoveredFeedUrl) === canonicalizeArticleUrlForDedup(clean)
+  ) {
+    return null;
+  }
+  const parsed = await fetchAndParseFeed(clean, {
+    timeoutMs: EXTERNAL_CHECK_TIMEOUT_MS,
+    maxArticles: 30,
+    authorName,
+    isPersonalSite,
+  });
+  if (!parsed || !isFeedAuthoredByTarget(parsed, authorName)) return null;
+  return parsed;
+}
+
 async function enrichMultiAuthorWriter(
   params: {
     domain: string;
@@ -6665,6 +6693,9 @@ async function enrichMultiAuthorWriter(
     existingProfileUrl?: string | null;
     existingSameAs?: ReadonlyArray<string> | null;
     existingSourceFeeds?: ReadonlyArray<AuthorSourceFeedReference> | null;
+    seedProfileUrl?: string | null;
+    seedHomepageUrl?: string | null;
+    seedFeedUrl?: string | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -6802,6 +6833,8 @@ async function enrichMultiAuthorWriter(
       sameAs.add(existingSameAsUrl.trim());
     }
   }
+  addSameAsIdentity(params.seedProfileUrl);
+  addSameAsIdentity(params.seedHomepageUrl);
   let wikidataIdentityTrusted = initialWikidataIdentityTrusted;
   const addTrustedWikidataIdentities = () => {
     if (!wikidataIdentity || !wikidataIdentityTrusted) return;
@@ -7430,6 +7463,41 @@ async function enrichMultiAuthorWriter(
     });
   }
 
+  const seedNativeFeed = await fetchVerifiedSeedNativeFeed(
+    params.seedFeedUrl,
+    rawAuthor,
+    false,
+    layer1.feedUrl
+  );
+  if (seedNativeFeed) {
+    if (!feedUrl) feedUrl = seedNativeFeed.feedUrl;
+    if (!bio && seedNativeFeed.bio) bio = seedNativeFeed.bio;
+    if (!avatarUrl && seedNativeFeed.avatarUrl && !isBlockedAuthorAvatar(seedNativeFeed.avatarUrl)) {
+      avatarUrl = seedNativeFeed.avatarUrl;
+      source = "native_rss_feed";
+    }
+    fetchedPageUrls.push(seedNativeFeed.feedUrl);
+    archiveSourceFeeds.push({
+      layer: "native_rss",
+      sourceUrl: params.seedHomepageUrl || params.seedProfileUrl || null,
+      feedUrl: seedNativeFeed.feedUrl,
+      rsshubRoute: null,
+    });
+    for (const a of seedNativeFeed.articles) {
+      appendArticle({
+        title: a.title,
+        url: a.url,
+        published_at: a.published_at,
+        summary: a.summary,
+        source_domain: extractArticleOwnDomain(a.url, domain),
+        source_name: a.source_name || domain,
+        cover_image_url: a.cover_image_url,
+        content_kind: a.content_kind,
+        audio_url: a.audio_url ?? null,
+      });
+    }
+  }
+
   let nativeProfileAttributionIncomplete = false;
   // 4. Articles from profile page HTML (if Layer 1 didn't already populate a full first page)
   if (profilePage && countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
@@ -7810,6 +7878,9 @@ async function enrichPersonalSiteAuthor(
     articlePage: { html: string; finalUrl: string } | null;
     signals: ExtractedPageSignals;
     existingAuthorId?: string | null;
+    seedProfileUrl?: string | null;
+    seedHomepageUrl?: string | null;
+    seedFeedUrl?: string | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -7999,6 +8070,8 @@ async function enrichPersonalSiteAuthor(
     ...signals.relMeUrls,
     ...(verifiedMastodonUrl ? [verifiedMastodonUrl] : []),
     ...(wikipediaPageUrl ? [wikipediaPageUrl] : []),
+    ...(params.seedProfileUrl ? [params.seedProfileUrl] : []),
+    ...(params.seedHomepageUrl ? [params.seedHomepageUrl] : []),
   ]);
 
   let bio = signals.jsonLdAuthorBio || wikipediaBio || signals.metaDescription || null;
@@ -8059,6 +8132,42 @@ async function enrichPersonalSiteAuthor(
       content_kind: a.content_kind,
       audio_url: a.audio_url ?? null,
     });
+  }
+
+  const seedNativeFeed = await fetchVerifiedSeedNativeFeed(
+    params.seedFeedUrl,
+    displayName,
+    true,
+    layer1.feedUrl
+  );
+  const seedSourceFeeds: AuthorSourceFeedReference[] = [];
+  if (seedNativeFeed) {
+    if (!feedUrl) feedUrl = seedNativeFeed.feedUrl;
+    if (!bio && seedNativeFeed.bio) bio = seedNativeFeed.bio;
+    if (!avatarUrl && seedNativeFeed.avatarUrl) {
+      avatarUrl = seedNativeFeed.avatarUrl;
+      source = "native_rss_feed";
+    }
+    fetchedPageUrls.push(seedNativeFeed.feedUrl);
+    seedSourceFeeds.push({
+      layer: "native_rss",
+      sourceUrl: params.seedHomepageUrl || params.seedProfileUrl || null,
+      feedUrl: seedNativeFeed.feedUrl,
+      rsshubRoute: null,
+    });
+    for (const a of seedNativeFeed.articles) {
+      appendArticle({
+        title: a.title,
+        url: a.url,
+        published_at: a.published_at,
+        summary: a.summary,
+        source_domain: extractArticleOwnDomain(a.url, domain),
+        source_name: a.source_name || (displayName !== domain ? displayName : domain),
+        cover_image_url: a.cover_image_url,
+        content_kind: a.content_kind,
+        audio_url: a.audio_url ?? null,
+      });
+    }
   }
 
   // Supplement with HTML article index when Layer 1 feed didn't yield a full first page (20)
@@ -8222,6 +8331,9 @@ export async function enrichAuthorAndPersist(
     authorName?: string | null;
     handle?: string | null;
     articleUrl?: string | null;
+    profileUrl?: string | null;
+    homepageUrl?: string | null;
+    feedUrl?: string | null;
     existingAuthorId?: string | null;
   },
   env?: AuthorResolveEnv,
@@ -8270,6 +8382,9 @@ export async function enrichAuthorAndPersist(
         existingProfileUrl: existingUgcRegistryRecord?.profile_url || null,
         existingSameAs: existingUgcRegistryRecord?.same_as || [],
         existingSourceFeeds: existingUgcRegistryRecord?.source_feeds || [],
+        seedProfileUrl: params.profileUrl || null,
+        seedHomepageUrl: params.homepageUrl || null,
+        seedFeedUrl: params.feedUrl || null,
       },
       env,
       ctx,
@@ -8309,6 +8424,9 @@ export async function enrichAuthorAndPersist(
         existingProfileUrl,
         existingSameAs,
         existingSourceFeeds: existingRegistryRecord?.source_feeds || [],
+        seedProfileUrl: params.profileUrl || null,
+        seedHomepageUrl: params.homepageUrl || null,
+        seedFeedUrl: params.feedUrl || null,
       },
       env,
       ctx,
@@ -8383,6 +8501,9 @@ export async function enrichAuthorAndPersist(
         existingProfileUrl,
         existingSameAs,
         existingSourceFeeds: existingRegistryRecord?.source_feeds || [],
+        seedProfileUrl: params.profileUrl || null,
+        seedHomepageUrl: params.homepageUrl || null,
+        seedFeedUrl: params.feedUrl || null,
       },
       env,
       ctx,
@@ -8399,6 +8520,9 @@ export async function enrichAuthorAndPersist(
       articlePage,
       signals,
       existingAuthorId: params.existingAuthorId,
+      seedProfileUrl: params.profileUrl || null,
+      seedHomepageUrl: params.homepageUrl || null,
+      seedFeedUrl: params.feedUrl || null,
     },
     env,
     ctx,
@@ -9456,6 +9580,9 @@ export async function handleAuthorEnrichQueue(
         authorName: msg.authorName,
         handle: msg.handle ?? null,
         articleUrl: msg.articleUrl ?? null,
+        profileUrl: msg.profileUrl ?? null,
+        homepageUrl: msg.homepageUrl ?? null,
+        feedUrl: msg.feedUrl ?? null,
         existingAuthorId: msg.authorId ?? null,
       },
       resolveEnv,

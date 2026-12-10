@@ -207,6 +207,11 @@ describe("author cold-start selection", () => {
     assert.equal(queue.sent.length, 3);
     assert.ok(queue.sent.every((message) => message.trigger === "cold_start"));
     assert.ok(queue.sent.every((message) => message.kind === "author_enrich"));
+    const roxaneMessage = queue.sent.find((message) => message.authorName === "Roxane Gay");
+    assert.equal(roxaneMessage?.handle, "roxanegay");
+    assert.equal(roxaneMessage?.profileUrl, "https://substack.com/@roxanegay");
+    assert.equal(roxaneMessage?.homepageUrl, "https://roxanegay.substack.com");
+    assert.equal(roxaneMessage?.feedUrl, "https://roxanegay.substack.com/feed");
     assert.ok(manifest.input_errors.includes("catalog:missing_django_backend"));
     assert.ok(bucket.store.has(`${AUTHOR_COLD_START_MANIFEST_PREFIX}latest.json`));
     const persisted = JSON.parse(bucket.store.get(`${AUTHOR_COLD_START_MANIFEST_PREFIX}latest.json`).value);

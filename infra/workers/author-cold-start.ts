@@ -381,6 +381,7 @@ export async function fetchSubstackLeaderboardCandidates(options: {
           const candidate: ColdStartCandidate = {
             seed_key: seedKey,
             author_name: authorName,
+            handle,
             primary_domain: domain,
             primary_category: "substack",
             discovery_channel: `substack_leaderboard_${kind}`,
@@ -676,6 +677,9 @@ export async function runColdStartAuthorSelection(
       authorName: candidate.author_name,
       articleUrl: candidate.article_url || null,
       handle: candidate.handle || null,
+      profileUrl: candidate.profile_url || null,
+      homepageUrl: candidate.homepage_url || null,
+      feedUrl: candidate.feed_url || null,
       trigger: "cold_start",
       forceRefresh: false,
     });
