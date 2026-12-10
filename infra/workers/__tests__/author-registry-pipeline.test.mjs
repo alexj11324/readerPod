@@ -3193,6 +3193,26 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "same_as_overlap");
   });
 
+  it("does not treat accented Vietnamese middle names as optional surname particles", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Nguyen Văn An",
+        domain: "first-personal-site.example",
+        bio: null,
+        sameAs: ["https://shared-group-site.example/team"],
+      },
+      {
+        displayName: "Nguyen An",
+        domain: "second-personal-site.example",
+        bio: null,
+        sameAs: ["https://shared-group-site.example/team"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "different_person");
+    assert.equal(result.method, "name_mismatch");
+  });
+
   it("accepts an omitted middle initial when shared identity evidence exists", async () => {
     const result = await disambiguateAuthorIdentityWithJev(
       {

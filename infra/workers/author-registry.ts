@@ -961,10 +961,27 @@ function registryNamesConflict(a: string, b: string): boolean {
   const optionalSurnameParticles = new Set([
     "al", "bin", "da", "de", "del", "della", "den", "der", "des", "di", "du", "el", "ibn", "la", "le", "van", "von",
   ]);
-  const omittedInitialsOrParticlesOnly = (extraTokens: string[] | null) =>
+  const surfaceTokens = (value: string) =>
+    value
+      .normalize("NFC")
+      .trim()
+      .split(/\s+/)
+      .map((token) => token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""));
+  const hasLowercaseUnaccentedParticle = (rawName: string, particle: string) =>
+    surfaceTokens(rawName).some((token) => token === particle);
+  const omittedInitialsOrParticlesOnly = (extraTokens: string[] | null, rawName: string) =>
     extraTokens !== null &&
-    extraTokens.every((token) => token.length === 1 || optionalSurnameParticles.has(token));
-  if (omittedInitialsOrParticlesOnly(extraTokensA) || omittedInitialsOrParticlesOnly(extraTokensB)) return false;
+    extraTokens.every(
+      (token) =>
+        token.length === 1 ||
+        (optionalSurnameParticles.has(token) && hasLowercaseUnaccentedParticle(rawName, token))
+    );
+  if (
+    omittedInitialsOrParticlesOnly(extraTokensA, a) ||
+    omittedInitialsOrParticlesOnly(extraTokensB, b)
+  ) {
+    return false;
+  }
   return true;
 }
 
