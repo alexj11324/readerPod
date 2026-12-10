@@ -366,12 +366,17 @@ def compute_discover_rank_score(
     ref_dt = published_at or discovered_at
     age_hours = max(0.0, (now - ref_dt).total_seconds() / 3600.0)
     if timeliness_type == "breaking_news":
-        half_life_hours = 24.0
+        half_life_hours = 48.0
+        freshness_floor = 0.0
     elif timeliness_type == "evergreen_deep":
-        half_life_hours = 168.0
+        # Long-term essays must remain recallable across years; use a three-year half-life
+        # with a floor instead of the prior seven-day decay that effectively erased classics.
+        half_life_hours = 24.0 * 1095.0
+        freshness_floor = 0.65
     else:
-        half_life_hours = 72.0
-    freshness = math.exp(-math.log(2.0) * age_hours / half_life_hours)
+        half_life_hours = 24.0 * 21.0
+        freshness_floor = 0.0
+    freshness = max(freshness_floor, math.exp(-math.log(2.0) * age_hours / half_life_hours))
 
     # Unassessed items use neutral 0.55 prior rather than zero or fabricated 0.92
     quality_component = jev_composite_score if jev_composite_score is not None else min(0.65, max(0.35, source_prior * 0.65))
