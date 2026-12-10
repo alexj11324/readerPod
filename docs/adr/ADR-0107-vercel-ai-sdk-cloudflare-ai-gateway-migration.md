@@ -64,15 +64,30 @@ Therefore:
 - cross-provider dynamic-route fallback is not enabled by default because Gate D SKU pricing, quality, grounding behavior, and structured-output compatibility must be verified per provider first;
 - if Cloudflare later documents region-aware Vertex routing or ReaderPod verifies an equivalent dynamic-route configuration through a controlled spike, this ADR should be revisited.
 
-### 5. External Search Is Not Treated as a Google-only Capability
+### 5. Folio Q&A Uses Structured Output Plus UI Message Stream v1
 
-Google Web Search is not architecturally indispensable. Future Chat Ask grounding may use Exa, Firecrawl, or another verified provider behind explicit cost governance and quality evaluation. No unverified Exa/Firecrawl dependency is introduced in Phase 1.
+Phase 2 migrates Folio Q&A to the same AI SDK structured-output boundary as Summary:
+
+- server-side policy is passed through `instructions`; untrusted article context is carried in the current user message while real conversation turns are passed as native multi-turn `messages`; the fake single-user-prompt conversation-history serialization is removed for migrated Q&A;
+- the structured output schema contains clean `answerMarkdown`, `citedBlockIds`, and `suggestedFollowUps` fields;
+- the server validates final structured output with Zod, resolves citation aliases, drops hallucinated/unknown block IDs, and derives quoted snippets from canonical article blocks;
+- the model is explicitly forbidden from emitting `[[locator_id]]`, `[1]`, `<<<FOLLOW_UPS>>>`, or other control markers inside `answerMarkdown`.
+
+New iOS clients explicitly negotiate Vercel AI SDK UI Message Stream v1 with `X-ReaderPod-AI-Protocol: vercel-ui-v1`. The negotiated response is standard SSE with `x-vercel-ai-ui-message-stream: v1` and carries `start`, `text-start`, `text-delta`, `text-end`, custom `data-citations`, custom `data-follow-ups`, `finish` or `error`, and terminal `[DONE]` events. External retrieval sources, when a verified provider is later enabled, must use standard `source-url` parts rather than private markup.
+
+Old iOS clients that do not send the negotiation header continue to receive ReaderPod's legacy `delta` / `done` / `error` SSE shape. That compatibility adapter is generated from the same validated structured output; it is not a second generation path and does not parse upstream provider SSE or extract model markers with regexes.
+
+The native iOS decoder is pure Swift in `ReaderPodCore` (`VercelUIMessageStreamDecoder`) and consumes UI Message Stream v1 byte-incrementally through the existing `SSEEventParser`. No JavaScript or web dependency is added to the Apple client.
+
+### 6. External Search Is Not Treated as a Google-only Capability
+
+Google Web Search is not architecturally indispensable and is not preserved in migrated Q&A. Future Chat Ask grounding may use Exa, Firecrawl, or another verified provider behind explicit cost governance and quality evaluation. Until that provider decision is verified, migrated Q&A answers from article context plus carefully bounded general knowledge and emits no external `source-url` parts. No unverified Exa/Firecrawl dependency is introduced in Phase 1 or Phase 2.
 
 ## Consequences
 
 1. Phase 1 replaces the Summary generation path with AI SDK structured output while preserving the current outbound SSE shape for existing iOS clients.
 2. Summary no longer emits citations or follow-up questions as model-controlled inline markup. The structured summary output contains clean bullets only.
-3. Q&A, translation, and entity resolution remain on legacy paths until later phases of Issue `#107`; deleting their regex/state machines before migration would break existing behavior.
+3. Phase 2 Q&A no longer uses Google Web Search, fake serialized conversation history, handwritten Vertex SSE parsing, or regex extraction of inline citation/follow-up markers. Translation and entity resolution remain on legacy paths until later phases of Issue `#107`; deleting their regex/state machines before migration would break existing behavior.
 4. Any future dynamic-route fallback requires a Gate D SKU registry entry, price verification, structured-output compatibility verification, and quality evaluation for every fallback provider/model.
 5. Production deployment remains CI-only through `.github/workflows/deploy-cloudflare.yml`; no local production `wrangler deploy` is permitted.
 6. Permanent tests must assert:
@@ -81,6 +96,8 @@ Google Web Search is not architecturally indispensable. Future Chat Ask groundin
    - Gateway retry headers are present;
    - migrated Summary does not perform app-level `global/us` hedging;
    - outbound legacy SSE events remain compatible with current iOS clients;
+   - negotiated Q&A responses emit UI Message Stream v1 headers, ordered text/data/finish parts, terminal `[DONE]`, native multi-turn `messages`, and no fake conversation-history wrapper;
+   - the pure Swift decoder handles byte-split CJK text, structured data parts, `source-url`, errors, aborts, and `[DONE]`;
    - kill-switch/budget failures close before outbound fetches.
 
 ## References
@@ -90,3 +107,4 @@ Google Web Search is not architecturally indispensable. Future Chat Ask groundin
 - [Cloudflare AI Gateway Google Vertex AI provider endpoint shapes](https://developers.cloudflare.com/ai-gateway/usage/providers/google-vertex-ai/)
 - [Google OpenAI-compatible Chat Completions supported parameters](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/migrate/openai/overview)
 - [Vercel AI SDK structured output](https://ai-sdk.dev/docs/ai-sdk-core/generating-structured-data)
+- [Vercel AI SDK UI Message Stream](https://ai-sdk.dev/docs/reference/ai-sdk-ui/ui-message-stream)

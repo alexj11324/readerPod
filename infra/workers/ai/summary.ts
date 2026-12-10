@@ -36,6 +36,50 @@ function summaryModelId(env: AISummaryEnv): string {
   return normalizeAIGatewayModelId(env.AI_GATEWAY_MODEL);
 }
 
+
+export function handleCachedAISummarySseReplay(params: {
+  providerModel?: string;
+  answerMarkdown: string;
+  citations?: Array<{ locator_id: string; quoted_text?: string }>;
+  validIds: Set<string>;
+  resolveBlockId?: (locatorId: string) => string;
+}): Response {
+  const encoder = new TextEncoder();
+  const citations = (params.citations || [])
+    .map((citation) => ({
+      ...citation,
+      locator_id: params.resolveBlockId ? params.resolveBlockId(citation.locator_id) : citation.locator_id,
+    }))
+    .filter((citation) => params.validIds.has(citation.locator_id));
+  const body =
+    sseLine({
+      type: "delta",
+      delta: params.answerMarkdown,
+      markdown: params.answerMarkdown,
+    }) +
+    sseLine({
+      type: "done",
+      mode: "summary",
+      provider_model: params.providerModel,
+      answer_markdown: params.answerMarkdown,
+      citations,
+      grounding_used: false,
+      grounding_sources: [],
+      cached: true,
+    });
+
+  return new Response(encoder.encode(body), {
+    status: 200,
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
+      "X-ReaderPod-Cache": "HIT",
+      "X-ReaderPod-Cost-MicroUSD": "0",
+    },
+  });
+}
+
 export async function generateArticleSummary(
   env: AISummaryEnv,
   params: {
