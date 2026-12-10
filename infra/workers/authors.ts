@@ -5390,6 +5390,7 @@ async function enrichMultiAuthorWriter(
   };
 
   const wikidataIdentityPromise = lookupWikidataAuthorIdentity(rawAuthor);
+  const personalSitePromise = discoverPersonalWebsiteForWriter(rawAuthor, env);
   const existingIdentitySameAs = (params.existingSameAs || []).filter(
     (url): url is string => typeof url === "string" && Boolean(url.trim())
   );
@@ -5398,8 +5399,8 @@ async function enrichMultiAuthorWriter(
     : safeArticleUrl
       ? fetchHtmlWithTimeout(safeArticleUrl)
       : Promise.resolve(null);
-  const wikidataIdentityTrustedPromise = Promise.all([wikidataIdentityPromise, articlePagePromise]).then(([identity, articleEvidencePage]) => {
-    const evidenceSameAs = [...existingIdentitySameAs];
+  const wikidataIdentityTrustedPromise = Promise.all([wikidataIdentityPromise, articlePagePromise, personalSitePromise]).then(([identity, articleEvidencePage, personalSite]) => {
+    const evidenceSameAs = [...existingIdentitySameAs, ...(personalSite?.sameAs || [])];
     if (articleEvidencePage) {
       const targetIdentity = extractTargetPersonIdentityLinksFromHtml(
         articleEvidencePage.html,
@@ -5437,7 +5438,7 @@ async function enrichMultiAuthorWriter(
     await Promise.all([
       articlePagePromise,
       resolveWikipediaPortrait([rawAuthor]),
-      discoverPersonalWebsiteForWriter(rawAuthor, env),
+      personalSitePromise,
       fetchR2CatalogArticlesForAuthor(env, { authorName: rawAuthor, domain }),
       fetchFreePodcastEpisodesForAuthor(rawAuthor),
       preProbedLayer1Promise,

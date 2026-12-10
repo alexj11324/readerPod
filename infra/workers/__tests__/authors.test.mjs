@@ -1097,6 +1097,66 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
+
+  it("uses independently verified personal-site overlap to trust Wikidata and harvest its identities", async () => {
+    const originalFetch = globalThis.fetch;
+    let xTimelineRequests = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://www.wikidata.org/w/api.php")) {
+          const parsed = new URL(url);
+          if (parsed.searchParams.get("action") === "wbsearchentities") {
+            return Response.json({ search: [{ id: "Q7651945" }] });
+          }
+          return Response.json({
+            entities: {
+              Q7651945: {
+                id: "Q7651945",
+                labels: { en: { value: "Sven Beckert" } },
+                descriptions: { en: { value: "German-American historian" } },
+                sitelinks: {},
+                claims: {
+                  P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } } }],
+                  P856: [{ mainsnak: { datavalue: { value: "https://www.svenbeckert.com/" } } }],
+                  P2002: [{ mainsnak: { datavalue: { value: "Sven_Beckert" } } }],
+                },
+              },
+            },
+          });
+        }
+        if (url === "https://svenbeckert.com/") {
+          return new Response(
+            `<!doctype html><html><head><title>Sven Beckert</title><meta name="description" content="Sven Beckert historian"></head><body>Sven Beckert</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/Sven_Beckert") {
+          xTimelineRequests += 1;
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Sven Beckert</title></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url.startsWith("https://itunes.apple.com/search")) return Response.json({ results: [] });
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=aeon.co&author=Sven%20Beckert&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.ok(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"), "strong personal-site overlap must deterministically trust Wikidata without Jev");
+      assert.ok(data.same_as.includes("https://x.com/Sven_Beckert"));
+      assert.equal(xTimelineRequests, 1, "trusted Wikidata X identity must enter Layer 1 harvest");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("uses first-party article sameAs evidence when trusting a Wikidata identity", async () => {
     const originalFetch = globalThis.fetch;
     const articleUrl = "https://aeon.co/essays/test-article";
