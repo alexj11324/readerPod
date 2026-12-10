@@ -2978,18 +2978,20 @@ async function fetchFxTwitterStatusById(
   }
 }
 
-async function fetchPublicXAuthorArticles(
+export async function fetchPublicXAuthorArticles(
   handle: string,
   displayName?: string | null
-): Promise<{ articles: ResolvedAuthorArticle[]; avatarUrl: string | null }> {
+): Promise<{ articles: ResolvedAuthorArticle[]; avatarUrl: string | null; enumerationComplete: boolean }> {
   const cleanHandle = normalizeTwitterHandle(handle);
-  if (!cleanHandle) return { articles: [], avatarUrl: null };
+  if (!cleanHandle) return { articles: [], avatarUrl: null, enumerationComplete: false };
 
   const statuses: FxTwitterStatusObject[] = [];
   const seenArticleEntityIds = new Set<string>();
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
   let avatarUrl: string | null = null;
+  let observedTerminalPage = false;
+  let transportIncomplete = false;
 
   for (let page = 0; page < 6 && statuses.length < MAX_RESOLVED_ARTICLES; page += 1) {
     const controller = new AbortController();
@@ -3003,10 +3005,19 @@ async function fetchPublicXAuthorArticles(
         signal: controller.signal,
         headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
       });
-      if (!resp.ok) break;
+      if (!resp.ok) {
+        transportIncomplete = true;
+        break;
+      }
       const data = (await resp.json()) as FxTwitterProfileArticlesPage;
-      if (data.code !== 200 || !Array.isArray(data.results)) break;
-      if (data.results.length === 0) break;
+      if (data.code !== 200 || !Array.isArray(data.results)) {
+        transportIncomplete = true;
+        break;
+      }
+      if (data.results.length === 0) {
+        observedTerminalPage = true;
+        break;
+      }
 
       for (const status of data.results) {
         const authorHandle = normalizeTwitterHandle(status.author?.screen_name || "");
@@ -3020,10 +3031,18 @@ async function fetchPublicXAuthorArticles(
       }
 
       const nextCursor = typeof data.cursor?.bottom === "string" && data.cursor.bottom.trim() ? data.cursor.bottom : null;
-      if (!nextCursor || seenCursors.has(nextCursor)) break;
+      if (!nextCursor) {
+        observedTerminalPage = true;
+        break;
+      }
+      if (seenCursors.has(nextCursor)) {
+        transportIncomplete = true;
+        break;
+      }
       seenCursors.add(nextCursor);
       cursor = nextCursor;
     } catch {
+      transportIncomplete = true;
       break;
     } finally {
       clearTimeout(timer);
@@ -3041,7 +3060,9 @@ async function fetchPublicXAuthorArticles(
       if (article) hydrated.push(article);
     }
   }
-  return { articles: hydrated, avatarUrl };
+  if (hydrated.length !== statuses.length) transportIncomplete = true;
+  const enumerationComplete = observedTerminalPage && !transportIncomplete && statuses.length < MAX_RESOLVED_ARTICLES;
+  return { articles: hydrated, avatarUrl, enumerationComplete };
 }
 
 async function fetchFxTwitterStatusArticle(
@@ -4689,6 +4710,7 @@ async function enrichXAuthor(
   });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
+  let xArticleEnumerationComplete = false;
   const podcastPromise =
     !looksLikePublicationName(displayName, "x.com")
       ? fetchFreePodcastEpisodesForAuthor(displayName)
@@ -4712,6 +4734,8 @@ async function enrichXAuthor(
       fetchR2CatalogArticlesForAuthor(env, { xHandle: handle }),
       fetchFxTwitterStatusArticle(params.rawArticleUrl, handle),
     ]);
+
+    xArticleEnumerationComplete = publicXResult.enumerationComplete;
 
     if (l1X.layer === "rsshub") {
       layer1Kind = "rsshub";
@@ -4918,7 +4942,7 @@ async function enrichXAuthor(
       usedFirecrawl = true;
       deepSearchAttempted =
         fc.endpointsUsed.includes("search") && fc.archiveContinuationAttempted === true;
-      deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
+      deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc) && (!handle || xArticleEnumerationComplete);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
       if (!avatarUrl && fc.avatarUrl) {

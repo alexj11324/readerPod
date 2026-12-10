@@ -4,6 +4,7 @@ import {
   discoverOfficialArchiveFeedArticles,
   didFetchPrimaryBibliographySource,
   extractArticlesFromHtml,
+  fetchPublicXAuthorArticles,
   handleAuthorResolve,
   isArticleStrictlyForXAuthor,
   isXHost,
@@ -443,6 +444,53 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(data.articles[0].url, "https://x.com/ryangrowthh/article/2128880064855204219");
       assert.equal(data.articles[0].x_article_id, "2128880064855204220");
       assert.equal(data.articles[0].cover_image_url, "https://pbs.twimg.com/media/HYfjaqAbIAA075_.jpg");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat interrupted FxEmbed article pagination as terminal exhaustion", async () => {
+    const originalFetch = globalThis.fetch;
+    const status = {
+      id: "2128880064855204219",
+      created_at: "Fri Dec 04 15:52:00 +0000 2026",
+      author: { screen_name: "ryangrowthh", name: "Ryan" },
+      article: { id: "2128880064855204220", title: "A real long-form article" },
+    };
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
+          return Response.json({ code: 200, results: [status], cursor: { bottom: "cursor-1" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles?cursor=cursor-1") {
+          return new Response("upstream unavailable", { status: 502 });
+        }
+        if (url === "https://api.fxtwitter.com/2/status/2128880064855204219") {
+          return Response.json({ code: 200, status });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const interrupted = await fetchPublicXAuthorArticles("ryangrowthh", "Ryan");
+      assert.equal(interrupted.enumerationComplete, false);
+      assert.equal(interrupted.articles.length, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
+          return Response.json({ code: 200, results: [status], cursor: { bottom: "" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/status/2128880064855204219") {
+          return Response.json({ code: 200, status });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const complete = await fetchPublicXAuthorArticles("ryangrowthh", "Ryan");
+      assert.equal(complete.enumerationComplete, true);
     } finally {
       globalThis.fetch = originalFetch;
     }
