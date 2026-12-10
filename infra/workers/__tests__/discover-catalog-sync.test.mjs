@@ -133,7 +133,82 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(queue.messages.length, 1);
     assert.equal(queue.messages[0].body.sync_key, "metadata:batch-outbox");
     assert.deepEqual(queue.messages[0].body.canonical_urls, [catalogItem.canonical_url]);
-    assert.equal(bucket.store.has(outboxKey), false, "successful republication removes the outbox record");
+    assert.equal(bucket.store.has(outboxKey), true, "the outbox remains until PostgreSQL acknowledges the sync");
+  });
+
+  it("replays rotated-out articles from the durable outbox without overwriting fresher snapshot rows", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const rotatedItem = {
+      ...catalogItem,
+      id: "item-rotated",
+      canonical_url: "https://www.bbc.com/news/articles/rotated-sync-test",
+      title: "Rotated article",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem, rotatedItem] }));
+    const failingQueue = {
+      async send() {
+        throw new Error("queue unavailable");
+      },
+    };
+    const sent = await enqueueDiscoverCatalogPgSync(
+      {
+        CONTENT_BUCKET: bucket,
+        IMPORT_QUEUE: failingQueue,
+        BACKEND_ORIGIN: "https://django.example.internal",
+      },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" }
+    );
+    assert.equal(sent, false);
+
+    const fresherSharedItem = { ...catalogItem, title: "Fresher title", summary: "Fresher summary" };
+    const replacementItem = {
+      ...catalogItem,
+      id: "item-2",
+      canonical_url: "https://www.bbc.com/news/articles/replacement-sync-test",
+      title: "Replacement article",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [fresherSharedItem, replacementItem] }));
+
+    const queue = makeQueue();
+    const drained = await drainDiscoverCatalogPgSyncOutbox({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    });
+    assert.equal(drained, 1);
+
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const events = [];
+    const message = {
+      body: queue.messages[0].body,
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        {
+          CONTENT_BUCKET: bucket,
+          BACKEND_ORIGIN: "https://django.example.internal",
+          WORKER_SHARED_SECRET: "test-secret",
+        },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    const syncedByUrl = new Map(calls[0].items.map((item) => [item.canonical_url, item]));
+    assert.equal(syncedByUrl.get(catalogItem.canonical_url)?.title, "Fresher title");
+    assert.ok(syncedByUrl.has(replacementItem.canonical_url), "replacement snapshot item must sync");
+    assert.ok(syncedByUrl.has(rotatedItem.canonical_url), "rotated article must be recovered from the durable outbox");
+    assert.equal(syncedByUrl.size, 3);
   });
 
   it("posts bounded idempotent batches with source provenance and worker auth", async () => {

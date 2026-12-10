@@ -26,6 +26,43 @@ function catalogSyncOutboxKey(syncKey: string): string {
   return `discover/pg_sync_outbox/${encodeURIComponent(syncKey)}.json`;
 }
 
+interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMessage {
+  captured_items?: DiscoverCatalogArticle[];
+}
+
+async function captureCatalogItemsForOutbox(
+  env: DiscoverCatalogPgSyncEnv,
+  canonicalUrls?: string[]
+): Promise<DiscoverCatalogArticle[]> {
+  if (!env.CONTENT_BUCKET) return [];
+  try {
+    const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
+    if (!object) return [];
+    const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
+    const items = Array.isArray(snapshot.items) ? snapshot.items : [];
+    if (!canonicalUrls || canonicalUrls.length === 0) return items;
+    const wanted = new Set(canonicalUrls);
+    return items.filter((item) => wanted.has(item.canonical_url));
+  } catch {
+    return [];
+  }
+}
+
+async function readCatalogSyncOutboxRecord(
+  env: DiscoverCatalogPgSyncEnv,
+  syncKey: string
+): Promise<DiscoverCatalogSyncOutboxRecord | null> {
+  if (!env.CONTENT_BUCKET) return null;
+  try {
+    const object = await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey));
+    if (!object) return null;
+    const parsed = (await object.json()) as DiscoverCatalogSyncOutboxRecord;
+    return parsed && parsed.kind === "discover_catalog_pg_sync" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface DiscoverUserSignalQueueMessage {
   kind: "discover_user_signal";
   queued_at: string;
@@ -54,9 +91,13 @@ export async function enqueueDiscoverCatalogPgSync(
   } satisfies DiscoverCatalogPgSyncQueueMessage;
   const outboxKey = catalogSyncOutboxKey(payload.sync_key);
   // R2 is the durable outbox for the authoritative PostgreSQL projection. Queue sends are fast but
-  // not transactional; if a send fails or the worker crashes before the optional cleanup below, the
-  // next drain can safely republish the idempotent message.
-  await env.CONTENT_BUCKET?.put(outboxKey, JSON.stringify(payload)).catch(() => undefined);
+  // not transactional; capture the current item projection so replay can still preserve articles
+  // that later rotate out of the bounded serving snapshot.
+  const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
+    ...payload,
+    captured_items: await captureCatalogItemsForOutbox(env, payload.canonical_urls),
+  };
+  await env.CONTENT_BUCKET?.put(outboxKey, JSON.stringify(outboxRecord)).catch(() => undefined);
   try {
     await env.IMPORT_QUEUE.send(payload);
     await env.CONTENT_BUCKET?.delete(outboxKey).catch(() => undefined);
@@ -85,8 +126,9 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
           await env.CONTENT_BUCKET.delete(object.key).catch(() => undefined);
           continue;
         }
-        await env.IMPORT_QUEUE.send(payload);
-        await env.CONTENT_BUCKET.delete(object.key).catch(() => undefined);
+        const queueMessage = { ...payload } as Record<string, unknown>;
+        delete queueMessage.captured_items;
+        await env.IMPORT_QUEUE.send(queueMessage);
         drained += 1;
       } catch {
         // Leave the object in place for the next drain; poison/transport failures must not be acked away.
@@ -341,11 +383,27 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;
+      const itemsByUrl = new Map<string, DiscoverCatalogArticle>();
+      const outboxRecord = await readCatalogSyncOutboxRecord(env, body.sync_key);
+      // Prefer the freshest serving snapshot for URLs still present there, but retain the captured
+      // point-in-time copy for rotated-out articles. This avoids both stale overwrites and losing
+      // long-term PostgreSQL catalog rows when a feed stops returning an article before replay.
+      for (const item of catalogItems) {
+        itemsByUrl.set(item.canonical_url, item);
+      }
+      for (const item of Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : []) {
+        if (!itemsByUrl.has(item.canonical_url)) {
+          itemsByUrl.set(item.canonical_url, item);
+        }
+      }
+      const recoverableItems = Array.from(itemsByUrl.values());
       const items = wanted
-        ? catalogItems.filter((item) => wanted.has(item.canonical_url))
-        : catalogItems;
+        ? recoverableItems.filter((item) => wanted.has(item.canonical_url))
+        : recoverableItems;
       await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key);
-      await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key)).catch(() => undefined);
+      // Cleanup is part of successful completion. If R2 delete fails, retrying the idempotent batch is
+      // safer than leaving a stale outbox record that would be republished indefinitely.
+      await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
       message.ack();
     } catch {
       message.retry({ delaySeconds: 60 });
