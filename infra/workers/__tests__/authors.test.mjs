@@ -35,13 +35,20 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     assert.equal(homepage.isPersonalHomepage, true);
   });
 
-  it("replaces a retired feed for the same source instead of preserving it behind the current feed", () => {
+  it("replaces a retired feed for the same source while preserving multiple active feeds", () => {
     const merged = mergeAuthorSourceFeedReferences(
       [
         {
           layer: "native_rss",
           sourceUrl: "https://newsletter.example.com",
           feedUrl: "https://newsletter.example.com/feed.xml",
+          rsshubRoute: null,
+          rsshubRouteSourceUrl: null,
+        },
+        {
+          layer: "native_rss",
+          sourceUrl: "https://newsletter.example.com",
+          feedUrl: "https://newsletter.example.com/feed-comments.xml",
           rsshubRoute: null,
           rsshubRouteSourceUrl: null,
         },
@@ -56,8 +63,9 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
         },
       ]
     );
-    assert.equal(merged.length, 1);
+    assert.equal(merged.length, 2);
     assert.equal(merged[0].feedUrl, "https://newsletter.example.com/feed.xml");
+    assert.equal(merged[1].feedUrl, "https://newsletter.example.com/feed-comments.xml");
   });
 
   it("isArticleStrictlyForXAuthor rejects foreign X authors (Thariq, OpenAI Developers) for dominik kundel", () => {

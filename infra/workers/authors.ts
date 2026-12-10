@@ -4414,21 +4414,42 @@ export function mergeAuthorSourceFeedReferences(
   existingFeeds: ReadonlyArray<AuthorSourceFeedReference> = [],
   maxCount = 12
 ): AuthorSourceFeedReference[] {
-  const merged: AuthorSourceFeedReference[] = [];
-  const seenKeys = new Set<string>();
-  for (const sourceFeed of [...currentFeeds, ...existingFeeds]) {
-    if (!sourceFeed || (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) continue;
-    const identityKey = sourceFeed.sourceUrl || sourceFeed.rsshubRoute || sourceFeed.feedUrl || "";
-    const key = `${sourceFeed.layer}:${identityKey}`.toLowerCase();
-    if (!identityKey || seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    merged.push({
+  const normalized = (sourceFeed: AuthorSourceFeedReference): AuthorSourceFeedReference | null => {
+    if (!sourceFeed || (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) return null;
+    return {
       layer: sourceFeed.layer,
       sourceUrl: sourceFeed.sourceUrl || null,
       feedUrl: sourceFeed.feedUrl || null,
       rsshubRoute: sourceFeed.rsshubRoute || null,
       rsshubRouteSourceUrl: sourceFeed.rsshubRouteSourceUrl || null,
-    });
+    };
+  };
+  const identityKeyFor = (sourceFeed: AuthorSourceFeedReference): string =>
+    `${sourceFeed.layer}:${sourceFeed.sourceUrl || sourceFeed.rsshubRoute || sourceFeed.feedUrl || ""}`.toLowerCase();
+  const exactKeyFor = (sourceFeed: AuthorSourceFeedReference): string =>
+    `${identityKeyFor(sourceFeed)}:${sourceFeed.feedUrl || ""}:${sourceFeed.rsshubRoute || ""}`.toLowerCase();
+
+  const merged: AuthorSourceFeedReference[] = [];
+  const seenExactKeys = new Set<string>();
+  const currentIdentityKeys = new Set<string>();
+  for (const raw of currentFeeds) {
+    const sourceFeed = normalized(raw);
+    if (!sourceFeed) continue;
+    const exactKey = exactKeyFor(sourceFeed);
+    if (seenExactKeys.has(exactKey)) continue;
+    seenExactKeys.add(exactKey);
+    currentIdentityKeys.add(identityKeyFor(sourceFeed));
+    merged.push(sourceFeed);
+    if (merged.length >= maxCount) return merged;
+  }
+  for (const raw of existingFeeds) {
+    const sourceFeed = normalized(raw);
+    if (!sourceFeed) continue;
+    if (currentIdentityKeys.has(identityKeyFor(sourceFeed))) continue;
+    const exactKey = exactKeyFor(sourceFeed);
+    if (seenExactKeys.has(exactKey)) continue;
+    seenExactKeys.add(exactKey);
+    merged.push(sourceFeed);
     if (merged.length >= maxCount) break;
   }
   return merged;
