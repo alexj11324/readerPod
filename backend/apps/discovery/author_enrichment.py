@@ -1472,9 +1472,10 @@ def run_layer1_rsshub_and_native(
             resp = _safe_http_get(client, f_url, allow_configured_base=is_rsshub)
             if resp is None or not resp.text.strip():
                 continue
+            final_feed_url = str(resp.url)
             parsed_feed = parse_feed_payload(
                 resp.text,
-                feed_url=f_url,
+                feed_url=final_feed_url,
                 requested_author=result.display_name or author_name,
                 is_author_scoped_feed=is_scoped,
                 acquisition_layer=layer_label,
