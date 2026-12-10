@@ -53,6 +53,7 @@ const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
 ]);
 
 export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 2 as const;
+export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 1 as const;
 
 export type AuthorContentKind = "article" | "podcast" | "newsletter" | "x_article" | "video";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
@@ -124,6 +125,7 @@ export interface AuthorRegistryRecord {
   next_archive_urls?: string[];
   bibliography_exhausted?: boolean;
   bibliography_discovery_version?: number;
+  bibliography_precision_version?: number;
   source: string;
   enrichment_layer: AuthorEnrichmentLayer;
   enrichment_status: AuthorEnrichmentStatus;
