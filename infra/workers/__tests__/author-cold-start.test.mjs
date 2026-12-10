@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
   catalogCandidateToColdStart,
+  fetchBlogrollCandidates,
   fetchHackerBlogPostsCandidates,
   fetchMediumTagCandidates,
   fetchSubstackLeaderboardCandidates,
@@ -492,6 +493,37 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[1]?.evidence[0]?.original_rank, 2);
   });
 
+  it("extracts natural-person independent blogs from the curated Blogroll directory", async () => {
+    const html = `<html><body><main>
+      <article class="entry entry-website" data-cat="personal"><a class="entry-main" href="https://charliebleecker.com/" target="_blank"><h1 class="entry-title">Charlie Bleecker</h1><p class="entry-description">Honest reflections.</p></a></article>
+      <article class="entry entry-website" data-cat="technology"><a class="entry-main" href="https://example-blog.dev/" target="_blank"><h1 class="entry-title">Signals &amp; Noise</h1><p class="entry-description">A group blog.</p></a></article>
+    </main></body></html>`;
+    const result = await fetchBlogrollCandidates({
+      maxEntries: 5,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://blogroll.org/") return new Response(html, { status: 200 });
+        if (url === "https://charliebleecker.com/") {
+          return new Response('<html><head><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head></html>', { status: 200 });
+        }
+        if (url === "https://charliebleecker.com/feed.xml") {
+          return new Response(`<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Charlie Bleecker</title><item><title>Post</title><link>https://charliebleecker.com/post</link><dc:creator>Charlie Bleecker</dc:creator></item></channel></rss>`, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Charlie Bleecker");
+    assert.equal(result.candidates[0]?.primary_domain, "charliebleecker.com");
+    assert.equal(result.candidates[0]?.homepage_url, "https://charliebleecker.com/");
+    assert.equal(result.candidates[0]?.feed_url, "https://charliebleecker.com/feed.xml");
+    assert.equal(result.candidates[0]?.evidence[0]?.kind, "curated_blog_directory");
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0]?.reason, "blogroll_title_not_verified_natural_person");
+  });
+
   it("extracts auditable Medium authors only when the article exposes a verified Medium handle", async () => {
     const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Medium Technology</title>
       <item><title>Real Essay</title><link>https://medium.com/@janewriter/real-essay-abcdef123456?source=rss------technology-5</link><dc:creator><![CDATA[Jane Writer]]></dc:creator><pubDate>Thu, 10 Dec 2026 00:00:00 GMT</pubDate></item>
@@ -898,6 +930,7 @@ describe("author cold-start selection", () => {
           include_traditional_sitemaps: false,
           include_xworkmind: false,
           include_hacker_blog_posts: false,
+          include_blogroll: false,
           include_kagi_small_web: false,
         }),
       }),

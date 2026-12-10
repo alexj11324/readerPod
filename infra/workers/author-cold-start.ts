@@ -6,7 +6,7 @@ import {
   lookupAuthorRegistry,
   type AuthorRegistryEnv,
 } from "./author-registry";
-import { parseCanonicalFeed } from "./feed-parser";
+import { parseCanonicalFeed, resolveFeedUrl } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
 
 export const AUTHOR_COLD_START_MANIFEST_PREFIX = "authors/cold-start/v1/";
@@ -47,6 +47,8 @@ export interface ColdStartRunOptions {
   includeHackerBlogPosts?: boolean;
   hackerBlogPostsMaxEntries?: number;
   hackerBlogPostsMinIntervalMs?: number;
+  includeBlogroll?: boolean;
+  blogrollMaxEntries?: number;
   includeKagiSmallWeb?: boolean;
   kagiMaxEntries?: number;
   kagiMaxAuthors?: number;
@@ -159,7 +161,7 @@ interface CatalogCandidatesResponse {
 }
 
 export interface ColdStartEvidence {
-  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile" | "author_archive" | "xworkmind_article" | "curated_blog_ranking";
+  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile" | "author_archive" | "xworkmind_article" | "curated_blog_ranking" | "curated_blog_directory";
   url: string;
   title?: string | null;
   source_name?: string | null;
@@ -335,6 +337,34 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
   if (clean.split(/\s+/).some((token) => organizationTokens.has(token))) return true;
   if (/\band\b|^&|\s&\s/.test(clean)) return true;
   return !looksLikeNaturalPersonName(name);
+}
+
+
+function looksLikePersonStyledTitle(name: string): boolean {
+  if (!looksLikeNaturalPersonName(name)) return false;
+  const tokens = name.trim().split(/\s+/);
+  if (tokens.length < 2 || tokens.length > 4) return false;
+  const stopwords = new Set(["a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "the", "to", "with"]);
+  return tokens.every((token) => {
+    const lower = token.toLowerCase();
+    if (stopwords.has(lower)) return false;
+    return /^\p{Lu}/u.test(token);
+  });
+}
+
+
+function personNameMatchesDomain(authorName: string, domain: string): boolean {
+  const fold = (value: string) => value
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/ø/g, "o")
+    .replace(/æ/g, "ae")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+  const nameKey = fold(authorName);
+  const domainKey = fold(domain);
+  if (!nameKey || !domainKey) return false;
+  return domainKey.includes(nameKey) || nameKey.includes(domainKey.split(".")[0] || domainKey);
 }
 
 function isPublicationEchoName(authorName: string, evidence: ReadonlyArray<ColdStartEvidence>): boolean {
@@ -1608,6 +1638,172 @@ function cleanIndependentBlogByline(rawName: string): string {
     .trim();
 }
 
+export async function fetchBlogrollCandidates(options: {
+  maxEntries?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const maxEntries = Math.max(1, Math.min(75, options.maxEntries ?? 75));
+  const nowIso = options.nowIso || new Date().toISOString();
+  const candidates: ColdStartCandidate[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  const errors: string[] = [];
+  const seenDomains = new Set<string>();
+  const url = "https://blogroll.org/";
+
+  if (options.requestCounts) options.requestCounts.blogroll = (options.requestCounts.blogroll || 0) + 1;
+  try {
+    const response = await fetchImpl(url, {
+      headers: { accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1" },
+    });
+    if (response.status !== 200) {
+      errors.push(`blogroll_http_${response.status}`);
+      return { candidates, rejected, errors };
+    }
+    const text = await response.text();
+    const blocks = text.split('<article class="entry entry-website"').slice(1);
+    const directoryEntries: Array<{ homepageUrl: string; title: string; description: string; domain: string; rank: number }> = [];
+    for (const [index, block] of blocks.entries()) {
+      const match = block.match(/<a class="entry-main" href="([^"]+)"[\s\S]*?<h1 class="entry-title">([\s\S]*?)<\/h1>[\s\S]*?<p class="entry-description">([\s\S]*?)<\/p>/);
+      if (!match) continue;
+      const homepageUrl = match[1].trim();
+      const title = stripHtmlTags(match[2] || "");
+      const description = stripHtmlTags(match[3] || "");
+      const domain = normalizeHost(homepageUrl);
+      if (!domain || seenDomains.has(domain)) continue;
+      seenDomains.add(domain);
+      const seedKey = `blogroll:${domain}`;
+      if (!looksLikePersonStyledTitle(title) || !personNameMatchesDomain(title, domain) || looksLikeOrganizationOrPublicationName(title, domain)) {
+        rejected.push({
+          seed_key: seedKey,
+          author_name: title || domain,
+          primary_domain: domain,
+          reason: "blogroll_title_not_verified_natural_person",
+          discovery_channel: "blogroll_curated_directory",
+        });
+        continue;
+      }
+      directoryEntries.push({ homepageUrl, title, description, domain, rank: index + 1 });
+      if (directoryEntries.length >= maxEntries) break;
+    }
+
+    const verified = await mapWithConcurrency(directoryEntries, 8, async (entry) => {
+      const seedKey = `blogroll:${entry.domain}`;
+      try {
+        if (options.requestCounts) options.requestCounts.blogroll_sites = (options.requestCounts.blogroll_sites || 0) + 1;
+        const homepageResponse = await fetchImpl(entry.homepageUrl, {
+          headers: {
+            Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+            "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+          },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (homepageResponse.status !== 200) {
+          return { rejection: {
+            seed_key: seedKey,
+            author_name: entry.title,
+            primary_domain: entry.domain,
+            reason: `blogroll_homepage_http_${homepageResponse.status}`,
+            discovery_channel: "blogroll_curated_directory",
+          } satisfies ColdStartCandidateRejection };
+        }
+        const homepageHtml = await homepageResponse.text();
+        const feedMatch = homepageHtml.match(/<link[^>]+rel=["']alternate["'][^>]+type=["']application\/(?:rss|atom)\+xml["'][^>]+href=["']([^"']+)["'][^>]*>/i)
+          || homepageHtml.match(/<link[^>]+type=["']application\/(?:rss|atom)\+xml["'][^>]+rel=["']alternate["'][^>]+href=["']([^"']+)["'][^>]*>/i);
+        const feedUrl = feedMatch ? resolveFeedUrl(decodeHtmlEntities(feedMatch[1]), entry.homepageUrl) : null;
+        if (!feedUrl) {
+          return { rejection: {
+            seed_key: seedKey,
+            author_name: entry.title,
+            primary_domain: entry.domain,
+            reason: "blogroll_feed_undiscovered",
+            discovery_channel: "blogroll_curated_directory",
+          } satisfies ColdStartCandidateRejection };
+        }
+        if (options.requestCounts) options.requestCounts.blogroll_feeds = (options.requestCounts.blogroll_feeds || 0) + 1;
+        const feedResponse = await fetchImpl(feedUrl, {
+          headers: {
+            Accept: "application/rss+xml,application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.1",
+            "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+          },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (feedResponse.status !== 200) {
+          return { rejection: {
+            seed_key: seedKey,
+            author_name: entry.title,
+            primary_domain: entry.domain,
+            reason: `blogroll_feed_http_${feedResponse.status}`,
+            discovery_channel: "blogroll_curated_directory",
+          } satisfies ColdStartCandidateRejection };
+        }
+        const parsed = parseCanonicalFeed(await feedResponse.text(), feedUrl, { maxEntries: 5 });
+        const observedNames = new Set<string>();
+        if (parsed?.author_name) observedNames.add(normalizeNameKey(parsed.author_name));
+        for (const item of parsed?.entries || []) {
+          if (item.primary_author) observedNames.add(normalizeNameKey(item.primary_author));
+          for (const author of item.authors || []) observedNames.add(normalizeNameKey(author));
+        }
+        if (!parsed || !observedNames.has(normalizeNameKey(entry.title))) {
+          return { rejection: {
+            seed_key: seedKey,
+            author_name: entry.title,
+            primary_domain: entry.domain,
+            reason: "blogroll_feed_author_mismatch",
+            discovery_channel: "blogroll_curated_directory",
+          } satisfies ColdStartCandidateRejection };
+        }
+        return { candidate: {
+          seed_key: seedKey,
+          author_name: entry.title,
+          primary_domain: entry.domain,
+          primary_category: "independent_blog" as const,
+          discovery_channel: "blogroll_curated_directory",
+          homepage_url: entry.homepageUrl,
+          feed_url: feedUrl,
+          original_rank: entry.rank,
+          observed_at: nowIso,
+          evidence: [
+            {
+              kind: "curated_blog_directory" as const,
+              url,
+              title: `${entry.title} — ${entry.description}`.slice(0, 300),
+              source_name: "Ye Olde Blogroll manually curated directory",
+              original_rank: entry.rank,
+              observed_at: nowIso,
+            },
+            {
+              kind: "author_feed" as const,
+              url: feedUrl,
+              title: entry.title,
+              source_name: "Blogroll site feed author verification",
+              observed_at: nowIso,
+            },
+          ],
+          input_priority: 13_500 + entry.rank,
+        } satisfies ColdStartCandidate };
+      } catch (err) {
+        return { rejection: {
+          seed_key: seedKey,
+          author_name: entry.title,
+          primary_domain: entry.domain,
+          reason: `blogroll_verification_${err instanceof Error && err.name === "TimeoutError" ? "timeout" : "fetch_failed"}`,
+          discovery_channel: "blogroll_curated_directory",
+        } satisfies ColdStartCandidateRejection };
+      }
+    });
+    for (const result of verified) {
+      if ("candidate" in result && result.candidate) candidates.push(result.candidate);
+      if ("rejection" in result && result.rejection) rejected.push(result.rejection);
+    }
+  } catch (err) {
+    errors.push(`blogroll:${err instanceof Error ? err.message : "fetch_failed"}`);
+  }
+  return { candidates, rejected, errors };
+}
+
 export async function fetchKagiSmallWebCandidates(options: {
   maxEntries?: number;
   maxAuthors?: number;
@@ -2082,6 +2278,14 @@ export async function runColdStartAuthorSelection(
         nowIso,
       }))
     : Promise.resolve(emptyHarvest);
+  const blogrollTask = options.includeBlogroll !== false
+    ? timedHarvest("blogroll", fetchBlogrollCandidates({
+        maxEntries: options.blogrollMaxEntries,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      }))
+    : Promise.resolve(emptyHarvest);
   const kagiTask = options.includeKagiSmallWeb !== false
     ? timedHarvest("kagi_small_web", fetchKagiSmallWebCandidates({
         maxEntries: options.kagiMaxEntries,
@@ -2102,16 +2306,17 @@ export async function runColdStartAuthorSelection(
       }))
     : Promise.resolve(emptyHarvest);
 
-  const [catalogResult, traditional, xworkmind, substack, hackerBlogPosts, kagi, medium] = await Promise.all([
+  const [catalogResult, traditional, xworkmind, substack, hackerBlogPosts, blogroll, kagi, medium] = await Promise.all([
     catalogTask,
     traditionalTask,
     xworkmindTask,
     substackTask,
     hackerBlogPostsTask,
+    blogrollTask,
     kagiTask,
     mediumTask,
   ]);
-  for (const name of ["existing_catalog", "traditional_media_sitemaps", "xworkmind", "substack_leaderboard", "hacker_blog_posts", "kagi_small_web", "medium_tag_rss"]) {
+  for (const name of ["existing_catalog", "traditional_media_sitemaps", "xworkmind", "substack_leaderboard", "hacker_blog_posts", "blogroll", "kagi_small_web", "medium_tag_rss"]) {
     sourceDurationMs[name] = sourceDurationMs[name] || 0;
   }
 
@@ -2145,6 +2350,11 @@ export async function runColdStartAuthorSelection(
   rawCandidates.push(...hackerBlogPosts.candidates);
   rejectedInputs.push(...hackerBlogPosts.rejected);
   inputErrors.push(...hackerBlogPosts.errors.map((error) => `hacker_blog_posts:${error}`));
+
+  inputCounts.blogroll = blogroll.candidates.length;
+  rawCandidates.push(...blogroll.candidates);
+  rejectedInputs.push(...blogroll.rejected);
+  inputErrors.push(...blogroll.errors.map((error) => `blogroll:${error}`));
 
   inputCounts.kagi_small_web = kagi.candidates.length;
   rawCandidates.push(...kagi.candidates);
@@ -2412,6 +2622,8 @@ function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL)
     includeHackerBlogPosts: flag(body.include_hacker_blog_posts, "include_hacker_blog_posts"),
     hackerBlogPostsMaxEntries: numeric(body.hacker_blog_posts_max_entries ?? url.searchParams.get("hacker_blog_posts_max_entries")),
     hackerBlogPostsMinIntervalMs: numeric(body.hacker_blog_posts_min_interval_ms ?? url.searchParams.get("hacker_blog_posts_min_interval_ms")),
+    includeBlogroll: flag(body.include_blogroll, "include_blogroll"),
+    blogrollMaxEntries: numeric(body.blogroll_max_entries ?? url.searchParams.get("blogroll_max_entries")),
     includeKagiSmallWeb: flag(body.include_kagi_small_web, "include_kagi_small_web"),
     kagiMaxEntries: numeric(body.kagi_max_entries ?? url.searchParams.get("kagi_max_entries")),
     kagiMaxAuthors: numeric(body.kagi_max_authors ?? url.searchParams.get("kagi_max_authors")),
