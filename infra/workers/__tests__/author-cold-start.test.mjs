@@ -308,6 +308,7 @@ describe("author cold-start admission report", () => {
     assert.equal(admittedRow.admission_state, "admitted");
     assert.equal(admittedRow.editorial_work_count, 1);
     assert.equal(admittedRow.verified_sources[0].feed_url, "https://one.substack.com/feed");
+    assert.deepEqual(admittedRow.missing_fields, [], "admission missing-fields must describe the current verified record, not the incomplete seed input");
     const conflictedRow = report.rows.find((row) => row.seed_key === "conflicted");
     assert.equal(conflictedRow.admission_state, "incomplete");
     assert.equal(conflictedRow.identity_verification_state, "identity_conflict");

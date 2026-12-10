@@ -3577,6 +3577,17 @@ export async function buildColdStartAdmissionReport(
         : editorialWorkCount > 0
           ? "admitted"
           : "incomplete";
+    const currentMissingFields: string[] = [];
+    if (editorialWorkCount === 0 && verifiedSources.length === 0) currentMissingFields.push("work_source");
+    if (!record?.profile_url && !entry.profile_url && !entry.homepage_url && !(record?.same_as || []).length) {
+      currentMissingFields.push("author_profile_or_homepage");
+    }
+    if (!verifiedSources.some((source) => source.feed_url || source.rsshub_route)) {
+      currentMissingFields.push("subscription_feed_or_route");
+    }
+    if (!record?.author_id) currentMissingFields.push("canonical_author_id");
+    if (admissionState !== "admitted") currentMissingFields.push("verified_identity");
+
     return {
       seed_key: entry.seed_key,
       author_name: entry.author_name,
@@ -3607,7 +3618,7 @@ export async function buildColdStartAdmissionReport(
       source_feed_count: sourceFeeds.length,
       x_timeline_source_feed_count: sourceFeeds.filter(isXTimelineColdStartSourceFeed).length,
       unresolved_direct_article_url: record?.unresolved_direct_article_url || null,
-      missing_fields: baseMissing,
+      missing_fields: currentMissingFields,
       discovery_evidence: entry.evidence || [],
     };
   });
