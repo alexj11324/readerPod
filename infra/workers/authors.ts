@@ -3067,6 +3067,7 @@ async function verifyMixedXWorkItems(
 ): Promise<ResolvedAuthorArticle[]> {
   const output: ResolvedAuthorArticle[] = [];
   const xCandidates: ResolvedAuthorArticle[] = [];
+  const normalizedExpectedHandle = expectedHandle?.trim().toLowerCase() || "";
   for (const item of items) {
     const host = normalizeDomain(null, item.url);
     const kind = normalizeAuthorContentKind(item.content_kind, {
@@ -3074,16 +3075,22 @@ async function verifyMixedXWorkItems(
       title: item.title,
       audioUrl: item.audio_url,
     });
-    if (
-      host &&
-      isXHost(host) &&
-      kind === "x_article" &&
-      item.x_article_verified !== true &&
-      !isStructuralXArticleUrl(item.url)
-    ) {
-      xCandidates.push(item);
-    } else {
+    const isXWork = Boolean(host && isXHost(host) && kind === "x_article");
+    if (!isXWork) {
       output.push(item);
+      continue;
+    }
+
+    // An X work must carry positive identity evidence. Without the author's verified handle,
+    // even a long-form-looking X URL is not attributable enough to enter a bibliography.
+    const urlHandle = extractXHandleFromAnyUrl(item.url);
+    if (!normalizedExpectedHandle || !urlHandle || urlHandle.toLowerCase() !== normalizedExpectedHandle) {
+      continue;
+    }
+    if (item.x_article_verified === true || isStructuralXArticleUrl(item.url)) {
+      output.push(item);
+    } else {
+      xCandidates.push(item);
     }
   }
   const verified = await verifyXArticleCandidates(xCandidates, expectedHandle, maxXCandidates);

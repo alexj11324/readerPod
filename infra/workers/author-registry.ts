@@ -473,6 +473,37 @@ function isLegacyUnverifiedXRegistryWork(article: RegistryAuthorArticle): boolea
   }
 }
 
+
+function extractXHandleFromRegistryUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^(?:www|mobile)\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return null;
+    const first = parsed.pathname.split("/").filter(Boolean)[0] || "";
+    const clean = first.replace(/^@/, "").trim().toLowerCase();
+    return /^[a-z0-9_]{1,15}$/.test(clean) ? clean : null;
+  } catch {
+    return null;
+  }
+}
+
+function isXWorkMismatchedToRecordIdentity(
+  article: RegistryAuthorArticle,
+  expectedHandle: string | null
+): boolean {
+  const urlHandle = extractXHandleFromRegistryUrl(article.url);
+  if (!urlHandle) return false;
+  const kind = normalizeAuthorContentKind(article.content_kind, {
+    url: article.url,
+    title: article.title,
+    audioUrl: article.audio_url,
+  });
+  if (kind !== "x_article") return false;
+  // X bibliography entries must be attributable to this exact author identity. A structural
+  // `/article/` URL proves long-form type, but not authorship unless its embedded handle matches.
+  return !expectedHandle || urlHandle.toLowerCase() !== expectedHandle.toLowerCase();
+}
+
 /**
  * Auto-heals a cached or incoming AuthorRegistryRecord by purging poisoned non-work items
  * (chrome/storefront/taxonomy/CV downloads/retail search pages) via `isCleanAuthorWorkItem`
@@ -487,6 +518,9 @@ export function healAuthorRegistryRecord(
     authorName: record.display_name || record.normalized_name || null,
     isPersonalSite: Boolean(record.is_personal_site),
   };
+  const expectedXHandle = [record.profile_url, ...(record.same_as || [])]
+    .map((url) => (url ? extractXHandleFromRegistryUrl(url) : null))
+    .find((handle): handle is string => Boolean(handle)) || null;
 
   const healedArticles: RegistryAuthorArticle[] = [];
   let droppedCount = 0;
@@ -502,7 +536,11 @@ export function healAuthorRegistryRecord(
       droppedCount += 1;
       continue;
     }
-    if (isLegacyUnverifiedXRegistryWork(raw) || !isCleanAuthorWorkItem(raw, cleanOptions)) {
+    if (
+      isLegacyUnverifiedXRegistryWork(raw) ||
+      isXWorkMismatchedToRecordIdentity(raw, expectedXHandle) ||
+      !isCleanAuthorWorkItem(raw, cleanOptions)
+    ) {
       droppedCount += 1;
       continue;
     }

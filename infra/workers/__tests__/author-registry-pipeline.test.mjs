@@ -1257,13 +1257,30 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       isPersonalSite: false,
     });
     const nowIso = new Date().toISOString();
-    const xPosts = Array.from({ length: 20 }, (_, index) => ({
-      title: `Status update ${index + 1}`,
-      url: `https://x.com/sparseessayist/status/${200 + index}`,
-      published_at: nowIso,
-      source_domain: "x.com",
-      content_kind: "x_article",
-    }));
+    const xPosts = [
+      ...Array.from({ length: 20 }, (_, index) => ({
+        title: `Status update ${index + 1}`,
+        url: `https://x.com/sparseessayist/status/${200 + index}`,
+        published_at: nowIso,
+        source_domain: "x.com",
+        content_kind: "x_article",
+      })),
+      {
+        title: "Foreign structural X article must not be attributed here",
+        url: "https://x.com/otherwriter/article/999",
+        published_at: nowIso,
+        source_domain: "x.com",
+        content_kind: "x_article",
+      },
+      {
+        title: "Foreign verified X status must not be attributed here",
+        url: "https://x.com/otherwriter/status/999",
+        published_at: nowIso,
+        source_domain: "x.com",
+        content_kind: "x_article",
+        x_article_verified: true,
+      },
+    ];
     await saveAuthorRegistryRecord(
       { CONTENT_BUCKET: bucket },
       {
