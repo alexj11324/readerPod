@@ -12,6 +12,7 @@
 
 import { parseHTML } from "linkedom/worker";
 import { parseCanonicalFeed } from "./feed-parser";
+import { sha256Hex } from "./r2-cache";
 import { sanitizeArticleUrlForPersistence } from "./author-url";
 import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
 import {
@@ -156,6 +157,8 @@ export interface ResolvedAuthorArticle {
   byline_authors?: string[];
   evidence_url?: string | null;
   evidence_source_url?: string | null;
+  google_news_decode_failed?: boolean;
+  google_news_decode_reason?: string;
   x_article_verified?: boolean;
   x_article_id?: string;
   x_source_post_id?: string;
@@ -2823,7 +2826,13 @@ async function verifyGoogleNewsRecallCandidates(
         author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
       };
     }),
-    incomplete: verification.incomplete,
+    incomplete:
+      verification.incomplete ||
+      candidates.some(
+        (candidate) =>
+          candidate.google_news_decode_failed === true &&
+          candidate.google_news_decode_reason !== "google_news_decode_not_requested"
+      ),
   };
 }
 
@@ -2831,16 +2840,113 @@ function isGoogleNewsRecallEnabled(env?: AuthorResolveEnv | RssHubEnv): boolean 
   return (env?.GOOGLE_NEWS_RECALL_ENABLED || "").trim().toLowerCase() !== "false";
 }
 
-async function fetchGoogleNewsRssArticles(
+const GOOGLE_NEWS_DECODE_CACHE_PREFIX = "authors/google-news-decode/v1/";
+const GOOGLE_NEWS_DECODE_POSITIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const GOOGLE_NEWS_DECODE_NEGATIVE_TTL_MS = 24 * 60 * 60 * 1000;
+const GOOGLE_NEWS_DECODE_TRANSIENT_TTL_MS = 10 * 60 * 1000;
+const GOOGLE_NEWS_DECODE_PER_AUTHOR_BUDGET = 16;
+const GOOGLE_NEWS_DECODE_CONCURRENCY = 2;
+
+interface GoogleNewsDecodeBudget {
+  remaining: number;
+  inFlightByUrl: Map<string, Promise<{ targetUrl: string | null; reason?: string }>>;
+}
+
+function createGoogleNewsDecodeBudget(maxDecodes = GOOGLE_NEWS_DECODE_PER_AUTHOR_BUDGET): GoogleNewsDecodeBudget {
+  return { remaining: Math.max(0, maxDecodes), inFlightByUrl: new Map() };
+}
+
+function isTransientGoogleNewsDecodeReason(reason: string | undefined): boolean {
+  return Boolean(reason && (/google_news_(?:wrapper|decode)_http_(?:429|5\d\d)/.test(reason) || /timeout|error/.test(reason)));
+}
+
+export async function resolveGoogleNewsArticleUrlCachedForAuthorRecall(
+  articleUrl: string,
+  env?: AuthorResolveEnv
+): Promise<{ targetUrl: string | null; reason?: string }> {
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return resolveGoogleNewsArticleUrl(articleUrl);
+  const hash = await sha256Hex(articleUrl);
+  const key = `${GOOGLE_NEWS_DECODE_CACHE_PREFIX}${hash}.json`;
+  try {
+    const cachedObject = await bucket.get(key);
+    if (cachedObject) {
+      const cached = (await cachedObject.json()) as { targetUrl?: string | null; reason?: string; cachedAt?: string };
+      const ageMs = Date.now() - Date.parse(cached.cachedAt || "");
+      const ttlMs = cached.targetUrl
+        ? GOOGLE_NEWS_DECODE_POSITIVE_TTL_MS
+        : isTransientGoogleNewsDecodeReason(cached.reason)
+          ? GOOGLE_NEWS_DECODE_TRANSIENT_TTL_MS
+          : GOOGLE_NEWS_DECODE_NEGATIVE_TTL_MS;
+      if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < ttlMs) {
+        return { targetUrl: cached.targetUrl || null, reason: cached.reason };
+      }
+    }
+  } catch {
+    // Cache reads are an optimization; never let them disable recall.
+  }
+
+  const decoded = await resolveGoogleNewsArticleUrl(articleUrl);
+  try {
+    await bucket.put(
+      key,
+      JSON.stringify({ targetUrl: decoded.targetUrl || null, reason: decoded.reason || null, cachedAt: new Date().toISOString() }),
+      { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+    );
+  } catch {
+    // Cache writes are best-effort; the decode result itself is still usable.
+  }
+  return decoded;
+}
+
+async function resolveGoogleNewsWrapperWithBudget(
+  articleUrl: string,
+  env: AuthorResolveEnv | undefined,
+  budget: GoogleNewsDecodeBudget | undefined
+): Promise<{ targetUrl: string | null; reason?: string }> {
+  if (!budget) return resolveGoogleNewsArticleUrlCachedForAuthorRecall(articleUrl, env);
+  const existing = budget.inFlightByUrl.get(articleUrl);
+  if (existing) return existing;
+  if (budget.remaining <= 0) return { targetUrl: null, reason: "google_news_decode_budget_exhausted" };
+  budget.remaining -= 1;
+  const pending = resolveGoogleNewsArticleUrlCachedForAuthorRecall(articleUrl, env).catch(() => ({
+    targetUrl: null,
+    reason: "google_news_decode_error",
+  }));
+  budget.inFlightByUrl.set(articleUrl, pending);
+  return pending;
+}
+
+async function mapWithConcurrency<T, U>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<U>
+): Promise<U[]> {
+  const out: U[] = new Array(items.length);
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      out[index] = await mapper(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+async function fetchGoogleNewsRssArticlesDetailed(
   authorName: string,
   publisherDomain?: string | null,
   shouldDecodeWrapper?: (title: string) => boolean,
   queryModifier?: string | null,
-  maxEntries: number = 60
-): Promise<ResolvedAuthorArticle[]> {
+  maxEntries: number = 60,
+  env?: AuthorResolveEnv,
+  decodeBudget?: GoogleNewsDecodeBudget
+): Promise<{ articles: ResolvedAuthorArticle[]; incomplete: boolean }> {
   const trimmed = authorName.trim();
   if (!trimmed || trimmed.includes(".") || trimmed.split(/\s+/).length < 2) {
-    return [];
+    return { articles: [], incomplete: false };
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
@@ -2858,20 +2964,20 @@ async function fetchGoogleNewsRssArticles(
         Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
       },
     });
-    if (!resp.ok) return [];
+    if (!resp.ok) return { articles: [], incomplete: true };
     const xml = (await resp.text()).slice(0, 500_000);
     const parsedFeed = parseCanonicalFeed(xml, rssUrl, { maxEntries: 60 });
-    if (!parsedFeed) return [];
+    if (!parsedFeed) return { articles: [], incomplete: true };
     const items: ResolvedAuthorArticle[] = [];
     const entries = parsedFeed.entries.slice(0, Math.max(1, Math.min(60, maxEntries)));
-    const decodedTargets = await Promise.all(
-      entries.map((entry) => {
-        if (!isGoogleNewsArticleUrl(entry.url)) return Promise.resolve({ targetUrl: null });
-        const titleForDecision = entry.title || "";
-        if (shouldDecodeWrapper && !shouldDecodeWrapper(titleForDecision)) return Promise.resolve({ targetUrl: null });
-        return resolveGoogleNewsArticleUrl(entry.url).catch(() => ({ targetUrl: null }));
-      })
-    );
+    const decodedTargets = await mapWithConcurrency(entries, GOOGLE_NEWS_DECODE_CONCURRENCY, (entry) => {
+      if (!isGoogleNewsArticleUrl(entry.url)) return Promise.resolve({ targetUrl: null });
+      const titleForDecision = entry.title || "";
+      if (shouldDecodeWrapper && !shouldDecodeWrapper(titleForDecision)) {
+        return Promise.resolve({ targetUrl: null, reason: "google_news_decode_not_requested" });
+      }
+      return resolveGoogleNewsWrapperWithBudget(entry.url, env, decodeBudget);
+    });
     for (let index = 0; index < entries.length; index += 1) {
       const entry = entries[index];
       let title = entry.title;
@@ -2881,6 +2987,7 @@ async function fetchGoogleNewsRssArticles(
       }
       if (!title || !entry.url.startsWith("http")) continue;
       const resolvedTarget = decodedTargets[index]?.targetUrl || null;
+      const decodeReason = decodedTargets[index]?.reason || null;
       const canonicalUrl = resolvedTarget || entry.url;
       const publisherSourceUrl = entry.source_url || null;
       items.push({
@@ -2892,16 +2999,46 @@ async function fetchGoogleNewsRssArticles(
         source_name: sourceName,
         evidence_url: entry.url,
         evidence_source_url: publisherSourceUrl,
+        ...(decodeReason && !resolvedTarget && isGoogleNewsArticleUrl(entry.url)
+          ? { google_news_decode_failed: true, google_news_decode_reason: decodeReason }
+          : {}),
       });
     }
-    return items;
+    return {
+      articles: items,
+      incomplete: items.some(
+        (item) =>
+          item.google_news_decode_failed === true &&
+          item.google_news_decode_reason !== "google_news_decode_not_requested"
+      ),
+    };
   } catch {
-    return [];
+    return { articles: [], incomplete: true };
   } finally {
     clearTimeout(timer);
   }
 }
 
+
+export async function fetchGoogleNewsRssArticles(
+  authorName: string,
+  publisherDomain?: string | null,
+  shouldDecodeWrapper?: (title: string) => boolean,
+  queryModifier?: string | null,
+  maxEntries: number = 60,
+  env?: AuthorResolveEnv,
+  decodeBudget?: GoogleNewsDecodeBudget
+): Promise<ResolvedAuthorArticle[]> {
+  return (await fetchGoogleNewsRssArticlesDetailed(
+    authorName,
+    publisherDomain,
+    shouldDecodeWrapper,
+    queryModifier,
+    maxEntries,
+    env,
+    decodeBudget
+  )).articles;
+}
 interface WikimediaLicenseInfo {
   license: AvatarLicense;
   attribution: string | null;
@@ -4660,9 +4797,11 @@ export async function discoverOfficialArchiveFeedArticles(
         archiveSourceFeeds.push({
           layer: archiveLayer,
           sourceUrl: archiveFinalUrl,
-          feedUrl: layer1.feedUrl || layer1.discoveryFeedUrl || null,
-          rsshubRoute: layer1.rsshubRoute || layer1.discoveryRsshubRoute || null,
-          rsshubRouteSourceUrl: layer1.rsshubRouteSourceUrl || layer1.discoveryRsshubRouteSourceUrl || archiveFinalUrl,
+          feedUrl: layer1Succeeded ? layer1.feedUrl || layer1.discoveryFeedUrl || null : null,
+          rsshubRoute: layer1Succeeded ? layer1.rsshubRoute || layer1.discoveryRsshubRoute || null : null,
+          rsshubRouteSourceUrl: layer1Succeeded
+            ? layer1.rsshubRouteSourceUrl || layer1.discoveryRsshubRouteSourceUrl || archiveFinalUrl
+            : archiveFinalUrl,
         });
       }
       for (const sourceFeed of archiveSourceFeeds) {
@@ -5000,7 +5139,13 @@ export function mergeAuthorSourceFeedReferences(
     };
   };
   const identityKeyFor = (sourceFeed: AuthorSourceFeedReference): string =>
-    `${sourceFeed.layer}:${sourceFeed.sourceUrl || sourceFeed.rsshubRoute || sourceFeed.feedUrl || ""}`.toLowerCase();
+    (
+      canonicalIdentityComparisonKey(sourceFeed.sourceUrl) ||
+      canonicalIdentityComparisonKey(sourceFeed.rsshubRouteSourceUrl) ||
+      sourceFeed.rsshubRoute ||
+      canonicalIdentityComparisonKey(sourceFeed.feedUrl) ||
+      ""
+    ).toLowerCase();
   const exactKeyFor = (sourceFeed: AuthorSourceFeedReference): string =>
     `${identityKeyFor(sourceFeed)}:${sourceFeed.feedUrl || ""}:${sourceFeed.rsshubRoute || ""}`.toLowerCase();
 
@@ -5817,7 +5962,15 @@ async function enrichXAuthor(
   // Google News can supplement recall, but every candidate still needs deterministic/Jev
   // attribution verification before entering the bibliography.
   if (articles.length === 0 && displayName.split(/\s+/).length >= 2 && isGoogleNewsRecallEnabled(env)) {
-    const newsArticles = await fetchGoogleNewsRssArticles(displayName);
+    const newsArticles = await fetchGoogleNewsRssArticles(
+      displayName,
+      null,
+      undefined,
+      null,
+      24,
+      env,
+      createGoogleNewsDecodeBudget(8)
+    );
     const verifiedNews = await verifyGoogleNewsRecallCandidates(env, newsArticles.slice(0, 16), {
       authorName: displayName,
       primaryDomain: personalDomain || "x.com",
@@ -6425,13 +6578,25 @@ async function enrichMultiAuthorWriter(
   // author-name items can reveal publisher author archives that ordinary CMS probes miss;
   // those archives then enter the normal Layer 1/archive verification pipeline.
   if (rawAuthor.split(/\s+/).length >= 2 && isGoogleNewsRecallEnabled(env)) {
-    const targetedGoogleCandidates = await fetchGoogleNewsRssArticles(rawAuthor, domain);
-    const broadGoogleCandidates = domain
-      ? await fetchGoogleNewsRssArticles(rawAuthor, null, (title) => {
+    const googleDecodeBudget = createGoogleNewsDecodeBudget();
+    const targetedGoogleResult = await fetchGoogleNewsRssArticlesDetailed(
+      rawAuthor,
+      domain,
+      undefined,
+      null,
+      24,
+      env,
+      googleDecodeBudget
+    );
+    const targetedGoogleCandidates = targetedGoogleResult.articles;
+    const broadGoogleResult = domain
+      ? await fetchGoogleNewsRssArticlesDetailed(rawAuthor, null, (title) => {
           const sourceStripped = title.replace(/\s+-\s+[^-]+$/, "").trim();
           return normalizedExactPersonName(sourceStripped) === normalizedExactPersonName(rawAuthor);
-        })
-      : [];
+        }, null, 32, env, googleDecodeBudget)
+      : { articles: [], incomplete: false };
+    const broadGoogleCandidates = broadGoogleResult.articles;
+    if (targetedGoogleResult.incomplete || broadGoogleResult.incomplete) googleNewsAttributionIncomplete = true;
     const exactArchiveTitle = (title: string) => {
       const sourceStripped = title.replace(/\s+-\s+[^-]+$/, "").trim();
       return normalizedExactPersonName(sourceStripped) === normalizedExactPersonName(rawAuthor);
@@ -6446,19 +6611,31 @@ async function enrichMultiAuthorWriter(
       .sort((a, b) => b[1] - a[1])
       .slice(0, 6)
       .map(([host]) => host);
-    const expandedGoogleCandidates = (
-      await Promise.all(
-        expansionDomains.map((host) =>
-          fetchGoogleNewsRssArticles(rawAuthor, host, exactArchiveTitle).catch(() => [])
-        )
+    const expandedGoogleResults = await Promise.all(
+      expansionDomains.map((host) =>
+        fetchGoogleNewsRssArticlesDetailed(rawAuthor, host, exactArchiveTitle, null, 16, env, googleDecodeBudget).catch(() => ({
+          articles: [],
+          incomplete: true,
+        }))
       )
-    ).flat();
-    const articlesFacetGoogleCandidates = await fetchGoogleNewsRssArticles(
+    );
+    const expandedGoogleCandidates = expandedGoogleResults.flatMap((result) => result.articles);
+    const articlesFacetGoogleResult = await fetchGoogleNewsRssArticlesDetailed(
       rawAuthor,
       null,
       undefined,
-      "articles"
-    ).catch(() => []);
+      "articles",
+      24,
+      env,
+      googleDecodeBudget
+    ).catch(() => ({ articles: [], incomplete: true }));
+    const articlesFacetGoogleCandidates = articlesFacetGoogleResult.articles;
+    if (
+      expandedGoogleResults.some((result) => result.incomplete) ||
+      articlesFacetGoogleResult.incomplete
+    ) {
+      googleNewsAttributionIncomplete = true;
+    }
     googleNewsCandidates = Array.from(
       new Map(
         [...targetedGoogleCandidates, ...broadGoogleCandidates, ...expandedGoogleCandidates, ...articlesFacetGoogleCandidates].map((candidate) => [
@@ -6467,6 +6644,15 @@ async function enrichMultiAuthorWriter(
         ] as const)
       ).values()
     );
+    if (
+      googleNewsCandidates.some(
+        (candidate) =>
+          candidate.google_news_decode_failed === true &&
+          candidate.google_news_decode_reason !== "google_news_decode_not_requested"
+      )
+    ) {
+      googleNewsAttributionIncomplete = true;
+    }
     const discoveredArchiveUrls = new Set<string>();
     for (const candidate of googleNewsCandidates) {
       if (!isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, rawAuthor)) continue;
@@ -7362,7 +7548,15 @@ async function enrichPersonalSiteAuthor(
   // Universal Google News RSS fallback ONLY if neither feed nor HTML nor Firecrawl found articles;
   // candidates still require deterministic/Jev attribution verification.
   if (!feedUrl && articles.length === 0 && isGoogleNewsRecallEnabled(env)) {
-    const newsArticles = await fetchGoogleNewsRssArticles(displayName);
+    const newsArticles = await fetchGoogleNewsRssArticles(
+      displayName,
+      null,
+      undefined,
+      null,
+      24,
+      env,
+      createGoogleNewsDecodeBudget(8)
+    );
     const verifiedNews = await verifyGoogleNewsRecallCandidates(env, newsArticles.slice(0, 16), {
       authorName: displayName,
       primaryDomain: domain,
@@ -8184,20 +8378,32 @@ export async function handleAuthorArticlesPage(
           env
         )
       : Promise.resolve(null);
+    const googleContinuationDecodeBudget = createGoogleNewsDecodeBudget(8);
     const googleContinuationPromise = isGoogleNewsRecallEnabled(env)
       ? Promise.all([
-          fetchGoogleNewsRssArticles(record.display_name, null, undefined, "articles", 12),
+          fetchGoogleNewsRssArticlesDetailed(record.display_name, null, undefined, "articles", 12, env, googleContinuationDecodeBudget),
           ...(isXHost(record.domain)
             ? []
-            : [fetchGoogleNewsRssArticles(record.display_name, record.domain, undefined, null, 8)]),
-        ]).then((groups) => groups.flat())
+            : [fetchGoogleNewsRssArticlesDetailed(record.display_name, record.domain, undefined, null, 8, env, googleContinuationDecodeBudget)]),
+        ])
       : Promise.resolve([]);
-    const [continuation, xContinuation, googleContinuationCandidates] = await Promise.all([
+    const [continuation, xContinuation, googleContinuationResults] = await Promise.all([
       firecrawlContinuationPromise,
       recordXHandle ? fetchPublicXAuthorArticles(recordXHandle, record.display_name) : Promise.resolve(null),
       googleContinuationPromise,
     ]);
-    continuationDeepSearchSucceeded = continuation ? didFirecrawlDeepSearchSucceed(continuation) : false;
+    continuationDeepSearchSucceeded = isFirecrawlConfigured(env)
+      ? Boolean(continuation && didFirecrawlDeepSearchSucceed(continuation))
+      : true;
+    const googleContinuationCandidates = googleContinuationResults.flatMap((result) => result.articles);
+    const googleContinuationDecodeIncomplete =
+      googleContinuationResults.some((result) => result.incomplete) ||
+      googleContinuationCandidates.some(
+        (candidate) =>
+          candidate.google_news_decode_failed === true &&
+          candidate.google_news_decode_reason !== "google_news_decode_not_requested"
+      );
+    if (googleContinuationDecodeIncomplete) continuationDeepSearchSucceeded = false;
     if (recordXHandle) {
       continuationXEnumerationComplete =
         xContinuation?.enumerationComplete ?? record.x_articles_enumeration_complete === true;

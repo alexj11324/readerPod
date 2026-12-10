@@ -5,6 +5,7 @@ import {
   didFetchPrimaryBibliographySource,
   extractArticlesFromHtml,
   extractTargetPersonIdentityLinksFromHtml,
+  fetchGoogleNewsRssArticles,
   fetchPublicXAuthorArticles,
   handleAuthorResolve,
   isArticleStrictlyForXAuthor,
@@ -14,6 +15,7 @@ import {
   mergeAuthorSourceFeedReferences,
   mergeSameAsWithIdentityRevalidation,
   resolvePersistedAuthorSubscriptionReferences,
+  resolveGoogleNewsArticleUrlCachedForAuthorRecall,
   resolveXBioWebsiteIdentity,
 } from "../authors.ts";
 import { discoverAuthorViaLayer1, fetchAndParseFeed, mergeLayer1AuthorDiscoveryResults, parseFeedDocument } from "../author-rsshub.ts";
@@ -126,6 +128,130 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     assert.equal(merged.length, 2);
     assert.equal(merged[0].feedUrl, "https://newsletter.example.com/feed.xml");
     assert.equal(merged[1].feedUrl, "https://newsletter.example.com/feed-comments.xml");
+  });
+
+  it("supersedes a retired RSSHub route when the same archive moves to native RSS", () => {
+    const merged = mergeAuthorSourceFeedReferences(
+      [
+        {
+          layer: "native_rss",
+          sourceUrl: "https://publisher.example/author/jane-doe",
+          feedUrl: "https://publisher.example/author/jane-doe/rss.xml",
+          rsshubRoute: null,
+          rsshubRouteSourceUrl: null,
+        },
+      ],
+      [
+        {
+          layer: "rsshub",
+          sourceUrl: "https://publisher.example/author/jane-doe",
+          feedUrl: "https://rsshub.test/publisher/author/jane-doe",
+          rsshubRoute: "/publisher/author/jane-doe",
+          rsshubRouteSourceUrl: "https://publisher.example/author/jane-doe",
+        },
+      ]
+    );
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0]?.layer, "native_rss");
+    assert.equal(merged[0]?.feedUrl, "https://publisher.example/author/jane-doe/rss.xml");
+  });
+
+  it("caches positive and transient-negative Google News decode results in R2", async () => {
+    const originalFetch = globalThis.fetch;
+    const store = new Map();
+    const bucket = {
+      async get(key) {
+        const value = store.get(key);
+        if (value === undefined) return null;
+        return { async json() { return JSON.parse(value); } };
+      },
+      async put(key, value) { store.set(key, String(value)); },
+    };
+    const wrapperUrl = "https://news.google.com/rss/articles/testarticleid?oc=5";
+    const publisherUrl = "https://aeon.co/essays/we-need-to-rethink-global-capitalism-to-see-asias-role";
+    const dataP = '%.@.&quot;en-US&quot;,&quot;US&quot;,null,null,1,1,&quot;testarticleid&quot;,1,&quot;signature&quot;]';
+    const wrapperHtml = `<!doctype html><html><body><c-wiz data-p="${dataP}"></c-wiz></body></html>`;
+    let decodeCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === wrapperUrl) return new Response(wrapperHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+        if (url === "https://news.google.com/_/DotsSplashUi/data/batchexecute") {
+          decodeCalls += 1;
+          const inner = JSON.stringify(["garturlres", publisherUrl]);
+          return new Response(`')]}'\n${JSON.stringify([["wrb.fr", "Fbv4je", inner, null, null, "generic"]])}`, {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const first = await resolveGoogleNewsArticleUrlCachedForAuthorRecall(wrapperUrl, { CONTENT_BUCKET: bucket });
+      const second = await resolveGoogleNewsArticleUrlCachedForAuthorRecall(wrapperUrl, { CONTENT_BUCKET: bucket });
+      assert.equal(first.targetUrl, publisherUrl);
+      assert.equal(second.targetUrl, publisherUrl);
+      assert.equal(decodeCalls, 1);
+
+      decodeCalls = 0;
+      store.clear();
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === wrapperUrl) return new Response(wrapperHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+        if (url === "https://news.google.com/_/DotsSplashUi/data/batchexecute") {
+          decodeCalls += 1;
+          return new Response("rate limited", { status: 429 });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const negativeFirst = await resolveGoogleNewsArticleUrlCachedForAuthorRecall(wrapperUrl, { CONTENT_BUCKET: bucket });
+      const negativeSecond = await resolveGoogleNewsArticleUrlCachedForAuthorRecall(wrapperUrl, { CONTENT_BUCKET: bucket });
+      assert.equal(negativeFirst.targetUrl, null);
+      assert.equal(negativeFirst.reason, "google_news_decode_http_429");
+      assert.equal(negativeSecond.reason, "google_news_decode_http_429");
+      assert.equal(decodeCalls, 1, "a transient 429 negative decode should be cached instead of repeatedly hammering Google");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("bounds concurrent Google wrapper decoding and preserves 429s as incomplete decode state", async () => {
+    const originalFetch = globalThis.fetch;
+    const wrapperIds = ["one", "two", "three"];
+    const dataP = '%.@.&quot;en-US&quot;,&quot;US&quot;,null,null,1,1,&quot;testarticleid&quot;,1,&quot;signature&quot;]';
+    const wrapperHtml = `<!doctype html><html><body><c-wiz data-p="${dataP}"></c-wiz></body></html>`;
+    let decodeCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://news.google.com/rss/search?")) {
+          const items = wrapperIds.map((id) => `<item><title>Work ${id} - Example Source</title><link>https://news.google.com/rss/articles/${id}?oc=5</link><pubDate>Mon, 01 Jan 2026 00:00:00 GMT</pubDate></item>`).join("");
+          return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><title>Google News</title>${items}</channel></rss>`, {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (wrapperIds.some((id) => url === `https://news.google.com/rss/articles/${id}?oc=5`)) {
+          return new Response(wrapperHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+        }
+        if (url === "https://news.google.com/_/DotsSplashUi/data/batchexecute") {
+          decodeCalls += 1;
+          return new Response("rate limited", { status: 429 });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const articles = await fetchGoogleNewsRssArticles("Jane Doe", null, undefined, null, 3, {}, {
+        remaining: 2,
+        inFlightByUrl: new Map(),
+      });
+      assert.equal(decodeCalls, 2, "the per-author budget must cap wrapper decode attempts");
+      const failed = articles.filter((article) => article.google_news_decode_failed);
+      assert.equal(failed.length, 3);
+      assert.ok(failed.some((article) => article.google_news_decode_reason === "google_news_decode_http_429"));
+      assert.ok(failed.some((article) => article.google_news_decode_reason === "google_news_decode_budget_exhausted"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("accumulates verified publisher source feeds across sequential single-publisher refreshes", async () => {
@@ -2574,6 +2700,11 @@ describe("cross-publication official archive feed discovery", () => {
       assert.equal(result.articles.length, 1, "validated archive cards may still be recovered when the declared feed is rejected");
       assert.equal(result.articles[0]?.url, "https://news.example/articles/2025/01/verified-sven-essay");
       assert.deepEqual(result.feedUrls, [], "a rejected site-wide feed redirect must not become the author's subscription feed");
+      assert.deepEqual(
+        result.sourceFeeds.map((sourceFeed) => sourceFeed.feedUrl),
+        [null],
+        "archive-only fallback may persist archive provenance, but must not persist the rejected feed transport"
+      );
       assert.deepEqual(result.layers, ["native_rss"]);
     } finally {
       globalThis.fetch = originalFetch;
@@ -2818,6 +2949,7 @@ describe("cross-publication official archive feed discovery", () => {
       const resp = await handleAuthorResolve(req, undefined, {
         FIRECRAWL_API_KEY: "fc-official-feed-resolves-blocked-archive-test",
         RSSHUB_BASE_URL: "https://rsshub.test",
+        GOOGLE_NEWS_RECALL_ENABLED: "false",
       });
       assert.equal(resp.status, 200);
       const data = await resp.json();

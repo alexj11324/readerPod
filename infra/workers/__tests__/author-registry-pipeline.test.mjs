@@ -1842,6 +1842,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         {
           CONTENT_BUCKET: bucket,
           FIRECRAWL_API_KEY: "fc-test-deep-check",
+          GOOGLE_NEWS_RECALL_ENABLED: "false",
           AI: {
             async run(model, inputs) {
               const answers = {};
@@ -3028,6 +3029,113 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     }
   });
 
+  it("treats Google continuation 429s as retryable incomplete rather than exhaustion", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "writer-cache.example",
+      authorName: "Ada Lovelace",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        author_id: authorId,
+        domain: "writer-cache.example",
+        display_name: "Ada Lovelace",
+        normalized_name: "ada lovelace",
+        is_personal_site: false,
+        avatar_source_url: "https://writer-cache.example/ada.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://writer-cache.example/authors/ada-lovelace",
+        bio: "Mathematician.",
+        same_as: [],
+        articles: Array.from({ length: 20 }, (_, i) => ({
+          title: `Ada bibliography work ${i + 1}`,
+          url: `https://writer-cache.example/ada-work-${i + 1}`,
+          source_domain: "writer-cache.example",
+          content_kind: "article",
+        })),
+        article_count: 20,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://writer-cache.example/authors/ada-lovelace"],
+        next_archive_urls: [],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let googleCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.startsWith("https://news.google.com/rss/search")) {
+          googleCalls += 1;
+          if (googleCalls <= 2) {
+            return new Response("rate limited", { status: 429 });
+          }
+          return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><title>Google News</title></channel></rss>`, {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const env = { CONTENT_BUCKET: bucket };
+      const firstResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env
+      );
+      assert.equal(firstResp.status, 200);
+      const first = await firstResp.json();
+      assert.equal(first.articles.length, 0);
+      const persistedAfterFailure = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(
+        persistedAfterFailure.record?.bibliography_exhausted,
+        false,
+        "a Google RSS 429 must remain retryable incomplete rather than becoming terminal exhaustion"
+      );
+
+      const retryableRecord = persistedAfterFailure.record;
+      assert.ok(retryableRecord);
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        {
+          ...retryableRecord,
+          bibliography_continuation_attempted_at: new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString(),
+        }
+      );
+      const secondResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env
+      );
+      assert.equal(secondResp.status, 200);
+      const persistedAfterRetry = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(
+        persistedAfterRetry.record?.bibliography_exhausted,
+        true,
+        "after the negative-cache window, a successful empty Google continuation may terminate"
+      );
+      assert.ok(googleCalls >= 3, "the retry must actually query Google again after the negative-cache window");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("bottom-scroll continuation searches beyond the initial 20-work page and exhausts only after a duplicate-free deep search", async () => {
     const bucket = createMemoryR2();
     const authorId = await computeDeterministicAuthorId({
@@ -3108,7 +3216,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         return new Response("Not Found", { status: 404 });
       };
 
-      const env = { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" };
+      const env = { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test", GOOGLE_NEWS_RECALL_ENABLED: "false" };
       const duplicateOnlyArchiveFetcher = async (pageUrl) => {
         archiveFetchCalls += 1;
         return {
