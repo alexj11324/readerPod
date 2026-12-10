@@ -9,7 +9,8 @@ export type EdgeAIGatewayTrigger =
   | "user_tap_tts"
   | "system_library_backfill"
   | "system_discover_jev"
-  | "system_author_enrichment";
+  | "system_author_enrichment"
+  | "system_publisher_brand_enrichment";
 
 export function edgeAIGatewayMetadataFields(
   action: string,
