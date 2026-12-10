@@ -1054,4 +1054,11 @@ extension ArticleReaderView {
 
     var formattedPublishDate: String { (liveItem.publishedAt ?? liveItem.savedAt).formatted(date: .abbreviated, time: .omitted) }
 
+    var appearanceLayoutKey: String {
+        "\(store.appearance.fontFamily.rawValue)-\(store.appearance.chineseFontFamily.rawValue)-\(store.appearance.fontSize)-\(store.appearance.lineSpacing)-\(store.appearance.marginWidth.rawValue)"
+    }
+    var readerArticleTaskKey: String { liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID }
+    var isBookmarked: Bool { store.isItemSavedInQueue(liveItem) }
+    var theme: ReaderTheme { store.appearance.theme }
+    var targetLanguage: SupportedLanguage { store.languagePreferences.preferredReadLanguage }
 }

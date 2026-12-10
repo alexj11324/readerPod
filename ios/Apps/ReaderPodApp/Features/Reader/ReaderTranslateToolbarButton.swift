@@ -114,6 +114,19 @@ public enum ReaderTranslationPolicy {
             && needsTranslation
     }
 
+    /// Cache-only result of an external target-language change. Preference/sync changes are not
+    /// translation-generation commands, so uncached targets return to Original rather than showing
+    /// untranslated plain text inside a translated layout.
+    public static func cacheOnlyDisplayModeAfterTargetLanguageChange(
+        currentMode: ReaderLanguageMode,
+        needsTranslation: Bool,
+        hasCompleteCachedTranslation: Bool
+    ) -> ReaderLanguageMode {
+        guard needsTranslation else { return .original }
+        guard currentMode == .bilingual || currentMode == .fullTranslation, hasCompleteCachedTranslation else { return .original }
+        return currentMode
+    }
+
     /// Whether automatic translation mode can be shown entirely from finalized cached/offline
     /// translations. Opening an article must never use this preference to trigger a network
     /// generation request; cache misses remain in original mode until an explicit Translate action.
@@ -218,9 +231,6 @@ public struct ReaderTranslateToolbarButton: View {
                 Button {
                     let nextEnabled = !isAutoTranslateActiveForArticle
                     ReaderTranslationPolicy.setAutoTranslate(nextEnabled, for: articleLanguage)
-                    if nextEnabled && displayMode == .original {
-                        onSelectMode(ReaderTranslationPolicy.preferredTranslationLayout)
-                    }
                 } label: {
                     if isAutoTranslateActiveForArticle {
                         Label("Stop Auto-Showing \(langName) Translations", systemImage: "xmark.circle")

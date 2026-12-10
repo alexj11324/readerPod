@@ -28,7 +28,7 @@ public struct ArticleReaderView: View {
     @State var pushedSimilarArticle: LibraryItemViewModel? = nil
 
     @State private var languageMode: ReaderLanguageMode = .original
-    @State private var translationGenerationApproved: Bool = false
+    @State private var translationGenerationApprovedTargetLanguage: SupportedLanguage? = nil
     @State private var hasUserDisabledTranslation: Bool = false
     @State private var detectedArticleLanguage: ArticleLanguageCode = "en"
     @State private var activeLocatorID: String?
@@ -150,13 +150,7 @@ public struct ArticleReaderView: View {
         }
     }
 
-    private var appearanceLayoutKey: String {
-        "\(store.appearance.fontFamily.rawValue)-\(store.appearance.chineseFontFamily.rawValue)-\(store.appearance.fontSize)-\(store.appearance.lineSpacing)-\(store.appearance.marginWidth.rawValue)"
-    }
     var liveItem: LibraryItemViewModel { store.resolvedLibraryItem(for: previewItem ?? item) }
-    private var readerArticleTaskKey: String { liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID }
-    private var isBookmarked: Bool { store.isItemSavedInQueue(liveItem) }
-    private var theme: ReaderTheme { store.appearance.theme }
     private var effectiveThemeColorScheme: ColorScheme { theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light) }
     private var hasQueuedPlaceholderBlock: Bool { liveItem.importStatus == "queued" || liveItem.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") } }
     private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
@@ -182,7 +176,6 @@ public struct ArticleReaderView: View {
         return enriched
     }
 
-    private var targetLanguage: SupportedLanguage { store.languagePreferences.preferredReadLanguage }
     private func activeDisplayText(for block: ContentBlock) -> String {
         let translated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
             ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
@@ -311,7 +304,7 @@ public struct ArticleReaderView: View {
                                         isOfflineMode: store.isOfflineMode,
                                         theme: theme,
                                         onRetry: { Task {
-                                            translationGenerationApproved = true
+                                            translationGenerationApprovedTargetLanguage = targetLanguage
                                             await requestLiveTranslationsIfNeeded()
                                         } }
                                     )
@@ -588,7 +581,7 @@ public struct ArticleReaderView: View {
                 previewItem = nil
                 completedExtractionTaskKey = nil
                 hasUserDisabledTranslation = false
-                translationGenerationApproved = false
+                translationGenerationApprovedTargetLanguage = nil
                 findController.requestDismissFindNavigator()
                 findController.clearResults()
                 scrollMetrics.blockFrames.removeAll()
@@ -637,7 +630,20 @@ public struct ArticleReaderView: View {
                 if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: newLang) {
                     languageMode = .original
                 } else if languageMode == .bilingual || languageMode == .fullTranslation {
-                    Task { await requestLiveTranslationsIfNeeded() }
+                    if translationGenerationApprovedTargetLanguage == newLang {
+                        Task { await requestLiveTranslationsIfNeeded() }
+                    } else {
+                        languageMode = ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                            currentMode: languageMode,
+                            needsTranslation: true,
+                            hasCompleteCachedTranslation: ReaderTranslationPolicy.hasCompleteCachedTranslation(
+                                articleID: liveItem.articleID,
+                                title: liveItem.title,
+                                blocks: displayBlocks,
+                                targetLanguage: newLang
+                            )
+                        )
+                    }
                 }
                 if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
                     store.audioPlayer.syncReadingLanguage(isTranslated: languageMode != .original, targetLanguage: newLang)
@@ -798,7 +804,7 @@ public struct ArticleReaderView: View {
             withAnimation(.snappy(duration: 0.2)) { languageMode = .original }
         } else {
             hasUserDisabledTranslation = false
-            translationGenerationApproved = true
+            translationGenerationApprovedTargetLanguage = targetLanguage
             withAnimation(.snappy(duration: 0.2)) { languageMode = ReaderTranslationPolicy.preferredTranslationLayout }
         }
     }
@@ -837,7 +843,7 @@ public struct ArticleReaderView: View {
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: targetLanguage)
                 } else {
                     hasUserDisabledTranslation = false
-                    translationGenerationApproved = true
+                    translationGenerationApprovedTargetLanguage = targetLanguage
                     ReaderTranslationPolicy.setPreferredTranslationLayout(mode)
                 }
                 withAnimation(.snappy(duration: 0.2)) { languageMode = mode }
@@ -849,10 +855,10 @@ public struct ArticleReaderView: View {
                     withAnimation(.snappy(duration: 0.2)) { languageMode = .original }
                 } else if languageMode == .original {
                     hasUserDisabledTranslation = false
-                    translationGenerationApproved = true
+                    translationGenerationApprovedTargetLanguage = lang
                     withAnimation(.snappy(duration: 0.2)) { languageMode = ReaderTranslationPolicy.preferredTranslationLayout }
                 } else {
-                    translationGenerationApproved = true
+                    translationGenerationApprovedTargetLanguage = lang
                 }
             }
         )
@@ -1035,7 +1041,7 @@ public struct ArticleReaderView: View {
     }
     private func requestLiveTranslationsIfNeeded() async {
         guard ReaderTranslationPolicy.allowsTranslationGenerationRequest(
-            translationGenerationApproved: translationGenerationApproved,
+            translationGenerationApproved: translationGenerationApprovedTargetLanguage == targetLanguage,
             languageMode: languageMode,
             needsTranslation: LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
         ) else { return }

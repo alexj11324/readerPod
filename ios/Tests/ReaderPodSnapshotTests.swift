@@ -1056,6 +1056,35 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
         )
     }
 
+    func testCacheOnlyTargetLanguageChangeFallsBackToOriginalWhenUncached() {
+        XCTAssertEqual(
+            ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                currentMode: .fullTranslation,
+                needsTranslation: true,
+                hasCompleteCachedTranslation: false
+            ),
+            .original,
+            "A preference/sync target-language change must not leave uncached original text inside translated layout."
+        )
+        XCTAssertEqual(
+            ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                currentMode: .bilingual,
+                needsTranslation: true,
+                hasCompleteCachedTranslation: true
+            ),
+            .bilingual,
+            "A complete saved translation may continue to be displayed after the target changes."
+        )
+        XCTAssertEqual(
+            ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                currentMode: .fullTranslation,
+                needsTranslation: false,
+                hasCompleteCachedTranslation: true
+            ),
+            .original
+        )
+    }
+
     func testAutomaticTranslationModeRequiresCompleteCachedTitleAndEveryBlock() {
         let blocks = [
             ContentBlock(
