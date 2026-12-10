@@ -705,6 +705,45 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
+  it("preserves unresolved direct input state across later refreshes", async () => {
+    const originalFetch = globalThis.fetch;
+    const store = new Map();
+    const bucket = {
+      async get(key) {
+        const value = store.get(key);
+        if (value === undefined) return null;
+        return {
+          async json() { return JSON.parse(value); },
+          async text() { return value; },
+          async arrayBuffer() { return new TextEncoder().encode(value).buffer; },
+        };
+      },
+      async put(key, value) { store.set(key, String(value)); },
+      async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+    };
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+      const inputUrl = "https://publisher.example/articles/blocked-direct-input";
+      const first = await handleAuthorResolve(
+        new Request(`https://api.readerpod.internal/v1/authors/resolve?domain=publisher.example&author=Jane%20Doe&url=${encodeURIComponent(inputUrl)}&refresh=1`),
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      const firstPayload = await first.json();
+      assert.equal(firstPayload.unresolved_direct_article_url, inputUrl);
+
+      const second = await handleAuthorResolve(
+        new Request("https://api.readerpod.internal/v1/authors/resolve?domain=publisher.example&author=Jane%20Doe&refresh=1"),
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      const secondPayload = await second.json();
+      assert.equal(secondPayload.unresolved_direct_article_url, inputUrl);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("uses X timeline links only as verified external article candidates", async () => {
     const originalFetch = globalThis.fetch;
     try {

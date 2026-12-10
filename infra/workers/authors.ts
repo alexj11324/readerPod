@@ -4274,7 +4274,7 @@ async function enqueueIncompleteAuthorRevalidation(
       authorId: record.author_id,
       domain: record.domain,
       authorName: record.display_name,
-      articleUrl: params?.articleUrl ?? null,
+      articleUrl: params?.articleUrl ?? record.unresolved_direct_article_url ?? null,
       handle: params?.handle ?? null,
       trigger: "incomplete_revalidate",
       // Strategy-upgrade revalidation uses a forced refresh when it runs, but still respects
@@ -5001,7 +5001,7 @@ async function finalizeAndPersistAuthorRecord(
     : await deduplicateAndMergeArticles([], cleanIncomingArticles, MAX_PERSISTED_AUTHOR_ARTICLES);
   const persistedArticles = mergedArticlesResult.merged;
   const unresolvedDirectArticleUrl = (() => {
-    const directUrl = (params.directArticleUrl || "").trim();
+    const directUrl = (params.directArticleUrl || existingRecord?.unresolved_direct_article_url || "").trim();
     if (!directUrl) return null;
     const directKey = canonicalArticleMatchKey(directUrl);
     if (!directKey) return null;
