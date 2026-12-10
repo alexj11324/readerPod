@@ -1,3 +1,4 @@
+import { getContainer } from "@cloudflare/containers";
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 
 export const RSS_POLL_QUEUE_NAME = "readerpod-rss-poll";
@@ -14,6 +15,7 @@ export interface IngestionEnv {
   RSS_QUEUE: Queue<RssPollQueueMessage>;
   INGESTION_DLQ: Queue<DeadLetterMessage>;
   RSS_INGESTION_WORKFLOW: Workflow<RssIngestionParams>;
+  DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
   BACKEND_ORIGIN?: string;
   INTERNAL_WORKER_SECRET?: string;
   WORKER_SHARED_SECRET?: string;
@@ -169,9 +171,35 @@ function buildBackendHeaders(env: IngestionEnv, idempotencyKey: string): Headers
 
 function requireBackendOrigin(env: IngestionEnv): string {
   if (!env.BACKEND_ORIGIN) {
-    throw new RetryableIngestionError("BACKEND_ORIGIN binding not configured", 503);
+    throw new RetryableIngestionError("DJANGO_BACKEND or BACKEND_ORIGIN binding not configured", 503);
   }
   return env.BACKEND_ORIGIN.replace(/\/+$/, "");
+}
+
+async function fetchBackend(
+  env: IngestionEnv,
+  path: string,
+  init: {
+    method: "GET" | "POST";
+    idempotencyKey: string;
+    body?: unknown;
+  }
+): Promise<Response> {
+  const requestInit: RequestInit = {
+    method: init.method,
+    headers: buildBackendHeaders(env, init.idempotencyKey),
+    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+  };
+
+  // Workflows run outside the edge request path but still receive the Worker's bindings.
+  // Use the existing container binding rather than looping back through the public edge endpoint.
+  if (env.DJANGO_BACKEND) {
+    const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+    return container.fetch(new Request(`https://django.readerpod.internal${path}`, requestInit));
+  }
+
+  const origin = requireBackendOrigin(env);
+  return fetch(`${origin}${path}`, requestInit);
 }
 
 async function postBackendJson<TResponse>(
@@ -180,11 +208,10 @@ async function postBackendJson<TResponse>(
   payload: unknown,
   idempotencyKey: string
 ): Promise<TResponse> {
-  const origin = requireBackendOrigin(env);
-  const response = await fetch(`${origin}${path}`, {
+  const response = await fetchBackend(env, path, {
     method: "POST",
-    headers: buildBackendHeaders(env, idempotencyKey),
-    body: JSON.stringify(payload),
+    idempotencyKey,
+    body: payload,
   });
 
   if (response.ok) {
@@ -369,10 +396,9 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
           ];
         }
 
-        const origin = requireBackendOrigin(this.env);
-        const response = await fetch(`${origin}/v1/internal/feeds/due`, {
+        const response = await fetchBackend(this.env, "/v1/internal/feeds/due", {
           method: "GET",
-          headers: buildBackendHeaders(this.env, `${idempotencyKey}:due`),
+          idempotencyKey: `${idempotencyKey}:due`,
         });
         if (!response.ok) {
           throw new RetryableIngestionError(
