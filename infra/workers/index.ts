@@ -401,6 +401,41 @@ async function resolveDiscoverSignalUserId(
   return verified.ok && verified.sub ? verified.sub : undefined;
 }
 
+
+async function discoverRequestWithVerifiedUser(request: Request, verifiedUserId?: string): Promise<Request> {
+  const targetUrl = new URL(request.url);
+  if (request.method === "GET" || request.method === "HEAD") {
+    if (verifiedUserId) {
+      targetUrl.searchParams.set("user_id", verifiedUserId);
+    } else {
+      targetUrl.searchParams.delete("user_id");
+    }
+    return new Request(targetUrl.toString(), request);
+  }
+
+  const bodyText = await request.text();
+  let nextBody = bodyText;
+  try {
+    const parsed = JSON.parse(bodyText) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const mutable = parsed as Record<string, unknown>;
+      if (verifiedUserId) {
+        mutable.user_id = verifiedUserId;
+      } else {
+        delete mutable.user_id;
+      }
+      nextBody = JSON.stringify(mutable);
+    }
+  } catch {
+    // Malformed JSON remains malformed for the route's normal validation path.
+  }
+  return new Request(targetUrl.toString(), {
+    method: request.method,
+    headers: request.headers,
+    body: nextBody,
+  });
+}
+
 const PREEXTRACTED_ALLOWED_BLOCK_TYPES = new Set([
   "heading",
   "paragraph",
@@ -3884,6 +3919,8 @@ export default {
       request.method === "GET" &&
       (url.pathname === "/v1/discover/feed" || url.pathname.startsWith("/v1/discover/sections/"))
     ) {
+      const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
         ? decodeURIComponent(url.pathname.slice("/v1/discover/sections/".length)).replace(/\/+$/, "")
@@ -3896,7 +3933,7 @@ export default {
       const backendPromise = canUseBackend
         ? fetchDjangoContainer(
             env,
-            buildContainerForwardRequest(request, {
+            buildContainerForwardRequest(effectiveRequest, {
               verifiedApiUserId,
               workerSecret: getConfiguredWorkerSecret(env),
             })
@@ -3904,7 +3941,7 @@ export default {
         : null;
 
       if (url.pathname === "/v1/discover/feed") {
-        const edgeResp = await handleDiscoverFeed(request, env, ctx);
+        const edgeResp = await handleDiscoverFeed(effectiveRequest, env, ctx);
         const backendResp = backendPromise ? await backendPromise : null;
         if (backendResp?.status === 200) {
           try {
@@ -3952,10 +3989,12 @@ export default {
           }
         }
       }
-      return handleDiscoverSectionPage(request, slug, env, ctx);
+      return handleDiscoverSectionPage(effectiveRequest, slug, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
-      const replicationRequest = request.clone();
+      const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const effectiveRequest = await discoverRequestWithVerifiedUser(request, signalUserId);
+      const replicationRequest = effectiveRequest.clone();
       let replicationPayload: Record<string, unknown> | null = null;
       try {
         const parsed = await replicationRequest.clone().json();
@@ -3965,10 +4004,9 @@ export default {
       } catch {
         replicationPayload = null;
       }
-      const edgeResp = await handleDiscoverSignals(request, env, ctx);
+      const edgeResp = await handleDiscoverSignals(effectiveRequest, env, ctx);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       if (edgeResp.status < 300 && hasUserCredential && (env.DJANGO_BACKEND || containerFetchOverride)) {
-        const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
         const itemUrl = typeof replicationPayload?.item_url === "string" ? replicationPayload.item_url.trim() : "";
         const signal = typeof replicationPayload?.signal === "string" ? replicationPayload.signal.trim() : "";
         const validSignals = new Set(["open", "save", "thumbs_up", "thumbs_down", "dismiss", "undo_not_interested"]);

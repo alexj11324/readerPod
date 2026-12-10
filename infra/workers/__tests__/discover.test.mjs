@@ -693,68 +693,111 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   it("POST /v1/discover/signals records feedback into R2 and personalizes subsequent feeds", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
-
-    const dismissResp = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/signals", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          user_id: "user_abc",
-          item_url: "https://quantamagazine.org/articles/ai-models-1",
-          signal: "dismiss",
-          section: "top_picks",
+    try {
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-user-abc-token" ? { ok: true, sub: "user_abc" } : { ok: false, reason: "invalid" }
+      );
+      const authHeaders = {
+        "Content-Type": "application/json",
+        Authorization: "Bearer clerk-user-abc-token",
+      };
+      const dismissResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            user_id: "user_abc",
+            item_url: "https://quantamagazine.org/articles/ai-models-1",
+            signal: "dismiss",
+            section: "top_picks",
+          }),
         }),
-      }),
-      { CONTENT_BUCKET: bucket },
-      { waitUntil() {} }
-    );
-    assert.equal(dismissResp.status, 202);
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(dismissResp.status, 202);
 
-    const saveResp = await worker.fetch(
+      const saveResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            user_id: "user_abc",
+            item_url: "https://aeon.co/articles/deep-phil-1",
+            signal: "save",
+            topics: ["philosophy"],
+          }),
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(saveResp.status, 202);
+
+      const feedResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?user_id=spoofed_user", {
+          headers: { Authorization: "Bearer clerk-user-abc-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      const feed = await feedResp.json();
+      assert.equal(feed.personalization_state, "personalized");
+
+      const allCards = feed.sections.flatMap((s) => s.cards);
+      assert.equal(
+        allCards.some((c) => c.canonical_url === "https://quantamagazine.org/articles/ai-models-1"),
+        false,
+        "Dismissed article should be suppressed"
+      );
+      const savedCard = allCards.find((c) => c.canonical_url === "https://aeon.co/articles/deep-phil-1");
+      assert.ok(savedCard, "Saved article should appear in feed");
+      assert.equal(savedCard.is_saved, true);
+      assert.ok(bucket.store.has("discover/signals/user_abc.json"));
+      assert.equal(bucket.store.has("discover/signals/spoofed_user.json"), false);
+
+      // Invalid signal returns 400
+      const badSig = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ item_url: "https://aeon.co/x", signal: "invalid_type" }),
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(badSig.status, 400);
+    } finally {
+      setClerkJwtVerifierForTests(null);
+    }
+  });
+
+  it("unauthenticated user_id cannot create or read a server-side Discover profile", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const resp = await worker.fetch(
       new Request("https://api.readerpod.app/v1/discover/signals", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          user_id: "user_abc",
+          user_id: "forged_user",
           item_url: "https://aeon.co/articles/deep-phil-1",
           signal: "save",
-          topics: ["philosophy"],
         }),
       }),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
-    assert.equal(saveResp.status, 202);
+    assert.equal(resp.status, 202);
+    assert.equal(bucket.store.has("discover/signals/forged_user.json"), false);
 
     const feedResp = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/feed?user_id=user_abc"),
+      new Request("https://api.readerpod.app/v1/discover/feed?user_id=forged_user"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
     const feed = await feedResp.json();
-    assert.equal(feed.personalization_state, "personalized");
-
-    const allCards = feed.sections.flatMap((s) => s.cards);
-    assert.equal(
-      allCards.some((c) => c.canonical_url === "https://quantamagazine.org/articles/ai-models-1"),
-      false,
-      "Dismissed article should be suppressed"
-    );
-    const savedCard = allCards.find((c) => c.canonical_url === "https://aeon.co/articles/deep-phil-1");
-    assert.ok(savedCard, "Saved article should appear in feed");
-    assert.equal(savedCard.is_saved, true);
-
-    // Invalid signal returns 400
-    const badSig = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/signals", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ item_url: "https://aeon.co/x", signal: "invalid_type" }),
-      }),
-      { CONTENT_BUCKET: bucket },
-      { waitUntil() {} }
-    );
-    assert.equal(badSig.status, 400);
+    assert.equal(feed.personalization_state, "cold_start_anonymous");
+    assert.ok((feedResp.headers.get("Cache-Control") || "").startsWith("public, max-age=300"));
   });
 
   it("undo_not_interested removes Edge dismissal and reverses the matching negative signal weight", () => {
@@ -869,6 +912,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(queuedMessages.length, 1);
       assert.equal(queuedMessages[0].kind, "discover_user_signal");
       assert.equal(queuedMessages[0].api_user_id, "clerk-user-1");
+      assert.ok(bucket.store.has("discover/signals/clerk-user-1.json"));
+      assert.equal(bucket.store.has("discover/signals/spoofed-user-id.json"), false);
       assert.equal(queuedMessages[0].signal, "save");
       assert.match(queuedMessages[0].item_url, /evergreen-ai-classic/);
       assert.equal(replicationSeen.length, 0, "durable queueing must not duplicate via immediate forwarding");
