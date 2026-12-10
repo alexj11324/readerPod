@@ -1512,6 +1512,71 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     }
   });
 
+  it("marks a broad-search profile failure incomplete when targeted facets rediscover it", async () => {
+    const originalFetch = globalThis.fetch;
+    const scrapeCounts = new Map();
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          if (body?.query === '"Sven Beckert"' || body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [
+                  {
+                    title: "Sven Beckert, Contributor",
+                    url: "https://magazine.example/contributors/sven-beckert",
+                  },
+                ],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          scrapeCounts.set(body?.url, (scrapeCounts.get(body?.url) || 0) + 1);
+          if (body?.url === "https://magazine.example/contributors/sven-beckert") {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "# Access denied",
+                links: [],
+                metadata: { sourceURL: body.url, statusCode: 403 },
+              },
+            });
+          }
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          existingArticlesCount: 1,
+        },
+        { FIRECRAWL_API_KEY: "fc-rediscovered-blocked-profile-test" }
+      );
+
+      assert.equal(scrapeCounts.get("https://magazine.example/contributors/sven-beckert"), 1);
+      assert.equal(
+        result.targetedBibliographySearchCompleted,
+        false,
+        "a previously failed broad-search profile must become incomplete evidence once targeted search identifies it as bibliographic"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not treat a failed targeted author-archive scrape as completed deep search", async () => {
     const originalFetch = globalThis.fetch;
     const searchQueries = [];

@@ -303,6 +303,8 @@ export interface FirecrawlAuthorEnrichmentResult {
   attributionIncomplete?: boolean;
   /** True when the targeted bibliographic query facets either ran successfully or were unnecessary. */
   targetedBibliographySearchCompleted?: boolean;
+  /** True when targeted bibliographic search transport either ran successfully or was unnecessary. */
+  targetedBibliographyQueriesCompleted?: boolean;
   /** Exact high-precision targeted editorial archive URLs whose bounded scrape failed or was never attempted. */
   targetedEditorialArchiveFailures?: string[];
   /** Bounded raw HTML for high-precision targeted editorial archives, keyed by the exact archive URL scraped. */
@@ -4341,6 +4343,7 @@ export async function enrichAuthorViaFirecrawl(
     nextArchiveUrls: [],
     jevVerifiedCount: 0,
     targetedBibliographySearchCompleted: false,
+    targetedBibliographyQueriesCompleted: false,
     monitorPayload: null,
     errors: [],
   };
@@ -4385,6 +4388,7 @@ export async function enrichAuthorViaFirecrawl(
   let jevVerifiedCount = 0;
   let attributionIncomplete = false;
   let targetedBibliographySearchCompleted = true;
+  let targetedBibliographyQueriesCompleted = true;
 
   const cleanDomain = input.domain.trim().toLowerCase().replace(/^www\./, "");
   const cleanAuthor = input.authorName.trim();
@@ -4675,6 +4679,7 @@ export async function enrichAuthorViaFirecrawl(
     // The 4-profile cap is a cost bound, not a completeness signal.
     let discoveredProfileScrapeCount = 0;
     const attemptedProfileScrapeKeys = new Set<string>();
+    const failedProfileScrapeKeys = new Set<string>();
     const targetedProfileScore = (url: string): number => {
       const canon = canonicalizeFirecrawlUrl(url);
       return canon && targetedBibliographyProfileKeys.has(canon) ? 150 : 0;
@@ -4709,13 +4714,25 @@ export async function enrichAuthorViaFirecrawl(
         sameAs.add(candidateProfileUrl);
         if (isUrlInCanonicalSet(candidateProfileUrl, fetchedLedger)) continue;
         const provisionalCanon = canonicalizeFirecrawlUrl(candidateProfileUrl);
-        if (provisionalCanon && attemptedProfileScrapeKeys.has(provisionalCanon)) continue;
-        if (provisionalCanon) attemptedProfileScrapeKeys.add(provisionalCanon);
-        endpointsUsed.add("scrape");
         const isHighPrecisionEditorialArchive = Boolean(
           (provisionalCanon && targetedEditorialArchiveKeys.has(provisionalCanon)) ||
             isHighPrecisionEditorialArchiveUrl(candidateProfileUrl, cleanAuthor)
         );
+        if (provisionalCanon && attemptedProfileScrapeKeys.has(provisionalCanon)) {
+          if (
+            failedProfileScrapeKeys.has(provisionalCanon) &&
+            (targetedBibliographyProfileKeys.has(provisionalCanon) || isHighPrecisionEditorialArchive)
+          ) {
+            // A profile first discovered by broad search may fail before targeted facets establish
+            // that it is bibliographic evidence. Do not retry it, but once rediscovered by a targeted
+            // facet its known failure must still make deep discovery incomplete.
+            targetedBibliographySearchCompleted = false;
+            if (isHighPrecisionEditorialArchive) targetedEditorialArchiveFailureUrls.add(candidateProfileUrl);
+          }
+          continue;
+        }
+        if (provisionalCanon) attemptedProfileScrapeKeys.add(provisionalCanon);
+        endpointsUsed.add("scrape");
         if (isHighPrecisionEditorialArchive && provisionalCanon) {
           attemptedEditorialArchiveKeys.add(provisionalCanon);
         }
@@ -4743,6 +4760,9 @@ export async function enrichAuthorViaFirecrawl(
           // sparse bibliographies remain incomplete rather than falsely terminal-exhausted.
           targetedBibliographySearchCompleted = false;
           if (isHighPrecisionEditorialArchive) targetedEditorialArchiveFailureUrls.add(candidateProfileUrl);
+        }
+        if (candidateCanon && (!profileScraped || profileScraped.ok !== true)) {
+          failedProfileScrapeKeys.add(candidateCanon);
         }
         if (
           candidateCanon &&
@@ -4776,6 +4796,7 @@ export async function enrichAuthorViaFirecrawl(
       });
       if (!bibliographicRes.ok) {
         targetedBibliographySearchCompleted = false;
+        targetedBibliographyQueriesCompleted = false;
         if (bibliographicRes.error) {
           errors.push(`search:${bibliographicRes.error}`);
         }
@@ -5063,6 +5084,7 @@ export async function enrichAuthorViaFirecrawl(
     jevVerifiedCount,
     attributionIncomplete,
     targetedBibliographySearchCompleted,
+    targetedBibliographyQueriesCompleted,
     targetedEditorialArchiveFailures: Array.from(targetedEditorialArchiveFailureUrls).slice(0, 10),
     archiveHtmlByUrl: Object.keys(archiveHtmlByUrl).length > 0 ? archiveHtmlByUrl : undefined,
     monitorPayload,
