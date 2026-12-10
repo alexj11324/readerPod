@@ -1793,6 +1793,24 @@ function stripHtmlTags(value: string): string {
   return decodeHtmlEntities(value.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
 }
 
+const COMMON_INDEPENDENT_FEED_PATHS = [
+  "/feed/",
+  "/feed",
+  "/atom.xml",
+  "/rss.xml",
+  "/feed.xml",
+  "/index.xml",
+  "/blog/feed/",
+] as const;
+
+function wellKnownIndependentFeedCandidates(domain: string): string[] {
+  const host = normalizeHost(domain);
+  if (!host) return [];
+  const rootCandidates = COMMON_INDEPENDENT_FEED_PATHS.map((path) => `https://${host}${path}`);
+  const blogSubdomainCandidates = host.startsWith("blog.") ? [] : [`https://blog.${host}/feed/`, `https://blog.${host}/atom.xml`];
+  return [...rootCandidates, ...blogSubdomainCandidates];
+}
+
 export async function fetchHackerBlogPostsCandidates(options: {
   maxEntries?: number;
   minIntervalMs?: number;
@@ -1942,7 +1960,11 @@ export async function fetchHackerBlogPostsCandidates(options: {
         // A documented feed can still be verified even when the homepage itself is temporarily unreachable.
       }
       const discoveredFeedUrl = homepageHtml ? discoverFeedLinkFromHtml(homepageHtml, finalHomepageUrl) : null;
-      const feedCandidates = Array.from(new Set([detailFeedUrl, discoveredFeedUrl].filter((url): url is string => Boolean(url))));
+      const explicitFeedCandidates = [detailFeedUrl, discoveredFeedUrl].filter((url): url is string => Boolean(url));
+      const feedCandidates = Array.from(new Set([
+        ...explicitFeedCandidates,
+        ...(explicitFeedCandidates.length ? [] : wellKnownIndependentFeedCandidates(canonicalDomain)),
+      ]));
       const rankedKey = normalizeNameKey(entry.authorName);
       const rankedTitleIsNatural = (
         looksLikePersonStyledTitle(entry.authorName) ||
@@ -1982,7 +2004,7 @@ export async function fetchHackerBlogPostsCandidates(options: {
           if (
             rankedTitleIsNatural &&
             (observed.has(rankedKey) || feedTitleMatchesRankedPerson || homepageProvesRankedPerson) &&
-            (personNameMatchesDomain(entry.authorName, canonicalDomain) || homepageProvesRankedPerson || looksLikePersonalPseudonym(entry.authorName, canonicalDomain))
+            (!looksLikePersonalPseudonym(entry.authorName, canonicalDomain) || personNameMatchesDomain(entry.authorName, canonicalDomain) || homepageProvesRankedPerson)
           ) {
             verifiedName = entry.authorName;
           } else {

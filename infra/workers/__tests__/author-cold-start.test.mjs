@@ -760,6 +760,36 @@ describe("author cold-start selection", () => {
     assert.equal(result.rejected[0]?.reason, "hacker_blog_feed_author_unverified");
   });
 
+  it("verifies a ranked natural person through a well-known feed even when the publication domain differs", async () => {
+    const listHtml = `<html><body><table><tbody>
+      <tr><td class="num rank">6</td><td><a class="blog-cell" href="/blog/stratechery.com"><span><strong>Ben Thompson</strong><small>stratechery.com</small></span></a></td><td class="hide-sm top-post"><a href="/p/post">Post</a></td><td class="num">9</td><td class="num">900</td></tr>
+    </tbody></table></body></html>`;
+    const detailHtml = `<html><body>
+      <a class="btn primary" href="https://stratechery.com/">Visit stratechery.com</a>
+      <h3 class="post-title"><a href="https://stratechery.com/article">Article</a></h3>
+    </body></html>`;
+    const feed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Stratechery</title>
+      <item><title>Article</title><link>https://stratechery.com/article</link><author>Ben Thompson</author></item>
+      <item><title>Article 2</title><link>https://stratechery.com/article-2</link><author>Ben Thompson</author></item>
+    </channel></rss>`;
+    const result = await fetchHackerBlogPostsCandidates({
+      maxEntries: 1,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://hackerblogposts.com/blogs?")) return new Response(listHtml, { status: 200 });
+        if (url === "https://hackerblogposts.com/blog/stratechery.com") return new Response(detailHtml, { status: 200 });
+        if (url === "https://stratechery.com/feed/") return new Response(feed, { status: 200 });
+        return new Response("missing", { status: 404 });
+      },
+    });
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Ben Thompson");
+    assert.equal(result.candidates[0]?.feed_url, "https://stratechery.com/feed/");
+    assert.deepEqual(result.rejected, []);
+  });
+
   it("admits an eponymous personal pseudonym only when feed evidence verifies the same identity", () => {
     const result = selectColdStartCandidates([
       {
