@@ -67,6 +67,8 @@ FIRECRAWL_TRIGGER_MIN_ARTICLES = 5
 TARGET_INITIAL_ARTICLES = 20
 MAX_FIRECRAWL_SEARCH_LIMIT = 10
 MAX_ARTICLES_PER_AUTHOR = 40
+# Bound raw feed scanning while allowing filtered noise not to consume eligible work slots.
+MAX_FEED_RAW_ITEMS_SCANNED = 200
 DEFAULT_HTTP_TIMEOUT_SECONDS = 12.0
 MAX_HTML_BYTES = 750_000
 USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)"
@@ -107,6 +109,10 @@ _AUDIO_EXT_RE = re.compile(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", re.IGNORECASE
 _RETAIL_SEARCH_PATH_RE = re.compile(r"(?:^|/)s(?:/ref=[^/]*)?/?$", re.IGNORECASE)
 _RETAIL_SEARCH_QUERY_PARAMS = frozenset({"rh", "k", "field-keywords"})
 _RETAIL_PRODUCT_PATH_RE = re.compile(r"(?:^|/)(?:dp|gp/product)/[^/?#]+", re.IGNORECASE)
+_BOOK_METADATA_CATALOG_PATH_RE = re.compile(r"(?:^|/)(?:book/show|work/editions|works/editions)(?:/|$)", re.IGNORECASE)
+_BOOK_EDITORIAL_CONTINUATION_SEGMENTS = frozenset({"article", "backmatter", "chapter", "chapter-abstract", "division", "frontmatter", "section"})
+_EVENT_NOTICE_TITLE_RE = re.compile(r"^(?:book talk|author talk|author event|book signing|webinar)\b|\b(?:book talk|author event|book signing)\s*[:\-–—]", re.IGNORECASE)
+_GENERIC_INFO_OR_EDITIONS_TITLE_RE = re.compile(r"^(?:more info|\d+\s+editions?)(?:\s*[|—–-]\s*.*)?$", re.IGNORECASE)
 _PUBLISHER_AUDIO_PATH_RE = re.compile(r"(?:^|/)audio/[^/]+", re.IGNORECASE)
 _PODCAST_SLUG_SUFFIX_RE = re.compile(r"-podcast/?$", re.IGNORECASE)
 _PODCAST_TITLE_SUFFIX_RE = re.compile(r"[-–—|]\s*podcast\s*$", re.IGNORECASE)
@@ -549,14 +555,18 @@ class AuthorAcquisitionResult:
         return bool(self.avatar_url.strip())
 
     @property
+    def textual_articles_count(self) -> int:
+        return _count_textual_author_articles(self.articles)
+
+    @property
     def is_sufficient(self) -> bool:
-        return self.has_avatar and len(self.articles) >= MIN_SUFFICIENT_ARTICLES
+        return self.has_avatar and self.textual_articles_count >= MIN_SUFFICIENT_ARTICLES
 
     @property
     def needs_firecrawl_fallback(self) -> bool:
         return should_trigger_firecrawl_fallback(
             avatar_url=self.avatar_url,
-            articles_count=len(self.articles),
+            articles_count=_count_textual_author_articles(self.articles),
         )
 
 
@@ -1019,6 +1029,80 @@ def _extract_entry_cover_image(entry: Any) -> str:
     return str(entry.get("image") or "").strip()
 
 
+def _extract_entry_audio_url(entry: Any, *, feed_url: str) -> str:
+    """Extract a recording enclosure/media attachment from an RSS or Atom entry."""
+    for enc in entry.get("enclosures") or []:
+        if not isinstance(enc, dict):
+            continue
+        href = str(enc.get("href") or enc.get("url") or "").strip()
+        mime = str(enc.get("type") or "").strip().lower()
+        if href and (mime.startswith("audio/") or re.search(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", href, re.IGNORECASE)):
+            return urljoin(feed_url, href)
+    media_content = entry.get("media_content") or []
+    if isinstance(media_content, list):
+        for media in media_content:
+            if not isinstance(media, dict):
+                continue
+            url = str(media.get("url") or "").strip()
+            mime = str(media.get("type") or "").strip().lower()
+            medium = str(media.get("medium") or "").strip().lower()
+            if url and (mime.startswith("audio/") or medium == "audio"):
+                return urljoin(feed_url, url)
+    return ""
+
+
+def _extract_json_feed_audio_url(item: dict[str, Any], *, feed_url: str) -> str:
+    """Extract a JSON Feed audio attachment without treating event pages as non-media notices."""
+    attachments = item.get("attachments") or []
+    if not isinstance(attachments, list):
+        return ""
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            continue
+        url = str(attachment.get("url") or "").strip()
+        mime = str(attachment.get("mime_type") or "").strip().lower()
+        if url and (mime.startswith("audio/") or re.search(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", url, re.IGNORECASE)):
+            return urljoin(feed_url, url)
+    return ""
+
+
+def _entry_has_video_attachment(entry: Any) -> bool:
+    """Detect video enclosures/media attachments in RSS or Atom entries."""
+    for enc in entry.get("enclosures") or []:
+        if not isinstance(enc, dict):
+            continue
+        href = str(enc.get("href") or enc.get("url") or "").strip()
+        mime = str(enc.get("type") or "").strip().lower()
+        if href and (mime.startswith("video/") or re.search(r"\.(?:mp4|m4v|mov|webm)(?:[?#]|$)", href, re.IGNORECASE)):
+            return True
+    media_content = entry.get("media_content") or []
+    if isinstance(media_content, list):
+        for media in media_content:
+            if not isinstance(media, dict):
+                continue
+            url = str(media.get("url") or "").strip()
+            mime = str(media.get("type") or "").strip().lower()
+            medium = str(media.get("medium") or "").strip().lower()
+            if url and (mime.startswith("video/") or medium == "video"):
+                return True
+    return False
+
+
+def _json_feed_has_video_attachment(item: dict[str, Any]) -> bool:
+    """Detect JSON Feed video attachments; audio remains the primary podcast signal."""
+    attachments = item.get("attachments") or []
+    if not isinstance(attachments, list):
+        return False
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            continue
+        url = str(attachment.get("url") or "").strip()
+        mime = str(attachment.get("mime_type") or "").strip().lower()
+        if url and (mime.startswith("video/") or re.search(r"\.(?:mp4|m4v|mov|webm)(?:[?#]|$)", url, re.IGNORECASE)):
+            return True
+    return False
+
+
 def _clean_summary_text(raw: str) -> str:
     text = re.sub(r"<[^>]+>", " ", raw or "")
     return re.sub(r"\s+", " ", text).strip()[:400]
@@ -1046,12 +1130,32 @@ def parse_feed_payload(
             feed_authors = data.get("authors") or ([data["author"]] if isinstance(data.get("author"), dict) else [])
             distinct_authors: set[str] = set()
             parsed_articles: list[dict[str, Any]] = []
-            for item in data["items"][:MAX_ARTICLES_PER_AUTHOR]:
+            for item in data["items"][:MAX_FEED_RAW_ITEMS_SCANNED]:
+                if len(parsed_articles) >= MAX_ARTICLES_PER_AUTHOR:
+                    break
                 if not isinstance(item, dict):
                     continue
                 item_url = str(item.get("url") or item.get("external_url") or "").strip()
                 item_title = str(item.get("title") or "").strip()
                 if not item_url or not item_title:
+                    continue
+                item_published_at = _parse_feed_datetime(item)
+                item_summary = _clean_summary_text(str(item.get("summary") or item.get("content_text") or ""))
+                absolute_item_url = urljoin(feed_url, item_url)
+                item_audio_url = _extract_json_feed_audio_url(item, feed_url=feed_url)
+                item_kind = classify_firecrawl_content_kind(
+                    absolute_item_url,
+                    title=item_title,
+                    summary=item_summary,
+                    audio_url=item_audio_url,
+                )
+                if not item_audio_url and _json_feed_has_video_attachment(item):
+                    item_kind = "video"
+                if (
+                    _is_retail_bookstore_catalog_url(absolute_item_url)
+                    or _is_chrome_or_boilerplate_title(item_title, url=absolute_item_url, published_at=item_published_at)
+                    or _is_non_media_event_notice(item_title, item_kind)
+                ):
                     continue
                 item_authors: list[str] = []
                 for a in item.get("authors") or ([item["author"]] if isinstance(item.get("author"), dict) else []):
@@ -1064,9 +1168,11 @@ def parse_feed_payload(
                     {
                         "title": item_title,
                         "url": urljoin(feed_url, item_url),
-                        "summary": _clean_summary_text(str(item.get("summary") or item.get("content_text") or "")),
-                        "published_at": _parse_feed_datetime(item),
+                        "summary": item_summary,
+                        "published_at": item_published_at,
                         "cover_image_url": str(item.get("image") or item.get("banner_image") or "").strip(),
+                        "content_kind": item_kind,
+                        "audio_url": item_audio_url,
                         "acquisition_layer": acquisition_layer,
                     }
                 )
@@ -1107,12 +1213,30 @@ def parse_feed_payload(
     multi_author_feed = len(entry_author_names) >= 2 and not is_author_scoped_feed
 
     articles: list[dict[str, Any]] = []
-    for entry in entries:
+    for entry in entries[:MAX_FEED_RAW_ITEMS_SCANNED]:
         if len(articles) >= MAX_ARTICLES_PER_AUTHOR:
             break
         link = str(entry.get("link") or "").strip()
         title = str(entry.get("title") or "").strip()
         if not link or not title:
+            continue
+        published_at = _parse_feed_datetime(entry)
+        summary = _clean_summary_text(str(entry.get("summary") or entry.get("description") or ""))
+        absolute_link = urljoin(feed_url, link)
+        entry_audio_url = _extract_entry_audio_url(entry, feed_url=feed_url)
+        entry_kind = classify_firecrawl_content_kind(
+            absolute_link,
+            title=title,
+            summary=summary,
+            audio_url=entry_audio_url,
+        )
+        if not entry_audio_url and _entry_has_video_attachment(entry):
+            entry_kind = "video"
+        if (
+            _is_retail_bookstore_catalog_url(absolute_link)
+            or _is_chrome_or_boilerplate_title(title, url=absolute_link, published_at=published_at)
+            or _is_non_media_event_notice(title, entry_kind)
+        ):
             continue
 
         # Multi-author feed isolation: never attribute another writer's article to requested_author!
@@ -1128,14 +1252,15 @@ def parse_feed_payload(
             if multi_author_feed and not e_authors:
                 continue
 
-        summary = _clean_summary_text(str(entry.get("summary") or entry.get("description") or ""))
         articles.append(
             {
                 "title": title,
-                "url": urljoin(feed_url, link),
+                "url": absolute_link,
                 "summary": summary,
-                "published_at": _parse_feed_datetime(entry),
+                "published_at": published_at,
                 "cover_image_url": _extract_entry_cover_image(entry),
+                "content_kind": entry_kind,
+                "audio_url": entry_audio_url,
                 "acquisition_layer": acquisition_layer,
             }
         )
@@ -1347,9 +1472,10 @@ def run_layer1_rsshub_and_native(
             resp = _safe_http_get(client, f_url, allow_configured_base=is_rsshub)
             if resp is None or not resp.text.strip():
                 continue
+            final_feed_url = str(resp.url)
             parsed_feed = parse_feed_payload(
                 resp.text,
-                feed_url=f_url,
+                feed_url=final_feed_url,
                 requested_author=result.display_name or author_name,
                 is_author_scoped_feed=is_scoped,
                 acquisition_layer=layer_label,
@@ -1447,9 +1573,13 @@ def classify_firecrawl_content_kind(
     if _PODCAST_TITLE_SUFFIX_RE.search((title or "").strip()):
         return "podcast"
 
-    combined = f"{title} {summary}"
-    if re.search(r"\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b", combined, re.IGNORECASE):
+    # Episode wording is strong evidence only in the title. Summaries often mention an
+    # adjacent podcast episode while linking an ordinary written essay.
+    if re.search(r"\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b", title or "", re.IGNORECASE):
         return "podcast"
+
+    if _is_publisher_book_product_url(url):
+        return "book"
 
     return "article"
 
@@ -1619,12 +1749,46 @@ def _is_static_asset_or_document_url(url: str) -> bool:
     return bool(decoded_path and _STATIC_ASSET_EXT_RE.search(decoded_path))
 
 
+def _is_book_metadata_catalog_url(url: str) -> bool:
+    """Reject bibliographic metadata/edition/scanned-object pages as editorial works."""
+    parsed = urlsplit(url)
+    path = (parsed.path or "").strip().rstrip("/")
+    if not path:
+        return False
+    if _BOOK_METADATA_CATALOG_PATH_RE.search(path):
+        return True
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    return (host == "archive.org" or host.endswith(".archive.org")) and bool(re.match(r"^/details/[^/]+", path, re.IGNORECASE))
+
+
+def _is_publisher_book_product_url(url: str) -> bool:
+    """Identify canonical publisher book-product pages without treating chapters as books."""
+    segments = [segment for segment in (urlsplit(url).path or "").split("/") if segment]
+    for index in range(len(segments) - 1):
+        if not re.fullmatch(r"books?", segments[index], re.IGNORECASE):
+            continue
+        if not re.fullmatch(r"\d{5,}", segments[index + 1]):
+            continue
+        remainder = segments[index + 2 :]
+        if not remainder:
+            return True
+        # Canonical publisher product pages usually have exactly one title slug after the numeric id.
+        # Deeper paths are often book chapters/articles (OUP-style `/book/<id>/chapter/<id>`), so
+        # fail conservative rather than excluding real textual works from the article target.
+        if len(remainder) > 1:
+            return False
+        return remainder[0].lower() not in _BOOK_EDITORIAL_CONTINUATION_SEGMENTS
+    return False
+
+
 def _is_retail_bookstore_catalog_url(url: str) -> bool:
     """Reject retail bookstore search/product catalog URLs via URL structure (ZERO domain lists)."""
     parsed = urlsplit(url)
     path = (parsed.path or "").strip()
     if not path:
         return False
+    if _is_book_metadata_catalog_url(url):
+        return True
     if _RETAIL_PRODUCT_PATH_RE.search(path):
         return True
     if _RETAIL_SEARCH_PATH_RE.search(path):
@@ -1698,6 +1862,7 @@ def _is_chrome_or_boilerplate_title(
     lower = normalized.lower()
     if (
         lower in _NON_ARTICLE_TITLES
+        or bool(_GENERIC_INFO_OR_EDITIONS_TITLE_RE.match(normalized))
         or "| contributor" in lower
         or bool(re.search(r"\bcontributors?\s+index\b", lower))
         or bool(_PAGINATION_LABEL_RE.match(normalized))
@@ -1781,6 +1946,46 @@ def _is_taxonomy_or_category_title(title: str) -> bool:
     return False
 
 
+def _is_non_media_event_notice(title: str, content_kind: str) -> bool:
+    """Event announcements are notices, not readable author works; recordings remain media works."""
+    return content_kind not in {"book", "podcast", "video", "x_article"} and bool(_EVENT_NOTICE_TITLE_RE.search(title or ""))
+
+
+def _count_textual_author_articles(articles: list[dict[str, Any]]) -> int:
+    textual_count = 0
+    for article in articles:
+        title = str(article.get("title") or "")
+        url = str(article.get("url") or "")
+        published_at = str(article.get("published_at") or "") or None
+        raw_kind = str(article.get("content_kind") or "").strip().lower()
+        if raw_kind in {"book", "podcast", "video"}:
+            continue
+        if raw_kind in {"newsletter", "x_article"}:
+            kind = raw_kind
+        else:
+            kind = classify_firecrawl_content_kind(
+                str(article.get("url") or ""),
+                title=str(article.get("title") or ""),
+                summary=str(article.get("summary") or ""),
+                audio_url=str(article.get("audio_url") or ""),
+            )
+        if kind == "x_article":
+            parsed = urlsplit(str(article.get("url") or ""))
+            host = (parsed.hostname or "").lower().removeprefix("www.")
+            structural_x_article = host in {"x.com", "twitter.com"} and bool(re.match(r"^/[^/]+/article/", parsed.path or "", re.IGNORECASE))
+            if article.get("x_article_verified") is not True and not structural_x_article:
+                continue
+        if kind in {"article", "newsletter", "x_article"}:
+            if (
+                _is_retail_bookstore_catalog_url(url)
+                or _is_chrome_or_boilerplate_title(title, url=url, published_at=published_at)
+                or _is_non_media_event_notice(title, kind)
+            ):
+                continue
+            textual_count += 1
+    return textual_count
+
+
 def _has_genuine_article_work_signal(
     *,
     url: str,
@@ -1792,7 +1997,7 @@ def _has_genuine_article_work_signal(
     """Require at least one genuine article/work signal on scraped multi-author archive pages."""
     if published_at:
         return True
-    if content_kind in {"podcast", "video", "x_article"}:
+    if content_kind in {"book", "podcast", "video", "x_article"}:
         return True
 
     has_dated_path = _has_dated_article_url(url)
@@ -2053,6 +2258,8 @@ def parse_firecrawl_archive_markdown_and_links(
 
         audio_url = abs_href if _AUDIO_EXT_RE.search(abs_href) else ""
         content_kind = classify_firecrawl_content_kind(abs_href, title=title, audio_url=audio_url)
+        if _is_non_media_event_notice(title, content_kind):
+            continue
         if content_kind not in {"podcast", "video", "x_article"} and (
             _NON_ARTICLE_DIRECTORY_PATH_RE.search(h_path)
             or _is_undated_department_research_area_url(abs_href, published_at=published_at)
@@ -2713,6 +2920,8 @@ def _merge_firecrawl_structured(
                 summary=str(raw_art.get("summary") or ""),
                 audio_url=audio_url,
             )
+            if _is_non_media_event_notice(title, content_kind):
+                continue
             art_path = urlsplit(url).path.rstrip("/")
             if content_kind not in {"podcast", "video", "x_article"} and (
                 not art_path
@@ -2952,7 +3161,7 @@ def run_layer2_firecrawl(
     if (
         not skip_cross_web_search
         and effective_name
-        and (not merged.avatar_url or len(merged.articles) < TARGET_INITIAL_ARTICLES or not merged.profile_url)
+        and (not merged.avatar_url or _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES or not merged.profile_url)
     ):
         search_resp = client.search(
             query=f'"{effective_name}"',
@@ -3014,6 +3223,8 @@ def run_layer2_firecrawl(
                     summary=r_summary,
                     audio_url=audio_url,
                 )
+                if _is_non_media_event_notice(r_title, content_kind):
+                    continue
                 if content_kind not in {"podcast", "video", "x_article"} and (
                     _NON_ARTICLE_DIRECTORY_PATH_RE.search(r_path)
                     or _is_undated_department_research_area_url(r_url, published_at=r_published)
@@ -3112,7 +3323,7 @@ def run_layer2_firecrawl(
 
     # Supplement with cross-web search results (filtering out unattributed same-domain mentions
     # on domains whose authoritative profile page was already scraped)
-    if buffered_search_articles and len(merged.articles) < TARGET_INITIAL_ARTICLES:
+    if buffered_search_articles and _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES:
         norm_target = normalize_author_name(effective_name)
         filtered_cross_web: list[dict[str, Any]] = []
         for art in buffered_search_articles:
@@ -3131,7 +3342,7 @@ def run_layer2_firecrawl(
         if effective_domain and is_personal_site
         else ""
     )
-    if map_base and len(merged.articles) < TARGET_INITIAL_ARTICLES:
+    if map_base and _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES:
         if not merged.next_archive_urls:
             mapped_urls = client.map_urls(map_base, search=effective_name, limit=15)
             endpoints_used.append("map")
@@ -3326,7 +3537,7 @@ def enrich_author(
         elif final_result.has_avatar or final_result.articles or final_result.bio or final_result.feed_url:
             job_status = (
                 AuthorEnrichmentJob.Status.PARTIAL
-                if fc_unconfigured or len(final_result.articles) < MIN_SUFFICIENT_ARTICLES or not final_result.has_avatar
+                if fc_unconfigured or final_result.textual_articles_count < MIN_SUFFICIENT_ARTICLES or not final_result.has_avatar
                 else AuthorEnrichmentJob.Status.COMPLETED
             )
             profile_status = "partial" if job_status == AuthorEnrichmentJob.Status.PARTIAL else "ready"

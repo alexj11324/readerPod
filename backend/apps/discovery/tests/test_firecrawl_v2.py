@@ -15,16 +15,21 @@ from apps.discovery.author_enrichment import (
     TARGET_INITIAL_ARTICLES,
     AuthorAcquisitionResult,
     FirecrawlCloudAuthorClient,
+    _count_textual_author_articles,
     _has_dated_or_deep_article_slug,
     _is_chrome_or_boilerplate_title,
+    _is_non_media_event_notice,
+    _is_retail_bookstore_catalog_url,
     _is_undated_department_research_area_url,
     canonicalize_firecrawl_url,
     classify_firecrawl_content_kind,
     fetch_next_author_archive_pages_via_firecrawl,
+    parse_feed_payload,
     parse_firecrawl_archive_markdown_and_links,
     run_layer2_firecrawl,
     should_trigger_firecrawl_fallback,
 )
+from apps.discovery.registry import normalize_content_kind
 
 
 def _sample_archive_markdown(page_num: int, count: int, domain: str = "example-daily.org") -> str:
@@ -794,6 +799,226 @@ def test_run_layer2_firecrawl_search_rejects_documents_and_retail_and_classifies
         or "/dp/" in a["url"].lower()
         or "/gp/product/" in a["url"].lower()
         for a in res.articles
+    )
+
+
+def test_editorial_book_metadata_event_classification_and_textual_count():
+    publisher_book_url = "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/"
+    assert classify_firecrawl_content_kind(publisher_book_url, title="Empire of Cotton") == "book"
+    assert (
+        classify_firecrawl_content_kind(
+            "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html",
+            title="The Old Order Is Dead. Do Not Resuscitate.",
+        )
+        == "article"
+    )
+
+    assert _is_retail_bookstore_catalog_url("https://www.goodreads.com/book/show/20758057-global-history-globally")
+    assert _is_retail_bookstore_catalog_url("https://www.goodreads.com/work/editions/32645067-empire-of-cotton")
+    assert _is_retail_bookstore_catalog_url("https://archive.org/details/empireofcottongl0000beck")
+    assert not _is_retail_bookstore_catalog_url(publisher_book_url)
+    assert normalize_content_kind("article", url=publisher_book_url) == "book"
+
+    assert _is_chrome_or_boilerplate_title("More Info | Mysite - Sven Beckert", url="https://www.svenbeckert.com/more-info")
+    assert _is_chrome_or_boilerplate_title("49 editions", url="https://www.goodreads.com/work/editions/32645067-empire-of-cotton")
+    assert _is_non_media_event_notice("Book Talk: Capitalism. A Global History", "article")
+    assert not _is_non_media_event_notice("Book Talk: Capitalism. A Global History", "video")
+
+    assert (
+        _count_textual_author_articles(
+            [
+                {
+                    "content_kind": "article",
+                    "title": "A Real Essay About Capitalism",
+                    "url": "https://example.com/2026/01/01/a-real-essay-about-capitalism",
+                },
+                {"content_kind": "book"},
+                {"content_kind": "podcast"},
+                {
+                    "content_kind": "newsletter",
+                    "title": "A Real Newsletter About Capitalism",
+                    "url": "https://example.com/newsletters/a-real-newsletter-about-capitalism",
+                },
+                {
+                    "content_kind": "x_article",
+                    "x_article_verified": True,
+                    "title": "A Real X Article About Capitalism",
+                    "url": "https://x.com/Sven_Beckert/article/123456789",
+                },
+                {"content_kind": "x_article", "url": "https://x.com/Sven_Beckert/status/123"},
+                {"url": publisher_book_url, "title": "Empire of Cotton"},
+                {
+                    "url": "https://uzh.example/events/book-talk-capitalism",
+                    "title": "Book Talk: Capitalism. A Global History",
+                    "content_kind": "article",
+                },
+            ]
+        )
+        == 3
+    )
+
+
+def test_rss_feed_event_notices_are_excluded_before_sufficiency():
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Sven Beckert</title>
+<item><title>Essay One About Global Capitalism</title><link>https://writer.example/2026/01/01/essay-one-about-global-capitalism</link><pubDate>Thu, 01 Jan 2026 00:00:00 GMT</pubDate></item>
+<item><title>Essay Two About Global Capitalism</title><link>https://writer.example/2026/01/02/essay-two-about-global-capitalism</link><pubDate>Fri, 02 Jan 2026 00:00:00 GMT</pubDate></item>
+<item><title>Book Talk: Capitalism. A Global History</title><link>https://writer.example/events/book-talk-capitalism</link><pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate></item>
+</channel></rss>"""
+    parsed = parse_feed_payload(
+        xml,
+        feed_url="https://writer.example/feed.xml",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(parsed["articles"]) == 2
+    assert all("Book Talk" not in article["title"] for article in parsed["articles"])
+    result = AuthorAcquisitionResult(
+        avatar_url="https://writer.example/portrait.jpg",
+        articles=parsed["articles"],
+    )
+    assert result.textual_articles_count == 2
+    assert not result.is_sufficient, "a filtered book-talk notice must not satisfy the editorial article threshold"
+
+
+def test_json_feed_filtered_noise_does_not_consume_work_slots():
+    items = [
+        {
+            "url": f"https://writer.example/events/book-talk-{index}",
+            "title": f"Book Talk: Event {index}",
+            "date_published": "2026-01-05T00:00:00Z",
+        }
+        for index in range(40)
+    ]
+    items.append(
+        {
+            "url": "https://writer.example/2026/01/08/a-real-essay-about-capitalism",
+            "title": "A Real Essay About Capitalism",
+            "date_published": "2026-01-08T00:00:00Z",
+        }
+    )
+    parsed = parse_feed_payload(
+        json.dumps({"version": "https://jsonfeed.org/version/1.1", "title": "Sven Beckert", "items": items}),
+        feed_url="https://writer.example/feed.json",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(parsed["articles"]) == 1
+    assert parsed["articles"][0]["title"] == "A Real Essay About Capitalism"
+
+
+def test_feed_event_recordings_with_audio_attachments_remain_media_works():
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Sven Beckert</title>
+<item><title>Book Talk: Capitalism. A Global History</title><link>https://writer.example/events/book-talk-capitalism</link><pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate><enclosure url="https://cdn.writer.example/audio/book-talk-capitalism.mp3" type="audio/mpeg"/></item>
+</channel></rss>"""
+    rss_parsed = parse_feed_payload(
+        rss_xml,
+        feed_url="https://writer.example/feed.xml",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(rss_parsed["articles"]) == 1
+    assert rss_parsed["articles"][0]["content_kind"] == "podcast"
+    assert rss_parsed["articles"][0]["audio_url"] == "https://cdn.writer.example/audio/book-talk-capitalism.mp3"
+
+    rss_video_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Sven Beckert</title>
+<item><title>Book Talk: Capitalism. A Global History</title><link>https://writer.example/events/book-talk-capitalism-video</link><pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate><enclosure url="https://cdn.writer.example/video/book-talk-capitalism.mp4" type="video/mp4"/></item>
+</channel></rss>"""
+    rss_video_parsed = parse_feed_payload(
+        rss_video_xml,
+        feed_url="https://writer.example/feed.xml",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(rss_video_parsed["articles"]) == 1
+    assert rss_video_parsed["articles"][0]["content_kind"] == "video"
+
+    atom_xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Sven Beckert</title>
+<entry><title>Book Talk: Capitalism. A Global History</title><link rel="alternate" href="https://writer.example/events/book-talk"/><link rel="enclosure" href="/audio/book-talk.mp3" type="audio/mpeg"/><published>2026-01-05T00:00:00Z</published></entry>
+</feed>"""
+    atom_parsed = parse_feed_payload(
+        atom_xml,
+        feed_url="https://writer.example/feed.atom",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(atom_parsed["articles"]) == 1
+    assert atom_parsed["articles"][0]["content_kind"] == "podcast"
+    assert atom_parsed["articles"][0]["audio_url"] == "https://writer.example/audio/book-talk.mp3"
+
+    json_feed = json.dumps(
+        {
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": "Sven Beckert",
+            "items": [
+                {
+                    "url": "https://writer.example/events/book-talk-capitalism",
+                    "title": "Book Talk: Capitalism. A Global History",
+                    "date_published": "2026-01-05T00:00:00Z",
+                    "attachments": [
+                        {
+                            "url": "/audio/book-talk-capitalism.m4a",
+                            "mime_type": "audio/mp4",
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    json_parsed = parse_feed_payload(
+        json_feed,
+        feed_url="https://writer.example/feed.json",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(json_parsed["articles"]) == 1
+    assert json_parsed["articles"][0]["content_kind"] == "podcast"
+    assert json_parsed["articles"][0]["audio_url"] == "https://writer.example/audio/book-talk-capitalism.m4a"
+
+
+def test_summary_only_podcast_mentions_do_not_reclassify_essays():
+    essay_url = "https://example-daily.org/2026/01/08/the-old-order-is-dead"
+    assert (
+        classify_firecrawl_content_kind(
+            essay_url,
+            title="The Old Order Is Dead. Do Not Resuscitate.",
+            summary="The author also discusses this argument in a podcast episode released this week.",
+        )
+        == "article"
+    )
+    assert (
+        classify_firecrawl_content_kind(
+            "https://example-daily.org/interviews/capitalism-conversation",
+            title="Episode 42: Capitalism and the Modern State",
+        )
+        == "podcast"
+    )
+
+
+def test_publisher_book_rule_keeps_academic_chapters_textual():
+    assert (
+        classify_firecrawl_content_kind(
+            "https://academic.example.edu/book/4463/chapter/123456",
+            title="Capitalism and the Countryside",
+        )
+        == "article"
+    )
+    assert (
+        classify_firecrawl_content_kind(
+            "https://academic.example.edu/book/4463/chapter-abstract/123456",
+            title="Capitalism and the Countryside",
+        )
+        == "article"
+    )
+    assert (
+        classify_firecrawl_content_kind(
+            "https://publisher.example/books/10461/empire-of-cotton-by-sven-beckert/",
+            title="Empire of Cotton",
+        )
+        == "book"
     )
 
 

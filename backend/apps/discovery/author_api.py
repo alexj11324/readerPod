@@ -478,7 +478,7 @@ def get_author_articles(
             400,
             ErrorResponseSchema(
                 code="invalid_content_kind",
-                message="kind must be one of all, article, podcast, newsletter, x_article, video.",
+                message="kind must be one of all, article, book, podcast, newsletter, x_article, video.",
             ),
         )
 

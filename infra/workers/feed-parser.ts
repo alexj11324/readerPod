@@ -47,6 +47,8 @@ export interface CanonicalFeedEntry {
   updated_at: string | null;
   authors: string[];
   primary_author: string | null;
+  /** True when the item declares authorship even if the declaration has no displayable name. */
+  has_explicit_authorship?: boolean;
   summary_html: string | null;
   summary_text: string | null;
   content_html: string | null;
@@ -254,6 +256,54 @@ function isAudioUrlOrMime(url: string, mime?: string | null): boolean {
   return /\.(?:mp3|m4a|aac|ogg|opus|wav)(?:[?#]|$)/i.test(url);
 }
 
+function appendMediaNamespacePlaybackEnclosures(
+  media: Record<string, unknown> | undefined,
+  baseUrl: string,
+  enclosures: CanonicalFeedEnclosure[]
+): void {
+  if (!media) return;
+  const addItems = (items: unknown): void => {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const rawUrl = typeof rec.url === "string" ? rec.url : null;
+      if (!rawUrl) continue;
+      const medium = typeof rec.medium === "string" ? rec.medium.toLowerCase() : "";
+      const type = typeof rec.type === "string" ? rec.type.toLowerCase() : "";
+      const isPlayback =
+        medium === "audio" ||
+        medium === "video" ||
+        type.startsWith("audio/") ||
+        type.startsWith("video/") ||
+        /\.(?:mp3|m4a|ogg|wav|aac|mp4|m4v|mov|webm)(?:[?#]|$)/i.test(rawUrl);
+      if (!isPlayback) continue;
+      const resolved = resolveFeedUrl(rawUrl, baseUrl);
+      if (!resolved) continue;
+      if (enclosures.some((existing) => existing.url === resolved)) continue;
+      const normalizedType =
+        typeof rec.type === "string" && rec.type.trim()
+          ? rec.type
+          : medium === "audio" || medium === "video"
+            ? `${medium}/*`
+            : medium || null;
+      enclosures.push({
+        url: resolved,
+        type: normalizedType,
+        length: typeof rec.fileSize === "number" ? rec.fileSize : null,
+      });
+    }
+  };
+
+  addItems(media.contents);
+  if (Array.isArray(media.groups)) {
+    for (const group of media.groups) {
+      if (!group || typeof group !== "object") continue;
+      addItems((group as Record<string, unknown>).contents);
+    }
+  }
+}
+
 function resolveMediaNamespaceCover(media: Record<string, unknown> | undefined, baseUrl: string): string | null {
   if (!media) return null;
 
@@ -410,7 +460,10 @@ export function parseCanonicalFeed(
         ? [feed.author]
         : [];
     const firstFeedAuthor = feedAuthorsRaw[0] as { name?: string; avatar?: string } | undefined;
-    const authorName = normalizeAuthorLabel(firstFeedAuthor?.name);
+    const feedAuthorNames = dedupeStrings(
+      feedAuthorsRaw.map((a) => normalizeAuthorLabel((a as { name?: string } | undefined)?.name))
+    );
+    const authorName = feedAuthorNames[0] || null;
     const avatarUrl =
       resolveFeedUrl(firstFeedAuthor?.avatar, feedUrl) ||
       resolveFeedUrl(feed.icon, feedUrl) ||
@@ -425,11 +478,15 @@ export function parseCanonicalFeed(
         : item.author
           ? [item.author]
           : [];
-      const authors = dedupeStrings(
+      const explicitAuthors = dedupeStrings(
         itemAuthorsRaw.map((a) =>
           a && typeof a === "object" ? normalizeAuthorLabel((a as { name?: string }).name) : null
         )
       );
+      // JSON Feed top-level authors are defaults only when the item omits authorship entirely.
+      // A URL-only item author is still explicit authorship and must not be replaced by feed authors.
+      const hasExplicitAuthorship = itemAuthorsRaw.length > 0;
+      const authors = explicitAuthors.length > 0 ? explicitAuthors : hasExplicitAuthorship ? [] : [...feedAuthorNames];
       for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
       if (entries.length >= maxEntries) continue;
 
@@ -478,7 +535,8 @@ export function parseCanonicalFeed(
         published_at: normalizeIsoDate(item.date_published || item.date_modified),
         updated_at: normalizeIsoDate(item.date_modified),
         authors,
-        primary_author: authors[0] || authorName,
+        primary_author: authors[0] || null,
+        has_explicit_authorship: hasExplicitAuthorship,
         summary_html: null,
         summary_text: summaryText,
         content_html: contentHtml,
@@ -520,7 +578,8 @@ export function parseCanonicalFeed(
     const siteUrl = resolveFeedUrl(siteLink?.href, baseUrl);
     const nextPageUrl = resolveFeedUrl(nextLink?.href, baseUrl);
     const feedAuthorsRaw = Array.isArray(feed.authors) ? (feed.authors as Array<Record<string, unknown>>) : [];
-    const authorName = normalizeAuthorLabel(feedAuthorsRaw[0]?.name);
+    const feedAuthorNames = dedupeStrings(feedAuthorsRaw.map((a) => normalizeAuthorLabel(a?.name)));
+    const authorName = feedAuthorNames[0] || null;
     const avatarUrl = resolveFeedUrl(feed.logo || feed.icon, baseUrl);
 
     const rawEntries = Array.isArray(feed.entries) ? feed.entries : [];
@@ -532,10 +591,23 @@ export function parseCanonicalFeed(
 
       const entryAuthorsRaw = Array.isArray(entry.authors) ? (entry.authors as Array<Record<string, unknown>>) : [];
       const dc = entry.dc as { creators?: string[]; dates?: string[] } | undefined;
-      const authors = dedupeStrings([
+      const source = entry.source as { authors?: Array<Record<string, unknown>> } | undefined;
+      const sourceAuthors = dedupeStrings(
+        (Array.isArray(source?.authors) ? source.authors : []).map((a) => normalizeAuthorLabel(a?.name))
+      );
+      const explicitAuthors = dedupeStrings([
         ...entryAuthorsRaw.map((a) => normalizeAuthorLabel(a?.name)),
         ...(Array.isArray(dc?.creators) ? dc.creators.map((c) => normalizeAuthorLabel(c)) : []),
       ]);
+      // Syndicated Atom entries use their source feed byline before the enclosing feed default.
+      const hasExplicitAuthorship =
+        entryAuthorsRaw.length > 0 || (Array.isArray(dc?.creators) && dc.creators.length > 0) || sourceAuthors.length > 0;
+      const authors =
+        explicitAuthors.length > 0
+          ? explicitAuthors
+          : sourceAuthors.length > 0
+            ? sourceAuthors
+            : [...feedAuthorNames];
       for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
       if (entries.length >= maxEntries) continue;
 
@@ -582,6 +654,7 @@ export function parseCanonicalFeed(
       const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
 
       const media = entry.media as Record<string, unknown> | undefined;
+      appendMediaNamespacePlaybackEnclosures(media, entryBase, enclosures);
       const coverImageUrl =
         resolveMediaNamespaceCover(media, entryBase) ||
         enclosures.find((e) => isImageUrlOrMime(e.url, e.type))?.url ||
@@ -603,7 +676,8 @@ export function parseCanonicalFeed(
         published_at: normalizeIsoDate(entry.published || entry.updated || dc?.dates?.[0]),
         updated_at: normalizeIsoDate(entry.updated),
         authors,
-        primary_author: authors[0] || authorName,
+        primary_author: authors[0] || null,
+        has_explicit_authorship: hasExplicitAuthorship,
         summary_html: summaryHtml,
         summary_text: summaryText,
         content_html: contentHtml,
@@ -655,9 +729,9 @@ export function parseCanonicalFeed(
     null;
 
   const dcFeed = feed.dc as { creators?: string[] } | undefined;
+  // RSS managingEditor is editorial contact metadata, not evidence that they wrote each item.
   const authorName =
     normalizeAuthorLabel(itunesFeed?.author) ||
-    normalizeAuthorLabel(feed.managingEditor) ||
     normalizeAuthorLabel(dcFeed?.creators?.[0]) ||
     null;
 
@@ -745,6 +819,7 @@ export function parseCanonicalFeed(
     }
 
     const media = item.media as Record<string, unknown> | undefined;
+    appendMediaNamespacePlaybackEnclosures(media, baseUrl, enclosures);
     const coverImageUrl =
       resolveMediaNamespaceCover(media, baseUrl) ||
       enclosures.find((e) => isImageUrlOrMime(e.url, e.type))?.url ||
@@ -785,6 +860,9 @@ export function parseCanonicalFeed(
         )
       : [];
 
+    const hasExplicitAuthorship =
+      itemAuthorsRaw.length > 0 || (Array.isArray(dc?.creators) && dc.creators.length > 0) || Boolean(normalizeAuthorLabel(itunes?.author));
+
     entries.push({
       guid: guidValue || rdfAbout || null,
       url: entryUrl,
@@ -793,6 +871,7 @@ export function parseCanonicalFeed(
       updated_at: null,
       authors,
       primary_author: authors[0] || authorName,
+      has_explicit_authorship: hasExplicitAuthorship,
       summary_html: summaryHtml,
       summary_text: summaryText,
       content_html: contentHtml,
