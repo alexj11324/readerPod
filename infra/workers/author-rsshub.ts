@@ -28,6 +28,7 @@ import { parseCanonicalFeed } from "./feed-parser";
 import { canonicalizeArticleUrlForDedup } from "./author-registry";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
 import { validateSafePublicHttpUrl } from "./url-safety";
+import { isOriginThrottleOpen, noteOriginHttpResult } from "./origin-throttle";
 import {
   fetchFromRssHubContainer,
   stopRssHubContainer,
@@ -1314,6 +1315,7 @@ export async function fetchAndParseFeed(
       }
       if (!validated.ok) return null;
       currentUrl = validated.url.toString();
+      if (isOriginThrottleOpen(currentUrl)) return null;
       const resp = await fetch(currentUrl, {
         method: "GET",
         redirect: "manual",
@@ -1344,9 +1346,11 @@ export async function fetchAndParseFeed(
         continue;
       }
       if (!resp.ok) {
+        noteOriginHttpResult(currentUrl, resp.status, resp.headers.get("retry-after"));
         await resp.body?.cancel().catch(() => {});
         return null;
       }
+      noteOriginHttpResult(currentUrl, resp.status);
       const contentType = resp.headers.get("content-type") || "";
       const text = await resp.text();
       return parseFeedDocument(text, currentUrl, contentType, options.maxArticles, {

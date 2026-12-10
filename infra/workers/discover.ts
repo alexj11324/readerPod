@@ -683,7 +683,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     slug: "paul-graham",
     name: "Paul Graham",
     domain: "paulgraham.com",
-    feedUrl: "http://www.aaronsw.com/2002/feeds/pgessays.rss",
+    feedUrl: "https://feeds.feedburner.com/PaulGrahamEssays",
     topics: ["startups", "tech", "philosophy"],
     defaultAuthor: "Paul Graham",
     kind: "author",

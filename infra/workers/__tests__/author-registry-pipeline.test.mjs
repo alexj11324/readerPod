@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   discoverAuthorViaLayer1,
+  fetchAndParseFeed,
   matchRssHubRadarRoute,
   parseFeedDocument,
 } from "../author-rsshub.ts";
@@ -157,6 +158,24 @@ function createWaitUntilCtx() {
 }
 
 describe("Author Registry V2 — Layer 1 (RSSHub / Radar / Native RSS)", () => {
+  it("opens a whole-origin circuit after a feed 429 instead of hammering sibling feeds", async () => {
+    const originalFetch = globalThis.fetch;
+    let attempts = 0;
+    try {
+      globalThis.fetch = async () => {
+        attempts += 1;
+        return new Response("rate limited", { status: 429, headers: { "retry-after": "120" } });
+      };
+      const first = await fetchAndParseFeed("https://origin-circuit-example.test/feed-one.xml");
+      const second = await fetchAndParseFeed("https://origin-circuit-example.test/feed-two.xml");
+      assert.equal(first, null);
+      assert.equal(second, null);
+      assert.equal(attempts, 1, "the second same-origin feed must be suppressed while the 429 circuit is open");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("parses RSS 2.0, Atom 1.0, and JSON Feed 1.1 extracting avatar, bio, covers, and up to 30 articles", () => {
     const rssItems = Array.from({ length: 35 }, (_, idx) => {
       const n = idx + 1;
@@ -3782,6 +3801,98 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     });
     assert.equal(jevUncertain.decision, "uncertain_keep_separate");
     assert.equal(jevUncertain.identityConflict, true);
+  });
+
+  it("lets a strong sameAs match supersede a cold-start seed author id", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = "2026-12-10T00:00:00.000Z";
+    const existingAuthorId = "88888888-8888-5888-8888-888888888888";
+    const seedAuthorId = "99999999-9999-5999-8999-999999999999";
+    const inputUrl = "https://publisher.example/articles/same-writer-verified";
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: existingAuthorId,
+        domain: "writer.example",
+        display_name: "Same Writer",
+        normalized_name: "same writer",
+        is_personal_site: true,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        avatar_license: null,
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://writer.example",
+        rsshub_route: null,
+        source_feeds: [],
+        bio: null,
+        same_as: ["https://writer.example"],
+        articles: [],
+        article_count: 0,
+        source: "test",
+        enrichment_layer: "none",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === inputUrl) {
+          return new Response(
+            `<html><head><title>Same Writer verified article</title><meta name="author" content="Same Writer"><script type="application/ld+json">${JSON.stringify({
+              "@context": "https://schema.org",
+              "@type": "NewsArticle",
+              headline: "Same Writer verified article",
+              author: { "@type": "Person", name: "Same Writer", url: "https://writer.example" },
+            })}</script></head><body><article>Same Writer verified article</article></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url.includes("itunes.apple.com/search")) return Response.json({ resultCount: 0, results: [] });
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-strong-sameas-seed-id",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId: seedAuthorId,
+              domain: "publisher.example",
+              authorName: "Same Writer",
+              articleUrl: inputUrl,
+              trigger: "cold_start",
+              forceRefresh: true,
+              idempotencyKey: "test-strong-sameas-seed-id",
+              enqueuedAt: nowIso,
+            },
+            ack() {},
+            retry() { assert.fail("strong sameAs queue regression should not retry"); },
+          },
+        ],
+        { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" },
+        undefined
+      );
+      assert.equal(result.succeeded, 1);
+      const merged = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId: existingAuthorId });
+      assert.equal(merged.hit, true);
+      assert.equal(merged.record.author_id, existingAuthorId);
+      assert.ok(
+        merged.record.articles.some((article) => article.url === inputUrl),
+        "the cold-start work must merge into the existing strong-identity author instead of a separate seed-id record"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("treats unaccented byline variants as compatible enough for deterministic same_as overlap", async () => {

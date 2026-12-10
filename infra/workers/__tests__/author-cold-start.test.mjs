@@ -322,6 +322,81 @@ describe("author cold-start admission report", () => {
     const payload = await response.json();
     assert.equal(payload.admitted_author_count, 1);
   });
+
+  it("does not admit publication-name mismatches or unresolved exact-name duplicate identities", async () => {
+    const bucket = createMemoryR2();
+    const mismatchId = "55555555-5555-5555-8555-555555555555";
+    const duplicateOneId = "66666666-6666-5666-8666-666666666666";
+    const duplicateTwoId = "77777777-7777-5777-8777-777777777777";
+    const article = (url) => ({
+      title: "A real essay",
+      url,
+      published_at: "2026-12-01T00:00:00.000Z",
+      source_domain: new URL(url).hostname,
+      content_kind: "article",
+    });
+    await saveColdStartRegistryRecord(bucket, {
+      author_id: mismatchId,
+      domain: "slatestarcodex.com",
+      display_name: "Slate Star Codex",
+      normalized_name: "slate star codex",
+      articles: [article("https://slatestarcodex.com/post")],
+      article_count: 1,
+      enrichment_status: "completed",
+    });
+    await saveColdStartRegistryRecord(bucket, {
+      author_id: duplicateOneId,
+      domain: "sivers.org",
+      display_name: "Derek Sivers",
+      normalized_name: "derek sivers",
+      articles: [article("https://sivers.org/post")],
+      article_count: 1,
+      enrichment_status: "completed",
+    });
+    await saveColdStartRegistryRecord(bucket, {
+      author_id: duplicateTwoId,
+      domain: "sive.rs",
+      display_name: "Derek Sivers",
+      normalized_name: "derek sivers",
+      articles: [article("https://sive.rs/post")],
+      article_count: 1,
+      enrichment_status: "completed",
+    });
+    const manifest = {
+      schema_version: 1,
+      run_id: "run-identity-report",
+      generated_at: "2026-12-10T00:00:00.000Z",
+      target_total: 1000,
+      quota_targets: { traditional_media: 350, substack: 250, medium: 200, independent_blog: 150, x_articles: 50 },
+      selected_count: 3,
+      entries: [
+        {
+          seed_key: "ssc", author_name: "Scott Alexander", primary_domain: "slatestarcodex.com", primary_category: "independent_blog",
+          discovery_channel: "test", evidence: [], input_priority: 1,
+          state: "queued", canonical_author_id: mismatchId, missing_fields: [],
+        },
+        {
+          seed_key: "sivers-org", author_name: "Derek Sivers", primary_domain: "sivers.org", primary_category: "independent_blog",
+          discovery_channel: "test", evidence: [], input_priority: 2,
+          state: "queued", canonical_author_id: duplicateOneId, missing_fields: [],
+        },
+        {
+          seed_key: "sive-rs", author_name: "Derek Sivers", primary_domain: "sive.rs", primary_category: "independent_blog",
+          discovery_channel: "test", evidence: [], input_priority: 3,
+          state: "queued", canonical_author_id: duplicateTwoId, missing_fields: [],
+        },
+      ],
+      rejected_candidates: [],
+    };
+    await bucket.put(`${AUTHOR_COLD_START_MANIFEST_PREFIX}runs/run-identity-report.json`, JSON.stringify(manifest));
+
+    const report = await buildColdStartAdmissionReport({ CONTENT_BUCKET: bucket }, "run-identity-report");
+    assert.equal(report.admitted_author_count, 1);
+    assert.equal(report.duplicate_admitted_identity_count, 1);
+    assert.equal(report.rows.find((row) => row.seed_key === "ssc").identity_verification_state, "identity_name_mismatch");
+    assert.equal(report.rows.find((row) => row.seed_key === "sivers-org").admission_state, "admitted");
+    assert.equal(report.rows.find((row) => row.seed_key === "sive-rs").identity_verification_state, "unresolved_exact_name_duplicate");
+  });
 });
 
 describe("author cold-start selection", () => {

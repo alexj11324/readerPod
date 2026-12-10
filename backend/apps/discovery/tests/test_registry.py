@@ -137,7 +137,7 @@ def test_resolve_or_upsert_author_matches_same_as_across_distinct_domains():
         primary_domain="ycombinator.com",
         same_as_urls=["https://www.twitter.com/paulg", "https://x.com/paulg"],
         social_handles={"x": "@paulg"},
-        feed_url="http://www.aaronsw.com/2002/feeds/pgessays.rss",
+        feed_url="https://feeds.feedburner.com/PaulGrahamEssays",
     )
     assert second.created is False
     assert second.matched_by == "same_as_url"

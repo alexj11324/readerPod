@@ -45,6 +45,7 @@ import {
   type FirecrawlEnv,
 } from "./author-firecrawl";
 import { isJevConfigured } from "./jev";
+import { isOriginThrottleOpen, noteOriginHttpResult } from "./origin-throttle";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   decodeGoogleNewsArticleUrlDirect,
@@ -2024,6 +2025,7 @@ async function fetchHtmlWithTimeout(
       const validated = validateSafePublicHttpUrl(currentUrl);
       if (!validated.ok) return null;
       currentUrl = validated.url.toString();
+      if (isOriginThrottleOpen(currentUrl)) return null;
       const resp = await fetch(currentUrl, {
         method: "GET",
         redirect: "manual",
@@ -2043,9 +2045,11 @@ async function fetchHtmlWithTimeout(
         continue;
       }
       if (!resp.ok) {
+        noteOriginHttpResult(currentUrl, resp.status, resp.headers.get("retry-after"));
         await resp.body?.cancel().catch(() => {});
         return null;
       }
+      noteOriginHttpResult(currentUrl, resp.status);
       const contentType = (resp.headers.get("content-type") || "").toLowerCase();
       if (
         contentType &&
@@ -3746,7 +3750,7 @@ async function resolveWikipediaPortrait(
   return { result: null, disambiguationCandidates };
 }
 
-function namesConflict(a: string, b: string): boolean {
+export function namesConflict(a: string, b: string): boolean {
   const normA = a.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ").trim();
   const normB = b.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ").trim();
   if (!normA || !normB) return false;
@@ -5810,7 +5814,7 @@ async function finalizeAndPersistAuthorRecord(
   let identityConflict = params.identityConflict;
   let canonicalAuthorId = params.existingAuthorId?.trim() || "";
 
-  if (!canonicalAuthorId && env?.CONTENT_BUCKET && params.sameAs.length > 0) {
+  if (env?.CONTENT_BUCKET && params.sameAs.length > 0) {
     const sameAsHit = await lookupAuthorRegistry(env, {
       sameAs: params.sameAs,
       authorName: params.displayName,
@@ -7908,7 +7912,10 @@ async function enrichMultiAuthorWriter(
       deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
-      identityConflict: wikiLookup.disambiguationCandidates.length > 0 || wikidataIdentity?.ambiguous === true,
+      // Wikipedia/Wikidata ambiguity only means those encyclopedia identifiers are not
+      // trustworthy evidence for this writer. It is not by itself a conflict with the
+      // publisher/feed evidence that verified the author.
+      identityConflict: false,
       existingAuthorId: params.existingAuthorId,
       directArticleUrl: safeArticleUrl,
       persistToRegistry: true,
@@ -8107,9 +8114,9 @@ async function enrichPersonalSiteAuthor(
   let displayName =
     signals.jsonLdAuthorName ||
     wikipediaDisplayName ||
-    signals.ogSiteName ||
-    mastodonDisplayName ||
     rawAuthor ||
+    mastodonDisplayName ||
+    signals.ogSiteName ||
     signals.htmlAvatarImgAlt ||
     signals.displayName ||
     domain;

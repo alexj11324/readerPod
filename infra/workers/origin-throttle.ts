@@ -1,0 +1,69 @@
+/**
+ * Per-isolate whole-origin circuit breaker for upstream publisher/platform fetches.
+ * A 429/5xx is transient upstream backpressure, not proof that a feed/article is absent.
+ * The breaker is deliberately in-memory: it bounds bursts inside one Worker isolate without
+ * adding a synchronous shared-state dependency to every extraction path.
+ */
+
+interface OriginThrottleState {
+  retryUntilMs: number;
+  consecutiveFailures: number;
+}
+
+const originStates = new Map<string, OriginThrottleState>();
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 120_000;
+const DEFAULT_SERVER_ERROR_COOLDOWN_MS = 30_000;
+const MAX_COOLDOWN_MS = 5 * 60_000;
+
+function originKey(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return url.hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+function parseRetryAfterMs(value: string | null): number | null {
+  if (!value) return null;
+  const seconds = Number(value.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_COOLDOWN_MS);
+  const dateMs = Date.parse(value);
+  if (Number.isFinite(dateMs)) return Math.max(0, Math.min(dateMs - Date.now(), MAX_COOLDOWN_MS));
+  return null;
+}
+
+export function isOriginThrottleOpen(rawUrl: string, nowMs = Date.now()): boolean {
+  const key = originKey(rawUrl);
+  if (!key) return false;
+  const state = originStates.get(key);
+  if (!state) return false;
+  if (state.retryUntilMs <= nowMs) {
+    originStates.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function noteOriginHttpResult(rawUrl: string, status: number, retryAfterHeader?: string | null): void {
+  const key = originKey(rawUrl);
+  if (!key) return;
+  if (status >= 200 && status < 400) {
+    originStates.delete(key);
+    return;
+  }
+  const retryable = status === 429 || status >= 500;
+  if (!retryable) return;
+  const previous = originStates.get(key);
+  const consecutiveFailures = (previous?.consecutiveFailures || 0) + 1;
+  const baseCooldown = status === 429 ? DEFAULT_RATE_LIMIT_COOLDOWN_MS : DEFAULT_SERVER_ERROR_COOLDOWN_MS;
+  const exponentialCooldown = Math.min(baseCooldown * consecutiveFailures, MAX_COOLDOWN_MS);
+  const cooldownMs = status === 429
+    ? (parseRetryAfterMs(retryAfterHeader || null) ?? exponentialCooldown)
+    : exponentialCooldown;
+  originStates.set(key, {
+    retryUntilMs: Date.now() + Math.max(1_000, cooldownMs),
+    consecutiveFailures,
+  });
+}

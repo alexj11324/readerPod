@@ -6,7 +6,7 @@ import {
   lookupAuthorRegistry,
   type AuthorRegistryEnv,
 } from "./author-registry";
-import { countEditorialBibliographyWorks } from "./authors";
+import { countEditorialBibliographyWorks, namesConflict } from "./authors";
 import { parseCanonicalFeed, resolveFeedUrl } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
 import { validateSafePublicHttpUrl } from "./url-safety";
@@ -3525,9 +3525,16 @@ export async function buildColdStartAdmissionReport(
     if (record?.feed_url && !verifiedSources.some((source) => source.feed_url === record.feed_url)) {
       verifiedSources.push({ layer: String(record.enrichment_layer || "") || null, source_url: record.profile_url || null, feed_url: record.feed_url, rsshub_route: record.rsshub_route || null });
     }
+    const recordDisplayName = (record?.display_name || "").trim();
+    const recordNameMismatch = Boolean(
+      record &&
+        entry.author_name &&
+        recordDisplayName &&
+        namesConflict(entry.author_name, recordDisplayName)
+    );
     const admissionState: ColdStartAdmissionRow["admission_state"] = !record
       ? "missing_registry_record"
-      : record.identity_conflict
+      : record.identity_conflict || recordNameMismatch
         ? "incomplete"
         : editorialWorkCount > 0
           ? "admitted"
@@ -3547,11 +3554,13 @@ export async function buildColdStartAdmissionReport(
       admission_state: admissionState,
       identity_verification_state: record?.identity_conflict
         ? "identity_conflict"
-        : editorialWorkCount > 0
-          ? "verified_textual_works"
-          : record
-            ? "incomplete_no_textual_works"
-            : "missing_registry_record",
+        : recordNameMismatch
+          ? "identity_name_mismatch"
+          : editorialWorkCount > 0
+            ? "verified_textual_works"
+            : record
+              ? "incomplete_no_textual_works"
+              : "missing_registry_record",
       enrichment_status: record?.enrichment_status || null,
       editorial_work_count: editorialWorkCount,
       podcast_media_count: podcastMediaCount,
@@ -3565,10 +3574,35 @@ export async function buildColdStartAdmissionReport(
     };
   });
 
+  let duplicateAdmittedIdentityCount = 0;
+
+  // Exact-name duplicate seeds are unresolved identity groups in the cold-start wave.
+  // They may be cross-platform copies of one person or genuine namesakes; either way the
+  // admission report must not silently count both as separate verified authors. Keep the
+  // highest-priority row as the measurable candidate and mark the rest incomplete.
+  const admittedRowsByName = new Map<string, ColdStartAdmissionRow[]>();
+  for (const row of rows) {
+    if (row.admission_state !== "admitted") continue;
+    const key = normalizeNameKey(row.author_name);
+    if (!key) continue;
+    const group = admittedRowsByName.get(key) || [];
+    group.push(row);
+    admittedRowsByName.set(key, group);
+  }
+  for (const group of admittedRowsByName.values()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => a.input_priority - b.input_priority || a.seed_key.localeCompare(b.seed_key));
+    for (const duplicate of group.slice(1)) {
+      duplicate.admission_state = "incomplete";
+      duplicate.identity_verification_state = "unresolved_exact_name_duplicate";
+      duplicate.duplicate_admitted_identity = true;
+      duplicateAdmittedIdentityCount += 1;
+    }
+  }
+
   const admittedCategoryCounts: Record<string, number> = {};
   const seenAdmittedAuthorIds = new Set<string>();
   let admittedRowCount = 0;
-  let duplicateAdmittedIdentityCount = 0;
   let crossPlatformAdmittedCount = 0;
   for (const row of rows) {
     if (row.admission_state !== "admitted") continue;

@@ -1436,6 +1436,37 @@ ${framedRows}
     }
   });
 
+  it("does not treat Wikipedia name ambiguity as an identity conflict when publisher evidence verifies the writer", async () => {
+    const originalFetch = globalThis.fetch;
+    const inputUrl = "https://publisher.example/articles/jack-clark-verified";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === inputUrl) {
+          return new Response(
+            `<html><head><title>Verified Jack Clark Article</title><meta name="author" content="Jack Clark"></head><body><article>Verified Jack Clark Article</article></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://en.wikipedia.org/api/rest_v1/page/summary/Jack_Clark") {
+          return Response.json({ type: "disambiguation", title: "Jack Clark" });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const response = await handleAuthorResolve(
+        new Request(`https://api.readerpod.internal/v1/authors/resolve?domain=publisher.example&author=Jack%20Clark&url=${encodeURIComponent(inputUrl)}&refresh=1`),
+        undefined,
+        {}
+      );
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.equal(payload.articles.some((article) => article.url === inputUrl), true);
+      assert.equal(payload.identity_conflict, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("resolves JSON-LD author @id references when verifying a direct article", async () => {
     const originalFetch = globalThis.fetch;
     const inputUrl = "https://publisher.example/articles/jane-doe-referenced-author";
@@ -2151,6 +2182,7 @@ ${framedRows}
       assert.equal(data.avatar_url, "https://upload.wikimedia.org/wikipedia/commons/a/a4/Ada_Lovelace_portrait.jpg");
       assert.equal(data.enrichment_layer, "rsshub_and_firecrawl");
       assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.display_name, "Ada Lovelace", "a site/brand title must not replace the explicitly requested natural-person author");
       assert.equal(data.articles.length, 5);
     } finally {
       globalThis.fetch = originalFetch;
