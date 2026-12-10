@@ -1373,6 +1373,10 @@ export async function handleLiveBlockTranslation(
         translated_text: verified.get(b.locator_id)!,
       }));
 
+    if (orderedOutput.length === 0 && cacheMisses > 0) {
+      throw new Error("Translation upstream failed for every requested block");
+    }
+
     return Response.json(
       {
         target_lang: targetLang,
