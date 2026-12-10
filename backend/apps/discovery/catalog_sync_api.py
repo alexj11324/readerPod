@@ -674,32 +674,34 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     repaired_rows.append(incoming)
             with transaction.atomic():
                 ArticleDecision.objects.bulk_create(new_rows, ignore_conflicts=True)
-                if repaired_rows:
-                    ArticleDecision.objects.bulk_update(
-                        repaired_rows,
-                        [
-                            "catalog_item",
-                            "content_hash",
-                            "content_version",
-                            "visibility_scope",
-                            "evidence_level",
-                            "evidence_hash",
-                            "model_id",
-                            "question_set_version",
-                            "answers_json",
-                            "composite_score",
-                            "triage_action",
-                            "primary_topic",
-                            "secondary_topics",
-                            "content_type",
-                            "audience_depth",
-                            "timeliness_type",
-                            "input_tokens",
-                            "output_tokens",
-                            "estimated_cost_usd",
-                            "status",
-                            "request_correlation_id",
-                        ],
+                for incoming in repaired_rows:
+                    # Manual review may be saved after the initial read. Recheck the flag in the
+                    # database predicate so the conditional write itself cannot overwrite it.
+                    ArticleDecision.objects.filter(
+                        pk=incoming.pk,
+                        manually_overridden=False,
+                    ).update(
+                        catalog_item=incoming.catalog_item,
+                        content_hash=incoming.content_hash,
+                        content_version=incoming.content_version,
+                        visibility_scope=incoming.visibility_scope,
+                        evidence_level=incoming.evidence_level,
+                        evidence_hash=incoming.evidence_hash,
+                        model_id=incoming.model_id,
+                        question_set_version=incoming.question_set_version,
+                        answers_json=incoming.answers_json,
+                        composite_score=incoming.composite_score,
+                        triage_action=incoming.triage_action,
+                        primary_topic=incoming.primary_topic,
+                        secondary_topics=incoming.secondary_topics,
+                        content_type=incoming.content_type,
+                        audience_depth=incoming.audience_depth,
+                        timeliness_type=incoming.timeliness_type,
+                        input_tokens=incoming.input_tokens,
+                        output_tokens=incoming.output_tokens,
+                        estimated_cost_usd=incoming.estimated_cost_usd,
+                        status=incoming.status,
+                        request_correlation_id=incoming.request_correlation_id,
                     )
         except Exception:
             logger.exception("discover_catalog_sync_decision_bulk_write_failed count=%s", len(decision_rows))
