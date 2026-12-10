@@ -303,6 +303,11 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     );
     assert.equal(res10.requestCount, 1, "10 articles must be audited in ONE single Jev request");
     assert.equal(bindingCalls.length, 1);
+    assert.deepEqual(bindingCalls[0].options.gateway.metadata, {
+      action: "discover:jev_article_intel_batch",
+      trigger: "system_discover_jev",
+      surface: "edge_worker",
+    });
     assert.equal(res10.enrichedCount, 10);
     assert.equal(res10.decisions[0].triageAction, "suppress_from_discover");
     assert.equal(res10.decisions[0].contentFormat, "community_open_thread_or_ama");

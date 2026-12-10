@@ -3590,6 +3590,8 @@ export async function verifyCrossWebCandidatesWithJev(
       timeoutMs: 4_500,
       maxRetries: 0,
       estimatedInputTokens,
+      action: "authors:jev_attribution_verification",
+      trigger: "system_author_enrichment",
     });
 
     if (!outcome.ok || !outcome.response) {
