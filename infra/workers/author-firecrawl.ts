@@ -392,6 +392,8 @@ const PROFILE_URL_SEGMENT_RE =
   /\/(?:profile|profiles|author|authors|writer|writers|contributor|contributors|columnist|columnists|staff|people|journalist|journalists|by|user|users)\/[^/?#]+/i;
 const NON_ARTICLE_DIRECTORY_PATH_RE =
   /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|account|myaccount|privacy|terms|legal|cookies|help|helpdesk|support|order-support|careers|jobs|advertise|press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|checkout|orders|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|catalog|membership|accessibility|events?|faculty|departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|research-areas?|people|staff|sitemap|faqs?|register|landing-pages?|undergraduate-studies|graduate-studies|code-of-ethics|leadership|our-leadership|honors-program|honours-program|prospective-majors|change-of-major|change-major|change-major-procedures|academic-programs|degree-programs)(?:\/|$)/i;
+const ACCOUNT_OR_SUBSCRIPTION_UTILITY_PATH_RE =
+  /(?:^|\/)(?:account|myaccount|subscriptions?|subscribe|signin|sign-in|signup|sign-up|login|logout|order-support)(?:\/|$)/i;
 const ACADEMIC_RESEARCH_AREA_PATH_RE = /(?:^|\/)research\/[a-z0-9-]+$/i;
 const ACADEMIC_WORK_URL_PATH_RE = /(?:^|\/)(?:article|doi|stable|pii)\/[^/]+/i;
 const ACADEMIC_PAPER_SEGMENT_RE = /(?:^|\/)(?:article|articles|doi|papers?|stable|pii)(?:\/|$)/i;
@@ -1578,10 +1580,12 @@ export function isCleanAuthorWorkItem(
   if (hasStaticAssetExtension(parsed.pathname)) return false;
   if (isRetailOrBookstoreCatalogUrl(parsed)) return false;
   if (STRICT_PAGINATION_URL_RE.test(rawUrl)) return false;
-  // Account/subscription/help-style utility routes are never works, even when their
-  // path happens to contain the word "podcast" (for example podcast subscription
-  // handoff URLs). Kind-specific exemptions below are only for real media/content pages.
-  if (NON_ARTICLE_DIRECTORY_PATH_RE.test(cleanPath)) return false;
+  // Account/subscription utility routes are never works, even when their path happens
+  // to contain the word "podcast" (for example podcast subscription handoff URLs).
+  // Keep this deliberately narrower than the generic directory regex: legitimate
+  // podcast/video episodes can live under author directories and must remain eligible
+  // for the media-kind exemptions below.
+  if (ACCOUNT_OR_SUBSCRIPTION_UTILITY_PATH_RE.test(cleanPath)) return false;
 
   const cleanPublishedAt =
     typeof article.published_at === "string" && article.published_at.trim()

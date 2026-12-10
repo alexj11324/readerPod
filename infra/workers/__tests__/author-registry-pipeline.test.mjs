@@ -2265,8 +2265,13 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
           url: "https://history.fas.harvard.edu/news/beckerts-book-empire-cotton-named-bancroft-award",
           content_kind: "article",
         },
+        {
+          title: "Sven Beckert on Capitalism",
+          url: "https://podcast-network.example/authors/sven-beckert/on-capitalism",
+          content_kind: "podcast",
+        },
       ],
-      article_count: 4,
+      article_count: 5,
       source: "html_avatar_img",
       enrichment_layer: "firecrawl",
       enrichment_status: "completed",
@@ -2279,9 +2284,14 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     const lookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
     assert.equal(lookup.hit, true);
     assert.equal(lookup.didAutoHeal, true);
-    assert.equal(lookup.record?.article_count, 1);
-    assert.equal(lookup.record?.articles.length, 1);
+    assert.equal(lookup.record?.article_count, 2);
+    assert.equal(lookup.record?.articles.length, 2);
     assert.equal(lookup.record?.articles[0].url, "https://www.jstor.org/stable/3659276?seq=1");
+    assert.equal(
+      lookup.record?.articles.some((article) => article.url === "https://podcast-network.example/authors/sven-beckert/on-capitalism"),
+      true,
+      "real podcast episodes under author directories must survive utility-route filtering"
+    );
     assert.equal(
       lookup.record?.articles.some((article) => article.url.includes("/account/add-podcast")),
       false,
