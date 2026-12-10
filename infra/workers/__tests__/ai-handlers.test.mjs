@@ -748,6 +748,34 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
+  it("handleLiveBlockTranslation returns 502 when batch generation and every retry fail", async () => {
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response("upstream unavailable", { status: 500 });
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          blocks: [{ locator_id: "b1", text: "A resilient translation client must not treat total upstream failure as success." }],
+        }),
+      });
+      const resp = await handleLiveBlockTranslation(req, { CF_AIG_TOKEN: "test-token" });
+      assert.equal(resp.status, 502);
+      const data = await resp.json();
+      assert.equal(data.code, "TRANSLATION_UPSTREAM_ERROR");
+      assert.equal(fetchCalls, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("handleLiveBlockTranslation caches blocks in R2 and serves 2nd call with fetchCalls === 1 and cache_hits === 1", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
