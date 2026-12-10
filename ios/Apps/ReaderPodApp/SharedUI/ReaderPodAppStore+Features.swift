@@ -329,6 +329,7 @@ public extension ReaderPodAppStore {
             if existing.authorAvatarURL == nil { existing.authorAvatarURL = card.authorAvatarURL }
             return existing
         }
+        let isVerifiedFullCard = card.bodyCompleteness == .full && !card.blocks.isEmpty
         return LibraryItemViewModel(
             id: "preview-\(card.id)",
             articleID: card.articleID,
@@ -344,19 +345,22 @@ public extension ReaderPodAppStore {
             isFavorite: false,
             tags: card.topics,
             note: "",
-            accessState: .publicFull,
+            accessState: isVerifiedFullCard ? .publicFull : .partialExtraction,
             fallbackReason: nil,
-            importStatus: card.blocks.isEmpty ? "queued" : "ready",
+            importStatus: isVerifiedFullCard ? "ready" : "queued",
             estimatedMinutes: max(1, card.readingTimeMinutes),
             publishedAt: card.publishedAt == .distantPast ? nil : card.publishedAt,
             savedAt: Date(),
             progressLocatorID: nil,
             progressRatio: 0,
-            blocks: card.blocks,
+            blocks: isVerifiedFullCard ? card.blocks : [],
             transcriptMetadata: nil,
             transcriptSegments: [],
             authorID: card.primaryAuthorID,
-            authorAvatarURL: card.authorAvatarURL
+            authorAvatarURL: card.authorAvatarURL,
+            savedVia: card.id.hasPrefix("feed-") ? .rss : .manual,
+            bodyCompleteness: card.bodyCompleteness,
+            contentVersion: card.contentVersion
         )
     }
 
@@ -419,7 +423,10 @@ public extension ReaderPodAppStore {
             transcriptMetadata: item.transcriptMetadata,
             transcriptSegments: item.transcriptSegments,
             authorID: item.authorID,
-            authorAvatarURL: item.authorAvatarURL
+            authorAvatarURL: item.authorAvatarURL,
+            savedVia: item.savedVia,
+            bodyCompleteness: item.bodyCompleteness,
+            contentVersion: item.contentVersion
         )
         items.insert(newItem, at: 0)
         rekeyAnnotations(
@@ -450,8 +457,16 @@ public extension ReaderPodAppStore {
             return self.item(for: existing.id) ?? existing
         }
 
-        let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
-        let hasSubstantialContent = item.blocks.count > 3 && totalTextLength >= 600
+        let proseCount = item.blocks.filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+        }.count
+        let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: item.accessState,
+            bodyCompleteness: item.bodyCompleteness,
+            importStatus: item.importStatus,
+            proseBlockCount: proseCount,
+            isTranscriptOrMedia: item.isTranscriptItem
+        )
         let canonicalHost = URL(string: item.canonicalURL)?.host ?? item.sourceDomain
         let hasLegacyInterstitialBlocks = item.blocks.contains(where: {
             LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
@@ -463,19 +478,10 @@ public extension ReaderPodAppStore {
                 || (ArticleEditorialMetadata.heroImageURL(for: item) == nil
                     && LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(item.summary))
         )
-        let isReadyPaywallHandoff = item.accessState == .paywallPreview
-            && item.importStatus == "ready"
-            && !isLegacyPaywallNeedingHeal
-        let needsExtraction = !isReadyPaywallHandoff && (isLegacyPaywallNeedingHeal || (!hasSubstantialContent && (
-            item.importStatus == "queued"
-                || item.blocks.isEmpty
-                || item.blocks.count <= 1
-                || totalTextLength < 180
-        )))
         let targetURL = isLegacyPaywallNeedingHeal
             ? (item.appleNewsURL ?? URL(string: item.canonicalURL))
             : URL(string: item.canonicalURL)
-        guard needsExtraction,
+        guard openAction == .showSkeletonAndFetchFull || isLegacyPaywallNeedingHeal,
               let url = targetURL,
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
@@ -485,6 +491,37 @@ public extension ReaderPodAppStore {
         var updated = item
         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
         case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
+            let incomingProseBlocks = extracted.blocks.filter {
+                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+            }
+            let incomingChars = incomingProseBlocks.reduce(0) { $0 + $1.plainText.count }
+            let isPaywall = extracted.accessState == .paywallPreview
+                || extracted.paywallPolicy == "allowlist_handoff"
+                || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
+            let incomingCompleteness: BodyCompleteness = {
+                if isPaywall { return .partial }
+                if extracted.accessState == .fetchFailed { return .empty }
+                if extracted.accessState == .partialExtraction { return .partial }
+                if extracted.isPodcast || incomingProseBlocks.count >= 2 || incomingChars >= 240 {
+                    return .full
+                }
+                return incomingProseBlocks.isEmpty ? .empty : .partial
+            }()
+            let currentChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
+            let decision = BodyCompletenessPolicy.evaluateUpdate(
+                currentCompleteness: updated.bodyCompleteness,
+                currentBlockCount: updated.blocks.count,
+                currentCharCount: currentChars,
+                currentContentVersion: updated.contentVersion,
+                hasRenderedNonPlaceholderBody: false,
+                incomingCompleteness: incomingCompleteness,
+                incomingBlockCount: extracted.blocks.count,
+                incomingCharCount: incomingChars,
+                incomingIsPaywall: isPaywall
+            )
+            if decision.blockedShorterOverwrite {
+                return updated
+            }
             let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let candidateTitle = extracted.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let candidateURLForSlugCheck = extracted.canonicalURL ?? URL(string: updated.canonicalURL)
@@ -546,9 +583,13 @@ public extension ReaderPodAppStore {
                 locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
             )
             persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
-            updated.accessState = extracted.accessState
-            updated.fallbackReason = extracted.paywallPolicy
-            updated.importStatus = "ready"
+            updated.accessState = isPaywall ? .paywallPreview : extracted.accessState
+            updated.fallbackReason = extracted.fallbackReason ?? extracted.paywallPolicy
+            updated.bodyCompleteness = decision.nextCompleteness
+            updated.contentVersion = decision.nextContentVersion
+            updated.importStatus = updated.accessState == .fetchFailed
+                ? "failed"
+                : (isPaywall || updated.accessState == .partialExtraction ? "fallback" : "ready")
             updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
             if let publishedAt = extracted.publishedAt {
                 updated.publishedAt = publishedAt
@@ -570,21 +611,16 @@ public extension ReaderPodAppStore {
                     itemID: updated.id
                 )
             }
-        case .success, .failure:
-            if updated.blocks.isEmpty {
-                let fallbackSummary = updated.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !fallbackSummary.isEmpty && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(fallbackSummary) {
-                    updated.blocks = [
-                        ContentBlock(
-                            locatorID: LocatorBuilder.blockLocator(position: 0, plainText: fallbackSummary),
-                            position: 0,
-                            blockType: "paragraph",
-                            plainText: fallbackSummary
-                        )
-                    ]
-                }
-            }
-            updated.importStatus = "ready"
+        case .success:
+            updated.accessState = .fetchFailed
+            updated.fallbackReason = "unreadable_content"
+            updated.bodyCompleteness = updated.summary.isEmpty ? .empty : .summaryOnly
+            updated.importStatus = "failed"
+        case .failure(let error):
+            updated.accessState = .fetchFailed
+            updated.fallbackReason = error.localizedDescription
+            updated.bodyCompleteness = updated.summary.isEmpty ? .empty : .summaryOnly
+            updated.importStatus = "failed"
         }
         return updated
     }

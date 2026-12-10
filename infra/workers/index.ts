@@ -33,6 +33,7 @@ import {
   type PublisherBrandEnrichQueueMessage,
 } from "./publisher-brand";
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse } from "./extract";
+import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import { handleClassifyArticle } from "./classify";
 import {
   extractPersonalApiToken,
@@ -194,6 +195,7 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   integrations: 40,
   authors: 40,
   publishers: 40,
+  feeds: 60,
 };
 
 const edgeRateLimitBuckets = new Map<string, number[]>();
@@ -365,6 +367,7 @@ export function buildContainerForwardRequest(
   const headers = new Headers(request.headers);
   headers.delete("X-ReaderPod-Api-User-Id");
   headers.delete("X-Worker-Secret");
+  headers.set("X-Request-Id", resolveSafeRequestId(request));
   const workerSecret = (options.workerSecret || "").trim();
   if (options.verifiedApiUserId) {
     headers.set("X-ReaderPod-Api-User-Id", options.verifiedApiUserId);
@@ -651,7 +654,8 @@ export function checkEdgeRateLimit(
     | "classify"
     | "integrations"
     | "authors"
-    | "publishers",
+    | "publishers"
+    | "feeds",
   nowMs: number = Date.now()
 ): Response | null {
   if (hasValidWorkerSecret(request, env)) {
@@ -3645,6 +3649,12 @@ export { RssHubContainer, RssIngestionWorkflow };
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const requestId = resolveSafeRequestId(request);
+    const response = await this.handleFetch(request, env, ctx);
+    return withRequestIdHeader(response, requestId);
+  },
+
+  async handleFetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") {
       return Response.json({
@@ -3889,6 +3899,13 @@ export default {
       const limited = checkEdgeRateLimit(request, env, "extract");
       if (limited) return limited;
       return handleWebExtract(request, env, ctx);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/feeds/fetch") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "feeds");
+      if (limited) return limited;
+      return handleFeedFetch(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/articles/classify") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);

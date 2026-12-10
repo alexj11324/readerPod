@@ -22,7 +22,7 @@ export const MAX_FEED_INPUT_CHARS = 4 * 1024 * 1024; // 4 MiB hard cap
 const DEFAULT_MAX_ENTRIES = 100;
 
 export type CanonicalFeedFormat = "rss" | "atom" | "rdf" | "json";
-export type FeedBodyCompleteness = "full" | "summary_only" | "empty";
+export type FeedBodyCompleteness = "full" | "summary_only" | "partial" | "empty";
 
 export interface CanonicalFeedEnclosure {
   url: string;
@@ -299,18 +299,41 @@ function resolveMediaNamespaceCover(media: Record<string, unknown> | undefined, 
   return null;
 }
 
-function classifyBodyCompleteness(
+const TRUNCATION_TEXT_SUFFIX_RE =
+  /(?:\.\.\.|…|\[\.\.\.\]|\[…\]|\s*(?:查看全文|阅读全文|阅读原文|继续阅读|read\s+more|continue\s+reading|view\s+full\s+(?:post|article)|keep\s+reading)\s*[»›→]*)\s*$/i;
+
+const TRUNCATION_LINK_HTML_RE =
+  /<a\b[^>]*>\s*(?:查看全文|阅读全文|阅读原文|继续阅读|read\s+more|continue\s+reading|view\s+full\s+(?:post|article)|keep\s+reading)\s*[»›→]*\s*<\/a>\s*(?:<\/(?:p|div|span)>\s*)*$/i;
+
+export function hasTruncationSignal(rawHtml: string | null, plainText: string): boolean {
+  const trimmedText = plainText.trim();
+  if (!trimmedText) return false;
+  if (TRUNCATION_TEXT_SUFFIX_RE.test(trimmedText)) return true;
+  if (rawHtml && TRUNCATION_LINK_HTML_RE.test(rawHtml.trim())) return true;
+  return false;
+}
+
+export function classifyBodyCompleteness(
   contentHtml: string | null,
   contentText: string | null,
   summaryText: string | null
 ): { hasFullContent: boolean; completeness: FeedBodyCompleteness } {
   const cText = (contentText || stripHtmlToPlainText(contentHtml)).trim();
   const sText = (summaryText || "").trim();
+  if (cText.length > 0 && hasTruncationSignal(contentHtml, cText)) {
+    return {
+      hasFullContent: false,
+      completeness: cText.length >= 240 ? "partial" : "summary_only",
+    };
+  }
   if (cText.length >= 120 && cText.length >= sText.length) {
     return { hasFullContent: true, completeness: "full" };
   }
   if (cText.length > 0 && sText.length === 0) {
-    return { hasFullContent: cText.length >= 60, completeness: cText.length >= 60 ? "full" : "summary_only" };
+    return {
+      hasFullContent: false,
+      completeness: cText.length >= 60 ? "partial" : "summary_only",
+    };
   }
   if (sText.length > 0) {
     return { hasFullContent: false, completeness: "summary_only" };
