@@ -787,6 +787,40 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
+  it("preserves a direct article input when exact structured metadata names the requested author", async () => {
+    const originalFetch = globalThis.fetch;
+    const articleUrl = "https://chronicle.example/article/slavery-and-capitalism/";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === articleUrl) {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Slavery and Capitalism</title>
+              <meta property="og:title" content="Slavery and Capitalism" />
+              <meta name="parsely-author" content="Sven Beckert" />
+              <meta property="og:site_name" content="The Chronicle of Higher Education" />
+              <script type="application/ld+json">{"@context":"https://schema.org","@type":"NewsArticle","headline":"Slavery and Capitalism","author":{"@type":"Person","name":"Sven Beckert"},"publisher":{"@type":"Organization","name":"The Chronicle of Higher Education"}}</script>
+            </head><body><h1>Slavery and Capitalism</h1><div>By Sven Beckert</div></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        `https://api.readerpod.internal/v1/authors/resolve?domain=chronicle.example&author=Sven%20Beckert&url=${encodeURIComponent(articleUrl)}&refresh=1`
+      );
+      const resp = await handleAuthorResolve(req, undefined, {});
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      const hit = data.articles.find((article) => article.url === articleUrl);
+      assert.equal(hit?.title, "Slavery and Capitalism");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("classifies a brand-new unknown publication as multi-author dynamically via RSS author cardinality (ZERO hardcoded domain list)", async () => {
     const originalFetch = globalThis.fetch;
     try {
@@ -1127,7 +1161,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
         }
         if (url === "https://svenbeckert.com/") {
           return new Response(
-            `<!doctype html><html><head><title>Sven Beckert</title><meta name="description" content="Sven Beckert historian"></head><body>Sven Beckert</body></html>`,
+            `<!doctype html><html><head><title>Portfolio</title><meta name="description" content="Independent portfolio"></head><body>Sven Beckert</body></html>`,
             { status: 200, headers: { "Content-Type": "text/html" } }
           );
         }
@@ -1169,7 +1203,57 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
-  it("does not trust Wikidata from a guessed personal homepage alone", async () => {
+  it("does not trust Wikidata from an unverified guessed homepage", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://www.wikidata.org/w/api.php")) {
+          const parsed = new URL(url);
+          if (parsed.searchParams.get("action") === "wbsearchentities") {
+            return Response.json({ search: [{ id: "Q7651945" }] });
+          }
+          return Response.json({
+            entities: {
+              Q7651945: {
+                id: "Q7651945",
+                labels: { en: { value: "Sven Beckert" } },
+                descriptions: { en: { value: "German-American historian" } },
+                sitelinks: {},
+                claims: {
+                  P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } } }],
+                  P856: [{ mainsnak: { datavalue: { value: "https://www.svenbeckert.com/" } } }],
+                  P2002: [{ mainsnak: { datavalue: { value: "Sven_Beckert" } } }],
+                },
+              },
+            },
+          });
+        }
+        if (url === "https://svenbeckert.com/") {
+          return new Response(
+            `<!doctype html><html><head><title>Portfolio</title><meta name="description" content="Independent portfolio"></head><body>Sven Beckert</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url.startsWith("https://itunes.apple.com/search")) return Response.json({ results: [] });
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=aeon.co&author=Sven%20Beckert&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"), false);
+      assert.equal(data.same_as.includes("https://x.com/Sven_Beckert"), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("trusts Wikidata when an independently verified personal site overlaps P856", async () => {
     const originalFetch = globalThis.fetch;
     try {
       globalThis.fetch = async (input) => {
@@ -1212,8 +1296,8 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
       assert.equal(resp.status, 200);
       const data = await resp.json();
-      assert.equal(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"), false);
-      assert.equal(data.same_as.includes("https://x.com/Sven_Beckert"), false);
+      assert.ok(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"));
+      assert.ok(data.same_as.includes("https://x.com/Sven_Beckert"));
     } finally {
       globalThis.fetch = originalFetch;
     }

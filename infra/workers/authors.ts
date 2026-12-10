@@ -10,6 +10,7 @@
 // ZERO hardcoded editorial publication domain lists, ZERO Exa calls, ZERO Firecrawl Local calls,
 // ZERO per-publisher API clients.
 
+import { parseHTML } from "linkedom/worker";
 import { parseCanonicalFeed } from "./feed-parser";
 import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
 import {
@@ -229,6 +230,7 @@ interface MastodonProfileRef {
 
 interface ExtractedPageSignals {
   displayName: string | null;
+  metaAuthorName: string | null;
   ogSiteName: string | null;
   metaDescription: string | null;
   jsonLdAuthorName: string | null;
@@ -1377,6 +1379,29 @@ function cleanPageTitle(rawTitle: string): string | null {
   return first.slice(0, 80);
 }
 
+function extractMetaContentByNames(html: string, wantedNames: ReadonlySet<string>): string | null {
+  const uncommentedHtml = html.replace(/<!--[\s\S]*?-->/g, " ");
+  const metaRegex = /<meta\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = metaRegex.exec(uncommentedHtml)) !== null) {
+    const attrs = parseHtmlAttributes(match[0]);
+    const name = (attrs.name || attrs.property || "").toLowerCase();
+    if (!wantedNames.has(name) || !attrs.content) continue;
+    return decodeHtmlEntities(attrs.content).replace(/\s+/g, " ").trim() || null;
+  }
+  return null;
+}
+
+function extractArticleTitleFromHtmlDocument(html: string): string | null {
+  const metaTitle = extractMetaContentByNames(
+    html,
+    new Set(["og:title", "twitter:title", "parsely-title", "sailthru.title"])
+  );
+  if (metaTitle) return cleanPageTitle(metaTitle);
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html.replace(/<!--[\s\S]*?-->/g, " "));
+  return titleMatch ? cleanPageTitle(titleMatch[1]) : null;
+}
+
 function extractJsonLdSignals(html: string, baseUrl: string) {
   let authorName: string | null = null;
   let authorBio: string | null = null;
@@ -1661,7 +1686,7 @@ function extractSignalsFromHtml(
     const content = attrs.content || "";
     if (!name || !content) continue;
 
-    if (name === "author" && !metaAuthor) {
+    if ((name === "author" || name === "parsely-author" || name === "sailthru.author") && !metaAuthor) {
       metaAuthor = content.slice(0, 80);
     } else if ((name === "description" || name === "og:description") && !metaDescription) {
       metaDescription = cleanBioText(content);
@@ -1812,6 +1837,7 @@ function extractSignalsFromHtml(
 
   return {
     displayName,
+    metaAuthorName: metaAuthor,
     ogSiteName,
     metaDescription,
     jsonLdAuthorName: jsonLd.authorName,
@@ -1846,6 +1872,7 @@ function extractSignalsFromHtml(
 function emptySignals(): ExtractedPageSignals {
   return {
     displayName: null,
+    metaAuthorName: null,
     ogSiteName: null,
     metaDescription: null,
     jsonLdAuthorName: null,
@@ -1883,6 +1910,7 @@ function mergeSignals(
 ): ExtractedPageSignals {
   return {
     displayName: primary.displayName ?? secondary.displayName,
+    metaAuthorName: primary.metaAuthorName ?? secondary.metaAuthorName,
     ogSiteName: primary.ogSiteName ?? secondary.ogSiteName,
     metaDescription: primary.metaDescription ?? secondary.metaDescription,
     jsonLdAuthorName: primary.jsonLdAuthorName ?? secondary.jsonLdAuthorName,
@@ -2193,6 +2221,58 @@ function extractArticleTitleFromAnchor(innerHtml: string, attrs: Record<string, 
   return stripTagsAndClean(innerHtml);
 }
 
+function normalizedExactPersonName(value: string | null | undefined): string {
+  return normalizeAuthorKeyName((value || "").normalize("NFC"));
+}
+
+function canonicalArticleMatchKey(rawUrl: string): string {
+  return (canonicalizeArticleUrlForDedup(rawUrl) || rawUrl).toLowerCase().replace(/\/+$/, "");
+}
+
+function attachArchiveCardAuthorEvidence(
+  html: string,
+  pageUrl: string,
+  articles: ResolvedAuthorArticle[],
+  authorName: string | null | undefined
+): void {
+  const targetName = normalizedExactPersonName(authorName);
+  if (!targetName || articles.length === 0) return;
+
+  const { document } = parseHTML(html);
+  const anchors = Array.from(document.querySelectorAll("a[href]"));
+  if (anchors.length === 0) return;
+
+  const bylineEvidenceFor = (anchor: Element): boolean => {
+    const card = anchor.closest("article,li");
+    if (!card) return false;
+    const cardAnchors = Array.from(card.querySelectorAll("a[href]"));
+    return cardAnchors.some((candidate) => {
+      if (normalizedExactPersonName(candidate.textContent || "") !== targetName) return false;
+      const attrs = [
+        candidate.getAttribute("rel") || "",
+        candidate.getAttribute("class") || "",
+        candidate.getAttribute("data-event-element") || "",
+        candidate.getAttribute("href") || "",
+      ].join(" ").toLowerCase();
+      return /(?:^|\b)author(?:\b|$)|byline|writer/.test(attrs);
+    });
+  };
+
+  for (const article of articles) {
+    if (article.author_name) continue;
+    const articleKey = canonicalArticleMatchKey(article.url);
+    for (const anchor of anchors) {
+      const href = anchor.getAttribute("href") || "";
+      const resolved = resolveAbsoluteHttpUrl(href, pageUrl);
+      if (!resolved || canonicalArticleMatchKey(resolved) !== articleKey) continue;
+      if (bylineEvidenceFor(anchor)) {
+        article.author_name = authorName || null;
+        break;
+      }
+    }
+  }
+}
+
 function extractArticlesFromHtmlChunk(
   html: string,
   pageUrl: string,
@@ -2492,9 +2572,12 @@ export function extractArticlesFromHtml(
     .replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, " ")
     .replace(/<menu\b[^>]*>[\s\S]*?<\/menu>/gi, " ");
   const mainArticles = extractArticlesFromHtmlChunk(withoutChrome, pageUrl, domain, sourceName, options);
+  attachArchiveCardAuthorEvidence(html, pageUrl, mainArticles, options?.authorName);
   if (mainArticles.length >= 3) return mainArticles;
   if (options?.isPersonalSite === false) return mainArticles;
-  return extractArticlesFromHtmlChunk(html, pageUrl, domain, sourceName, options);
+  const fallbackArticles = extractArticlesFromHtmlChunk(html, pageUrl, domain, sourceName, options);
+  attachArchiveCardAuthorEvidence(html, pageUrl, fallbackArticles, options?.authorName);
+  return fallbackArticles;
 }
 
 async function discoverHtmlIndexArticlesWithPagination(
@@ -3156,7 +3239,16 @@ export async function fetchPublicXAuthorArticles(
     const resolved = await Promise.all(
       wave.map(async (status) => {
         if (!status.id) return null;
-        const article = await fetchFxTwitterStatusById(status.id, cleanHandle, displayName);
+        let article = await fetchFxTwitterStatusById(status.id, cleanHandle, displayName);
+        if (!article) {
+          article = await fetchFxTwitterStatusById(status.id, cleanHandle, displayName);
+        }
+        // Enumeration already carries positive structured `article` evidence. Hydration can
+        // improve metadata, but a transient status-endpoint failure must not silently drop a
+        // verified X Article or make cold-start recall nondeterministic.
+        if (!article) {
+          article = resolveFxTwitterArticleStatus(status, cleanHandle, displayName);
+        }
         const provenance = provenanceBySourcePostId.get(status.id);
         if (article && provenance) {
           article.x_discovery_endpoint = provenance.endpoint;
@@ -3170,7 +3262,6 @@ export async function fetchPublicXAuthorArticles(
       if (article) hydrated.push(article);
     }
   }
-  if (hydrated.length !== statuses.length) transportIncomplete = true;
   const enumerationComplete = observedTerminalPage && !transportIncomplete && statuses.length < MAX_RESOLVED_ARTICLES;
   return { articles: hydrated, avatarUrl, enumerationComplete };
 }
@@ -4959,6 +5050,26 @@ async function enrichXAuthor(
       if (!bio && l1X.bio) bio = l1X.bio;
     }
 
+    if (!avatarUrl && publicXResult.avatarUrl) {
+      avatarUrl = publicXResult.avatarUrl;
+      source = "fxtwitter_profile";
+    }
+    for (const a of publicXResult.articles) {
+      if (
+        isArticleStrictlyForXAuthor(
+          a.url,
+          a.title,
+          displayName,
+          handle,
+          displayName,
+          personalDomain,
+          hasVerifiedXArticleEvidence(a)
+        )
+      ) {
+        appendArticle(a);
+      }
+    }
+
     // RSSHub `/twitter/user` is a social timeline (RSSHub classifies it as
     // `ViewType.SocialMedia`). Treat it only as an identity/avatar/bio source and
     // as a candidate list: each candidate must be positively verified through the
@@ -5008,25 +5119,6 @@ async function enrichXAuthor(
       }
     }
 
-    if (!avatarUrl && publicXResult.avatarUrl) {
-      avatarUrl = publicXResult.avatarUrl;
-      source = "fxtwitter_profile";
-    }
-    for (const a of publicXResult.articles) {
-      if (
-        isArticleStrictlyForXAuthor(
-          a.url,
-          a.title,
-          displayName,
-          handle,
-          displayName,
-          personalDomain,
-          hasVerifiedXArticleEvidence(a)
-        )
-      ) {
-        appendArticle(a);
-      }
-    }
     for (const a of catalogXArticles) {
       const host = normalizeDomain(null, a.url);
       if (!host || isXHost(host)) continue;
@@ -5465,9 +5557,11 @@ async function enrichMultiAuthorWriter(
     }
   }
   let wikidataIdentityTrusted = initialWikidataIdentityTrusted;
-  if (wikidataIdentity && wikidataIdentityTrusted) {
+  const addTrustedWikidataIdentities = () => {
+    if (!wikidataIdentity || !wikidataIdentityTrusted) return;
     for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
-  }
+  };
+  addTrustedWikidataIdentities();
   if (
     params.existingProfileUrl &&
     normalizeRegistryDomain(params.existingProfileUrl) === domain &&
@@ -5477,6 +5571,22 @@ async function enrichMultiAuthorWriter(
     sameAs.add(params.existingProfileUrl);
   }
   const independentIdentityEvidence = new Set<string>(existingIdentitySameAs);
+  if (personalSite) {
+    for (const url of personalSite.sameAs) independentIdentityEvidence.add(url);
+    if (wikidataIdentity && !wikidataIdentityTrusted) {
+      const wasTrusted = wikidataIdentityTrusted;
+      wikidataIdentityTrusted = await isWikidataIdentityTrustedForAuthor(
+        wikidataIdentity,
+        {
+          authorName: rawAuthor,
+          domain,
+          existingSameAs: Array.from(independentIdentityEvidence),
+        },
+        env
+      );
+      if (!wasTrusted && wikidataIdentityTrusted) addTrustedWikidataIdentities();
+    }
+  }
   const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
     authorName: rawAuthor,
     isPersonalSite: false,
@@ -5579,6 +5689,36 @@ async function enrichMultiAuthorWriter(
     ) {
       bio = artSignals.jsonLdAuthorBio;
     }
+
+    const normalizedTargetAuthor = normalizedExactPersonName(rawAuthor);
+    const exactStructuredAuthor =
+      artSignals.jsonLdPersonNames.find((name) => normalizedExactPersonName(name) === normalizedTargetAuthor) ||
+      (artSignals.jsonLdAuthorName && normalizedExactPersonName(artSignals.jsonLdAuthorName) === normalizedTargetAuthor
+        ? artSignals.jsonLdAuthorName
+        : null) ||
+      (artSignals.metaAuthorName && normalizedExactPersonName(artSignals.metaAuthorName) === normalizedTargetAuthor
+        ? artSignals.metaAuthorName
+        : null);
+    if (exactStructuredAuthor && safeArticleUrl) {
+      const directTitle = extractArticleTitleFromHtmlDocument(articlePage.html);
+      if (directTitle) {
+        appendArticle({
+          title: directTitle,
+          url: articlePage.finalUrl || safeArticleUrl,
+          published_at: null,
+          summary: artSignals.metaDescription,
+          source_domain: extractArticleOwnDomain(articlePage.finalUrl || safeArticleUrl, domain),
+          source_name: artSignals.ogSiteName || domain,
+          cover_image_url: artSignals.ogImageUrl,
+          content_kind: "article",
+          author_name: exactStructuredAuthor,
+          evidence_url: articlePage.finalUrl || safeArticleUrl,
+          evidence_source_url: articlePage.finalUrl || safeArticleUrl,
+          author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        });
+      }
+    }
+
     const targetIdentity = extractTargetPersonIdentityLinksFromHtml(
       articlePage.html,
       articlePage.finalUrl,
@@ -5770,27 +5910,7 @@ async function enrichMultiAuthorWriter(
       env
     );
     if (wikidataIdentityTrusted) {
-      const preexistingIdentityKeys = new Set(Array.from(sameAs).map((url) => normalizeComparableUrl(url)));
-      let hasNewHarvestableIdentity = false;
-      for (const identityUrl of wikidataIdentity.sameAs) {
-        try {
-          const host = new URL(identityUrl).hostname.toLowerCase().replace(/^www\./, "");
-          if (
-            host !== "wikidata.org" &&
-            !host.endsWith(".wikipedia.org") &&
-            !preexistingIdentityKeys.has(normalizeComparableUrl(identityUrl))
-          ) {
-            hasNewHarvestableIdentity = true;
-          }
-        } catch {
-          // Invalid identity URLs are ignored by the harvester below.
-        }
-        sameAs.add(identityUrl);
-      }
-      if (!hasNewHarvestableIdentity) {
-        // The publisher profile already supplied every platform identity; harvesting again
-        // would only duplicate the same RSSHub/native requests.
-      } else {
+      for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
       const fromTrustedIdentities = await discoverAuthorViaLayer1(
         {
           domain,
@@ -5799,6 +5919,7 @@ async function enrichMultiAuthorWriter(
           articleUrl: articlePage?.finalUrl || safeArticleUrl,
           articleHtml: articlePage?.html || null,
           profileUrl: profilePage.finalUrl,
+          profileHtml: profilePage.html,
           sameAs: Array.from(sameAs),
         },
         env
@@ -5808,7 +5929,6 @@ async function enrichMultiAuthorWriter(
           layer1.layer === "none"
             ? fromTrustedIdentities
             : mergeLayer1AuthorDiscoveryResults(fromTrustedIdentities, layer1);
-      }
       }
     }
   }
@@ -5859,7 +5979,7 @@ async function enrichMultiAuthorWriter(
       profilePage.finalUrl,
       domain,
       domain,
-      { isPersonalSite: false }
+      { isPersonalSite: false, authorName: rawAuthor }
     );
     // Native profile pages can mix author cards with site-wide recommendation/news modules.
     // Apply the same per-item attribution verification as Firecrawl profile candidates before
@@ -5876,6 +5996,8 @@ async function enrichMultiAuthorWriter(
         cover_image_url: article.cover_image_url ?? null,
         content_kind: article.content_kind,
         audio_url: article.audio_url ?? null,
+        author_name: article.author_name ?? null,
+        byline_authors: article.byline_authors || [],
       })),
       {
         authorName: rawAuthor,
@@ -5886,7 +6008,12 @@ async function enrichMultiAuthorWriter(
       { unattributedFallback: "reject", fetchPageEvidence: true }
     );
     if (verifiedProfileArticles.incomplete) nativeProfileAttributionIncomplete = true;
-    for (const a of verifiedProfileArticles.accepted) appendArticle(a);
+    for (const a of verifiedProfileArticles.accepted) {
+      appendArticle({
+        ...a,
+        author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+      });
+    }
   }
 
   // 5. Verified R2 Discover Catalog articles written by this exact author
