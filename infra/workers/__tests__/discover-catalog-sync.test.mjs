@@ -15,6 +15,12 @@ import {
 
 function makeMemoryR2Bucket() {
   const store = new Map();
+  const etags = new Map();
+  const nextEtag = (key) => {
+    const version = (etags.get(key) || 0) + 1;
+    etags.set(key, version);
+    return `etag-${key}-${version}`;
+  };
   return {
     store,
     async get(key) {
@@ -22,14 +28,20 @@ function makeMemoryR2Bucket() {
       const text = store.get(key);
       return {
         key,
-        etag: `etag-${key}`,
+        etag: `etag-${key}-${etags.get(key) || 1}`,
         async json() { return JSON.parse(text); },
         async text() { return text; },
       };
     },
-    async put(key, value) {
+    async put(key, value, options = {}) {
+      const exists = store.has(key);
+      const currentEtag = `etag-${key}-${etags.get(key) || 1}`;
+      const onlyIf = options.onlyIf;
+      if (onlyIf?.etagMatches && (!exists || onlyIf.etagMatches !== currentEtag)) return null;
+      if (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && exists) return null;
       store.set(key, typeof value === "string" ? value : String(value));
-      return { key, etag: `etag-${key}` };
+      const etag = nextEtag(key);
+      return { key, etag };
     },
     async delete(keys) {
       for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
@@ -883,6 +895,49 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     );
 
     assert.deepEqual(events, ["retry:240"]);
+  });
+
+  it("acks overlapping duplicate redeliveries while one catalog sync lease holder is active", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const syncKey = "full:singleflight";
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent(syncKey) + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: syncKey,
+      run_date: "2026-12-10",
+      captured_items: [catalogItem],
+    }));
+    const leaseKey = "discover/pg_sync_lease/" + encodeURIComponent(syncKey) + ".json";
+    await bucket.put(leaseKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_lease",
+      sync_key: syncKey,
+      owner: "active-worker",
+      acquired_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    }));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [{
+          body: { kind: "discover_catalog_pg_sync", sync_key: syncKey, run_date: "2026-12-10" },
+          ack() { events.push("ack"); },
+          retry(options) { events.push(`retry:${options.delaySeconds}`); },
+        }],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 0, "the overlapping duplicate must not start a competing Django sync");
   });
 
   it("retries instead of acking when neither snapshot nor outbox contains sync items", async () => {
