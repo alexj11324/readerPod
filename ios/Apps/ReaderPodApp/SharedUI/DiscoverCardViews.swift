@@ -216,13 +216,27 @@ public struct DiscoverEditorialCardView: View {
         return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle)
     }
 
-    private var compactSourceLabel: String {
-        let author = card.primaryAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !author.isEmpty {
+    nonisolated static func compactSourceLabel(for card: DiscoverCardItem) -> String {
+        let author = card.authors.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let publisher = (card.publisherSiteName?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let source = publisher ?? card.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSource = source.isEmpty ? card.sourceDomain.trimmingCharacters(in: .whitespacesAndNewlines) : source
+
+        guard !author.isEmpty else {
+            return resolvedSource.isEmpty ? card.primaryAuthor : resolvedSource
+        }
+        guard !resolvedSource.isEmpty,
+              resolvedSource.caseInsensitiveCompare(author) != .orderedSame,
+              !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: author, domain: card.sourceDomain)
+        else {
             return author
         }
-        let source = card.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return source.isEmpty ? card.sourceDomain : source
+        return "\(resolvedSource) · \(author)"
+    }
+
+    private var compactSourceLabel: String {
+        Self.compactSourceLabel(for: card)
     }
 
     private var badgeDescriptor: (icon: String, text: String, tint: Color)? {
@@ -323,9 +337,8 @@ public struct DiscoverEditorialCardView: View {
                             domain: card.sourceDomain
                         )
                     let isIndividualWriterByline = resolvedCardAvatarURL != nil
-                        || (!card.primaryAuthor.isEmpty
-                            && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: card.primaryAuthor, domain: card.sourceDomain)
-                            && compactSourceLabel.caseInsensitiveCompare(card.primaryAuthor) == .orderedSame)
+                        || (!card.authors.isEmpty
+                            && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: card.primaryAuthor, domain: card.sourceDomain))
                     if isIndividualWriterByline {
                         AuthorPortraitAvatarView(
                             authorName: card.primaryAuthor,
