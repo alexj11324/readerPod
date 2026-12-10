@@ -778,6 +778,14 @@ final class ReaderPodSnapshotTests: XCTestCase {
                 )
             ]
         )
+        // Warm up UserDefaults seed version like an earlier test in the same process would,
+        // proving explicit `seedItems` are never silently dropped on subsequent in-memory stores.
+        _ = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(),
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
         let database = try ReaderPodDatabase.inMemory()
         let store = ReaderPodAppStore(
             database: database,
@@ -785,6 +793,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
             apiBaseURL: nil,
             overrideOnboardingCompleted: true
         )
+        XCTAssertEqual(store.items.count, 1)
         store.annotations = [
             ReaderAnnotation(
                 id: "ann-by-item",
