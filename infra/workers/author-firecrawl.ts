@@ -100,6 +100,8 @@ export interface FirecrawlAuthorArticle {
   content_kind?: FirecrawlContentKind;
   audio_url?: string | null;
   x_article_verified?: boolean;
+  /** Internal attribution evidence extracted from the candidate work page; never required by clients. */
+  page_evidence?: string | null;
 }
 
 export type FirecrawlSearchSourceType = "web" | "news" | "images";
@@ -3128,7 +3130,7 @@ function normalizeAuthorEvidenceText(value: string): string {
     .normalize("NFKD")
     .replace(/[̀-ͯ]/g, "")
     .toLowerCase()
-    .replace(/[^a-z0-9一-鿿]+/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -3139,7 +3141,71 @@ function hasCompleteAuthorNameEvidence(authorName: string, url: string, title?: 
   const urlText = normalizeAuthorEvidenceText(url);
   const titleText = normalizeAuthorEvidenceText(title || "");
   const needle = ` ${fullName} `;
-  return ` ${urlText} `.includes(needle) || ` ${titleText} `.includes(needle);
+  if (` ${urlText} `.includes(needle) || ` ${titleText} `.includes(needle)) return true;
+  // Academic and personal bibliography systems often use compact full-name slugs/hosts
+  // (`svenbeckert`) rather than spaced or hyphenated slugs. Treat the complete compact
+  // name as strong URL evidence while still rejecting shared surnames.
+  const compactName = fullName.replace(/\s+/g, "");
+  const compactUrl = urlText.replace(/\s+/g, "");
+  return compactName.length >= 6 && compactUrl.includes(compactName);
+}
+
+export function hasExplicitAuthorAttribution(
+  article: Pick<FirecrawlAuthorArticle, "title" | "url" | "summary" | "author_name" | "page_evidence">,
+  authorName: string
+): boolean {
+  const cleanAuthor = authorName.trim();
+  if (!cleanAuthor) return false;
+  if (
+    article.author_name &&
+    hasCompleteAuthorNameEvidence(cleanAuthor, article.author_name, article.author_name)
+  ) {
+    return true;
+  }
+
+  const normalizedName = normalizeAuthorEvidenceText(cleanAuthor);
+  if (!normalizedName) return false;
+  const evidenceText = [article.title, article.summary, article.page_evidence]
+    .filter(Boolean)
+    .join("\n");
+  const normalizedEvidence = normalizeAuthorEvidenceText(evidenceText);
+  if (!normalizedEvidence) return false;
+
+  // A bare namesake mention is not authorship evidence. Require byline/guest/interview
+  // phrasing, an authorship verb near the complete name, or structured page metadata.
+  if (
+    normalizedEvidence.includes(`by ${normalizedName}`) ||
+    normalizedEvidence.includes(`written by ${normalizedName}`) ||
+    normalizedEvidence.includes(`with ${normalizedName}`) ||
+    normalizedEvidence.includes(`featuring ${normalizedName}`) ||
+    normalizedEvidence.includes(`interview with ${normalizedName}`) ||
+    normalizedEvidence.includes(`according to ${normalizedName}`) ||
+    normalizedEvidence.includes(`meta author ${normalizedName}`) ||
+    normalizedEvidence.includes(`meta author: ${normalizedName}`)
+  ) {
+    return true;
+  }
+
+  const rawEvidence = evidenceText.toLowerCase();
+  const escapedName = escapeRegExpText(cleanAuthor.toLowerCase());
+  const roleBeforeName = new RegExp(`\\b(?:interview with|featuring|with|according to)\\b[^.\\n]{0,60}\\b${escapedName}\\b`, "i");
+  if (roleBeforeName.test(rawEvidence)) return true;
+
+  // Publisher/book URLs often encode `by-<full-name>` even when no structured byline is available.
+  try {
+    const path = new URL(article.url).pathname.toLowerCase();
+    const hyphenSlug = normalizedName.replace(/\s+/g, "-");
+    const compactSlug = normalizedName.replace(/\s+/g, "");
+    if (
+      (hyphenSlug.length >= 6 && (path.includes(`/by-${hyphenSlug}`) || path.includes(`-by-${hyphenSlug}`))) ||
+      (compactSlug.length >= 6 && (path.includes(`/by-${compactSlug}`) || path.includes(`-by-${compactSlug}`)))
+    ) {
+      return true;
+    }
+  } catch {
+    // ignore malformed candidate URL
+  }
+  return false;
 }
 
 function isBibliographyIndexPathname(pathname: string): boolean {
@@ -3173,12 +3239,10 @@ function isProfilePageCandidate(url: string, authorName: string, title?: string 
     normAuthorTokens.length === 0 ||
     normAuthorTokens.some((tok) => lowerUrl.includes(tok) || lowerTitle.includes(tok));
 
-  if (PROFILE_URL_SEGMENT_RE.test(url)) {
-    return matchesAuthorToken;
-  }
   // University/author bibliography index pages are authoritative discovery sources even
-  // though they are not conventional `/author/<name>` profiles. Require an author-name
-  // match in the page title or URL so generic publication directories do not qualify.
+  // though they are not conventional `/author/<name>` profiles. Check them before the
+  // generic `/people/<slug>` profile heuristic so a shared surname nested under `/people`
+  // cannot bypass complete-name verification.
   try {
     const pathname = new URL(url).pathname.toLowerCase();
     if (isBibliographyIndexPathname(pathname)) {
@@ -3189,6 +3253,9 @@ function isProfilePageCandidate(url: string, authorName: string, title?: string 
     }
   } catch {
     return false;
+  }
+  if (PROFILE_URL_SEGMENT_RE.test(url)) {
+    return matchesAuthorToken;
   }
   const slug = authorName
     .normalize("NFKD")
@@ -3278,25 +3345,183 @@ function isArticleOwnedByAuthor(
  * - Batches up to 10 candidates into ONE single `callJevSystemOne` request (~50ms / ~$0.00008).
  * - When Jev is unconfigured or fails, falls back cleanly to deterministic ownership checks.
  */
+function escapeRegExpText(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function decodeBasicHtmlEntities(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;|&#39;|&apos;/g, "'")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n) || 0));
+}
+
+function parseHtmlAttribute(tag: string, attr: string): string | null {
+  const re = new RegExp(`${attr}\\s*=\\s*(["'])(.*?)\\1`, "is");
+  const match = re.exec(tag);
+  return match?.[2] ? decodeBasicHtmlEntities(match[2]).trim() : null;
+}
+
+function stripHtmlForEvidence(value: string): string {
+  return decodeBasicHtmlEntities(value.replace(/<script\b[\s\S]*?<\/script>/gi, " ").replace(/<style\b[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractAttributionEvidenceFromHtml(html: string, authorName: string): string {
+  const limited = html.slice(0, 450_000);
+  let pageTitle: string | null = null;
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(limited);
+  if (titleMatch?.[1]) pageTitle = stripHtmlForEvidence(titleMatch[1]).slice(0, 220) || null;
+
+  let metaAuthor: string | null = null;
+  let metaDescription: string | null = null;
+  for (const match of limited.matchAll(/<meta\b[^>]*>/gi)) {
+    const tag = match[0];
+    const key = (parseHtmlAttribute(tag, "name") || parseHtmlAttribute(tag, "property") || "").toLowerCase();
+    const content = parseHtmlAttribute(tag, "content");
+    if (!key || !content) continue;
+    if (!metaAuthor && (key === "author" || key === "article:author" || key === "parsely-author")) {
+      metaAuthor = content.slice(0, 240);
+    }
+    if (!metaDescription && (key === "description" || key === "og:description" || key === "twitter:description")) {
+      metaDescription = content.slice(0, 420);
+    }
+    if (metaAuthor && metaDescription) break;
+  }
+
+  const contexts: string[] = [];
+  const cleanAuthor = authorName.trim();
+  if (cleanAuthor) {
+    const re = new RegExp(escapeRegExpText(cleanAuthor), "gi");
+    for (const match of limited.matchAll(re)) {
+      const idx = match.index ?? 0;
+      const context = stripHtmlForEvidence(limited.slice(Math.max(0, idx - 220), idx + cleanAuthor.length + 260));
+      if (context && !contexts.includes(context)) contexts.push(context.slice(0, 420));
+      if (contexts.length >= 2) break;
+    }
+  }
+
+  return [
+    `exact_author_name_found: ${contexts.length > 0 ? "yes" : "no"}`,
+    pageTitle ? `page_title: ${pageTitle}` : null,
+    metaAuthor ? `meta_author: ${metaAuthor}` : null,
+    metaDescription ? `meta_description: ${metaDescription}` : null,
+    contexts.length ? `author_contexts: ${contexts.join(" | ")}` : null,
+  ].filter(Boolean).join("\n").slice(0, 1400);
+}
+
+async function fetchAttributionPageEvidence(url: string, authorName: string, timeoutMs = 2_800): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      redirect: "follow",
+      headers: {
+        "User-Agent": "ReaderPod/1.0 (+https://getreaderpod.app)",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    });
+    if (!res.ok) return null;
+    const contentType = res.headers.get("content-type") || "";
+    if (contentType && !/html|xml|text\//i.test(contentType)) return null;
+    const html = await res.text();
+    const evidence = extractAttributionEvidenceFromHtml(html, authorName);
+    return evidence || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const MAX_ATTRIBUTION_EVIDENCE_FETCHES = 30;
+const ATTRIBUTION_EVIDENCE_CONCURRENCY = 5;
+
+async function attachCandidatePageEvidence(
+  candidates: FirecrawlAuthorArticle[],
+  authorName: string
+): Promise<FirecrawlAuthorArticle[]> {
+  const out = [...candidates];
+  const indexes = candidates
+    .map((candidate, index) => ({ candidate, index }))
+    .filter(({ candidate, index }) => index < MAX_ATTRIBUTION_EVIDENCE_FETCHES && !hasExplicitAuthorAttribution(candidate, authorName))
+    .map(({ index }) => index);
+  for (let offset = 0; offset < indexes.length; offset += ATTRIBUTION_EVIDENCE_CONCURRENCY) {
+    const batchIndexes = indexes.slice(offset, offset + ATTRIBUTION_EVIDENCE_CONCURRENCY);
+    const evidence = await Promise.all(
+      batchIndexes.map((index) => fetchAttributionPageEvidence(candidates[index].url, authorName))
+    );
+    for (let i = 0; i < batchIndexes.length; i += 1) {
+      const pageEvidence = evidence[i];
+      if (pageEvidence) {
+        out[batchIndexes[i]] = { ...out[batchIndexes[i]], page_evidence: pageEvidence };
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Batched TypeSafe Jev (`typesafe/jev-1.14.0`) attribution check for uncertain cross-web
+ * candidates and for legacy registry rows whose provenance predates strict attribution.
+ * Candidates are chunked in groups of 10 so recall does not silently stop at the first batch;
+ * when page evidence fetching is enabled, direct article-page metadata/name contexts are included
+ * in the state so topic overlap alone cannot pass as authorship.
+ */
 export async function verifyCrossWebCandidatesWithJev(
   env: FirecrawlEnv | undefined,
-  candidates: FirecrawlAuthorArticle[],
+  inputCandidates: FirecrawlAuthorArticle[],
   context: {
     authorName: string;
     primaryDomain: string;
     bio?: string | null;
     knownTitles?: string[];
-  }
+  },
+  options?: { unattributedFallback?: "keep" | "reject"; fetchPageEvidence?: boolean }
 ): Promise<JevCrossWebVerificationResult> {
-  if (candidates.length === 0) {
+  if (inputCandidates.length === 0) {
     return { usedJev: false, verifiedCount: 0, accepted: [], rejectedCount: 0 };
   }
 
-  const deterministicFallback = (): JevCrossWebVerificationResult => {
+  const enrichedCandidates = options?.fetchPageEvidence
+    ? await attachCandidatePageEvidence(inputCandidates, context.authorName)
+    : inputCandidates;
+
+  // Exact byline/full-name evidence is deterministic proof and does not need a paid model call.
+  // Reserve Jev for genuinely ambiguous candidates.
+  const preAccepted: FirecrawlAuthorArticle[] = [];
+  const candidates: FirecrawlAuthorArticle[] = [];
+  let preRejectedCount = 0;
+  for (const candidate of enrichedCandidates) {
+    if (
+      isMentionBriefingAboutAuthor(candidate.title, context.authorName) ||
+      isBookReviewAboutAuthor(candidate.title, context.authorName)
+    ) {
+      preRejectedCount += 1;
+    } else if (hasExplicitAuthorAttribution(candidate, context.authorName)) {
+      preAccepted.push(candidate);
+    } else {
+      candidates.push(candidate);
+    }
+  }
+
+  const fallbackFor = (items: FirecrawlAuthorArticle[]): JevCrossWebVerificationResult => {
     const kept: FirecrawlAuthorArticle[] = [];
     let rejected = 0;
-    for (const c of candidates) {
+    for (const c of items) {
       if (isMentionBriefingAboutAuthor(c.title, context.authorName)) {
+        rejected += 1;
+        continue;
+      }
+      if (
+        options?.unattributedFallback === "reject" &&
+        !hasExplicitAuthorAttribution(c, context.authorName)
+      ) {
         rejected += 1;
         continue;
       }
@@ -3305,91 +3530,93 @@ export async function verifyCrossWebCandidatesWithJev(
     return { usedJev: false, verifiedCount: 0, accepted: kept, rejectedCount: rejected };
   };
 
+  if (candidates.length === 0) {
+    return { usedJev: false, verifiedCount: 0, accepted: preAccepted, rejectedCount: preRejectedCount };
+  }
   if (!isJevConfigured(env) || !context.authorName.trim()) {
-    return deterministicFallback();
-  }
-
-  const batch = candidates.slice(0, MAX_JEV_BATCH_CANDIDATES);
-  const overflow = candidates.slice(MAX_JEV_BATCH_CANDIDATES);
-
-  const candidateMap: Record<string, Record<string, unknown>> = {};
-  const questions: Record<string, JevQuestion> = {};
-
-  for (let i = 0; i < batch.length; i += 1) {
-    const c = batch[i];
-    const key = `c${i}`;
-    candidateMap[key] = {
-      title: c.title,
-      url: c.url,
-      source_domain: c.source_domain || extractDomainFromUrl(c.url),
-      snippet: c.summary || null,
-      byline: c.author_name || null,
-      content_kind: c.content_kind || classifyFirecrawlContentKind(c.url, c.title, c.summary, c.audio_url),
-    };
-    questions[`${key}_authored_or_featured`] = {
-      type: "noul",
-      instructions: `Is \`candidates.${key}\` actually written/co-authored by, or a podcast/interview featuring, the specific person described in \`target_author\`?`,
-      criteria: {
-        true: "Written or co-authored by this specific author, or a podcast episode/interview directly featuring this specific person as host or guest.",
-        false: "Written by a different namesake, a book review or third-party piece merely reviewing or mentioning this person, a contributor directory, or an unrelated item.",
-      },
+    const fallback = fallbackFor(candidates);
+    return {
+      usedJev: false,
+      verifiedCount: 0,
+      accepted: [...preAccepted, ...fallback.accepted],
+      rejectedCount: preRejectedCount + fallback.rejectedCount,
     };
   }
 
-  const state: Record<string, unknown> = {
-    target_author: {
-      name: context.authorName.trim(),
-      primary_domain: context.primaryDomain.trim().toLowerCase(),
-      bio: context.bio ? context.bio.slice(0, 320) : null,
-      known_titles: (context.knownTitles || []).slice(0, 5),
-    },
-    candidates: candidateMap,
-  };
-
-  const estimatedInputTokens = Math.min(3_500, 350 + batch.length * 140);
-  const outcome = await callJevSystemOne(env, state, questions, {
-    timeoutMs: 4_500,
-    maxRetries: 0,
-    estimatedInputTokens,
-  });
-
-  if (!outcome.ok || !outcome.response) {
-    return deterministicFallback();
-  }
-
-  const answers = outcome.response.answers;
-  const accepted: FirecrawlAuthorArticle[] = [];
+  const accepted: FirecrawlAuthorArticle[] = [...preAccepted];
   let rejectedCount = 0;
   let verifiedCount = 0;
+  let usedJev = false;
 
-  for (let i = 0; i < batch.length; i += 1) {
-    const ans = answers[`c${i}_authored_or_featured`];
-    if (ans && ans.type === "noul" && ans.noul >= JEV_ATTRIBUTION_THRESHOLD) {
-      accepted.push(batch[i]);
-      verifiedCount += 1;
-    } else {
-      rejectedCount += 1;
+  for (let offset = 0; offset < candidates.length; offset += MAX_JEV_BATCH_CANDIDATES) {
+    const batch = candidates.slice(offset, offset + MAX_JEV_BATCH_CANDIDATES);
+    const candidateMap: Record<string, Record<string, unknown>> = {};
+    const questions: Record<string, JevQuestion> = {};
+
+    for (let i = 0; i < batch.length; i += 1) {
+      const c = batch[i];
+      const key = `c${i}`;
+      candidateMap[key] = {
+        title: c.title,
+        url: c.url,
+        source_domain: c.source_domain || extractDomainFromUrl(c.url),
+        snippet: c.summary || null,
+        byline: c.author_name || null,
+        page_evidence: c.page_evidence || null,
+        content_kind: c.content_kind || classifyFirecrawlContentKind(c.url, c.title, c.summary, c.audio_url),
+      };
+      questions[`${key}_authored_or_featured`] = {
+        type: "noul",
+        instructions: `Is \`candidates.${key}\` actually written/co-authored by, or a podcast/interview featuring, the specific person described in \`target_author\`?`,
+        criteria: {
+          true: "Direct evidence in the byline, metadata, page evidence, title, or snippet identifies this specific author as writer/co-author, host, interviewee, or podcast guest.",
+          false: "No direct evidence identifies this specific author; the item is unrelated site-wide news, written by a namesake, only topically similar, a third-party mention/review, a contributor directory, or a utility/navigation page.",
+        },
+      };
     }
-  }
 
-  // Deterministic guard for any overflow beyond 10 (fail-closed if unattributed)
-  for (const extra of overflow) {
-    if (
-      extra.author_name &&
-      namesRoughlyMatch(context.authorName, extra.author_name) &&
-      !isMentionBriefingAboutAuthor(extra.title, context.authorName)
-    ) {
-      accepted.push(extra);
-    } else {
-      rejectedCount += 1;
+    const state: Record<string, unknown> = {
+      target_author: {
+        name: context.authorName.trim(),
+        primary_domain: context.primaryDomain.trim().toLowerCase(),
+        bio: context.bio ? context.bio.slice(0, 320) : null,
+        known_titles: (context.knownTitles || []).slice(0, 5),
+      },
+      candidates: candidateMap,
+    };
+
+    const estimatedInputTokens = Math.min(3_500, 350 + batch.length * 180);
+    const outcome = await callJevSystemOne(env, state, questions, {
+      timeoutMs: 4_500,
+      maxRetries: 0,
+      estimatedInputTokens,
+    });
+
+    if (!outcome.ok || !outcome.response) {
+      const fallback = fallbackFor(batch);
+      accepted.push(...fallback.accepted);
+      rejectedCount += fallback.rejectedCount;
+      continue;
+    }
+
+    usedJev = true;
+    const answers = outcome.response.answers;
+    for (let i = 0; i < batch.length; i += 1) {
+      const ans = answers[`c${i}_authored_or_featured`];
+      if (ans && ans.type === "noul" && ans.noul >= JEV_ATTRIBUTION_THRESHOLD) {
+        accepted.push(batch[i]);
+        verifiedCount += 1;
+      } else {
+        rejectedCount += 1;
+      }
     }
   }
 
   return {
-    usedJev: true,
+    usedJev,
     verifiedCount,
     accepted,
-    rejectedCount,
+    rejectedCount: preRejectedCount + rejectedCount,
   };
 }
 
@@ -3569,6 +3796,7 @@ export async function enrichAuthorViaFirecrawl(
   const errors: string[] = [];
   const sameAs = new Set<string>();
   const articles: FirecrawlAuthorArticle[] = [];
+  const unattributedProfileCandidates: FirecrawlAuthorArticle[] = [];
   const seenArticleUrls = buildCanonicalUrlSet(input.existingArticleUrls);
   const seenUrlIndex = new Map<string, number>();
   const nextArchiveMap = new Map<string, string>();
@@ -3667,7 +3895,32 @@ export async function enrichAuthorViaFirecrawl(
         trustedSameAsDomains.add(saHost);
       }
     }
-    for (const art of page.articles) appendArticle(art);
+    let trustedAuthorScopedBibliography = false;
+    try {
+      const scrapePath = new URL(requestedUrl || page.url).pathname;
+      trustedAuthorScopedBibliography =
+        isBibliographyIndexPathname(scrapePath) &&
+        hasCompleteAuthorNameEvidence(cleanAuthor, requestedUrl || page.url, page.display_name);
+    } catch {
+      trustedAuthorScopedBibliography = false;
+    }
+    const trustedPersonalScope = Boolean(
+      input.isPersonalSite && pageHost && (pageHost === cleanDomain || pageHost.endsWith(`.${cleanDomain}`))
+    );
+    for (const art of page.articles) {
+      if (
+        trustedPersonalScope ||
+        trustedAuthorScopedBibliography ||
+        hasExplicitAuthorAttribution(art, cleanAuthor)
+      ) {
+        appendArticle(art);
+      } else {
+        // Multi-author profile pages often mix author cards with site-wide/recommended news.
+        // The page URL containing the author's slug is not per-item proof of authorship;
+        // keep these as candidates for attribution verification instead of trusting the page wholesale.
+        unattributedProfileCandidates.push(art);
+      }
+    }
     for (const nextUrl of page.next_archive_urls || []) {
       recordNextArchiveUrl(nextUrl);
     }
@@ -4038,6 +4291,34 @@ export async function enrichAuthorViaFirecrawl(
       );
       for (let i = 0; i < unseenArchiveBatch.length; i += 1) {
         mergeScrapePage(extraPages[i], unseenArchiveBatch[i]);
+      }
+    }
+  }
+
+  if (unattributedProfileCandidates.length > 0) {
+    const uniqueCandidates: FirecrawlAuthorArticle[] = [];
+    const seenCandidateKeys = new Set<string>();
+    for (const candidate of unattributedProfileCandidates) {
+      const key = canonicalizeFirecrawlUrl(candidate.url) || candidate.url.toLowerCase().replace(/\/+$/, "");
+      if (!key || seenArticleUrls.has(key) || seenCandidateKeys.has(key)) continue;
+      seenCandidateKeys.add(key);
+      uniqueCandidates.push(candidate);
+    }
+    if (uniqueCandidates.length > 0) {
+      const verified = await verifyCrossWebCandidatesWithJev(
+        env,
+        uniqueCandidates,
+        {
+          authorName: cleanAuthor,
+          primaryDomain: cleanDomain,
+          bio,
+          knownTitles: articles.slice(0, 5).map((a) => a.title),
+        },
+        { unattributedFallback: "reject", fetchPageEvidence: true }
+      );
+      jevVerifiedCount += verified.verifiedCount;
+      for (const art of verified.accepted) {
+        appendArticle(art);
       }
     }
   }

@@ -83,6 +83,7 @@ function makeRegistryRecord({
 }) {
   return {
     schema_version: 2,
+        bibliography_precision_version: 1,
     author_id: authorId,
     domain,
     display_name: displayName,
