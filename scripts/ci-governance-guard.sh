@@ -134,6 +134,10 @@ ruby -ryaml -e '
       mps = mergify_doc["merge_protections_settings"]
       unless mps.is_a?(Hash) && mps.key?("auto_merge_conditions")
         errors << ".mergify.yml must define `merge_protections_settings.auto_merge_conditions`"
+      else
+        unless mps["auto_merge_conditions"].to_s.include?("author = devin-ai-integration[bot]")
+          errors << ".mergify.yml `merge_protections_settings.auto_merge_conditions` must include `author = devin-ai-integration[bot]`"
+        end
       end
       unless mergify_doc["merge_protections"].is_a?(Array) && !mergify_doc["merge_protections"].empty?
         errors << ".mergify.yml must define at least one rule in `merge_protections`"

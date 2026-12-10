@@ -10,6 +10,7 @@
 #   up-to-date with `main` or behind only in disjoint scopes, avoiding redundant queue CI runs.
 # - Apply `ready-to-merge` (default dynamic parallel queue) or `urgent` (high-priority solo lane)
 #   to auto-queue, OR comment `@Mergifyio queue` (allowed for maintainers & `devin-ai-integration[bot]`).
+#   Non-draft PRs authored by `devin-ai-integration[bot]` also auto-queue once all quality gates pass.
 # - Branch cleanup is handled natively by GitHub (`delete_branch_on_merge: true`).
 # - Uses modern `merge_protections_settings.auto_merge_conditions` + `merge_protections` + `queue_rules`.
 
@@ -140,6 +141,7 @@ merge_protections_settings:
     - or:
         - label = urgent
         - label = ready-to-merge
+        - author = devin-ai-integration[bot]
 
 merge_protections:
   - name: Main Branch Quality Gates
