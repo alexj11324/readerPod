@@ -432,7 +432,15 @@ const RETAIL_PRODUCT_CATALOG_PATH_RE =
   /(?:^|\/)(?:dp|gp\/product|gp\/aw\/d|exec\/obidos\/asin|stores\/author)(?:\/|$)/i;
 const RETAIL_AUTHOR_ASIN_PATH_RE = /(?:^|\/)e\/B[0-9][0-9A-Z]{8}(?:\/|$)/;
 const BOOK_METADATA_CATALOG_PATH_RE = /(?:^|\/)(?:book\/show|work\/editions|works\/editions)(?:\/|$)/i;
-const PUBLISHER_BOOK_PRODUCT_PATH_RE = /(?:^|\/)books?\/\d{5,}(?:\/|$)/i;
+const BOOK_EDITORIAL_CONTINUATION_SEGMENTS = new Set([
+  "article",
+  "backmatter",
+  "chapter",
+  "chapter-abstract",
+  "division",
+  "frontmatter",
+  "section",
+]);
 const EVENT_NOTICE_TITLE_RE = /^(?:book talk|author talk|author event|book signing|webinar)\b|\b(?:book talk|author event|book signing)\s*[:\-–—]/i;
 const GENERIC_INFO_OR_EDITIONS_TITLE_RE = /^(?:more info|\d+\s+editions?)(?:\s*[|—–-]\s*.*)?$/i;
 const DOCUMENT_LIKE_PATH_RE = /(?:^|\/)(?:cv|curriculum-vitae|resume)(?:\/|$)/i;
@@ -1550,8 +1558,19 @@ function isBookMetadataCatalogUrl(parsed: URL): boolean {
 }
 
 function isPublisherBookProductUrl(parsed: URL): boolean {
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  return PUBLISHER_BOOK_PRODUCT_PATH_RE.test(cleanPath);
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    if (!/^books?$/i.test(segments[index])) continue;
+    if (!/^\d{5,}$/.test(segments[index + 1])) continue;
+    const remainder = segments.slice(index + 2);
+    if (remainder.length === 0) return true;
+    // Canonical publisher product pages usually have exactly one title slug after the numeric id.
+    // Deeper paths are often book chapters/articles (OUP-style `/book/<id>/chapter/<id>`), so
+    // fail conservative rather than excluding real textual works from the article target.
+    if (remainder.length > 1) return false;
+    return !BOOK_EDITORIAL_CONTINUATION_SEGMENTS.has(remainder[0].toLowerCase());
+  }
+  return false;
 }
 
 function isRetailOrBookstoreCatalogUrl(parsed: URL): boolean {

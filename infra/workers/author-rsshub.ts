@@ -551,7 +551,7 @@ export function parseFeedDocument(
   maxArticles: number = LAYER1_MAX_ARTICLES
 ): ParsedFeedDocument | null {
   const limit = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, maxArticles));
-  const scanLimit = Math.max(limit * 5, limit);
+  const scanLimit = Math.max(limit * 5, 200);
   const canonical = parseCanonicalFeed(rawText.slice(0, MAX_FEED_TEXT_CHARS), feedUrl, {
     contentType,
     maxEntries: scanLimit,

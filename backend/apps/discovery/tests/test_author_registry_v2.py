@@ -1360,6 +1360,34 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
 # ---------------------------------------------------------------------------
 
 
+def test_academic_book_chapter_rows_remain_articles_in_kind_filter(author_api_client):
+    author = AuthorProfile.objects.create(
+        display_name="Chapter Author",
+        normalized_name="chapter author",
+        primary_domain="academic.example.edu",
+        article_count=1,
+    )
+    canonical_url = "https://academic.example.edu/book/4463/chapter/123456"
+    AuthorArticle.objects.create(
+        author=author,
+        canonical_url=canonical_url,
+        url_hash=hash_identity_url(canonical_url),
+        title="Capitalism and the Countryside",
+        source_domain="academic.example.edu",
+        content_kind="article",
+    )
+
+    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article")
+    assert article_resp.status_code == 200
+    article_page = article_resp.json()
+    assert article_page["articles"][0]["content_kind"] == "article"
+    assert article_page["articles"][0]["url"] == canonical_url
+
+    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book")
+    assert book_resp.status_code == 200
+    assert book_resp.json()["articles"] == []
+
+
 def test_legacy_publisher_book_rows_filter_by_normalized_book_kind(author_api_client):
     author = AuthorProfile.objects.create(
         display_name="Sven Beckert",

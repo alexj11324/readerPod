@@ -110,7 +110,7 @@ _RETAIL_SEARCH_PATH_RE = re.compile(r"(?:^|/)s(?:/ref=[^/]*)?/?$", re.IGNORECASE
 _RETAIL_SEARCH_QUERY_PARAMS = frozenset({"rh", "k", "field-keywords"})
 _RETAIL_PRODUCT_PATH_RE = re.compile(r"(?:^|/)(?:dp|gp/product)/[^/?#]+", re.IGNORECASE)
 _BOOK_METADATA_CATALOG_PATH_RE = re.compile(r"(?:^|/)(?:book/show|work/editions|works/editions)(?:/|$)", re.IGNORECASE)
-_PUBLISHER_BOOK_PRODUCT_PATH_RE = re.compile(r"(?:^|/)books?/\d{5,}(?:/|$)", re.IGNORECASE)
+_BOOK_EDITORIAL_CONTINUATION_SEGMENTS = frozenset({"article", "backmatter", "chapter", "chapter-abstract", "division", "frontmatter", "section"})
 _EVENT_NOTICE_TITLE_RE = re.compile(r"^(?:book talk|author talk|author event|book signing|webinar)\b|\b(?:book talk|author event|book signing)\s*[:\-–—]", re.IGNORECASE)
 _GENERIC_INFO_OR_EDITIONS_TITLE_RE = re.compile(r"^(?:more info|\d+\s+editions?)(?:\s*[|—–-]\s*.*)?$", re.IGNORECASE)
 _PUBLISHER_AUDIO_PATH_RE = re.compile(r"(?:^|/)audio/[^/]+", re.IGNORECASE)
@@ -1066,6 +1066,43 @@ def _extract_json_feed_audio_url(item: dict[str, Any], *, feed_url: str) -> str:
     return ""
 
 
+def _entry_has_video_attachment(entry: Any) -> bool:
+    """Detect video enclosures/media attachments in RSS or Atom entries."""
+    for enc in entry.get("enclosures") or []:
+        if not isinstance(enc, dict):
+            continue
+        href = str(enc.get("href") or enc.get("url") or "").strip()
+        mime = str(enc.get("type") or "").strip().lower()
+        if href and (mime.startswith("video/") or re.search(r"\.(?:mp4|m4v|mov|webm)(?:[?#]|$)", href, re.IGNORECASE)):
+            return True
+    media_content = entry.get("media_content") or []
+    if isinstance(media_content, list):
+        for media in media_content:
+            if not isinstance(media, dict):
+                continue
+            url = str(media.get("url") or "").strip()
+            mime = str(media.get("type") or "").strip().lower()
+            medium = str(media.get("medium") or "").strip().lower()
+            if url and (mime.startswith("video/") or medium == "video"):
+                return True
+    return False
+
+
+def _json_feed_has_video_attachment(item: dict[str, Any]) -> bool:
+    """Detect JSON Feed video attachments; audio remains the primary podcast signal."""
+    attachments = item.get("attachments") or []
+    if not isinstance(attachments, list):
+        return False
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            continue
+        url = str(attachment.get("url") or "").strip()
+        mime = str(attachment.get("mime_type") or "").strip().lower()
+        if url and (mime.startswith("video/") or re.search(r"\.(?:mp4|m4v|mov|webm)(?:[?#]|$)", url, re.IGNORECASE)):
+            return True
+    return False
+
+
 def _clean_summary_text(raw: str) -> str:
     text = re.sub(r"<[^>]+>", " ", raw or "")
     return re.sub(r"\s+", " ", text).strip()[:400]
@@ -1112,6 +1149,8 @@ def parse_feed_payload(
                     summary=item_summary,
                     audio_url=item_audio_url,
                 )
+                if not item_audio_url and _json_feed_has_video_attachment(item):
+                    item_kind = "video"
                 if (
                     _is_retail_bookstore_catalog_url(absolute_item_url)
                     or _is_chrome_or_boilerplate_title(item_title, url=absolute_item_url, published_at=item_published_at)
@@ -1191,6 +1230,8 @@ def parse_feed_payload(
             summary=summary,
             audio_url=entry_audio_url,
         )
+        if not entry_audio_url and _entry_has_video_attachment(entry):
+            entry_kind = "video"
         if (
             _is_retail_bookstore_catalog_url(absolute_link)
             or _is_chrome_or_boilerplate_title(title, url=absolute_link, published_at=published_at)
@@ -1720,9 +1761,23 @@ def _is_book_metadata_catalog_url(url: str) -> bool:
 
 
 def _is_publisher_book_product_url(url: str) -> bool:
-    """Identify canonical publisher book-product pages without treating them as articles."""
-    path = (urlsplit(url).path or "").strip().rstrip("/")
-    return bool(_PUBLISHER_BOOK_PRODUCT_PATH_RE.search(path))
+    """Identify canonical publisher book-product pages without treating chapters as books."""
+    segments = [segment for segment in (urlsplit(url).path or "").split("/") if segment]
+    for index in range(len(segments) - 1):
+        if not re.fullmatch(r"books?", segments[index], re.IGNORECASE):
+            continue
+        if not re.fullmatch(r"\d{5,}", segments[index + 1]):
+            continue
+        remainder = segments[index + 2 :]
+        if not remainder:
+            return True
+        # Canonical publisher product pages usually have exactly one title slug after the numeric id.
+        # Deeper paths are often book chapters/articles (OUP-style `/book/<id>/chapter/<id>`), so
+        # fail conservative rather than excluding real textual works from the article target.
+        if len(remainder) > 1:
+            return False
+        return remainder[0].lower() not in _BOOK_EDITORIAL_CONTINUATION_SEGMENTS
+    return False
 
 
 def _is_retail_bookstore_catalog_url(url: str) -> bool:

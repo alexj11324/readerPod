@@ -40,6 +40,7 @@ MAX_PERSISTED_AUTHOR_ARTICLES = 200
 MAX_FETCHED_PAGE_URLS = 500
 MAX_NEXT_ARCHIVE_URLS = 100
 CANONICAL_CONTENT_KIND_ORDER = ("article", "book", "podcast", "newsletter", "x_article", "video")
+_BOOK_EDITORIAL_CONTINUATION_SEGMENTS = frozenset({"article", "backmatter", "chapter", "chapter-abstract", "division", "frontmatter", "section"})
 VALID_AUTHOR_CONTENT_KINDS = frozenset(CANONICAL_CONTENT_KIND_ORDER)
 _TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "s"})
 
@@ -229,6 +230,23 @@ def _merge_url_lists(existing: list[str] | None, incoming: list[str]) -> list[st
     return _dedupe_urls([*(existing or []), *incoming])
 
 
+def _is_publisher_book_product_path(path: str) -> bool:
+    """Match canonical publisher product pages without classifying book chapters as books."""
+    segments = [segment for segment in (path or "").split("/") if segment]
+    for index in range(len(segments) - 1):
+        if not re.fullmatch(r"books?", segments[index], re.IGNORECASE):
+            continue
+        if not re.fullmatch(r"\d{5,}", segments[index + 1]):
+            continue
+        remainder = segments[index + 2 :]
+        if not remainder:
+            return True
+        if len(remainder) > 1:
+            return False
+        return remainder[0].lower() not in _BOOK_EDITORIAL_CONTINUATION_SEGMENTS
+    return False
+
+
 def normalize_content_kind(
     raw: str | None,
     *,
@@ -249,7 +267,7 @@ def normalize_content_kind(
 
     host = normalize_domain(url)
     path = urlsplit(url).path if url else ""
-    if re.search(r"(?:^|/)books?/\d{5,}(?:/|$)", path, re.IGNORECASE):
+    if _is_publisher_book_product_path(path):
         return "book"
     if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
         return "x_article"

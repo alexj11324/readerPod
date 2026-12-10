@@ -922,6 +922,19 @@ def test_feed_event_recordings_with_audio_attachments_remain_media_works():
     assert rss_parsed["articles"][0]["content_kind"] == "podcast"
     assert rss_parsed["articles"][0]["audio_url"] == "https://cdn.writer.example/audio/book-talk-capitalism.mp3"
 
+    rss_video_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Sven Beckert</title>
+<item><title>Book Talk: Capitalism. A Global History</title><link>https://writer.example/events/book-talk-capitalism-video</link><pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate><enclosure url="https://cdn.writer.example/video/book-talk-capitalism.mp4" type="video/mp4"/></item>
+</channel></rss>"""
+    rss_video_parsed = parse_feed_payload(
+        rss_video_xml,
+        feed_url="https://writer.example/feed.xml",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(rss_video_parsed["articles"]) == 1
+    assert rss_video_parsed["articles"][0]["content_kind"] == "video"
+
     json_feed = json.dumps(
         {
             "version": "https://jsonfeed.org/version/1.1",
@@ -968,6 +981,30 @@ def test_summary_only_podcast_mentions_do_not_reclassify_essays():
             title="Episode 42: Capitalism and the Modern State",
         )
         == "podcast"
+    )
+
+
+def test_publisher_book_rule_keeps_academic_chapters_textual():
+    assert (
+        classify_firecrawl_content_kind(
+            "https://academic.example.edu/book/4463/chapter/123456",
+            title="Capitalism and the Countryside",
+        )
+        == "article"
+    )
+    assert (
+        classify_firecrawl_content_kind(
+            "https://academic.example.edu/book/4463/chapter-abstract/123456",
+            title="Capitalism and the Countryside",
+        )
+        == "article"
+    )
+    assert (
+        classify_firecrawl_content_kind(
+            "https://publisher.example/books/10461/empire-of-cotton-by-sven-beckert/",
+            title="Empire of Cotton",
+        )
+        == "book"
     )
 
 

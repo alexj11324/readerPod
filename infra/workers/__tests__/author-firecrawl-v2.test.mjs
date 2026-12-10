@@ -329,6 +329,16 @@ describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Determin
     const publisherBookUrl = "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/";
     assert.equal(classifyFirecrawlContentKind(publisherBookUrl, "Empire of Cotton"), "book");
     assert.equal(
+      classifyFirecrawlContentKind("https://academic.example.edu/book/4463/chapter/123456", "Capitalism and the Countryside"),
+      "article",
+      "academic chapter paths must remain textual works rather than books"
+    );
+    assert.equal(
+      classifyFirecrawlContentKind("https://academic.example.edu/book/4463/chapter-abstract/123456", "Capitalism and the Countryside"),
+      "article",
+      "academic chapter abstracts must remain textual works rather than books"
+    );
+    assert.equal(
       isCleanAuthorWorkItem(
         { title: "Empire of Cotton", url: publisherBookUrl },
         { authorName: "Sven Beckert", isPersonalSite: false }
