@@ -81,9 +81,19 @@ export function decodeGoogleNewsArticleUrlDirect(articleUrl: string): string | n
   if (bytes[0] === 0x08 && bytes[1] === 0x13 && bytes[2] === 0x22) start = 3;
   if (bytes[end - 3] === 0xd2 && bytes[end - 2] === 0x01 && bytes[end - 1] === 0x00) end -= 3;
   if (start >= end) return null;
-  const length = bytes[start];
-  const payloadStart = start + (length >= 0x80 ? 2 : 1);
-  const payloadEnd = start + length + 1;
+  let length = 0;
+  let shift = 0;
+  let cursor = start;
+  let lengthByte = 0;
+  do {
+    if (cursor >= end || shift > 28) return null;
+    lengthByte = bytes[cursor];
+    length |= (lengthByte & 0x7f) << shift;
+    cursor += 1;
+    shift += 7;
+  } while ((lengthByte & 0x80) !== 0);
+  const payloadStart = cursor;
+  const payloadEnd = payloadStart + length;
   if (payloadStart >= payloadEnd || payloadEnd > end) return null;
   const decoded = new TextDecoder("utf-8", { fatal: false }).decode(bytes.slice(payloadStart, payloadEnd));
   if (!/^https?:\/\//i.test(decoded)) return null;

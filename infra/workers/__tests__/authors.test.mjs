@@ -25,7 +25,7 @@ import {
   computeDeterministicAuthorId,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import { decodeGoogleNewsTargetsBatch } from "../google-news.ts";
+import { decodeGoogleNewsArticleUrlDirect, decodeGoogleNewsTargetsBatch } from "../google-news.ts";
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("does not reduce non-root X bio links to shared publication homepages", () => {
@@ -428,6 +428,20 @@ ${JSON.stringify([["wrb.fr", "Fbv4je", inner, null, null, "generic"]])}`, {
     }
   });
 
+
+
+  it("decodes protobuf varint lengths in direct Google wrappers without truncating long URLs", () => {
+    const targetUrl = `https://example.com/${"a".repeat(108)}`;
+    assert.equal(targetUrl.length, 128);
+    const payload = new TextEncoder().encode(targetUrl);
+    const bytes = new Uint8Array(3 + 2 + payload.length + 3);
+    bytes.set([0x08, 0x13, 0x22, 0x80, 0x01], 0);
+    bytes.set(payload, 5);
+    bytes.set([0xd2, 0x01, 0x00], 5 + payload.length);
+    const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join("");
+    const articleId = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    assert.equal(decodeGoogleNewsArticleUrlDirect(`https://news.google.com/rss/articles/${articleId}?oc=5`), targetUrl);
+  });
 
   it("does not shift partial batchexecute successes onto the wrong wrapper", async () => {
     const requests = [
