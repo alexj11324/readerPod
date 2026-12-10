@@ -52,8 +52,10 @@ def catalog_kind_for_author_work(content_kind):
 
 def author_slug(name):
     import re
+    import unicodedata
 
-    return re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-") or "unknown"
+    normalized = unicodedata.normalize("NFKC", name or "").strip().casefold()
+    return re.sub(r"[^\w]+", "-", normalized).strip("-_") or "unknown"
 
 
 def backfill_author_catalog(apps, schema_editor):

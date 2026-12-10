@@ -28,6 +28,7 @@ from apps.discovery.models import (
     DiscoverySource,
     PublisherProfile,
 )
+from apps.discovery.slugs import author_slug
 from apps.extraction.security import (
     UnsafeURLError,
     assert_safe_public_url,
@@ -894,8 +895,7 @@ def _append_author_attribution(item: CatalogItem, article: CanonicalArticle, dis
         str(a.get("name", "") if isinstance(a, dict) else a).casefold() == clean_name.casefold()
         for a in item.authors or []
     ):
-        slug = re.sub(r"[^a-z0-9]+", "-", clean_name.lower()).strip("-") or "unknown"
-        item.authors = list(item.authors or []) + [{"name": clean_name, "slug": slug}]
+        item.authors = list(item.authors or []) + [{"name": clean_name, "slug": author_slug(clean_name)}]
         item_changed = True
     if not any(str(a).casefold() == clean_name.casefold() for a in article.authors or []):
         article.authors = list(article.authors or []) + [clean_name]
@@ -954,12 +954,7 @@ def _upsert_author_article_catalog_entry(
             "title": entry["title"][:500],
             "summary": entry["summary"][:320],
             "cover_image_url": entry["cover_image_url"] or None,
-            "authors": [
-                {
-                    "name": author.display_name,
-                    "slug": re.sub(r"[^a-z0-9]+", "-", author.display_name.lower()).strip("-") or "unknown",
-                }
-            ],
+            "authors": [{"name": author.display_name, "slug": author_slug(author.display_name)}],
             "source_name": entry["source_name"] or entry["source_domain"],
             "source_domain": entry["source_domain"],
             "detected_language": entry["detected_language"],

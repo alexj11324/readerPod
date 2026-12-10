@@ -336,6 +336,21 @@ def test_author_article_unique_constraint_and_catalog_linking():
         )
 
 
+def test_author_bibliography_preserves_distinct_unicode_coauthors():
+    a1 = resolve_or_upsert_author(display_name="王芳", primary_domain="cn-essays.example").author
+    a2 = resolve_or_upsert_author(display_name="李娜", primary_domain="cn-essays.example").author
+    entry = {"title": "共同署名文章", "url": "https://cn-essays.example/posts/shared"}
+
+    upsert_author_articles(a1, [entry])
+    upsert_author_articles(a2, [entry])
+
+    item = CatalogItem.objects.get(canonical_url="https://cn-essays.example/posts/shared")
+    assert item.authors == [
+        {"name": "王芳", "slug": "王芳"},
+        {"name": "李娜", "slug": "李娜"},
+    ]
+
+
 def test_author_bibliography_enters_long_term_catalog_and_survives_rotation():
     published = timezone.now() - timedelta(days=800)
     author = resolve_or_upsert_author(
