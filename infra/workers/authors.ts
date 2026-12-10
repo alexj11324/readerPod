@@ -3675,7 +3675,15 @@ function buildAuthorJsonResponse(
 }
 
 function countEditorialBibliographyWorks(
-  articles: ReadonlyArray<{ title: string; url: string; content_kind?: AuthorContentKind; audio_url?: string | null }> | undefined
+  articles:
+    | ReadonlyArray<{
+        title: string;
+        url: string;
+        content_kind?: AuthorContentKind;
+        audio_url?: string | null;
+        x_article_verified?: boolean;
+      }>
+    | undefined
 ): number {
   if (!Array.isArray(articles)) return 0;
   return articles.filter((article) => {
@@ -3684,7 +3692,10 @@ function countEditorialBibliographyWorks(
       title: article.title,
       audioUrl: article.audio_url,
     });
-    return kind === "article" || kind === "newsletter" || kind === "x_article";
+    if (kind === "article" || kind === "newsletter") return true;
+    // X timeline volume is not bibliography evidence. Only a positive long-form proof —
+    // FxTwitter's article object or a structural `/article/` URL — may satisfy the textual target.
+    return kind === "x_article" && (article.x_article_verified === true || isStructuralXArticleUrl(article.url));
   }).length;
 }
 
