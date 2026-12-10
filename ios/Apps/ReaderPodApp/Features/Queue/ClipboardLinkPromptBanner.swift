@@ -178,16 +178,7 @@ public struct ClipboardLinkPromptModifier: ViewModifier {
             $0.canonicalURL.caseInsensitiveCompare(validURL.absoluteString) == .orderedSame
         }) else { return }
 
-        if let saved = store.saveURL(validURL.absoluteString, savedVia: .manual) {
-            if saved.item.accessState == .paywallPreview
-                || LiveWebArticleExtractor.isNonAllowlistedPaywallURL(validURL) {
-                let paywallItem = saved.item
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(350))
-                    store.pendingPaywallNoticeItem = paywallItem
-                }
-            }
-        }
+        _ = store.saveURL(validURL.absoluteString, savedVia: .manual)
     }
 
     #if canImport(UIKit)

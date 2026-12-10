@@ -177,36 +177,114 @@ public enum LiveWebArticleExtractor {
         return lower
     }
 
+    /// Single source of truth for sanctioned paywall-compliance publisher display names
+    /// (paired 1:1 with Edge `PUBLISHER_DISPLAY_NAMES`).
+    private static let knownPublisherDisplayNames: [(domain: String, name: String)] = [
+        ("wsj.com", "The Wall Street Journal"),
+        ("washingtonpost.com", "The Washington Post"),
+        ("ft.com", "Financial Times"),
+        ("economist.com", "The Economist"),
+        ("bloomberg.com", "Bloomberg"),
+        ("barrons.com", "Barron's"),
+        ("theathletic.com", "The Athletic"),
+        ("theinformation.com", "The Information"),
+        ("hbr.org", "Harvard Business Review"),
+        ("stratechery.com", "Stratechery"),
+        ("scmp.com", "South China Morning Post"),
+        ("nikkei.com", "Nikkei Asia"),
+        ("asia.nikkei.com", "Nikkei Asia"),
+        ("caixin.com", "Caixin"),
+        ("caixinglobal.com", "Caixin Global"),
+        ("nytimes.com", "The New York Times"),
+        ("newyorker.com", "The New Yorker"),
+        ("theatlantic.com", "The Atlantic"),
+        ("wired.com", "WIRED")
+    ]
+
+    /// True when `rawHost` is a link aggregator/wrapper (e.g. `apple.news`) rather than the
+    /// underlying publisher's own domain.
+    public static func isAggregatorWrapperHost(_ rawHost: String) -> Bool {
+        let host = cleanPublisherHost(for: rawHost)
+        return host == "apple.news" || host.hasSuffix(".apple.news")
+    }
+
+    /// True when `url` points at a known wrapper app-icon placeholder rather than an editorial cover photo.
+    public static func isWrapperAppIconURL(_ url: URL) -> Bool {
+        let lower = url.absoluteString.lowercased()
+        return lower.contains("apple.news/images/")
+            || lower.contains("appicon_v")
+            || lower.contains("apple-touch-icon")
+            || lower.contains("/images/favicon.ico")
+    }
+
+    /// True when `text` is a wrapper interstitial shell line or legacy paywall boilerplate rather than
+    /// authentic publisher prose.
+    public static func isInterstitialOrPaywallBoilerplate(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        if lower == "apple news"
+            || lower.hasPrefix("opening story")
+            || lower.contains("if the story doesn’t open")
+            || lower.contains("if the story doesn't open")
+            || lower.contains("learn more about apple news")
+            || lower.hasPrefix("subscriber-only article on ")
+            || lower.contains("requires a publisher subscription")
+            || lower.contains("continue in safari with your subscription")
+            || lower.hasPrefix("queued for extraction from ")
+            || lower.hasPrefix("unable to resolve the original publisher article") {
+            return true
+        }
+        return false
+    }
+
+    /// True when a title appears to be an uncleaned URL slug ending in a publisher hash (e.g. `... 7Ae7665B`).
+    public static func hasOpaqueTrailingSlugHash(_ title: String) -> Bool {
+        let tokens = title.split(whereSeparator: \.isWhitespace)
+        guard tokens.count >= 3, let tail = tokens.last else { return false }
+        let s = String(tail)
+        let isHexHash = (6...16).contains(s.count)
+            && s.allSatisfy({ $0.isHexDigit })
+            && s.contains(where: \.isNumber)
+            && s.contains(where: \.isLetter)
+        let isLongNumber = s.count >= 6 && s.allSatisfy(\.isNumber)
+        return isHexHash || isLongNumber
+    }
+
     public static func publisherDisplayName(for rawHost: String) -> String {
         let host = cleanPublisherHost(for: rawHost)
         if let discovered = EditorialBrandMetadataCache.siteName(for: host), !discovered.isEmpty {
             return discovered
         }
-        let knownNames: [String: String] = [
-            "wsj.com": "The Wall Street Journal",
-            "washingtonpost.com": "The Washington Post",
-            "ft.com": "Financial Times",
-            "economist.com": "The Economist",
-            "bloomberg.com": "Bloomberg",
-            "barrons.com": "Barron's",
-            "theathletic.com": "The Athletic",
-            "theinformation.com": "The Information",
-            "hbr.org": "Harvard Business Review",
-            "stratechery.com": "Stratechery",
-            "scmp.com": "South China Morning Post",
-            "nikkei.com": "Nikkei Asia",
-            "asia.nikkei.com": "Nikkei Asia",
-            "caixin.com": "Caixin",
-            "caixinglobal.com": "Caixin Global",
-            "nytimes.com": "The New York Times"
-        ]
-        if let exact = knownNames[host] {
-            return exact
+        for entry in knownPublisherDisplayNames where host == entry.domain {
+            return entry.name
         }
-        for (domain, name) in knownNames where host.hasSuffix(".\(domain)") {
-            return name
+        for entry in knownPublisherDisplayNames where host.hasSuffix(".\(entry.domain)") {
+            return entry.name
         }
         return host.isEmpty ? "Publisher" : host
+    }
+
+    /// Inverse lookup from a verified publication display name (e.g. `"The Wall Street Journal"`
+    /// extracted from an Apple News wrapper) back to its canonical publisher domain (`"wsj.com"`).
+    public static func canonicalPublisherDomain(forDisplayName rawName: String) -> String? {
+        let normalized = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !normalized.isEmpty, normalized != "apple news" else { return nil }
+        let strippedLeadingThe = normalized.hasPrefix("the ")
+            ? String(normalized.dropFirst(4))
+            : normalized
+        for entry in knownPublisherDisplayNames {
+            let entryLower = entry.name.lowercased()
+            let entryStripped = entryLower.hasPrefix("the ")
+                ? String(entryLower.dropFirst(4))
+                : entryLower
+            if normalized == entryLower || strippedLeadingThe == entryStripped {
+                return entry.domain
+            }
+        }
+        return nil
     }
 
     /// Fetches and extracts a real webpage article, RSS/Atom podcast episode, or direct audio stream on-device.
@@ -284,7 +362,7 @@ public enum LiveWebArticleExtractor {
                 ExtractedWebArticle(
                     title: fallbackTitle,
                     authors: [publisher],
-                    summary: "Subscriber-only article on \(cleanHost). Continue in Safari with your subscription.",
+                    summary: "",
                     heroImageURL: nil,
                     blocks: [],
                     estimatedReadingMinutes: 1,
@@ -389,6 +467,7 @@ public enum LiveWebArticleExtractor {
             let author_avatar_url: String?
             let author_profile_url: String?
             let summary: String?
+            let lead_excerpt: String?
             let hero_image_url: String?
             let hero_video_url: String?
             let hero_video_embed_url: String?
@@ -554,13 +633,72 @@ public enum LiveWebArticleExtractor {
                 }
             }
 
+            let heroImageURL: URL? = {
+                guard let raw = heroImageString ?? heroVideoPosterString,
+                      let parsed = URL(string: raw),
+                      !isWrapperAppIconURL(parsed) else {
+                    return nil
+                }
+                return parsed
+            }()
+
+            let cleanedLeadExcerpt: String? = {
+                for candidate in [decoded.lead_excerpt, decoded.summary] {
+                    guard let trimmed = trimmedNonEmpty(candidate),
+                          !isInterstitialOrPaywallBoilerplate(trimmed) else {
+                        continue
+                    }
+                    return trimmed
+                }
+                return nil
+            }()
+
             let blocks: [ContentBlock]
             if isPaywallHandoff {
-                if rawAccessState == "paywall_direct" {
-                    blocks = []
-                } else {
-                    blocks = Array(rawBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.prefix(2))
+                var paywallBlocks: [ContentBlock] = []
+                if let heroImageURL {
+                    paywallBlocks.append(
+                        ContentBlock(
+                            locatorID: "blk_paywall_cover",
+                            position: 0,
+                            blockType: "cover",
+                            plainText: "",
+                            mediaRef: heroImageURL.absoluteString
+                        )
+                    )
                 }
+                let cleanPreviewTextBlocks = rawBlocks.filter { block in
+                    block.blockType != "image"
+                        && block.blockType != "video"
+                        && block.blockType != "cover"
+                        && !isInterstitialOrPaywallBoilerplate(block.plainText)
+                }.prefix(2)
+
+                if !cleanPreviewTextBlocks.isEmpty {
+                    for preview in cleanPreviewTextBlocks {
+                        paywallBlocks.append(
+                            ContentBlock(
+                                locatorID: preview.locatorID,
+                                position: paywallBlocks.count,
+                                blockType: preview.blockType,
+                                level: preview.level,
+                                plainText: preview.plainText,
+                                mediaRef: preview.mediaRef,
+                                richSpans: preview.richSpans
+                            )
+                        )
+                    }
+                } else if let lead = cleanedLeadExcerpt {
+                    paywallBlocks.append(
+                        ContentBlock(
+                            locatorID: "blk_paywall_preview_0",
+                            position: paywallBlocks.count,
+                            blockType: "paragraph",
+                            plainText: lead
+                        )
+                    )
+                }
+                blocks = paywallBlocks
             } else if isFetchFailed {
                 blocks = []
             } else if isPartialExtraction {
@@ -572,9 +710,16 @@ public enum LiveWebArticleExtractor {
                 blocks = rawBlocks
             }
 
-            let resolvedTitle = decoded.title?
+            let rawDecodedTitle = decoded.title?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let finalTitle = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? cleanFallbackTitle(for: effectiveTargetURL)
+            let resolvedTitle: String? = {
+                guard let raw = rawDecodedTitle, !raw.isEmpty else { return nil }
+                if hasOpaqueTrailingSlugHash(raw) {
+                    return cleanFallbackTitle(for: effectiveTargetURL)
+                }
+                return raw
+            }()
+            let finalTitle = resolvedTitle ?? cleanFallbackTitle(for: effectiveTargetURL)
             var authors = (decoded.authors ?? [])
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
@@ -583,12 +728,14 @@ public enum LiveWebArticleExtractor {
             }
             let summary = decoded.summary?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let finalSummary = (summary?.isEmpty == false ? summary : nil)
-                ?? firstParagraphSummary(in: blocks)
-                ?? finalTitle
-
-            let heroImageURL = (heroImageString ?? heroVideoPosterString)
-                .flatMap { URL(string: $0) }
+            let finalSummary: String
+            if isPaywallHandoff {
+                finalSummary = cleanedLeadExcerpt ?? ""
+            } else {
+                finalSummary = (summary?.isEmpty == false && !isInterstitialOrPaywallBoilerplate(summary ?? "") ? summary : nil)
+                    ?? firstParagraphSummary(in: blocks)
+                    ?? finalTitle
+            }
             if let host = effectiveTargetURL.host {
                 EditorialBrandMetadataCache.record(
                     domain: host,
@@ -716,10 +863,21 @@ public enum LiveWebArticleExtractor {
         if lower.isEmpty || lower == "index" || lower == "default" || lower == "home" || lower == "podcast" {
             return cleanHost
         }
-        let spaced = strippedExtension
+        var tokens = strippedExtension
             .replacingOccurrences(of: "-", with: " ")
             .replacingOccurrences(of: "_", with: " ")
             .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        if tokens.count >= 3, let tail = tokens.last {
+            let isOpaqueHexId = (6...16).contains(tail.count)
+                && tail.allSatisfy(\.isHexDigit)
+                && tail.contains(where: \.isNumber)
+            let isLongNumericId = tail.count >= 6 && tail.allSatisfy(\.isNumber)
+            if isOpaqueHexId || isLongNumericId {
+                tokens.removeLast()
+            }
+        }
+        let spaced = tokens
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spaced.isEmpty else { return cleanHost }
