@@ -8079,6 +8079,7 @@ async function enrichPersonalSiteAuthor(
     seedProfileUrl?: string | null;
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
+    seedFeedUrls?: ReadonlyArray<string> | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -8332,14 +8333,18 @@ async function enrichPersonalSiteAuthor(
     });
   }
 
-  const seedNativeFeed = await fetchVerifiedSeedNativeFeed(
-    params.seedFeedUrl,
+  const seedNativeFeedUrls = Array.from(new Set([
+    params.seedFeedUrl || "",
+    ...(params.seedFeedUrls || []),
+  ].map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5);
+  const seedNativeFeeds = await fetchVerifiedSeedNativeFeeds(
+    seedNativeFeedUrls,
     displayName,
     true,
     layer1.feedUrl
   );
   const seedSourceFeeds: AuthorSourceFeedReference[] = [];
-  if (seedNativeFeed) {
+  for (const seedNativeFeed of seedNativeFeeds) {
     if (!feedUrl) feedUrl = seedNativeFeed.feedUrl;
     if (!bio && seedNativeFeed.bio) bio = seedNativeFeed.bio;
     if (!avatarUrl && seedNativeFeed.avatarUrl) {
@@ -8663,6 +8668,7 @@ export async function enrichAuthorAndPersist(
         seedProfileUrl: params.profileUrl || null,
         seedHomepageUrl: params.homepageUrl || null,
         seedFeedUrl: params.feedUrl || null,
+        seedFeedUrls: params.seedFeedUrls || [],
       },
       env,
       ctx,
@@ -8740,6 +8746,7 @@ export async function enrichAuthorAndPersist(
         seedProfileUrl: params.profileUrl || null,
         seedHomepageUrl: params.homepageUrl || null,
         seedFeedUrl: params.feedUrl || null,
+        seedFeedUrls: params.seedFeedUrls || [],
       },
       env,
       ctx,
@@ -8759,6 +8766,7 @@ export async function enrichAuthorAndPersist(
       seedProfileUrl: params.profileUrl || null,
       seedHomepageUrl: params.homepageUrl || null,
       seedFeedUrl: params.feedUrl || null,
+      seedFeedUrls: params.seedFeedUrls || [],
     },
     env,
     ctx,
