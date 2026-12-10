@@ -360,6 +360,15 @@ function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
     metadata_enrichment_state: item.metadata_enrichment_state || null,
     metadata_enriched_at: item.metadata_enriched_at || null,
     metadata_failure_reason: item.metadata_failure_reason || null,
+    quality_weight: item.quality_weight ?? null,
+    external_bookmarks: item.external_bookmarks ?? null,
+    jev_assessed: item.jev_assessed === true,
+    jev_intel_version: item.jev_intel_version || null,
+    jev_content_format: item.jev_content_format || null,
+    jev_standalone_prob: item.jev_standalone_prob ?? null,
+    jev_timeliness_type: item.jev_timeliness_type || null,
+    jev_composite_score: item.jev_composite_score ?? null,
+    jev_triage_action: item.jev_triage_action || null,
   };
 }
 
