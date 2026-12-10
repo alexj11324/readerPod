@@ -728,7 +728,7 @@ describe("author cold-start selection", () => {
       <a class="btn primary" href="https://${domain}/">Visit ${domain}</a>
       <a class="btn" href="${feedUrl}" rel="noopener">RSS feed</a>
     </body></html>`;
-    const paulFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Paul Graham</title>
+    const paulFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Paul Graham: Essays</title>
       <item><title>Essay</title><link>https://paulgraham.com/essay.html</link></item>
     </channel></rss>`;
     const krebsFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Krebs on Security</title>

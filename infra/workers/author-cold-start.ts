@@ -1756,6 +1756,39 @@ async function fetchSafePublicHttp(
   throw new Error("too_many_redirects");
 }
 
+function feedTitleProvesPersonalOwnership(feedTitle: string | null | undefined, authorName: string): boolean {
+  const titleKey = normalizeNameKey(stripHtmlTags(feedTitle || ""));
+  const authorKey = normalizeNameKey(authorName);
+  if (!titleKey || !authorKey) return false;
+  return titleKey === authorKey ||
+    titleKey.startsWith(`${authorKey}:`) ||
+    titleKey.startsWith(`${authorKey}'s `) ||
+    titleKey.startsWith(`${authorKey} essays`) ||
+    titleKey.startsWith(`${authorKey} blog`);
+}
+
+function homepageHasExactPersonOwnershipEvidence(html: string, authorName: string): boolean {
+  const authorKey = normalizeNameKey(authorName);
+  if (!html || !authorKey) return false;
+  for (const tag of html.match(/<meta\b[^>]*>/gi) || []) {
+    const name = (readHtmlAttribute(tag, "name") || readHtmlAttribute(tag, "property") || "").toLowerCase();
+    const content = normalizeNameKey(decodeHtmlEntities(readHtmlAttribute(tag, "content") || ""));
+    if (!content) continue;
+    if (name === "author" && content === authorKey) return true;
+    if ((name === "description" || name === "og:description") && content.includes(authorKey) && /\bblog|essays|writing|written by\b/.test(content)) return true;
+  }
+  for (const match of html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const attrs = match[1] || "";
+    const text = normalizeNameKey(stripHtmlTags(match[2] || ""));
+    if (text !== authorKey) continue;
+    const href = (readHtmlAttribute(`<a ${attrs}>`, "href") || "").toLowerCase();
+    const rel = (readHtmlAttribute(`<a ${attrs}>`, "rel") || "").toLowerCase();
+    const cls = (readHtmlAttribute(`<a ${attrs}>`, "class") || "").toLowerCase();
+    if (rel.split(/\s+/).includes("author") || /(?:^|\/)(?:about|author)(?:[\/-]|$)/.test(href) || /author/.test(cls)) return true;
+  }
+  return false;
+}
+
 function stripHtmlTags(value: string): string {
   return decodeHtmlEntities(value.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
 }
@@ -1872,54 +1905,110 @@ export async function fetchHackerBlogPostsCandidates(options: {
       const homepageMatch = detailHtml.match(/<a\b[^>]*class="[^"]*btn[^"]*primary[^"]*"[^>]*href="([^"]+)"[^>]*>/i)
         || detailHtml.match(/<a\b[^>]*href="([^"]+)"[^>]*class="[^"]*btn[^"]*primary[^"]*"[^>]*>/i);
       const feedMatch = detailHtml.match(/<a\b[^>]*href="([^"]+)"[^>]*>\s*RSS feed\s*<\/a>/i);
-      const homepageUrl = homepageMatch?.[1] || `https://${entry.domain}/`;
-      const canonicalDomain = normalizeHost(homepageUrl) || entry.domain;
-      const feedUrl = feedMatch?.[1] ? resolveFeedUrl(feedMatch[1], entry.detailUrl) : null;
-      if (!feedUrl) {
+      const postHostMatch = detailHtml.match(/<h3 class="post-title"><a href="(https?:\/\/[^"]+)"/i);
+      let homepageUrl = homepageMatch?.[1] || `https://${entry.domain}/`;
+      if (postHostMatch) {
+        try {
+          const postUrl = new URL(postHostMatch[1]);
+          const postHost = normalizeHost(postUrl.hostname);
+          const domainCore = entry.domain.split(".")[0] || entry.domain;
+          if (postHost && (postHost === entry.domain || postHost.endsWith(`.${entry.domain}`) || postHost.includes(domainCore))) {
+            homepageUrl = postUrl.origin;
+          }
+        } catch {
+          // Keep the documented homepage when the ranking detail link is malformed.
+        }
+      }
+      let canonicalDomain = normalizeHost(homepageUrl) || entry.domain;
+      const detailFeedUrl = feedMatch?.[1] ? resolveFeedUrl(feedMatch[1], entry.detailUrl) : null;
+
+      let homepageHtml = "";
+      let finalHomepageUrl = homepageUrl;
+      try {
+        if (options.requestCounts) options.requestCounts.hacker_blog_homepages = (options.requestCounts.hacker_blog_homepages || 0) + 1;
+        const homepageResponse = await fetchSafePublicHttp(fetchImpl, homepageUrl, {
+          headers: {
+            Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+            "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+          },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (homepageResponse.status === 200) {
+          homepageHtml = await homepageResponse.text();
+          finalHomepageUrl = homepageResponse.url || homepageUrl;
+          canonicalDomain = normalizeHost(finalHomepageUrl) || canonicalDomain;
+        }
+      } catch {
+        // A documented feed can still be verified even when the homepage itself is temporarily unreachable.
+      }
+      const discoveredFeedUrl = homepageHtml ? discoverFeedLinkFromHtml(homepageHtml, finalHomepageUrl) : null;
+      const feedCandidates = Array.from(new Set([detailFeedUrl, discoveredFeedUrl].filter((url): url is string => Boolean(url))));
+      if (!feedCandidates.length) {
         return { rejection: { ...entry, domain: canonicalDomain, reason: "hacker_blog_feed_undocumented" } };
       }
 
-      if (options.requestCounts) options.requestCounts.hacker_blog_feeds = (options.requestCounts.hacker_blog_feeds || 0) + 1;
-      const feedResponse = await fetchSafePublicHttp(fetchImpl, feedUrl, {
-        headers: {
-          Accept: "application/rss+xml,application/atom+xml,application/json,application/xml,text/xml;q=0.9,*/*;q=0.1",
-          "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
-        },
-        signal: AbortSignal.timeout(10000),
-      });
-      if (feedResponse.status !== 200) {
-        return { rejection: { ...entry, domain: canonicalDomain, reason: `hacker_blog_feed_http_${feedResponse.status}` } };
-      }
-      const parsed = parseCanonicalFeed(await feedResponse.text(), feedResponse.url || feedUrl, { maxEntries: 8 });
-      if (!parsed) {
-        return { rejection: { ...entry, domain: canonicalDomain, reason: "hacker_blog_feed_unparseable" } };
-      }
-
-      const observed = new Map<string, { display: string; count: number }>();
-      addObservedName(observed, parsed.author_name);
-      for (const item of parsed.entries || []) {
-        addObservedName(observed, item.primary_author);
-        for (const author of item.authors || []) addObservedName(observed, author);
-      }
       const rankedKey = normalizeNameKey(entry.authorName);
       const rankedTitleIsNatural = (
         looksLikePersonStyledTitle(entry.authorName) ||
         looksLikePersonalPseudonym(entry.authorName, canonicalDomain)
       ) && !looksLikeOrganizationOrPublicationName(entry.authorName, canonicalDomain);
-      const feedTitleMatchesRankedPerson = rankedTitleIsNatural && normalizeNameKey(parsed.title || "") === rankedKey;
+      const homepageProvesRankedPerson = homepageHasExactPersonOwnershipEvidence(homepageHtml, entry.authorName);
       let verifiedName: string | null = null;
-      if (rankedTitleIsNatural && (observed.has(rankedKey) || feedTitleMatchesRankedPerson) && personNameMatchesDomain(entry.authorName, canonicalDomain)) {
-        verifiedName = entry.authorName;
-      } else {
-        const sorted = [...observed.values()].sort((a, b) => b.count - a.count || a.display.localeCompare(b.display));
-        const top = sorted[0];
-        if (top && top.count >= 2 && (!sorted[1] || sorted[1].count < top.count)) {
-          verifiedName = top.display;
+      let verifiedFeedUrl: string | null = null;
+      let parsedVerifiedFeed: ReturnType<typeof parseCanonicalFeed> = null;
+      let lastFeedFailure = "hacker_blog_feed_author_unverified";
+      for (const candidateFeedUrl of feedCandidates) {
+        if (options.requestCounts) options.requestCounts.hacker_blog_feeds = (options.requestCounts.hacker_blog_feeds || 0) + 1;
+        try {
+          const feedResponse = await fetchSafePublicHttp(fetchImpl, candidateFeedUrl, {
+            headers: {
+              Accept: "application/rss+xml,application/atom+xml,application/json,application/xml,text/xml;q=0.9,*/*;q=0.1",
+              "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+            },
+            signal: AbortSignal.timeout(10000),
+          });
+          if (feedResponse.status !== 200) {
+            lastFeedFailure = `hacker_blog_feed_http_${feedResponse.status}`;
+            continue;
+          }
+          const parsed = parseCanonicalFeed(await feedResponse.text(), feedResponse.url || candidateFeedUrl, { maxEntries: 8 });
+          if (!parsed) {
+            lastFeedFailure = "hacker_blog_feed_unparseable";
+            continue;
+          }
+          const observed = new Map<string, { display: string; count: number }>();
+          addObservedName(observed, parsed.author_name);
+          for (const item of parsed.entries || []) {
+            addObservedName(observed, item.primary_author);
+            for (const author of item.authors || []) addObservedName(observed, author);
+          }
+          const feedTitleMatchesRankedPerson = rankedTitleIsNatural && feedTitleProvesPersonalOwnership(parsed.title, entry.authorName);
+          if (
+            rankedTitleIsNatural &&
+            (observed.has(rankedKey) || feedTitleMatchesRankedPerson || homepageProvesRankedPerson) &&
+            (personNameMatchesDomain(entry.authorName, canonicalDomain) || homepageProvesRankedPerson || looksLikePersonalPseudonym(entry.authorName, canonicalDomain))
+          ) {
+            verifiedName = entry.authorName;
+          } else {
+            const sorted = [...observed.values()].sort((a, b) => b.count - a.count || a.display.localeCompare(b.display));
+            const top = sorted[0];
+            if (top && top.count >= 2 && (!sorted[1] || sorted[1].count < top.count)) {
+              verifiedName = top.display;
+            }
+          }
+          if (verifiedName) {
+            verifiedFeedUrl = candidateFeedUrl;
+            parsedVerifiedFeed = parsed;
+            break;
+          }
+        } catch {
+          lastFeedFailure = "hacker_blog_feed_fetch_failed";
         }
       }
-      if (!verifiedName) {
-        return { rejection: { ...entry, domain: canonicalDomain, reason: "hacker_blog_feed_author_unverified" } };
+      if (!verifiedName || !verifiedFeedUrl || !parsedVerifiedFeed) {
+        return { rejection: { ...entry, domain: canonicalDomain, reason: lastFeedFailure } };
       }
+      const feedUrl = verifiedFeedUrl;
 
       return { candidate: {
         seed_key: entry.seedKey,
@@ -1927,7 +2016,7 @@ export async function fetchHackerBlogPostsCandidates(options: {
         primary_domain: canonicalDomain,
         primary_category: "independent_blog" as const,
         discovery_channel: "hacker_blog_posts_personal_ranking",
-        homepage_url: homepageUrl,
+        homepage_url: finalHomepageUrl,
         feed_url: feedUrl,
         original_rank: entry.rank,
         observed_at: nowIso,
@@ -1947,6 +2036,13 @@ export async function fetchHackerBlogPostsCandidates(options: {
             source_name: "Hacker Blog Posts documented site feed author verification",
             observed_at: nowIso,
           },
+          ...(homepageProvesRankedPerson ? [{
+            kind: "author_profile" as const,
+            url: finalHomepageUrl,
+            title: verifiedName,
+            source_name: "Independent blog homepage exact author ownership evidence",
+            observed_at: nowIso,
+          }] : []),
         ],
         input_priority: 14_000 + entry.rank,
       } satisfies ColdStartCandidate };
