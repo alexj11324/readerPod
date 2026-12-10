@@ -6,7 +6,7 @@
 
 ## Summary
 
-Deliver ReaderPod's grounded AI Co-Reader inside the native iOS & iPadOS reader (sheet on iPhone, dedicated side panel on iPad) supporting selected-text & whole-article Q&A, terminology explanations, background context, and clean user-initiated inline summaries. All LLM invocations route through **Cloudflare AI Gateway (`/compat/chat/completions`)** behind narrow runtime-appropriate provider interfaces (`ADR 0004` / `ADR-0107` — no LiteLLM, no Vercel AI Gateway). Django services use the official **`openai` Python SDK**; migrated Edge TypeScript paths use **Vercel AI SDK** with `@ai-sdk/openai-compatible` purely as a client/runtime library. Migrated generation uses schema-validated structured output rather than handwritten upstream SSE parsing or regex extraction. Every in-article citation passes through an authoritative server-side **Citation Grounding Gate** (plus a defensive client-side guard) bound strictly to canonical `locator_id` blocks so hallucinated citations are stripped/flagged before render, while external context/retrieval is visually and semantically separated from in-article evidence and offline mode degrades gracefully.
+Deliver ReaderPod's grounded AI Co-Reader inside the native iOS & iPadOS reader (sheet on iPhone, dedicated side panel on iPad) supporting selected-text & whole-article Q&A, terminology explanations, background context, and clean user-initiated inline summaries. All LLM invocations route through **Cloudflare AI Gateway (`/compat/chat/completions`)** behind narrow runtime-appropriate provider interfaces (`ADR 0004` / `ADR-0107` — no LiteLLM, no Vercel AI Gateway). Django services use the official **`openai` Python SDK**; migrated Edge TypeScript paths use **Vercel AI SDK** with `@ai-sdk/openai-compatible` purely as a client/runtime library. Migrated generation uses schema-validated structured output rather than handwritten upstream SSE parsing or regex extraction. Issue `#107` Phases 1–3 extend that boundary to clean Summary bullets, Folio Q&A UI Message Stream v1, block translation arrays (`Output.array` / `elementStream`), and entity resolution (`Output.object`) while deleting private separators, regex/state-machine extraction, and application-level translation region hedging from migrated paths. Every in-article citation passes through an authoritative server-side **Citation Grounding Gate** (plus a defensive client-side guard) bound strictly to canonical `locator_id` blocks so hallucinated citations are stripped/flagged before render, while external context/retrieval is visually and semantically separated from in-article evidence and offline mode degrades gracefully.
 
 ## Technical Context
 
@@ -93,7 +93,9 @@ infra/
         ├── provider.ts           # Shared Cloudflare AI Gateway /compat provider factory with Gate D admission
         ├── schemas.ts            # Zod structured-output schemas for migrated Folio paths
         ├── summary.ts            # AI SDK generateText/streamText Summary implementation + legacy SSE adapter
-        └── folio-chat.ts         # AI SDK structured Q&A + UI Message Stream v1 / legacy SSE adapters
+        ├── folio-chat.ts         # AI SDK structured Q&A + UI Message Stream v1 / legacy SSE adapters
+        ├── translation.ts        # AI SDK Output.array/elementStream block translation helpers
+        └── entity.ts             # AI SDK Output.object entity-resolution helper
 ```
 
 ```text
