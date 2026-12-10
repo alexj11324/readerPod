@@ -1,4 +1,5 @@
 import http from "node:http";
+import zlib from "node:zlib";
 
 const UPSTREAM_PORT = 1201;
 const PUBLIC_PORT = 1200;
@@ -10,29 +11,53 @@ export const NYT_AUTHOR_RADAR_RULE = Object.freeze({
   target: "/nytimes/author/:byline",
 });
 
-function proxyHeaders(headers) {
-  const forwarded = { ...headers };
+function proxyHeaders(headers, overrides = {}) {
+  const forwarded = { ...headers, ...overrides };
   delete forwarded["x-rsshub-keep-warm"];
   forwarded.host = `127.0.0.1:${UPSTREAM_PORT}`;
   return forwarded;
 }
 
-function proxyToUpstream(req, res, onResponse) {
-  const upstreamReq = http.request(
-    {
-      hostname: "127.0.0.1",
-      port: UPSTREAM_PORT,
-      method: req.method,
-      path: req.url,
-      headers: proxyHeaders(req.headers),
-    },
-    onResponse
-  );
-  upstreamReq.on("error", () => {
-    if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
-    res.end("RSSHub upstream unavailable");
+function proxyToUpstream(req, res, onResponse, options = {}) {
+  const bodyChunks = [];
+  req.on("data", (chunk) => bodyChunks.push(chunk));
+  req.on("error", () => {
+    if (!res.headersSent) res.writeHead(400, { "content-type": "text/plain" });
+    res.end("Bad request");
   });
-  req.pipe(upstreamReq);
+  req.on("end", () => {
+    const body = Buffer.concat(bodyChunks);
+    const startedAt = Date.now();
+    const maxWaitMs = options.upstreamWaitMs ?? 5_000;
+    const retryDelayMs = options.upstreamRetryDelayMs ?? 250;
+
+    const attempt = () => {
+      const upstreamReq = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: UPSTREAM_PORT,
+          method: req.method,
+          path: req.url,
+          headers: proxyHeaders(req.headers, options.headers || {}),
+        },
+        onResponse
+      );
+      upstreamReq.on("error", (error) => {
+        const retryable =
+          ["ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(error?.code) &&
+          Date.now() - startedAt + retryDelayMs <= maxWaitMs;
+        if (retryable) {
+          setTimeout(attempt, retryDelayMs).unref();
+          return;
+        }
+        if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
+        res.end("RSSHub upstream unavailable");
+      });
+      if (body.length > 0) upstreamReq.write(body);
+      upstreamReq.end();
+    };
+    attempt();
+  });
 }
 
 function appendRadarRule(list, rule) {
@@ -59,30 +84,46 @@ export function mergeExtensionRadarRules(payload) {
   return merged;
 }
 
+function decodeUpstreamBody(body, contentEncoding) {
+  const encoding = String(contentEncoding || "").toLowerCase();
+  if (encoding.includes("gzip")) return zlib.gunzipSync(body);
+  if (encoding.includes("br")) return zlib.brotliDecompressSync(body);
+  if (encoding.includes("deflate")) return zlib.inflateSync(body);
+  return body;
+}
+
 function handleRadarRules(req, res) {
-  proxyToUpstream(req, res, (upstream) => {
-    const chunks = [];
-    upstream.on("data", (chunk) => chunks.push(chunk));
-    upstream.on("end", () => {
-      const body = Buffer.concat(chunks);
-      const headers = { ...upstream.headers };
-      delete headers["content-length"];
-      delete headers["transfer-encoding"];
-      const contentType = String(headers["content-type"] || "");
-      if (upstream.statusCode === 200 && contentType.includes("application/json")) {
-        try {
-          const merged = mergeExtensionRadarRules(JSON.parse(body.toString("utf8")));
-          res.writeHead(200, { ...headers, "content-type": "application/json" });
-          res.end(JSON.stringify(merged));
-          return;
-        } catch {
-          // Fail open to exact upstream output if the extension merge cannot parse it.
+  proxyToUpstream(
+    req,
+    res,
+    (upstream) => {
+      const chunks = [];
+      upstream.on("data", (chunk) => chunks.push(chunk));
+      upstream.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const upstreamHeaders = { ...upstream.headers };
+        const headers = { ...upstreamHeaders };
+        delete headers["content-length"];
+        delete headers["transfer-encoding"];
+        delete headers["content-encoding"];
+        const contentType = String(upstreamHeaders["content-type"] || "");
+        if (upstream.statusCode === 200 && contentType.includes("application/json")) {
+          try {
+            const decoded = decodeUpstreamBody(body, upstreamHeaders["content-encoding"]);
+            const merged = mergeExtensionRadarRules(JSON.parse(decoded.toString("utf8")));
+            res.writeHead(200, { ...headers, "content-type": "application/json" });
+            res.end(JSON.stringify(merged));
+            return;
+          } catch {
+            // Fail open to exact upstream output if the extension merge cannot parse it.
+          }
         }
-      }
-      res.writeHead(upstream.statusCode || 502, headers);
-      res.end(body);
-    });
-  });
+        res.writeHead(upstream.statusCode || 502, upstreamHeaders);
+        res.end(body);
+      });
+    },
+    { headers: { "accept-encoding": "identity" } }
+  );
 }
 
 async function handleNytAuthorFeed(req, res, slug) {

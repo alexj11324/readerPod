@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
+import zlib from "node:zlib";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -724,6 +726,53 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     } finally {
       globalThis.fetch = originalFetch;
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("waits for cold-start upstream and merges gzip-compressed Radar rules at proxy level", async () => {
+    const upstream = http.createServer((req, res) => {
+      assert.equal(req.url, "/api/radar/rules");
+      assert.equal(req.headers["accept-encoding"], "identity");
+      const body = zlib.gzipSync(
+        Buffer.from(
+          JSON.stringify({
+            "example.com": {
+              www: [{ title: "Existing", source: ["/author/:id"], target: "/example/author/:id" }],
+            },
+          })
+        )
+      );
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "content-length": body.length,
+      });
+      res.end(body);
+    });
+
+    const adapter = createRssHubAdapterServer();
+    await new Promise((resolve) => adapter.listen(0, "127.0.0.1", resolve));
+    const adapterAddress = adapter.address();
+    const adapterPort = typeof adapterAddress === "object" && adapterAddress ? adapterAddress.port : 0;
+
+    const requestPromise = fetch(`http://127.0.0.1:${adapterPort}/api/radar/rules`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => upstream.listen(1201, "127.0.0.1", resolve));
+
+    try {
+      const response = await requestPromise;
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.deepEqual(payload["nytimes.com"].www.at(-1), {
+        title: "New York Times author",
+        source: ["/by/:byline"],
+        target: "/nytimes/author/:byline",
+      });
+    } finally {
+      await Promise.all([
+        new Promise((resolve) => adapter.close(resolve)),
+        new Promise((resolve) => upstream.close(resolve)),
+      ]);
     }
   });
 
