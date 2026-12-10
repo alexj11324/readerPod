@@ -341,10 +341,12 @@ function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
   if (!canonical) return null;
   try {
     const parsed = new URL(canonical);
-    if (parsed.hostname === "en.wikipedia.org" && parsed.pathname.startsWith("/wiki/")) {
+    if (parsed.hostname.endsWith(".wikipedia.org") && parsed.pathname.startsWith("/wiki/")) {
       const title = parsed.pathname.slice("/wiki/".length);
-      if (/^[A-Z]/.test(title)) {
-        parsed.pathname = `/wiki/${title[0].toLowerCase()}${title.slice(1)}`;
+      const first = title.charAt(0);
+      const foldedFirst = first.toLowerCase();
+      if (first && foldedFirst !== first) {
+        parsed.pathname = `/wiki/${foldedFirst}${title.slice(1)}`;
         return parsed.toString().replace(/\/+$/, "");
       }
     }
@@ -1019,9 +1021,17 @@ export async function computeDeterministicAuthorId(
     input.authorName
   );
 
+  const identitySeedUrls = Array.from(
+    new Set(
+      canonicalSameAs
+        .map((url) => identityUrlMatchKey(url))
+        .filter((url): url is string => Boolean(url))
+    )
+  ).sort();
+
   let seed: string;
-  if (canonicalSameAs.length > 0) {
-    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${identityUrlMatchKey(canonicalSameAs[0]) || canonicalSameAs[0]}`;
+  if (identitySeedUrls.length > 0) {
+    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${identitySeedUrls[0]}`;
   } else if (slugName) {
     seed = `${UUID_V5_NAMESPACE_PREFIX}writer:${cleanDomain}::${slugName}`;
   } else if (cleanHandle) {
