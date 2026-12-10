@@ -426,3 +426,18 @@ def test_management_command_live_mode_with_mocked_fetcher():
     assert mock_fetch.call_count == 1
     assert CatalogItem.objects.count() == 1
     assert "items_ingested=1" in out.getvalue()
+
+
+def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
+    curated = CURATED_SOURCES_BY_SLUG["dan-luu"]
+    seed_curated_sources(sources=[curated])
+
+    source = DiscoverySource.objects.get(feed_url=curated.feed_url)
+    assert source.is_active is False
+
+    source.is_active = True
+    source.save(update_fields=["is_active", "updated_at"])
+    seed_curated_sources(sources=[curated])
+    source.refresh_from_db()
+    assert source.is_active is False
+

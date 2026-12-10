@@ -51,6 +51,9 @@ class CuratedSource:
     # Larger values win only inside an explicit trusted migration-alias set; this
     # never authorizes overwriting an unrelated verified author feed.
     author_feed_priority: int = 0
+    # False means the feed is retained as a documented candidate but failed current supply
+    # validation; startup seeding may record it as inactive, never as pollable supply.
+    is_active: bool = True
 
 
 CURATED_SOURCES: tuple[CuratedSource, ...] = (
@@ -824,6 +827,7 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         paywall_tier="open",
         quality_weight=0.95,
         author_name="Dan Luu",
+        is_active=False,
     ),
     CuratedSource(
         slug="rachel-by-the-bay",

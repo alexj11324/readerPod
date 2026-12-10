@@ -202,9 +202,14 @@ def seed_curated_sources(
                 "site_domain": norm_domain,
                 "default_topics": list(curated.topics),
                 "language_hint": curated.language,
-                "is_active": True,
+                "is_active": curated.is_active,
             },
         )
+        if not src_created and curated.is_active is False and discovery_source.is_active:
+            # An embedded validation block is stronger than an accidental earlier active seed.
+            # Operators can re-enable the feed only by refreshing the validated curated contract.
+            discovery_source.is_active = False
+            discovery_source.save(update_fields=["is_active", "updated_at"])
         if not src_created:
             # Curated seed data is startup input, not authority over runtime lifecycle.
             # Refresh descriptive metadata without reactivating withdrawn/paused sources
