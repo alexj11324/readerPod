@@ -259,6 +259,28 @@ def test_scott_alexander_migration_sources_share_one_author():
     assert "https://astralcodexten.com" in authors[0].same_as_urls
 
 
+def test_scott_migration_aliases_attach_to_preexisting_astral_profile_before_slate_seed():
+    existing = AuthorProfile.objects.create(
+        display_name="Scott Alexander",
+        normalized_name="scott alexander",
+        primary_domain="astralcodexten.com",
+        personal_website="https://www.astralcodexten.com/",
+        same_as_urls=[],
+    )
+
+    seed_curated_sources(sources=[
+        CURATED_SOURCES_BY_SLUG["slate-star-codex"],
+        CURATED_SOURCES_BY_SLUG["astral-codex-ten"],
+    ])
+
+    authors = list(AuthorProfile.objects.filter(normalized_name="scott alexander"))
+    assert len(authors) == 1
+    assert authors[0].id == existing.id
+    assert authors[0].identity_conflict is False
+    assert "https://slatestarcodex.com" in authors[0].same_as_urls
+    assert "https://astralcodexten.com" in authors[0].same_as_urls
+
+
 def test_seed_only_respects_limit():
     out = StringIO()
     call_command("sync_discovery_supply", "--seed-only", "--limit", "5", stdout=out)
