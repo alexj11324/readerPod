@@ -44,6 +44,8 @@ struct ReaderContentBlockView: View {
     var onOpenFullScreen: ((URL) -> Void)? = nil
     var tableData: MarkdownTableData? = nil
     var codeLanguage: String? = nil
+    var articleRefererURL: URL? = nil
+    var isDeviceOffline: Bool = false
 
     @Environment(\.colorScheme) private var systemColorScheme
 
@@ -425,6 +427,8 @@ struct ReaderContentBlockView: View {
                 if let mediaRef = block.mediaRef, let url = URL(string: mediaRef) {
                     NaturalFitRemoteImage(
                         url: url,
+                        refererURL: articleRefererURL,
+                        isDeviceOffline: isDeviceOffline,
                         cornerRadius: 10,
                         maxHeight: 460,
                         surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),

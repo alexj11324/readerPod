@@ -1,0 +1,302 @@
+import Foundation
+import Testing
+@testable import ReaderPodCore
+
+@Suite("Issue #49 Feed, Body Completeness & Signal-Driven Image Referer Policy")
+struct FeedAndBodyReliabilityTests {
+    @Test("Truncated sspai summary and truncated content:encoded are NEVER classified as full")
+    func truncatedFeedEntriesNeverClassifyFull() {
+        // Real sspai.com/feed pattern: truncated description ending with ...查看全文 and nil content_html
+        let sspaiCompleteness = BodyCompletenessPolicy.classifyFeedEntry(
+            contentHTML: nil,
+            contentText: nil,
+            summaryText: "在近期举行的一场AppleatWork活动上，咖啡品牌三顿半向我们讲起了一件看似简单的事...查看全文"
+        )
+        #expect(sspaiCompleteness == .summaryOnly)
+        #expect(sspaiCompleteness.isVerifiedFull == false)
+
+        // Long content:encoded that still ends with '... Read more' link MUST NOT be marked full
+        let longTeaser = String(repeating: "This preview text looks long enough by byte count. ", count: 6)
+        let truncatedContent = BodyCompletenessPolicy.classifyFeedEntry(
+            contentHTML: "<p>\(longTeaser)<a href=\"https://example.com/post\">Read more</a></p>",
+            contentText: "\(longTeaser)Read more",
+            summaryText: "Short teaser"
+        )
+        #expect(truncatedContent != .full)
+        #expect(truncatedContent == .partial)
+
+        // Clean full essay in content:encoded without truncation signals -> .full
+        let fullEssay = "Distributed systems rely on idempotent ingestion pipelines, durable object storage, and strict body completeness separation so clients never mistake truncated RSS teasers for complete long-form articles."
+        let fullCompleteness = BodyCompletenessPolicy.classifyFeedEntry(
+            contentHTML: "<p>\(fullEssay)</p>",
+            contentText: fullEssay,
+            summaryText: "Short teaser."
+        )
+        #expect(fullCompleteness == .full)
+        #expect(fullCompleteness.isVerifiedFull == true)
+    }
+
+    @Test("Reader open contract: summary_only shows skeleton+fetch; verified full renders immediately")
+    func readerOpenActionContract() {
+        // Summary-only sspai entry with 1 block MUST NOT masquerade as full article
+        let summaryAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: .publicFull,
+            bodyCompleteness: .summaryOnly,
+            importStatus: "ready",
+            proseBlockCount: 1,
+            isTranscriptOrMedia: false
+        )
+        #expect(summaryAction == .showSkeletonAndFetchFull)
+
+        // Verified full cached article renders immediately with zero refetch
+        let cachedFullAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: .publicFull,
+            bodyCompleteness: .full,
+            importStatus: "ready",
+            proseBlockCount: 24,
+            isTranscriptOrMedia: false,
+            isFromVerifiedFullFeed: false
+        )
+        #expect(cachedFullAction == .renderCachedFull)
+
+        // Verified full feed renders immediately with zero refetch
+        let fullFeedAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: .publicFull,
+            bodyCompleteness: .full,
+            importStatus: "ready",
+            proseBlockCount: 18,
+            isTranscriptOrMedia: false,
+            isFromVerifiedFullFeed: true
+        )
+        #expect(fullFeedAction == .renderVerifiedFullFeed)
+
+        // Paywall preview hands off honestly
+        let paywallAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: .paywallPreview,
+            bodyCompleteness: .partial,
+            importStatus: "ready",
+            proseBlockCount: 2,
+            isTranscriptOrMedia: false
+        )
+        #expect(paywallAction == .showPaywallHandoff)
+    }
+
+    @Test("Verified full cache is NEVER overwritten by a shorter or downgraded payload")
+    func fullCacheProtectsAgainstShorterOverwrite() {
+        let blocked = BodyCompletenessPolicy.evaluateUpdate(
+            currentCompleteness: .full,
+            currentBlockCount: 32,
+            currentCharCount: 4200,
+            currentContentVersion: 2,
+            hasRenderedNonPlaceholderBody: true,
+            incomingCompleteness: .summaryOnly,
+            incomingBlockCount: 1,
+            incomingCharCount: 160,
+            incomingIsPaywall: false
+        )
+        #expect(blocked.shouldPublish == false)
+        #expect(blocked.blockedShorterOverwrite == true)
+        #expect(blocked.nextContentVersion == 2)
+
+        // Even if incoming claims .full, a >30% shorter truncation is blocked
+        let shorterBlocked = BodyCompletenessPolicy.evaluateUpdate(
+            currentCompleteness: .full,
+            currentBlockCount: 32,
+            currentCharCount: 4200,
+            currentContentVersion: 2,
+            hasRenderedNonPlaceholderBody: true,
+            incomingCompleteness: .full,
+            incomingBlockCount: 4,
+            incomingCharCount: 500,
+            incomingIsPaywall: false
+        )
+        #expect(shorterBlocked.shouldPublish == false)
+        #expect(shorterBlocked.blockedShorterOverwrite == true)
+
+        // Upgrading summary_only while skeleton was shown publishes atomically with incremented version
+        let atomicUpgrade = BodyCompletenessPolicy.evaluateUpdate(
+            currentCompleteness: .summaryOnly,
+            currentBlockCount: 1,
+            currentCharCount: 120,
+            currentContentVersion: 1,
+            hasRenderedNonPlaceholderBody: false,
+            incomingCompleteness: .full,
+            incomingBlockCount: 32,
+            incomingCharCount: 4200,
+            incomingIsPaywall: false
+        )
+        #expect(atomicUpgrade.shouldPublish == true)
+        #expect(atomicUpgrade.blockedShorterOverwrite == false)
+        #expect(atomicUpgrade.isUnexpectedReplacement == false)
+        #expect(atomicUpgrade.nextCompleteness == .full)
+        #expect(atomicUpgrade.nextContentVersion == 2)
+    }
+
+    @Test("Summary-only articles NEVER allow completion or auto-archive until bodyCompleteness == .full")
+    func completionGatedOnVerifiedFullBody() {
+        #expect(
+            BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
+                bodyCompleteness: .summaryOnly,
+                accessState: .publicFull,
+                isTranscriptItem: false
+            ) == false
+        )
+        #expect(
+            BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
+                bodyCompleteness: .partial,
+                accessState: .publicFull,
+                isTranscriptItem: false
+            ) == false
+        )
+        #expect(
+            BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
+                bodyCompleteness: .full,
+                accessState: .publicFull,
+                isTranscriptItem: false
+            ) == true
+        )
+    }
+
+    @Test("Stale-while-revalidate preserves last good entries on error and clears error on 200 or 304")
+    func staleWhileRevalidateFeedStateMachine() {
+        var state = FeedStaleWhileRevalidateState<String>()
+        #expect(state.phase == .idle)
+
+        state.beginRefresh()
+        #expect(state.phase == .loading)
+
+        state.applySuccess(
+            entries: ["post-120244", "post-120224"],
+            etag: "\"v1\"",
+            lastModified: nil,
+            requestID: "req-1"
+        )
+        #expect(state.phase == .fresh)
+        #expect(state.lastError == nil)
+        #expect(state.entries.count == 2)
+
+        // Subsequent 429 rate-limit keeps existing 2 entries visible in `.stale` state with Retry-After backoff
+        let t0 = Date(timeIntervalSince1970: 1_765_000_000)
+        state.applyFailure(category: .http429, retryAfterSeconds: 45, requestID: "req-2", now: t0)
+        #expect(state.phase == .stale)
+        #expect(state.entries == ["post-120244", "post-120224"])
+        #expect(state.lastError == .http429)
+        #expect(state.consecutiveFailures == 1)
+        #expect(state.nextAllowedRetryAt == t0.addingTimeInterval(45))
+
+        // Recovery via 304 Not Modified clears old error and restores `.fresh`
+        state.applyNotModified(etag: "\"v1\"", lastModified: nil, requestID: "req-3", now: t0.addingTimeInterval(60))
+        #expect(state.phase == .fresh)
+        #expect(state.lastError == nil)
+        #expect(state.consecutiveFailures == 0)
+        #expect(state.entries == ["post-120244", "post-120224"])
+    }
+
+    @Test("Error messages NEVER say offline for HTTP 403/404/429/timeout/decode failures")
+    func honestErrorMessagesNeverMisreportOffline() {
+        let nonOfflineCategories: [FeedRefreshErrorCategory] = [
+            .http401, .http403, .http404, .http429, .http5xx, .timeout, .parseFailed, .decodeFailed, .invalidMIME
+        ]
+        for category in nonOfflineCategories {
+            let feedMsg = category.feedUserFacingMessage?.lowercased() ?? ""
+            let imageMsg = category.imageUserFacingMessage.lowercased()
+            #expect(!feedMsg.contains("offline"), "Feed error \(category) must not claim offline")
+            #expect(!imageMsg.contains("offline"), "Image error \(category) must not claim offline")
+        }
+        #expect(FeedRefreshErrorCategory.offline.imageUserFacingMessage == "Image unavailable offline")
+        #expect(FeedRefreshErrorCategory.http403.imageUserFacingMessage == "Image blocked by host")
+        #expect(FeedRefreshErrorCategory.cancelled.feedUserFacingMessage == nil)
+    }
+
+    @Test("Signal-driven ImageRefererPolicy derives origin referer and rejects HTML MIME error pages")
+    func signalDrivenImageRefererAndMimeValidation() throws {
+        let articleURL = try #require(URL(string: "https://sspai.com/post/120244"))
+        let referer = ImageRefererPolicy.originReferer(forArticleURL: articleURL)
+        #expect(referer?.absoluteString == "https://sspai.com/")
+
+        // Apex origin fallback works generically for CDN subdomains without hardcoded site lists
+        let cdnURL = try #require(URL(string: "https://cdnfile.sspai.com/2026/12/09/53f8487a.jpg"))
+        let apexFallback = ImageRefererPolicy.apexOriginFallback(forImageURL: cdnURL)
+        #expect(apexFallback?.absoluteString == "https://sspai.com/")
+
+        // On HTTP 403 without referer, retries once with article origin referer
+        let retry1 = ImageRefererPolicy.retryRefererCandidate(
+            httpStatus: 403,
+            imageURL: cdnURL,
+            articleReferer: referer,
+            alreadySentReferer: nil
+        )
+        #expect(retry1?.absoluteString == "https://sspai.com/")
+
+        // Does NOT loop if the same referer was already sent
+        let retry2 = ImageRefererPolicy.retryRefererCandidate(
+            httpStatus: 403,
+            imageURL: cdnURL,
+            articleReferer: referer,
+            alreadySentReferer: referer
+        )
+        #expect(retry2 == nil)
+
+        // Rejects HTML 403 error bodies while allowing real image MIME types
+        #expect(ImageRefererPolicy.isAcceptableImageMIME("image/jpeg") == true)
+        #expect(ImageRefererPolicy.isAcceptableImageMIME("image/webp; charset=binary") == true)
+        #expect(ImageRefererPolicy.isAcceptableImageMIME("text/html") == false)
+        #expect(ImageRefererPolicy.isAcceptableImageMIME("application/json") == false)
+    }
+
+    @Test("EdgeFeedFetchResponseDTO decodes canonical POST /v1/feeds/fetch payload accurately")
+    func edgeFeedFetchResponseDecoding() throws {
+        let json = """
+        {
+          "contract_version": 1,
+          "status": "ok",
+          "not_modified": false,
+          "parser_version": "feedsmith_v1",
+          "content_version": 1,
+          "format": "rss",
+          "feed_url": "https://sspai.com/feed",
+          "resolved_feed_url": "https://sspai.com/feed",
+          "site_url": "https://sspai.com",
+          "title": "少数派",
+          "description": "少数派",
+          "avatar_url": null,
+          "author_name": "少数派",
+          "distinct_authors": ["waychane"],
+          "etag": null,
+          "last_modified": null,
+          "upstream_status": 200,
+          "fetched_at": "2026-12-09T18:56:39.000Z",
+          "request_id": "req-sspai-001",
+          "entries": [
+            {
+              "guid": null,
+              "url": "https://sspai.com/post/120244",
+              "canonical_url": "https://sspai.com/post/120244",
+              "title": "大公司怎么用 Mac？聊聊我们在 Apple at Work 看到的新玩法",
+              "published_at": "2026-12-09T09:30:00.000Z",
+              "updated_at": null,
+              "authors": ["waychane"],
+              "primary_author": "waychane",
+              "summary_text": "在近期举行的一场AppleatWork活动上...",
+              "content_html": null,
+              "content_text": null,
+              "has_full_content": false,
+              "body_completeness": "summary_only",
+              "content_version": 1,
+              "source_name": "少数派",
+              "cover_image_url": null,
+              "media": [],
+              "categories": []
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(EdgeFeedFetchResponseDTO.self, from: Data(json.utf8))
+        #expect(decoded.status == "ok")
+        #expect(decoded.parserVersion == "feedsmith_v1")
+        #expect(decoded.requestID == "req-sspai-001")
+        #expect(decoded.entries.count == 1)
+        #expect(decoded.entries[0].bodyCompleteness == .summaryOnly)
+        #expect(decoded.entries[0].hasFullContent == false)
+    }
+}

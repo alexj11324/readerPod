@@ -492,81 +492,6 @@ struct WriterCategoryListView: View {
     }
 }
 
-struct SoftBlueFollowPill: View {
-    let isFollowing: Bool
-    var isLoading: Bool = false
-
-    var body: some View {
-        Group {
-            if isLoading {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(Color(uiColor: .systemBackground))
-            } else {
-                Text(isFollowing ? "Following" : "Follow")
-                    .font(.subheadline.weight(.semibold))
-            }
-        }
-        .foregroundStyle(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
-        .padding(.horizontal, 16)
-        .frame(minWidth: 82)
-        .frame(height: 36)
-        .background(isFollowing ? Color(.tertiarySystemFill) : Color.primary, in: Capsule())
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-    }
-}
-
-// MARK: - Feed URL Matching Helper
-
-private enum FeedURLMatcher {
-    static func normalize(_ urlString: String) -> String {
-        var normalized = urlString
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        while normalized.hasSuffix("/") {
-            normalized.removeLast()
-        }
-        return normalized
-    }
-
-    static func normalizeDomain(_ domain: String) -> String {
-        AuthorIdentityMatcher.normalizedDomain(from: domain)
-    }
-
-    static func isMultiAuthorFeedURL(_ feedURL: String) -> Bool {
-        let lower = feedURL.lowercased()
-        return lower.contains("/author/")
-            || lower.contains("/authors/")
-            || lower.contains("/profile/")
-            || lower.contains("/column/")
-    }
-
-    static func isMultiAuthorSource(domain: String, feedURL: String, title: String = "") -> Bool {
-        if isMultiAuthorFeedURL(feedURL) || AuthorIdentityMatcher.isSharedHostingDomain(domain) {
-            return true
-        }
-        if !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: title, domain: domain)
-        }
-        return false
-    }
-
-    static func authorSlug(from feedURL: String) -> String? {
-        guard let url = URL(string: feedURL) else { return nil }
-        let components = url.pathComponents
-            .map { $0.lowercased() }
-            .filter { $0 != "/" && !$0.isEmpty }
-        if let idx = components.firstIndex(of: "author"), idx + 1 < components.count {
-            return components[idx + 1]
-        }
-        if let idx = components.firstIndex(of: "column"), idx + 1 < components.count {
-            return components[idx + 1]
-        }
-        return nil
-    }
-}
-
 // MARK: - Pushed Feed Detail View (Figma 32:2140 / 32:2164)
 
 struct FeedDetailView: View {
@@ -580,10 +505,8 @@ struct FeedDetailView: View {
     @State private var localToastMessage: String?
     @State private var localToastUndoAction: (() -> Void)?
     @State private var localToastDismissTask: Task<Void, Never>?
-    @State private var previewEntries: [RSSFeedEntry] = []
-    @State private var isLoadingPreview: Bool = false
+    @State private var feedState = FeedStaleWhileRevalidateState<RSSFeedEntry>()
     @State private var isRetryingFeed: Bool = false
-    @State private var previewErrorMessage: String?
     @State private var resolvedFeedURL: String?
     @State private var resolvedFeedTitle: String?
     @State private var isResolvingFollow: Bool = false
@@ -658,12 +581,21 @@ struct FeedDetailView: View {
     }
 
     private var isFollowing: Bool { activeSubscription != nil }
+    private var isLoadingPreview: Bool { feedState.phase == .loading }
+    private var previewEntries: [RSSFeedEntry] { feedState.entries }
 
     private var currentDerivedKey: DerivedFeedKey {
         var ih = Hasher()
         ih.combine(store.items.count)
         for item in store.items {
-            ih.combine(item.id); ih.combine(item.state.rawValue); ih.combine(item.progressRatio >= 0.95); ih.combine(item.publishedAt?.timeIntervalSinceReferenceDate)
+            ih.combine(item.id)
+            ih.combine(item.state.rawValue)
+            ih.combine(item.progressRatio >= 0.95)
+            ih.combine(item.importStatus)
+            ih.combine(item.bodyCompleteness.rawValue)
+            ih.combine(item.contentVersion)
+            ih.combine(item.isFavorite)
+            ih.combine(item.publishedAt?.timeIntervalSinceReferenceDate)
         }
         var ph = Hasher()
         ph.combine(previewEntries.count)
@@ -735,7 +667,14 @@ struct FeedDetailView: View {
         return DerivedFeedSnapshot(key: key, matchingItems: matched, filteredPreviewEntries: rows)
     }
 
-    private var activeSubscriptionError: String? {
+    /// Single source of truth for feed status errors — never contradicts a fresh successful load.
+    private var unifiedFeedError: String? {
+        if feedState.phase == .fresh || feedState.phase == .empty || feedState.phase == .loading {
+            return nil
+        }
+        if let errMsg = feedState.lastError?.feedUserFacingMessage {
+            return feedState.phase == .stale ? "Showing cached posts · \(errMsg)" : errMsg
+        }
         guard let sub = activeSubscription,
               sub.status == .error || sub.consecutiveFailures > 0,
               let code = sub.lastErrorCode?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -744,8 +683,6 @@ struct FeedDetailView: View {
         }
         return code
     }
-
-    private var unifiedFeedError: String? { activeSubscriptionError ?? previewErrorMessage }
 
     @ViewBuilder
     private var feedHeaderIcon: some View {
@@ -819,8 +756,7 @@ struct FeedDetailView: View {
                                 Task {
                                     isRetryingFeed = true
                                     defer { isRetryingFeed = false }
-                                    if let sub = activeSubscription { _ = await store.refreshRSSFeed(id: sub.id) }
-                                    await loadLiveFeedPreview()
+                                    await loadLiveFeedPreview(trigger: "manual_retry", isRetry: true)
                                 }
                             } label: {
                                 Text(isRetrying ? "Retrying…" : "Retry")
@@ -860,7 +796,7 @@ struct FeedDetailView: View {
                         .padding(.horizontal, 16)
                     }
 
-                    if isLoadingPreview {
+                    if isLoadingPreview && visiblePreviews.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text("Loading latest feed entries…").font(.subheadline).foregroundStyle(.secondary)
@@ -926,8 +862,7 @@ struct FeedDetailView: View {
             .accessibilityIdentifier("feed.detail.scrollView")
             .readerPodSoftScrollEdges()
             .refreshable {
-                if let sub = activeSubscription { _ = await store.refreshRSSFeed(id: sub.id) }
-                await loadLiveFeedPreview()
+                await loadLiveFeedPreview(trigger: "pull_to_refresh", isRetry: false)
             }
             .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
 
@@ -963,7 +898,7 @@ struct FeedDetailView: View {
         }
         .onAppear { rebuildDerivedSnapshotIfNeeded() }
         .onChange(of: currentDerivedKey) { _, _ in rebuildDerivedSnapshotIfNeeded() }
-        .task(id: target.feedURL) { await loadLiveFeedPreview() }
+        .task(id: target.feedURL) { await loadLiveFeedPreview(trigger: "initial_open", isRetry: false) }
         .alert(
             "Unable to Follow Feed",
             isPresented: Binding(get: { feedErrorAlertMessage != nil }, set: { if !$0 { feedErrorAlertMessage = nil } })
@@ -983,7 +918,6 @@ struct FeedDetailView: View {
         case .success(let subscription):
             resolvedFeedURL = subscription.feedURL
             resolvedFeedTitle = subscription.title
-            previewErrorMessage = nil
             showLocalToast("Following \(subscription.title)")
         case .failure(let error):
             feedErrorAlertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
@@ -991,22 +925,39 @@ struct FeedDetailView: View {
     }
 
     @MainActor
-    private func loadLiveFeedPreview() async {
+    private func loadLiveFeedPreview(trigger: String = "initial_open", isRetry: Bool = false) async {
         let feedURL = effectiveFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !feedURL.isEmpty, !isLoadingPreview else { return }
+        guard !feedURL.isEmpty, feedState.phase != .loading else { return }
         let timer = ReliabilityOperationTimer()
-        isLoadingPreview = true
-        previewErrorMessage = nil
-        defer { isLoadingPreview = false }
+        feedState.beginRefresh()
         do {
-            let (parsed, discovered) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(from: feedURL, maxEntries: 15)
-            guard !Task.isCancelled else { return }
-            resolvedFeedURL = discovered.absoluteString
-            if let title = parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            let result = try await EdgeCanonicalFeedClient.shared.fetchCanonicalFeed(
+                from: feedURL,
+                maxEntries: 15,
+                etag: isRetry ? nil : feedState.etag,
+                lastModified: isRetry ? nil : feedState.lastModified,
+                discover: true,
+                operationID: timer.operationID
+            )
+            guard !Task.isCancelled else {
+                feedState.applyFailure(category: .cancelled, requestID: result.requestID)
+                return
+            }
+            resolvedFeedURL = result.resolvedFeedURL.absoluteString
+            if let title = result.feed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
                 resolvedFeedTitle = title
             }
-            previewEntries = parsed.entries
+            if result.feed.notModified {
+                feedState.applyNotModified(etag: result.feed.etag, lastModified: result.feed.lastModified, requestID: result.requestID)
+                if let sub = activeSubscription { store.clearSubscriptionFeedError(id: sub.id) }
+            } else {
+                feedState.applySuccess(entries: result.feed.entries, etag: result.feed.etag, lastModified: result.feed.lastModified, requestID: result.requestID)
+                if let sub = activeSubscription {
+                    _ = store.ingestAlreadyParsedFeed(result.feed, subscriptionID: sub.id, resolvedFeedURL: result.resolvedFeedURL.absoluteString)
+                }
+            }
             rebuildDerivedSnapshotIfNeeded()
+            let fullCount = result.feed.entries.filter { $0.bodyCompleteness == .full }.count
             LiveServicesManager.reliabilityTelemetry.recordFeedRefreshCompleted(
                 operationID: timer.operationID,
                 sourceType: .rss,
@@ -1014,30 +965,42 @@ struct FeedDetailView: View {
                 durationMS: timer.elapsedMilliseconds(),
                 feedCount: 1,
                 failedCount: 0,
-                itemsAdded: parsed.entries.count,
-                cacheHit: .network,
-                networkState: ReliabilityNetworkState(isOffline: store.isOfflineMode)
+                itemsAdded: result.feed.entries.count,
+                cacheHit: result.feed.notModified ? .disk : .network,
+                networkState: ReliabilityNetworkState(isOffline: store.isOfflineMode),
+                parserPath: result.parserPath,
+                trigger: trigger,
+                httpStatusBucket: ReliabilityErrorCategory.httpStatusBucket(for: result.upstreamStatus),
+                fullEntryCount: fullCount,
+                summaryOnlyCount: result.feed.entries.count - fullCount,
+                isRetry: isRetry,
+                requestID: result.requestID
             )
         } catch {
-            guard !Task.isCancelled else { return }
-            previewErrorMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
-            let errCategory: ReliabilityErrorCategory = {
-                if let rssErr = error as? RSSFeedFetcherError, case .httpError(let code) = rssErr {
-                    return .fromHTTPStatus(code)
-                }
-                return ReliabilityErrorCategory.classify(error)
-            }()
+            guard !Task.isCancelled else {
+                feedState.applyFailure(category: .cancelled)
+                return
+            }
+            let detailedCat: FeedRefreshErrorCategory = (error as? RSSFeedFetcherError)?.errorCategory
+                ?? FeedRefreshErrorCategory.classify(error, isDeviceOffline: store.isOfflineMode)
+            let rssErr = error as? RSSFeedFetcherError
+            feedState.applyFailure(category: detailedCat, retryAfterSeconds: rssErr?.retryAfterSeconds, requestID: rssErr?.requestID)
             LiveServicesManager.reliabilityTelemetry.recordFeedRefreshCompleted(
                 operationID: timer.operationID,
                 sourceType: .rss,
-                result: .failure,
-                errorCategory: errCategory,
+                result: detailedCat == .cancelled ? .cancelled : .failure,
+                errorCategory: ReliabilityErrorCategory.fromFeedCategory(detailedCat),
                 durationMS: timer.elapsedMilliseconds(),
                 feedCount: 1,
-                failedCount: 1,
+                failedCount: detailedCat == .cancelled ? 0 : 1,
                 itemsAdded: 0,
                 cacheHit: .network,
-                networkState: ReliabilityNetworkState(isOffline: store.isOfflineMode)
+                networkState: ReliabilityNetworkState(isOffline: store.isOfflineMode),
+                parserPath: "edge_canonical",
+                trigger: trigger,
+                httpStatusBucket: ReliabilityErrorCategory.httpStatusBucket(for: rssErr?.upstreamStatus),
+                isRetry: isRetry,
+                requestID: rssErr?.requestID
             )
         }
     }
@@ -1051,7 +1014,8 @@ struct FeedDetailView: View {
     }
 
     private func estimatedPreviewMinutes(for entry: RSSFeedEntry) -> Int {
-        let text = entry.paragraphs.isEmpty ? entry.summary : entry.paragraphs.joined(separator: " ")
+        guard entry.bodyCompleteness == .full else { return 0 }
+        let text = entry.paragraphs.joined(separator: " ")
         let wordCount = text.split(whereSeparator: \.isWhitespace).count
         return max(1, wordCount / 220)
     }
@@ -1064,7 +1028,10 @@ struct FeedDetailView: View {
         if let pubDate = entry.publishedAt {
             parts.append(EditorialDateFormatter.shortLabel(for: pubDate))
         }
-        parts.append("\(estimatedPreviewMinutes(for: entry)) min")
+        let mins = estimatedPreviewMinutes(for: entry)
+        if mins > 0 {
+            parts.append("\(mins) min")
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -1077,7 +1044,7 @@ struct FeedDetailView: View {
 
     private func makePreviewCard(for entry: RSSFeedEntry, index: Int) -> DiscoverCardItem {
         let blocks = entry.contentBlocks(idPrefix: "feed-\(index)")
-        let coverImageURL = entry.blocks.first(where: { $0.blockType == "image" })?.mediaRef
+        let coverImageURL = entry.coverImageURL ?? entry.blocks.first(where: { $0.blockType == "image" })?.mediaRef
         let author = entry.author?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedAuthor = (author?.isEmpty == false) ? author! : effectiveTitle
         let stableID = entry.link.isEmpty ? "feed-\(target.domain)-\(index)" : "feed-\(entry.link)"
@@ -1100,7 +1067,9 @@ struct FeedDetailView: View {
             reasonKind: .favoriteAuthor,
             reasonLabel: "From \(effectiveTitle)",
             publishedAt: entry.publishedAt ?? .distantPast,
-            blocks: blocks
+            blocks: blocks,
+            bodyCompleteness: entry.bodyCompleteness,
+            contentVersion: entry.contentVersion
         )
     }
 
