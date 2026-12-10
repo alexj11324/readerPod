@@ -36,7 +36,7 @@ interface CloudflareCacheStorage extends CacheStorage {
 
 const DOMAIN_REGEX = /^[a-z0-9.-]+\.[a-z]{2,}$/;
 const CACHE_TTL_SECONDS = 604800; // 7 days
-const ENTITY_CACHE_VERSION = "v2";
+const ENTITY_CACHE_VERSION = "v3";
 const FETCH_TIMEOUT_MS = 5000;
 const CANDIDATE_FETCH_TIMEOUT_MS = 4000;
 const FEED_PROBE_BYTES = 8192;

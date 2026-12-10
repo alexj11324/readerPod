@@ -97,7 +97,7 @@ test("handleEntityResolve uses AI SDK structured output through Cloudflare AI Ga
     assert.equal(metadata.action, "entity:resolve_structured");
     assert.equal(metadata.trigger, "user_request_entity_resolve");
     assert.equal(metadata.surface, "edge_worker");
-    assert.deepEqual(cacheWrites, ["/v2/entities/paulgraham.com"]);
+    assert.deepEqual(cacheWrites, ["/v3/entities/paulgraham.com"]);
   } finally {
     globalThis.fetch = originalFetch;
     globalThis.caches = originalCaches;
