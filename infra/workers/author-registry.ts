@@ -351,9 +351,21 @@ function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
   try {
     const parsed = new URL(canonical);
     if (parsed.hostname.endsWith(".wikipedia.org") && parsed.pathname.startsWith("/wiki/")) {
-      const title = parsed.pathname.slice("/wiki/".length);
+      const rawTitle = parsed.pathname.slice("/wiki/".length);
+      let title = rawTitle;
+      try {
+        title = decodeURIComponent(rawTitle);
+      } catch {
+        title = rawTitle;
+      }
       const first = title.charAt(0);
-      const foldedFirst = first.toLowerCase();
+      const wikiLanguage = parsed.hostname.split(".")[0].toLowerCase();
+      const usesDotlessI = new Set(["az", "ba", "crh", "gag", "kk", "ky", "sah", "tr", "tt", "tk", "ug", "uz"]).has(wikiLanguage);
+      const foldedFirst = usesDotlessI && first === "I"
+        ? "ı"
+        : usesDotlessI && first === "İ"
+          ? "i"
+          : first.toLowerCase();
       if (first && foldedFirst !== first) {
         parsed.pathname = `/wiki/${foldedFirst}${title.slice(1)}`;
         return parsed.toString().replace(/\/+$/, "");
@@ -690,6 +702,7 @@ export function healAuthorRegistryRecord(
   const healedArticles: RegistryAuthorArticle[] = [];
   const healedCanonicalKeys = new Set<string>();
   const healedXArticleIds = new Set<string>();
+  const healedXSourcePostIds = new Map<string, number>();
   let droppedCount = 0;
   let reclassifiedCount = 0;
 
@@ -729,8 +742,16 @@ export function healAuthorRegistryRecord(
       droppedCount += 1;
       continue;
     }
+    const xSourcePostId = registryArticleXSourcePostId(normalized);
+    const xDuplicateIdx = xSourcePostId ? healedXSourcePostIds.get(xSourcePostId) : undefined;
+    if (xDuplicateIdx !== undefined) {
+      healedArticles[xDuplicateIdx] = mergeRegistryArticlePair(healedArticles[xDuplicateIdx], normalized);
+      droppedCount += 1;
+      continue;
+    }
     if (canonicalKey) healedCanonicalKeys.add(canonicalKey);
     if (normalized.x_article_id) healedXArticleIds.add(normalized.x_article_id);
+    if (xSourcePostId) healedXSourcePostIds.set(xSourcePostId, healedArticles.length);
     healedArticles.push(normalized);
   }
 
