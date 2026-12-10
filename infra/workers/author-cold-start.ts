@@ -1864,6 +1864,25 @@ function coldStartMissingFields(entry: {
   return missing;
 }
 
+
+async function mapWithConcurrency<T, TResult>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<TResult>
+): Promise<TResult[]> {
+  const results = new Array<TResult>(items.length);
+  let nextIndex = 0;
+  async function run(): Promise<void> {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      results[index] = await worker(items[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, () => run()));
+  return results;
+}
+
 function enrichmentJobQueuedOrInProgress(result: {
   enqueued: boolean;
   reason: string;
@@ -1997,6 +2016,16 @@ export async function runColdStartAuthorSelection(
   const candidatePool = selection.selected
     .concat(selection.remaining)
     .sort((a, b) => a.input_priority - b.input_priority || a.seed_key.localeCompare(b.seed_key));
+  const registryLookups = new Map<string, Awaited<ReturnType<typeof lookupAuthorRegistry>>>();
+  await mapWithConcurrency(candidatePool, 8, async (candidate) => {
+    const lookup = registryLookups.get(candidate.seed_key) || await lookupAuthorRegistry(env, {
+      domain: candidate.primary_domain,
+      authorName: candidate.author_name,
+      handle: candidate.handle,
+      sameAs: [candidate.profile_url, candidate.homepage_url].filter((url): url is string => Boolean(url)),
+    });
+    registryLookups.set(candidate.seed_key, lookup);
+  });
   const seenRegistryAuthorIds = new Set<string>();
   let effectiveSelections = 0;
   const categoryCounts: Record<string, number> = {};
