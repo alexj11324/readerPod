@@ -290,7 +290,9 @@ public struct DiscoverView: View {
                 .lineLimit(2)
                 .accessibilityAddTraits(.isHeader)
 
-            LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
+            // Rows are already bounded to the section's visible card budget. A second lazy layout
+            // inside the feed's outer LazyVStack can continuously invalidate placements while scrolling.
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
                 ForEach(rows) { row in
                     switch row {
                     case .wideFeature(let card, let aspectRatio, let isLeadHero):

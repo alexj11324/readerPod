@@ -534,6 +534,25 @@ for path in swift_files:
                     "Do not use .readerPodGlassRoundedRect inside List/LazyVStack content rows (Apple iOS 26 HIG: Liquid Glass is strictly for floating chrome)."
                 )
 
+# R39b: Discover feed must not nest lazy layout containers. The outer feed is lazy;
+# section rows are bounded to a small visible card budget and must remain plain VStack/HStack content.
+for path in swift_files:
+    if os.path.basename(path) != "DiscoverView.swift":
+        continue
+    lazy_stack_lines = []
+    for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("//"):
+            continue
+        if re.search(r'\bLazyVStack\s*\(', line):
+            lazy_stack_lines.append(i)
+    if len(lazy_stack_lines) > 1:
+        emit(
+            "NO_NESTED_LAZY_LAYOUT_IN_DISCOVER",
+            path,
+            lazy_stack_lines[1],
+            "Do not nest LazyVStack inside Discover sections; nested lazy placement caused an intermittent 100%-CPU scroll hang. Keep bounded section rows in plain VStack/HStack."
+        )
+
 # R40: Swift 6 Concurrency — Zero nonisolated(unsafe) in ReaderPodApp
 nonisolated_unsafe_re = re.compile(r'\bnonisolated\s*\(\s*unsafe\s*\)')
 for path in sorted(glob.glob(f"{app_dir}/**/*.swift", recursive=True)):
