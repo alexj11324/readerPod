@@ -24,6 +24,7 @@ public enum LiveServicesManager {
     private static var isClerkConfigured = false
     private static var isPostHogConfigured = false
     private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
+    private static var cachedPostHogFeatureFlags: [String: FeatureFlagValue] = [:]
     private static let accountEmailDefaultsKey = "readerpod.account.email"
     private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
 
@@ -244,22 +245,43 @@ public enum LiveServicesManager {
             PostHogSDK.shared.setup(config)
             isPostHogConfigured = true
             postHogCaptureGate.withLock { $0.configured = true }
+            refreshPostHogFeatureFlagCache()
         }
     }
 
     // MARK: - Feature Flags & Remote Kill-Switches
 
     private struct PostHogFeatureFlagProvider: FeatureFlagRemoteProvider {
+        let cachedValues: [String: FeatureFlagValue]
+
         func rawFlagValue(forKey key: String) -> FeatureFlagValue? {
-            FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(key))
+            cachedValues[key]
+        }
+    }
+
+    /// Refreshes the MainActor feature-flag snapshot on PostHog's serial `.default` queue.
+    /// `PostHogSDK.shared.getFeatureFlag` must never be called synchronously from `@MainActor`:
+    /// it can wait on PostHog's lower-QoS internal state and trip Thread Performance Checker.
+    private nonisolated static func refreshPostHogFeatureFlagCache() {
+        postHogDispatchQueue.async {
+            var resolved: [String: FeatureFlagValue] = [:]
+            for flag in ReaderPodFeatureFlag.allCases {
+                if let value = FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(flag.rawValue)) {
+                    resolved[flag.rawValue] = value
+                }
+            }
+            Task { @MainActor in
+                cachedPostHogFeatureFlags = resolved
+            }
         }
     }
 
     /// Evaluates a remote PostHog feature flag / kill-switch with fail-safe local defaults.
-    /// Honors local QA overrides first, then PostHog remote value when configured, then `flag.defaultValue`.
+    /// Honors local QA overrides first, then the latest asynchronously refreshed PostHog snapshot,
+    /// then `flag.defaultValue` while PostHog is unconfigured/offline or its first snapshot is pending.
     public static func isFeatureEnabled(_ flag: ReaderPodFeatureFlag) -> Bool {
         let provider: (any FeatureFlagRemoteProvider)? = isPostHogConfigured
-            ? PostHogFeatureFlagProvider()
+            ? PostHogFeatureFlagProvider(cachedValues: cachedPostHogFeatureFlags)
             : nil
         let evaluator = FeatureFlagEvaluator(
             provider: provider,
@@ -277,7 +299,9 @@ public enum LiveServicesManager {
     public static func reloadFeatureFlags() {
         guard isPostHogConfigured else { return }
         postHogDispatchQueue.async {
-            PostHogSDK.shared.reloadFeatureFlags()
+            PostHogSDK.shared.reloadFeatureFlags {
+                refreshPostHogFeatureFlagCache()
+            }
         }
     }
 
@@ -348,7 +372,9 @@ public enum LiveServicesManager {
         }
         guard let userID = currentUserID, !userID.isEmpty else { return }
         if isPostHogConfigured, isTelemetryEnabled {
-            PostHogSDK.shared.identify(userID)
+            postHogDispatchQueue.async {
+                PostHogSDK.shared.identify(userID)
+            }
         }
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logIn(userID)
@@ -538,7 +564,9 @@ public enum LiveServicesManager {
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
         }
-        PostHogSDK.shared.reset()
+        postHogDispatchQueue.async {
+            PostHogSDK.shared.reset()
+        }
         reliabilityTelemetry.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
@@ -575,7 +603,9 @@ public enum LiveServicesManager {
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
         }
-        PostHogSDK.shared.reset()
+        postHogDispatchQueue.async {
+            PostHogSDK.shared.reset()
+        }
         reliabilityTelemetry.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
