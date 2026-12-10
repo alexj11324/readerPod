@@ -72,6 +72,7 @@ class DiscoverCatalogSyncItemSchema(Schema):
 
 class DiscoverCatalogSyncRunSchema(Schema):
     generated_at: datetime
+    completion_time_source: str | None = None
     source_count: int = 0
     synced_sources: int = 0
     skipped_inactive_sources: int = 0
@@ -130,11 +131,16 @@ def _pydantic_json_dict(value: Any) -> dict[str, Any]:
     return value.dict()
 
 
+def _completion_time_source_rank(value: Any) -> int:
+    return 1 if value in {"run_completed_at", "daily_run_marker"} else 0
+
+
 def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSchema) -> None:
     """Replicate the Edge-owned daily collection run into the durable PostgreSQL audit ledger.
 
-    Queue delivery is at-least-once and same-day force refreshes are legal, so the newest
-    `generated_at` wins while equal/older replay remains idempotent. Exact Edge-native metrics are
+    Queue delivery is at-least-once and same-day force refreshes are legal. Trusted collection
+    completion timestamps win over mutable legacy serving timestamps; within the same trust level
+    the newest `generated_at` wins while equal/older replay remains idempotent. Exact Edge-native metrics are
     preserved in JSON because several legacy numeric columns predate the Edge-owned pipeline.
     """
     incoming_generated_at = _aware_datetime(run.generated_at)
@@ -192,10 +198,17 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
             return
 
         metrics = ledger.per_source_metrics or {}
-        stored_generated_at = _parse_edge_generated_at(
-            (metrics.get("edge_snapshot") or {}).get("generated_at")
-        ) or ledger.completed_at
-        if stored_generated_at is not None and incoming_generated_at < stored_generated_at:
+        edge_snapshot = metrics.get("edge_snapshot") or {}
+        stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at")) or ledger.completed_at
+        incoming_source_rank = _completion_time_source_rank(run.completion_time_source)
+        stored_source_rank = _completion_time_source_rank(edge_snapshot.get("completion_time_source"))
+        if incoming_source_rank < stored_source_rank:
+            return
+        if (
+            incoming_source_rank == stored_source_rank
+            and stored_generated_at is not None
+            and incoming_generated_at < stored_generated_at
+        ):
             return
         for field, value in values.items():
             setattr(ledger, field, value)

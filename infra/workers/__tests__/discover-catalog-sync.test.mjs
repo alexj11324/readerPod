@@ -290,6 +290,12 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     try {
       assert.deepEqual(await consume(firstBody), ["ack"]);
       assert.equal(calls.length, 1);
+      const firstSuccessKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+      assert.equal(
+        JSON.parse(bucket.store.get(firstSuccessKey)).run_completion_time_source,
+        "run_completed_at",
+        "successful syncs must retain completion timestamp provenance for later redelivery decisions"
+      );
 
       const refreshedSnapshot = {
         ...snapshot,
@@ -991,6 +997,39 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     }), "queued");
     assert.equal(queue.messages.length, 1);
     assert.equal(queue.messages[0].body.run.generated_at, "2026-12-10T05:00:00.000Z");
+  });
+
+
+  it("requeues a trusted legacy completion correction after mutable patch time was marked synced", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/daily-run/v1/2026-12-10.json", JSON.stringify({
+      run_date: "2026-12-10",
+      completed_at: "2026-12-10T05:00:00.000Z",
+    }));
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T06:30:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(successKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_success",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      item_count: 1,
+      run_generated_at: "2026-12-10T06:30:00.000Z",
+      synced_at: "2026-12-10T06:35:00.000Z",
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "queued");
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.run.generated_at, "2026-12-10T05:00:00.000Z");
+    assert.equal(queue.messages[0].body.run.completion_time_source, "daily_run_marker");
   });
 
   it("heals a legacy successful catalog sync whose daily run audit was never replicated", async () => {
