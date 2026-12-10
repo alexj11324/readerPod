@@ -720,6 +720,40 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
+  it("resolves JSON-LD author @id references when verifying a direct article", async () => {
+    const originalFetch = globalThis.fetch;
+    const inputUrl = "https://publisher.example/articles/jane-doe-referenced-author";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === inputUrl) {
+          return new Response(
+            `<html><head><title>Referenced Author Article</title><script type="application/ld+json">${JSON.stringify({
+              "@context": "https://schema.org",
+              "@graph": [
+                { "@type": "NewsArticle", headline: "Referenced Author Article", author: { "@id": "#writer-jane-doe" } },
+                { "@type": "Person", "@id": "#writer-jane-doe", name: "Jane Doe" },
+              ],
+            })}</script></head><body><article>Referenced Author Article</article></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const response = await handleAuthorResolve(
+        new Request(`https://api.readerpod.internal/v1/authors/resolve?domain=publisher.example&author=Jane%20Doe&url=${encodeURIComponent(inputUrl)}&refresh=1`),
+        undefined,
+        {}
+      );
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.equal(payload.articles.some((article) => article.url === inputUrl), true);
+      assert.equal(payload.unresolved_direct_article_url, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("preserves an unverifiable direct article as explicit incomplete state", async () => {
     const originalFetch = globalThis.fetch;
     try {

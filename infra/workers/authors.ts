@@ -1419,6 +1419,37 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
   const sameAsSet = new Set<string>();
   const personNameSet = new Set<string>();
   const authorNameSet = new Set<string>();
+  const jsonLdNodesById = new Map<string, Record<string, unknown>>();
+
+  const registerJsonLdId = (rawId: unknown, node: Record<string, unknown>) => {
+    if (typeof rawId !== "string" || !rawId.trim()) return;
+    const id = rawId.trim();
+    jsonLdNodesById.set(id, node);
+    const resolved = resolveAbsoluteHttpUrl(id, baseUrl);
+    if (resolved) jsonLdNodesById.set(resolved, node);
+  };
+
+  const collectJsonLdIds = (node: unknown, depth: number) => {
+    if (!node || depth > 6) return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectJsonLdIds(item, depth + 1);
+      return;
+    }
+    if (typeof node !== "object") return;
+    const obj = node as Record<string, unknown>;
+    registerJsonLdId(obj["@id"], obj);
+    for (const value of Object.values(obj)) collectJsonLdIds(value, depth + 1);
+  };
+
+  const resolveJsonLdReference = (node: Record<string, unknown>): Record<string, unknown> | null => {
+    const rawId = node["@id"];
+    if (typeof rawId !== "string" || !rawId.trim()) return null;
+    const id = rawId.trim();
+    const direct = jsonLdNodesById.get(id);
+    if (direct) return direct;
+    const resolved = resolveAbsoluteHttpUrl(id, baseUrl);
+    return resolved ? jsonLdNodesById.get(resolved) || null : null;
+  };
 
   const recordPersonName = (rawName: string, asAuthor = false) => {
     const trimmed = rawName.trim();
@@ -1527,6 +1558,10 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
         } else if (a && typeof a === "object") {
           const authorObj = a as Record<string, unknown>;
           if (!isOrganizationType(authorObj["@type"])) {
+            const referenced = resolveJsonLdReference(authorObj);
+            if (referenced && referenced !== authorObj && !isOrganizationType(referenced["@type"])) {
+              inspectPerson(referenced, true);
+            }
             inspectPerson(authorObj, true);
           }
         }
@@ -1546,17 +1581,21 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
 
   const scriptRegex =
     /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  const parsedDocuments: unknown[] = [];
   let match: RegExpExecArray | null;
   while ((match = scriptRegex.exec(html)) !== null) {
     const rawJson = match[1].trim();
     if (!rawJson) continue;
     try {
-      const parsed = JSON.parse(rawJson) as unknown;
-      inspectNode(parsed, 0);
+      parsedDocuments.push(JSON.parse(rawJson) as unknown);
     } catch {
       // Ignore malformed JSON-LD blocks
     }
   }
+  // JSON-LD references are document-global in practice: an Article may point to a Person
+  // `@id` declared in a later graph node or script. Collect all ids before interpretation.
+  for (const parsed of parsedDocuments) collectJsonLdIds(parsed, 0);
+  for (const parsed of parsedDocuments) inspectNode(parsed, 0);
 
   return {
     authorName,
