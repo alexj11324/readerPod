@@ -158,6 +158,79 @@ test("due-feed workflow consumes the snake_case internal API contract", async ()
   }
 });
 
+test("due-feed workflow uses the Django container binding without public edge loopback", async () => {
+  const originalFetch = globalThis.fetch;
+  const edgeCalls = [];
+  globalThis.fetch = async (...args) => {
+    edgeCalls.push(args);
+    throw new Error("public fetch must not be used when DJANGO_BACKEND is bound");
+  };
+  const containerCalls = [];
+
+  try {
+    const sentBatches = [];
+    const env = {
+      DJANGO_BACKEND: {
+        __fetch: async (request) => {
+          const url = new URL(request.url);
+          const body = request.method === "POST" ? await request.text() : "";
+          containerCalls.push({ url, method: request.method, headers: request.headers, body });
+          if (url.pathname === "/v1/internal/feeds/due") {
+            return jsonResponse({
+              feeds: [{ id: "feed-1", canonical_feed_url: "https://example.org/rss.xml" }],
+            });
+          }
+          if (url.pathname === "/v1/internal/feeds/feed-1/poll") {
+            return jsonResponse({
+              feed_id: "feed-1",
+              status: "ok",
+              entries_created: 1,
+              entries_skipped: 0,
+              new_import_jobs: [
+                {
+                  job_id: "job-1",
+                  url: "https://example.org/article",
+                  user_id: "user-1",
+                  source_type: "web",
+                },
+              ],
+            });
+          }
+          return jsonResponse({ code: "unexpected_path" }, 500);
+        },
+      },
+      WORKER_SHARED_SECRET: "worker-secret-test",
+      IMPORT_QUEUE: {
+        sendBatch: async (messages) => { sentBatches.push(messages); },
+      },
+      INGESTION_DLQ: { send: async () => undefined },
+    };
+    const step = { do: async (_name, _options, callback) => callback() };
+    const workflow = new RssIngestionWorkflow({}, env);
+    const summary = await workflow.run(
+      {
+        instanceId: "rss-container-test",
+        payload: {
+          kind: "poll_due_feeds",
+          triggeredAt: "2026-12-10T00:00:00.000Z",
+          idempotencyKey: "rss-container-test",
+        },
+      },
+      step
+    );
+
+    assert.equal(summary.feedsSucceeded, 1);
+    assert.equal(summary.entriesEnqueued, 1);
+    assert.equal(edgeCalls.length, 0);
+    assert.equal(containerCalls.length, 2);
+    assert.equal(containerCalls[0].url.hostname, "django.readerpod.internal");
+    assert.equal(containerCalls[0].headers.get("X-Worker-Secret"), "worker-secret-test");
+    assert.equal(sentBatches.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("due-feed workflow chunks more than 100 import jobs across multiple queue batches", async () => {
   const originalFetch = globalThis.fetch;
   const jobs = Array.from({ length: 101 }, (_, index) => ({
