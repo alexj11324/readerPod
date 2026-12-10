@@ -4856,6 +4856,7 @@ async function enrichXAuthor(
 
   // Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 20 textual works (ZERO credits when the textual bibliography already reaches 20)
   let usedFirecrawl = false;
+  let deepSearchAttempted = false;
   let deepDiscoveryCompleted = false;
   if (
     shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: countEditorialBibliographyWorks(articles) }) &&
@@ -4878,6 +4879,7 @@ async function enrichXAuthor(
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      deepSearchAttempted = fc.endpointsUsed.includes("search");
       deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
@@ -4977,7 +4979,7 @@ async function enrichXAuthor(
       fetchedPageUrls,
       nextArchiveUrls,
       deepDiscoveryCompleted,
-      deepDiscoveryAttempted: usedFirecrawl,
+      deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false),
       identityConflict: false,
@@ -5468,6 +5470,7 @@ async function enrichMultiAuthorWriter(
   // 8. Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 20 textual works
   //    (Skipped completely at $0 cost when Layer 1 + profile HTML already succeeded.)
   let usedFirecrawl = false;
+  let deepSearchAttempted = false;
   let deepDiscoveryCompleted = false;
   const layer1ResolvedProfileKeys = new Set<string>();
   if (
@@ -5491,6 +5494,7 @@ async function enrichMultiAuthorWriter(
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      deepSearchAttempted = fc.endpointsUsed.includes("search");
       deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
@@ -5728,7 +5732,7 @@ async function enrichMultiAuthorWriter(
       fetchedPageUrls,
       nextArchiveUrls,
       deepDiscoveryCompleted: deepDiscoveryCompleted && !nativeProfileAttributionIncomplete,
-      deepDiscoveryAttempted: usedFirecrawl,
+      deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict: wikiLookup.disambiguationCandidates.length > 0,
@@ -6022,6 +6026,7 @@ async function enrichPersonalSiteAuthor(
   const personalLayer1Complete =
     layer1.layer !== "none" && Boolean(avatarUrl) && countEditorialBibliographyWorks(articles) >= FIRECRAWL_TRIGGER_MIN_ARTICLES;
   let usedFirecrawl = false;
+  let deepSearchAttempted = false;
   let deepDiscoveryCompleted = false;
   if (
     !personalLayer1Complete &&
@@ -6045,6 +6050,7 @@ async function enrichPersonalSiteAuthor(
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      deepSearchAttempted = fc.endpointsUsed.includes("search");
       deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed(fc);
       fetchedPageUrls.push(...fc.fetchedPageUrls);
       nextArchiveUrls.push(...fc.nextArchiveUrls);
@@ -6119,7 +6125,7 @@ async function enrichPersonalSiteAuthor(
       fetchedPageUrls,
       nextArchiveUrls,
       deepDiscoveryCompleted,
-      deepDiscoveryAttempted: usedFirecrawl,
+      deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict,
