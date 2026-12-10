@@ -69,7 +69,8 @@ test("handleEntityResolve uses AI SDK structured output through Cloudflare AI Ga
     assert.equal(body.response_format?.json_schema?.schema?.properties?.display_name?.type, "string");
     assert.equal(Array.isArray(body.messages), true);
     assert.equal(body.messages[0]?.role, "system");
-    assert.equal(String(body.messages.at(-1)?.content || "").includes("paulgraham.com"), true);
+    const userPrompt = JSON.parse(String(body.messages.at(-1)?.content || "{}"));
+    assert.equal(userPrompt.domain, "paulgraham.com");
     const metadata = JSON.parse(new Headers(init?.headers || {}).get("cf-aig-metadata") || "{}");
     assert.equal(metadata.action, "entity:resolve_structured");
     assert.equal(metadata.trigger, "user_request_entity_resolve");
