@@ -21,7 +21,7 @@ public enum AuthorDirectory {
                 displayName: "Paul Graham",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/paulg",
-                feedURL: "https://www.aaronsw.com/2002/feeds/pgessays.rss"
+                feedURL: "https://feeds.feedburner.com/PaulGrahamEssays"
             ),
             AuthorEntityProfile(
                 domain: "andymatuschak.org",
@@ -99,6 +99,41 @@ public enum AuthorDirectory {
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/slatestarcodex",
                 feedURL: "https://www.astralcodexten.com/feed"
+            ),
+            AuthorEntityProfile(
+                domain: "slatestarcodex.com",
+                displayName: "Scott Alexander",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/slatestarcodex",
+                feedURL: "https://slatestarcodex.com/feed/"
+            ),
+            AuthorEntityProfile(
+                domain: "rootsofprogress.org",
+                displayName: "Jason Crawford",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/jasoncrawford",
+                feedURL: "https://rootsofprogress.org/feed.xml"
+            ),
+            AuthorEntityProfile(
+                domain: "afterbabel.com",
+                displayName: "After Babel",
+                isPersonalSite: false,
+                avatarURL: nil,
+                feedURL: "https://www.afterbabel.com/feed"
+            ),
+            AuthorEntityProfile(
+                domain: "lesswrong.com",
+                displayName: "LessWrong",
+                isPersonalSite: false,
+                avatarURL: nil,
+                feedURL: "https://www.lesswrong.com/feed.xml"
+            ),
+            AuthorEntityProfile(
+                domain: "wired.com",
+                displayName: "WIRED",
+                isPersonalSite: false,
+                avatarURL: nil,
+                feedURL: "https://www.wired.com/feed/rss"
             ),
             AuthorEntityProfile(
                 domain: "waitbutwhy.com",
