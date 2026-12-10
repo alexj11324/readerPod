@@ -1102,20 +1102,31 @@ export async function computeDeterministicAuthorId(
     input.authorName
   );
 
-  const identitySeedUrls = Array.from(
-    new Set(
+  const personSeedKey = tokenMultisetKey(registryNameTokens(input.authorName || ""));
+  const identitySeeds = Array.from(
+    new Map(
       canonicalSameAs
         .map((url) => identityUrlMatchKey(url))
         .filter((url): url is string => Boolean(url))
-    )
-  ).sort();
+        .map((url) => {
+          const priority = identitySeedPriority(url);
+          return [
+            priority === 3 && personSeedKey ? `${url}::writer:${personSeedKey}` : url,
+            { url, priority },
+          ] as const;
+        })
+    ).values()
+  );
 
   let seed: string;
-  if (identitySeedUrls.length > 0) {
-    const stableSeedUrl = identitySeedUrls
-      .map((url) => ({ url, priority: identitySeedPriority(url) }))
-      .sort((a, b) => a.priority - b.priority || a.url.localeCompare(b.url))[0].url;
-    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${stableSeedUrl}`;
+  if (identitySeeds.length > 0) {
+    const stableSeed = identitySeeds
+      .map((entry) => ({
+        ...entry,
+        seedKey: entry.priority === 3 && personSeedKey ? `${entry.url}::writer:${personSeedKey}` : entry.url,
+      }))
+      .sort((a, b) => a.priority - b.priority || a.seedKey.localeCompare(b.seedKey))[0];
+    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${stableSeed.seedKey}`;
   } else if (slugName) {
     seed = `${UUID_V5_NAMESPACE_PREFIX}writer:${cleanDomain}::${slugName}`;
   } else if (cleanHandle) {
@@ -1286,10 +1297,14 @@ function strongIdentityConflict(
   return disjointNonEmptySets(a.wikidata, b.wikidata);
 }
 
-function isStrongPersonalIdentityUrl(url: string, publisherDomains: ReadonlySet<string> = new Set()): boolean {
+function isStrongPersonalIdentityUrl(
+  url: string,
+  publisherDomains: ReadonlySet<string> = new Set(),
+  _authorName?: string | null
+): boolean {
   try {
     const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
     const path = parsed.pathname.replace(/\/+$/, "");
     const segments = path.split("/").filter(Boolean);
     if (xHandleFromCanonicalIdentityUrl(url) || wikidataIdFromCanonicalIdentityUrl(url)) return true;

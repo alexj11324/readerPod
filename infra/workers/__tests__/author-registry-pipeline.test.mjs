@@ -3662,6 +3662,34 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     });
     assert.equal(withPublisherProfile, withoutPublisherProfile, "publisher-profile discovery must not replace a stronger stable identity seed");
 
+    const sharedHomepageWriterA = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Ana Smith",
+      isPersonalSite: false,
+      sameAs: ["https://shared-homepage.example/", "https://publisher.example/authors/ana-smith"],
+    });
+    const sharedHomepageWriterB = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Ben Jones",
+      isPersonalSite: false,
+      sameAs: ["https://shared-homepage.example/", "https://publisher.example/authors/ben-jones"],
+    });
+    assert.notEqual(sharedHomepageWriterA, sharedHomepageWriterB, "a shared non-personal homepage must not merge distinct writer profiles");
+
+    const brandedHomepageA = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jose Alvarez",
+      isPersonalSite: false,
+      sameAs: ["https://branded-writer-home.example/"],
+    });
+    const brandedHomepageReordered = await computeDeterministicAuthorId({
+      domain: "other-outlet.example",
+      authorName: "Álvarez, José",
+      isPersonalSite: false,
+      sameAs: ["https://branded-writer-home.example/"],
+    });
+    assert.equal(brandedHomepageA, brandedHomepageReordered, "a shared verified personal homepage must be stable across reordered equivalent bylines");
+
     const wikiAliasOrderA = await computeDeterministicAuthorId({
       domain: "publisher.example",
       authorName: "Jane Smith",
@@ -3745,9 +3773,9 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
   });
 
   it("treats a verified personal homepage as strong identity evidence on both sides of resolution", async () => {
-    const homepage = "https://writer.example/";
+    const homepage = "https://janesmith.example/";
     const personalResolutionId = await computeDeterministicAuthorId({
-      domain: "writer.example",
+      domain: "janesmith.example",
       authorName: "Jane Smith",
       isPersonalSite: true,
       sameAs: [homepage],
@@ -3770,7 +3798,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       },
       {
         displayName: "Jane Smith",
-        domain: "writer.example",
+        domain: "janesmith.example",
         isPersonalSite: true,
         bio: null,
         sameAs: [homepage],
