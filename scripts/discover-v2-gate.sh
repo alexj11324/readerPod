@@ -13,10 +13,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-echo "==> [1/4] ADR Governance Check"
+echo "==> [1/5] ADR Governance Check"
 bash "${REPO_ROOT}/scripts/adr-governance-check.sh"
 
-echo "==> [2/4] Django Discover V2, Extraction & Provider Governance Suite"
+echo "==> [2/5] iOS Zero-Implicit-STT Static Boundary"
+if rg -n "transcribeAudioViaCloudSTT|Auto Cloud STT fallback" "${REPO_ROOT}/ios/Apps/ReaderPodApp" -g '*.swift' >/tmp/readerpod-implicit-stt-hits.txt; then
+  echo "FAIL: automatic/background Cloud STT helper or trigger reintroduced in iOS app:" >&2
+  cat /tmp/readerpod-implicit-stt-hits.txt >&2
+  exit 1
+fi
+if rg -n "CloudSTTClient\.transcribeStream|transcribeAudioViaCloudSTT" "${REPO_ROOT}/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift" >/tmp/readerpod-store-stt-hits.txt; then
+  echo "FAIL: ReaderPodAppStore automatic library sync/self-healing must never invoke STT:" >&2
+  cat /tmp/readerpod-store-stt-hits.txt >&2
+  exit 1
+fi
+
+echo "==> [3/5] Django Discover V2, Extraction & Provider Governance Suite"
 (
   cd "${REPO_ROOT}/backend"
   uv run python manage.py makemigrations --check --dry-run
@@ -31,7 +43,7 @@ echo "==> [2/4] Django Discover V2, Extraction & Provider Governance Suite"
   uv run ruff check apps/discovery apps/extraction apps/core apps/translation
 )
 
-echo "==> [3/4] Cloudflare Edge Worker Discover V2, Prewarm Tombstone & FxTwitter Tests"
+echo "==> [4/5] Cloudflare Edge Worker Discover V2, Prewarm Tombstone & FxTwitter Tests"
 (
   cd "${REPO_ROOT}/infra"
   node --import ./workers/__tests__/ts-loader.mjs --test \
@@ -40,7 +52,7 @@ echo "==> [3/4] Cloudflare Edge Worker Discover V2, Prewarm Tombstone & FxTwitte
     workers/__tests__/golden-extraction-corpus.test.mjs
 )
 
-echo "==> [4/4] L1 Golden HTML Extraction Regression Gate"
+echo "==> [5/5] L1 Golden HTML Extraction Regression Gate"
 bash "${REPO_ROOT}/scripts/extraction-regression-gate.sh"
 
 echo ""
