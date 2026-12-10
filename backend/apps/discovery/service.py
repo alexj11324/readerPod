@@ -12,12 +12,11 @@ from uuid import UUID
 
 import feedparser
 import httpx
-from django.db import connection, transaction
+from django.db import transaction
 from django.db.models import Q, QuerySet
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
-from apps.discovery.embeddings import EMBEDDING_DIMENSIONS, format_pgvector_literal
 from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.jev.scoring import compute_discover_rank_score
 from apps.discovery.models import (
@@ -39,10 +38,7 @@ from apps.discovery.registry import (
     normalize_domain,
     resolve_author_avatar_url,
 )
-from apps.discovery.reranker import (
-    GoogleRankingAPIClient,
-    apply_publisher_diversity_cap,
-)
+from apps.discovery.reranker import apply_publisher_diversity_cap
 from apps.discovery.supply import is_non_essay_discover_candidate
 from apps.extraction.security import (
     UnsafeURLError,
@@ -156,7 +152,6 @@ def _upsert_public_catalog_item(
     cover_image_url: str | None = None,
     quality_score: float | None = None,
     is_timeless_classic: bool = False,
-    embedding: list[float] | None = None,
     content_kind: str = CatalogItem.ContentKind.ARTICLE,
     audio_enclosure_url: str = "",
 ) -> CatalogItem:
@@ -229,7 +224,6 @@ def _upsert_public_catalog_item(
                 "content_hash": url_hash,
                 "audio_enclosure_url": audio_enclosure_url,
                 "is_timeless_classic": is_timeless_classic,
-                "embedding": embedding,
             },
         )
         if not created:
@@ -243,9 +237,6 @@ def _upsert_public_catalog_item(
             if is_timeless_classic and not item.is_timeless_classic:
                 item.is_timeless_classic = True
                 updated_fields.append("is_timeless_classic")
-            if embedding is not None and item.embedding is None:
-                item.embedding = embedding
-                updated_fields.append("embedding")
             if updated_fields:
                 item.save(update_fields=updated_fields)
         return item
@@ -258,8 +249,8 @@ def ingest_rss_source(
     http_get: Callable[[str], str] = _default_http_get,
     max_entries: int = 20,
 ) -> list[CatalogItem]:
-    """Zero-user cold-start ingestion from a compliant, license-verified public RSS/Atom feed."""
-    if not source.is_collection_permitted:
+    """Zero-user cold-start ingestion from a compliant, public RSS/Atom feed."""
+    if not source.is_active or source.is_withdrawn:
         return []
     assert_safe_public_url(source.feed_url)
 
@@ -332,7 +323,6 @@ def ingest_hn_stories(
                 topics=story.get("topics") or source.default_topics,
                 detected_language=story.get("language") or source.language_hint or "en",
                 published_at=pub_dt,
-                embedding=story.get("embedding"),
             )
         except (UnsafeURLError, ValueError):
             continue
@@ -380,7 +370,6 @@ def ingest_editorial_seed(
             word_count=int(entry.get("word_count", 1350)),
             quality_score=float(entry.get("quality_score", 0.9)),
             is_timeless_classic=is_classic,
-            embedding=entry.get("embedding"),
         )
         pick, _ = EditorialPick.objects.update_or_create(
             catalog_item=item,
@@ -456,10 +445,6 @@ def _invalidate_user_snapshots(user: UserProfile | None) -> None:
         updated_at=timezone.now(),
     )
 
-
-def _update_user_interest_embedding(user: UserProfile, pref: UserPreference) -> None:
-    """Deprecated in Discover V2 (2026-12-09 Issue #11): interest embeddings are no longer computed."""
-    return None
 
 
 def record_engagement_event(
@@ -606,9 +591,8 @@ def reset_personalization(user: UserProfile, scope: str) -> UserPreference:
     now = timezone.now()
     with transaction.atomic():
         if scope in {"history", "all"}:
-            pref.interest_embedding = None
             pref.last_reset_at = now
-            pref.save(update_fields=["interest_embedding", "last_reset_at", "updated_at"])
+            pref.save(update_fields=["last_reset_at", "updated_at"])
         if scope in {"dismissals", "all"}:
             UserDiscoveryFeedback.objects.filter(user=user).delete()
         _invalidate_user_snapshots(user)
@@ -947,58 +931,6 @@ def _sql_bounded_candidate_recall(
     return [item for item in bounded_rows if not suppression.is_suppressed(item)]
 
 
-def _stage1_vector_recall(
-    *,
-    query_embedding: list[float] | None,
-    base_qs: QuerySet[CatalogItem],
-    exclude_ids: set[UUID],
-    suppression: _SuppressionFilter,
-    limit: int = STAGE1_RECALL_LIMIT,
-) -> dict[UUID, tuple[CatalogItem, float]]:
-    """Deprecated legacy rollback helper (Discover V2 uses `_sql_bounded_candidate_recall` + Jev)."""
-    if not query_embedding:
-        return {}
-    if connection.vendor == "postgresql" and len(query_embedding) == EMBEDDING_DIMENSIONS:
-        try:
-            vec_literal = format_pgvector_literal(query_embedding)
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    SELECT id, (1.0 - (embedding_vec <=> %s::vector)) AS cosine_sim
-                    FROM discovery_catalog_item
-                    WHERE embedding_vec IS NOT NULL
-                      AND is_dead_link = FALSE
-                      AND is_suppressed = FALSE
-                    ORDER BY embedding_vec <=> %s::vector ASC
-                    LIMIT %s
-                    """,
-                    [vec_literal, vec_literal, int(limit)],
-                )
-                rows = cursor.fetchall()
-            if rows:
-                sim_by_id: dict[UUID, float] = {}
-                ordered_ids: list[UUID] = []
-                for raw_id, raw_sim in rows:
-                    item_uuid = raw_id if isinstance(raw_id, UUID) else UUID(str(raw_id))
-                    if item_uuid in exclude_ids:
-                        continue
-                    sim_by_id[item_uuid] = float(raw_sim or 0.0)
-                    ordered_ids.append(item_uuid)
-
-                items_by_id = {
-                    item.id: item
-                    for item in base_qs.filter(id__in=ordered_ids)
-                    if not suppression.is_suppressed(item)
-                }
-                return {
-                    item_id: (items_by_id[item_id], sim_by_id[item_id])
-                    for item_id in ordered_ids
-                    if item_id in items_by_id
-                }
-        except Exception as exc:
-            logger.warning("pgvector legacy recall failed: %s", exc)
-    return {}
-
 
 def _assemble_section_candidates(
     section_key: str,
@@ -1009,10 +941,8 @@ def _assemble_section_candidates(
     suppression: _SuppressionFilter,
     now: datetime,
     jev_client: JevDecisionClient | None = None,
-    reranker: GoogleRankingAPIClient | None = None,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
     """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
-    _ = reranker  # Deprecated legacy parameter ignored in Discover V2 (zero Google Ranking API calls)
     base_qs = _active_discover_base_qs()
 
     if section_key == "top_picks":
@@ -1366,11 +1296,9 @@ def build_discover_feed(
     limit_per_section: int = 10,
     now: datetime | None = None,
     jev_client: JevDecisionClient | None = None,
-    reranker: GoogleRankingAPIClient | None = None,
     include_cached_translations: bool = False,
 ) -> dict[str, Any]:
     """Assemble the Discover V2 feed using SQL-bounded recall + TypeSafe Jev (ZERO embeddings / Google Ranking / auto-translation)."""
-    _ = reranker  # Deprecated legacy parameter (zero Google Ranking API calls in Discover V2)
     ts = now or timezone.now()
     pref = get_or_create_preferences(user) if user is not None else None
     recent_signals = _get_user_recent_signals(user, pref) if (user and pref) else []
@@ -1504,11 +1432,9 @@ def get_discover_section_page(
     limit: int = 20,
     now: datetime | None = None,
     jev_client: JevDecisionClient | None = None,
-    reranker: GoogleRankingAPIClient | None = None,
     include_cached_translations: bool = False,
 ) -> dict[str, Any]:
     """Return a paginated 'See All' list for a single Discover section with diversity cap."""
-    _ = reranker
     if section_key not in SECTION_META:
         raise KeyError(f"Unknown section_key: {section_key}")
     offset = _decode_cursor(cursor)
@@ -1575,12 +1501,10 @@ def get_related_catalog_items(
     limit: int = 5,
     preferred_lang: str | None = None,
     jev_client: JevDecisionClient | None = None,
-    reranker: GoogleRankingAPIClient | None = None,
     now: datetime | None = None,
     include_cached_translations: bool = False,
 ) -> list[dict[str, Any]]:
     """Discover V2 SQL-bounded + Jev related-articles retrieval (ZERO Google Ranking / pgvector calls)."""
-    _ = reranker
     ts = now or timezone.now()
     base_qs = _active_discover_base_qs()
     anchor = anchor_item

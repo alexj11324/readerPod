@@ -33,12 +33,6 @@ class DiscoverySource(models.Model):
         TECH_COMMUNITY = "tech_community", "Tech Community"
         PODCAST_EPISODES = "podcast_episodes", "Podcast Episodes"
 
-    class LicenseStatus(models.TextChoices):
-        VERIFIED_COMMERCIAL = "verified_commercial", "Verified Commercial License"
-        VERIFIED_PUBLIC_FEED = "verified_public_feed", "Verified Public Feed / Free API"
-        UNVERIFIED = "unverified", "Unverified (Disabled)"
-        RESTRICTED = "restricted", "Restricted / Prohibited by Terms (Disabled)"
-
     class DisplayScope(models.TextChoices):
         METADATA_ONLY = "metadata_only", "Metadata & Link Only"
         METADATA_AND_EXCERPT = "metadata_and_excerpt", "Metadata & Publisher Excerpt"
@@ -60,13 +54,6 @@ class DiscoverySource(models.Model):
     default_topics = models.JSONField(default=list)
     language_hint = models.CharField(max_length=16, default="en")
     is_active = models.BooleanField(default=True, db_index=True)
-    license_status = models.CharField(
-        max_length=32,
-        choices=LicenseStatus.choices,
-        default=LicenseStatus.VERIFIED_PUBLIC_FEED,
-        db_index=True,
-    )
-    license_evidence_url = models.URLField(max_length=1000, blank=True, default="")
     display_scope = models.CharField(
         max_length=32,
         choices=DisplayScope.choices,
@@ -83,19 +70,6 @@ class DiscoverySource(models.Model):
     last_polled_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
-
-    @property
-    def is_collection_permitted(self) -> bool:
-        """Fail-closed source gate: unknown/restricted/withdrawn sources NEVER collect."""
-        return (
-            self.is_active
-            and not self.is_withdrawn
-            and self.license_status
-            in {
-                self.LicenseStatus.VERIFIED_COMMERCIAL,
-                self.LicenseStatus.VERIFIED_PUBLIC_FEED,
-            }
-        )
 
     class Meta:
         app_label = "discovery"
@@ -167,7 +141,9 @@ class CatalogItem(models.Model):
         default=RightsState.METADATA_ONLY,
         db_index=True,
     )
-    license_basis = models.CharField(max_length=128, blank=True, default="")
+    # Expand-contract transition: the physical column is renamed in the post-deploy
+    # contract migration; the logical ORM field is already neutral in this release.
+    rights_basis = models.CharField(max_length=128, blank=True, default="", db_column="license_basis")
     content_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
     content_version = models.PositiveIntegerField(default=1)
     external_guid = models.CharField(max_length=255, blank=True, default="", db_index=True)
@@ -188,10 +164,6 @@ class CatalogItem(models.Model):
     is_dead_link = models.BooleanField(default=False, db_index=True)
     is_suppressed = models.BooleanField(default=False, db_index=True)
     last_checked_at = models.DateTimeField(null=True, blank=True)
-    # Legacy nullable columns kept for safe backward compatibility / rollback only (unused in Discover V2).
-    embedding = models.JSONField(null=True, blank=True)
-    embedding_model = models.CharField(max_length=128, blank=True, default="")
-    embedding_updated_at = models.DateTimeField(null=True, blank=True, db_index=True)
     ranking_features = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -377,7 +349,6 @@ class UserPreference(models.Model):
     )
     personalization_enabled = models.BooleanField(default=True)
     preferred_topics = models.JSONField(default=list)
-    interest_embedding = models.JSONField(null=True, blank=True)
     last_reset_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -872,7 +843,8 @@ class DiscoverDailyRunLedger(models.Model):
     status = models.CharField(max_length=24, default="completed")
     sources_eligible = models.PositiveIntegerField(default=0)
     sources_synced = models.PositiveIntegerField(default=0)
-    sources_skipped_license = models.PositiveIntegerField(default=0)
+    # Expand-contract transition: physical column rename happens after this release is live.
+    sources_skipped_inactive = models.PositiveIntegerField(default=0, db_column="sources_skipped_license")
     sources_not_modified = models.PositiveIntegerField(default=0)
     sources_failed = models.PositiveIntegerField(default=0)
     raw_candidates = models.PositiveIntegerField(default=0)

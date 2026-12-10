@@ -15,7 +15,6 @@ import {
   extractImageUrl,
   hasQualifiedDiscoverCover,
   isDailyDiscoverRunDue,
-  isDiscoverSourcePermitted,
   isLowResOrRejectedCoverUrl,
   isNonEssayDiscoverCandidate,
   isPlaceholderRssDescription,
@@ -474,7 +473,12 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const xwm = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "xworkmind-overseas");
     assert.ok(xwm, "XWorkMind should be registered in source catalog");
     assert.equal(xwm.isActive, true);
-    assert.equal(isDiscoverSourcePermitted(xwm), true);
+    assert.equal(Object.hasOwn(xwm, "licenseStatus"), false);
+    assert.equal(
+      CURATED_DISCOVER_SOURCES.some((source) => Object.hasOwn(source, "licenseStatus")),
+      false,
+      "Discover sources must not carry license metadata or license gates"
+    );
     assert.equal(DISCOVER_CADENCE_HOURS, 24);
 
     const sampleXwmHtml = `
