@@ -21,6 +21,7 @@ class CanonicalArticle(models.Model):
 
     class AccessState(models.TextChoices):
         PUBLIC_FULL = "public_full", "Public Full"
+        METADATA_ONLY = "metadata_only", "Metadata Only"
         AUTHORIZED_FULL = "authorized_full", "Authorized Full"
         PAYWALL_PREVIEW = "paywall_preview", "Paywall Preview"
         PARTIAL_EXTRACTION = "partial_extraction", "Partial Extraction"
