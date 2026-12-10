@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
   handleDiscoverCatalogPgSyncQueue,
 } from "../discover-catalog-sync.ts";
@@ -22,6 +23,17 @@ function makeMemoryR2Bucket() {
     async put(key, value) {
       store.set(key, typeof value === "string" ? value : String(value));
       return { key, etag: `etag-${key}` };
+    },
+    async delete(keys) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
+    },
+    async list(options = {}) {
+      const objects = Array.from(store.keys())
+        .filter((key) => key.startsWith(options.prefix || ""))
+        .sort()
+        .slice(0, options.limit || 1000)
+        .map((key) => ({ key }));
+      return { objects, truncated: false };
     },
   };
 }
@@ -89,6 +101,39 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(queue.messages.length, 1);
     assert.equal(queue.messages[0].body.kind, "discover_catalog_pg_sync");
     assert.equal(queue.messages[0].body.sync_key, "full:2026-12-10");
+  });
+
+
+  it("durably outboxes failed queue sends and drains them idempotently after transport recovery", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const failingQueue = {
+      async send() {
+        throw new Error("queue unavailable");
+      },
+    };
+    const sent = await enqueueDiscoverCatalogPgSync(
+      {
+        CONTENT_BUCKET: bucket,
+        IMPORT_QUEUE: failingQueue,
+        BACKEND_ORIGIN: "https://django.example.internal",
+      },
+      { sync_key: "metadata:batch-outbox", run_date: "2026-12-10", canonical_urls: [catalogItem.canonical_url] }
+    );
+    assert.equal(sent, false);
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("metadata:batch-outbox") + ".json";
+    assert.ok(bucket.store.has(outboxKey), "failed queue send must remain in the durable R2 outbox");
+
+    const queue = makeQueue();
+    const drained = await drainDiscoverCatalogPgSyncOutbox({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    });
+    assert.equal(drained, 1);
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.sync_key, "metadata:batch-outbox");
+    assert.deepEqual(queue.messages[0].body.canonical_urls, [catalogItem.canonical_url]);
+    assert.equal(bucket.store.has(outboxKey), false, "successful republication removes the outbox record");
   });
 
   it("posts bounded idempotent batches with source provenance and worker auth", async () => {

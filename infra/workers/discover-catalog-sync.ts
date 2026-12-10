@@ -22,6 +22,10 @@ export interface DiscoverCatalogPgSyncQueueMessage {
 }
 
 
+function catalogSyncOutboxKey(syncKey: string): string {
+  return `discover/pg_sync_outbox/${encodeURIComponent(syncKey)}.json`;
+}
+
 export interface DiscoverUserSignalQueueMessage {
   kind: "discover_user_signal";
   queued_at: string;
@@ -43,16 +47,54 @@ export async function enqueueDiscoverCatalogPgSync(
   message: Omit<DiscoverCatalogPgSyncQueueMessage, "kind" | "queued_at">
 ): Promise<boolean> {
   if (!env.IMPORT_QUEUE || !backendConfigured(env)) return false;
+  const payload = {
+    kind: "discover_catalog_pg_sync",
+    queued_at: new Date().toISOString(),
+    ...message,
+  } satisfies DiscoverCatalogPgSyncQueueMessage;
+  const outboxKey = catalogSyncOutboxKey(payload.sync_key);
+  // R2 is the durable outbox for the authoritative PostgreSQL projection. Queue sends are fast but
+  // not transactional; if a send fails or the worker crashes before the optional cleanup below, the
+  // next drain can safely republish the idempotent message.
+  await env.CONTENT_BUCKET?.put(outboxKey, JSON.stringify(payload)).catch(() => undefined);
   try {
-    await env.IMPORT_QUEUE.send({
-      kind: "discover_catalog_pg_sync",
-      queued_at: new Date().toISOString(),
-      ...message,
-    } satisfies DiscoverCatalogPgSyncQueueMessage);
+    await env.IMPORT_QUEUE.send(payload);
+    await env.CONTENT_BUCKET?.delete(outboxKey).catch(() => undefined);
     return true;
   } catch {
     return false;
   }
+}
+
+export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyncEnv): Promise<number> {
+  if (!env.CONTENT_BUCKET || !env.IMPORT_QUEUE || !backendConfigured(env)) return 0;
+  let drained = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await env.CONTENT_BUCKET.list({
+      prefix: "discover/pg_sync_outbox/",
+      limit: 100,
+      cursor,
+    });
+    for (const object of page.objects) {
+      try {
+        const stored = await env.CONTENT_BUCKET.get(object.key);
+        if (!stored) continue;
+        const payload = (await stored.json()) as DiscoverCatalogPgSyncQueueMessage;
+        if (payload.kind !== "discover_catalog_pg_sync" || !payload.sync_key || !payload.run_date) {
+          await env.CONTENT_BUCKET.delete(object.key).catch(() => undefined);
+          continue;
+        }
+        await env.IMPORT_QUEUE.send(payload);
+        await env.CONTENT_BUCKET.delete(object.key).catch(() => undefined);
+        drained += 1;
+      } catch {
+        // Leave the object in place for the next drain; poison/transport failures must not be acked away.
+      }
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return drained;
 }
 
 
@@ -303,6 +345,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
         ? catalogItems.filter((item) => wanted.has(item.canonical_url))
         : catalogItems;
       await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key);
+      await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key)).catch(() => undefined);
       message.ack();
     } catch {
       message.retry({ delaySeconds: 60 });

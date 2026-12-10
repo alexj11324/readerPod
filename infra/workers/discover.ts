@@ -38,7 +38,7 @@ import {
   prepareDiscoverMetadataTasks,
   type DiscoverMetadataEnrichmentState,
 } from "./discover-metadata";
-import { enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
+import { drainDiscoverCatalogPgSyncOutbox, enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
 import {
   DISCOVER_CONTRACT,
   assertDiscoverCandidateBudget,
@@ -4313,6 +4313,7 @@ export async function refreshDiscoverCatalog(
         // Queue replication instead of inline POSTs so interactive/cron latency stays bounded and
         // at-least-once queue retries can recover transient Django/container failures. Upserts are
         // idempotently keyed by canonical URL hash, making duplicate delivery safe.
+        await drainDiscoverCatalogPgSyncOutbox(env).catch(() => 0);
         await enqueueDiscoverCatalogPgSync(env, {
           sync_key: `full:${runDateUtc}`,
           run_date: runDateUtc,
