@@ -3987,6 +3987,16 @@ export async function refreshDiscoverCatalog(
               jev_assessed_at: priorAssessed.jev_assessed_at ?? null,
               jev_composite_score: priorAssessed.jev_composite_score,
               jev_triage_action: priorAssessed.jev_triage_action,
+              jev_evidence_level: priorAssessed.jev_evidence_level ?? null,
+              jev_evidence_hash: priorAssessed.jev_evidence_hash ?? null,
+              jev_answers: priorAssessed.jev_answers ?? null,
+              jev_primary_topic: priorAssessed.jev_primary_topic ?? null,
+              jev_secondary_topics: priorAssessed.jev_secondary_topics ?? null,
+              jev_input_tokens: priorAssessed.jev_input_tokens ?? null,
+              jev_output_tokens: priorAssessed.jev_output_tokens ?? null,
+              jev_estimated_cost_usd: priorAssessed.jev_estimated_cost_usd ?? null,
+              jev_request_correlation_id: priorAssessed.jev_request_correlation_id ?? null,
+              jev_model_id: priorAssessed.jev_model_id ?? null,
             }
           : {
               ...item,

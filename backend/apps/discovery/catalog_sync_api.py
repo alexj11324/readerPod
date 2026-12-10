@@ -241,6 +241,23 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
         ledger.save()
 
 
+
+EDGE_ARTICLE_INTEL_REQUIRED_ANSWER_KEYS = (
+    "content_format",
+    "is_standalone_reading",
+    "is_promotional_dominant",
+    "is_seo_filler_or_repetitive",
+    "has_substantive_information",
+    "fits_canonical_topic",
+    "primary_topic",
+    "timeliness_type",
+    "substantive_depth_score",
+)
+
+
+def _complete_edge_article_intel_answers(answers: dict[str, Any]) -> bool:
+    return all(answers.get(key) is not None for key in EDGE_ARTICLE_INTEL_REQUIRED_ANSWER_KEYS)
+
 def _build_edge_article_decision(
     catalog_item: CatalogItem,
     item_payload: DiscoverCatalogSyncItemSchema,
@@ -251,7 +268,7 @@ def _build_edge_article_decision(
     if (
         not item_payload.jev_assessed
         or not question_set_version
-        or not answers
+        or not _complete_edge_article_intel_answers(answers)
         or item_payload.jev_triage_action not in CatalogItem.TriageAction.values
     ):
         return None
@@ -632,9 +649,58 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
 
     if decision_rows:
         try:
-            # A decision row is immutable for one article/content/evidence/question-set version.
-            # Create-if-absent keeps retries O(1) in bulk and never overwrites manual review rows.
-            ArticleDecision.objects.bulk_create(decision_rows, ignore_conflicts=True)
+            # A complete decision row is immutable for one article/content/evidence/question-set version.
+            # Incomplete rows are repairable audit artifacts: replace them with a complete re-evaluation
+            # of the same evidence, but never overwrite manual review rows.
+            incoming_by_key = {row.idempotency_key: row for row in decision_rows}
+            existing_by_key = {
+                row.idempotency_key: row
+                for row in ArticleDecision.objects.filter(idempotency_key__in=incoming_by_key.keys())
+            }
+            new_rows: list[ArticleDecision] = []
+            repaired_rows: list[ArticleDecision] = []
+            for incoming in decision_rows:
+                existing = existing_by_key.get(incoming.idempotency_key)
+                if existing is None:
+                    new_rows.append(incoming)
+                    continue
+                if (
+                    not existing.manually_overridden
+                    and not _complete_edge_article_intel_answers(existing.answers_json or {})
+                    and _complete_edge_article_intel_answers(incoming.answers_json or {})
+                ):
+                    incoming.pk = existing.pk
+                    incoming.created_at = existing.created_at
+                    repaired_rows.append(incoming)
+            with transaction.atomic():
+                ArticleDecision.objects.bulk_create(new_rows, ignore_conflicts=True)
+                if repaired_rows:
+                    ArticleDecision.objects.bulk_update(
+                        repaired_rows,
+                        [
+                            "catalog_item",
+                            "content_hash",
+                            "content_version",
+                            "visibility_scope",
+                            "evidence_level",
+                            "evidence_hash",
+                            "model_id",
+                            "question_set_version",
+                            "answers_json",
+                            "composite_score",
+                            "triage_action",
+                            "primary_topic",
+                            "secondary_topics",
+                            "content_type",
+                            "audience_depth",
+                            "timeliness_type",
+                            "input_tokens",
+                            "output_tokens",
+                            "estimated_cost_usd",
+                            "status",
+                            "request_correlation_id",
+                        ],
+                    )
         except Exception:
             logger.exception("discover_catalog_sync_decision_bulk_write_failed count=%s", len(decision_rows))
             skipped += len(decision_rows)
