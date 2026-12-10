@@ -6,31 +6,13 @@ import Foundation
 public enum FolioMarkdownNormalizer {
     private static let zeroWidthSpace = "\u{200B}"
 
-    /// Strips any leaked internal locator IDs (e.g. `[[blk_v1_00025_b494f877]]`,
-    /// `[blk_v1_00025_b494f877]`, `(blk_v1_...)`, or bare `blk_v1_...` / `seg_v1_...`)
-    /// so internal grounding tokens never appear in user-visible Markdown.
-    public static func stripLeakedLocatorIDs(_ text: String) -> String {
-        guard text.contains("[[") || text.contains("blk_v") || text.contains("seg_v") || text.contains("BLK_V") || text.contains("SEG_V") else {
-            return text
-        }
-        var cleaned = text
-        let doubleBracket = /[ \t]*\[\[[A-Za-z0-9_:,;\s-]+\]\]/
-        cleaned = cleaned.replacing(doubleBracket, with: "")
-        let wrappedLocator = /[ \t]*(?:\[|\(|`)\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+(?:\s*[,;、]\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+)*\s*(?:\]|\)|`)/.ignoresCase()
-        cleaned = cleaned.replacing(wrappedLocator, with: "")
-        let bareLocator = /[ \t]*\b(?:blk|seg)_v\d+_[A-Za-z0-9_]+\b/.ignoresCase()
-        cleaned = cleaned.replacing(bareLocator, with: "")
-        return cleaned
-    }
-
     /// Inserts invisible zero-width spaces (`\u{200B}`) inside emphasis delimiters
     /// when inner content begins or ends with punctuation (quotes, brackets, CJK punctuation)
     /// that would otherwise fail CommonMark left/right-flanking rules next to CJK characters.
     public static func normalizeCJKMarkdownEmphasis(_ text: String) -> String {
-        let scrubbed = stripLeakedLocatorIDs(text)
-        guard scrubbed.contains("*") else { return scrubbed }
+        guard text.contains("*") else { return text }
 
-        let lines = scrubbed.components(separatedBy: "\n")
+        let lines = text.components(separatedBy: "\n")
         var inFencedCodeBlock = false
         var output: [String] = []
         output.reserveCapacity(lines.count)

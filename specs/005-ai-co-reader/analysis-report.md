@@ -24,6 +24,7 @@ No CRITICAL constitution violations, conflicting requirements, or zero-coverage 
 | FR-013 Structured Folio Q&A UI Stream | Yes | T029 | Implemented for Q&A with structured output, explicit UI Message Stream negotiation, same-output legacy adapter, and pure Swift decoder. |
 | SC-006 Structured Summary Cleanliness & Compatibility | Yes | T025–T028 | Worker regression coverage and live production verification are complete. |
 | FR-014 Structured Translation & Entity Resolution | Yes | T030, T031 | Implemented with `Output.array` / `elementStream`, structured entity resolution, regression coverage, deletion of private separator/hedge parsing paths; live post-deploy verification remains open in T031. |
+| FR-015 Client Legacy Regex Cleanup | Yes | T032 | Implemented by deleting `stripLeakedLocatorIDs`; locator-like prose preservation and CJK emphasis normalization are covered by focused Swift tests. |
 | SC-007 Structured Q&A Protocol Integrity | Yes | T029 | Worker/Swift regression coverage is complete; live post-deploy verification remains required before final production acceptance. |
 | SC-008 Structured Translation & Entity Integrity | Yes | T030, T031 | Worker regression coverage validates locator fidelity, cache behavior, malformed-output rejection, Markdown/CJK protection, bounded structured fallback, and Gate D fail-closed behavior; live verification remains open in T031. |
 
