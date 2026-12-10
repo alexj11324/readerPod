@@ -4149,6 +4149,25 @@ async function discoverPersonalWebsiteForWriter(
 // Payload Formatting & Layer 3 Persistence Helper
 // ============================================================================
 
+function registryRecordXHandle(record: AuthorRegistryRecord): string | null {
+  return [record.profile_url, ...(record.same_as || [])]
+    .map((url) => (url ? extractXHandleFromAnyUrl(url) : null))
+    .find((handle): handle is string => Boolean(handle)) || null;
+}
+
+function registryContinuationChannelAvailable(record: AuthorRegistryRecord, env?: AuthorResolveEnv): boolean {
+  return Boolean(registryRecordXHandle(record)) || isFirecrawlConfigured(env);
+}
+
+function canRunRegistryContinuationDiscovery(record: AuthorRegistryRecord, catalogCount: number): boolean {
+  const lastCount = record.bibliography_continuation_article_count;
+  if (typeof lastCount !== "number" || !Number.isFinite(lastCount)) return true;
+  if (catalogCount > lastCount) return true;
+  const lastAttemptMs = Date.parse(record.bibliography_continuation_attempted_at || "");
+  if (!Number.isFinite(lastAttemptMs)) return true;
+  return Date.now() - lastAttemptMs >= CONTINUATION_NEGATIVE_CACHE_TTL_MS;
+}
+
 function formatRegistryRecordAsPayload(
   record: AuthorRegistryRecord,
   options: {
@@ -4180,7 +4199,17 @@ function formatRegistryRecordAsPayload(
     existingNext: healedRecord.next_archive_urls,
   });
   const totalCount = healedRecord.article_count;
-  const hasMore = allArticles.length > firstPageArticles.length || nextArchiveUrls.length > 0;
+  const exactCacheFrontier = allArticles.length === firstPageArticles.length && firstPageArticles.length > 0;
+  const shouldProbePastExactCacheFrontier =
+    exactCacheFrontier &&
+    registryContinuationChannelAvailable(record, options.env) &&
+    record.bibliography_exhausted !== true &&
+    allArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
+    canRunRegistryContinuationDiscovery(record, allArticles.length);
+  const hasMore =
+    allArticles.length > firstPageArticles.length ||
+    nextArchiveUrls.length > 0 ||
+    shouldProbePastExactCacheFrontier;
   const nextCursor = hasMore ? String(firstPageArticles.length) : null;
   const { contentKinds, sourceDomains } = computeAuthorArticleFacets(allArticles);
 
@@ -7900,18 +7929,10 @@ export async function handleAuthorArticlesPage(
     kind !== "podcast" &&
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES;
   const continuationKindAllowed = kind !== "podcast" && kind !== "video";
-  const recordXHandle = [record.profile_url, ...(record.same_as || [])]
-    .map((url) => (url ? extractXHandleFromAnyUrl(url) : null))
-    .find((handle): handle is string => Boolean(handle)) || null;
-  const continuationChannelAvailable = Boolean(recordXHandle) || isFirecrawlConfigured(env);
-  const canRunContinuationDiscovery = (catalogCount: number): boolean => {
-    const lastCount = record.bibliography_continuation_article_count;
-    if (typeof lastCount !== "number" || !Number.isFinite(lastCount)) return true;
-    if (catalogCount > lastCount) return true;
-    const lastAttemptMs = Date.parse(record.bibliography_continuation_attempted_at || "");
-    if (!Number.isFinite(lastAttemptMs)) return true;
-    return Date.now() - lastAttemptMs >= CONTINUATION_NEGATIVE_CACHE_TTL_MS;
-  };
+  const recordXHandle = registryRecordXHandle(record);
+  const continuationChannelAvailable = registryContinuationChannelAvailable(record, env);
+  const canRunContinuationDiscovery = (catalogCount: number): boolean =>
+    canRunRegistryContinuationDiscovery(record, catalogCount);
   let shouldRunContinuationDiscovery =
     cachedFiltered.length < offset + limit &&
     initialLedgers.nextArchiveUrls.length === 0 &&
@@ -7938,7 +7959,8 @@ export async function handleAuthorArticlesPage(
       continuationChannelAvailable &&
       record.bibliography_exhausted !== true &&
       existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
-      !continuationCursorExhausted;
+      !continuationCursorExhausted &&
+      canRunContinuationDiscovery(existingArticles.length);
     const hasMore = hasMoreInCache || hasUnseenArchives || shouldProbePastExactCacheFrontier;
     const nextCursor = hasMore ? String(offset + slice.length) : null;
     const { contentKinds, sourceDomains } = computeAuthorArticleFacets(existingArticles);

@@ -40,7 +40,7 @@ import {
   normalizeRegistryArticle,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import { countEditorialBibliographyWorks, createArticleAppender, handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
+import { countEditorialBibliographyWorks, createArticleAppender, handleAuthorArticlesPage, handleAuthorById, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
 import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
 import { handleWebExtract } from "../extract.ts";
 import worker from "../index.ts";
@@ -2838,6 +2838,93 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(firstResp.status, 200);
     } finally {
       releaseFirstSearch?.();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("exposes the exact 20-item frontier so a cursor can trigger free X continuation", async () => {
+    const bucket = createMemoryR2();
+    const sameAs = ["https://x.com/adalovelace"];
+    const authorId = await computeDeterministicAuthorId({
+      domain: "writer-cache.example",
+      authorName: "Ada Lovelace",
+      isPersonalSite: false,
+      sameAs,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        author_id: authorId,
+        domain: "writer-cache.example",
+        display_name: "Ada Lovelace",
+        normalized_name: "ada lovelace",
+        is_personal_site: false,
+        avatar_source_url: "https://writer-cache.example/ada.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://writer-cache.example/authors/ada-lovelace",
+        bio: "Mathematician.",
+        same_as: sameAs,
+        articles: Array.from({ length: 20 }, (_, i) => ({
+          title: `Ada bibliography work ${i + 1}`,
+          url: `https://writer-cache.example/ada-work-${i + 1}`,
+          source_domain: "writer-cache.example",
+          content_kind: "article",
+        })),
+        article_count: 20,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://writer-cache.example/authors/ada-lovelace"],
+        next_archive_urls: [],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const initialResp = await handleAuthorById(
+      new Request(`https://api.readerpod.app/v1/authors/${authorId}`),
+      authorId,
+      createWaitUntilCtx(),
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(initialResp.status, 200);
+    const initial = await initialResp.json();
+    assert.equal(initial.articles.length, 20);
+    assert.equal(initial.bibliography_exhausted, false);
+    assert.equal(initial.has_more, true, "an exact 20-item cache frontier must expose the continuation cursor");
+    assert.equal(initial.next_cursor, "20");
+
+    const originalFetch = globalThis.fetch;
+    let xArticlesCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.fxtwitter.com/2/profile/adalovelace/articles") {
+          xArticlesCalls += 1;
+          return Response.json({ code: 200, results: [], cursor: { bottom: "" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const pageResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(pageResp.status, 200);
+      const page = await pageResp.json();
+      assert.equal(xArticlesCalls, 1, "cursor=20 must reach the X continuation probe");
+      assert.equal(page.articles.length, 0);
+      assert.equal(page.has_more, false);
+      assert.equal(page.next_cursor, null);
+    } finally {
       globalThis.fetch = originalFetch;
     }
   });
