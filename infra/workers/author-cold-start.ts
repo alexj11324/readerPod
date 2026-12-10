@@ -38,6 +38,8 @@ export interface ColdStartRunOptions {
   substackMaxPagesPerCategory?: number;
   substackMinIntervalMs?: number;
   includeSubstack?: boolean;
+  includeSubstackReads?: boolean;
+  substackReadsMaxEntries?: number;
   includeMedium?: boolean;
   includeTraditionalSitemaps?: boolean;
   traditionalMaxProfilesPerSource?: number;
@@ -49,6 +51,10 @@ export interface ColdStartRunOptions {
   hackerBlogPostsMinIntervalMs?: number;
   includeBlogroll?: boolean;
   blogrollMaxEntries?: number;
+  includeLongreads?: boolean;
+  longreadsMaxArticles?: number;
+  includeAlDaily?: boolean;
+  alDailyMaxArticles?: number;
   includeKagiSmallWeb?: boolean;
   kagiMaxEntries?: number;
   kagiMaxAuthors?: number;
@@ -161,7 +167,7 @@ interface CatalogCandidatesResponse {
 }
 
 export interface ColdStartEvidence {
-  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile" | "author_archive" | "xworkmind_article" | "curated_blog_ranking" | "curated_blog_directory";
+  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile" | "author_archive" | "xworkmind_article" | "curated_blog_ranking" | "curated_blog_directory" | "curated_article_recommendation";
   url: string;
   title?: string | null;
   source_name?: string | null;
@@ -1638,6 +1644,180 @@ function cleanIndependentBlogByline(rawName: string): string {
     .trim();
 }
 
+interface CuratedArticleSourceConfig {
+  key: "longreads" | "al_daily";
+  feedUrl: string;
+  sourceName: string;
+  discoveryChannel: string;
+  articleUrlFromEntry: (entry: { url: string; content_html: string | null }) => string | null;
+}
+
+async function fetchCuratedArticleAuthorCandidates(
+  config: CuratedArticleSourceConfig,
+  options: {
+    maxArticles?: number;
+    fetchImpl?: FetchLike;
+    requestCounts?: Record<string, number>;
+    nowIso?: string;
+  } = {}
+) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const maxArticles = Math.max(1, Math.min(config.key === "longreads" ? 25 : 20, options.maxArticles ?? (config.key === "longreads" ? 25 : 20)));
+  const nowIso = options.nowIso || new Date().toISOString();
+  const candidates: ColdStartCandidate[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  const errors: string[] = [];
+  const byAuthor = new Map<string, ColdStartCandidate>();
+
+  if (options.requestCounts) options.requestCounts[`${config.key}_feed`] = (options.requestCounts[`${config.key}_feed`] || 0) + 1;
+  try {
+    const feedResponse = await fetchImpl(config.feedUrl, {
+      headers: {
+        Accept: "application/rss+xml,application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.1",
+        "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (feedResponse.status !== 200) {
+      errors.push(`${config.key}_feed_http_${feedResponse.status}`);
+      return { candidates, rejected, errors };
+    }
+    const parsed = parseCanonicalFeed(await feedResponse.text(), config.feedUrl, { maxEntries: maxArticles });
+    if (!parsed) {
+      errors.push(`${config.key}_invalid_feed`);
+      return { candidates, rejected, errors };
+    }
+    const entries = parsed.entries.slice(0, maxArticles);
+    const verifiedGroups = await mapWithConcurrency(entries, 5, async (entry, entryIndex) => {
+      const outboundUrl = config.articleUrlFromEntry(entry);
+      if (!outboundUrl) {
+        return { rejections: [{
+          seed_key: `${config.key}:missing:${entry.url}`,
+          author_name: entry.title,
+          primary_domain: normalizeHost(config.feedUrl),
+          reason: `${config.key}_original_article_missing`,
+          discovery_channel: config.discoveryChannel,
+        }] satisfies ColdStartCandidateRejection[], candidates: [] as ColdStartCandidate[] };
+      }
+      const domain = normalizeHost(outboundUrl);
+      try {
+        if (options.requestCounts) options.requestCounts[`${config.key}_articles`] = (options.requestCounts[`${config.key}_articles`] || 0) + 1;
+        const articleResponse = await fetchImpl(outboundUrl, {
+          headers: {
+            Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+            "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+          },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (articleResponse.status !== 200) {
+          return { rejections: [{
+            seed_key: `${config.key}:${domain}:${entry.url}`,
+            author_name: entry.title,
+            primary_domain: domain,
+            reason: `${config.key}_article_http_${articleResponse.status}`,
+            discovery_channel: config.discoveryChannel,
+          }] satisfies ColdStartCandidateRejection[], candidates: [] as ColdStartCandidate[] };
+        }
+        const names = extractArticleBylineNames(await articleResponse.text(), outboundUrl)
+          .map((name) => name.trim())
+          .filter((name, index, all) => all.indexOf(name) === index)
+          .filter((name) => looksLikeNaturalPersonName(name) && !looksLikeOrganizationOrPublicationName(name, domain));
+        if (names.length === 0) {
+          return { rejections: [{
+            seed_key: `${config.key}:${domain}:${entry.url}`,
+            author_name: entry.title,
+            primary_domain: domain,
+            reason: `${config.key}_structured_author_missing`,
+            discovery_channel: config.discoveryChannel,
+          }] satisfies ColdStartCandidateRejection[], candidates: [] as ColdStartCandidate[] };
+        }
+        const rank = entryIndex + 1;
+        return { rejections: [] as ColdStartCandidateRejection[], candidates: names.map((authorName) => ({
+          seed_key: `${config.key}:${domain}:${normalizeNameKey(authorName)}`,
+          author_name: authorName,
+          primary_domain: domain,
+          primary_category: "independent_blog" as const,
+          discovery_channel: config.discoveryChannel,
+          article_url: outboundUrl,
+          original_rank: rank,
+          observed_at: nowIso,
+          evidence: [{
+            kind: "curated_article_recommendation" as const,
+            url: outboundUrl,
+            canonical_url: outboundUrl,
+            title: entry.title,
+            source_name: config.sourceName,
+            original_rank: rank,
+            observed_at: entry.published_at || nowIso,
+            source_feed_url: config.feedUrl,
+          }],
+          input_priority: 12_000 + rank,
+        } satisfies ColdStartCandidate)) };
+      } catch {
+        return { rejections: [{
+          seed_key: `${config.key}:${domain}:${entry.url}`,
+          author_name: entry.title,
+          primary_domain: domain,
+          reason: `${config.key}_article_fetch_incomplete`,
+          discovery_channel: config.discoveryChannel,
+        }] satisfies ColdStartCandidateRejection[], candidates: [] as ColdStartCandidate[] };
+      }
+    });
+    for (const group of verifiedGroups) {
+      rejected.push(...group.rejections);
+      for (const candidate of group.candidates) {
+        const key = candidate.seed_key;
+        const existing = byAuthor.get(key);
+        if (!existing) {
+          byAuthor.set(key, candidate);
+        } else {
+          for (const evidence of candidate.evidence) {
+            if (!existing.evidence.some((item) => item.url === evidence.url && item.kind === evidence.kind)) existing.evidence.push(evidence);
+          }
+          existing.input_priority = Math.min(existing.input_priority, candidate.input_priority);
+        }
+      }
+    }
+    candidates.push(...byAuthor.values());
+  } catch (err) {
+    errors.push(`${config.key}:${err instanceof Error ? err.message : "fetch_failed"}`);
+  }
+  return { candidates, rejected, errors };
+}
+
+export async function fetchLongreadsCandidates(options: {
+  maxArticles?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}) {
+  return fetchCuratedArticleAuthorCandidates({
+    key: "longreads",
+    feedUrl: "https://longreads.com/feed/",
+    sourceName: "Longreads Editor's Picks",
+    discoveryChannel: "longreads_editors_picks",
+    articleUrlFromEntry: (entry) => {
+      const match = (entry.content_html || "").match(/<a[^>]+href="([^"]+)"[^>]*>\s*Read the story/i);
+      return match ? decodeHtmlEntities(match[1]) : null;
+    },
+  }, options);
+}
+
+export async function fetchAlDailyCandidates(options: {
+  maxArticles?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}) {
+  return fetchCuratedArticleAuthorCandidates({
+    key: "al_daily",
+    feedUrl: "https://www.aldaily.com/feed/",
+    sourceName: "Arts & Letters Daily",
+    discoveryChannel: "al_daily_curated_links",
+    articleUrlFromEntry: (entry) => entry.url,
+  }, options);
+}
+
 export async function fetchBlogrollCandidates(options: {
   maxEntries?: number;
   fetchImpl?: FetchLike;
@@ -2156,6 +2336,90 @@ export async function fetchMediumTagCandidates(options: {
   return { candidates: Array.from(byHandle.values()), rejected, errors };
 }
 
+export async function fetchSubstackReadsCandidates(options: {
+  maxEntries?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const maxEntries = Math.max(1, Math.min(20, options.maxEntries ?? 20));
+  const nowIso = options.nowIso || new Date().toISOString();
+  const feedUrl = "https://post.substack.com/feed";
+  const candidates: ColdStartCandidate[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  const errors: string[] = [];
+  const byAuthor = new Map<string, ColdStartCandidate>();
+
+  if (options.requestCounts) options.requestCounts.substack_reads_feed = (options.requestCounts.substack_reads_feed || 0) + 1;
+  try {
+    const response = await fetchImpl(feedUrl, {
+      headers: {
+        Accept: "application/rss+xml,application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.1",
+        "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (response.status !== 200) {
+      errors.push(`substack_reads_http_${response.status}`);
+      return { candidates, rejected, errors };
+    }
+    const parsed = parseCanonicalFeed(await response.text(), feedUrl, { maxEntries: maxEntries });
+    if (!parsed) {
+      errors.push("substack_reads_invalid_feed");
+      return { candidates, rejected, errors };
+    }
+    for (const [index, entry] of parsed.entries.entries()) {
+      const authorName = (entry.primary_author || entry.authors[0] || "").trim();
+      const seedKey = `substack-reads:${normalizeNameKey(authorName || entry.title)}`;
+      if (!authorName || normalizeNameKey(authorName) === "substack" || !looksLikeNaturalPersonName(authorName) || looksLikeOrganizationOrPublicationName(authorName, "post.substack.com")) {
+        rejected.push({
+          seed_key: seedKey,
+          author_name: authorName || entry.title,
+          primary_domain: "post.substack.com",
+          reason: "substack_reads_missing_natural_person_byline",
+          discovery_channel: "substack_reads_official_curation",
+        });
+        continue;
+      }
+      // Links inside the editorial body often point to subjects, interviewees, or
+      // participating publications rather than the bylined writer. Do not infer a
+      // Substack profile handle from those weak links; downstream identity verification
+      // must establish the author's own publication/profile independently.
+      const rank = index + 1;
+      const candidate: ColdStartCandidate = {
+        seed_key: `substack-reads:${normalizeNameKey(authorName)}`,
+        author_name: authorName,
+        primary_domain: "post.substack.com",
+        primary_category: "substack",
+        discovery_channel: "substack_reads_official_curation",
+        article_url: entry.url,
+        original_rank: rank,
+        observed_at: nowIso,
+        evidence: [{
+          kind: "curated_article_recommendation",
+          url: entry.url,
+          canonical_url: entry.url,
+          title: entry.title,
+          source_name: "The Substack Post / Substack Reads official curation",
+          original_rank: rank,
+          observed_at: entry.published_at || nowIso,
+          source_feed_url: feedUrl,
+        }],
+        input_priority: 9_000 + rank,
+      };
+      const key = candidate.seed_key;
+      const existing = byAuthor.get(key);
+      if (!existing) byAuthor.set(key, candidate);
+      else if (!existing.evidence.some((item) => item.url === entry.url)) existing.evidence.push(candidate.evidence[0]);
+    }
+    candidates.push(...byAuthor.values());
+  } catch (err) {
+    errors.push(`substack_reads:${err instanceof Error ? err.message : "fetch_failed"}`);
+  }
+  return { candidates, rejected, errors };
+}
+
 async function writeManifest(bucket: R2Bucket, manifest: ColdStartManifest): Promise<void> {
   const body = JSON.stringify(manifest);
   const httpMetadata = { contentType: "application/json; charset=utf-8" };
@@ -2188,7 +2452,7 @@ function coldStartMissingFields(entry: {
 async function mapWithConcurrency<T, TResult>(
   items: readonly T[],
   concurrency: number,
-  worker: (item: T) => Promise<TResult>
+  worker: (item: T, index: number) => Promise<TResult>
 ): Promise<TResult[]> {
   const results = new Array<TResult>(items.length);
   let nextIndex = 0;
@@ -2196,7 +2460,7 @@ async function mapWithConcurrency<T, TResult>(
     while (nextIndex < items.length) {
       const index = nextIndex;
       nextIndex += 1;
-      results[index] = await worker(items[index]);
+      results[index] = await worker(items[index], index);
     }
   }
   await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, () => run()));
@@ -2269,6 +2533,14 @@ export async function runColdStartAuthorSelection(
         nowIso,
       }))
     : Promise.resolve(emptyHarvest);
+  const substackReadsTask = options.includeSubstackReads !== false
+    ? timedHarvest("substack_reads", fetchSubstackReadsCandidates({
+        maxEntries: options.substackReadsMaxEntries,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      }))
+    : Promise.resolve(emptyHarvest);
   const hackerBlogPostsTask = options.includeHackerBlogPosts !== false
     ? timedHarvest("hacker_blog_posts", fetchHackerBlogPostsCandidates({
         maxEntries: options.hackerBlogPostsMaxEntries,
@@ -2281,6 +2553,22 @@ export async function runColdStartAuthorSelection(
   const blogrollTask = options.includeBlogroll !== false
     ? timedHarvest("blogroll", fetchBlogrollCandidates({
         maxEntries: options.blogrollMaxEntries,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      }))
+    : Promise.resolve(emptyHarvest);
+  const longreadsTask = options.includeLongreads !== false
+    ? timedHarvest("longreads", fetchLongreadsCandidates({
+        maxArticles: options.longreadsMaxArticles,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      }))
+    : Promise.resolve(emptyHarvest);
+  const alDailyTask = options.includeAlDaily !== false
+    ? timedHarvest("al_daily", fetchAlDailyCandidates({
+        maxArticles: options.alDailyMaxArticles,
         fetchImpl: options.fetchImpl,
         requestCounts,
         nowIso,
@@ -2306,17 +2594,20 @@ export async function runColdStartAuthorSelection(
       }))
     : Promise.resolve(emptyHarvest);
 
-  const [catalogResult, traditional, xworkmind, substack, hackerBlogPosts, blogroll, kagi, medium] = await Promise.all([
+  const [catalogResult, traditional, xworkmind, substack, substackReads, hackerBlogPosts, blogroll, longreads, alDaily, kagi, medium] = await Promise.all([
     catalogTask,
     traditionalTask,
     xworkmindTask,
     substackTask,
+    substackReadsTask,
     hackerBlogPostsTask,
     blogrollTask,
+    longreadsTask,
+    alDailyTask,
     kagiTask,
     mediumTask,
   ]);
-  for (const name of ["existing_catalog", "traditional_media_sitemaps", "xworkmind", "substack_leaderboard", "hacker_blog_posts", "blogroll", "kagi_small_web", "medium_tag_rss"]) {
+  for (const name of ["existing_catalog", "traditional_media_sitemaps", "xworkmind", "substack_leaderboard", "substack_reads", "hacker_blog_posts", "blogroll", "longreads", "al_daily", "kagi_small_web", "medium_tag_rss"]) {
     sourceDurationMs[name] = sourceDurationMs[name] || 0;
   }
 
@@ -2346,6 +2637,11 @@ export async function runColdStartAuthorSelection(
   rejectedInputs.push(...substack.rejected);
   inputErrors.push(...substack.errors.map((error) => `substack:${error}`));
 
+  inputCounts.substack_reads = substackReads.candidates.length;
+  rawCandidates.push(...substackReads.candidates);
+  rejectedInputs.push(...substackReads.rejected);
+  inputErrors.push(...substackReads.errors.map((error) => `substack_reads:${error}`));
+
   inputCounts.hacker_blog_posts = hackerBlogPosts.candidates.length;
   rawCandidates.push(...hackerBlogPosts.candidates);
   rejectedInputs.push(...hackerBlogPosts.rejected);
@@ -2355,6 +2651,16 @@ export async function runColdStartAuthorSelection(
   rawCandidates.push(...blogroll.candidates);
   rejectedInputs.push(...blogroll.rejected);
   inputErrors.push(...blogroll.errors.map((error) => `blogroll:${error}`));
+
+  inputCounts.longreads = longreads.candidates.length;
+  rawCandidates.push(...longreads.candidates);
+  rejectedInputs.push(...longreads.rejected);
+  inputErrors.push(...longreads.errors.map((error) => `longreads:${error}`));
+
+  inputCounts.al_daily = alDaily.candidates.length;
+  rawCandidates.push(...alDaily.candidates);
+  rejectedInputs.push(...alDaily.rejected);
+  inputErrors.push(...alDaily.errors.map((error) => `al_daily:${error}`));
 
   inputCounts.kagi_small_web = kagi.candidates.length;
   rawCandidates.push(...kagi.candidates);
@@ -2611,6 +2917,8 @@ function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL)
     substackMaxPagesPerCategory: numeric(body.substack_max_pages ?? url.searchParams.get("substack_max_pages")),
     substackMinIntervalMs: numeric(body.substack_min_interval_ms ?? url.searchParams.get("substack_min_interval_ms")),
     includeSubstack: flag(body.include_substack, "include_substack"),
+    includeSubstackReads: flag(body.include_substack_reads, "include_substack_reads"),
+    substackReadsMaxEntries: numeric(body.substack_reads_max_entries ?? url.searchParams.get("substack_reads_max_entries")),
     includeMedium: flag(body.include_medium, "include_medium"),
     includeTraditionalSitemaps: flag(body.include_traditional_sitemaps, "include_traditional_sitemaps"),
     traditionalMaxProfilesPerSource: numeric(
@@ -2624,6 +2932,10 @@ function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL)
     hackerBlogPostsMinIntervalMs: numeric(body.hacker_blog_posts_min_interval_ms ?? url.searchParams.get("hacker_blog_posts_min_interval_ms")),
     includeBlogroll: flag(body.include_blogroll, "include_blogroll"),
     blogrollMaxEntries: numeric(body.blogroll_max_entries ?? url.searchParams.get("blogroll_max_entries")),
+    includeLongreads: flag(body.include_longreads, "include_longreads"),
+    longreadsMaxArticles: numeric(body.longreads_max_articles ?? url.searchParams.get("longreads_max_articles")),
+    includeAlDaily: flag(body.include_al_daily, "include_al_daily"),
+    alDailyMaxArticles: numeric(body.al_daily_max_articles ?? url.searchParams.get("al_daily_max_articles")),
     includeKagiSmallWeb: flag(body.include_kagi_small_web, "include_kagi_small_web"),
     kagiMaxEntries: numeric(body.kagi_max_entries ?? url.searchParams.get("kagi_max_entries")),
     kagiMaxAuthors: numeric(body.kagi_max_authors ?? url.searchParams.get("kagi_max_authors")),

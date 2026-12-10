@@ -3,10 +3,13 @@ import { describe, it } from "node:test";
 import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
   catalogCandidateToColdStart,
+  fetchAlDailyCandidates,
   fetchBlogrollCandidates,
   fetchHackerBlogPostsCandidates,
+  fetchLongreadsCandidates,
   fetchMediumTagCandidates,
   fetchSubstackLeaderboardCandidates,
+  fetchSubstackReadsCandidates,
   fetchTraditionalMediaSitemapCandidates,
   fetchKagiSmallWebCandidates,
   fetchXWorkMindArticleCandidates,
@@ -524,6 +527,78 @@ describe("author cold-start selection", () => {
     assert.equal(result.rejected[0]?.reason, "blogroll_title_not_verified_natural_person");
   });
 
+  it("uses structured original-article bylines for Longreads recommendations instead of curator feed metadata", async () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
+      <item><title>Deep Essay</title><link>https://longreads.com/2026/12/10/deep-essay/</link><dc:creator>Curator Name</dc:creator><content:encoded><![CDATA[<p>Recommendation</p><a class="wp-block-button__link" href="https://publisher.example/deep-essay?utm=longreads">Read the story</a>]]></content:encoded></item>
+    </channel></rss>`;
+    const articleHtml = `<html><head><script type="application/ld+json">${JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "NewsArticle",
+      headline: "Deep Essay",
+      url: "https://publisher.example/deep-essay?utm=longreads",
+      author: [{ "@type": "Person", name: "Claire Writer" }],
+    })}</script></head><body>article</body></html>`;
+    const result = await fetchLongreadsCandidates({
+      maxArticles: 1,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://longreads.com/feed/") return new Response(rss, { status: 200 });
+        if (url === "https://publisher.example/deep-essay?utm=longreads") return new Response(articleHtml, { status: 200 });
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Claire Writer");
+    assert.equal(result.candidates[0]?.primary_domain, "publisher.example");
+    assert.equal(result.candidates[0]?.article_url, "https://publisher.example/deep-essay?utm=longreads");
+    assert.equal(result.candidates[0]?.evidence[0]?.kind, "curated_article_recommendation");
+  });
+
+  it("extracts natural-person authors and profile evidence from Substack Reads without inventing author feeds", async () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <item><title>Curated Essay</title><link>https://post.substack.com/p/curated-essay</link><dc:creator>Jenny Writer</dc:creator><content:encoded xmlns:content="http://purl.org/rss/1.0/modules/content/"><![CDATA[<p>First appeared at <a href="https://substack.com/@jennywriter">Jenny Writer</a></p>]]></content:encoded></item>
+      <item><title>House Post</title><link>https://post.substack.com/p/house-post</link><dc:creator>Substack</dc:creator></item>
+    </channel></rss>`;
+    const result = await fetchSubstackReadsCandidates({
+      maxEntries: 2,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async () => new Response(rss, { status: 200 }),
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Jenny Writer");
+    assert.equal(result.candidates[0]?.profile_url, undefined);
+    assert.equal(result.candidates[0]?.handle, undefined);
+    assert.equal(result.candidates[0]?.feed_url, undefined);
+    assert.equal(result.candidates[0]?.primary_category, "substack");
+    assert.equal(result.rejected.length, 1);
+  });
+
+  it("uses AL Daily outbound articles as recall candidates only when structured authorship exists", async () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
+      <item><title>Essay One</title><link>https://magazine.example/essay-one</link></item>
+      <item><title>Essay Two</title><link>https://magazine.example/essay-two</link></item>
+    </channel></rss>`;
+    const articleHtml = '<html><head><meta name="author" content="Pat Essayist"></head><body>article</body></html>';
+    const result = await fetchAlDailyCandidates({
+      maxArticles: 2,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://www.aldaily.com/feed/") return new Response(rss, { status: 200 });
+        if (url === "https://magazine.example/essay-one") return new Response(articleHtml, { status: 200 });
+        return new Response("missing", { status: 404 });
+      },
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Pat Essayist");
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0]?.reason, "al_daily_article_http_404");
+  });
+
   it("extracts auditable Medium authors only when the article exposes a verified Medium handle", async () => {
     const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Medium Technology</title>
       <item><title>Real Essay</title><link>https://medium.com/@janewriter/real-essay-abcdef123456?source=rss------technology-5</link><dc:creator><![CDATA[Jane Writer]]></dc:creator><pubDate>Thu, 10 Dec 2026 00:00:00 GMT</pubDate></item>
@@ -931,6 +1006,9 @@ describe("author cold-start selection", () => {
           include_xworkmind: false,
           include_hacker_blog_posts: false,
           include_blogroll: false,
+          include_longreads: false,
+          include_al_daily: false,
+          include_substack_reads: false,
           include_kagi_small_web: false,
         }),
       }),
