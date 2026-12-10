@@ -277,6 +277,70 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
+  it("daily refresh carries forward recovered origin metadata for recurring sparse feed entries", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = makeMemoryR2Bucket();
+    const canonicalUrl = "https://www.quantamagazine.org/recovered-origin-story-20261209";
+    const priorItem = {
+      id: "prior-1",
+      canonical_url: canonicalUrl,
+      title: "Recovered Origin Title",
+      summary: "Recovered publisher description from the origin page.",
+      author_name: "Jane Reporter",
+      author_slug: "jane-reporter",
+      source_slug: "quanta-magazine",
+      source_name: "Quanta Magazine",
+      source_domain: "quantamagazine.org",
+      cover_image_url: "https://www.quantamagazine.org/images/recovered.jpg",
+      cover_image_width: 1200,
+      cover_image_height: 675,
+      cover_image_aspect_ratio: 1.778,
+      cover_image_probed: true,
+      metadata_enrichment_state: "succeeded",
+      metadata_enriched_at: "2026-12-09T05:00:00.000Z",
+      metadata_next_retry_at: "2027-01-08T05:00:00.000Z",
+      detected_language: "en",
+      topics: ["science"],
+      reading_time_minutes: 9,
+      word_count: 2025,
+      published_at: "2026-12-08T10:00:00.000Z",
+      curation_at: "2026-12-09T04:00:00.000Z",
+      discovered_at: "2026-12-09T04:00:00.000Z",
+      quality_weight: 0.93,
+      content_kind: "article",
+      rights_state: "metadata_only",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ version: 1, generated_at: "2026-12-09T04:00:00.000Z", items: [priorItem] }));
+    const source = {
+      ...CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine"),
+      feedUrl: "https://www.quantamagazine.org/test-feed.xml",
+    };
+    const sparseFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Quanta</title>
+      <item><title>Feed title without origin metadata</title><link>${canonicalUrl}</link><description></description></item>
+      </channel></rss>`;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(sparseFeed, { status: 200, headers: { "content-type": "application/rss+xml" } });
+    try {
+      const snapshot = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket },
+        undefined,
+        [source],
+        { dailyRunDate: "2026-12-10", force: true, enrichCovers: false }
+      );
+      assert.equal(snapshot.item_count, 1);
+      const item = snapshot.items[0];
+      assert.equal(item.summary, priorItem.summary);
+      assert.equal(item.author_name, priorItem.author_name);
+      assert.equal(item.published_at, priorItem.published_at);
+      assert.equal(item.curation_at, priorItem.curation_at);
+      assert.equal(item.metadata_enrichment_state, "succeeded");
+      assert.equal(item.cover_image_url, priorItem.cover_image_url);
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
+
   it("GET /v1/discover/feed returns all 6 sections with diversity cap and GET /v1/discover/sections/:slug paginates", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));

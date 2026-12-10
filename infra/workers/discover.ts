@@ -35,7 +35,7 @@ export {
 import { isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CATALOG_R2_KEY,
-  enqueueDiscoverMetadataTasks,
+  prepareDiscoverMetadataTasks,
   type DiscoverMetadataEnrichmentState,
 } from "./discover-metadata";
 import { enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
@@ -2125,12 +2125,30 @@ export async function refreshDiscoverCatalog(
               metadata_failure_reason: priorAssessed.metadata_failure_reason ?? null,
             }
           : {};
+        // A recurring feed entry is only new discovery evidence, not authority to erase metadata
+        // recovered asynchronously from the original article. Prefer fresh feed fields when present,
+        // otherwise carry forward truthful recovered metadata alongside the enrichment state.
+        const recoveredMetadataCarry = priorAssessed
+          ? {
+              summary: item.summary || priorAssessed.summary,
+              author_name:
+                item.author_name && item.author_name !== item.source_name
+                  ? item.author_name
+                  : priorAssessed.author_name || item.author_name,
+              published_at: item.published_at || priorAssessed.published_at,
+              curation_at: item.curation_at || priorAssessed.curation_at || null,
+              detected_language: item.detected_language || priorAssessed.detected_language,
+              reading_time_minutes: item.reading_time_minutes || priorAssessed.reading_time_minutes,
+              word_count: item.word_count || priorAssessed.word_count,
+            }
+          : {};
         const mergedItem: DiscoverCatalogArticle = canReusePriorJev && priorAssessed
           ? {
               ...item,
               cover_image_url: retainedCover,
               ...coverDimensions,
               ...metadataEnrichmentCarry,
+              ...recoveredMetadataCarry,
               topics: priorAssessed.topics.length > 0 ? priorAssessed.topics : item.topics,
               jev_assessed: true,
               jev_intel_version: priorAssessed.jev_intel_version,
@@ -2144,6 +2162,7 @@ export async function refreshDiscoverCatalog(
               cover_image_url: retainedCover,
               ...coverDimensions,
               ...metadataEnrichmentCarry,
+              ...recoveredMetadataCarry,
             };
         const existing = byUrl.get(item.canonical_url);
         if (!existing || mergedItem.quality_weight > existing.quality_weight) {
@@ -2167,9 +2186,10 @@ export async function refreshDiscoverCatalog(
     const shouldEnrichMetadata =
       options?.enrichCovers === true ||
       (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && activeSources.length >= 4);
-    if (shouldEnrichMetadata && items.length > 0) {
-      await enqueueDiscoverMetadataTasks(env, items, runDateUtc, ctx);
-    }
+    const preparedMetadataTasks =
+      shouldEnrichMetadata && items.length > 0
+        ? await prepareDiscoverMetadataTasks(env, items, runDateUtc, ctx)
+        : null;
 
     // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.
     // Audits 100% of unassessed items (ZERO 24-item cap!) packing up to 10 articles per single Jev call
@@ -2471,6 +2491,13 @@ export async function refreshDiscoverCatalog(
             { httpMetadata: { contentType: "application/json; charset=utf-8" } }
           ).catch(() => {}),
         ]);
+
+        // Publish the refreshed snapshot before releasing metadata tasks. Otherwise a zero-delay first
+        // batch can CAS-patch the old catalog and then have that completed enrichment overwritten by
+        // this refresh's unconditional catalog publication.
+        if (preparedMetadataTasks) {
+          await preparedMetadataTasks.send();
+        }
 
         // PostgreSQL is the long-term searchable Zone A catalog; R2 is only the bounded serving snapshot.
         // Queue replication instead of inline POSTs so interactive/cron latency stays bounded and
