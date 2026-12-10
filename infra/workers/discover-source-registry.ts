@@ -122,9 +122,19 @@ export function buildDiscoverSourceAccessRegistry(
       observed_request_cost_usd: 0,
       reuse_condition:
         "Free public RSS/API/curation entrance; store links and necessary metadata only, respect robots/terms/access boundaries, no paywall bypass or paid auto-fallback.",
-      status: validated ? "active_validated_free_public" : "active_legacy_unrevalidated",
-      last_verified_at: validated ? "2026-12-10" : null,
-      failure_reason: validated ? null : "pre-existing active source; requires scheduled revalidation evidence",
+      status:
+        source.isActive === false
+          ? "candidate_unverified"
+          : validated
+            ? "active_validated_free_public"
+            : "active_legacy_unrevalidated",
+      last_verified_at: validated && source.isActive !== false ? "2026-12-10" : null,
+      failure_reason:
+        source.isActive === false
+          ? "live entrance failed machine-readable sustainability validation; inactive pending replacement"
+          : validated
+            ? null
+            : "pre-existing active source; requires scheduled revalidation evidence",
     };
   });
 }

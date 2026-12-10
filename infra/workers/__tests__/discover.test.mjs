@@ -259,6 +259,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     );
     assert.equal(bySlug.get("the-electric-typewriter")?.status, "candidate_unverified");
     assert.equal(bySlug.get("scour-public-curation")?.status, "candidate_unverified");
+    assert.equal(bySlug.get("dan-luu")?.status, "candidate_unverified");
+    assert.equal(bySlug.get("3-am-magazine")?.status, "candidate_unverified");
   });
 
   it("uses TLS for every active source entrance", () => {

@@ -364,7 +364,7 @@ export function allocateDiscoverSourceCandidateBudgets(
 }
 const MAX_CATALOG_ITEMS = 2_500; // Retain full qualified metadata catalog (never truncate to 20-30)
 const PUBLISHER_DIVERSITY_CAP = 2;
-const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-v2-daily)";
+export const DISCOVER_READER_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-v2-daily)";
 
 export const VALID_DISCOVER_SECTIONS: readonly DiscoverSectionSlug[] = [
   "top_picks",
@@ -793,7 +793,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     qualityWeight: 0.92,
     typicalReadMinutes: 12,
     sourceCategory: "independent_blog",
-    isActive: true,
+    isActive: false,
   },
   // --- Discover V2 Free-First Multi-Category Supply (Issue #11, 2026-12-09) ---
   {
@@ -1106,7 +1106,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     typicalReadMinutes: 8,
     adapter: "rss",
     sourceCategory: "traditional_media",
-    isActive: true,
+    isActive: false,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
   },
@@ -3592,7 +3592,7 @@ async function fetchHackerNewsTopSource(
     const resp = await fetch(source.feedUrl, {
       method: "GET",
       signal: controller.signal,
-      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+      headers: { "User-Agent": DISCOVER_READER_USER_AGENT, Accept: "application/json" },
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
@@ -3606,7 +3606,7 @@ async function fetchHackerNewsTopSource(
         try {
           const itemResp = await fetch(
             `https://hacker-news.firebaseio.com/v0/item/${id}.json`,
-            { signal: AbortSignal.timeout(3_500), headers: { "User-Agent": USER_AGENT } }
+            { signal: AbortSignal.timeout(3_500), headers: { "User-Agent": DISCOVER_READER_USER_AGENT } }
           );
           if (!itemResp.ok) return null;
           return (await itemResp.json()) as HnStoryLike;
@@ -3636,7 +3636,7 @@ async function fetchHackerNewsAlgoliaSource(
     const resp = await fetch(source.feedUrl, {
       method: "GET",
       signal: controller.signal,
-      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+      headers: { "User-Agent": DISCOVER_READER_USER_AGENT, Accept: "application/json" },
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
@@ -3684,7 +3684,7 @@ async function fetchSingleFeed(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers: Record<string, string> = {
-      "User-Agent": source.adapter === "xworkmind_ranking" ? BROWSER_USER_AGENT : USER_AGENT,
+      "User-Agent": source.adapter === "xworkmind_ranking" ? BROWSER_USER_AGENT : DISCOVER_READER_USER_AGENT,
       Accept:
         source.adapter === "apple_podcasts_episodes"
           ? "application/json"
