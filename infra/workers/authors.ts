@@ -6120,7 +6120,16 @@ export async function handleAuthorArticlesPage(
       kind !== "podcast" &&
       initialLedgers.nextArchiveUrls.length > 0 &&
       existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES;
-    const hasMore = hasMoreInCache || hasUnseenArchives;
+    // If this page exactly consumes the cached frontier, keep one lightweight probe alive.
+    // The client prefetches before the last rows, so this cursor is the signal that the next
+    // request must perform archive/cross-web continuation rather than silently stopping at 20/40/60.
+    const shouldProbePastExactCacheFrontier =
+      cachedFiltered.length === offset + slice.length &&
+      continuationKindAllowed &&
+      record.bibliography_exhausted !== true &&
+      existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
+      isFirecrawlConfigured(env);
+    const hasMore = hasMoreInCache || hasUnseenArchives || shouldProbePastExactCacheFrontier;
     const nextCursor = hasMore ? String(offset + slice.length) : null;
     const { contentKinds, sourceDomains } = computeAuthorArticleFacets(existingArticles);
 

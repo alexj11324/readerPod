@@ -380,6 +380,7 @@ describe("POST /v1/authors/batch — Bounded Read-Only R2 Hydration & 4-Class Id
 
   it("enforces permanent #12 4-class separation & #48 single SourceAddCoordinator IA guards across iOS sources", () => {
     const faviconSrc = readRepoFile("ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift");
+    const leadingArtworkSrc = readRepoFile("ios/Apps/ReaderPodApp/SharedUI/EntityLeadingArtworkView.swift");
     assert.equal(
       faviconSrc.includes("resolvedPersonalPortraitURL"),
       false,
@@ -388,8 +389,8 @@ describe("POST /v1/authors/batch — Bounded Read-Only R2 Hydration & 4-Class Id
     assert.ok(
       faviconSrc.includes("struct AuthorPortraitAvatarView") &&
         faviconSrc.includes("struct NewsletterSenderBadgeView") &&
-        faviconSrc.includes("struct EntityLeadingArtworkView"),
-      "SourceFaviconView.swift must preserve explicit 4-class views"
+        leadingArtworkSrc.includes("struct EntityLeadingArtworkView"),
+      "SourceFaviconView.swift and EntityLeadingArtworkView.swift must preserve explicit 4-class views"
     );
 
     const inboxSrc = readRepoFile("ios/Apps/ReaderPodApp/Features/Inbox/InboxListView.swift");

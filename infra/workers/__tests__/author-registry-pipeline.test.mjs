@@ -1565,13 +1565,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         profile_url: "https://writer-cache.example/authors/ada-lovelace",
         bio: "Mathematician.",
         same_as: [],
-        articles: Array.from({ length: 20 }, (_, i) => ({
+        articles: Array.from({ length: 40 }, (_, i) => ({
           title: `Ada bibliography work ${i + 1}`,
           url: `https://writer-cache.example/ada-work-${i + 1}`,
           source_domain: "writer-cache.example",
           content_kind: "article",
         })),
-        article_count: 20,
+        article_count: 40,
         source: "firecrawl_scrape",
         enrichment_layer: "firecrawl",
         enrichment_status: "completed",
@@ -1597,8 +1597,8 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             data: searchCalls === 1
               ? [
                   {
-                    title: "Ada bibliography work 21",
-                    url: "https://writer-cache.example/ada-work-21",
+                    title: "Ada bibliography work 41",
+                    url: "https://writer-cache.example/ada-work-41",
                     author: "Ada Lovelace",
                     publishedDate: "2026-12-01T10:00:00.000Z",
                   },
@@ -1645,32 +1645,59 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         { pageFetcher: duplicateOnlyArchiveFetcher }
       );
       assert.equal(firstResp.status, 200);
-      assert.equal(archiveFetchCalls, 1);
       const first = await firstResp.json();
-      assert.deepEqual(first.articles.map((a) => a.url), ["https://writer-cache.example/ada-work-21"]);
-      assert.equal(first.fetched_new_count, 1);
-      assert.equal(first.has_more, true);
-      assert.equal(first.next_cursor, "21");
+      assert.equal(first.served_from_cache, true);
+      assert.equal(archiveFetchCalls, 0, "the exact-boundary cached page must not block on archive discovery");
+      assert.equal(searchCalls, 0, "the exact-boundary cached page must not block on deep search");
+      assert.deepEqual(
+        first.articles.map((a) => a.url),
+        Array.from({ length: 20 }, (_, i) => `https://writer-cache.example/ada-work-${i + 21}`),
+        "the exact-boundary second page must first serve cached works 21–40"
+      );
+      assert.equal(first.fetched_new_count, 0);
+      assert.equal(first.has_more, true, "the exact cached frontier must keep one continuation probe alive");
+      assert.equal(first.next_cursor, "40");
 
       const persistedAfterFirst = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
-      assert.equal(persistedAfterFirst.record?.article_count, 21);
+      assert.equal(persistedAfterFirst.record?.article_count, 40);
       assert.equal(persistedAfterFirst.record?.bibliography_exhausted, false);
 
       const secondResp = await handleAuthorArticlesPage(
-        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=21&limit=20`),
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=40&limit=20`),
         authorId,
         createWaitUntilCtx(),
         env,
         { pageFetcher: duplicateOnlyArchiveFetcher }
       );
       assert.equal(secondResp.status, 200);
-      assert.equal(archiveFetchCalls, 1, "Consumed archive ledgers must never be re-fetched on the following cursor");
+      assert.equal(archiveFetchCalls, 1);
+      assert.equal(searchCalls, 1, "the post-frontier cursor must run continuation after duplicate-only archive exhaustion");
       const second = await secondResp.json();
-      assert.equal(second.articles.length, 0);
-      assert.equal(second.has_more, false);
-      assert.equal(second.next_cursor, null);
+      assert.deepEqual(second.articles.map((a) => a.url), ["https://writer-cache.example/ada-work-41"]);
+      assert.equal(second.fetched_new_count, 1);
+      assert.equal(second.has_more, true);
+      assert.equal(second.next_cursor, "41");
+
       const persistedAfterSecond = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
-      assert.equal(persistedAfterSecond.record?.bibliography_exhausted, true);
+      assert.equal(persistedAfterSecond.record?.article_count, 41);
+      assert.equal(persistedAfterSecond.record?.bibliography_exhausted, false);
+
+      const thirdResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=41&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        env,
+        { pageFetcher: duplicateOnlyArchiveFetcher }
+      );
+      assert.equal(thirdResp.status, 200);
+      assert.equal(archiveFetchCalls, 1, "Consumed archive ledgers must never be re-fetched on the following cursor");
+      assert.equal(searchCalls, 2);
+      const third = await thirdResp.json();
+      assert.equal(third.articles.length, 0);
+      assert.equal(third.has_more, false);
+      assert.equal(third.next_cursor, null);
+      const persistedAfterThird = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persistedAfterThird.record?.bibliography_exhausted, true);
     } finally {
       globalThis.fetch = originalFetch;
     }
