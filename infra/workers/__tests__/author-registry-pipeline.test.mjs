@@ -28,6 +28,7 @@ import {
   authorRegistryPersonalSiteKey,
   canonicalizeArticleUrlForDedup,
   computeDeterministicAuthorId,
+  deduplicateAndMergeArticles,
   detectImageMagicBytes,
   disambiguateAuthorIdentityWithJev,
   handleAuthorAvatarServe,
@@ -35,7 +36,7 @@ import {
   mirrorAuthorAvatarToR2,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
-import { handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
+import { countEditorialBibliographyWorks, createArticleAppender, handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
 import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
 import { handleWebExtract } from "../extract.ts";
 import worker from "../index.ts";
@@ -227,6 +228,37 @@ describe("Author Registry V2 — Layer 1 (RSSHub / Radar / Native RSS)", () => {
     assert.equal(parsedJson.avatarUrl, "https://sora.design/portrait.webp");
     assert.equal(parsedJson.articles.length, 1);
     assert.equal(parsedJson.articles[0].cover_image_url, "https://sora.design/hero.jpg");
+  });
+
+
+  it("preserves feed event recordings as media and fills slots after filtered noise", () => {
+    const noisyItems = Array.from({ length: 35 }, (_, index) => `<item>
+      <title>Book Talk: Event ${index + 1}</title>
+      <link>https://writer.example/events/book-talk-${index + 1}</link>
+      <pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate>
+    </item>`).join("\n");
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><title>Writer Feed</title>
+      ${noisyItems}
+      <item>
+        <title>Book Talk: Capitalism. A Global History</title>
+        <link>https://writer.example/events/book-talk-capitalism</link>
+        <pubDate>Tue, 06 Jan 2026 00:00:00 GMT</pubDate>
+        <enclosure url="https://cdn.writer.example/audio/book-talk-capitalism.mp3" type="audio/mpeg" />
+      </item>
+      <item>
+        <title>A Real Essay About Capitalism</title>
+        <link>https://writer.example/2026/01/08/a-real-essay-about-capitalism</link>
+        <pubDate>Thu, 08 Jan 2026 00:00:00 GMT</pubDate>
+      </item>
+      </channel></rss>`;
+    const parsed = parseFeedDocument(rssXml, "https://writer.example/feed.xml", "application/rss+xml");
+    assert.ok(parsed);
+    assert.equal(parsed.articles.length, 2, "35 non-media notices must not consume the default feed work slots");
+    assert.equal(parsed.articles[0].title, "Book Talk: Capitalism. A Global History");
+    assert.equal(parsed.articles[0].content_kind, "podcast");
+    assert.equal(parsed.articles[0].audio_url, "https://cdn.writer.example/audio/book-talk-capitalism.mp3");
+    assert.equal(parsed.articles[1].title, "A Real Essay About Capitalism");
   });
 
   it("resolves RSSHub Radar rules dynamically when RSSHUB_BASE_URL is configured and skips remote RSSHub when unset", async () => {
@@ -845,6 +877,104 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
 });
 
 describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Routes & Queue)", () => {
+  it("does not count metadata or event noise toward the editorial archive target", () => {
+    const rows = [
+      {
+        title: "A real essay about capitalism",
+        url: "https://writer.example/2026/01/02/a-real-essay-about-capitalism",
+        published_at: "2026-01-02T10:00:00Z",
+        content_kind: "article",
+      },
+      ...Array.from({ length: 18 }, (_, index) => ({
+        title: `Metadata catalog title ${index + 1}`,
+        url: `https://www.goodreads.com/book/show/${10000000 + index}-metadata-title-${index + 1}`,
+        published_at: null,
+        content_kind: "article",
+      })),
+      {
+        title: "Book Talk: Capitalism. A Global History",
+        url: "https://writer.example/events/book-talk-capitalism",
+        published_at: "2026-01-03T10:00:00Z",
+        content_kind: "article",
+      },
+    ];
+    assert.equal(
+      countEditorialBibliographyWorks(rows),
+      1,
+      "metadata catalog rows and non-media event notices must not satisfy the 20-textual-work archive target"
+    );
+  });
+
+  it("keeps same-titled articles and books separate in streaming enrichment append order", () => {
+    const { articles, append } = createArticleAppender(20, {
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+    });
+    append({
+      title: "Empire of Cotton",
+      url: "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+      published_at: "2014-12-12T00:00:00.000Z",
+      source_domain: "theatlantic.com",
+      content_kind: "article",
+    });
+    append({
+      title: "Empire of Cotton",
+      url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+      published_at: null,
+      source_domain: "penguinrandomhouse.com",
+      content_kind: "article",
+    });
+    append({
+      title: "Empire of Cotton",
+      url: "https://books.example/books/541160/empire-of-cotton-by-sven-beckert/",
+      published_at: null,
+      source_domain: "books.example",
+      content_kind: "article",
+    });
+
+    assert.equal(articles.length, 2, "the essay and one canonical book representation must both survive append-order dedupe");
+    assert.deepEqual(
+      articles.map((article) => article.content_kind).sort(),
+      ["article", "book"],
+      "publisher product rows must normalize to book before title dedupe"
+    );
+  });
+
+  it("deduplicates canonical books without collapsing same-titled articles", async () => {
+    const result = await deduplicateAndMergeArticles(
+      [
+        {
+          title: "Empire of Cotton",
+          url: "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+          published_at: "2014-12-12T00:00:00.000Z",
+          source_domain: "theatlantic.com",
+          content_kind: "article",
+        },
+      ],
+      [
+        {
+          title: "Empire of Cotton",
+          url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+          published_at: null,
+          source_domain: "penguinrandomhouse.com",
+          content_kind: "article",
+        },
+        {
+          title: "Empire of Cotton",
+          url: "https://books.example/books/541160/empire-of-cotton-by-sven-beckert/",
+          published_at: null,
+          source_domain: "books.example",
+          content_kind: "article",
+        },
+      ]
+    );
+
+    assert.equal(result.merged.length, 2, "the article and one canonical book representation must coexist");
+    assert.equal(result.addedCount, 1, "same-titled publisher book product pages must canonical-dedupe");
+    assert.equal(result.merged.filter((article) => article.content_kind === "book").length, 1);
+    assert.equal(result.merged.filter((article) => article.content_kind === "article").length, 1);
+  });
+
   it("enforces strict multi-author isolation: Oliver Bullough and Hannah Wohl on same domain NEVER collide or write bare domain key", async () => {
     const bucket = createMemoryR2();
     const idOliver = await computeDeterministicAuthorId({
@@ -1201,6 +1331,109 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("metadata-inflated v2 exhausted registries revalidate under editorial counting semantics", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "metadata-inflated.example",
+      authorName: "Inflated Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    const metadataRows = [
+      ...Array.from({ length: 15 }, (_, index) => ({
+        title: `Metadata catalog title ${index + 1}`,
+        url: `https://www.goodreads.com/book/show/${10000000 + index}-metadata-title-${index + 1}`,
+        published_at: null,
+        content_kind: "article",
+      })),
+      ...Array.from({ length: 10 }, (_, index) => ({
+        title: `${index + 2} editions`,
+        url: `https://www.goodreads.com/work/editions/${20000000 + index}-metadata-title-${index + 1}`,
+        published_at: null,
+        content_kind: "article",
+      })),
+      ...Array.from({ length: 5 }, (_, index) => ({
+        title: `Scanned archive object ${index + 1}`,
+        url: `https://archive.org/details/scannedarchiveobject${index + 1}`,
+        published_at: null,
+        content_kind: "article",
+      })),
+    ];
+    const legacyRecord = {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "metadata-inflated.example",
+      display_name: "Inflated Writer",
+      normalized_name: "inflated writer",
+      is_personal_site: false,
+      avatar_source_url: "https://cdn.metadata-inflated.example/writer.jpg",
+      avatar_r2_key: `authors/avatars/${"e".repeat(64)}.jpg`,
+      avatar_source: "json_ld_author_image",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://metadata-inflated.example/authors/inflated-writer",
+      rsshub_route: null,
+      bio: null,
+      same_as: [],
+      articles: [
+        {
+          title: "A real essay about capitalism",
+          url: "https://metadata-inflated.example/2026/01/02/a-real-essay-about-capitalism",
+          published_at: "2026-01-02T10:00:00Z",
+          content_kind: "article",
+        },
+        {
+          title: "Capitalism: A Global History",
+          url: "https://www.penguinrandomhouse.com/books/541160/capitalism-by-sven-beckert/",
+          published_at: null,
+          content_kind: "article",
+        },
+        {
+          title: "Empire of Cotton",
+          url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+          published_at: null,
+          content_kind: "article",
+        },
+        ...metadataRows,
+      ],
+      article_count: 33,
+      bibliography_exhausted: true,
+      bibliography_discovery_version: 2,
+      bibliography_precision_version: 2,
+      source: "firecrawl_scrape",
+      enrichment_layer: "firecrawl",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+    await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, legacyRecord);
+
+    const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+    const url = "https://api.readerpod.app/v1/authors/resolve?domain=metadata-inflated.example&author=Inflated%20Writer";
+    const firstResp = await worker.fetch(new Request(url), env, ctx);
+    await ctx.flush();
+    assert.equal(firstResp.status, 200);
+    assert.equal(queue.sent.length, 1, "an exhausted v2 registry inflated by metadata/catalog rows must revalidate once under v3 editorial counting");
+    assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+    assert.equal(queue.sent[0].forceRefresh, true);
+
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        ...legacyRecord,
+        bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+      }
+    );
+    const currentResp = await worker.fetch(new Request(url), env, ctx);
+    await ctx.flush();
+    assert.equal(currentResp.status, 200);
+    assert.equal(queue.sent.length, 1, "a current-v3 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
   });
 
   it("precision-outdated completed records revalidate even when textual count already reaches 20", async () => {
@@ -1707,6 +1940,48 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             source_domain: "pbs.org",
             content_kind: "article",
           },
+          {
+            title: "Empire of Cotton",
+            url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+            published_at: null,
+            source_domain: "penguinrandomhouse.com",
+            content_kind: "article",
+          },
+          {
+            title: "Global History, Globally: Research and Practice around the World",
+            url: "https://www.goodreads.com/book/show/20758057-global-history-globally",
+            published_at: null,
+            source_domain: "goodreads.com",
+            content_kind: "article",
+          },
+          {
+            title: "49 editions",
+            url: "https://www.goodreads.com/work/editions/32645067-empire-of-cotton",
+            published_at: null,
+            source_domain: "goodreads.com",
+            content_kind: "article",
+          },
+          {
+            title: "Empire of cotton : a global history : Beckert, Sven : Free Download ...",
+            url: "https://archive.org/details/empireofcottongl0000beck",
+            published_at: null,
+            source_domain: "archive.org",
+            content_kind: "article",
+          },
+          {
+            title: "More Info | Mysite - Sven Beckert",
+            url: "https://www.svenbeckert.com/more-info",
+            published_at: null,
+            source_domain: "svenbeckert.com",
+            content_kind: "article",
+          },
+          {
+            title: "Book Talk: Capitalism: A Global History",
+            url: "https://www.hist.uzh.ch/en/aktuelles/news/Book_talk_Capitalism_A_Global_History.html",
+            published_at: null,
+            source_domain: "hist.uzh.ch",
+            content_kind: "article",
+          },
           ...negativePbs.map((url, index) => ({
             title: [
               "Explore More from My Station",
@@ -1722,7 +1997,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             content_kind: "article",
           })),
         ],
-        article_count: 26,
+        article_count: 32,
         bibliography_exhausted: true,
         bibliography_discovery_version: 2,
         source: "firecrawl_scrape",
@@ -1838,7 +2113,20 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       for (const forbidden of negativePbs) {
         assert.equal(urls.has(forbidden), false, `poisoned PBS row must be deleted: ${forbidden}`);
       }
-      assert.equal(persisted.record?.articles.length, 21, "precision healing shrinks the inflated 26-row registry while newly verified catalog work may be merged");
+      assert.equal(persisted.record?.articles.length, 22, "precision healing shrinks the inflated registry while preserving the canonical book and verified article works");
+      const publisherBook = persisted.record?.articles.find(
+        (article) => article.url === "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/"
+      );
+      assert.equal(publisherBook?.content_kind, "book", "publisher product pages must be reclassified as non-textual books");
+      for (const forbidden of [
+        "https://www.goodreads.com/book/show/20758057-global-history-globally",
+        "https://www.goodreads.com/work/editions/32645067-empire-of-cotton",
+        "https://archive.org/details/empireofcottongl0000beck",
+        "https://www.svenbeckert.com/more-info",
+        "https://www.hist.uzh.ch/en/aktuelles/news/Book_talk_Capitalism_A_Global_History.html",
+      ]) {
+        assert.equal(urls.has(forbidden), false, `metadata/event notice must be healed out of the registry: ${forbidden}`);
+      }
       assert.equal(persisted.record?.bibliography_precision_version, 2);
     } finally {
       globalThis.fetch = originalFetch;

@@ -679,6 +679,59 @@ def test_layer1_native_rss_personal_blog_and_multi_author_feed_filtering():
     assert len(payload["articles"]) == 3
 
 
+def test_layer1_redirected_feed_resolves_relative_enclosures_against_final_url():
+    personal_html = """<!doctype html>
+    <html>
+      <head>
+        <title>Alice Chen</title>
+        <link rel="alternate" type="application/rss+xml" href="/feed.xml" />
+        <script type="application/ld+json">
+          {"@context":"https://schema.org","@type":"Person","name":"Alice Chen","image":"https://writer.example/portrait.jpg"}
+        </script>
+      </head>
+      <body><h1>Alice Chen</h1></body>
+    </html>
+    """
+    entries = []
+    for index in range(1, 4):
+        entries.append(
+            f"""<item><title>Capitalism Essay {index}</title><link>https://writer.example/2026/01/0{index}/capitalism-essay-{index}</link><pubDate>Thu, 0{index} Jan 2026 00:00:00 GMT</pubDate></item>"""
+        )
+    entries.append(
+        """<item><title>Book Talk: Capitalism. A Global History</title><link>https://writer.example/events/book-talk-capitalism</link><pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate><enclosure url="/audio/book-talk-capitalism" type="audio/mpeg"/></item>"""
+    )
+    redirected_rss = (
+        """<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Alice Chen</title>"""
+        + "".join(entries)
+        + """</channel></rss>"""
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str == "https://writer.example/":
+            return httpx.Response(200, text=personal_html, headers={"Content-Type": "text/html"})
+        if url_str == "https://writer.example/feed.xml":
+            return httpx.Response(302, headers={"Location": "https://cdn-feeds.writer.example/feed.xml"})
+        if url_str == "https://cdn-feeds.writer.example/feed.xml":
+            return httpx.Response(200, text=redirected_rss, headers={"Content-Type": "application/rss+xml"})
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    job, payload = enrich_author(
+        author_name="Alice Chen",
+        domain="writer.example",
+        rsshub_base_url="",
+        http_client=mock_client,
+        firecrawl_client=FirecrawlCloudAuthorClient(api_key="", http_client=mock_client),
+    )
+
+    assert job.status == AuthorEnrichmentJob.Status.COMPLETED
+    assert payload is not None
+    recording = next(a for a in payload["articles"] if a["title"].startswith("Book Talk:"))
+    assert recording["content_kind"] == "podcast"
+    assert recording["audio_url"] == "https://cdn-feeds.writer.example/audio/book-talk-capitalism"
+
+
 def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
     """When Layer 1 has no RSS/avatar, Layer 2 Firecrawl Cloud runs Search -> Scrape -> Map -> Batch Scrape -> Crawl -> Monitor."""
     recorded_calls: list[tuple[str, str, dict]] = []
@@ -1358,6 +1411,66 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
 # ---------------------------------------------------------------------------
 # 6. First-Page 20 Articles, Cursor Pagination, Content Kinds & Dedup Ledger
 # ---------------------------------------------------------------------------
+
+
+def test_academic_book_chapter_rows_remain_articles_in_kind_filter(author_api_client):
+    author = AuthorProfile.objects.create(
+        display_name="Chapter Author",
+        normalized_name="chapter author",
+        primary_domain="academic.example.edu",
+        article_count=1,
+    )
+    canonical_url = "https://academic.example.edu/book/4463/chapter/123456"
+    AuthorArticle.objects.create(
+        author=author,
+        canonical_url=canonical_url,
+        url_hash=hash_identity_url(canonical_url),
+        title="Capitalism and the Countryside",
+        source_domain="academic.example.edu",
+        content_kind="article",
+    )
+
+    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article")
+    assert article_resp.status_code == 200
+    article_page = article_resp.json()
+    assert article_page["articles"][0]["content_kind"] == "article"
+    assert article_page["articles"][0]["url"] == canonical_url
+
+    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book")
+    assert book_resp.status_code == 200
+    assert book_resp.json()["articles"] == []
+
+
+def test_legacy_publisher_book_rows_filter_by_normalized_book_kind(author_api_client):
+    author = AuthorProfile.objects.create(
+        display_name="Sven Beckert",
+        normalized_name="sven beckert",
+        primary_domain="aeon.co",
+        article_count=1,
+    )
+    canonical_url = "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/"
+    AuthorArticle.objects.create(
+        author=author,
+        canonical_url=canonical_url,
+        url_hash=hash_identity_url(canonical_url),
+        title="Empire of Cotton",
+        source_domain="penguinrandomhouse.com",
+        content_kind="article",  # legacy pre-classification stored kind
+    )
+
+    book_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=book")
+    assert book_resp.status_code == 200
+    book_page = book_resp.json()
+    assert book_page["returned_count"] == 1
+    assert book_page["articles"][0]["url"] == canonical_url
+    assert book_page["articles"][0]["content_kind"] == "book"
+
+    article_resp = author_api_client.get(f"/authors/{author.id}/articles?cursor=0&limit=20&kind=article")
+    assert article_resp.status_code == 200
+    article_page = article_resp.json()
+    assert article_page["returned_count"] == 0
+    assert article_page["articles"] == []
+
 
 
 def test_author_pagination_first_page_20_content_kinds_and_dedup_ledger(author_api_client):

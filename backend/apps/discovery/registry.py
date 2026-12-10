@@ -39,7 +39,8 @@ MAX_AUTHOR_PAGE_SIZE = 50
 MAX_PERSISTED_AUTHOR_ARTICLES = 200
 MAX_FETCHED_PAGE_URLS = 500
 MAX_NEXT_ARCHIVE_URLS = 100
-CANONICAL_CONTENT_KIND_ORDER = ("article", "podcast", "newsletter", "x_article", "video")
+CANONICAL_CONTENT_KIND_ORDER = ("article", "book", "podcast", "newsletter", "x_article", "video")
+_BOOK_EDITORIAL_CONTINUATION_SEGMENTS = frozenset({"article", "backmatter", "chapter", "chapter-abstract", "division", "frontmatter", "section"})
 VALID_AUTHOR_CONTENT_KINDS = frozenset(CANONICAL_CONTENT_KIND_ORDER)
 _TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "s"})
 
@@ -229,25 +230,45 @@ def _merge_url_lists(existing: list[str] | None, incoming: list[str]) -> list[st
     return _dedupe_urls([*(existing or []), *incoming])
 
 
+def _is_publisher_book_product_path(path: str) -> bool:
+    """Match canonical publisher product pages without classifying book chapters as books."""
+    segments = [segment for segment in (path or "").split("/") if segment]
+    for index in range(len(segments) - 1):
+        if not re.fullmatch(r"books?", segments[index], re.IGNORECASE):
+            continue
+        if not re.fullmatch(r"\d{5,}", segments[index + 1]):
+            continue
+        remainder = segments[index + 2 :]
+        if not remainder:
+            return True
+        if len(remainder) > 1:
+            return False
+        return remainder[0].lower() not in _BOOK_EDITORIAL_CONTINUATION_SEGMENTS
+    return False
+
+
 def normalize_content_kind(
     raw: str | None,
     *,
     url: str = "",
     audio_url: str = "",
 ) -> str:
-    """Normalize an AuthorArticle content_kind to the shared 5-value enum."""
+    """Normalize an AuthorArticle content_kind to the shared 6-value enum."""
     cleaned = str(raw or "").strip().lower()
     if cleaned == "podcast_episode":
         cleaned = "podcast"
     elif cleaned == "x_post":
         cleaned = "x_article"
-    if cleaned in VALID_AUTHOR_CONTENT_KINDS:
+    if cleaned and cleaned != "article" and cleaned in VALID_AUTHOR_CONTENT_KINDS:
         return cleaned
 
     if (audio_url or "").strip().startswith(("http://", "https://")):
         return "podcast"
 
     host = normalize_domain(url)
+    path = urlsplit(url).path if url else ""
+    if _is_publisher_book_product_path(path):
+        return "book"
     if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
         return "x_article"
     if host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com"):
@@ -1394,12 +1415,24 @@ def get_author_articles_page(
         raise ValueError(f"Unsupported content kind filter: {kind!r}")
 
     base_qs = AuthorArticle.objects.filter(author=author)
-    filtered_qs = base_qs if normalized_kind == "all" else base_qs.filter(content_kind=normalized_kind)
-    ordered_qs = filtered_qs.order_by(F("published_at").desc(nulls_last=True), "-created_at", "id")
+    ordered_rows = list(base_qs.order_by(F("published_at").desc(nulls_last=True), "-created_at", "id"))
 
-    all_total = base_qs.count()
-    filtered_total = all_total if normalized_kind == "all" else filtered_qs.count()
-    rows = list(ordered_qs[offset : offset + page_limit])
+    def effective_kind(row: AuthorArticle) -> str:
+        return normalize_content_kind(
+            row.content_kind,
+            url=row.canonical_url or "",
+            audio_url=row.audio_url or "",
+        )
+
+    filtered_rows = (
+        ordered_rows
+        if normalized_kind == "all"
+        else [row for row in ordered_rows if effective_kind(row) == normalized_kind]
+    )
+
+    all_total = len(ordered_rows)
+    filtered_total = len(filtered_rows)
+    rows = filtered_rows[offset : offset + page_limit]
     serialized = [serialize_author_article(row) for row in rows]
 
     content_kinds, source_domains = compute_author_article_facets(author)

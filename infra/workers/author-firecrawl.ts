@@ -59,7 +59,7 @@ export type FirecrawlEndpointName =
 
 export type FirecrawlTransportMode = "cf_ai_gateway_byok" | "direct" | "unconfigured";
 
-export type FirecrawlContentKind = "article" | "podcast" | "newsletter" | "x_article" | "video";
+export type FirecrawlContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video";
 
 export interface FirecrawlResolvedTransport {
   mode: FirecrawlTransportMode;
@@ -432,6 +432,18 @@ const RETAIL_SEARCH_PATH_RE = /(?:^|\/)s$/i;
 const RETAIL_PRODUCT_CATALOG_PATH_RE =
   /(?:^|\/)(?:dp|gp\/product|gp\/aw\/d|exec\/obidos\/asin|stores\/author)(?:\/|$)/i;
 const RETAIL_AUTHOR_ASIN_PATH_RE = /(?:^|\/)e\/B[0-9][0-9A-Z]{8}(?:\/|$)/;
+const BOOK_METADATA_CATALOG_PATH_RE = /(?:^|\/)(?:book\/show|work\/editions|works\/editions)(?:\/|$)/i;
+const BOOK_EDITORIAL_CONTINUATION_SEGMENTS = new Set([
+  "article",
+  "backmatter",
+  "chapter",
+  "chapter-abstract",
+  "division",
+  "frontmatter",
+  "section",
+]);
+const EVENT_NOTICE_TITLE_RE = /^(?:book talk|author talk|author event|book signing|webinar)\b|\b(?:book talk|author event|book signing)\s*[:\-–—]/i;
+const GENERIC_INFO_OR_EDITIONS_TITLE_RE = /^(?:more info|\d+\s+editions?)(?:\s*[|—–-]\s*.*)?$/i;
 const DOCUMENT_LIKE_PATH_RE = /(?:^|\/)(?:cv|curriculum-vitae|resume)(?:\/|$)/i;
 const UNCONDITIONAL_CV_TITLE_RE =
   /(?:\bcurriculum\s+vitae\b|\b(?:see|view|download)\s+.+\bcv\b)/i;
@@ -908,7 +920,7 @@ function sanitizeEditorialImageUrl(
 export function classifyFirecrawlContentKind(
   url: string,
   title?: string | null,
-  summary?: string | null,
+  _summary?: string | null,
   audioUrl?: string | null
 ): FirecrawlContentKind {
   const host = extractDomainFromUrl(url) || "";
@@ -957,9 +969,16 @@ export function classifyFirecrawlContentKind(
     return "newsletter";
   }
 
-  const combined = `${title || ""} ${summary || ""}`;
-  if (/\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b/i.test(combined)) {
+  // Episode wording is strong evidence only in the title. Summaries often mention an
+  // adjacent podcast episode while linking an ordinary written essay.
+  if (/\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b/i.test(title || "")) {
     return "podcast";
+  }
+
+  try {
+    if (isPublisherBookProductUrl(new URL(url))) return "book";
+  } catch {
+    // malformed URLs are rejected by the caller's work-item hygiene checks
   }
 
   return "article";
@@ -1400,6 +1419,7 @@ function isChromeOrBoilerplateTitle(
   if (!stripped) return true;
   const lower = stripped.toLowerCase();
   if (NON_ARTICLE_TITLES.has(lower)) return true;
+  if (GENERIC_INFO_OR_EDITIONS_TITLE_RE.test(stripped)) return true;
   if (PAGINATION_LABEL_RE.test(stripped)) return true;
   if (CONTRIBUTOR_DIRECTORY_TITLE_RE.test(stripped)) return true;
   if (BOILERPLATE_TEXT_RE.test(stripped)) return true;
@@ -1526,8 +1546,37 @@ function hasStaticAssetExtension(pathname: string): boolean {
   return false;
 }
 
+function isBookMetadataCatalogUrl(parsed: URL): boolean {
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (BOOK_METADATA_CATALOG_PATH_RE.test(cleanPath)) return true;
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+  // Scanned-item/object detail pages are bibliographic metadata or lending artifacts,
+  // not editorial text written for reading as an article.
+  if ((host === "archive.org" || host.endsWith(".archive.org")) && /^\/details\/[^/]+/i.test(cleanPath)) {
+    return true;
+  }
+  return false;
+}
+
+function isPublisherBookProductUrl(parsed: URL): boolean {
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    if (!/^books?$/i.test(segments[index])) continue;
+    if (!/^\d{5,}$/.test(segments[index + 1])) continue;
+    const remainder = segments.slice(index + 2);
+    if (remainder.length === 0) return true;
+    // Canonical publisher product pages usually have exactly one title slug after the numeric id.
+    // Deeper paths are often book chapters/articles (OUP-style `/book/<id>/chapter/<id>`), so
+    // fail conservative rather than excluding real textual works from the article target.
+    if (remainder.length > 1) return false;
+    return !BOOK_EDITORIAL_CONTINUATION_SEGMENTS.has(remainder[0].toLowerCase());
+  }
+  return false;
+}
+
 function isRetailOrBookstoreCatalogUrl(parsed: URL): boolean {
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (isBookMetadataCatalogUrl(parsed)) return true;
   if (RETAIL_SEARCH_PATH_RE.test(cleanPath)) {
     const sp = parsed.searchParams;
     if (sp.has("rh") || sp.has("k") || sp.has("field-keywords")) {
@@ -1625,6 +1674,7 @@ export function isCleanAuthorWorkItem(
   );
   const rawKind = (article.content_kind || "").trim().toLowerCase();
   const effectiveKind: FirecrawlContentKind =
+    rawKind === "book" ||
     rawKind === "podcast" ||
     rawKind === "newsletter" ||
     rawKind === "x_article" ||
@@ -1646,6 +1696,15 @@ export function isCleanAuthorWorkItem(
     return false;
   }
   if (isInstitutionalAwardNewsTitle(rawTitle, rawUrl)) return false;
+  if (
+    effectiveKind !== "book" &&
+    effectiveKind !== "podcast" &&
+    effectiveKind !== "video" &&
+    effectiveKind !== "x_article" &&
+    EVENT_NOTICE_TITLE_RE.test(rawTitle)
+  ) {
+    return false;
+  }
   if (isCvOrBookstoreTitle(rawTitle, parsed, cleanPublishedAt)) return false;
 
   const authorName = options?.authorName?.trim() || "";
@@ -1689,6 +1748,7 @@ function hasGenuineMultiAuthorWorkSignal(input: {
 }): boolean {
   if (input.publishedAt !== null) return true;
   if (
+    input.contentKind === "book" ||
     input.contentKind === "podcast" ||
     input.contentKind === "video" ||
     input.contentKind === "x_article"
@@ -1857,7 +1917,7 @@ function sortArchivePaginationUrls(urls: string[]): string[] {
  *
  * Extracts:
  *   - 20-30+ real works with title, absolute URL, published date, summary, cover image,
- *     per-item `source_domain`, and `content_kind` (`article | podcast | newsletter | x_article | video`).
+ *     per-item `source_domain`, and `content_kind` (`article | book | podcast | newsletter | x_article | video`).
  *   - Unseen pagination `nextArchiveUrls` (`?page=2`, `/page/2`, `Older`, `Next`), strictly
  *     filtering out any URL already present in `fetchedPageUrls`.
  *   - Author profile metadata (`display_name`, `bio`, `avatar_url`, `feed_url`, `same_as`).

@@ -1112,7 +1112,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
         ],
         article_count: 1,
         fetched_page_urls: ["https://syndicate-news.example/writers/elena-vance"],
-        next_archive_urls: ["https://syndicate-news.example/all-feed.atom?page=2"],
+        next_archive_urls: ["https://syndicate-news.example/writers/elena-vance/feed?page=2"],
         source: "none",
         enrichment_layer: "native_signals",
         enrichment_status: "partial",
@@ -1126,12 +1126,21 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input.url;
-        if (url === "https://syndicate-news.example/all-feed.atom?page=2") {
+        if (url === "https://syndicate-news.example/writers/elena-vance/feed?page=2") {
+          const wrongAuthorEntries = Array.from({ length: 30 }, (_, index) => `
+              <entry>
+                <title>Other Writer Archive ${index + 1}</title>
+                <link rel="alternate" href="https://syndicate-news.example/2026/other-writer-${index + 1}" />
+                <author><name>Marcus Reid</name></author>
+                <published>2026-08-09T09:00:00Z</published>
+                <summary>Must never appear on Elena's page or consume her archive slots.</summary>
+              </entry>`).join("\n");
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?>
             <feed xmlns="http://www.w3.org/2005/Atom">
-              <title>Syndicate News Feed</title>
-              <link rel="next" href="https://syndicate-news.example/all-feed.atom?page=3" />
+              <title>Elena Vance</title>
+              <link rel="next" href="https://syndicate-news.example/writers/elena-vance/feed?page=3" />
+              ${wrongAuthorEntries}
               <entry>
                 <title>Elena Archive Essay</title>
                 <link rel="alternate" href="https://syndicate-news.example/2026/elena-archive" />
@@ -1140,11 +1149,12 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
                 <summary>Archive essay by Elena.</summary>
               </entry>
               <entry>
-                <title>Other Writer Leakage Must Be Blocked</title>
-                <link rel="alternate" href="https://syndicate-news.example/2026/other-writer" />
-                <author><name>Marcus Reid</name></author>
-                <published>2026-08-09T09:00:00Z</published>
-                <summary>Must never appear on Elena's page.</summary>
+                <title>Book Talk: Elena Archive Recording</title>
+                <link rel="alternate" href="https://syndicate-news.example/events/elena-archive-recording" />
+                <link rel="enclosure" href="https://cdn.syndicate-news.example/audio/elena-archive-recording.mp3" type="audio/mpeg" />
+                <author><name>Elena Vance</name></author>
+                <published>2026-08-11T09:00:00Z</published>
+                <summary>Recorded archive talk by Elena.</summary>
               </entry>
             </feed>`,
             { status: 200, headers: { "Content-Type": "application/atom+xml" } }
@@ -1163,19 +1173,25 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       );
       assert.equal(resp.status, 200);
       const data = await resp.json();
-      assert.equal(data.fetched_new_count, 1);
-      assert.equal(data.articles.length, 1);
-      assert.equal(data.articles[0].title, "Elena Archive Essay");
+      assert.equal(data.fetched_new_count, 2);
+      assert.equal(data.articles.length, 2);
+      assert.deepEqual(
+        data.articles.map((a) => a.title),
+        ["Elena Archive Essay", "Book Talk: Elena Archive Recording"]
+      );
+      const recording = data.articles.find((a) => a.title === "Book Talk: Elena Archive Recording");
+      assert.equal(recording.content_kind, "podcast");
+      assert.equal(recording.audio_url, "https://cdn.syndicate-news.example/audio/elena-archive-recording.mp3");
       assert.equal(data.has_more, true);
-      assert.equal(data.next_cursor, "2");
+      assert.equal(data.next_cursor, "3");
 
       const stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
       assert.deepEqual(stored.record?.next_archive_urls, [
-        "https://syndicate-news.example/all-feed.atom?page=3",
+        "https://syndicate-news.example/writers/elena-vance/feed?page=3",
       ]);
       assert.ok(
         stored.record?.fetched_page_urls?.includes(
-          "https://syndicate-news.example/all-feed.atom?page=2"
+          "https://syndicate-news.example/writers/elena-vance/feed?page=2"
         )
       );
     } finally {

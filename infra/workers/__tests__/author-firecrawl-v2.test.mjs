@@ -297,7 +297,7 @@ describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Determin
     ]);
   });
 
-  it("classifies content_kind accurately across article, podcast, newsletter, x_article, and video", () => {
+  it("classifies content_kind accurately across article, book, podcast, newsletter, x_article, and video", () => {
     assert.equal(classifyFirecrawlContentKind("https://open.spotify.com/episode/abc123"), "podcast");
     assert.equal(classifyFirecrawlContentKind("https://podcasts.apple.com/us/podcast/ep/id1?i=2"), "podcast");
     assert.equal(
@@ -341,7 +341,98 @@ describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Determin
       classifyFirecrawlContentKind("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "Full Interview | Podcast"),
       "video"
     );
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://publisher.example/books/10461/empire-of-cotton-by-sven-beckert/",
+        "Empire of Cotton"
+      ),
+      "book"
+    );
     assert.equal(classifyFirecrawlContentKind("https://independent-essay.example/2026/11/slug"), "article");
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://example-daily.org/2026/01/08/the-old-order-is-dead",
+        "The Old Order Is Dead. Do Not Resuscitate.",
+        "The author also discusses this argument in a podcast episode released this week."
+      ),
+      "article",
+      "summary-only podcast mentions must not reclassify an ordinary essay"
+    );
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://example-daily.org/interviews/capitalism-conversation",
+        "Episode 42: Capitalism and the Modern State"
+      ),
+      "podcast"
+    );
+  });
+
+  it("separates publisher books from editorial text and rejects metadata or event notices", () => {
+    const publisherBookUrl = "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/";
+    assert.equal(classifyFirecrawlContentKind(publisherBookUrl, "Empire of Cotton"), "book");
+    assert.equal(
+      classifyFirecrawlContentKind("https://academic.example.edu/book/4463/chapter/123456", "Capitalism and the Countryside"),
+      "article",
+      "academic chapter paths must remain textual works rather than books"
+    );
+    assert.equal(
+      classifyFirecrawlContentKind("https://academic.example.edu/book/4463/chapter-abstract/123456", "Capitalism and the Countryside"),
+      "article",
+      "academic chapter abstracts must remain textual works rather than books"
+    );
+    assert.equal(
+      isCleanAuthorWorkItem(
+        { title: "Empire of Cotton", url: publisherBookUrl },
+        { authorName: "Sven Beckert", isPersonalSite: false }
+      ),
+      true,
+      "a canonical publisher book page may remain as a non-textual book work"
+    );
+
+    const rejected = [
+      {
+        title: "Global History, Globally: Research and Practice around the World",
+        url: "https://www.goodreads.com/book/show/20758057-global-history-globally",
+      },
+      {
+        title: "49 editions",
+        url: "https://www.goodreads.com/work/editions/32645067-empire-of-cotton",
+      },
+      {
+        title: "Empire of Cotton",
+        url: "https://archive.org/details/empireofcottongl0000beck",
+      },
+      {
+        title: "More Info | Mysite - Sven Beckert",
+        url: "https://www.svenbeckert.com/more-info",
+      },
+      {
+        title: "Book Talk: Capitalism. A Global History",
+        url: "https://www.hist.uzh.ch/en/aktuelles/news/Book_talk_Capitalism_A_Global_History.html",
+      },
+    ];
+    for (const item of rejected) {
+      assert.equal(
+        isCleanAuthorWorkItem(item, { authorName: "Sven Beckert", isPersonalSite: false }),
+        false,
+        `metadata/event notice must not enter the article bibliography: ${item.url}`
+      );
+    }
+
+    const nytArticle = "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html";
+    assert.equal(classifyFirecrawlContentKind(nytArticle, "The Old Order Is Dead. Do Not Resuscitate."), "article");
+    assert.equal(
+      isCleanAuthorWorkItem(
+        {
+          title: "The Old Order Is Dead. Do Not Resuscitate.",
+          url: nytArticle,
+          published_at: "2025-11-04T00:00:00.000Z",
+        },
+        { authorName: "Sven Beckert", isPersonalSite: false }
+      ),
+      true,
+      "real dated byline articles must remain eligible"
+    );
   });
 
   it("rejects .docx/.doc/.pdf CVs and retail bookstore search/product catalog URLs in scrape, /v2/search, and isCleanAuthorWorkItem, while classifying /audio/ episodes as podcast", async () => {
@@ -1088,6 +1179,11 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       assert.ok(
         !scrapedUrls.includes("https://scholars.example/people/beckert/publications"),
         "a shared surname nested under /people must not bypass complete-name bibliography verification"
+      );
+      assert.equal(
+        res.articles.find((article) => article.url === "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/")?.content_kind,
+        "book",
+        "publisher book-product pages must be preserved as books rather than counted as articles"
       );
       for (const expected of [
         "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html",

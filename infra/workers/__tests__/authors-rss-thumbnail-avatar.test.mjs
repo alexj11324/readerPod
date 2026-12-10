@@ -8,6 +8,7 @@ import {
   discoverAuthorViaLayer1,
   extractFeedItemCoverImage,
   fetchAndParseFeedWithPagination,
+  isFeedAuthoredByTarget,
   parseFeedDocument,
 } from "../author-rsshub.ts";
 import {
@@ -34,7 +35,9 @@ function buildRssPageXml({ channelTitle, channelImageUrl, channelImageSize, item
         <title><![CDATA[${item.title}]]></title>
         <link>${item.url}</link>
         <pubDate>${item.pubDate || "Tue, 08 Dec 2026 10:00:00 GMT"}</pubDate>
-        <dc:creator><![CDATA[${item.author || "Erica Klarreich"}]]></dc:creator>
+        ${(Array.isArray(item.author) ? item.author : [item.author || "Erica Klarreich"])
+          .map((author) => `<dc:creator><![CDATA[${author}]]></dc:creator>`)
+          .join("\n        ")}
         <description><![CDATA[<p>${item.summary || "Long-form science reporting."}</p>]]></description>
         ${
           item.coverUrl
@@ -395,6 +398,353 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("continues pagination when a feed page contains only filtered non-media notices", async () => {
+    const originalFetch = globalThis.fetch;
+    const requested = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        requested.push(url);
+        if (url === "https://blog.example/authors/ada-lovelace/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Ada Lovelace",
+              items: [
+                { title: "Book Talk: Event One", url: "https://blog.example/events/book-talk-1", author: "Ada Lovelace" },
+                { title: "Book Talk: Event Two", url: "https://blog.example/events/book-talk-2", author: "Ada Lovelace" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://blog.example/authors/ada-lovelace/feed/?paged=2") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Ada Lovelace",
+              items: [
+                { title: "A Real Essay About Computing", url: "https://blog.example/2026/01/08/real-essay-computing", author: "Ada Lovelace" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const direct = await fetchAndParseFeedWithPagination("https://blog.example/authors/ada-lovelace/feed/");
+      assert.equal(direct?.articles.length, 1, "notice-only first page must not terminate pagination");
+      assert.equal(direct?.articles[0].title, "A Real Essay About Computing");
+      assert.ok(requested.includes("https://blog.example/authors/ada-lovelace/feed/?paged=2"));
+
+      const discovered = await discoverAuthorViaLayer1({
+        domain: "blog.example",
+        authorName: "Ada Lovelace",
+        isPersonalSite: false,
+      });
+      assert.equal(discovered.layer, "native_rss", "feed ownership validation must not reject a notice-only first page");
+      assert.deepEqual(
+        discovered.articles.map((a) => a.title),
+        ["A Real Essay About Computing"]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses unfiltered byline evidence for wrong-author feeds and drops explicit conflicting rows", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://misconfigured.example/authors/alice-chen/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Site Wide Feed",
+              items: [
+                { title: "Book Talk: Noise One", url: "https://misconfigured.example/events/noise-1", author: "Bob Smith" },
+                { title: "Book Talk: Noise Two", url: "https://misconfigured.example/events/noise-2", author: "Bob Smith" },
+                { title: "Bob's Real Essay", url: "https://misconfigured.example/2026/01/08/bob-real-essay", author: "Bob Smith" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://mixed.example/authors/alice-chen/feed/") {
+          const bobEssays = Array.from({ length: 30 }, (_, index) => ({
+            title: `Bob's Real Essay ${index + 1}`,
+            url: `https://mixed.example/2026/01/${String((index % 28) + 1).padStart(2, "0")}/bob-real-essay-${index + 1}`,
+            author: "Bob Smith",
+          }));
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Mixed Author Feed",
+              items: [
+                ...bobEssays,
+                { title: "Book Talk: Noise One", url: "https://mixed.example/events/noise-1", author: "Bob Smith" },
+                { title: "Alice's Real Essay", url: "https://mixed.example/2026/01/08/alice-real-essay", author: "Alice Chen" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const wrongOnly = await discoverAuthorViaLayer1({
+        domain: "misconfigured.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(wrongOnly.layer, "none", "noise filtering must not erase wrong-author feed evidence");
+      assert.equal(wrongOnly.articles.length, 0);
+
+      const mixed = await discoverAuthorViaLayer1({
+        domain: "mixed.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(mixed.layer, "native_rss");
+      assert.deepEqual(
+        mixed.articles.map((a) => a.title),
+        ["Alice's Real Essay"],
+        "explicit conflicting bylines must not be appended or consume target work slots"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("validates feed ownership by target-bearing entries, not raw collaborator mention counts", async () => {
+    const rss = buildRssPageXml({
+      channelTitle: "Collaborative Essays",
+      items: [1, 2, 3].map((index) => ({
+        title: `Collaborative Essay ${index}`,
+        url: `https://mixed.example/essays/collaborative-${index}`,
+        author: ["Alice Chen", "Bob Smith", "Carol Jones"],
+      })),
+    });
+    const parsed = parseFeedDocument(
+      rss,
+      "https://mixed.example/authors/alice-chen/feed/",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 3);
+    assert.equal(
+      isFeedAuthoredByTarget(parsed, "Alice Chen"),
+      true,
+      "target appearing on every coauthored entry must not lose to collaborator mention count"
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://mixed.example/authors/alice-chen/feed/") {
+          return new Response(rss, { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1({
+        domain: "mixed.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(discovered.layer, "native_rss");
+      assert.equal(discovered.articles.length, 3);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat an RSS channel managing editor as per-entry authorship evidence", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Alice Chen Essays</title>
+          <managingEditor>editor@mixed.example (Morgan Editor)</managingEditor>
+          <item>
+            <title>First Essay</title>
+            <link>https://mixed.example/alice/first-essay</link>
+            <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+          </item>
+          <item>
+            <title>Second Essay</title>
+            <link>https://mixed.example/alice/second-essay</link>
+            <pubDate>Tue, 08 Dec 2026 11:00:00 GMT</pubDate>
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://mixed.example/authors/alice-chen/feed/",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 2);
+    assert.equal(parsed?.articles[0].author_name, null, "managingEditor must not be credited as the item writer");
+    assert.equal(
+      isFeedAuthoredByTarget(parsed, "Alice Chen"),
+      true,
+      "missing item bylines must remain neutral; a channel editor is not a conflicting writer"
+    );
+  });
+
+
+  it("uses inherited Atom and JSON Feed default authors as ownership evidence", () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Bob Smith Essays</title>
+        <author><name>Bob Smith</name></author>
+        <entry><title>Bob Essay One</title><link href="https://mixed.example/bob/essay-one"/><updated>2026-01-01T00:00:00Z</updated></entry>
+        <entry><title>Bob Essay Two</title><link href="https://mixed.example/bob/essay-two"/><updated>2026-01-02T00:00:00Z</updated></entry>
+      </feed>`;
+    const atomParsed = parseFeedDocument(
+      atom,
+      "https://mixed.example/authors/alice-chen/feed.atom",
+      "application/atom+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(atomParsed?.articles.length, 0, "inherited conflicting Atom default authors must be filtered");
+    assert.equal(isFeedAuthoredByTarget(atomParsed, "Alice Chen"), false);
+
+    const jsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Bob Smith Essays",
+      authors: [{ name: "Bob Smith" }],
+      items: [1, 2].map((index) => ({
+        id: `https://mixed.example/bob/json-essay-${index}`,
+        url: `https://mixed.example/bob/json-essay-${index}`,
+        title: `Bob JSON Essay ${index}`,
+        date_published: "2026-01-01T00:00:00Z",
+      })),
+    });
+    const jsonParsed = parseFeedDocument(
+      jsonFeed,
+      "https://mixed.example/authors/alice-chen/feed.json",
+      "application/feed+json",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(jsonParsed?.articles.length, 0, "inherited conflicting JSON Feed default authors must be filtered");
+    assert.equal(isFeedAuthoredByTarget(jsonParsed, "Alice Chen"), false);
+
+    const overrideJsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Mixed Essays",
+      authors: [{ name: "Bob Smith" }],
+      items: [{
+        id: "https://mixed.example/alice/override-essay",
+        url: "https://mixed.example/alice/override-essay",
+        title: "Alice Override Essay",
+        date_published: "2026-01-01T00:00:00Z",
+        authors: [{ name: "Alice Chen" }],
+      }],
+    });
+    const overrideParsed = parseFeedDocument(
+      overrideJsonFeed,
+      "https://mixed.example/authors/alice-chen/feed.json",
+      "application/feed+json",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(overrideParsed?.articles.length, 1, "explicit item authors must override the feed default");
+    assert.equal(isFeedAuthoredByTarget(overrideParsed, "Alice Chen"), true);
+  });
+
+  it("uses Atom source bylines before enclosing feed defaults for syndicated entries", () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Aggregate Feed</title>
+        <author><name>Bob Smith</name></author>
+        <entry>
+          <title>Syndicated Alice Essay</title>
+          <link href="https://aggregate.example/syndicated-alice-essay"/>
+          <updated>2026-01-01T00:00:00Z</updated>
+          <source>
+            <title>Alice Chen Essays</title>
+            <author><name>Alice Chen</name></author>
+          </source>
+        </entry>
+      </feed>`;
+    const parsed = parseFeedDocument(
+      atom,
+      "https://aggregate.example/feed.atom",
+      "application/atom+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 1, "source byline must not be replaced by the enclosing feed default");
+    assert.equal(parsed?.articles[0].author_name, "Alice Chen");
+    assert.deepEqual(parsed?.articles[0].byline_authors, ["Alice Chen"]);
+  });
+
+  it("does not replace URL-only JSON item authorship with feed default names", () => {
+    const jsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Mixed Essays",
+      authors: [{ name: "Bob Smith" }],
+      items: [{
+        id: "https://mixed.example/alice/url-only-author",
+        url: "https://mixed.example/alice/url-only-author",
+        title: "URL-only Author Essay",
+        date_published: "2026-01-01T00:00:00Z",
+        authors: [{ url: "https://alice.example/about" }],
+      }],
+    });
+    const parsed = parseFeedDocument(
+      jsonFeed,
+      "https://mixed.example/feed.json",
+      "application/feed+json",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 1, "unreadable explicit authorship must remain neutral rather than become Bob Smith");
+    assert.equal(parsed?.articles[0].author_name, null, "feed default must not be displayed as the item writer");
+    assert.equal(parsed?.articles[0].byline_authors, undefined);
+  });
+
+  it("preserves Media RSS audio playback links without an enclosure", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel><title>Writer Feed</title>
+          <item>
+            <title>Book Talk: Capitalism. A Global History</title>
+            <link>https://writer.example/events/book-talk-capitalism</link>
+            <pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate>
+            <media:content url="https://cdn.writer.example/audio/book-talk-capitalism.mp3" medium="audio" type="audio/mpeg" />
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://writer.example/feed.xml", "application/rss+xml");
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(parsed?.articles[0].content_kind, "podcast");
+    assert.equal(parsed?.articles[0].audio_url, "https://cdn.writer.example/audio/book-talk-capitalism.mp3");
+  });
+
+
+  it("preserves extensionless Media RSS recordings marked only by medium", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel><title>Writer Feed</title>
+          <item>
+            <title>Book Talk: Extensionless Recording</title>
+            <link>https://writer.example/events/extensionless-recording</link>
+            <pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate>
+            <media:content url="https://cdn.writer.example/audio/book-talk-capitalism" medium="audio" />
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://writer.example/feed.xml", "application/rss+xml");
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(parsed?.articles[0].content_kind, "podcast");
+    assert.equal(parsed?.articles[0].audio_url, "https://cdn.writer.example/audio/book-talk-capitalism");
   });
 
   it("rejects misconfigured CMS feeds that serve unrelated site-wide authors on an author slug URL", async () => {

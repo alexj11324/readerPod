@@ -3559,6 +3559,8 @@ async function discoverPersonalWebsiteForWriter(
         source_domain: extractArticleOwnDomain(a.url, candidateDomain),
         source_name: a.source_name || authorName,
         cover_image_url: a.cover_image_url,
+        content_kind: a.content_kind,
+        audio_url: a.audio_url ?? null,
       })
     );
   }
@@ -3682,7 +3684,7 @@ function buildAuthorJsonResponse(
   });
 }
 
-function countEditorialBibliographyWorks(
+export function countEditorialBibliographyWorks(
   articles:
     | ReadonlyArray<{
         title: string;
@@ -3690,11 +3692,17 @@ function countEditorialBibliographyWorks(
         content_kind?: AuthorContentKind;
         audio_url?: string | null;
         x_article_verified?: boolean;
+        published_at?: string | null;
+        summary?: string | null;
       }>
     | undefined
 ): number {
   if (!Array.isArray(articles)) return 0;
   return articles.filter((article) => {
+    // Count only items that pass objective editorial hygiene. Intermediate archive/index
+    // extraction can see catalog, event, chrome, or award-news links before createArticleAppender
+    // drops them; counting those rows here would prematurely stop archive/targeted discovery.
+    if (!isCleanAuthorWorkItem(article, { isPersonalSite: true })) return false;
     const kind = normalizeAuthorContentKind(article.content_kind, {
       url: article.url,
       title: article.title,
@@ -3801,7 +3809,7 @@ async function enqueueIncompleteAuthorRevalidation(
   }
 }
 
-function createArticleAppender(
+export function createArticleAppender(
   maxCount = MAX_RESOLVED_ARTICLES,
   cleanOptions?: { authorName?: string | null; isPersonalSite?: boolean }
 ) {
@@ -3845,7 +3853,7 @@ function createArticleAppender(
     if (!isCleanAuthorWorkItem(article, cleanOptions)) return;
     const normalized = normalizeRegistryArticle(article);
     const urlKey = canonicalizeArticleUrlForDedup(normalized.url);
-    const titleKey = normalized.title.trim().toLowerCase();
+    const titleKey = `${normalized.content_kind}:${normalized.title.trim().toLowerCase()}`;
     if (!urlKey || !titleKey) return;
 
     const existingIdx = indexByUrl.get(urlKey) ?? indexByTitle.get(titleKey);
@@ -5160,6 +5168,8 @@ async function enrichMultiAuthorWriter(
       source_domain: extractArticleOwnDomain(a.url, domain),
       source_name: a.source_name || domain,
       cover_image_url: a.cover_image_url,
+      content_kind: a.content_kind,
+      audio_url: a.audio_url ?? null,
     });
   }
 
@@ -5688,6 +5698,8 @@ async function enrichPersonalSiteAuthor(
       source_domain: extractArticleOwnDomain(a.url, domain),
       source_name: a.source_name || (displayName !== domain ? displayName : domain),
       cover_image_url: a.cover_image_url,
+      content_kind: a.content_kind,
+      audio_url: a.audio_url ?? null,
     });
   }
 
@@ -6171,7 +6183,10 @@ export async function fetchIncrementalArchivePage(
       (trimmed.startsWith("{") && trimmed.includes("jsonfeed.org"));
 
     if (looksLikeFeed) {
-      const parsed = parseFeedDocument(rawText, finalUrl, contentType, MAX_PERSISTED_AUTHOR_ARTICLES);
+      const parsed = parseFeedDocument(rawText, finalUrl, contentType, MAX_PERSISTED_AUTHOR_ARTICLES, {
+        authorName: context.authorName,
+        isPersonalSite: context.isPersonalSite,
+      });
       if (parsed) {
         const allowAllAuthors =
           context.isPersonalSite || isAuthorScopedFeedUrl(finalUrl, context.authorName);
@@ -6189,6 +6204,8 @@ export async function fetchIncrementalArchivePage(
             cover_image_url: a.cover_image_url,
             source_domain: extractArticleOwnDomain(a.url, pageDomain),
             source_name: a.source_name || pageDomain,
+            content_kind: a.content_kind,
+            audio_url: a.audio_url ?? null,
           })
         );
         const discoveredNextUrls = extractNextFeedUrlsFromFeedDocument(rawText, finalUrl);
@@ -6308,7 +6325,7 @@ export async function handleAuthorArticlesPage(
     return Response.json(
       {
         code: "INVALID_CONTENT_KIND",
-        message: "kind must be one of all, article, podcast, newsletter, x_article, video.",
+        message: "kind must be one of all, article, book, podcast, newsletter, x_article, video.",
       },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );

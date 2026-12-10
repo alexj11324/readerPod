@@ -265,7 +265,7 @@ All Author & Publisher Registry tables store strictly **Zone A public metadata**
 - Key: `discover:cold_start:v1:<lang_or_orig>` (TTL: 5 minutes) — caches the non-personalized cold-start `Top Picks`, `Trending`, and `Timeless Classics` section payloads so anonymous and first-launch users get sub-100ms edge responses without waking Django Containers unnecessarily.
 
 ### Cloudflare R2 Author Registry Index & Avatar Mirror/CDN (Zone A, `ADR-0020`)
-- `authors/by-id/<author_id>.json` — Full `AuthorRegistryRecord` JSON for `< 100ms` O(1) read-through (`GET /v1/authors/{author_id}` and `GET /v1/authors/resolve`), with 24h freshness window and Stale-While-Revalidate (`stale_while_revalidate: true`).
+- `authors/by-id/<author_id>.json` — Full `AuthorRegistryRecord` JSON for `< 100ms` O(1) read-through (`GET /v1/authors/{author_id}` and `GET /v1/authors/resolve`), with 24h freshness window and Stale-While-Revalidate (`stale_while_revalidate: true`). Registry articles carry canonical `content_kind` (`article|book|podcast|newsletter|x_article|video`); textual bibliography targets count only `article`, `newsletter`, and verified long-form `x_article` entries.
 - `authors/by-key/<domain>::<normalized_name>.json` — Composite writer index record guaranteeing strict multi-author isolation (never keyed by bare domain for multi-author publications).
 - `authors/avatars/<sha256>.<ext>` — R2-mirrored author portraits (permitted licenses only per `ADR-0012`, image magic-byte & `Content-Type` validated, `<= 2 MB` size cap), served via `GET /v1/authors/avatar/{key}` with `Cache-Control: public, max-age=604800, immutable`.
 
