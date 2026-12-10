@@ -1,14 +1,6 @@
 import type { Env } from "./index";
-
-export type VertexGeminiCaller = (
-  env: Env,
-  sys: string,
-  user: string,
-  mime?: string,
-  schema?: Record<string, unknown>,
-  thinkingLevel?: "LOW" | "MEDIUM" | "HIGH",
-  attribution?: { action?: string; trigger?: "user_request_entity_resolve" }
-) => Promise<string>;
+import { generateEntityResolution } from "./ai/entity";
+import { EdgeBudgetAdmissionError } from "./cost-budget-guard";
 
 export interface EntityResolvePayload {
   domain: string;
@@ -37,13 +29,6 @@ interface ExtractedHtmlHints {
   jsonLdIsPerson: boolean;
 }
 
-interface GeminiEntityResponse {
-  display_name?: string;
-  is_personal_site?: boolean;
-  feed_url?: string;
-  avatar_url?: string;
-}
-
 interface CloudflareCacheStorage extends CacheStorage {
   readonly default?: Cache;
 }
@@ -53,16 +38,6 @@ const CACHE_TTL_SECONDS = 604800; // 7 days
 const FETCH_TIMEOUT_MS = 5000;
 const MAX_HTML_CHARS = 200_000;
 
-const ENTITY_RESOLVE_SCHEMA: Record<string, unknown> = {
-  type: "OBJECT",
-  properties: {
-    display_name: { type: "STRING" },
-    is_personal_site: { type: "BOOLEAN" },
-    feed_url: { type: "STRING" },
-    avatar_url: { type: "STRING" },
-  },
-  required: ["display_name", "is_personal_site"],
-};
 
 function getEdgeCache(): Cache | null {
   const storage: CloudflareCacheStorage | undefined =
@@ -426,8 +401,7 @@ function parseCachedPayload(raw: unknown): EntityResolvePayload | null {
 
 export async function handleEntityResolve(
   request: Request,
-  env: Env,
-  callVertexGemini: VertexGeminiCaller
+  env: Env
 ): Promise<Response> {
   let body: EntityResolveRequestBody;
   try {
@@ -538,16 +512,11 @@ export async function handleEntityResolve(
     });
 
     try {
-      const rawGemini = await callVertexGemini(
+      const parsed = await generateEntityResolution({
         env,
-        sysInstruction,
+        instructions: sysInstruction,
         userPrompt,
-        "application/json",
-        ENTITY_RESOLVE_SCHEMA,
-        "LOW",
-        { action: "entity:resolve_domain", trigger: "user_request_entity_resolve" }
-      );
-      const parsed = JSON.parse(rawGemini) as GeminiEntityResponse;
+      });
       if (parsed.display_name && parsed.display_name.trim()) {
         displayName = parsed.display_name.trim();
       }
@@ -560,8 +529,14 @@ export async function handleEntityResolve(
       if (!avatarUrl && parsed.avatar_url) {
         avatarUrl = resolveAbsoluteUrl(parsed.avatar_url, baseUrl);
       }
-    } catch {
-      // Fallback cleanly when Vertex AI is unavailable
+    } catch (err) {
+      if (err instanceof EdgeBudgetAdmissionError) {
+        return Response.json(
+          { code: err.reason.toUpperCase(), message: err.message, sku_id: err.skuId },
+          { status: err.httpStatus }
+        );
+      }
+      // Fallback cleanly when the AI provider is unavailable
     }
   }
 

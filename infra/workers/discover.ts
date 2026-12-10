@@ -78,7 +78,6 @@ export interface DiscoverEnv extends PostHogEnv, JevEnv {
   FIRECRAWL_API_KEY?: string;
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
-  CF_VERTEX_PROJECT_ID?: string;
   GOOGLE_DISCOVERY_ENGINE_PROJECT_ID?: string;
   GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN?: string;
   GOOGLE_RANKING_API_KEY?: string;

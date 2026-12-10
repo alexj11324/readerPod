@@ -63,7 +63,8 @@ import {
   handleAIFolioChatUIMessageStream,
 } from "./ai/folio-chat";
 import type { ModelMessage } from "ai";
-import { edgeAIGatewayMetadata, type EdgeVertexAIGatewayTrigger } from "./ai/gateway-metadata";
+import { generateBlockTranslationsStructured, streamBlockTranslationsStructured } from "./ai/translation";
+import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
@@ -98,7 +99,6 @@ import {
 import type { AiBindingLike } from "./jev";
 import {
   admitEdgeFishTtsCall,
-  admitEdgeVertexCall,
   EdgeBudgetAdmissionError,
   type CostGuardEnv,
 } from "./cost-budget-guard";
@@ -108,11 +108,9 @@ import {
   type MarkdownSidecar,
 } from "./markdown-content";
 import {
-  BLOCK_TRANSLATION_SCHEMA,
   FOLIO_QA_AI_PROMPT_VERSION,
   FOLIO_SUMMARY_PROMPT_VERSION,
   NO_TRANSLATION_NEEDED_SENTINEL,
-  STREAM_BATCH_SEPARATOR,
   TRANSLATION_PROMPT_VERSION,
   buildBlockTranslationSystemInstruction,
   buildBlockTranslationUserPrompt,
@@ -162,11 +160,6 @@ export interface Env
   CF_AIG_BYOK_ALIAS?: string;
   CF_AIG_FIRECRAWL_PROVIDER?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
-  CF_VERTEX_PROJECT_ID?: string;
-  CF_VERTEX_REGION?: string;
-  CF_VERTEX_HEDGE_REGION?: string;
-  TRANSLATION_HEDGE_DELAY_MS?: string;
-  FOLIO_HEDGE_DELAY_MS?: string;
   AI_GATEWAY_MODEL?: string;
   FISH_TTS_MODEL?: string;
   FISH_TTS_HEDGE_DELAY_MS?: string;
@@ -724,502 +717,7 @@ export function checkEdgeRateLimit(
   return null;
 }
 
-export function stripJsonCodeFences(raw: string): string {
-  const trimmed = raw.trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
-  return fenced ? fenced[1].trim() : trimmed;
-}
-
 const VERTEX_MODEL = "gemini-3.8-flash";
-
-export type GeminiThinkingLevel = "LOW" | "MEDIUM" | "HIGH";
-
-const VERTEX_RETRY_BASE_DELAYS_MS = [400, 900] as const;
-const VERTEX_MAX_RETRY_AFTER_MS = 3_000;
-
-function computeVertexRetryDelayMs(attempt: number, retryAfterHeader: string | null): number {
-  const raw = retryAfterHeader?.trim() || "";
-  if (raw) {
-    const seconds = Number(raw);
-    if (Number.isFinite(seconds) && seconds >= 0 && seconds * 1000 <= VERTEX_MAX_RETRY_AFTER_MS) {
-      return Math.round(seconds * 1000);
-    }
-    const parsedDate = Date.parse(raw);
-    if (Number.isFinite(parsedDate)) {
-      const deltaMs = parsedDate - Date.now();
-      if (deltaMs >= 0 && deltaMs <= VERTEX_MAX_RETRY_AFTER_MS) {
-        return deltaMs;
-      }
-    }
-  }
-  const baseMs = VERTEX_RETRY_BASE_DELAYS_MS[Math.min(attempt, VERTEX_RETRY_BASE_DELAYS_MS.length - 1)];
-  const jitterMs = crypto.getRandomValues(new Uint32Array(1))[0] % 150;
-  return baseMs + jitterMs;
-}
-
-interface GroundingSource {
-  title: string;
-  url: string;
-}
-
-interface VertexGeminiResult {
-  text: string;
-  groundingUsed: boolean;
-  groundingQueries: string[];
-  groundingSources: GroundingSource[];
-}
-
-interface VertexGeminiOptions {
-  responseMimeType?: string;
-  responseSchema?: Record<string, unknown>;
-  thinkingLevel?: GeminiThinkingLevel;
-  temperature?: number;
-  enableGoogleSearch?: boolean;
-  action?: string;
-  trigger?: EdgeVertexAIGatewayTrigger;
-}
-
-export async function callVertexGeminiDetailed(
-  env: Env,
-  systemInstruction: string,
-  userPrompt: string,
-  options: VertexGeminiOptions = {}
-): Promise<VertexGeminiResult> {
-  const accountId = env.CF_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
-  const gatewayId = env.CF_AIG_GATEWAY_ID || "readerpod-ai-gateway";
-  const projectId = env.CF_VERTEX_PROJECT_ID || "crucial-robot-487704-q4";
-  const region = env.CF_VERTEX_REGION || "global";
-  const token = env.CF_AIG_TOKEN || "";
-  if (!token) {
-    throw new Error("CF_AIG_TOKEN is not configured");
-  }
-
-  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${VERTEX_MODEL}:generateContent`;
-  const action = options.action || "edge:vertex_generate_content";
-  const trigger = options.trigger || "user_tap_translate";
-  const admission = admitEdgeVertexCall(env, {
-    action,
-    promptChars: systemInstruction.length + userPrompt.length,
-    endpoint,
-    trigger,
-  });
-  const generationConfig: Record<string, unknown> = {
-    temperature: options.temperature ?? 0.15,
-    thinkingConfig: { thinkingLevel: options.thinkingLevel ?? "LOW" },
-  };
-  if (options.responseMimeType) {
-    generationConfig.responseMimeType = options.responseMimeType;
-  }
-  if (options.responseSchema) {
-    generationConfig.responseSchema = options.responseSchema;
-  }
-
-  const requestBody: Record<string, unknown> = {
-    systemInstruction: { parts: [{ text: systemInstruction }] },
-    contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-    generationConfig,
-  };
-  if (options.enableGoogleSearch) {
-    requestBody.tools = [{ googleSearch: {} }];
-  }
-
-  const serializedBody = JSON.stringify(requestBody);
-  let resp: Response | undefined;
-  try {
-    for (let attempt = 0; attempt <= VERTEX_RETRY_BASE_DELAYS_MS.length; attempt += 1) {
-      resp = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "cf-aig-authorization": `Bearer ${token}`,
-          "cf-aig-metadata": edgeAIGatewayMetadata(action, trigger),
-        },
-        body: serializedBody,
-      });
-
-      if (resp.ok) {
-        break;
-      }
-
-      const errText = await resp.text();
-      const isRetryable = resp.status === 429 || resp.status === 503;
-      if (isRetryable && attempt < VERTEX_RETRY_BASE_DELAYS_MS.length) {
-        const delayMs = computeVertexRetryDelayMs(attempt, resp.headers.get("Retry-After"));
-        if (delayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
-        }
-        continue;
-      }
-
-      throw new Error(`Vertex AI HTTP ${resp.status}: ${errText.slice(0, 300)}`);
-    }
-
-    if (!resp || !resp.ok) {
-      throw new Error("Vertex AI request failed after retries");
-    }
-  } catch (err) {
-    admission.guard.reconcile(admission.reservation.reservationId, {
-      succeeded: false,
-      cancelled: true,
-      reason: "vertex_generate_error",
-    });
-    throw err;
-  }
-  admission.guard.reconcile(admission.reservation.reservationId, {
-    succeeded: true,
-    reason: "vertex_generate_ok",
-  });
-
-  const data = (await resp.json()) as {
-    candidates?: Array<{
-      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-      groundingMetadata?: {
-        webSearchQueries?: string[];
-        groundingChunks?: Array<{
-          web?: { uri?: string; title?: string };
-        }>;
-      };
-    }>;
-  };
-  const candidate = data.candidates?.[0];
-  const text =
-    candidate?.content?.parts
-      ?.map((p) => (p.thought === true ? "" : (p.text ?? "")))
-      .join("")
-      .trim() || "";
-  if (!text) {
-    throw new Error("Vertex AI returned empty text");
-  }
-
-  const gm = candidate?.groundingMetadata;
-  const groundingQueries = Array.isArray(gm?.webSearchQueries)
-    ? gm!.webSearchQueries.map((q) => q.trim()).filter(Boolean)
-    : [];
-  const seenUrls = new Set<string>();
-  const groundingSources: GroundingSource[] = [];
-  for (const chunk of gm?.groundingChunks || []) {
-    const uri = (chunk.web?.uri || "").trim();
-    if (!uri || seenUrls.has(uri)) continue;
-    seenUrls.add(uri);
-    groundingSources.push({
-      title: (chunk.web?.title || uri).trim(),
-      url: uri,
-    });
-    if (groundingSources.length >= 6) break;
-  }
-
-  return {
-    text,
-    groundingUsed: groundingSources.length > 0 || groundingQueries.length > 0,
-    groundingQueries,
-    groundingSources,
-  };
-}
-
-const ALLOWED_VERTEX_REGIONS = new Set(["global", "us"]);
-
-function sanitizeVertexRegion(raw: string | undefined): string | undefined {
-  const cleaned = (raw || "").trim().toLowerCase();
-  return ALLOWED_VERTEX_REGIONS.has(cleaned) ? cleaned : undefined;
-}
-
-async function callVertexGeminiStreamResponse(
-  env: Env,
-  systemInstruction: string,
-  userPrompt: string,
-  options: {
-    region?: string;
-    temperature?: number;
-    thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
-    signal?: AbortSignal;
-    action?: string;
-    trigger?: EdgeVertexAIGatewayTrigger;
-  } = {}
-): Promise<Response> {
-  const accountId = env.CF_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
-  const gatewayId = env.CF_AIG_GATEWAY_ID || "readerpod-ai-gateway";
-  const projectId = env.CF_VERTEX_PROJECT_ID || "crucial-robot-487704-q4";
-  const region = options.region || env.CF_VERTEX_REGION || "global";
-  const token = env.CF_AIG_TOKEN || "";
-  if (!token) {
-    throw new Error("CF_AIG_TOKEN is not configured");
-  }
-
-  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${VERTEX_MODEL}:streamGenerateContent?alt=sse`;
-  const action = options.action || "edge:vertex_stream_generate";
-  const trigger = options.trigger || "user_tap_translate";
-  const admission = admitEdgeVertexCall(env, {
-    action,
-    promptChars: systemInstruction.length + userPrompt.length,
-    endpoint,
-    trigger,
-  });
-  const requestBody = {
-    systemInstruction: { parts: [{ text: systemInstruction }] },
-    contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-    generationConfig: {
-      temperature: options.temperature ?? 0.15,
-      thinkingConfig: { thinkingLevel: options.thinkingLevel ?? "LOW" },
-    },
-  };
-
-  let resp: Response;
-  try {
-    resp = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "text/event-stream",
-        "cf-aig-authorization": `Bearer ${token}`,
-        "cf-aig-skip-cache": "true",
-        "cf-aig-metadata": edgeAIGatewayMetadata(action, trigger),
-      },
-      body: JSON.stringify(requestBody),
-      signal: options.signal,
-    });
-  } catch (err) {
-    admission.guard.reconcile(admission.reservation.reservationId, {
-      succeeded: false,
-      cancelled: true,
-      reason: "vertex_stream_fetch_error",
-    });
-    throw err;
-  }
-
-  if (!resp.ok) {
-    admission.guard.reconcile(admission.reservation.reservationId, {
-      succeeded: false,
-      cancelled: true,
-      reason: `vertex_stream_http_${resp.status}`,
-    });
-    const errText = await resp.text().catch(() => "");
-    throw new Error(`Vertex AI stream (${region}) HTTP ${resp.status}: ${errText.slice(0, 300)}`);
-  }
-  admission.guard.reconcile(admission.reservation.reservationId, {
-    succeeded: true,
-    reason: "vertex_stream_ok",
-  });
-  return resp;
-}
-
-const DEFAULT_STREAM_HEDGE_DELAY_MS = 2_500;
-const STREAM_HEDGE_MAX_ATTEMPTS = 3;
-
-interface HedgedVertexStreamWinner {
-  reader: ReadableStreamDefaultReader<Uint8Array>;
-  firstChunk: Uint8Array;
-  attemptsLaunched: number;
-  winnerAttempt: number;
-  winnerRegion: string;
-  abortWinner: () => void;
-}
-
-/**
- * Same-model hedged SSE opener for Vertex AI (`gemini-3.8-flash`).
- *
- * When a healthy replica answers in <2.5s, only 1 upstream request is ever sent (0% overhead).
- * When a request lands on a congested `locations/global` replica that stalls before emitting
- * its first chunk, parallel hedged requests on the exact same `gemini-3.8-flash` model launch
- * at T=2.5s (and T=5.5s if needed). If an attempt fails fast (e.g., 404 on a regional endpoint
- * or 503), the next attempt launches immediately without waiting for the timer.
- */
-async function openHedgedVertexGeminiStream(
-  env: Env,
-  systemInstruction: string,
-  userPrompt: string,
-  options: {
-    temperature?: number;
-    thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
-    signal?: AbortSignal;
-    action?: string;
-    trigger?: EdgeVertexAIGatewayTrigger;
-  } = {}
-): Promise<HedgedVertexStreamWinner> {
-  const primaryRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
-  const defaultHedgeRegion = primaryRegion === "global" ? "us" : "global";
-  const hedgeRegion = sanitizeVertexRegion(env.CF_VERTEX_HEDGE_REGION) || defaultHedgeRegion;
-  const attemptRegions = [primaryRegion, hedgeRegion, primaryRegion];
-  const maxAttempts = Math.min(STREAM_HEDGE_MAX_ATTEMPTS, attemptRegions.length);
-
-  const configuredDelay = Number(env.TRANSLATION_HEDGE_DELAY_MS);
-  const firstHedgeMs =
-    Number.isFinite(configuredDelay) && configuredDelay >= 10 && configuredDelay <= 15_000
-      ? Math.round(configuredDelay)
-      : DEFAULT_STREAM_HEDGE_DELAY_MS;
-  const hedgeScheduleMs = [firstHedgeMs, Math.round(firstHedgeMs * 2.2)];
-
-  return new Promise<HedgedVertexStreamWinner>((resolve, reject) => {
-    if (options.signal?.aborted) {
-      reject(new Error("Client aborted before stream start"));
-      return;
-    }
-
-    let settled = false;
-    let nextLaunchIdx = 0;
-    let attemptsLaunched = 0;
-    let failedAttempts = 0;
-    let lastError: unknown = new Error("Vertex AI stream failed");
-
-    const controllers: Array<AbortController | undefined> = [];
-    const readers: Array<ReadableStreamDefaultReader<Uint8Array> | undefined> = [];
-    const timers: Array<ReturnType<typeof setTimeout> | undefined> = [];
-
-    const clearAllTimers = () => {
-      for (let i = 0; i < timers.length; i += 1) {
-        if (timers[i] !== undefined) {
-          clearTimeout(timers[i]);
-          timers[i] = undefined;
-        }
-      }
-    };
-
-    const abortAllExcept = (winnerIdx: number) => {
-      for (let i = 0; i < controllers.length; i += 1) {
-        if (i === winnerIdx) continue;
-        try {
-          controllers[i]?.abort();
-        } catch {
-          // Ignore abort errors
-        }
-        const loserReader = readers[i];
-        if (loserReader) {
-          readers[i] = undefined;
-          loserReader.cancel().catch(() => {});
-        }
-      }
-    };
-
-    const onClientAbort = () => {
-      if (settled) return;
-      settled = true;
-      clearAllTimers();
-      abortAllExcept(-1);
-      reject(new Error("Client aborted"));
-    };
-    options.signal?.addEventListener("abort", onClientAbort, { once: true });
-
-    const launchNext = () => {
-      if (settled || options.signal?.aborted || nextLaunchIdx >= maxAttempts) {
-        return;
-      }
-      const attemptIdx = nextLaunchIdx;
-      const attemptRegion = attemptRegions[attemptIdx] || primaryRegion;
-      nextLaunchIdx += 1;
-      attemptsLaunched += 1;
-
-      if (attemptIdx > 0 && timers[attemptIdx - 1] !== undefined) {
-        clearTimeout(timers[attemptIdx - 1]);
-        timers[attemptIdx - 1] = undefined;
-      }
-
-      const ctrl = new AbortController();
-      controllers[attemptIdx] = ctrl;
-
-      void (async () => {
-        let localReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-        try {
-          const resp = await callVertexGeminiStreamResponse(env, systemInstruction, userPrompt, {
-            region: attemptRegion,
-            temperature: options.temperature,
-            thinkingLevel: options.thinkingLevel,
-            signal: ctrl.signal,
-            action: options.action,
-            trigger: options.trigger,
-          });
-          localReader = resp.body?.getReader();
-          if (!localReader) {
-            throw new Error("Vertex AI stream missing response body");
-          }
-          readers[attemptIdx] = localReader;
-
-          let firstChunk: Uint8Array | null = null;
-          while (!settled && !ctrl.signal.aborted) {
-            const { done, value } = await localReader.read();
-            if (done) break;
-            if (value && value.byteLength > 0) {
-              firstChunk = value;
-              break;
-            }
-          }
-
-          if (!firstChunk) {
-            throw new Error("Vertex AI stream closed before emitting first chunk");
-          }
-
-          if (settled || options.signal?.aborted) {
-            ctrl.abort();
-            localReader.cancel().catch(() => {});
-            return;
-          }
-
-          settled = true;
-          clearAllTimers();
-          options.signal?.removeEventListener("abort", onClientAbort);
-          abortAllExcept(attemptIdx);
-          resolve({
-            reader: localReader,
-            firstChunk,
-            attemptsLaunched,
-            winnerAttempt: attemptIdx + 1,
-            winnerRegion: attemptRegion,
-            abortWinner: () => {
-              try {
-                ctrl.abort();
-              } catch {
-                // Ignore abort errors
-              }
-            },
-          });
-        } catch (err) {
-          if (localReader && readers[attemptIdx] === localReader) {
-            readers[attemptIdx] = undefined;
-            localReader.cancel().catch(() => {});
-          }
-          if (settled) return;
-          failedAttempts += 1;
-          lastError = err;
-          if (nextLaunchIdx < maxAttempts) {
-            // Do not wait for the hedge timer when an attempt fails fast (e.g. HTTP 404/429/503)
-            launchNext();
-          } else if (failedAttempts >= attemptsLaunched) {
-            settled = true;
-            clearAllTimers();
-            options.signal?.removeEventListener("abort", onClientAbort);
-            reject(lastError);
-          }
-        }
-      })();
-    };
-
-    // Attempt 1 starts immediately; hedges fire only if no first chunk arrives within the schedule.
-    launchNext();
-    for (let h = 0; h < hedgeScheduleMs.length && h + 1 < maxAttempts; h += 1) {
-      timers[h] = setTimeout(() => {
-        timers[h] = undefined;
-        launchNext();
-      }, hedgeScheduleMs[h]);
-    }
-  });
-}
-
-async function callVertexGemini(
-  env: Env,
-  systemInstruction: string,
-  userPrompt: string,
-  responseMimeType: string = "application/json",
-  responseSchema?: Record<string, unknown>,
-  thinkingLevel: GeminiThinkingLevel = "LOW",
-  attribution: Pick<VertexGeminiOptions, "action" | "trigger"> = {}
-): Promise<string> {
-  const result = await callVertexGeminiDetailed(env, systemInstruction, userPrompt, {
-    responseMimeType,
-    responseSchema,
-    thinkingLevel,
-    action: attribution.action,
-    trigger: attribution.trigger,
-  });
-  return result.text;
-}
 
 export function isTranslationQualityValid(
   sourceText: string,
@@ -1395,28 +893,26 @@ async function translateBlocksOnce(
     strictSingleRetry,
   });
   const userPrompt = buildBlockTranslationUserPrompt(blocks);
-
-  const raw = await callVertexGemini(
+  const translations = await generateBlockTranslationsStructured({
     env,
-    systemInstruction,
+    instructions: systemInstruction,
     userPrompt,
-    "application/json",
-    BLOCK_TRANSLATION_SCHEMA,
-    "LOW"
-  );
-  const parsed = JSON.parse(stripJsonCodeFences(raw)) as {
-    translations?: Array<{ locator_id: string; translated_text: string }>;
-  };
+    blockCount: blocks.length,
+  });
 
   const result = new Map<string, string>();
   const validIds = new Set(blocks.map((b) => b.locator_id));
-  for (const item of parsed.translations || []) {
-    if (item.locator_id && validIds.has(item.locator_id) && item.translated_text?.trim()) {
-      result.set(item.locator_id, item.translated_text.trim());
-    }
+  const seenIds = new Set<string>();
+  for (const item of translations) {
+    const locatorId = item.locator_id.trim();
+    const translatedText = item.translated_text.trim();
+    if (!validIds.has(locatorId) || seenIds.has(locatorId) || !translatedText) continue;
+    seenIds.add(locatorId);
+    result.set(locatorId, translatedText);
   }
   return result;
 }
+
 
 export async function handleLiveBlockTranslationStream(
   request: Request,
@@ -1540,9 +1036,6 @@ export async function handleLiveBlockTranslationStream(
 
         const cacheMisses = missBlocks.length;
         const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
-        let streamAttemptsLaunched = 0;
-        let streamWinnerAttempt = 0;
-        let streamWinnerRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
 
         if (missBlocks.length > 0 && !closed) {
           const systemInstruction = buildStreamTranslationSystemInstruction({
@@ -1552,210 +1045,54 @@ export async function handleLiveBlockTranslationStream(
             contentFormat,
           });
           const userPrompt = buildStreamTranslationUserPrompt(missBlocks);
+          const missBlockById = new Map(missBlocks.map((block) => [block.locator_id, block]));
+          const seenStreamIds = new Set<string>();
 
-          const commitSegment = (segIndex: number, rawSegment: string) => {
-            if (segIndex >= missBlocks.length) return;
-            const block = missBlocks[segIndex];
-            const cleaned = rawSegment
-              .trim()
-              .replace(/^```[a-z]*\s*/i, "")
-              .replace(/\s*```$/i, "")
-              .replace(/^<\/?source_paragraphs>\s*/i, "")
-              .replace(/\s*<\/?source_paragraphs>$/i, "")
-              .trim();
+          const commitTranslatedItem = (locatorId: string, rawTranslatedText: string) => {
+            const block = missBlockById.get(locatorId);
+            if (!block || seenStreamIds.has(locatorId) || verified.has(locatorId)) return;
+            seenStreamIds.add(locatorId);
             const validated = resolveValidatedTranslation(
               block.text,
-              cleaned,
+              rawTranslatedText.trim(),
               targetLang,
               contentFormat
             );
-            if (validated.ok) {
-              verified.set(block.locator_id, validated.text);
-              newlyVerified.push({ locator_id: block.locator_id, translated_text: validated.text });
-              safeEnqueue(
-                sseLine({
-                  type: "block",
-                  locator_id: block.locator_id,
-                  translated_text: validated.text,
-                  cached: false,
-                })
-              );
-            }
+            if (!validated.ok) return;
+            verified.set(locatorId, validated.text);
+            newlyVerified.push({ locator_id: locatorId, translated_text: validated.text });
+            safeEnqueue(
+              sseLine({
+                type: "block",
+                locator_id: locatorId,
+                translated_text: validated.text,
+                cached: false,
+              })
+            );
           };
 
           try {
-            const winningStream = await openHedgedVertexGeminiStream(
+            const result = streamBlockTranslationsStructured({
               env,
-              systemInstruction,
+              instructions: systemInstruction,
               userPrompt,
-              {
-                thinkingLevel: "LOW",
-                signal: upstreamAbort.signal,
-              }
-            );
-            streamAttemptsLaunched = winningStream.attemptsLaunched;
-            streamWinnerAttempt = winningStream.winnerAttempt;
-            streamWinnerRegion = winningStream.winnerRegion;
-            const onMidStreamAbort = () => winningStream.abortWinner();
-            upstreamAbort.signal.addEventListener("abort", onMidStreamAbort, { once: true });
+              blockCount: missBlocks.length,
+              abortSignal: upstreamAbort.signal,
+            });
+            for await (const item of result.elementStream) {
+              if (closed) break;
+              commitTranslatedItem(item.locator_id.trim(), item.translated_text);
+            }
 
-            const reader = winningStream.reader;
-            if (reader) {
-              const decoder = new TextDecoder("utf-8");
-              let sseBuf = "";
-              let textBuf = "";
-              let segIdx = 0;
-              let lastDeltaAt = 0;
-              let lastDeltaText = "";
-              const escapedSep = STREAM_BATCH_SEPARATOR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              const sourceContainsSeparator = missBlocks.some((b) =>
-                b.text.includes(STREAM_BATCH_SEPARATOR)
-              );
-              const sepRegex = sourceContainsSeparator
-                ? new RegExp(`\\r?\\n[ \\t]*${escapedSep}[ \\t]*\\r?\\n`)
-                : new RegExp(`(?:\\r?\\n)?[ \\t]*${escapedSep}(?!%)[ \\t]*(?:\\r?\\n)?`);
-              const endSepRegex = sourceContainsSeparator
-                ? new RegExp(`\\r?\\n[ \\t]*${escapedSep}[ \\t]*(?:\\r?\\n|$)`)
-                : new RegExp(`(?:\\r?\\n)?[ \\t]*${escapedSep}(?!%)[ \\t]*(?:\\r?\\n|$)`);
-              const leadingSepRegex = new RegExp(
-                `^\\s*(?:\`\`\`[a-z]*\\s*)?(?:<source_paragraphs>\\s*)?${escapedSep}[ \\t]*(?:\\r?\\n|$)`,
-                "i"
-              );
-
-              const stripLeadingSeparator = () => {
-                if (segIdx === 0) {
-                  textBuf = textBuf.replace(leadingSepRegex, "");
-                }
-              };
-
-              const flushCompletedSegments = () => {
-                stripLeadingSeparator();
-                while (segIdx < missBlocks.length - 1) {
-                  const match = sepRegex.exec(textBuf);
-                  if (!match || match.index === undefined) break;
-                  const segment = textBuf.slice(0, match.index);
-                  textBuf = textBuf.slice(match.index + match[0].length);
-                  commitSegment(segIdx, segment);
-                  segIdx += 1;
-                  lastDeltaAt = 0;
-                  lastDeltaText = "";
-                }
-
-                // Emit throttled live token delta for the active streaming paragraph
-                if (segIdx < missBlocks.length) {
-                  const now = Date.now();
-                  // Hold back any trailing partial separator ("%", "%%", "\n%", "\n%%\r") or sentinel prefix
-                  const cleanPartial = textBuf
-                    .trimStart()
-                    .replace(/^```[a-z]*\s*/i, "")
-                    .replace(/\s*```$/i, "")
-                    .replace(/^<\/?source_paragraphs>\s*/i, "")
-                    .replace(/\s*<\/?source_paragraphs>$/i, "")
-                    .replace(/(?:\r?\n)?[ \t]*%{1,2}[ \t]*\r?$/, "")
-                    .replace(/(?:\r?\n[ \t]*)+$/, "")
-                    .trimStart();
-                  const looksLikeSentinelPrefix =
-                    cleanPartial.length > 0 &&
-                    NO_TRANSLATION_NEEDED_SENTINEL.startsWith(cleanPartial.toUpperCase());
-                  if (
-                    !looksLikeSentinelPrefix &&
-                    cleanPartial.length >= 4 &&
-                    cleanPartial !== lastDeltaText &&
-                    now - lastDeltaAt >= 75
-                  ) {
-                    lastDeltaAt = now;
-                    lastDeltaText = cleanPartial;
-                    safeEnqueue(
-                      sseLine({
-                        type: "delta",
-                        locator_id: missBlocks[segIdx].locator_id,
-                        translated_text: cleanPartial,
-                      })
-                    );
-                  }
-                }
-              };
-
-              const processSseFrame = (frame: string) => {
-                const lines = frame.split(/\r?\n/);
-                const dataLines: string[] = [];
-                for (const line of lines) {
-                  if (line.startsWith("data:")) {
-                    dataLines.push(line.slice(5).trim());
-                  }
-                }
-                if (dataLines.length === 0) return;
-                const jsonStr = dataLines.join("\n");
-                if (!jsonStr || jsonStr === "[DONE]") return;
-                try {
-                  const parsed = JSON.parse(jsonStr) as {
-                    candidates?: Array<{
-                      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-                    }>;
-                  };
-                  const parts = parsed.candidates?.[0]?.content?.parts || [];
-                  let appended = false;
-                  for (const part of parts) {
-                    if (part.thought === true) continue;
-                    if (typeof part.text === "string" && part.text.length > 0) {
-                      textBuf += part.text;
-                      appended = true;
-                    }
-                  }
-                  if (appended) {
-                    flushCompletedSegments();
-                  }
-                } catch {
-                  // Ignore malformed SSE chunk
-                }
-              };
-
-              const consumeChunk = (chunk: Uint8Array) => {
-                sseBuf += decoder.decode(chunk, { stream: true });
-                let frameMatch: RegExpExecArray | null;
-                while ((frameMatch = /\r?\n\r?\n/.exec(sseBuf)) !== null) {
-                  const frame = sseBuf.slice(0, frameMatch.index);
-                  sseBuf = sseBuf.slice(frameMatch.index + frameMatch[0].length);
-                  processSseFrame(frame);
-                }
-              };
-
-              try {
-                consumeChunk(winningStream.firstChunk);
-                while (!closed) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (value && value.byteLength > 0) {
-                    consumeChunk(value);
-                  }
-                }
-                sseBuf += decoder.decode();
-                if (!closed && sseBuf.trim()) {
-                  processSseFrame(sseBuf);
-                }
-
-                // Finalize any remaining segments separated by `%%` (handles trailing newline omission)
-                stripLeadingSeparator();
-                if (!closed && textBuf.trim()) {
-                  const remaining = textBuf.split(endSepRegex);
-                  for (const seg of remaining) {
-                    if (segIdx >= missBlocks.length) break;
-                    commitSegment(segIdx, seg);
-                    segIdx += 1;
-                  }
-                }
-              } finally {
-                upstreamAbort.signal.removeEventListener("abort", onMidStreamAbort);
-                if (closed) {
-                  winningStream.abortWinner();
-                  await reader.cancel().catch(() => {});
-                } else {
-                  reader.releaseLock();
-                }
+            if (!closed) {
+              const finishReason = await result.finishReason;
+              if (finishReason !== "stop") {
+                throw new Error(`AI SDK structured translation finished with provider reason ${finishReason || "unknown"}`);
               }
             }
-          } catch {
-            // Fall through to individual retry for any unverified missBlocks when client is still connected
+          } catch (err) {
+            if (err instanceof EdgeBudgetAdmissionError) throw err;
+            // Fall through to bounded individual retries for blocks that remain unverified.
           }
 
           // Bounded individual fallback for any blocks missed or failing quality/marker validation
@@ -1794,7 +1131,8 @@ export async function handleLiveBlockTranslationStream(
                       })
                     );
                   }
-                } catch {
+                } catch (err) {
+                  if (err instanceof EdgeBudgetAdmissionError) throw err;
                   // Ignore single-block retry error
                 }
               })
@@ -1829,14 +1167,6 @@ export async function handleLiveBlockTranslationStream(
             validated_count: verified.size,
             cache_hits: cacheHits,
             cache_misses: cacheMisses,
-            ...(streamAttemptsLaunched > 1
-              ? {
-                  hedged: true,
-                  attempts: streamAttemptsLaunched,
-                  winner_attempt: streamWinnerAttempt,
-                  winner_region: streamWinnerRegion,
-                }
-              : {}),
           })
         );
         safeClose();
@@ -1943,15 +1273,22 @@ export async function handleLiveBlockTranslation(
     let retriedCount = 0;
 
     if (missBlocks.length > 0) {
-      const batchMap = await translateBlocksOnce(
-        env,
-        targetLang,
-        missBlocks,
-        articleTitle,
-        articleContext,
-        false,
-        contentFormat
-      );
+      let batchMap = new Map<string, string>();
+      try {
+        batchMap = await translateBlocksOnce(
+          env,
+          targetLang,
+          missBlocks,
+          articleTitle,
+          articleContext,
+          false,
+          contentFormat
+        );
+      } catch (err) {
+        if (err instanceof EdgeBudgetAdmissionError) throw err;
+        // Structured batch generation can fail as a whole; bounded single-block retries below
+        // still give independent paragraphs a chance without caching malformed output.
+      }
       const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
       const failedBlocks: Array<{ locator_id: string; text: string }> = [];
 
@@ -1992,7 +1329,8 @@ export async function handleLiveBlockTranslation(
               if (validated.ok) {
                 return { locator_id: block.locator_id, translated_text: validated.text };
               }
-            } catch {
+            } catch (err) {
+              if (err instanceof EdgeBudgetAdmissionError) throw err;
               // Leave out invalid translation rather than returning garbage
             }
             return null;
@@ -3482,8 +2820,6 @@ export class DjangoBackendContainer extends Container<Env> {
       ...(env.CF_AIG_FIRECRAWL_PROVIDER
         ? { CF_AIG_FIRECRAWL_PROVIDER: env.CF_AIG_FIRECRAWL_PROVIDER }
         : {}),
-      ...(env.CF_VERTEX_PROJECT_ID ? { CF_VERTEX_PROJECT_ID: env.CF_VERTEX_PROJECT_ID } : {}),
-      ...(env.CF_VERTEX_REGION ? { CF_VERTEX_REGION: env.CF_VERTEX_REGION } : {}),
       ...(env.AI_GATEWAY_MODEL ? { CLOUDFLARE_AI_GATEWAY_MODEL: env.AI_GATEWAY_MODEL } : {}),
       ...(env.EXTRACTION_DOMAIN_BLOCKLIST
         ? { EXTRACTION_DOMAIN_BLOCKLIST: env.EXTRACTION_DOMAIN_BLOCKLIST }
@@ -3758,7 +3094,7 @@ export default {
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "entities");
       if (limited) return limited;
-      return handleEntityResolve(request, env, callVertexGemini);
+      return handleEntityResolve(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/extract") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
