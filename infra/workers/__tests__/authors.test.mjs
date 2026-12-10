@@ -8,6 +8,7 @@ import {
   isXHost,
   parsePublicXArticlesHtml,
 } from "../authors.ts";
+import { fetchAndParseFeed } from "../author-rsshub.ts";
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("isArticleStrictlyForXAuthor rejects foreign X authors (Thariq, OpenAI Developers) for dominik kundel", () => {
@@ -777,6 +778,117 @@ describe("cross-publication official archive feed discovery", () => {
       assert.deepEqual(result.feedUrls, [feedUrl]);
       assert.equal(result.articles[0]?.url, "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html");
       assert.ok(fetchedUrls.includes(feedUrl), "publisher-declared head alternate feed must be fetched");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("resolves relative archive feed links against the redirected archive URL", async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
+    const originalArchiveUrl = "https://nytimes.com/by/sven-beckert";
+    const finalArchiveUrl = "https://www.nytimes.com/by/sven-beckert";
+    const finalFeedUrl = "https://www.nytimes.com/by/sven-beckert/rss.xml";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
+        if (url === finalFeedUrl) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Sven Beckert</title>
+              <item>
+                <title>The Old Order Is Dead</title>
+                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <dc:creator>Sven Beckert</dc:creator>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [originalArchiveUrl],
+          archiveHtmlByUrl: {
+            [originalArchiveUrl]: {
+              finalUrl: finalArchiveUrl,
+              html: '<html><head><link rel="alternate" type="application/rss+xml" href="/by/sven-beckert/rss.xml"></head><body></body></html>',
+            },
+          },
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.deepEqual(result.layers, ["native_rss"]);
+      assert.deepEqual(result.feedUrls, [finalFeedUrl]);
+      assert.ok(fetchedUrls.includes(finalFeedUrl));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rejects an author feed that redirects to a site-wide feed URL", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://news.example/author/sven-beckert";
+    const authorFeedUrl = "https://news.example/author/sven-beckert/rss.xml";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === authorFeedUrl) {
+          return new Response(null, { status: 302, headers: { Location: "/rss.xml" } });
+        }
+        if (url === "https://news.example/rss.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Site-wide News</title>
+              <item>
+                <title>Sven essay syndicated in a site-wide feed</title>
+                <link>https://news.example/articles/sven-essay</link>
+                <dc:creator>Sven Beckert</dc:creator>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [archiveUrl],
+          archiveHtmlByUrl: {
+            [archiveUrl]: `<html><head><link rel="alternate" type="application/rss+xml" href="${authorFeedUrl}"></head><body></body></html>`,
+          },
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.equal(result.articles.length, 0, "a redirect to a non-author-scoped final feed must not contaminate the writer bibliography");
+      assert.deepEqual(result.layers, []);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("blocks feed redirects to private or metadata destinations", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://feeds.example/author.xml") {
+          return new Response(null, { status: 302, headers: { Location: "http://127.0.0.1/latest/meta-data" } });
+        }
+        return new Response("unexpected", { status: 200 });
+      };
+      const parsed = await fetchAndParseFeed("https://feeds.example/author.xml");
+      assert.equal(parsed, null);
     } finally {
       globalThis.fetch = originalFetch;
     }

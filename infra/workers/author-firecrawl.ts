@@ -303,8 +303,10 @@ export interface FirecrawlAuthorEnrichmentResult {
   attributionIncomplete?: boolean;
   /** True when the targeted bibliographic query facets either ran successfully or were unnecessary. */
   targetedBibliographySearchCompleted?: boolean;
+  /** Exact high-precision targeted editorial archive URLs whose bounded scrape failed or was never attempted. */
+  targetedEditorialArchiveFailures?: string[];
   /** Bounded raw HTML for high-precision targeted editorial archives, keyed by the exact archive URL scraped. */
-  archiveHtmlByUrl?: Record<string, string>;
+  archiveHtmlByUrl?: Record<string, { html: string; finalUrl: string }>;
   monitorPayload: FirecrawlMonitorRequestPayload | null;
   errors: string[];
 }
@@ -4336,7 +4338,9 @@ export async function enrichAuthorViaFirecrawl(
   const nextArchiveMap = new Map<string, string>();
   const scrapedProfileDomains = new Set<string>();
   const trustedSameAsDomains = new Set<string>();
-  const archiveHtmlByUrl: Record<string, string> = {};
+  const archiveHtmlByUrl: Record<string, { html: string; finalUrl: string }> = {};
+  const targetedEditorialArchiveFailureUrls = new Set<string>();
+  const attemptedEditorialArchiveKeys = new Set<string>();
 
   let displayName: string | null = null;
   let bio: string | null = input.bio?.trim() || null;
@@ -4675,6 +4679,9 @@ export async function enrichAuthorViaFirecrawl(
           (provisionalCanon && targetedEditorialArchiveKeys.has(provisionalCanon)) ||
             isHighPrecisionEditorialArchiveUrl(candidateProfileUrl, cleanAuthor)
         );
+        if (isHighPrecisionEditorialArchive && provisionalCanon) {
+          attemptedEditorialArchiveKeys.add(provisionalCanon);
+        }
         const profileScraped = await firecrawlScrapeAuthor(env, candidateProfileUrl, {
           authorName: cleanAuthor,
           isPersonalSite: NEWSLETTER_PLATFORM_SUFFIXES.some((s) => candidateHost.endsWith(s)),
@@ -4685,16 +4692,20 @@ export async function enrichAuthorViaFirecrawl(
         discoveredProfileScrapeCount += 1;
         const candidateCanon = canonicalizeFirecrawlUrl(candidateProfileUrl);
         if (isHighPrecisionEditorialArchive && profileScraped?.rawHtml) {
-          archiveHtmlByUrl[candidateProfileUrl] = profileScraped.rawHtml;
+          archiveHtmlByUrl[candidateProfileUrl] = {
+            html: profileScraped.rawHtml,
+            finalUrl: profileScraped.url || candidateProfileUrl,
+          };
         }
         if (
           candidateCanon &&
-          targetedBibliographyProfileKeys.has(candidateCanon) &&
+          (targetedBibliographyProfileKeys.has(candidateCanon) || isHighPrecisionEditorialArchive) &&
           (!profileScraped || profileScraped.ok !== true)
         ) {
           // A targeted author-archive hit is critical recall evidence. If its scrape fails,
           // sparse bibliographies remain incomplete rather than falsely terminal-exhausted.
           targetedBibliographySearchCompleted = false;
+          if (isHighPrecisionEditorialArchive) targetedEditorialArchiveFailureUrls.add(candidateProfileUrl);
         }
         if (
           candidateCanon &&
@@ -4789,6 +4800,14 @@ export async function enrichAuthorViaFirecrawl(
     }
     if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2) {
       await runTargetedBibliographicSearch(`"${cleanAuthor}" newspaper`, 5);
+    }
+
+    for (const archiveKey of targetedEditorialArchiveKeys) {
+      if (!attemptedEditorialArchiveKeys.has(archiveKey)) {
+        targetedBibliographySearchCompleted = false;
+        const rawArchiveUrl = discoveredProfileUrls.find((url) => canonicalizeFirecrawlUrl(url) === archiveKey);
+        if (rawArchiveUrl) targetedEditorialArchiveFailureUrls.add(rawArchiveUrl);
+      }
     }
 
     // Step 2b: Partition search candidates into trusted (0 Jev calls) vs uncertain cross-web (1 batched Jev call)
@@ -4962,6 +4981,7 @@ export async function enrichAuthorViaFirecrawl(
     jevVerifiedCount,
     attributionIncomplete,
     targetedBibliographySearchCompleted,
+    targetedEditorialArchiveFailures: Array.from(targetedEditorialArchiveFailureUrls).slice(0, 10),
     archiveHtmlByUrl: Object.keys(archiveHtmlByUrl).length > 0 ? archiveHtmlByUrl : undefined,
     monitorPayload,
     errors,

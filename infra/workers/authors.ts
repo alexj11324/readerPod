@@ -3879,7 +3879,7 @@ export async function discoverOfficialArchiveFeedArticles(
     authorName: string;
     archiveUrls: ReadonlyArray<string>;
     /** Bounded archive HTML already fetched by upstream discovery, keyed by exact archive URL. */
-    archiveHtmlByUrl?: Readonly<Record<string, string>>;
+    archiveHtmlByUrl?: Readonly<Record<string, string | { html: string; finalUrl?: string }>>;
     maxArchives?: number;
     maxArticlesPerArchive?: number;
   },
@@ -3921,13 +3921,31 @@ export async function discoverOfficialArchiveFeedArticles(
     probes += 1;
 
     try {
+      let archiveHtml: string | null = null;
+      let archiveFinalUrl = rawArchiveUrl;
+      const upstreamHtml = input.archiveHtmlByUrl?.[rawArchiveUrl];
+      if (typeof upstreamHtml === "string") {
+        archiveHtml = upstreamHtml;
+      } else if (upstreamHtml && typeof upstreamHtml === "object") {
+        archiveHtml = upstreamHtml.html;
+        if (typeof upstreamHtml.finalUrl === "string" && upstreamHtml.finalUrl.trim()) {
+          archiveFinalUrl = upstreamHtml.finalUrl;
+        }
+      }
+      if (!archiveHtml) {
+        const directArchivePage = await fetchHtmlWithTimeout(rawArchiveUrl, FAST_PROFILE_PROBE_TIMEOUT_MS);
+        if (directArchivePage) {
+          archiveHtml = directArchivePage.html;
+          archiveFinalUrl = directArchivePage.finalUrl || rawArchiveUrl;
+        }
+      }
       const layer1 = await discoverAuthorViaLayer1(
         {
           domain: host,
           authorName: input.authorName,
           isPersonalSite: false,
-          profileUrl: rawArchiveUrl,
-          profileHtml: input.archiveHtmlByUrl?.[rawArchiveUrl] ?? null,
+          profileUrl: archiveFinalUrl,
+          profileHtml: archiveHtml,
           maxArticles: maxArticlesPerArchive,
         },
         env
@@ -5499,6 +5517,21 @@ async function enrichMultiAuthorWriter(
             content_kind: a.content_kind,
             audio_url: a.audio_url ?? null,
           });
+        }
+
+        const officialArchiveSuccessKeys = new Set(
+          officialArchiveFeeds.archiveUrls
+            .map((archiveUrl) => canonicalizeArticleUrlForDedup(archiveUrl))
+            .filter((key): key is string => Boolean(key))
+        );
+        const unresolvedArchiveFailure = (fc.targetedEditorialArchiveFailures || []).some((archiveUrl) => {
+          const key = canonicalizeArticleUrlForDedup(archiveUrl);
+          return !key || !officialArchiveSuccessKeys.has(key);
+        });
+        if (unresolvedArchiveFailure) {
+          // A bot-blocked/unsupported high-precision archive whose official feed also could not be
+          // validated is missing recall evidence, never proof that the bibliography is exhausted.
+          deepDiscoveryCompleted = false;
         }
       }
     }

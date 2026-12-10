@@ -1402,6 +1402,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         "when targeted archive scrapes fail, the bounded fallback genre facets must still run"
       );
       assert.equal(res.targetedBibliographySearchCompleted, false);
+      assert.deepEqual(res.targetedEditorialArchiveFailures, ["https://www.nytimes.com/by/sven-beckert"]);
       assert.ok(
         res.errors.some((error) => error.includes("target_status_403")),
         "target-page 403 metadata must surface as a scrape failure rather than a successful empty bibliography"
@@ -2043,7 +2044,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         "high-precision editorial author archives must request rawHtml for head-level feed discovery"
       );
       assert.match(
-        res.archiveHtmlByUrl?.["https://independent-journal.example/author/elena-vance"] || "",
+        res.archiveHtmlByUrl?.["https://independent-journal.example/author/elena-vance"]?.html || "",
         /rel="alternate"/,
         "archive rawHtml must be returned for Layer 1 native-feed discovery"
       );

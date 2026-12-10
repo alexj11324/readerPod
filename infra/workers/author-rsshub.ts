@@ -25,6 +25,7 @@
 
 import { parseCanonicalFeed } from "./feed-parser";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
+import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   fetchFromRssHubContainer,
   stopRssHubContainer,
@@ -1126,7 +1127,7 @@ async function fetchAndParseRssHubContainerFeed(
 
 export async function fetchAndParseFeed(
   feedUrl: string,
-  options: { timeoutMs?: number; maxArticles?: number; signal?: AbortSignal; authorName?: string | null; isPersonalSite?: boolean } = {}
+  options: { timeoutMs?: number; maxArticles?: number; signal?: AbortSignal; authorName?: string | null; isPersonalSite?: boolean; allowPrivateInitialUrl?: boolean } = {}
 ): Promise<ParsedFeedDocument | null> {
   if (options.signal?.aborted) return null;
   const controller = new AbortController();
@@ -1135,26 +1136,73 @@ export async function fetchAndParseFeed(
   const onExternalAbort = () => controller.abort();
   options.signal?.addEventListener("abort", onExternalAbort, { once: true });
   try {
-    const resp = await fetch(feedUrl, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept:
-          "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.1",
-      },
-    });
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
+    let currentUrl = feedUrl;
+    let trustedInitialOrigin: string | null = null;
+    if (options.allowPrivateInitialUrl === true) {
+      try {
+        const initial = new URL(feedUrl);
+        if ((initial.protocol === "http:" || initial.protocol === "https:") && !initial.username && !initial.password) {
+          trustedInitialOrigin = initial.origin;
+        }
+      } catch {
+        return null;
+      }
     }
-    const contentType = resp.headers.get("content-type") || "";
-    const text = await resp.text();
-    return parseFeedDocument(text, resp.url || feedUrl, contentType, options.maxArticles, {
-      authorName: options.authorName,
-      isPersonalSite: options.isPersonalSite,
-    });
+    for (let hop = 0; hop < 4; hop += 1) {
+      let validated = validateSafePublicHttpUrl(currentUrl);
+      if (!validated.ok && hop === 0 && trustedInitialOrigin) {
+        try {
+          const initial = new URL(currentUrl);
+          if ((initial.protocol === "http:" || initial.protocol === "https:") && !initial.username && !initial.password) {
+            validated = { ok: true, url: initial };
+          }
+        } catch {
+          // fall through to rejection below
+        }
+      }
+      if (!validated.ok) return null;
+      currentUrl = validated.url.toString();
+      const resp = await fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": USER_AGENT,
+          Accept:
+            "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.1",
+        },
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get("location");
+        await resp.body?.cancel().catch(() => {});
+        if (!location) return null;
+        let redirected = validateSafePublicHttpUrl(location, currentUrl);
+        if (!redirected.ok && trustedInitialOrigin) {
+          try {
+            const candidate = new URL(location, currentUrl);
+            if (candidate.origin === trustedInitialOrigin && !candidate.username && !candidate.password) {
+              redirected = { ok: true, url: candidate };
+            }
+          } catch {
+            // fall through to rejection below
+          }
+        }
+        if (!redirected.ok) return null;
+        currentUrl = redirected.url.toString();
+        continue;
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      }
+      const contentType = resp.headers.get("content-type") || "";
+      const text = await resp.text();
+      return parseFeedDocument(text, currentUrl, contentType, options.maxArticles, {
+        authorName: options.authorName,
+        isPersonalSite: options.isPersonalSite,
+      });
+    }
+    return null;
   } catch {
     return null;
   } finally {
@@ -1431,6 +1479,7 @@ export async function discoverAuthorViaLayer1(
             maxArticles,
             authorName: input.authorName,
             isPersonalSite: input.isPersonalSite,
+            allowPrivateInitialUrl: true,
           });
         } else {
           const parseBaseUrl =
@@ -1511,7 +1560,12 @@ export async function discoverAuthorViaLayer1(
       isPersonalSite: input.isPersonalSite,
     });
     if (parsed) {
-      if (!input.isPersonalSite && !isFeedAuthoredByTarget(parsed, input.authorName)) continue;
+      if (
+        !input.isPersonalSite &&
+        (!isAuthorScopedFeedUrl(parsed.feedUrl, input.authorName) || !isFeedAuthoredByTarget(parsed, input.authorName))
+      ) {
+        continue;
+      }
       const resolvedProfileUrl = profileUrl || deriveProfileUrlFromAuthorFeedUrl(parsed.feedUrl);
       if (resolvedProfileUrl) input.onProfileUrlDiscovered?.(resolvedProfileUrl);
       const paginated = await paginateParsedFeed(parsed, {
