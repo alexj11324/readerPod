@@ -156,6 +156,7 @@ describe("Discover persistent metadata enrichment queue", () => {
 
   it("consumer uses shared origin metadata extraction, CAS-patches the catalog, and duplicate delivery is idempotent", async () => {
     const bucket = makeCasMemoryR2Bucket();
+    const queue = makeMemoryQueue();
     const canonicalUrl = "https://publisher.example/articles/deep-dive";
     const item = catalogItem(canonicalUrl);
     const snapshot = {
@@ -214,7 +215,11 @@ describe("Discover persistent metadata enrichment queue", () => {
 
     try {
       const first = makeMessage();
-      await handleDiscoverMetadataEnrichQueue([first], { CONTENT_BUCKET: bucket }, undefined);
+      await handleDiscoverMetadataEnrichQueue(
+        [first],
+        { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://backend.example" },
+        undefined
+      );
       assert.equal(first.acked, true);
       assert.equal(first.retried, false);
       const patched = JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items[0];
@@ -226,13 +231,24 @@ describe("Discover persistent metadata enrichment queue", () => {
       assert.equal(patched.cover_image_height, 360);
       assert.equal(patched.cover_image_probed, true);
       assert.equal(patched.metadata_enrichment_state, "succeeded");
+      assert.equal(typeof patched.metadata_completed_at, "string");
       assert.equal(articleFetches, 1);
 
       const second = makeMessage();
-      await handleDiscoverMetadataEnrichQueue([second], { CONTENT_BUCKET: bucket }, undefined);
+      second.attempts = 2;
+      await handleDiscoverMetadataEnrichQueue(
+        [second],
+        { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://backend.example" },
+        undefined
+      );
       assert.equal(second.acked, true);
       assert.equal(second.retried, false);
       assert.equal(articleFetches, 1, "at-least-once duplicate must hit the terminal task ledger, not refetch");
+      const syncKeys = queue
+        .messages()
+        .filter((message) => message.kind === "discover_catalog_pg_sync")
+        .map((message) => message.sync_key);
+      assert.deepEqual(syncKeys, ["metadata:batch-1:attempt:1", "metadata:batch-1:attempt:2"]);
     } finally {
       globalThis.fetch = originalFetch;
     }

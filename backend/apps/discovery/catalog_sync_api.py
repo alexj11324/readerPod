@@ -63,6 +63,7 @@ class DiscoverCatalogSyncItemSchema(Schema):
     duration_seconds: int | None = None
     metadata_enrichment_state: str | None = None
     metadata_enriched_at: datetime | None = None
+    metadata_completed_at: datetime | None = None
     metadata_failure_reason: str | None = None
     quality_weight: float | None = None
     external_bookmarks: int | None = None
@@ -401,6 +402,20 @@ def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
         return None
 
 
+def _stored_edge_metadata_completion_version(catalog_item: CatalogItem) -> datetime | None:
+    features = catalog_item.ranking_features or {}
+    raw = features.get("edge_metadata_completed_at")
+    if not raw and features.get("edge_metadata_enrichment_state") in {"succeeded", "no_cover"}:
+        # Pre-completion-marker rows only stamped one terminal time for successful/no-cover states.
+        raw = features.get("edge_metadata_enriched_at")
+    if not raw:
+        return None
+    try:
+        return _aware_datetime(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+    except (TypeError, ValueError):
+        return None
+
+
 def _stored_edge_projection_version(catalog_item: CatalogItem) -> datetime | None:
     raw = (catalog_item.ranking_features or {}).get("edge_projection_version")
     if not raw:
@@ -515,11 +530,23 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 preexisting_withdrawn = catalog_item.rights_state == CatalogItem.RightsState.WITHDRAWN
                 preexisting_dead_link = catalog_item.is_dead_link
                 stored_metadata_version = _stored_edge_metadata_version(catalog_item)
+                stored_metadata_completion_version = _stored_edge_metadata_completion_version(catalog_item)
                 incoming_metadata_version = (
                     _aware_datetime(item_payload.metadata_enriched_at)
                     if item_payload.metadata_enriched_at is not None
                     else None
                 )
+                incoming_metadata_completion_version = (
+                    _aware_datetime(item_payload.metadata_completed_at)
+                    if item_payload.metadata_completed_at is not None
+                    else None
+                )
+                if incoming_metadata_completion_version is None and item_payload.metadata_enrichment_state in {
+                    "succeeded",
+                    "no_cover",
+                }:
+                    # Older Edge replicas only stamped the terminal success/no-cover time.
+                    incoming_metadata_completion_version = incoming_metadata_version
                 stale_metadata_replay = stored_metadata_version is not None and (
                     incoming_metadata_version is None or incoming_metadata_version < stored_metadata_version
                 )
@@ -532,10 +559,9 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     and incoming_projection_version is not None
                     and incoming_projection_version < stored_projection_version
                 )
-                metadata_completion_is_newer = (
-                    incoming_metadata_version is not None
-                    and item_payload.metadata_enrichment_state in {"succeeded", "no_cover"}
-                    and (stored_metadata_version is None or incoming_metadata_version > stored_metadata_version)
+                metadata_completion_is_newer = incoming_metadata_completion_version is not None and (
+                    stored_metadata_completion_version is None
+                    or incoming_metadata_completion_version > stored_metadata_completion_version
                 )
                 metadata_projection_stale = stale_projection_replay and not metadata_completion_is_newer
                 # The Edge snapshot is normally the freshest Zone A metadata projection, but queue/outbox
@@ -642,6 +668,8 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     )
                     if incoming_metadata_version is not None:
                         ranking_features["edge_metadata_enriched_at"] = incoming_metadata_version.isoformat()
+                    if incoming_metadata_completion_version is not None:
+                        ranking_features["edge_metadata_completed_at"] = incoming_metadata_completion_version.isoformat()
                     ranking_features.pop("edge_stale_metadata_replay_skipped", None)
                 if not stale_projection_replay:
                     if item_payload.quality_weight is not None:
