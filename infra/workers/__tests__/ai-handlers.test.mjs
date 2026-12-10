@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 
 import worker, {
-  callVertexGeminiDetailed,
   checkEdgeRateLimit,
   computeTranslationCacheKeys,
   handleCachedTtsSynthesize,
@@ -13,7 +12,6 @@ import worker, {
   resetClerkJwksCacheForTests,
   resetEdgeRateLimitStoreForTests,
   setClerkJwtVerifierForTests,
-  stripJsonCodeFences,
   verifyOptionalEdgeAuth,
 } from "../index.ts";
 import { handleClassifyArticle } from "../classify.ts";
@@ -25,7 +23,6 @@ import {
 } from "../ai/schemas.ts";
 import { normalizeCacheText } from "../r2-cache.ts";
 import {
-  STREAM_BATCH_SEPARATOR,
   buildBlockTranslationSystemInstruction,
   buildStreamTranslationSystemInstruction,
   buildStreamTranslationUserPrompt,
@@ -76,40 +73,6 @@ function createInMemoryR2Bucket() {
       }
     },
   };
-}
-
-function makeVertexSuccessResponse(text, groundingMetadata) {
-  return Response.json({
-    candidates: [
-      {
-        content: { parts: [{ text }] },
-        ...(groundingMetadata ? { groundingMetadata } : {}),
-      },
-    ],
-  });
-}
-
-function makeVertexSseFrame(parts, separator = "\n\n") {
-  return `data: ${JSON.stringify({ candidates: [{ content: { parts } }] })}${separator}`;
-}
-
-function makeVertexSseResponse(rawFrames) {
-  const encoder = new TextEncoder();
-  let index = 0;
-  const stream = new ReadableStream({
-    pull(controller) {
-      if (index < rawFrames.length) {
-        controller.enqueue(encoder.encode(rawFrames[index]));
-        index += 1;
-      } else {
-        controller.close();
-      }
-    },
-  });
-  return new Response(stream, {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream; charset=utf-8" },
-  });
 }
 
 function makeOpenAICompatibleJsonResponse(payload) {
@@ -207,13 +170,6 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     assert.equal(instruction.includes("Do NOT translate the context itself."), false);
   });
 
-  it("stripJsonCodeFences removes markdown json fences cleanly", () => {
-    const fenced = "```json\n{\"translations\":[{\"locator_id\":\"b1\",\"translated_text\":\"你好\"}]}\n```";
-    const parsed = JSON.parse(stripJsonCodeFences(fenced));
-    assert.equal(parsed.translations[0].locator_id, "b1");
-    assert.equal(parsed.translations[0].translated_text, "你好");
-  });
-
   it("isTranslationQualityValid rejects untranslated English and over-summarized CJK", () => {
     const src =
       "Throughout the nineteenth century, maritime insurers in London developed actuarial tables covering seasonal monsoons and hull materials across four oceans.";
@@ -229,7 +185,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     );
   });
 
-  it("handleLiveBlockTranslation translates blocks, strips fences, and retries failed blocks individually", async () => {
+  it("handleLiveBlockTranslation translates blocks with structured output and retries failed blocks individually", async () => {
     const originalFetch = globalThis.fetch;
     let callCount = 0;
     let firstHeaders = null;
@@ -241,25 +197,19 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       if (callCount === 1) firstHeaders = init?.headers || null;
       if (callCount === 1) {
         // First batch call: b1 is valid Chinese, b2 is untranslated English (triggers retry)
-        return makeVertexSuccessResponse(
-          "```json\n" +
-            JSON.stringify({
-              translations: [
-                { locator_id: "b1", translated_text: "独立思考的人会从第一性原理出发验证观点。" },
-                { locator_id: "b2", translated_text: "This sentence remained untranslated in English." },
-              ],
-            }) +
-            "\n```"
-        );
+        return makeOpenAICompatibleJsonResponse({
+          elements: [
+            { locator_id: "b1", translated_text: "独立思考的人会从第一性原理出发验证观点。" },
+            { locator_id: "b2", translated_text: "This sentence remained untranslated in English." },
+          ],
+        });
       }
       // Second call: single-block strict retry succeeds
-      return makeVertexSuccessResponse(
-        JSON.stringify({
-          translations: [
-            { locator_id: "b2", translated_text: "这句话在单段落重试后被完整翻译为中文。" },
-          ],
-        })
-      );
+      return makeOpenAICompatibleJsonResponse({
+        elements: [
+          { locator_id: "b2", translated_text: "这句话在单段落重试后被完整翻译为中文。" },
+        ],
+      });
     };
 
     try {
@@ -286,7 +236,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(data.blocks[1].locator_id, "b2");
       assert.ok(data.blocks[1].translated_text.includes("单段落重试"));
       const translationMetadata = JSON.parse(firstHeaders?.["cf-aig-metadata"] || "{}");
-      assert.equal(translationMetadata.action, "edge:vertex_generate_content");
+      assert.equal(translationMetadata.action, "translation:blocks_structured");
       assert.equal(translationMetadata.trigger, "user_tap_translate");
       assert.equal(translationMetadata.surface, "edge_worker");
     } finally {
@@ -766,23 +716,18 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     assert.equal(unauthCanary.status, 401);
   });
 
-  it("handleLiveBlockTranslation sends thinkingConfig.thinkingLevel === 'LOW' (never 'MINIMAL')", async () => {
+  it("handleLiveBlockTranslation sends low reasoning effort through the OpenAI-compatible AI Gateway payload", async () => {
     const originalFetch = globalThis.fetch;
-    const seenThinkingLevels = [];
+    const seenReasoningEfforts = [];
 
     globalThis.fetch = async (_input, init) => {
       const payload = JSON.parse(String(init?.body ?? "{}"));
-      const level = payload?.generationConfig?.thinkingConfig?.thinkingLevel;
-      seenThinkingLevels.push(level);
-      assert.equal(level, "LOW", `Expected thinkingLevel LOW, got ${String(level)}`);
-      assert.notEqual(level, "MINIMAL", "THINKING_LEVEL_MINIMAL is invalid for Vertex Gemini and must never be sent");
-      return makeVertexSuccessResponse(
-        JSON.stringify({
-          translations: [
-            { locator_id: "b1", translated_text: "清晰的系统思考能够显著降低长期工程风险。" },
-          ],
-        })
-      );
+      seenReasoningEfforts.push(payload?.reasoning_effort);
+      return makeOpenAICompatibleJsonResponse({
+        elements: [
+          { locator_id: "b1", translated_text: "清晰的系统思考能够显著降低长期工程风险。" },
+        ],
+      });
     };
 
     try {
@@ -797,69 +742,35 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       });
       const resp = await handleLiveBlockTranslation(req, { CF_AIG_TOKEN: "test-token" });
       assert.equal(resp.status, 200);
-      assert.deepEqual(seenThinkingLevels, ["LOW"]);
+      assert.deepEqual(seenReasoningEfforts, ["low"]);
     } finally {
       globalThis.fetch = originalFetch;
     }
   });
 
-  it("callVertexGeminiDetailed retries transient HTTP 429 and 503 up to 2 times and does not retry HTTP 400", async () => {
+  it("handleLiveBlockTranslation returns 502 when batch generation and every retry fail", async () => {
     const originalFetch = globalThis.fetch;
-    let attempts = 0;
+    let fetchCalls = 0;
 
     globalThis.fetch = async () => {
-      attempts += 1;
-      if (attempts === 1) {
-        return new Response("RESOURCE_EXHAUSTED", {
-          status: 429,
-          headers: { "Retry-After": "0" },
-        });
-      }
-      if (attempts === 2) {
-        return new Response("UNAVAILABLE", {
-          status: 503,
-          headers: { "Retry-After": "0" },
-        });
-      }
-      return makeVertexSuccessResponse("Recovered after transient errors");
+      fetchCalls += 1;
+      return new Response("upstream unavailable", { status: 500 });
     };
 
     try {
-      const result = await callVertexGeminiDetailed(
-        { CF_AIG_TOKEN: "test-token" },
-        "System",
-        "User",
-        { thinkingLevel: "LOW" }
-      );
-      assert.equal(attempts, 3);
-      assert.equal(result.text, "Recovered after transient errors");
-
-      // Non-retryable 400 fails immediately without retrying
-      let badReqAttempts = 0;
-      globalThis.fetch = async () => {
-        badReqAttempts += 1;
-        return new Response("INVALID_ARGUMENT", { status: 400 });
-      };
-      await assert.rejects(
-        () => callVertexGeminiDetailed({ CF_AIG_TOKEN: "test-token" }, "System", "User"),
-        /Vertex AI HTTP 400/
-      );
-      assert.equal(badReqAttempts, 1);
-
-      // Persistent 429 exhausts 1 initial + 2 retries = 3 attempts
-      let exhaustedAttempts = 0;
-      globalThis.fetch = async () => {
-        exhaustedAttempts += 1;
-        return new Response("RESOURCE_EXHAUSTED", {
-          status: 429,
-          headers: { "Retry-After": "0" },
-        });
-      };
-      await assert.rejects(
-        () => callVertexGeminiDetailed({ CF_AIG_TOKEN: "test-token" }, "System", "User"),
-        /Vertex AI HTTP 429/
-      );
-      assert.equal(exhaustedAttempts, 3);
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          blocks: [{ locator_id: "b1", text: "A resilient translation client must not treat total upstream failure as success." }],
+        }),
+      });
+      const resp = await handleLiveBlockTranslation(req, { CF_AIG_TOKEN: "test-token" });
+      assert.equal(resp.status, 502);
+      const data = await resp.json();
+      assert.equal(data.code, "TRANSLATION_UPSTREAM_ERROR");
+      assert.equal(fetchCalls, 2);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -872,13 +783,11 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
 
     globalThis.fetch = async () => {
       fetchCalls += 1;
-      return makeVertexSuccessResponse(
-        JSON.stringify({
-          translations: [
-            { locator_id: "b1", translated_text: "持久的阅读软件应当保护读者的注意力，而非消耗它。" },
-          ],
-        })
-      );
+      return makeOpenAICompatibleJsonResponse({
+        elements: [
+          { locator_id: "b1", translated_text: "持久的阅读软件应当保护读者的注意力，而非消耗它。" },
+        ],
+      });
     };
 
     try {
@@ -934,6 +843,63 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(data2.cache_hits, 1);
       assert.equal(data2.cache_misses, 0);
       assert.equal(data2.blocks[0].translated_text, data1.blocks[0].translated_text);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveBlockTranslation does not reuse legacy cache entries after the configured model changes", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const targetLang = "zh-Hans";
+    const sourceText = "Model-specific translation caches must not leak across provider model upgrades.";
+    const configuredModel = "google-vertex-ai/google/gemini-3.9-flash";
+    const legacyTranslation = "旧模型生成的缓存译文不应该在新模型下复用。";
+    const newTranslation = "新的模型会生成并缓存属于自己的中文翻译。";
+    const v1Hash = await sha256Hex(`${targetLang}
+${normalizeCacheText(sourceText)}`);
+    await bucket.put(
+      `cache/translations/v1/${targetLang}/${v1Hash}.json`,
+      JSON.stringify({ translated_text: legacyTranslation, target_lang: targetLang })
+    );
+
+    let fetchCalls = 0;
+    let capturedBody = null;
+    globalThis.fetch = async (_input, init) => {
+      fetchCalls += 1;
+      capturedBody = JSON.parse(String(init?.body ?? "{}"));
+      return makeOpenAICompatibleJsonResponse({
+        elements: [{ locator_id: "b1", translated_text: newTranslation }],
+      });
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: targetLang,
+          blocks: [{ locator_id: "b1", text: sourceText }],
+        }),
+      });
+      const resp = await handleLiveBlockTranslation(req, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+        AI_GATEWAY_MODEL: configuredModel,
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(fetchCalls, 1);
+      assert.equal(capturedBody.model, configuredModel);
+      assert.equal(data.provider_model, configuredModel);
+      assert.equal(data.blocks[0].translated_text, newTranslation);
+
+      const { v2Key } = await computeTranslationCacheKeys({
+        targetLang,
+        text: sourceText,
+        model: configuredModel,
+      });
+      assert.ok(await bucket.get(v2Key), "Configured model must write its own v2 cache key");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1477,37 +1443,38 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
-  it("buildStreamTranslationSystemInstruction and buildStreamTranslationUserPrompt enforce %% separator and overlap translation rules", () => {
+  it("buildStreamTranslationSystemInstruction and buildStreamTranslationUserPrompt use structured source blocks without separator parsing", () => {
     const instruction = buildStreamTranslationSystemInstruction({
       targetLang: "zh-Hans",
       articleTitle: "Programming existed before code",
-      articleContext: "Several months ago, I discovered intriguing doodles on my son's schoolwork.",
+      articleContext: "Several months ago, I discovered some intriguing doodles on my son's schoolwork.",
     });
-    assert.ok(instruction.includes(`"${STREAM_BATCH_SEPARATOR}"`));
-    assert.ok(instruction.includes("ALWAYS translate EVERY paragraph inside <source_paragraphs>"));
-    assert.equal(instruction.includes("Do NOT translate or repeat <article_context>"), false);
+    assert.ok(instruction.includes("ALWAYS translate EVERY block inside <source_blocks>"));
+    assert.equal(instruction.includes("%%"), false);
+    assert.equal(instruction.includes("<source_paragraphs>"), false);
 
     const prompt = buildStreamTranslationUserPrompt([
-      { locator_id: "b1", text: "  First paragraph.  " },
+      { locator_id: "b1", text: "First paragraph." },
       { locator_id: "b2", text: "Second paragraph." },
     ]);
-    assert.equal(
-      prompt,
-      `<source_paragraphs>\nFirst paragraph.\n${STREAM_BATCH_SEPARATOR}\nSecond paragraph.\n</source_paragraphs>`
-    );
+    assert.ok(prompt.startsWith("<source_blocks>\n"));
+    assert.ok(prompt.endsWith("\n</source_blocks>"));
+    const serialized = JSON.parse(prompt.replace(/^<source_blocks>\n/, "").replace(/\n<\/source_blocks>$/, ""));
+    assert.deepEqual(serialized, [
+      { locator_id: "b1", text: "First paragraph." },
+      { locator_id: "b2", text: "Second paragraph." },
+    ]);
   });
 
-  it("POST /v1/translations/blocks/stream emits cached block first, skips thought parts, handles split %% without stray %, persists to R2, and sets SSE headers", async () => {
+  it("POST /v1/translations/blocks/stream emits cached block first, consumes AI SDK array elements, persists to R2, and sets SSE headers", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const targetLang = "zh-Hans";
     const cachedSrc = "Cached opening paragraph about durable reading software.";
     const cachedTranslation = "关于持久阅读软件的已缓存开篇段落。";
     const b2Src = "Streaming translation cuts perceived latency dramatically for readers.";
-    const b3Src = "Paragraph boundaries must never leak separator markers into live deltas.";
-    const b4Src = "Final paragraph verifies clean closing tag stripping and R2 persistence.";
+    const b3Src = "Structured arrays preserve paragraph boundaries without separator markers.";
 
-    // Pre-seed b1 in R2 using the canonical translation cache key
     const b1Hash = await sha256Hex(`${targetLang}\n${normalizeCacheText(cachedSrc)}`);
     await bucket.put(
       `cache/translations/v1/${targetLang}/${b1Hash}.json`,
@@ -1517,29 +1484,20 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     let fetchCalls = 0;
     let capturedUrl = "";
     let capturedBody = null;
+    let capturedHeaders = null;
 
     globalThis.fetch = async (input, init) => {
       fetchCalls += 1;
       capturedUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      capturedHeaders = new Headers(init?.headers || {});
       capturedBody = JSON.parse(String(init?.body ?? "{}"));
-      return makeVertexSseResponse([
-        // 1) Gemini thinking part MUST be completely skipped (never emitted in delta or block)
-        makeVertexSseFrame([
-          { thought: true, text: "INTERNAL_THOUGHT_PLAN: translate all three paragraphs carefully." },
-        ]),
-        // 2) Mixed thought + visible text for b2 ending with "\n%" (first half of split %%)
-        makeVertexSseFrame(
-          [
-            { thought: true, text: "MORE_SECRET_REASONING" },
-            { text: "流式翻译显著降低了读者的感知延迟。\n%" },
-          ],
-          "\r\n\n"
-        ),
-        // 3) Second half of split %% ("%\n") + b3 text ending with bare "%" (split %% without leading newline)
-        makeVertexSseFrame([{ text: "%\n段落分隔符绝不能泄漏到实时增量更新中。%" }]),
-        // 4) Second half of split %% ("%\n") + b4 text with stray closing </source_paragraphs> tag
-        makeVertexSseFrame([{ text: "%\n最后一段验证收尾标签清理与 R2 持久化缓存。</source_paragraphs>" }]),
-      ]);
+      const payload = JSON.stringify({
+        elements: [
+          { locator_id: "b2", translated_text: "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。" },
+          { locator_id: "b3", translated_text: "结构化数组在不依赖分隔符的情况下保留段落边界。" },
+        ],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 7));
     };
 
     try {
@@ -1548,13 +1506,12 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           target_lang: targetLang,
-          article_title: "Low-Latency Streaming Translation",
+          article_title: "Structured Streaming Translation",
           article_context: cachedSrc,
           blocks: [
             { locator_id: "b1", text: cachedSrc },
             { locator_id: "b2", text: b2Src },
             { locator_id: "b3", text: b3Src },
-            { locator_id: "b4", text: b4Src },
           ],
         }),
       });
@@ -1572,73 +1529,41 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
 
       const events = await parseSseEvents(resp);
 
-      // Vertex called exactly once with streamGenerateContent?alt=sse, thinkingLevel LOW, and ONLY uncached blocks
       assert.equal(fetchCalls, 1);
-      assert.ok(capturedUrl.includes(":streamGenerateContent?alt=sse"), `Unexpected URL: ${capturedUrl}`);
-      assert.equal(capturedBody?.generationConfig?.thinkingConfig?.thinkingLevel, "LOW");
-      const sentUserPrompt = capturedBody?.contents?.[0]?.parts?.[0]?.text || "";
-      assert.equal(sentUserPrompt.includes(cachedSrc), false, "Cached block must not be sent to Vertex");
+      assert.ok(capturedUrl.includes("/readerpod-ai-gateway/compat/chat/completions"), `Unexpected URL: ${capturedUrl}`);
+      assert.equal(capturedBody.stream, true);
+      assert.equal(capturedBody.response_format?.type, "json_schema");
+      assert.equal(capturedBody.response_format?.json_schema?.name, "block_translations");
+      assert.equal(capturedBody.response_format?.json_schema?.schema?.properties?.elements?.type, "array");
+      assert.equal(capturedHeaders.get("cf-aig-max-attempts"), "3");
+      assert.equal(capturedHeaders.get("cf-aig-skip-cache"), "true");
+      const metadata = JSON.parse(capturedHeaders.get("cf-aig-metadata") || "{}");
+      assert.equal(metadata.action, "translation:blocks_structured_stream");
+      assert.equal(metadata.trigger, "user_tap_translate");
+      assert.equal(metadata.surface, "edge_worker");
+
+      const sentUserPrompt = capturedBody.messages?.find((message) => message.role === "user")?.content || "";
+      assert.equal(sentUserPrompt.includes(cachedSrc), false, "Cached block must not be sent to the model");
       assert.ok(sentUserPrompt.includes(b2Src));
       assert.ok(sentUserPrompt.includes(b3Src));
-      assert.ok(sentUserPrompt.includes(b4Src));
+      assert.equal(sentUserPrompt.includes("<source_paragraphs>"), false);
+      assert.equal(sentUserPrompt.includes("%%"), false);
 
-      // First SSE event MUST be the cached hit block (emitted before Vertex stream events)
-      assert.deepEqual(events[0], {
-        type: "block",
-        locator_id: "b1",
-        translated_text: cachedTranslation,
-        cached: true,
-      });
-
-      // Zero thought leakage, zero stray "%" or "%%" or tag leakage across ALL events
-      for (const evt of events) {
-        if (typeof evt.translated_text === "string") {
-          assert.equal(evt.translated_text.includes("INTERNAL_THOUGHT_PLAN"), false);
-          assert.equal(evt.translated_text.includes("MORE_SECRET_REASONING"), false);
-          assert.equal(evt.translated_text.includes("%%"), false);
-          assert.equal(evt.translated_text.includes("source_paragraphs"), false);
-        }
-      }
-
-      const deltas = events.filter((e) => e.type === "delta");
-      assert.ok(deltas.length >= 3, `Expected progressive deltas for b2/b3/b4, got ${deltas.length}`);
-      assert.ok(deltas.some((d) => d.locator_id === "b2"));
-      assert.ok(deltas.some((d) => d.locator_id === "b3"));
-      assert.ok(deltas.some((d) => d.locator_id === "b4"));
-      for (const d of deltas) {
-        assert.equal(
-          d.translated_text.endsWith("%"),
-          false,
-          `Stray trailing '%' leaked in delta for ${d.locator_id}: ${JSON.stringify(d.translated_text)}`
-        );
-      }
-
-      const finalizedBlocks = events.filter((e) => e.type === "block");
-      assert.deepEqual(finalizedBlocks, [
+      assert.deepEqual(events, [
         { type: "block", locator_id: "b1", translated_text: cachedTranslation, cached: true },
-        { type: "block", locator_id: "b2", translated_text: "流式翻译显著降低了读者的感知延迟。", cached: false },
-        { type: "block", locator_id: "b3", translated_text: "段落分隔符绝不能泄漏到实时增量更新中。", cached: false },
-        { type: "block", locator_id: "b4", translated_text: "最后一段验证收尾标签清理与 R2 持久化缓存。", cached: false },
+        { type: "block", locator_id: "b2", translated_text: "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。", cached: false },
+        { type: "block", locator_id: "b3", translated_text: "结构化数组在不依赖分隔符的情况下保留段落边界。", cached: false },
+        { type: "done", validated_count: 3, cache_hits: 1, cache_misses: 2 },
       ]);
 
-      const doneEvent = events[events.length - 1];
-      assert.deepEqual(doneEvent, {
-        type: "done",
-        validated_count: 4,
-        cache_hits: 1,
-        cache_misses: 3,
-      });
-
-      // Verify all newly translated uncached blocks were persisted to R2 under cache/translations/v2/
       for (const [src, expectedText] of [
-        [b2Src, "流式翻译显著降低了读者的感知延迟。"],
-        [b3Src, "段落分隔符绝不能泄漏到实时增量更新中。"],
-        [b4Src, "最后一段验证收尾标签清理与 R2 持久化缓存。"],
+        [b2Src, "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。"],
+        [b3Src, "结构化数组在不依赖分隔符的情况下保留段落边界。"],
       ]) {
         const { v2Key } = await computeTranslationCacheKeys({
           targetLang,
           text: src,
-          articleTitle: "Low-Latency Streaming Translation",
+          articleTitle: "Structured Streaming Translation",
           articleContext: cachedSrc,
         });
         const obj = await bucket.get(v2Key);
@@ -1651,7 +1576,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
-  it("handleLiveBlockTranslationStream skips Vertex completely (0 fetch calls) when all blocks are cached in R2", async () => {
+  it("handleLiveBlockTranslationStream skips the model completely when all blocks are cached in R2", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const targetLang = "zh-Hans";
@@ -1675,7 +1600,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     let fetchCalls = 0;
     globalThis.fetch = async () => {
       fetchCalls += 1;
-      throw new Error("Vertex fetch must not be invoked when all blocks are cached");
+      throw new Error("Model fetch must not be invoked when all blocks are cached");
     };
 
     try {
@@ -1691,10 +1616,6 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       });
 
       assert.equal(resp.status, 200);
-      assert.match(resp.headers.get("Content-Type") || "", /^text\/event-stream\b/);
-      assert.equal(resp.headers.get("Cache-Control"), "no-cache, no-transform");
-      assert.equal(resp.headers.get("X-Accel-Buffering"), "no");
-
       const events = await parseSseEvents(resp);
       assert.equal(fetchCalls, 0);
       assert.deepEqual(events, [
@@ -1707,7 +1628,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
-  it("handleLiveBlockTranslationStream retries quality-failed and omitted blocks via single-block fallback", async () => {
+  it("handleLiveBlockTranslationStream retries quality-failed and omitted blocks via structured single-block fallback", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const streamCalls = [];
@@ -1715,47 +1636,33 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
 
     globalThis.fetch = async (input, init) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (target.includes(":streamGenerateContent")) {
+      assert.ok(target.includes("/compat/chat/completions"), `Unexpected target: ${target}`);
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.stream === true) {
         streamCalls.push(target);
-        // b1 succeeds; b2 returns untranslated English (fails quality check); b3 is omitted entirely
-        return makeVertexSseResponse([
-          makeVertexSseFrame([{ text: "独立思考者会从第一性原理验证每个假设。\n%%\n" }]),
-          makeVertexSseFrame([{ text: "This second paragraph remained completely untranslated in English." }]),
-        ]);
+        const payload = JSON.stringify({
+          elements: [
+            { locator_id: "b1", translated_text: "独立思考者会从第一性原理验证每个假设。" },
+            { locator_id: "b2", translated_text: "This second paragraph remained completely untranslated in English." },
+          ],
+        });
+        return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 6));
       }
 
-      // Single-block strict retry via :generateContent
-      const body = JSON.parse(String(init?.body ?? "{}"));
-      const userText = body?.contents?.[0]?.parts?.[0]?.text || "";
-      const parsedBlocks = JSON.parse(userText.replace(/<\/?source_blocks>/g, "").trim());
+      const userText = body.messages?.find((message) => message.role === "user")?.content || "";
+      const parsedBlocks = JSON.parse(userText.replace(/^<source_blocks>\n/, "").replace(/\n<\/source_blocks>$/, ""));
       assert.equal(parsedBlocks.length, 1, "Fallback retry must translate one block at a time");
       const locatorId = parsedBlocks[0].locator_id;
       fallbackIds.push(locatorId);
 
       if (locatorId === "b2") {
-        // Also include a thought part in non-streaming fallback response to assert zero thought leakage
-        return Response.json({
-          candidates: [
-            {
-              content: {
-                parts: [
-                  { thought: true, text: "HIDDEN_FALLBACK_THOUGHT" },
-                  {
-                    text: JSON.stringify({
-                      translations: [{ locator_id: "b2", translated_text: "第二段在单段落严格重试后成功译为中文。" }],
-                    }),
-                  },
-                ],
-              },
-            },
-          ],
+        return makeOpenAICompatibleJsonResponse({
+          elements: [{ locator_id: "b2", translated_text: "第二段在单段落严格重试后成功译为中文。" }],
         });
       }
-      return makeVertexSuccessResponse(
-        JSON.stringify({
-          translations: [{ locator_id: "b3", translated_text: "被流式响应遗漏的第三段已通过回退重试补全。" }],
-        })
-      );
+      return makeOpenAICompatibleJsonResponse({
+        elements: [{ locator_id: "b3", translated_text: "被结构化流遗漏的第三段已通过回退重试补全。" }],
+      });
     };
 
     try {
@@ -1788,10 +1695,9 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       const byId = new Map(blockEvents.map((e) => [e.locator_id, e]));
       assert.equal(byId.get("b1")?.translated_text, "独立思考者会从第一性原理验证每个假设。");
       assert.equal(byId.get("b2")?.translated_text, "第二段在单段落严格重试后成功译为中文。");
-      assert.equal(byId.get("b3")?.translated_text, "被流式响应遗漏的第三段已通过回退重试补全。");
+      assert.equal(byId.get("b3")?.translated_text, "被结构化流遗漏的第三段已通过回退重试补全。");
       for (const evt of blockEvents) {
         assert.equal(evt.cached, false);
-        assert.equal(evt.translated_text.includes("HIDDEN_FALLBACK_THOUGHT"), false);
       }
 
       assert.deepEqual(events[events.length - 1], {
@@ -1806,11 +1712,10 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
-  it("handleLiveBlockTranslationStream strips leading %%, handles empty/invalid requests, and skips fallback after client cancel", async () => {
+  it("handleLiveBlockTranslationStream handles empty/invalid requests and aborts the structured upstream after client cancel", async () => {
     const originalFetch = globalThis.fetch;
 
     try {
-      // 1) Invalid JSON returns HTTP 400
       const badReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1820,7 +1725,6 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(badResp.status, 400);
       assert.equal((await badResp.json()).code, "INVALID_REQUEST");
 
-      // 2) Empty blocks array returns done immediately with 0 fetch calls
       let emptyFetchCalls = 0;
       globalThis.fetch = async () => {
         emptyFetchCalls += 1;
@@ -1838,47 +1742,33 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       ]);
       assert.equal(emptyFetchCalls, 0);
 
-      // 3) Leading "%%\n" (even split across two chunks) and trailing "\n%%" do not shift locator_id mapping
-      globalThis.fetch = async () =>
-        makeVertexSseResponse([
-          makeVertexSseFrame([{ text: "%" }]),
-          makeVertexSseFrame([{ text: "%\n第一段未被偏移的译文。\n%%\n第二段未被偏移的译文。\n%%" }]),
-        ]);
-      const leadReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          target_lang: "zh-Hans",
-          blocks: [
-            { locator_id: "p1", text: "First paragraph should stay mapped to p1." },
-            { locator_id: "p2", text: "Second paragraph should stay mapped to p2." },
-          ],
-        }),
-      });
-      const leadResp = await handleLiveBlockTranslationStream(leadReq, { CF_AIG_TOKEN: "test-token" });
-      const leadEvents = await parseSseEvents(leadResp);
-      const leadBlocks = leadEvents.filter((e) => e.type === "block");
-      assert.deepEqual(leadBlocks, [
-        { type: "block", locator_id: "p1", translated_text: "第一段未被偏移的译文。", cached: false },
-        { type: "block", locator_id: "p2", translated_text: "第二段未被偏移的译文。", cached: false },
-      ]);
-
-      // 4) Client cancellation aborts upstream and does NOT trigger fallback retries
       let fallbackCallsAfterCancel = 0;
       let upstreamAborted = false;
+      let notifyUpstreamStarted;
+      const upstreamStarted = new Promise((resolve) => {
+        notifyUpstreamStarted = resolve;
+      });
       globalThis.fetch = async (input, init) => {
-        const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-        if (!target.includes(":streamGenerateContent")) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.stream !== true) {
           fallbackCallsAfterCancel += 1;
-          return makeVertexSuccessResponse(JSON.stringify({ translations: [] }));
+          return makeOpenAICompatibleJsonResponse({ elements: [] });
         }
         init?.signal?.addEventListener("abort", () => {
           upstreamAborted = true;
         });
+        notifyUpstreamStarted();
         const hangingStream = new ReadableStream({
           start(controller) {
-            controller.enqueue(new TextEncoder().encode(makeVertexSseFrame([{ text: "流式段落开始输出内容" }])));
-            // Leave open until aborted
+            const partial = JSON.stringify({ elements: [{ locator_id: "p1", translated_text: "部分译文" }] }).slice(0, 24);
+            const frame = `data: ${JSON.stringify({
+              id: "chatcmpl-test",
+              object: "chat.completion.chunk",
+              created: 0,
+              model: "google-vertex-ai/google/gemini-3.8-flash",
+              choices: [{ index: 0, delta: { content: partial }, finish_reason: null }],
+            })}\n\n`;
+            controller.enqueue(new TextEncoder().encode(frame));
             init?.signal?.addEventListener("abort", () => {
               try {
                 controller.error(new DOMException("Aborted", "AbortError"));
@@ -1894,20 +1784,35 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         });
       };
 
+      const bucket = createInMemoryR2Bucket();
+      const cachedSrc = "Cached paragraph keeps the downstream stream active before cancellation.";
+      const cachedHash = await sha256Hex(`zh-Hans
+${normalizeCacheText(cachedSrc)}`);
+      await bucket.put(
+        `cache/translations/v1/zh-Hans/${cachedHash}.json`,
+        JSON.stringify({ translated_text: "已缓存段落会先返回，然后客户端取消。", target_lang: "zh-Hans" })
+      );
       const cancelReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           target_lang: "zh-Hans",
-          blocks: [{ locator_id: "p1", text: "Client will disconnect after receiving the first delta." }],
+          blocks: [
+            { locator_id: "c1", text: cachedSrc },
+            { locator_id: "p1", text: "Client will disconnect before any translated block completes." },
+          ],
         }),
       });
-      const cancelResp = await handleLiveBlockTranslationStream(cancelReq, { CF_AIG_TOKEN: "test-token" });
+      const cancelResp = await handleLiveBlockTranslationStream(cancelReq, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
       const reader = cancelResp.body.getReader();
       const firstChunk = await reader.read();
       assert.equal(firstChunk.done, false);
+      await upstreamStarted;
       await reader.cancel();
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 30));
       assert.equal(upstreamAborted, true);
       assert.equal(fallbackCallsAfterCancel, 0);
     } finally {
@@ -1915,48 +1820,18 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
-  it("handleLiveBlockTranslationStream sends cf-aig-skip-cache and rescues a stalled gemini-3.8-flash replica via hedged attempt", async () => {
+  it("handleLiveBlockTranslationStream delegates retry/fallback policy to Cloudflare AI Gateway rather than client-side regional hedging", async () => {
     const originalFetch = globalThis.fetch;
     let attemptCount = 0;
-    let attempt1Aborted = false;
-    const seenSkipCacheHeaders = [];
-    const seenMetadataHeaders = [];
-    const seenUrls = [];
+    let seenHeaders = null;
 
     globalThis.fetch = async (input, init) => {
       attemptCount += 1;
-      const myAttempt = attemptCount;
-      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      seenUrls.push(target);
-      const headers = new Headers(init?.headers || {});
-      seenSkipCacheHeaders.push(headers.get("cf-aig-skip-cache"));
-      seenMetadataHeaders.push(headers.get("cf-aig-metadata"));
-
-      if (myAttempt === 1) {
-        // Simulates a congested Vertex locations/global replica: HTTP 200 arrives fast,
-        // then stalls silently with 0 bytes until aborted by the hedged winner.
-        const stalledStream = new ReadableStream({
-          start(controller) {
-            init?.signal?.addEventListener("abort", () => {
-              attempt1Aborted = true;
-              try {
-                controller.error(new DOMException("Aborted", "AbortError"));
-              } catch {
-                // Ignore if already closed
-              }
-            });
-          },
-        });
-        return new Response(stalledStream, {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
-        });
-      }
-
-      // Hedged Attempt 2 on the exact same gemini-3.8-flash model answers promptly.
-      return makeVertexSseResponse([
-        makeVertexSseFrame([{ text: "对冲请求成功规避了慢副本阻塞。" }]),
-      ]);
+      seenHeaders = new Headers(init?.headers || {});
+      const payload = JSON.stringify({
+        elements: [{ locator_id: "h1", translated_text: "Cloudflare AI Gateway 负责上游重试与故障转移。" }],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 4));
     };
 
     try {
@@ -1965,48 +1840,27 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           target_lang: "zh-Hans",
-          article_title: "Tail Latency Hedging",
+          article_title: "Gateway Retry Policy",
           blocks: [
             {
               locator_id: "h1",
-              text: "Hedged requests rescue stalled replicas without changing the underlying model.",
+              text: "Gateway retry policy replaces client-side regional hedging for translation streams.",
             },
           ],
         }),
       });
       const resp = await handleLiveBlockTranslationStream(req, {
         CF_AIG_TOKEN: "test-token",
-        TRANSLATION_HEDGE_DELAY_MS: "25",
       });
       assert.equal(resp.status, 200);
       const events = await parseSseEvents(resp);
-      assert.equal(attemptCount, 2);
-      assert.equal(attempt1Aborted, true, "Stalled Attempt 1 must be aborted immediately once Attempt 2 wins");
-      assert.deepEqual(seenSkipCacheHeaders, ["true", "true"]);
-      assert.deepEqual(
-        seenMetadataHeaders.map((value) => JSON.parse(value || "{}").trigger),
-        ["user_tap_translate", "user_tap_translate"]
-      );
-      assert.ok(seenUrls[0].includes("/locations/global/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse"));
-      assert.ok(seenUrls[1].includes("/locations/us/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse"));
-
-      const blockEvent = events.find((e) => e.type === "block");
-      assert.deepEqual(blockEvent, {
-        type: "block",
-        locator_id: "h1",
-        translated_text: "对冲请求成功规避了慢副本阻塞。",
-        cached: false,
-      });
-      assert.deepEqual(events[events.length - 1], {
-        type: "done",
-        validated_count: 1,
-        cache_hits: 0,
-        cache_misses: 1,
-        hedged: true,
-        attempts: 2,
-        winner_attempt: 2,
-        winner_region: "us",
-      });
+      assert.equal(attemptCount, 1, "Worker must not launch duplicate regional hedge requests");
+      assert.equal(seenHeaders.get("cf-aig-max-attempts"), "3");
+      assert.equal(seenHeaders.get("cf-aig-retry-delay"), "400");
+      assert.equal(seenHeaders.get("cf-aig-backoff"), "exponential");
+      assert.equal(seenHeaders.get("cf-aig-skip-cache"), "true");
+      assert.equal(events[events.length - 1].hedged, undefined);
+      assert.equal(events[events.length - 1].attempts, undefined);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -2415,7 +2269,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       });
       const resp = await handleLiveCoReaderAsk(
         req,
-        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket, FOLIO_HEDGE_DELAY_MS: "25" },
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
         true,
         ctx
       );
