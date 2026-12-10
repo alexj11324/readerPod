@@ -200,7 +200,7 @@ class DiscoverUrlSignalRequestSchema(Schema):
     topics: list[str] | None = None
     source_domain: str | None = None
     user_id: str | None = None
-    timestamp: str | None = None
+    timestamp: datetime | None = None
 
 
 class DiscoverUrlSignalResponseSchema(Schema):
@@ -435,6 +435,7 @@ def record_discover_url_signal_endpoint(request: Any, payload: DiscoverUrlSignal
         user=user,
         item_url=payload.item_url,
         signal=payload.signal,
+        occurred_at=payload.timestamp,
     )
     return Status(202, DiscoverUrlSignalResponseSchema(accepted=accepted))
 

@@ -783,7 +783,9 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(requests[0].url, "https://django.internal/v1/discover/signals");
       assert.equal(requests[0].init.headers["X-ReaderPod-Api-User-Id"], "clerk-user-1");
       assert.equal(requests[0].init.headers["X-Worker-Secret"], "worker-secret");
-      assert.equal(JSON.parse(requests[0].init.body).item_url, "https://example.com/evergreen-ai-classic");
+      const firstBody = JSON.parse(requests[0].init.body);
+      assert.equal(firstBody.item_url, "https://example.com/evergreen-ai-classic");
+      assert.equal(firstBody.timestamp, message.body.queued_at);
 
       globalThis.fetch = async () => Response.json({ accepted: false }, { status: 202 });
       events.length = 0;

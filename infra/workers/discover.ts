@@ -3920,6 +3920,7 @@ export async function handleDiscoverSignals(
       section?: string;
       topics?: string[];
       source_domain?: string;
+      timestamp?: string;
     };
 
     const rawSignal = (body.signal || "").trim().toLowerCase();
@@ -3944,7 +3945,10 @@ export async function handleDiscoverSignals(
 
     const userId = sanitizeUserId(body.user_id) || "anonymous";
     const signal = rawSignal as DiscoverSignalType;
-    const recordedAt = new Date().toISOString();
+    const clientTimestampMs = typeof body.timestamp === "string" ? Date.parse(body.timestamp) : Number.NaN;
+    const recordedAt = Number.isFinite(clientTimestampMs)
+      ? new Date(clientTimestampMs).toISOString()
+      : new Date().toISOString();
 
     let sourceDomain = (body.source_domain || "").trim().toLowerCase();
     if (!sourceDomain) {

@@ -531,6 +531,7 @@ def record_discover_url_signal(
     signal: str,
     dwell_seconds: int | None = None,
     now: datetime | None = None,
+    occurred_at: datetime | None = None,
 ) -> bool:
     """Record an Edge Discover URL signal against the canonical PostgreSQL catalog item."""
     normalized_signal = signal.strip().lower()
@@ -564,6 +565,7 @@ def record_discover_url_signal(
             action="not_interested",
             target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
             target_value=str(item.id),
+            event_at=occurred_at or now,
         )
     if normalized_signal in _UNDO_URL_SIGNALS:
         return submit_feedback(
@@ -571,6 +573,7 @@ def record_discover_url_signal(
             action="undo_not_interested",
             target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
             target_value=str(item.id),
+            event_at=occurred_at or now,
         )
 
     return record_engagement_event(
@@ -595,6 +598,7 @@ def get_dismissed_article_urls(user: UserProfile | None) -> list[str]:
         UserDiscoveryFeedback.objects.filter(
             user=user,
             target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+            feedback_kind="not_interested",
         ).values_list("target_value", flat=True)
     )
     uuid_values: list[UUID] = []
@@ -620,7 +624,7 @@ def get_dismissed_counts(user: UserProfile) -> dict[str, int]:
         UserDiscoveryFeedback.TargetType.SOURCE: "sources",
         UserDiscoveryFeedback.TargetType.TOPIC: "topics",
     }
-    for fb in UserDiscoveryFeedback.objects.filter(user=user):
+    for fb in UserDiscoveryFeedback.objects.filter(user=user, feedback_kind="not_interested"):
         key = mapping.get(fb.target_type)
         if key:
             counts[key] += 1
@@ -653,8 +657,9 @@ def submit_feedback(
     action: str,
     target_type: str,
     target_value: str,
+    event_at: datetime | None = None,
 ) -> bool:
-    """Apply or undo 'Not Interested' feedback idempotently and immediately invalidate snapshots."""
+    """Apply ordered 'Not Interested' feedback idempotently, preserving undo tombstones."""
     clean_value = target_value.strip()
     if target_type in {
         UserDiscoveryFeedback.TargetType.AUTHOR,
@@ -664,24 +669,27 @@ def submit_feedback(
     elif target_type == UserDiscoveryFeedback.TargetType.SOURCE:
         clean_value = clean_value.lower()
 
-    if action == "not_interested":
-        UserDiscoveryFeedback.objects.get_or_create(
-            user=user,
-            target_type=target_type,
-            target_value=clean_value,
-            defaults={"feedback_kind": "not_interested"},
-        )
-        _invalidate_user_snapshots(user)
-        return True
-    if action == "undo_not_interested":
-        UserDiscoveryFeedback.objects.filter(
-            user=user,
-            target_type=target_type,
-            target_value=clean_value,
-        ).delete()
-        _invalidate_user_snapshots(user)
-        return True
-    raise ValueError(f"Unsupported feedback action: {action}")
+    if action not in {"not_interested", "undo_not_interested"}:
+        raise ValueError(f"Unsupported feedback action: {action}")
+
+    occurred_at = event_at or timezone.now()
+    feedback, created = UserDiscoveryFeedback.objects.get_or_create(
+        user=user,
+        target_type=target_type,
+        target_value=clean_value,
+        defaults={"feedback_kind": action, "event_at": occurred_at},
+    )
+    if not created:
+        # At-least-once queue retries can overtake a newer undo/redismiss. Keep the newest
+        # client-visible event as the single row state instead of deleting undo evidence.
+        if feedback.event_at is not None and occurred_at < feedback.event_at:
+            return True
+        if feedback.feedback_kind != action or feedback.event_at != occurred_at:
+            feedback.feedback_kind = action
+            feedback.event_at = occurred_at
+            feedback.save(update_fields=["feedback_kind", "event_at", "updated_at"])
+    _invalidate_user_snapshots(user)
+    return True
 
 
 def reset_personalization(user: UserProfile, scope: str) -> UserPreference:
@@ -741,7 +749,7 @@ def _load_suppression_filter(user: UserProfile | None) -> _SuppressionFilter:
     authors: set[str] = set()
     sources: set[str] = set()
     topics: set[str] = set()
-    for fb in UserDiscoveryFeedback.objects.filter(user=user):
+    for fb in UserDiscoveryFeedback.objects.filter(user=user, feedback_kind="not_interested"):
         if fb.target_type == UserDiscoveryFeedback.TargetType.ARTICLE:
             articles.add(fb.target_value)
         elif fb.target_type == UserDiscoveryFeedback.TargetType.AUTHOR:

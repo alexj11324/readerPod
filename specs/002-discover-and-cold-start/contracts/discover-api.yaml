@@ -557,6 +557,7 @@ components:
           description: Legacy Edge payload field; ignored in favor of the authenticated identity.
         timestamp:
           type: string
+          format: date-time
           nullable: true
 
     DiscoverUrlSignalResponse:

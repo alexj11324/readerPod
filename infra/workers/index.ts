@@ -3978,6 +3978,8 @@ export default {
                 api_user_id: signalUserId,
                 item_url: itemUrl,
                 signal: signal as "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss" | "undo_not_interested",
+                timestamp:
+                  typeof replicationPayload?.timestamp === "string" ? replicationPayload.timestamp : undefined,
                 section: typeof replicationPayload?.section === "string" ? replicationPayload.section : undefined,
                 topics: Array.isArray(replicationPayload?.topics)
                   ? replicationPayload.topics.filter((topic): topic is string => typeof topic === "string")

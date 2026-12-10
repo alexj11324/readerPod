@@ -28,6 +28,7 @@ export interface DiscoverUserSignalQueueMessage {
   api_user_id: string;
   item_url: string;
   signal: "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss" | "undo_not_interested";
+  timestamp?: string;
   section?: string;
   topics?: string[];
   source_domain?: string;
@@ -205,6 +206,7 @@ async function postUserSignalToDjango(
   const payload = {
     item_url: message.item_url,
     signal: message.signal,
+    timestamp: message.timestamp || message.queued_at,
     section: message.section,
     topics: message.topics,
     source_domain: message.source_domain,

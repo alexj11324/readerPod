@@ -165,14 +165,66 @@ def test_edge_url_undo_signal_restores_suppressed_catalog_item() -> None:
     )
 
     assert record_discover_url_signal(user=user, item_url=item.canonical_url, signal="dismiss", now=now)
-    assert UserDiscoveryFeedback.objects.filter(user=user).exists()
+    assert UserDiscoveryFeedback.objects.filter(user=user, feedback_kind="not_interested").exists()
     assert record_discover_url_signal(
         user=user,
         item_url=item.canonical_url,
         signal="undo_not_interested",
-        now=now,
+        now=now + timedelta(seconds=1),
     )
-    assert not UserDiscoveryFeedback.objects.filter(user=user).exists()
+    feedback = UserDiscoveryFeedback.objects.get(user=user)
+    assert feedback.feedback_kind == "undo_not_interested"
+
+
+@pytest.mark.django_db
+def test_edge_url_stale_dismiss_retry_does_not_overwrite_newer_undo() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="signal_user_order", email="ordering@example.com")
+    item = _align_item_url_hash(
+        _make_item(
+            slug="ordered-classic",
+            title="Ordered Classic",
+            domain="ordered.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=400),
+        )
+    )
+
+    dismiss_at = now
+    undo_at = now + timedelta(seconds=5)
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        occurred_at=dismiss_at,
+    )
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="undo_not_interested",
+        occurred_at=undo_at,
+    )
+
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        occurred_at=dismiss_at,
+    )
+    feedback = UserDiscoveryFeedback.objects.get(user=user)
+    assert feedback.feedback_kind == "undo_not_interested"
+    assert feedback.event_at == undo_at
+
+    redismiss_at = now + timedelta(seconds=10)
+    assert record_discover_url_signal(
+        user=user,
+        item_url=item.canonical_url,
+        signal="dismiss",
+        occurred_at=redismiss_at,
+    )
+    feedback.refresh_from_db()
+    assert feedback.feedback_kind == "not_interested"
+    assert feedback.event_at == redismiss_at
 
 
 @pytest.mark.django_db
