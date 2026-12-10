@@ -516,6 +516,22 @@ function authorNameTokens(rawName: string): string[] {
     .filter((t) => t.length >= 3);
 }
 
+function authorChannelTitleMatchesTarget(targetAuthor: string, channelTitle: string): boolean {
+  const normalizeTokens = (value: string) =>
+    value
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fff\s]+/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+  const targetTokens = normalizeTokens(targetAuthor);
+  const candidateTokens = new Set(normalizeTokens(channelTitle));
+  if (targetTokens.length === 0) return false;
+  if (targetTokens.length === 1) return candidateTokens.has(targetTokens[0]);
+  return candidateTokens.has(targetTokens[0]) && candidateTokens.has(targetTokens[targetTokens.length - 1]);
+}
+
 function authorNamesMatchForFeed(targetAuthor: string, candidateAuthor: string): boolean {
   const normTarget = targetAuthor.trim().toLowerCase();
   const normCandidate = candidateAuthor.trim().toLowerCase();
@@ -574,7 +590,7 @@ export function isFeedAuthoredByTarget(
   // author-scoped feed URL; a generic site-wide title on an unknown author slug remains rejected.
   if (
     parsed.title &&
-    authorNamesMatchForFeed(target, parsed.title) &&
+    authorChannelTitleMatchesTarget(target, parsed.title) &&
     (options?.profileScopedFeedUrl === true || isAuthorScopedFeedUrl(parsed.feedUrl, target))
   ) {
     return true;
@@ -1427,7 +1443,7 @@ function buildAuthorProfileFeedCandidates(profileUrl: string): string[] {
   return AUTHOR_PROFILE_FEED_SUFFIXES.map((suffix) => `${clean}${suffix}`);
 }
 
-function feedUrlMatchesProfilePrefix(feedUrl: string, profileUrl: string): boolean {
+export function feedUrlMatchesProfilePrefix(feedUrl: string, profileUrl: string): boolean {
   try {
     const f = new URL(feedUrl);
     const p = new URL(profileUrl);
