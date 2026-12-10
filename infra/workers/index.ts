@@ -79,6 +79,7 @@ import {
   enqueueDiscoverUserSignal,
   handleDiscoverCatalogPgSyncQueue,
   handleDiscoverUserSignalQueue,
+  reconcileDiscoverCatalogPgSync,
   type DiscoverCatalogPgSyncQueueMessage,
   type DiscoverUserSignalQueueMessage,
 } from "./discover-catalog-sync";
@@ -4165,7 +4166,34 @@ export default {
       idempotencyKey: `cron-rss-due-${bucket}`,
     });
 
-    // 3. L3 synthetic canary on :00 and :30 ticks (non-AI extraction health check)
+    // 3. Reconcile the already-published Discover serving snapshot into PostgreSQL. This only
+    //    republishes durable catalog metadata; it never crawls upstream sources or invokes Jev/AI.
+    try {
+      const reconcileStatus = await reconcileDiscoverCatalogPgSync(env);
+      if (reconcileStatus === "queued" || reconcileStatus === "outbox_write_failed") {
+        capturePostHogEvent(
+          env,
+          "discover_catalog_pg_sync_reconcile",
+          {
+            distinct_id: "readerpod-discover-catalog-sync",
+            status: reconcileStatus,
+          },
+          ctx
+        );
+      }
+    } catch (error) {
+      capturePostHogEvent(
+        env,
+        "discover_catalog_pg_sync_reconcile_failed",
+        {
+          distinct_id: "readerpod-discover-catalog-sync",
+          error: error instanceof Error ? error.message : String(error),
+        },
+        ctx
+      );
+    }
+
+    // 4. L3 synthetic canary on :00 and :30 ticks (non-AI extraction health check)
     if (scheduledDate.getUTCMinutes() % 30 === 0) {
       try {
         await runScheduledSyntheticCanary(controller, env, ctx);
