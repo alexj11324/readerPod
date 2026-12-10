@@ -1935,7 +1935,39 @@ describe("Attribution verification fail-closed hardening", () => {
     }
   });
 
-  it("bounds attribution HTML buffering before extracting page evidence", async () => {
+  it("keeps explicit byline evidence found before the attribution byte cap", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const oversizedHtml = `<html><head><title>Long archive page</title><meta name="author" content="Sven Beckert"></head><body>${"x".repeat(220 * 1024)}</body></html>`;
+      globalThis.fetch = async () => new Response(oversizedHtml, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Capitalism archive item",
+            url: "https://archive.example/sven/oversized-explicit-html",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 1, "explicit evidence inside the bounded prefix remains positive proof");
+      assert.equal(result.unevaluated.length, 0);
+      assert.equal(result.rejectedCount, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("bounds attribution HTML buffering and treats late bylines hidden by truncation as unavailable", async () => {
     const originalFetch = globalThis.fetch;
     let capturedPageEvidence = null;
     try {
@@ -1973,9 +2005,9 @@ describe("Attribution verification fail-closed hardening", () => {
         { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
       );
 
-      assert.ok(capturedPageEvidence, "bounded HTML evidence should still be captured");
-      assert.equal(capturedPageEvidence.includes("Sven Beckert"), false, "author evidence after the byte cap must not require buffering the full body");
-      assert.equal(result.unevaluated.length, 0, "successfully fetched bounded evidence may still produce a verdict");
+      assert.equal(capturedPageEvidence, null, "non-explicit evidence from a truncated page must not become a negative verdict");
+      assert.equal(result.unevaluated.length, 1, "a byline hidden beyond the byte cap must preserve the row for a later pass");
+      assert.equal(result.rejectedCount, 0, "truncated evidence must not erase a valid work");
     } finally {
       globalThis.fetch = originalFetch;
     }

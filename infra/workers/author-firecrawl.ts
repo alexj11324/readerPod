@@ -3427,8 +3427,13 @@ function extractAttributionEvidenceFromHtml(html: string, authorName: string): s
 
 const MAX_ATTRIBUTION_HTML_BYTES = 192 * 1024;
 
-async function readResponseTextBounded(res: Response, maxBytes = MAX_ATTRIBUTION_HTML_BYTES): Promise<string> {
-  if (!res.body) return "";
+async function readResponseTextBounded(
+  res: Response,
+  maxBytes = MAX_ATTRIBUTION_HTML_BYTES
+): Promise<{ text: string; truncated: boolean }> {
+  if (!res.body) return { text: "", truncated: false };
+  const declaredLength = Number.parseInt(res.headers.get("content-length") || "", 10);
+  let truncated = Number.isFinite(declaredLength) && declaredLength > maxBytes;
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   const chunks: Uint8Array[] = [];
@@ -3441,7 +3446,11 @@ async function readResponseTextBounded(res: Response, maxBytes = MAX_ATTRIBUTION
       const remaining = maxBytes - total;
       chunks.push(value.byteLength > remaining ? value.slice(0, remaining) : value);
       total += Math.min(value.byteLength, remaining);
+      if (value.byteLength > remaining) truncated = true;
       if (value.byteLength > remaining || total >= maxBytes) {
+        if (!(Number.isFinite(declaredLength) && declaredLength > 0 && declaredLength <= maxBytes)) {
+          truncated = true;
+        }
         await reader.cancel().catch(() => {});
         break;
       }
@@ -3455,7 +3464,7 @@ async function readResponseTextBounded(res: Response, maxBytes = MAX_ATTRIBUTION
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return decoder.decode(bytes);
+  return { text: decoder.decode(bytes), truncated };
 }
 
 async function fetchAttributionPageEvidence(url: string, authorName: string, timeoutMs = 2_800): Promise<string | null> {
@@ -3486,10 +3495,23 @@ async function fetchAttributionPageEvidence(url: string, authorName: string, tim
       if (!res.ok) return null;
       const contentType = res.headers.get("content-type") || "";
       if (contentType && !/html|xml|text\//i.test(contentType)) return null;
-      const html = await readResponseTextBounded(res);
-      if (!html) return null;
-      const evidence = extractAttributionEvidenceFromHtml(html, authorName);
-      return evidence || null;
+      const bounded = await readResponseTextBounded(res);
+      if (!bounded.text) return null;
+      const evidence = extractAttributionEvidenceFromHtml(bounded.text, authorName);
+      if (!evidence) return null;
+      // A truncated page can hide the byline. Trust positive explicit evidence found inside
+      // the bounded prefix, but otherwise treat the page as unavailable rather than letting
+      // an incomplete scan become negative evidence in destructive legacy repairs.
+      if (
+        bounded.truncated &&
+        !hasExplicitAuthorAttribution(
+          { title: "", url, summary: null, author_name: null, page_evidence: evidence },
+          authorName
+        )
+      ) {
+        return null;
+      }
+      return evidence;
     }
     return null;
   } catch {
