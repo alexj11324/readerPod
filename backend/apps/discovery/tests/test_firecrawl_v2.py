@@ -24,6 +24,7 @@ from apps.discovery.author_enrichment import (
     canonicalize_firecrawl_url,
     classify_firecrawl_content_kind,
     fetch_next_author_archive_pages_via_firecrawl,
+    parse_feed_payload,
     parse_firecrawl_archive_markdown_and_links,
     run_layer2_firecrawl,
     should_trigger_firecrawl_fallback,
@@ -826,17 +827,58 @@ def test_editorial_book_metadata_event_classification_and_textual_count():
     assert (
         _count_textual_author_articles(
             [
-                {"content_kind": "article"},
+                {
+                    "content_kind": "article",
+                    "title": "A Real Essay About Capitalism",
+                    "url": "https://example.com/2026/01/01/a-real-essay-about-capitalism",
+                },
                 {"content_kind": "book"},
                 {"content_kind": "podcast"},
-                {"content_kind": "newsletter"},
-                {"content_kind": "x_article", "x_article_verified": True},
+                {
+                    "content_kind": "newsletter",
+                    "title": "A Real Newsletter About Capitalism",
+                    "url": "https://example.com/newsletters/a-real-newsletter-about-capitalism",
+                },
+                {
+                    "content_kind": "x_article",
+                    "x_article_verified": True,
+                    "title": "A Real X Article About Capitalism",
+                    "url": "https://x.com/Sven_Beckert/article/123456789",
+                },
                 {"content_kind": "x_article", "url": "https://x.com/Sven_Beckert/status/123"},
                 {"url": publisher_book_url, "title": "Empire of Cotton"},
+                {
+                    "url": "https://uzh.example/events/book-talk-capitalism",
+                    "title": "Book Talk: Capitalism. A Global History",
+                    "content_kind": "article",
+                },
             ]
         )
         == 3
     )
+
+
+def test_rss_feed_event_notices_are_excluded_before_sufficiency():
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Sven Beckert</title>
+<item><title>Essay One About Global Capitalism</title><link>https://writer.example/2026/01/01/essay-one-about-global-capitalism</link><pubDate>Thu, 01 Jan 2026 00:00:00 GMT</pubDate></item>
+<item><title>Essay Two About Global Capitalism</title><link>https://writer.example/2026/01/02/essay-two-about-global-capitalism</link><pubDate>Fri, 02 Jan 2026 00:00:00 GMT</pubDate></item>
+<item><title>Book Talk: Capitalism. A Global History</title><link>https://writer.example/events/book-talk-capitalism</link><pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate></item>
+</channel></rss>"""
+    parsed = parse_feed_payload(
+        xml,
+        feed_url="https://writer.example/feed.xml",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(parsed["articles"]) == 2
+    assert all("Book Talk" not in article["title"] for article in parsed["articles"])
+    result = AuthorAcquisitionResult(
+        avatar_url="https://writer.example/portrait.jpg",
+        articles=parsed["articles"],
+    )
+    assert result.textual_articles_count == 2
+    assert not result.is_sufficient, "a filtered book-talk notice must not satisfy the editorial article threshold"
 
 
 def test_classify_firecrawl_content_kind_publisher_audio_and_podcast_titles():

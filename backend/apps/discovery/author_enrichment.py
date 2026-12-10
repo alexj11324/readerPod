@@ -553,8 +553,12 @@ class AuthorAcquisitionResult:
         return bool(self.avatar_url.strip())
 
     @property
+    def textual_articles_count(self) -> int:
+        return _count_textual_author_articles(self.articles)
+
+    @property
     def is_sufficient(self) -> bool:
-        return self.has_avatar and len(self.articles) >= MIN_SUFFICIENT_ARTICLES
+        return self.has_avatar and self.textual_articles_count >= MIN_SUFFICIENT_ARTICLES
 
     @property
     def needs_firecrawl_fallback(self) -> bool:
@@ -1057,6 +1061,20 @@ def parse_feed_payload(
                 item_title = str(item.get("title") or "").strip()
                 if not item_url or not item_title:
                     continue
+                item_published_at = _parse_feed_datetime(item)
+                item_summary = _clean_summary_text(str(item.get("summary") or item.get("content_text") or ""))
+                absolute_item_url = urljoin(feed_url, item_url)
+                item_kind = classify_firecrawl_content_kind(
+                    absolute_item_url,
+                    title=item_title,
+                    summary=item_summary,
+                )
+                if (
+                    _is_retail_bookstore_catalog_url(absolute_item_url)
+                    or _is_chrome_or_boilerplate_title(item_title, url=absolute_item_url, published_at=item_published_at)
+                    or _is_non_media_event_notice(item_title, item_kind)
+                ):
+                    continue
                 item_authors: list[str] = []
                 for a in item.get("authors") or ([item["author"]] if isinstance(item.get("author"), dict) else []):
                     if isinstance(a, dict) and a.get("name"):
@@ -1068,9 +1086,10 @@ def parse_feed_payload(
                     {
                         "title": item_title,
                         "url": urljoin(feed_url, item_url),
-                        "summary": _clean_summary_text(str(item.get("summary") or item.get("content_text") or "")),
-                        "published_at": _parse_feed_datetime(item),
+                        "summary": item_summary,
+                        "published_at": item_published_at,
                         "cover_image_url": str(item.get("image") or item.get("banner_image") or "").strip(),
+                        "content_kind": item_kind,
                         "acquisition_layer": acquisition_layer,
                     }
                 )
@@ -1118,6 +1137,20 @@ def parse_feed_payload(
         title = str(entry.get("title") or "").strip()
         if not link or not title:
             continue
+        published_at = _parse_feed_datetime(entry)
+        summary = _clean_summary_text(str(entry.get("summary") or entry.get("description") or ""))
+        absolute_link = urljoin(feed_url, link)
+        entry_kind = classify_firecrawl_content_kind(
+            absolute_link,
+            title=title,
+            summary=summary,
+        )
+        if (
+            _is_retail_bookstore_catalog_url(absolute_link)
+            or _is_chrome_or_boilerplate_title(title, url=absolute_link, published_at=published_at)
+            or _is_non_media_event_notice(title, entry_kind)
+        ):
+            continue
 
         # Multi-author feed isolation: never attribute another writer's article to requested_author!
         if norm_requested and not is_author_scoped_feed:
@@ -1132,14 +1165,14 @@ def parse_feed_payload(
             if multi_author_feed and not e_authors:
                 continue
 
-        summary = _clean_summary_text(str(entry.get("summary") or entry.get("description") or ""))
         articles.append(
             {
                 "title": title,
-                "url": urljoin(feed_url, link),
+                "url": absolute_link,
                 "summary": summary,
-                "published_at": _parse_feed_datetime(entry),
+                "published_at": published_at,
                 "cover_image_url": _extract_entry_cover_image(entry),
+                "content_kind": entry_kind,
                 "acquisition_layer": acquisition_layer,
             }
         )
@@ -1817,6 +1850,9 @@ def _is_non_media_event_notice(title: str, content_kind: str) -> bool:
 def _count_textual_author_articles(articles: list[dict[str, Any]]) -> int:
     textual_count = 0
     for article in articles:
+        title = str(article.get("title") or "")
+        url = str(article.get("url") or "")
+        published_at = str(article.get("published_at") or "") or None
         raw_kind = str(article.get("content_kind") or "").strip().lower()
         if raw_kind in {"book", "podcast", "video"}:
             continue
@@ -1836,6 +1872,12 @@ def _count_textual_author_articles(articles: list[dict[str, Any]]) -> int:
             if article.get("x_article_verified") is not True and not structural_x_article:
                 continue
         if kind in {"article", "newsletter", "x_article"}:
+            if (
+                _is_retail_bookstore_catalog_url(url)
+                or _is_chrome_or_boilerplate_title(title, url=url, published_at=published_at)
+                or _is_non_media_event_notice(title, kind)
+            ):
+                continue
             textual_count += 1
     return textual_count
 
@@ -3391,7 +3433,7 @@ def enrich_author(
         elif final_result.has_avatar or final_result.articles or final_result.bio or final_result.feed_url:
             job_status = (
                 AuthorEnrichmentJob.Status.PARTIAL
-                if fc_unconfigured or len(final_result.articles) < MIN_SUFFICIENT_ARTICLES or not final_result.has_avatar
+                if fc_unconfigured or final_result.textual_articles_count < MIN_SUFFICIENT_ARTICLES or not final_result.has_avatar
                 else AuthorEnrichmentJob.Status.COMPLETED
             )
             profile_status = "partial" if job_status == AuthorEnrichmentJob.Status.PARTIAL else "ready"
