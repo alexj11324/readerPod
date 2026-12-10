@@ -3133,6 +3133,45 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "name_mismatch");
   });
 
+  it("accepts reordered and canonically equivalent accented byline names", async () => {
+    const reordered = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose Alvarez",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {
+        displayName: "Álvarez, José",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {}
+    );
+    assert.equal(reordered.decision, "same_person");
+    assert.equal(reordered.method, "same_as_overlap");
+
+    const composed = "José Alvarez";
+    const decomposed = "Jose\u0301 Alvarez";
+    const equivalent = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: composed,
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {
+        displayName: decomposed,
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {}
+    );
+    assert.equal(equivalent.decision, "same_person");
+  });
+
   it("fails closed instead of throwing when the Jev budget ledger cannot be read", async () => {
     let aiCalls = 0;
     const result = await disambiguateAuthorIdentityWithJev(

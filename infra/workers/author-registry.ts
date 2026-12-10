@@ -945,6 +945,13 @@ function registryNamesConflict(a: string, b: string): boolean {
   const foldedA = accentInsensitiveAuthorKeyName(a);
   const foldedB = accentInsensitiveAuthorKeyName(b);
   if (foldedA === foldedB || foldedA.includes(foldedB) || foldedB.includes(foldedA)) return false;
+  const foldedTokenKey = (value: string) =>
+    value
+      .split(/\s+/)
+      .filter((token) => token.length >= 2)
+      .sort()
+      .join(" ");
+  if (foldedTokenKey(foldedA) && foldedTokenKey(foldedA) === foldedTokenKey(foldedB)) return false;
   const tokensA = new Set(normA.split(/\s+/).filter((t) => t.length >= 2));
   const tokensB = new Set(normB.split(/\s+/).filter((t) => t.length >= 2));
   for (const tok of tokensA) {
