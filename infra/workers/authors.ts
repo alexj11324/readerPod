@@ -4154,6 +4154,7 @@ function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): b
   // Precision healing is independent of the textual-count target: a registry can be inflated
   // to 20+ by false positives and still require one bounded attribution-verification pass.
   if (needsAuthorBibliographyPrecisionHeal(record)) return true;
+  if (record.unresolved_direct_article_url) return true;
   const editorialWorkCount = countEditorialBibliographyWorks(record.articles);
   const missingPortrait = !record.avatar_r2_key && !record.avatar_source_url;
   const needsBackfill = editorialWorkCount < MIN_SUFFICIENT_ARTICLES || missingPortrait;
