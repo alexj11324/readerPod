@@ -442,6 +442,14 @@ describe("author cold-start selection", () => {
     assert.ok(persisted.entries.filter((entry) => entry.state === "queued").every((entry) => entry.identity_verification_state === "queued_for_verification"));
     assert.equal(typeof persisted.cross_platform_candidate_count, "number");
     assert.equal(persisted.estimated_paid_cost_usd, 0);
+    assert.equal(
+      persisted.channel_coverage.find((coverage) => coverage.channel === "reuters_official_author_sitemap")?.status,
+      "coverage_gap"
+    );
+    assert.equal(
+      persisted.channel_coverage.find((coverage) => coverage.channel === "selected_by_medium_popular_this_week_staff_picks")?.status,
+      "coverage_gap"
+    );
   });
 
 

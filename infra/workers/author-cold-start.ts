@@ -239,6 +239,15 @@ export interface ColdStartManifestEntry extends ColdStartCandidate {
   missing_fields?: string[];
 }
 
+export interface ColdStartChannelCoverage {
+  category: ColdStartCategory | "cross_platform";
+  channel: string;
+  status: "active" | "active_recall_only" | "coverage_gap";
+  candidate_count: number;
+  detail: string;
+  evidence_url?: string | null;
+}
+
 export interface ColdStartManifest {
   schema_version: 1;
   run_id: string;
@@ -267,11 +276,77 @@ export interface ColdStartManifest {
   redistributed_count: number;
   input_counts: Record<string, number>;
   input_errors: string[];
+  channel_coverage: ColdStartChannelCoverage[];
   api_request_counts: Record<string, number>;
   source_duration_ms: Record<string, number>;
   estimated_paid_cost_usd: 0;
   entries: ColdStartManifestEntry[];
   rejected_candidates: ColdStartCandidateRejection[];
+}
+
+function buildColdStartChannelCoverage(
+  inputCounts: Record<string, number>,
+  inputErrors: readonly string[]
+): ColdStartChannelCoverage[] {
+  const active = (
+    category: ColdStartChannelCoverage["category"],
+    channel: string,
+    countKey: string,
+    detail: string,
+    status: ColdStartChannelCoverage["status"] = "active"
+  ): ColdStartChannelCoverage => ({
+    category,
+    channel,
+    status,
+    candidate_count: inputCounts[countKey] || 0,
+    detail: inputErrors.some((error) => error.startsWith(`${countKey}:`)) ? `${detail}; latest harvest reported errors` : detail,
+  });
+  return [
+    active("traditional_media", "bluesky_starter_packs", "bluesky_starter_packs", "Verified media creator starter packs"),
+    active("traditional_media", "flipboard_editorial_picks", "flipboard", "Flipboard editorial RSS with original-article byline verification"),
+    active("traditional_media", "media_official_author_directories", "traditional_media_sitemaps", "Official author/contributor sitemaps for Condé titles, Noema, and The Athletic"),
+    {
+      category: "traditional_media",
+      channel: "reuters_official_author_sitemap",
+      status: "coverage_gap",
+      candidate_count: 0,
+      detail: "Reuters robots.txt discloses an author sitemap but explicitly prohibits automated collection without prior written consent; not harvested.",
+      evidence_url: "https://www.reuters.com/robots.txt",
+    },
+    {
+      category: "traditional_media",
+      channel: "journalism_awards",
+      status: "coverage_gap",
+      candidate_count: 0,
+      detail: "Pulitzer pages currently reject automated reads and OJA pages do not expose consistent machine-readable natural-person bylines; no compliant structured channel verified.",
+      evidence_url: "https://journalismawards.org/",
+    },
+    active("substack", "substack_bestsellers_and_rising", "substack_leaderboard", "Official Substack leaderboard paid/trending natural-person owner evidence"),
+    active("substack", "substack_reads_official_curation", "substack_reads", "Official Substack Post/Reads curation with original article verification"),
+    active("medium", "medium_tag_rss", "medium_tag_rss", "Medium public tag RSS recall; this is top/tag recall, not proof of official editorial selection", "active_recall_only"),
+    {
+      category: "medium",
+      channel: "selected_by_medium_popular_this_week_staff_picks",
+      status: "coverage_gap",
+      candidate_count: 0,
+      detail: "No free machine-readable official Medium curation endpoint verified; Medium HTML/API probes return 403 and public tag/user RSS must not be mislabeled as official curation.",
+      evidence_url: "https://medium.com/",
+    },
+    active("independent_blog", "hacker_blog_posts_personal_ranking", "hacker_blog_posts", "Hacker Blog Posts personal-blog ranking"),
+    active("independent_blog", "kagi_small_web_feed", "kagi_small_web", "Kagi Small Web Atom feed"),
+    active("independent_blog", "blogroll_curated_directory", "blogroll", "Ye Olde Blogroll with site-feed exact-author verification"),
+    active("independent_blog", "longreads_editors_picks", "longreads", "Longreads editorial recommendations with original-article byline verification"),
+    active("independent_blog", "al_daily_editors_picks", "al_daily", "Arts & Letters Daily editorial recommendations with original-article byline verification"),
+    active("x_articles", "xworkmind_article_rankings", "xworkmind", "Curated X long-form ranking evidence, verified again through FxTwitter article objects"),
+    {
+      category: "cross_platform",
+      channel: "linkedin_author_articles",
+      status: "coverage_gap",
+      candidate_count: 0,
+      detail: "No compliant free machine-readable LinkedIn author-article channel verified; LinkedIn is therefore a declared coverage gap rather than a scraped source.",
+      evidence_url: "https://www.linkedin.com/",
+    },
+  ];
 }
 
 function normalizeNameKey(name: string): string {
@@ -3165,6 +3240,7 @@ export async function runColdStartAuthorSelection(
     redistributed_count: selection.redistributed_count,
     input_counts: inputCounts,
     input_errors: inputErrors,
+    channel_coverage: buildColdStartChannelCoverage(inputCounts, inputErrors),
     api_request_counts: requestCounts,
     source_duration_ms: sourceDurationMs,
     estimated_paid_cost_usd: 0,
@@ -3361,6 +3437,7 @@ export interface ColdStartAdmissionReport {
   admitted_category_counts: Record<string, number>;
   admitted_quota_gaps: Record<string, number>;
   rows: ColdStartAdmissionRow[];
+  channel_coverage?: ColdStartChannelCoverage[];
 }
 
 function coldStartEvidenceUrlHost(rawUrl: string | null | undefined): string {
@@ -3544,6 +3621,7 @@ export async function buildColdStartAdmissionReport(
     admitted_category_counts: admittedCategoryCounts,
     admitted_quota_gaps: admittedQuotaGaps,
     rows,
+    channel_coverage: manifest.channel_coverage || [],
   };
 }
 
