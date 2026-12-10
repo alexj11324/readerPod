@@ -7,6 +7,7 @@ const ALWAYS_TRACKING_QUERY_PARAMS = new Set<string>([
   "ref_src",
   "ref_url",
   "sfnsn",
+  "source",
   "spm",
 ]);
 

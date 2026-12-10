@@ -29,6 +29,16 @@ import {
 } from "../author-registry.ts";
 import { decodeGoogleNewsArticleUrlDirect, decodeGoogleNewsTargetsBatch } from "../google-news.ts";
 
+describe("article URL normalization", () => {
+  it("treats feed-source decoration on the same article path as the direct input", async () => {
+    const { canonicalizeArticleUrlForDedup } = await import("../author-registry.ts");
+    assert.equal(
+      canonicalizeArticleUrlForDedup("https://medium.com/@writer/story-abcdef123456?source=rss-feed"),
+      canonicalizeArticleUrlForDedup("https://medium.com/@writer/story-abcdef123456")
+    );
+  });
+});
+
 describe("publication-name hygiene", () => {
   it("does not treat initials in natural-person names as domain-shaped publication names", () => {
     assert.equal(looksLikePublicationName("Pedro L. Gonzalez", "post.substack.com"), false);
