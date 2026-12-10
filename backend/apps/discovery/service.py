@@ -1203,6 +1203,51 @@ def _sql_bounded_candidate_recall(
 
 
 
+def _json_metadata_candidate_recall(
+    *,
+    base_qs: QuerySet[CatalogItem],
+    topic_slugs: list[str] | None = None,
+    author_slugs: list[str] | None = None,
+    exclude_ids: set[UUID],
+    suppression: _SuppressionFilter,
+    limit: int = SQL_BOUNDED_RECALL_LIMIT,
+) -> list[CatalogItem]:
+    """Bounded PostgreSQL JSONB recall for exact long-term topic/author affinity evidence.
+
+    SQLite and non-PostgreSQL test databases intentionally return an empty channel because Django's
+    JSON `contains` lookup is PostgreSQL-specific there; production uses the GIN indexes added in
+    migration 0010 rather than scanning the catalog in Python.
+    """
+    if connection.vendor != "postgresql":
+        return []
+    condition = Q()
+    has_condition = False
+    for slug in list(dict.fromkeys(topic_slugs or []))[:12]:
+        condition |= Q(topics__contains=[slug])
+        has_condition = True
+    for slug in list(dict.fromkeys(author_slugs or []))[:12]:
+        condition |= Q(authors__contains=[{"slug": slug}])
+        has_condition = True
+    if not has_condition:
+        return []
+    qs = base_qs.filter(condition)
+    if exclude_ids:
+        qs = qs.exclude(id__in=list(exclude_ids))
+    rows = list(qs.order_by("-published_at", "-discovered_at")[: max(1, min(limit, 250))])
+    return [item for item in rows if not suppression.is_suppressed(item)]
+
+
+def _merge_plain_recall_items(existing: list[CatalogItem], additional: list[CatalogItem]) -> list[CatalogItem]:
+    """Union another bounded recall channel without duplicate candidates."""
+    seen = {item.id for item in existing}
+    merged = list(existing)
+    for item in additional:
+        if item.id not in seen:
+            seen.add(item.id)
+            merged.append(item)
+    return merged
+
+
 def _assemble_section_candidates(
     section_key: str,
     *,
@@ -1383,6 +1428,15 @@ def _assemble_section_candidates(
         )
         bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
         recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
+        structured_hits = _json_metadata_candidate_recall(
+            base_qs=base_qs,
+            topic_slugs=list(topic_affinity.keys()),
+            author_slugs=list(author_affinity.keys()),
+            exclude_ids=read_item_ids,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+        )
+        recall_pool = _merge_plain_recall_items(recall_pool, structured_hits)
 
         pre_ranked: list[tuple[float, CatalogItem, dict[str, Any]]] = []
         for item in recall_pool:
@@ -1562,8 +1616,16 @@ def _assemble_section_candidates(
             limit=SQL_BOUNDED_RECALL_LIMIT,
             now=now,
         )
+        author_hits = _json_metadata_candidate_recall(
+            base_qs=base_qs,
+            author_slugs=list(read_authors.keys()),
+            exclude_ids=read_item_ids,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+        )
+        recall_pool = _merge_plain_recall_items(bounded_pool, author_hits)
         candidates = []
-        for item in bounded_pool:
+        for item in recall_pool:
             matched = [a for a in normalize_authors(item.authors) if a["slug"] in read_authors]
             if matched:
                 candidates.append(

@@ -513,3 +513,46 @@ def test_related_endpoint_recall_uses_canonical_url_anchor_and_bm25_history(monk
     assert any(card["catalog_item_id"] == historical.id for card in cards), (
         "More Like This must use PostgreSQL BM25 recall across the long-term catalog, not only recent R2 items"
     )
+
+
+@pytest.mark.django_db
+def test_favorite_authors_integrates_structured_long_term_json_recall(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="author_recall_user", email="author-recall@example.com")
+    UserPreference.objects.create(user=user, personalization_enabled=True, preferred_topics=[])
+    read_item = _make_item(
+        slug="read-author-piece",
+        title="Already Read Piece",
+        domain="read-author.example.org",
+        topics=["history"],
+        published_at=now - timedelta(days=2),
+    )
+    historical = _make_item(
+        slug="old-author-evergreen",
+        title="Obscure Historical Title",
+        domain="old-author.example.org",
+        topics=["archival"],
+        published_at=now - timedelta(days=1400),
+        summary="An evergreen archive piece with no recent-SQL visibility.",
+    )
+    UserSignal.objects.create(
+        user=user,
+        catalog_item=read_item,
+        event_type=UserSignal.EventType.VALID_READ,
+        created_at=now - timedelta(days=1),
+    )
+
+    def fake_json_recall(**kwargs):
+        if kwargs.get("author_slugs"):
+            assert "test-author" in kwargs["author_slugs"]
+            return [historical]
+        return []
+
+    monkeypatch.setattr(service_module, "_json_metadata_candidate_recall", fake_json_recall)
+    feed = build_discover_feed(user=user, limit_per_section=10, now=now)
+
+    sections = {section["section_key"]: section for section in feed["sections"]}
+    cards = sections["favorite_authors"]["cards"]
+    assert any(card["catalog_item_id"] == historical.id for card in cards), (
+        "Favorite Authors must use bounded long-term author recall rather than only the recent SQL window"
+    )
