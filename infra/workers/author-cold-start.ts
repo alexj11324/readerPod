@@ -303,6 +303,25 @@ function catalogPrimaryCategory(candidate: CatalogCandidate): ColdStartCategory 
   return "uncategorized";
 }
 
+
+function xHandleFromArticleUrl(rawUrl: string | null | undefined): string | null {
+  const clean = (rawUrl || "").trim();
+  if (!clean) return null;
+  try {
+    const url = new URL(clean);
+    const host = url.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return null;
+    const segments = url.pathname.split("/").filter(Boolean);
+    const first = segments[0] || "";
+    if (!/^[A-Za-z0-9_]{1,30}$/.test(first)) return null;
+    if (["i", "home", "explore", "search", "settings"].includes(first.toLowerCase())) return null;
+    if (!["article", "status"].includes((segments[1] || "").toLowerCase())) return null;
+    return first;
+  } catch {
+    return null;
+  }
+}
+
 export function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPriority: number): ColdStartCandidate {
   const evidence = (candidate.evidence || []).map((item) => ({
     kind: "catalog_article" as const,
@@ -320,7 +339,7 @@ export function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPr
     .find((url) => /^https?:\/\//i.test(url)) || null;
   const primaryCategory = catalogPrimaryCategory(candidate);
   const xHandle = primaryCategory === "x_articles"
-    ? candidate.author_name.trim().replace(/^@+/, "") || null
+    ? (candidate.evidence || []).map((item) => xHandleFromArticleUrl(item.canonical_url)).find((handle) => Boolean(handle)) || null
     : null;
   return {
     seed_key: candidate.seed_key,

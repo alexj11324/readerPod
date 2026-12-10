@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
+  catalogCandidateToColdStart,
   fetchMediumTagCandidates,
   fetchSubstackLeaderboardCandidates,
   fetchTraditionalMediaSitemapCandidates,
@@ -385,6 +386,43 @@ describe("author cold-start selection", () => {
     assert.equal(candidate.article_url, "https://medium.com/@janewriter/real-essay-abcdef123456");
     assert.equal(result.rejected.length, 1);
     assert.equal(result.rejected[0]?.reason, "missing_verified_medium_profile_or_byline");
+  });
+
+
+  it("derives X cold-start handles from article evidence instead of ambiguous display names", () => {
+    const candidate = catalogCandidateToColdStart({
+      seed_key: "catalog:x.com:tobiadonadon",
+      author_name: "@tobiadonadon",
+      author_slug: "tobiadonadon",
+      primary_domain: "x.com",
+      categories: ["x_articles"],
+      distinct_article_count: 1,
+      independent_source_count: 1,
+      evidence: [{
+        canonical_url: "https://x.com/tobiadonadon_/status/123",
+        title: "Long-form article seed",
+        content_kind: "x_article",
+      }],
+    }, 1);
+    assert.equal(candidate.handle, "tobiadonadon_");
+    assert.equal(candidate.profile_url, "https://x.com/tobiadonadon_");
+
+    const unresolved = catalogCandidateToColdStart({
+      seed_key: "catalog:x.com:person",
+      author_name: "Person Display",
+      author_slug: "person",
+      primary_domain: "x.com",
+      categories: ["x_articles"],
+      distinct_article_count: 1,
+      independent_source_count: 1,
+      evidence: [{
+        canonical_url: "https://x.com/i/article/123",
+        title: "Legacy article share",
+        content_kind: "x_article",
+      }],
+    }, 1);
+    assert.equal(unresolved.handle, null);
+    assert.equal(unresolved.profile_url, null);
   });
 
   it("admits catalog X long-form accounts as X-category seeds without treating ordinary handles as natural names", () => {
