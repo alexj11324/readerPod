@@ -40,7 +40,7 @@ from apps.discovery.registry import (
     resolve_author_avatar_url,
 )
 from apps.discovery.reranker import apply_publisher_diversity_cap
-from apps.discovery.slugs import author_slug
+from apps.discovery.slugs import author_slug, author_slug_aliases
 from apps.discovery.supply import is_non_essay_discover_candidate
 from apps.extraction.security import (
     UnsafeURLError,
@@ -746,7 +746,7 @@ class _SuppressionFilter:
         if item.source_domain.lower() in self.sources:
             return True
         for author in normalize_authors(item.authors):
-            if author["slug"] in self.authors:
+            if author_slug_aliases(author["name"]) & self.authors:
                 return True
         for topic in item.topics or []:
             if slugify_token(str(topic)) in self.topics:

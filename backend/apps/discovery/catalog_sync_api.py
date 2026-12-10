@@ -152,6 +152,20 @@ def _merge_author_entries(
     return merged
 
 
+def _publisher_placeholder_names(source: DiscoverySource | None, *names: str) -> list[str]:
+    """Treat source-named bylines as placeholders only for publisher/aggregator sources.
+
+    Podcast and independent-blog sources often use the actual creator as the show/site name;
+    dropping that credit merely because it matches `source_name` would erase a real byline.
+    """
+    if source is None or source.source_category in {
+        DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        DiscoverySource.SourceCategory.PODCAST_EPISODES,
+    }:
+        return []
+    return [name for name in names if name]
+
+
 def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
     raw = (catalog_item.ranking_features or {}).get("edge_metadata_enriched_at")
     if not raw:
@@ -286,10 +300,15 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     if item_payload.cover_image_url:
                         catalog_item.cover_image_url = item_payload.cover_image_url
                     if item_payload.author_name:
+                        source = source_by_slug.get(item_payload.source_slug)
                         catalog_item.authors = _merge_author_entries(
                             catalog_item.authors,
                             [{"name": item_payload.author_name, "slug": author_slug(item_payload.author_name)}],
-                            placeholder_names=[item_payload.source_name, catalog_item.source_name],
+                            placeholder_names=_publisher_placeholder_names(
+                                source,
+                                item_payload.source_name,
+                                catalog_item.source_name,
+                            ),
                         )
                     catalog_item.source = source_by_slug.get(item_payload.source_slug)
                     catalog_item.source_name = item_payload.source_name[:255]

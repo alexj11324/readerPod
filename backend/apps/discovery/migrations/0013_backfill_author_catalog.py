@@ -3,7 +3,7 @@
 import hashlib
 from urllib.parse import urlsplit
 
-from django.db import migrations
+from django.db import migrations, transaction
 from django.utils import timezone
 
 from apps.extraction.security import (
@@ -186,54 +186,59 @@ def backfill_author_catalog(apps, schema_editor):
             },
         )
 
-        update_fields = []
-        if not item.summary and row.summary:
-            item.summary = row.summary[:320]
-            update_fields.append("summary")
-        if not item.cover_image_url and row.cover_image_url:
-            item.cover_image_url = row.cover_image_url
-            update_fields.append("cover_image_url")
-        if item.published_at is None and row.published_at is not None:
-            item.published_at = row.published_at
-            update_fields.append("published_at")
-        if not item.audio_enclosure_url and audio_url:
-            item.audio_enclosure_url = audio_url
-            update_fields.append("audio_enclosure_url")
-        if item.source_id is None:
-            item.source = source
-            update_fields.append("source")
-        if update_fields:
-            item.save(update_fields=[*update_fields, "updated_at"])
+        with transaction.atomic():
+            item = CatalogItem.objects.select_for_update().get(pk=item.pk)
+            article = CanonicalArticle.objects.select_for_update().get(pk=article.pk)
+            update_fields = []
+            if not item.summary and row.summary:
+                item.summary = row.summary[:320]
+                update_fields.append("summary")
+            if not item.cover_image_url and row.cover_image_url:
+                item.cover_image_url = row.cover_image_url
+                update_fields.append("cover_image_url")
+            if item.published_at is None and row.published_at is not None:
+                item.published_at = row.published_at
+                update_fields.append("published_at")
+            if not item.audio_enclosure_url and audio_url:
+                item.audio_enclosure_url = audio_url
+                update_fields.append("audio_enclosure_url")
+            if item.source_id is None:
+                item.source = source
+                update_fields.append("source")
+            if update_fields:
+                item.save(update_fields=[*update_fields, "updated_at"])
 
-        if not any(
-            str(a.get("name", "") if isinstance(a, dict) else a).casefold() == author.display_name.casefold()
-            for a in item.authors or []
-        ):
-            item.authors = list(item.authors or []) + [
-                {"name": author.display_name, "slug": author_slug(author.display_name)}
-            ]
-            item.save(update_fields=["authors", "updated_at"])
-        if not any(str(a).casefold() == author.display_name.casefold() for a in article.authors or []):
-            article.authors = list(article.authors or []) + [author.display_name]
-            article.save(update_fields=["authors", "updated_at"])
+            if not any(
+                str(a.get("name", "") if isinstance(a, dict) else a).casefold() == author.display_name.casefold()
+                for a in item.authors or []
+            ):
+                item.authors = list(item.authors or []) + [
+                    {"name": author.display_name, "slug": author_slug(author.display_name)}
+                ]
+                item.save(update_fields=["authors", "updated_at"])
+            if not any(str(a).casefold() == author.display_name.casefold() for a in article.authors or []):
+                article.authors = list(article.authors or []) + [author.display_name]
+                article.save(update_fields=["authors", "updated_at"])
 
-        row.catalog_item = item
-        row.canonical_article = article
-        row.save(update_fields=["catalog_item", "canonical_article", "updated_at"])
-        ArticleDiscoveryEvidence.objects.get_or_create(
-            catalog_item=item,
-            source=source,
-            daily_run_date=AUTHOR_BACKFILL_RUN,
-            defaults={"evidence_url": evidence_url},
-        )
+            row.catalog_item = item
+            row.canonical_article = article
+            row.save(update_fields=["catalog_item", "canonical_article", "updated_at"])
+            ArticleDiscoveryEvidence.objects.get_or_create(
+                catalog_item=item,
+                source=source,
+                daily_run_date=AUTHOR_BACKFILL_RUN,
+                defaults={"evidence_url": evidence_url},
+            )
 
     # Older catalog rows may contain legacy ASCII/"unknown" slugs. Canonicalize the stored
     # JSON projection once so PostgreSQL JSONB author recall compares one Unicode-aware format.
     for item in CatalogItem.objects.exclude(authors=[]).iterator(chunk_size=200):
-        canonical_authors = canonical_author_entries(item.authors)
-        if canonical_authors != item.authors:
-            item.authors = canonical_authors
-            item.save(update_fields=["authors"])
+        with transaction.atomic():
+            locked_item = CatalogItem.objects.select_for_update().get(pk=item.pk)
+            canonical_authors = canonical_author_entries(locked_item.authors)
+            if canonical_authors != locked_item.authors:
+                locked_item.authors = canonical_authors
+                locked_item.save(update_fields=["authors"])
 
 
 class Migration(migrations.Migration):

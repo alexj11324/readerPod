@@ -542,6 +542,29 @@ def test_unicode_author_feedback_matches_canonical_and_legacy_catalog_slugs() ->
     assert feedback.target_value == "王芳"
     assert service_module._load_suppression_filter(user).is_suppressed(item) is True
 
+    legacy_user = UserProfile.objects.create(
+        clerk_user_id="legacy_feedback_user",
+        email="legacy-feedback@example.com",
+    )
+    legacy_item = _make_item(
+        slug="legacy-ascii-slug-target",
+        title="Accented Author Essay",
+        domain="legacy-feedback.example.org",
+        topics=["essays"],
+        published_at=now - timedelta(days=4),
+    )
+    legacy_item.authors = [{"name": "José Álvarez", "slug": "jos-lvarez"}]
+    legacy_item.save(update_fields=["authors"])
+    service_module.submit_feedback(
+        user=legacy_user,
+        action="not_interested",
+        target_type=UserDiscoveryFeedback.TargetType.AUTHOR,
+        target_value="jos-lvarez",
+        event_at=now,
+    )
+
+    assert service_module._load_suppression_filter(legacy_user).is_suppressed(legacy_item) is True
+
 
 @pytest.mark.django_db
 def test_favorite_authors_integrates_structured_long_term_json_recall(monkeypatch) -> None:
