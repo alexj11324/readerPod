@@ -585,9 +585,8 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
         ALLOW_PAID_EXTRACTION_FALLBACK: "true",
       }, { waitUntil() {} });
       const data = await resp.json();
-      assert.equal(resp.status, 200);
-      assert.equal(data.access_state, "fetch_failed");
-      assert.equal(data.blocks.length, 0, "adapter wrapper failure must never ingest or pay to scrape interstitial shell text");
+      assert.equal(resp.status, 502, "deadline-exhausted wrapper resolution is transient and must not become stored empty content");
+      assert.equal(data.code, "URL_RESOLUTION_FAILED");
       assert.equal(firecrawlCalls, 0, "extraction must not restart a paid wrapper scrape after resolver deadline exhaustion");
     } finally {
       globalThis.fetch = originalFetch;

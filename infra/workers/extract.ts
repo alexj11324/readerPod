@@ -4381,6 +4381,17 @@ export async function handleWebExtract(
       const isAdapterWrapperFailure =
         (urlResolution.status === "unresolved" || urlResolution.status === "failed") &&
         (urlResolution.interstitialDetected || Boolean(urlResolution.adapterName));
+      if (isAdapterWrapperFailure && urlResolution.status === "failed") {
+        return Response.json(
+          {
+            code: "URL_RESOLUTION_FAILED",
+            message: "Wrapper resolution failed before extraction; retry the import instead of storing empty content.",
+            fallback_reason: urlResolution.fallbackReason || "resolver_failed",
+            url_resolution: buildUrlResolutionSummary(urlResolution),
+          },
+          { status: 502, headers: { "Cache-Control": "no-store" } }
+        );
+      }
       if (isAdapterWrapperFailure) {
         const wrapperTitle =
           urlResolution.wrapperMeta?.title?.trim() || cleanFallbackTitle(effectiveUrl);

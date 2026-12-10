@@ -346,10 +346,9 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
         FIRECRAWL_API_KEY: "fc-test-key",
         ALLOW_PAID_EXTRACTION_FALLBACK: "true",
       });
-      assert.equal(response.status, 200);
+      assert.equal(response.status, 502, "transient wrapper resolution failure must not become a successful empty article payload");
       const data = await response.json();
-      assert.equal(data.access_state, "fetch_failed");
-      assert.equal(data.blocks.length, 0);
+      assert.equal(data.code, "URL_RESOLUTION_FAILED");
       assert.equal(firecrawlCalls, 1, "the resolver's paid wrapper scrape must suppress a second Firecrawl Cloud scrape for the same import");
     } finally {
       globalThis.fetch = originalFetch;
