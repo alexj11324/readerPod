@@ -2775,7 +2775,7 @@ async function fetchMediumRssText(
     if (resp.status === 429 || resp.status >= 500) {
       const retryAfterMs = parseRetryAfterMs(resp.headers.get("retry-after"));
       const minimumRetryMs = throttleState.baseIntervalMs ? Math.max(250, throttleState.baseIntervalMs * 2) : 1000;
-      const exponentialRetryMs = Math.min(5000, Math.max(throttleState.minIntervalMs * 2, minimumRetryMs));
+      const exponentialRetryMs = Math.min(30_000, Math.max(throttleState.minIntervalMs * 2, minimumRetryMs));
       throttleState.minIntervalMs = Math.max(exponentialRetryMs, retryAfterMs);
       throttleState.serverDirectedCooldown = retryAfterMs > exponentialRetryMs;
       throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
@@ -2801,7 +2801,10 @@ export async function fetchMediumTagCandidates(options: {
   const maxTags = Math.max(1, Math.min(150, options.maxTags ?? 100));
   const tagQueue = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, maxTags);
   const seenTags = new Set(tagQueue.map((tag) => tag.toLowerCase()));
-  const defaultMinIntervalMs = 2_000;
+  // Medium tolerates only low-rate feed polling from one isolate. Five seconds is
+  // deliberately conservative; the queue-backed harvest can spend minutes here without
+  // holding an HTTP request open.
+  const defaultMinIntervalMs = 5_000;
   const throttleState: {
     nextAt: number;
     minIntervalMs: number;
