@@ -22,8 +22,11 @@ public extension ReaderPodAppStore {
     }
 
     /// Synchronizes observable Settings toggle state from the backing `CoreSpotlightIndexService`.
+    /// A user mutation that happens while the service read is in flight must win over the stale read.
     func syncSpotlightPreferencesFromService() async {
+        let mutationVersion = spotlightPreferenceMutationVersion
         let settings = await spotlightIndexService.currentSettings()
+        guard mutationVersion == spotlightPreferenceMutationVersion else { return }
         isSpotlightIndexingEnabled = settings.isSpotlightIndexingEnabled
         includePrivateSpotlightContent = settings.includePrivateNewslettersAndDocs
     }
@@ -34,6 +37,7 @@ public extension ReaderPodAppStore {
         enabled: Bool,
         includePrivateContent: Bool
     ) async -> SpotlightExecutionReport {
+        spotlightPreferenceMutationVersion &+= 1
         let resolvedIncludePrivate = enabled ? includePrivateContent : false
         isSpotlightIndexingEnabled = enabled
         includePrivateSpotlightContent = resolvedIncludePrivate
@@ -145,6 +149,7 @@ public extension ReaderPodAppStore {
 
     internal func scheduleSpotlightAccountDeletion(previousAccountID: String?) {
         lastReconciledSpotlightAccountID = nil
+        spotlightPreferenceMutationVersion &+= 1
         isSpotlightIndexingEnabled = false
         includePrivateSpotlightContent = false
         spotlightStatusMessage = nil

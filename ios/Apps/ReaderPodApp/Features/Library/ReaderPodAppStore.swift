@@ -222,6 +222,7 @@ public final class ReaderPodAppStore {
     @ObservationIgnored internal let spotlightAccountIDProvider: @MainActor () -> String?
     @ObservationIgnored internal var lastReconciledSpotlightAccountID: String? = nil
     @ObservationIgnored internal var activeSpotlightOperationCount: Int = 0
+    @ObservationIgnored internal var spotlightPreferenceMutationVersion: Int = 0
     private var autoTagAttemptedItemIDs: Set<String> = []
     private var isBackfillingAutoTags: Bool = false
     private var isHealingIncompleteQueueItems: Bool = false
@@ -428,6 +429,7 @@ public final class ReaderPodAppStore {
         isAuthenticated = false
         isProEntitled = false
         hasCompletedOnboarding = false
+        spotlightPreferenceMutationVersion &+= 1
         isSpotlightIndexingEnabled = false
         includePrivateSpotlightContent = false
         spotlightStatusMessage = nil
@@ -1871,9 +1873,16 @@ public final class ReaderPodAppStore {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
                 && !$0.plainText.hasPrefix("Queued for extraction")
         }.count
+        let effectiveBodyCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: refreshedItemForCheck.bodyCompleteness,
+            accessState: refreshedItemForCheck.accessState,
+            importStatus: refreshedItemForCheck.importStatus,
+            blocks: refreshedItemForCheck.blocks,
+            savedVia: refreshedItemForCheck.savedVia.rawValue
+        )
         let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
             accessState: refreshedItemForCheck.accessState,
-            bodyCompleteness: refreshedItemForCheck.bodyCompleteness,
+            bodyCompleteness: effectiveBodyCompleteness,
             importStatus: refreshedItemForCheck.importStatus,
             proseBlockCount: proseBlockCount,
             isTranscriptOrMedia: refreshedItemForCheck.isTranscriptItem
