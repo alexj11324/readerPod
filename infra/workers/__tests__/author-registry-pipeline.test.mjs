@@ -2893,7 +2893,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       new Request(`https://api.readerpod.app/v1/authors/${authorId}`),
       authorId,
       createWaitUntilCtx(),
-      { CONTENT_BUCKET: bucket }
+      { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" }
     );
     assert.equal(initialResp.status, 200);
     const initial = await initialResp.json();
@@ -2917,7 +2917,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20`),
         authorId,
         createWaitUntilCtx(),
-        { CONTENT_BUCKET: bucket }
+        { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" }
       );
       assert.equal(pageResp.status, 200);
       const page = await pageResp.json();
@@ -3101,6 +3101,10 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(firstResp.status, 200);
       const first = await firstResp.json();
       assert.equal(first.articles.length, 0);
+      assert.equal(first.has_more, true, "a transient continuation failure must not be rendered as terminal pagination");
+      assert.ok(first.next_cursor?.startsWith("v2:20:"));
+      assert.equal(first.continuation_incomplete, true);
+      assert.ok(first.retry_after_seconds > 0);
       const persistedAfterFailure = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
       assert.equal(
         persistedAfterFailure.record?.bibliography_exhausted,
@@ -3122,7 +3126,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         }
       );
       const secondResp = await handleAuthorArticlesPage(
-        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20`),
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=${encodeURIComponent(first.next_cursor)}&limit=20`),
         authorId,
         createWaitUntilCtx(),
         env
@@ -3489,6 +3493,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         "a filtered empty continuation page must carry a catalog watermark instead of repeating the same cursor"
       );
 
+      const deterministicWatermarkRecord = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      if (deterministicWatermarkRecord.record) {
+        await saveAuthorRegistryRecord(
+          { CONTENT_BUCKET: bucket },
+          { ...deterministicWatermarkRecord.record, bibliography_continuation_incomplete_at: undefined }
+        );
+      }
       const repeatedResp = await handleAuthorArticlesPage(
         new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=${encodeURIComponent(filteredPage.next_cursor)}&limit=1&kind=book`),
         authorId,

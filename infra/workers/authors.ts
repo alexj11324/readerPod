@@ -208,6 +208,8 @@ export interface AuthorArticlesPagePayload {
   served_from_cache: boolean;
   content_kinds: AuthorContentKind[];
   source_domains: string[];
+  continuation_incomplete?: boolean;
+  retry_after_seconds?: number;
 }
 
 export interface IncrementalArchiveFetchResult {
@@ -4349,6 +4351,13 @@ function canRunRegistryContinuationDiscovery(record: AuthorRegistryRecord, catal
   return Date.now() - lastAttemptMs >= CONTINUATION_NEGATIVE_CACHE_TTL_MS;
 }
 
+function continuationIncompleteRetryAfterSeconds(record: AuthorRegistryRecord): number | null {
+  const incompleteMs = Date.parse(record.bibliography_continuation_incomplete_at || "");
+  if (!Number.isFinite(incompleteMs)) return null;
+  const elapsedMs = Date.now() - incompleteMs;
+  return Math.max(0, Math.ceil((CONTINUATION_INCOMPLETE_RETRY_TTL_MS - elapsedMs) / 1000));
+}
+
 function formatRegistryRecordAsPayload(
   record: AuthorRegistryRecord,
   options: {
@@ -8239,7 +8248,9 @@ export async function handleAuthorArticlesPage(
 
   const cachedFiltered = filterByKind(existingArticles);
   const continuationCursorExhausted =
-    cursorCatalogWatermark !== null && existingArticles.length <= cursorCatalogWatermark;
+    cursorCatalogWatermark !== null &&
+    existingArticles.length <= cursorCatalogWatermark &&
+    !record.bibliography_continuation_incomplete_at;
 
   // 1. Fast R2 Cache Hit Path (<100ms, ZERO external requests!)
   const needsMoreFromArchives =
@@ -8273,6 +8284,9 @@ export async function handleAuthorArticlesPage(
     // If this page exactly consumes the cached frontier, keep one lightweight probe alive.
     // The client prefetches before the last rows, so this cursor is the signal that the next
     // request must perform archive/cross-web continuation rather than silently stopping at 20/40/60.
+    const continuationRetryAfterSeconds = continuationIncompleteRetryAfterSeconds(record);
+    const continuationRetryable =
+      continuationRetryAfterSeconds !== null && record.bibliography_exhausted !== true;
     const shouldProbePastExactCacheFrontier =
       cachedFiltered.length === offset + slice.length &&
       continuationKindAllowed &&
@@ -8280,9 +8294,14 @@ export async function handleAuthorArticlesPage(
       record.bibliography_exhausted !== true &&
       existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
       !continuationCursorExhausted &&
-      canRunContinuationDiscovery(existingArticles.length);
+      (continuationRetryable || canRunContinuationDiscovery(existingArticles.length));
     const hasMore = hasMoreInCache || hasUnseenArchives || shouldProbePastExactCacheFrontier;
-    const nextCursor = hasMore ? String(offset + slice.length) : null;
+    const retryCursor = `v2:${offset}:${cursorCatalogWatermark ?? existingArticles.length}`;
+    const nextCursor = hasMore
+      ? continuationRetryable && !hasMoreInCache && !hasUnseenArchives
+        ? retryCursor
+        : String(offset + slice.length)
+      : null;
     const { contentKinds, sourceDomains } = computeAuthorArticleFacets(existingArticles);
 
     const payload: AuthorArticlesPagePayload = {
@@ -8297,6 +8316,9 @@ export async function handleAuthorArticlesPage(
       served_from_cache: true,
       content_kinds: contentKinds,
       source_domains: sourceDomains,
+      ...(continuationRetryable
+        ? { continuation_incomplete: true, retry_after_seconds: continuationRetryAfterSeconds }
+        : {}),
     };
     return new Response(JSON.stringify(payload), {
       status: 200,
@@ -8595,6 +8617,10 @@ export async function handleAuthorArticlesPage(
     continuationAddedCount > 0 &&
     catalogAdvanced &&
     updatedRecord.bibliography_exhausted !== true;
+  const continuationRetryable =
+    shouldRunContinuationDiscovery &&
+    continuationEvidenceIncomplete &&
+    updatedRecord.bibliography_exhausted !== true;
   const exactFrontierAfterFetch =
     slice.length > 0 &&
     updatedFiltered.length === offset + slice.length &&
@@ -8607,14 +8633,17 @@ export async function handleAuthorArticlesPage(
   const hasMore =
     updatedFiltered.length > offset + slice.length ||
     continuationHasMore ||
+    continuationRetryable ||
     exactFrontierAfterFetch ||
     (updatedLedgers.nextArchiveUrls.length > 0 &&
       mergedArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES);
   const advancedFilteredCursor = String(offset + slice.length);
   const nextCursor = hasMore
-    ? slice.length === 0 && continuationHasMore && updatedFiltered.length <= offset
+    ? continuationRetryable && slice.length === 0 && updatedFiltered.length <= offset
       ? `v2:${offset}:${mergedArticles.length}`
-      : advancedFilteredCursor
+      : slice.length === 0 && continuationHasMore && updatedFiltered.length <= offset
+        ? `v2:${offset}:${mergedArticles.length}`
+        : advancedFilteredCursor
     : null;
   const { contentKinds, sourceDomains } = computeAuthorArticleFacets(mergedArticles);
 
@@ -8630,6 +8659,12 @@ export async function handleAuthorArticlesPage(
     served_from_cache: false,
     content_kinds: contentKinds,
     source_domains: sourceDomains,
+    ...(continuationRetryable
+      ? {
+          continuation_incomplete: true,
+          retry_after_seconds: Math.ceil(CONTINUATION_INCOMPLETE_RETRY_TTL_MS / 1000),
+        }
+      : {}),
   };
   return new Response(JSON.stringify(payload), {
     status: 200,
