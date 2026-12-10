@@ -1533,6 +1533,78 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
   };
 }
 
+function extractTargetPersonIdentityLinksFromHtml(
+  html: string,
+  baseUrl: string,
+  targetName: string
+): { sameAs: string[]; authorUrl: string | null } {
+  const normalizedTarget = normalizeAuthorKeyName(targetName);
+  if (!normalizedTarget) return { sameAs: [], authorUrl: null };
+
+  const sameAsSet = new Set<string>();
+  let authorUrl: string | null = null;
+
+  const recordTargetPerson = (value: unknown, requirePersonType: boolean) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const node = value as Record<string, unknown>;
+    if (requirePersonType && !isPersonType(node["@type"])) return;
+    if (typeof node.name !== "string" || normalizeAuthorKeyName(node.name) !== normalizedTarget) return;
+
+    if (!authorUrl && typeof node.url === "string") {
+      const resolvedUrl = resolveAbsoluteHttpUrl(node.url, baseUrl);
+      if (resolvedUrl) {
+        authorUrl = resolvedUrl;
+        sameAsSet.add(resolvedUrl);
+      }
+    }
+    for (const sameAs of collectSameAsUrls(node.sameAs)) {
+      const resolved = resolveAbsoluteHttpUrl(sameAs, baseUrl);
+      if (resolved) sameAsSet.add(resolved);
+    }
+  };
+
+  const inspectNode = (node: unknown, depth: number) => {
+    if (!node || depth > 6) return;
+    if (Array.isArray(node)) {
+      for (const item of node) inspectNode(item, depth + 1);
+      return;
+    }
+    if (typeof node !== "object") return;
+    const obj = node as Record<string, unknown>;
+
+    recordTargetPerson(obj, true);
+
+    if (isProfilePageType(obj["@type"])) {
+      recordTargetPerson(obj.mainEntity, false);
+      recordTargetPerson(obj.about, false);
+    }
+
+    if (obj.author) {
+      const authors = Array.isArray(obj.author) ? obj.author : [obj.author];
+      for (const author of authors) recordTargetPerson(author, false);
+    }
+    recordTargetPerson(obj.creator, false);
+
+    if (obj.mainEntity) inspectNode(obj.mainEntity, depth + 1);
+    if (obj["@graph"]) inspectNode(obj["@graph"], depth + 1);
+  };
+
+  const scriptRegex =
+    /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = scriptRegex.exec(html)) !== null) {
+    const rawJson = match[1].trim();
+    if (!rawJson) continue;
+    try {
+      inspectNode(JSON.parse(rawJson), 0);
+    } catch {
+      // Ignore malformed JSON-LD blocks
+    }
+  }
+
+  return { sameAs: Array.from(sameAsSet), authorUrl };
+}
+
 function extractSignalsFromHtml(
   html: string,
   baseUrl: string,
@@ -5113,9 +5185,13 @@ async function enrichMultiAuthorWriter(
   const wikidataIdentityTrustedPromise = Promise.all([wikidataIdentityPromise, articlePagePromise]).then(([identity, articleEvidencePage]) => {
     const evidenceSameAs = [...existingIdentitySameAs];
     if (articleEvidencePage) {
-      const artSignals = extractSignalsFromHtml(articleEvidencePage.html, articleEvidencePage.finalUrl, rawAuthor);
-      if (artSignals.jsonLdAuthorUrl) evidenceSameAs.push(artSignals.jsonLdAuthorUrl);
-      evidenceSameAs.push(...artSignals.jsonLdSameAs);
+      const targetIdentity = extractTargetPersonIdentityLinksFromHtml(
+        articleEvidencePage.html,
+        articleEvidencePage.finalUrl,
+        rawAuthor
+      );
+      if (targetIdentity.authorUrl) evidenceSameAs.push(targetIdentity.authorUrl);
+      evidenceSameAs.push(...targetIdentity.sameAs);
     }
     return isWikidataIdentityTrustedForAuthor(
       identity,
@@ -5282,13 +5358,18 @@ async function enrichMultiAuthorWriter(
     ) {
       bio = artSignals.jsonLdAuthorBio;
     }
-    if (artSignals.jsonLdAuthorUrl) {
-      sameAs.add(artSignals.jsonLdAuthorUrl);
-      if (isAuthorScopedFeedUrl(artSignals.jsonLdAuthorUrl, rawAuthor)) {
-        publisherAuthorProfileUrl = artSignals.jsonLdAuthorUrl;
+    const targetIdentity = extractTargetPersonIdentityLinksFromHtml(
+      articlePage.html,
+      articlePage.finalUrl,
+      rawAuthor
+    );
+    if (targetIdentity.authorUrl) {
+      sameAs.add(targetIdentity.authorUrl);
+      if (isAuthorScopedFeedUrl(targetIdentity.authorUrl, rawAuthor)) {
+        publisherAuthorProfileUrl = targetIdentity.authorUrl;
       }
     }
-    for (const u of artSignals.jsonLdSameAs) sameAs.add(u);
+    for (const u of targetIdentity.sameAs) sameAs.add(u);
   }
 
   // 2. Layer 1 Discovery + Publisher Author Profile HTML Extraction (parallel where possible)
