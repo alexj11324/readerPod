@@ -1837,6 +1837,23 @@ def test_author_cold_start_catalog_candidates_worker_only_and_auditable(author_a
     }
     assert body["category_counts"] == {"independent_blog": 1, "medium": 1, "traditional_media": 1}
 
+    for index, name in enumerate(["Ben Writer", "Carla Writer", "Dana Writer"], start=1):
+        add_item(
+            f"https://multi.example/posts/{index}",
+            f"Multi Essay {index}",
+            [name],
+            longreads,
+        )
+    resp = author_api_client.get(
+        "/authors/cold-start/catalog-candidates",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    multi_candidates = [row for row in body["candidates"] if row["primary_domain"] == "multi.example"]
+    assert len(multi_candidates) == 3
+    assert all("traditional_media" in row["categories"] for row in multi_candidates)
+
 
 # ---------------------------------------------------------------------------
 # 5. Discover Card Hydration (author_id + avatar_url + primary_author_id + author_avatar_url)

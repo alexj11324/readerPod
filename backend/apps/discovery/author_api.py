@@ -471,9 +471,22 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
             if category:
                 candidate["categories"].add(category)
 
+    host_author_counts: dict[str, int] = {}
+    for _author_key, host in grouped.keys():
+        host_author_counts[host] = host_author_counts.get(host, 0) + 1
+
     candidates: list[dict[str, Any]] = []
     category_counts: dict[str, int] = {}
     for candidate in grouped.values():
+        host = str(candidate["primary_domain"] or "")
+        if (
+            host
+            and host not in {"medium.com", "substack.com", "x.com", "twitter.com"}
+            and not host.endswith(".medium.com")
+            and not host.endswith(".substack.com")
+            and host_author_counts.get(host, 0) >= 3
+        ):
+            candidate["categories"].add("traditional_media")
         serialized = {
             "seed_key": candidate["seed_key"],
             "author_name": candidate["author_name"],
