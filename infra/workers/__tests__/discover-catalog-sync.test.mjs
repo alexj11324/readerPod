@@ -353,46 +353,90 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
 
   it("acknowledges already-synced retries without rewriting PostgreSQL rows", async () => {
     const bucket = makeMemoryR2Bucket();
-    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
     const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
-    await bucket.put(successKey, JSON.stringify({
-      kind: "discover_catalog_pg_sync_success",
-      sync_key: "full:2026-12-10",
-      run_date: "2026-12-10",
-      item_count: 1,
-      synced_at: "2026-12-10T02:00:00.000Z",
-    }));
-    await bucket.put(outboxKey, JSON.stringify({
-      kind: "discover_catalog_pg_sync",
-      sync_key: "full:2026-12-10",
-      run_date: "2026-12-10",
-      captured_items: [catalogItem],
-    }));
     const originalFetch = globalThis.fetch;
     let fetchCalls = 0;
     globalThis.fetch = async () => {
       fetchCalls += 1;
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     };
-    const events = [];
-    const message = {
+    const makeMessage = (events) => ({
       body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
       ack() { events.push("ack"); },
       retry() { events.push("retry"); },
-    };
+    });
+    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" };
     try {
-      await handleDiscoverCatalogPgSyncQueue(
-        [message],
-        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
-        [source]
-      );
+      await bucket.put(outboxKey, JSON.stringify({
+        kind: "discover_catalog_pg_sync",
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        captured_items: [catalogItem],
+      }));
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.deepEqual(firstEvents, ["ack"]);
+      assert.equal(fetchCalls, 1);
+
+      // Simulate the original R2 delete failing after PostgreSQL succeeded: the retry must use the
+      // success fingerprint only for the exact same replicated payload, not as a blanket key tombstone.
+      await bucket.put(outboxKey, JSON.stringify({
+        kind: "discover_catalog_pg_sync",
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        captured_items: [catalogItem],
+      }));
+      const retryEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(retryEvents)], env, [source]);
+      assert.deepEqual(retryEvents, ["ack"]);
+      assert.equal(fetchCalls, 1);
     } finally {
       globalThis.fetch = originalFetch;
     }
 
-    assert.deepEqual(events, ["ack"]);
-    assert.equal(fetchCalls, 0);
     assert.equal(bucket.store.has(outboxKey), false);
+  });
+
+  it("syncs changed catalog payloads that reuse the same deterministic key", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const makeMessage = (events) => ({
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    });
+    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" };
+    try {
+      await bucket.put(outboxKey, JSON.stringify({
+        kind: "discover_catalog_pg_sync",
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        captured_items: [catalogItem],
+      }));
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.equal(fetchCalls, 1);
+
+      const enrichedItem = { ...catalogItem, title: "Enriched verified article" };
+      await bucket.put(outboxKey, JSON.stringify({
+        kind: "discover_catalog_pg_sync",
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        captured_items: [enrichedItem],
+      }));
+      const refreshEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(refreshEvents)], env, [source]);
+      assert.deepEqual(refreshEvents, ["ack"]);
+      assert.equal(fetchCalls, 2, "a same-day refresh or enriched retry must not be discarded as an exact duplicate");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("retries instead of acking when neither snapshot nor outbox contains sync items", async () => {

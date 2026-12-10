@@ -1,5 +1,6 @@
 import { getContainer } from "@cloudflare/containers";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSourceDef } from "./discover";
+import { sha256Hex } from "./r2-cache";
 
 const DJANGO_SYNC_TIMEOUT_MS = 6_000;
 const DJANGO_SYNC_BATCH_SIZE = 100;
@@ -43,6 +44,7 @@ interface DiscoverCatalogSyncSuccessRecord {
   sync_key: string;
   run_date: string;
   item_count: number;
+  items_fingerprint?: string;
   synced_at: string;
 }
 
@@ -94,6 +96,24 @@ async function markCatalogSyncOutboxSent(
       last_enqueued_at: new Date().toISOString(),
     })
   );
+}
+
+async function readCatalogSyncSuccessRecord(
+  env: DiscoverCatalogPgSyncEnv,
+  syncKey: string
+): Promise<DiscoverCatalogSyncSuccessRecord | null> {
+  if (!env.CONTENT_BUCKET) return null;
+  const object = await env.CONTENT_BUCKET.get(catalogSyncSuccessKey(syncKey));
+  if (!object) return null;
+  const parsed = (await object.json()) as DiscoverCatalogSyncSuccessRecord;
+  return parsed && parsed.kind === "discover_catalog_pg_sync_success" && parsed.sync_key === syncKey ? parsed : null;
+}
+
+async function catalogItemsFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
+  const payloads = items
+    .map((item) => itemPayload(item))
+    .sort((left, right) => String(left.canonical_url).localeCompare(String(right.canonical_url)));
+  return sha256Hex(JSON.stringify(payloads));
 }
 
 export interface DiscoverUserSignalQueueMessage {
@@ -217,7 +237,8 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
 async function writeCatalogSyncSuccess(
   env: DiscoverCatalogPgSyncEnv,
   message: DiscoverCatalogPgSyncQueueMessage,
-  itemCount: number
+  itemCount: number,
+  itemsFingerprint: string
 ): Promise<void> {
   if (!env.CONTENT_BUCKET) return;
   const record: DiscoverCatalogSyncSuccessRecord = {
@@ -225,6 +246,7 @@ async function writeCatalogSyncSuccess(
     sync_key: message.sync_key,
     run_date: message.run_date,
     item_count: itemCount,
+    items_fingerprint: itemsFingerprint,
     synced_at: new Date().toISOString(),
   };
   await env.CONTENT_BUCKET.put(catalogSyncSuccessKey(message.sync_key), JSON.stringify(record));
@@ -501,11 +523,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
   for (const message of messages) {
     try {
       const body = message.body;
-      if (await env.CONTENT_BUCKET.get(catalogSyncSuccessKey(body.sync_key))) {
-        await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
-        message.ack();
-        continue;
-      }
+      const successRecord = await readCatalogSyncSuccessRecord(env, body.sync_key);
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;
@@ -529,8 +547,14 @@ export async function handleDiscoverCatalogPgSyncQueue(
       if (items.length === 0) {
         throw new Error("catalog_sync_items_unavailable");
       }
+      const itemsFingerprint = await catalogItemsFingerprint(items);
+      if (successRecord?.items_fingerprint === itemsFingerprint) {
+        await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
+        message.ack();
+        continue;
+      }
       await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key);
-      await writeCatalogSyncSuccess(env, body, items.length);
+      await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint);
       // Cleanup is part of successful completion. If R2 delete fails, the success marker lets a retry
       // finish cleanup without rewriting every PostgreSQL row.
       await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
