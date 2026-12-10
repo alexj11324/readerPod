@@ -563,9 +563,34 @@ def test_author_catalog_backfill_migration_links_preexisting_rows():
         source_domain="legacy.example",
         summary="Already approved author bibliography metadata.",
     )
+    stale_url = "https://legacy.example/posts/stale-unicode-author"
+    _, stale_hash = canonicalize_url(stale_url)
+    stale_article = CanonicalArticle.objects.create(
+        url_hash=stale_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        canonical_url=stale_url,
+        source_domain="legacy.example",
+        title="Stale Unicode Author Essay",
+        authors=["王芳"],
+        detected_language="und",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    stale_item = CatalogItem.objects.create(
+        article=stale_article,
+        source=curated_source,
+        canonical_url=stale_url,
+        url_hash=stale_hash,
+        title="Stale Unicode Author Essay",
+        authors=[{"name": "王芳", "slug": "unknown"}],
+        source_name="Legacy Curated Feed",
+        source_domain="legacy.example",
+        detected_language="und",
+    )
 
     migration.backfill_author_catalog(django_apps, None)
 
+    stale_item.refresh_from_db()
+    assert stale_item.authors == [{"name": "王芳", "slug": "王芳"}]
     row.refresh_from_db()
     assert row.catalog_item is not None
     assert row.canonical_article is not None

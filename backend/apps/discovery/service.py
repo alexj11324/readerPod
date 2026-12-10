@@ -96,10 +96,9 @@ def normalize_authors(raw_authors: list[Any] | None) -> list[dict[str, str]]:
     for entry in raw_authors or []:
         if isinstance(entry, dict):
             name = str(entry.get("name") or "").strip()
-            slug = str(entry.get("slug") or "").strip() or author_slug(name)
         else:
             name = str(entry).strip()
-            slug = author_slug(name)
+        slug = author_slug(name)
         if name and slug not in seen:
             seen.add(slug)
             result.append({"name": name, "slug": slug})
@@ -663,10 +662,9 @@ def submit_feedback(
 ) -> bool:
     """Apply ordered 'Not Interested' feedback idempotently, preserving undo tombstones."""
     clean_value = target_value.strip()
-    if target_type in {
-        UserDiscoveryFeedback.TargetType.AUTHOR,
-        UserDiscoveryFeedback.TargetType.TOPIC,
-    }:
+    if target_type == UserDiscoveryFeedback.TargetType.AUTHOR:
+        clean_value = author_slug(clean_value)
+    elif target_type == UserDiscoveryFeedback.TargetType.TOPIC:
         clean_value = slugify_token(clean_value)
     elif target_type == UserDiscoveryFeedback.TargetType.SOURCE:
         clean_value = clean_value.lower()
@@ -747,9 +745,8 @@ class _SuppressionFilter:
             return True
         if item.source_domain.lower() in self.sources:
             return True
-        for author in item.authors or []:
-            slug = author.get("slug") if isinstance(author, dict) else slugify_token(str(author))
-            if slug and slug in self.authors:
+        for author in normalize_authors(item.authors):
+            if author["slug"] in self.authors:
                 return True
         for topic in item.topics or []:
             if slugify_token(str(topic)) in self.topics:

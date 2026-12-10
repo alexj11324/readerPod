@@ -90,6 +90,20 @@ def _aware_datetime(value: datetime) -> datetime:
     return timezone.make_aware(value, UTC) if timezone.is_naive(value) else value
 
 
+def _author_name_key(name: str) -> str:
+    return " ".join(name.casefold().split())
+
+
+def _canonical_author_entry(entry: Any) -> dict[str, str] | None:
+    if isinstance(entry, dict):
+        name = str(entry.get("name") or "").strip()
+    else:
+        name = str(entry).strip()
+    if not name:
+        return None
+    return {"name": name, "slug": author_slug(name)}
+
+
 def _merge_author_entries(
     existing: list[Any] | None,
     incoming: list[dict[str, str]],
@@ -97,20 +111,16 @@ def _merge_author_entries(
     """Union catalog bylines without letting snapshot replication erase merged coauthors."""
     merged: list[dict[str, str]] = []
     seen_names: set[str] = set()
-    for entry in [*(existing or []), *incoming]:
-        if isinstance(entry, dict):
-            name = str(entry.get("name") or "").strip()
-            slug = str(entry.get("slug") or "").strip() or author_slug(name)
-        else:
-            name = str(entry).strip()
-            slug = author_slug(name)
-        key = name.casefold()
-        if not name or key in seen_names:
+    for raw in [*(existing or []), *incoming]:
+        entry = _canonical_author_entry(raw)
+        if entry is None:
+            continue
+        key = _author_name_key(entry["name"])
+        if key in seen_names:
             continue
         seen_names.add(key)
-        merged.append({"name": name, "slug": slug})
+        merged.append(entry)
     return merged
-
 
 def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
     raw = (catalog_item.ranking_features or {}).get("edge_metadata_enriched_at")

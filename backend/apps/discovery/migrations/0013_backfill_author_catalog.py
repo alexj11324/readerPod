@@ -57,6 +57,22 @@ def evidence_url_for_author(author, row=None):
     return f"urn:readerpod:author:{author.id}:bibliography"
 
 
+def canonical_author_entries(entries):
+    merged = []
+    seen = set()
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or "").strip()
+        else:
+            name = str(entry).strip()
+        key = " ".join(name.casefold().split())
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        merged.append({"name": name, "slug": author_slug(name)})
+    return merged
+
+
 def catalog_kind_for_author_work(content_kind):
     if content_kind == "book":
         return None
@@ -210,6 +226,14 @@ def backfill_author_catalog(apps, schema_editor):
             daily_run_date=AUTHOR_BACKFILL_RUN,
             defaults={"evidence_url": evidence_url},
         )
+
+    # Older catalog rows may contain legacy ASCII/"unknown" slugs. Canonicalize the stored
+    # JSON projection once so PostgreSQL JSONB author recall compares one Unicode-aware format.
+    for item in CatalogItem.objects.exclude(authors=[]).iterator(chunk_size=200):
+        canonical_authors = canonical_author_entries(item.authors)
+        if canonical_authors != item.authors:
+            item.authors = canonical_authors
+            item.save(update_fields=["authors"])
 
 
 class Migration(migrations.Migration):

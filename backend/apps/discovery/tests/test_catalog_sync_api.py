@@ -206,6 +206,24 @@ def test_catalog_sync_replay_preserves_merged_coauthors(catalog_sync_client):
     ]
 
 
+def test_catalog_sync_replay_canonicalizes_legacy_unicode_author_slugs(catalog_sync_client):
+    url = "https://cn-essays.example/posts/unicode-author"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    payload["items"][0]["author_name"] = "王芳"
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert first.status_code == 200, first.content
+
+    item = CatalogItem.objects.get(canonical_url=url)
+    item.authors = [{"name": "王芳", "slug": "unknown"}]
+    item.save(update_fields=["authors"])
+
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert replay.status_code == 200, replay.content
+    item.refresh_from_db()
+    assert item.authors == [{"name": "王芳", "slug": "王芳"}]
+
+
 def test_catalog_sync_stale_replay_does_not_overwrite_newer_enriched_metadata(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/stale-replay-test"
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
