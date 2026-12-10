@@ -53,14 +53,12 @@ async function readCatalogSyncOutboxRecord(
   syncKey: string
 ): Promise<DiscoverCatalogSyncOutboxRecord | null> {
   if (!env.CONTENT_BUCKET) return null;
-  try {
-    const object = await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey));
-    if (!object) return null;
-    const parsed = (await object.json()) as DiscoverCatalogSyncOutboxRecord;
-    return parsed && parsed.kind === "discover_catalog_pg_sync" ? parsed : null;
-  } catch {
-    return null;
-  }
+  // Transient R2/read/parse failures must propagate to the queue retry path. Treating them as a
+  // missing record would let the consumer delete the only durable copy of rotated-out articles.
+  const object = await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey));
+  if (!object) return null;
+  const parsed = (await object.json()) as DiscoverCatalogSyncOutboxRecord;
+  return parsed && parsed.kind === "discover_catalog_pg_sync" ? parsed : null;
 }
 
 export interface DiscoverUserSignalQueueMessage {

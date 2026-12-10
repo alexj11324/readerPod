@@ -211,6 +211,38 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(syncedByUrl.size, 3);
   });
 
+  it("retries without deleting the outbox when the captured-item record cannot be read", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [] }));
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      captured_items: [catalogItem],
+    }));
+    const originalGet = bucket.get;
+    bucket.get = async (key) => {
+      if (key === outboxKey) throw new Error("temporary R2 read failure");
+      return originalGet(key);
+    };
+
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    await handleDiscoverCatalogPgSyncQueue(
+      [message],
+      { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+      [source]
+    );
+
+    assert.deepEqual(events, ["retry:60"]);
+    assert.equal(bucket.store.has(outboxKey), true, "unreadable captured items must not be deleted as missing");
+  });
+
   it("posts bounded idempotent batches with source provenance and worker auth", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify({
