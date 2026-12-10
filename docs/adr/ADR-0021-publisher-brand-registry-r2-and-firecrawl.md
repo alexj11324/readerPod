@@ -96,7 +96,7 @@ To solve all four problems with deterministic unit economics, zero Brandfetch AP
   3. **15-Minute Anti-Stampede Lock**: Checks/acquires `publishers/locks/<domain>.json` (15-min TTL) in R2 before making any outbound call.
   4. **Shared Fail-Closed Transport**: Reuses `resolveFirecrawlTransport(env)` from `infra/workers/author-firecrawl.ts` (`ADR-0020`):
      - **Primary**: Cloudflare AI Gateway Custom Provider BYOK (`CF_AIG_TOKEN` + `CF_AIG_FIRECRAWL_PROVIDER`, slug `custom-firecrawl` on `readerpod-ai-gateway`, `cf-aig-authorization` header, **strictly omitting `Authorization`** so AI Gateway injects the stored BYOK key centrally).
-     - **Fallback**: Direct Firecrawl Cloud (`https://api.firecrawl.dev/v1/scrape` with `Authorization: Bearer <FIRECRAWL_API_KEY>`).
+     - **Fallback**: Direct Firecrawl Cloud (`https://api.firecrawl.dev/v2/scrape` with `Authorization: Bearer <FIRECRAWL_API_KEY>`).
      - **Unconfigured**: Zero outbound calls, graceful non-fatal return.
 - Issues `POST ${transport.baseUrl}/scrape` with `{ url: "https://brandfetch.com/" + domain, formats: ["markdown"], proxy: "basic", maxAge: 0 }` and a bounded 12-second timeout.
 - **Edge SVG -> Retina PNG Rasterization (`@resvg/resvg-wasm`)**:

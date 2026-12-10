@@ -1404,4 +1404,20 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     assert.equal(colonAnyRe.test(src), false, "author-firecrawl.ts must not contain colon-any type");
     assert.equal(src.includes("api.firecrawl.dev/v1"), false, "author-firecrawl.ts must be fully migrated to /v2");
   });
+
+  it("static Firecrawl v1 shutdown guard: extraction, URL resolver, and cost registry never reference Cloud v1", () => {
+    for (const fileName of ["extract.ts", "url-resolver.ts", "author-firecrawl.ts", "cost-budget-guard.ts"]) {
+      const productionSrc = fs.readFileSync(path.join(WORKERS_DIR, fileName), "utf8");
+      assert.equal(
+        productionSrc.includes("api.firecrawl.dev/v1"),
+        false,
+        `${fileName} must never call Firecrawl Cloud v1 (shutdown returns HTTP 410)`
+      );
+      assert.equal(
+        productionSrc.includes("firecrawl-v1-scrape"),
+        false,
+        `${fileName} must use the v2 Firecrawl pricing/model identifier`
+      );
+    }
+  });
 });

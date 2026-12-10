@@ -60,7 +60,7 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
            │  Layer 2: Unified Fallback — Firecrawl Cloud             │
            │  • Primary: CF AI Gateway Custom Provider BYOK           │
            │    (custom-firecrawl on readerpod-ai-gateway)            │
-           │  • Fallback: direct https://api.firecrawl.dev/v1/        │
+           │  • Fallback: direct https://api.firecrawl.dev/v2/        │
            │  • Search, Scrape (JSON Mode), Map, Batch Scrape,        │
            │    Crawl, and Monitor change-tracking metadata           │
            │  • Fail-closed cleanly when neither path is configured   │
@@ -81,7 +81,7 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
   - Invoked **exclusively** when Layer 1 is unsupported or returns insufficient data (specifically: `avatar_url` is missing OR fewer than 3 deduplicated articles were discovered). This permanently eliminates the legacy `if (articles.length === 0)` deadlock.
   - Uses **Firecrawl Cloud** as the single unified fallback provider with strict **Cloudflare AI Gateway BYOK primary routing**:
     - **Primary (CF AI Gateway Custom Provider BYOK)**: When `CF_AIG_TOKEN` and `CF_AIG_FIRECRAWL_PROVIDER` (slug `custom-firecrawl` on `readerpod-ai-gateway`, upstream base URL `https://api.firecrawl.dev`, BYOK key alias `default`) are set, requests route to `https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/{provider}/v1/{endpointPath}` with `cf-aig-authorization: Bearer <CF_AIG_TOKEN>` (and optional `cf-aig-byok-alias`) — **strictly omitting the `Authorization` header** so Cloudflare AI Gateway injects the stored BYOK Firecrawl key centrally (consistent with ReaderPod's `custom-fish-audio` gateway pattern).
-    - **Direct Fallback**: When AI Gateway BYOK is unconfigured but `FIRECRAWL_API_KEY` is set, requests fall back directly to `https://api.firecrawl.dev/v1/{endpointPath}` with `Authorization: Bearer <FIRECRAWL_API_KEY>`.
+    - **Direct Fallback**: When AI Gateway BYOK is unconfigured but `FIRECRAWL_API_KEY` is set, requests fall back directly to `https://api.firecrawl.dev/v2/{endpointPath}` with `Authorization: Bearer <FIRECRAWL_API_KEY>`.
     - **Six Structured Capabilities**:
     1. **Search (`POST /v1/search`)**: Domain/time/news/image filtering with optional inline `scrapeOptions` to locate author profile pages and recent bylines.
     2. **Scrape + JSON Mode (`POST /v1/scrape`, `formats: ["json"]`)**: Schema-constrained structured extraction of `display_name`, `bio`, `avatar_url`, `feed_url`, `same_as`, and `articles[]`.
@@ -121,7 +121,7 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
 | Cancelled / Excluded Item | Binding Rule |
 | :--- | :--- |
 | **Exa Dependency (Author Module)** | Permanently cancelled and removed from Author Registry enrichment (`EXA_API_KEY` unused by Author module). |
-| **Firecrawl Local** | Excluded from Author Registry V2; Layer 2 is strictly **Firecrawl Cloud** (`https://api.firecrawl.dev/v1/`). |
+| **Firecrawl Local** | Excluded from Author Registry V2; Layer 2 is strictly **Firecrawl Cloud** (`https://api.firecrawl.dev/v2/`). |
 | **Per-Publisher API Applications** | Prohibited — zero bespoke Guardian API, NYT API, or newsroom developer-key integrations. |
 | **Per-Site HTML Scrapers & Hardcoded Editorial Domain Whitelists** | Prohibited per `AGENTS.md` §7 D9 and `infra/workers/__tests__/architecture-guard.test.mjs`. |
 | **AWS Services** | Zero AWS services (Cloudflare-first + PlanetScale PostgreSQL + Django + SwiftUI). |
