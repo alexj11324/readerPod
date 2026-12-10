@@ -3019,10 +3019,16 @@ public final class ReaderPodAppStore {
             }
             UserDefaults.standard.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
         } else {
-            self.items = persisted.map { record in
+            let hydratedPersisted = persisted.map { record in
                 let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
                 let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
                 return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
+            }
+            if hydratedPersisted.isEmpty && !seedItems.isEmpty {
+                self.items = seedItems
+                persistAllToLocalDatabase(includeContent: true)
+            } else {
+                self.items = hydratedPersisted
             }
         }
     }
