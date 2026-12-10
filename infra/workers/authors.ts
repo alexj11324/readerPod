@@ -5105,13 +5105,24 @@ async function enrichMultiAuthorWriter(
   const existingIdentitySameAs = (params.existingSameAs || []).filter(
     (url): url is string => typeof url === "string" && Boolean(url.trim())
   );
-  const wikidataIdentityTrustedPromise = wikidataIdentityPromise.then((identity) =>
-    isWikidataIdentityTrustedForAuthor(
+  const articlePagePromise = params.preFetchedArticlePage !== undefined
+    ? Promise.resolve(params.preFetchedArticlePage)
+    : safeArticleUrl
+      ? fetchHtmlWithTimeout(safeArticleUrl)
+      : Promise.resolve(null);
+  const wikidataIdentityTrustedPromise = Promise.all([wikidataIdentityPromise, articlePagePromise]).then(([identity, articleEvidencePage]) => {
+    const evidenceSameAs = [...existingIdentitySameAs];
+    if (articleEvidencePage) {
+      const artSignals = extractSignalsFromHtml(articleEvidencePage.html, articleEvidencePage.finalUrl, rawAuthor);
+      if (artSignals.jsonLdAuthorUrl) evidenceSameAs.push(artSignals.jsonLdAuthorUrl);
+      evidenceSameAs.push(...artSignals.jsonLdSameAs);
+    }
+    return isWikidataIdentityTrustedForAuthor(
       identity,
-      { authorName: rawAuthor, domain, existingSameAs: existingIdentitySameAs },
+      { authorName: rawAuthor, domain, existingSameAs: evidenceSameAs },
       env
-    )
-  );
+    );
+  });
   const preProbedLayer1Promise = !hasArticleInput
     ? Promise.all([wikidataIdentityPromise, wikidataIdentityTrustedPromise]).then(([identity, identityTrusted]) =>
         discoverAuthorViaLayer1(
@@ -5132,11 +5143,7 @@ async function enrichMultiAuthorWriter(
 
   const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity, wikidataIdentityTrusted] =
     await Promise.all([
-      params.preFetchedArticlePage !== undefined
-        ? Promise.resolve(params.preFetchedArticlePage)
-        : safeArticleUrl
-          ? fetchHtmlWithTimeout(safeArticleUrl)
-          : Promise.resolve(null),
+      articlePagePromise,
       resolveWikipediaPortrait([rawAuthor]),
       discoverPersonalWebsiteForWriter(rawAuthor, env),
       fetchR2CatalogArticlesForAuthor(env, { authorName: rawAuthor, domain }),

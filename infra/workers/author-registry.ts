@@ -927,15 +927,32 @@ export async function computeCompositeAuthorId(
   });
 }
 
+function accentInsensitiveAuthorKeyName(name: string): string {
+  return normalizeAuthorKeyName(name)
+    .normalize("NFKD")
+    .replace(/i̇/g, "i")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function registryNamesConflict(a: string, b: string): boolean {
   const normA = normalizeAuthorKeyName(a);
   const normB = normalizeAuthorKeyName(b);
   if (!normA || !normB) return false;
   if (normA === normB || normA.includes(normB) || normB.includes(normA)) return false;
+  const foldedA = accentInsensitiveAuthorKeyName(a);
+  const foldedB = accentInsensitiveAuthorKeyName(b);
+  if (foldedA === foldedB || foldedA.includes(foldedB) || foldedB.includes(foldedA)) return false;
   const tokensA = new Set(normA.split(/\s+/).filter((t) => t.length >= 2));
   const tokensB = new Set(normB.split(/\s+/).filter((t) => t.length >= 2));
   for (const tok of tokensA) {
     if (tokensB.has(tok)) return false;
+  }
+  const foldedTokensA = new Set(foldedA.split(/\s+/).filter((t) => t.length >= 2));
+  const foldedTokensB = new Set(foldedB.split(/\s+/).filter((t) => t.length >= 2));
+  for (const tok of foldedTokensA) {
+    if (foldedTokensB.has(tok)) return false;
   }
   return true;
 }
@@ -1672,21 +1689,31 @@ export async function disambiguateAuthorIdentityWithJev(
     },
   };
 
-  const outcome = await callJevSystemOne(env, state, {
-    is_same_person: {
-      type: "noul",
-      instructions:
-        "Do `profile_a` and `profile_b` refer to the exact same real-world human writer or author?",
-      criteria: {
-        true: "Clear biographical, topical, institutional, or cross-referenced evidence shows both profiles belong to the same individual writer.",
-        false:
-          "Different individuals who merely share a name, conflicting professions/beats/affiliations, or insufficient evidence to safely merge.",
+  let outcome: Awaited<ReturnType<typeof callJevSystemOne>>;
+  try {
+    outcome = await callJevSystemOne(env, state, {
+      is_same_person: {
+        type: "noul",
+        instructions:
+          "Do `profile_a` and `profile_b` refer to the exact same real-world human writer or author?",
+        criteria: {
+          true: "Clear biographical, topical, institutional, or cross-referenced evidence shows both profiles belong to the same individual writer.",
+          false:
+            "Different individuals who merely share a name, conflicting professions/beats/affiliations, or insufficient evidence to safely merge.",
+        },
       },
-    },
-  }, {
-    action: "authors:jev_identity_resolution",
-    trigger: "system_author_enrichment",
-  });
+    }, {
+      action: "authors:jev_identity_resolution",
+      trigger: "system_author_enrichment",
+    });
+  } catch {
+    outcome = {
+      ok: false,
+      routeMode: "cloudflare_ai_binding",
+      estimatedCostUsd: 0,
+      unavailableReason: "upstream_error",
+    };
+  }
 
   if (!outcome.ok || !outcome.response) {
     return {

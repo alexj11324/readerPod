@@ -806,6 +806,64 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
+  it("uses first-party article sameAs evidence when trusting a Wikidata identity", async () => {
+    const originalFetch = globalThis.fetch;
+    const articleUrl = "https://aeon.co/essays/test-article";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://www.wikidata.org/w/api.php")) {
+          const parsed = new URL(url);
+          if (parsed.searchParams.get("action") === "wbsearchentities") {
+            return Response.json({ search: [{ id: "Q7651945" }] });
+          }
+          return Response.json({
+            entities: {
+              Q7651945: {
+                id: "Q7651945",
+                labels: { en: { value: "Sven Beckert" } },
+                descriptions: { en: { value: "German-American historian" } },
+                sitelinks: {},
+                claims: {
+                  P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } } }],
+                  P856: [{ mainsnak: { datavalue: { value: "https://www.svenbeckert.com/" } } }],
+                },
+              },
+            },
+          });
+        }
+        if (url === articleUrl) {
+          return new Response(
+            `<!doctype html><html><head><script type="application/ld+json">${JSON.stringify({
+              "@context": "https://schema.org",
+              "@type": "Article",
+              author: {
+                "@type": "Person",
+                name: "Sven Beckert",
+                url: "https://aeon.co/users/sven-beckert",
+                sameAs: ["https://www.svenbeckert.com/"],
+              },
+            })}</script></head><body>Article</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url.startsWith("https://itunes.apple.com/search")) return Response.json({ results: [] });
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        `https://api.readerpod.internal/v1/authors/resolve?author=Sven%20Beckert&url=${encodeURIComponent(articleUrl)}&refresh=1`
+      );
+      const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.ok(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"));
+      assert.ok(data.same_as.includes("https://www.svenbeckert.com/"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("fails closed and does not persist Wikidata namesake links when Jev rejects identity match", async () => {
     const originalFetch = globalThis.fetch;
     try {

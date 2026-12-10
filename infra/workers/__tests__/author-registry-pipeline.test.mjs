@@ -3093,6 +3093,62 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(jevUncertain.identityConflict, true);
   });
 
+  it("treats unaccented byline variants as compatible enough for deterministic same_as overlap", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose Marti",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://www.josemarti.example/"],
+      },
+      {
+        displayName: "José Martí",
+        domain: "wikidata.org",
+        bio: "Cuban writer",
+        sameAs: ["https://josemarti.example/"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("fails closed instead of throwing when the Jev budget ledger cannot be read", async () => {
+    let aiCalls = 0;
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Alex Rivera",
+        domain: "science-daily.example",
+        bio: null,
+        sameAs: [],
+      },
+      {
+        displayName: "Alex Rivera",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: [],
+      },
+      {
+        CONTENT_BUCKET: {
+          get: async () => ({
+            json: async () => {
+              throw new Error("corrupt ledger");
+            },
+          }),
+        },
+        AI: {
+          run: async () => {
+            aiCalls += 1;
+            return { answers: { is_same_person: { type: "noul", noul: 0.95 } } };
+          },
+        },
+      }
+    );
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.identityConflict, true);
+    assert.equal(aiCalls, 0);
+  });
+
   it("handles POST /v1/authors/enrich (async 202) and worker.queue() kind='author_enrich' consumer + Django upsert sync", async () => {
     const bucket = createMemoryR2();
     const queue = createMemoryQueue();
