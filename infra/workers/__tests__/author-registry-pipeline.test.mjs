@@ -332,7 +332,7 @@ describe("Author Registry V2 — Layer 1 (RSSHub / Radar / Native RSS)", () => {
       assert.equal(rsshubRes.rsshubRoute, "/example-journal/author/oliver-bullough");
       assert.equal(rsshubRes.articles.length, 3);
       assert.equal(rsshubRes.avatarUrl, "https://cdn.example-journal.org/oliver.jpg");
-      assert.ok(bucket.store.has("authors/rsshub-radar-rules/v1.json"));
+      assert.ok(bucket.store.has("authors/rsshub-radar-rules/v2.json"));
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1403,7 +1403,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       ],
       article_count: 33,
       bibliography_exhausted: true,
-      bibliography_discovery_version: 2,
+      bibliography_discovery_version: 3,
       bibliography_precision_version: 2,
       source: "firecrawl_scrape",
       enrichment_layer: "firecrawl",
@@ -1419,7 +1419,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const firstResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
-    assert.equal(queue.sent.length, 1, "an exhausted v2 registry inflated by metadata/catalog rows must revalidate once under v3 editorial counting");
+    assert.equal(queue.sent.length, 1, "an exhausted v3 registry written before author-archive recall facets must revalidate once under v4");
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, true);
 
@@ -1433,7 +1433,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const currentResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(currentResp.status, 200);
-    assert.equal(queue.sent.length, 1, "a current-v3 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
+    assert.equal(queue.sent.length, 1, "a current-v4 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
   });
 
   it("precision-outdated completed records revalidate even when textual count already reaches 20", async () => {
@@ -2522,6 +2522,84 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
       "archive-only pagination must not upgrade a legacy sparse record to the current discovery strategy"
     );
+  });
+
+  it("does not mark continuation exhausted from historical Firecrawl provenance after transport failure", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "legacy-sparse.example",
+      authorName: "Sparse Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 2,
+        author_id: authorId,
+        domain: "legacy-sparse.example",
+        display_name: "Sparse Writer",
+        normalized_name: "sparse writer",
+        is_personal_site: false,
+        avatar_source_url: "https://legacy-sparse.example/portrait.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://legacy-sparse.example/authors/sparse-writer",
+        bio: "Writer.",
+        same_as: [],
+        articles: Array.from({ length: 6 }, (_, i) => ({
+          title: `Sparse work ${i + 1}`,
+          url: `https://legacy-sparse.example/work-${i + 1}`,
+          source_domain: "legacy-sparse.example",
+          content_kind: "article",
+        })),
+        article_count: 6,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://legacy-sparse.example/authors/sparse-writer"],
+        next_archive_urls: [],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          return new Response("firecrawl transport failure", { status: 500 });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({ success: true, data: { markdown: "", links: [] } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const resp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=6&limit=20`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-failure-test" }
+      );
+      assert.equal(resp.status, 200);
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(
+        persisted.record?.bibliography_exhausted,
+        false,
+        "historical Firecrawl provenance must not replace current-run completion evidence"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("bottom-scroll continuation searches beyond the initial 20-work page and exhausts only after a duplicate-free deep search", async () => {

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
+import zlib from "node:zlib";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -21,6 +23,11 @@ import {
   stopRssHubContainer,
 } from "../rsshub-container.ts";
 import worker, { RssHubContainer as ExportedRssHubContainer } from "../index.ts";
+import {
+  NYT_AUTHOR_RADAR_RULE,
+  createRssHubAdapterServer,
+  mergeExtensionRadarRules,
+} from "../../containers/rsshub/adapter.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const INFRA_DIR = path.resolve(__dirname, "../..");
@@ -661,6 +668,111 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
       assert.equal(harness.getStopCount(), 1);
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("merges the container-level NYT author feed extension into Radar rules", () => {
+    const merged = mergeExtensionRadarRules({
+      "nytimes.com": {
+        www: [{ title: "Existing", source: ["/existing"], target: "/nytimes/existing" }],
+      },
+    });
+    assert.deepEqual(merged["nytimes.com"].www.at(-1), {
+      title: "New York Times author",
+      source: ["/by/:byline"],
+      target: "/nytimes/author/:byline",
+    });
+
+    const mergedAgain = mergeExtensionRadarRules(merged);
+    assert.equal(
+      mergedAgain["nytimes.com"].www.filter((rule) => rule.target === NYT_AUTHOR_RADAR_RULE.target).length,
+      1,
+      "adapter rule merge must be idempotent"
+    );
+    assert.equal(RADAR_CACHE_R2_KEY, "authors/rsshub-radar-rules/v2.json");
+  });
+
+  it("proxies validated NYT author slugs to the first-party feed and rejects invalid slugs", async () => {
+    const server = createRssHubAdapterServer();
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const originalFetch = globalThis.fetch;
+    const upstreamFeedCalls = [];
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("http://127.0.0.1:")) return originalFetch(input, init);
+        upstreamFeedCalls.push(url);
+        if (url === "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/by/sven-beckert/rss.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel><title>NYT &gt; Sven Beckert</title></channel></rss>`,
+            { status: 200, headers: { "content-type": "application/rss+xml" } }
+          );
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const feedResp = await originalFetch(`http://127.0.0.1:${port}/nytimes/author/sven-beckert`);
+      assert.equal(feedResp.status, 200);
+      assert.match(await feedResp.text(), /Sven Beckert/);
+      assert.deepEqual(upstreamFeedCalls, [
+        "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/by/sven-beckert/rss.xml",
+      ]);
+
+      const invalidResp = await originalFetch(`http://127.0.0.1:${port}/nytimes/author/Sven%20Beckert`);
+      assert.equal(invalidResp.status, 404);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("waits for cold-start upstream and merges gzip-compressed Radar rules at proxy level", async () => {
+    const upstream = http.createServer((req, res) => {
+      assert.equal(req.url, "/api/radar/rules");
+      assert.equal(req.headers["accept-encoding"], "identity");
+      const body = zlib.gzipSync(
+        Buffer.from(
+          JSON.stringify({
+            "example.com": {
+              www: [{ title: "Existing", source: ["/author/:id"], target: "/example/author/:id" }],
+            },
+          })
+        )
+      );
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "content-length": body.length,
+      });
+      res.end(body);
+    });
+
+    const adapter = createRssHubAdapterServer();
+    await new Promise((resolve) => adapter.listen(0, "127.0.0.1", resolve));
+    const adapterAddress = adapter.address();
+    const adapterPort = typeof adapterAddress === "object" && adapterAddress ? adapterAddress.port : 0;
+
+    const requestPromise = fetch(`http://127.0.0.1:${adapterPort}/api/radar/rules`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => upstream.listen(1201, "127.0.0.1", resolve));
+
+    try {
+      const response = await requestPromise;
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.deepEqual(payload["nytimes.com"].www.at(-1), {
+        title: "New York Times author",
+        source: ["/by/:byline"],
+        target: "/nytimes/author/:byline",
+      });
+    } finally {
+      await Promise.all([
+        new Promise((resolve) => adapter.close(resolve)),
+        new Promise((resolve) => upstream.close(resolve)),
+      ]);
     }
   });
 
