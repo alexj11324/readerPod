@@ -20,6 +20,7 @@ import {
   firecrawlScrapeAuthor,
   firecrawlSearch,
   hasConflictingStructuredAuthorEvidence,
+  hasMixedStructuredAuthorEvidence,
   hasExplicitAuthorAttribution,
   isCleanAuthorWorkItem,
   isFirecrawlConfigured,
@@ -691,6 +692,57 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     );
     assert.equal(verified.accepted.length, 0);
     assert.equal(verified.rejectedCount, 1);
+  });
+
+  it("does not preaccept or destructively reject a false-positive byline contradicted by wrong-author metadata", async () => {
+    const candidate = {
+      title: "This 1300-page anticapitalist history gets a few things wrong",
+      url: "https://reason.com/2025/12/29/this-1300-page-anticapitalist-history-gets-a-few-things-wrong/",
+      summary: null,
+      page_evidence: [
+        "exact_author_name_found: yes",
+        "meta_author: Phillip W. Magness",
+        "byline: Sven Beckert",
+        "meta_description: Capitalism: A Global History, by Sven Beckert, Penguin Press",
+      ].join("\n"),
+    };
+
+    assert.equal(hasConflictingStructuredAuthorEvidence(candidate, "Sven Beckert"), false);
+    assert.equal(hasMixedStructuredAuthorEvidence(candidate, "Sven Beckert"), true);
+    const verified = await verifyCrossWebCandidatesWithJev(
+      {},
+      [candidate],
+      { authorName: "Sven Beckert", primaryDomain: "aeon.co" },
+      { fetchPageEvidence: false }
+    );
+    assert.equal(verified.accepted.length, 0, "weak positive byline evidence must not override explicit wrong-author metadata");
+    assert.equal(verified.rejectedCount, 0, "conflicting positive evidence is uncertain, not destructive negative evidence");
+    assert.equal(verified.unevaluated.length, 1);
+    assert.equal(verified.incomplete, true);
+  });
+
+  it("preserves interviews as uncertain when the host interviewer owns the structured byline", async () => {
+    const candidate = {
+      title: "A conversation about capitalism",
+      url: "https://interviews.example/sven-beckert-capitalism",
+      summary: null,
+      page_evidence: [
+        "exact_author_name_found: yes",
+        "meta_author: Interviewer Example",
+        "author_contexts: Interview with Sven Beckert about the history of capitalism",
+      ].join("\n"),
+    };
+
+    assert.equal(hasMixedStructuredAuthorEvidence(candidate, "Sven Beckert"), true);
+    const verified = await verifyCrossWebCandidatesWithJev(
+      {},
+      [candidate],
+      { authorName: "Sven Beckert", primaryDomain: "aeon.co" },
+      { fetchPageEvidence: false }
+    );
+    assert.equal(verified.accepted.length, 0, "guest evidence must not bypass Jev when the host owns the structured byline");
+    assert.equal(verified.rejectedCount, 0, "an interviewee must not be deleted merely because the interviewer is the page author");
+    assert.equal(verified.unevaluated.length, 1);
   });
 
   it("refuses attribution evidence redirects into private or metadata destinations", async () => {
