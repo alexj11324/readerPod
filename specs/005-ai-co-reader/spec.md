@@ -4,14 +4,20 @@
 
 **Created**: 2026-12-07
 
-**Last Updated**: 2026-12-09
+**Last Updated**: 2026-12-10
 
-**Status**: Active — Canonical Folio Naming & 2026-12-09 Zero-Background-Summary Amendment (Issues `#1`, `#11`, `#14`)
+**Status**: Active — Canonical Folio Naming, Zero-Background-Summary, and Issue `#107` Vercel AI SDK Structured-Output Amendment (Issues `#1`, `#11`, `#14`, `#107`)
 
 > **2026-12-09 Amendment (Binding)**:
 > - **Canonical Name**: The built-in AI reading assistant is named **Folio** across all files, symbols, prompts, and user-facing copy (superseding legacy `Co-Reader` naming).
 > - **Zero Discover Background Summary Pre-Warming**: Discover background jobs, Cron, Queues, save, open, refresh, and sync MUST NOT trigger Folio summary generation (`#11`, `#14`, `ADR-0014`).
-> - **User-Initiated On-Demand Folio Remains Intact**: In-reader Folio summary, Q&A, selected-text explanations, and verifiable `locator_id` citations execute strictly on explicit user request, checking authorized R2 cache first (`cache/summaries/v1/`). Future Folio Inbox/feed-catchup/weekly-recap workflows (P1) may reuse persisted Jev `ArticleDecision` metadata only when explicitly triggered or configured by the user.
+> - **User-Initiated On-Demand Folio Remains Intact**: In-reader Folio summary, Q&A, selected-text explanations, and verifiable `locator_id` citations execute strictly on explicit user request, checking authorized R2 cache first. Migrated AI SDK structured summaries use `cache/summaries/v2/`; legacy `cache/summaries/v1/` entries are intentionally not reused. Future Folio Inbox/feed-catchup/weekly-recap workflows (P1) may reuse persisted Jev `ArticleDecision` metadata only when explicitly triggered or configured by the user.
+>
+> **2026-12-10 Issue `#107` Amendment (Binding)**:
+> - **Structured Output First**: Migrated Folio generation paths MUST use Vercel AI SDK structured output (`Output.object` / `Output.array`) and schema validation instead of handwritten upstream SSE parsing, regex extraction, or model-controlled inline citation/control markers.
+> - **Cloudflare AI Gateway Remains the Network Boundary**: Vercel AI SDK is a client/runtime library, not Vercel AI Gateway. Production LLM traffic MUST continue to route through ReaderPod's Cloudflare AI Gateway and Gate D cost governance.
+> - **Summary Clean-Bullets Contract**: The inline article Summary card consumes clean plain-prose bullets only. Summary output MUST NOT contain `[[locator_id]]`, `<<<FOLLOW_UPS>>>`, key-entity sections, related-question sections, or other control markup. Existing iOS SSE compatibility is preserved temporarily through a server-side adapter.
+> - **Gateway-Native Retry Boundary**: Where Cloudflare AI Gateway documents equivalent retry/routing/fallback behavior, migrated paths MUST prefer Gateway-native controls and disable duplicate AI SDK retries. Exact Vertex `global -> us` region fallback is not claimed unless Cloudflare documents and ReaderPod verifies region-aware routing.
 
 **Input**: Issue #1 Section P0.7 ("AI Co-Reader 与可验证引用") — Selected-text & current-article Q&A, terminology explanations, and background context directly inside the reader; verifiable inline citations strictly bound to canonical `locator_id` blocks (strip or flag hallucinated citations before rendering); clear visual distinction between in-article evidence and optional external retrieval; graceful offline degradation; language-agnostic architecture (`en` -> `zh-Hans` launch priority); Cloudflare AI Gateway (`/compat`) + `openai` Python SDK routing.
 
@@ -99,11 +105,13 @@ As a reader using ReaderPod on flights, subways, or metered tiers, I want Co-Rea
 - **FR-003 (Strict `locator_id` Citation Grounding Gate)**: Every in-article citation produced by the LLM MUST reference a canonical `locator_id` (`blk_v1_*` or `trn_v1_*`) belonging to the current `(article_id, content_version)`. Both the backend (authoritative gate) and Apple client (defensive guard before render) MUST strip any invalid/hallucinated `locator_id`, flag unverified claims, and record stripping events in telemetry.
 - **FR-004 (Interactive Citation Jump)**: Tapping any rendered in-article citation chip MUST navigate the native reader (`004`) to the exact `locator_id` block and apply a clear temporary highlight, restoring focus cleanly on both iPhone and iPad.
 - **FR-005 (In-Article vs. External Evidence Separation)**: Every answer block/claim MUST carry an explicit `evidence_kind` (`in_article` | `external_retrieval` | `general_context`) rendered with distinct visual styling, provenance labels, and VoiceOver announcements; "Article Only" mode MUST explicitly decline unanswerable questions instead of fabricating citations.
-- **FR-006 (Cloudflare AI Gateway `/compat` + `openai` SDK Abstraction)**: Backend MUST route all Co-Reader LLM calls through **Cloudflare AI Gateway** (`/compat/chat/completions`) using the official `openai` Python SDK behind a narrow `LLMProvider` interface (NO LiteLLM, NO Vercel AI Gateway), with explicit timeouts, bounded retries, streaming, cancellation, and structured token/cost reporting (`ADR 0004`).
+- **FR-006 (Cloudflare AI Gateway Abstraction)**: Backend MUST route all Co-Reader/Folio LLM calls through **Cloudflare AI Gateway** behind narrow runtime-appropriate provider interfaces (NO LiteLLM, NO Vercel AI Gateway). Django/Python services use the official `openai` Python SDK; Edge/TypeScript AI SDK migrated paths use `@ai-sdk/openai-compatible`. All paths require explicit timeouts, Gateway-native or otherwise bounded retries, streaming, cancellation, Gate D cost admission, and structured token/cost reporting (`ADR 0004`, `ADR-0107`).
 - **FR-007 (Long-Article Scoped Retrieval & Prompt-Injection Defense)**: For long articles/transcripts, backend MUST retrieve relevant canonical blocks strictly within the target `(article_id, content_version)` (preserving selected `locator_id` context) and isolate untrusted article content from system instructions to mitigate prompt injection.
 - **FR-008 (Graceful Offline Degradation)**: When offline, the client MUST keep all saved articles, highlights, notes, and cached Co-Reader history readable while cleanly disabling new AI requests without crashes or blocking modals.
 - **FR-009 (Privacy, Three-Zone Isolation & Quotas)**: Backend MUST enforce strict Zone B/C tenant isolation (zero cross-user thread reads; zero Zone C leakage into shared caches or Zone A), check RevenueCat-backed per-user quotas prior to LLM invocation, return structured `429` (`quota_exceeded`) responses when exhausted, and log per-message token usage, latency, citation verification stats, and estimated USD cost in `CoReaderUsageLedger`.
 - **FR-010 (No Summary Replacement)**: Co-Reader MUST NEVER replace full-text reading or full-text translation (`003`) as the default article view.
+- **FR-011 (Structured Summary Output)**: Migrated Summary generation MUST use Vercel AI SDK `Output.object` with Zod validation and server-authoritative prompts, expose only clean plain-prose bullets to clients, and keep marker-contaminated outputs from rendering or persisting. Summary cache keys MUST use `cache/summaries/v2/` and iOS disk cache MUST use `folio_summaries_v3.json`.
+- **FR-012 (No Duplicate Retry Loops)**: AI SDK call sites migrated to Cloudflare AI Gateway MUST disable duplicate SDK retry loops when Gateway retry headers are authoritative and MUST fail closed before outbound fetches on kill-switch, budget, SKU, or gateway-bypass violations.
 
 ### Key Entities
 
@@ -122,6 +130,7 @@ As a reader using ReaderPod on flights, subways, or metered tiers, I want Co-Rea
 - **SC-003 (Interactive Citation Jump & Native UX)**: On real iPhone (sheet) and iPad (side panel) runs, tapping any verified citation chip jumps to and highlights the exact `locator_id` block in the reader without layout glitches, across Light/Dark/Sepia/Pure-Black themes and Dynamic Type.
 - **SC-004 (Offline Safety & Isolation)**: Enabling Airplane Mode keeps reading, highlights, notes, and cached Co-Reader history 100% accessible while disabling new queries gracefully; security tests verify 0 cross-user thread reads and 0 Zone C text leakage into Zone A or shared caches.
 - **SC-005 (Observable Baselines & Cost Discipline)**: Time-to-first-token (TTFT), full-response latency, token usage, stripped-citation rate, and per-query estimated USD cost are recorded via Cloudflare AI Gateway + `CoReaderUsageLedger` on real English long-form articles before locking production SLAs.
+- **SC-006 (Structured Summary Cleanliness & Compatibility)**: In Worker regression tests and real-device acceptance, 100% of rendered Summary bullets contain zero `[[...]]`, `<<<...>>>`, or locator/control markers; cached summaries never cross the v1/v2 boundary; existing iOS clients continue to consume compatible `delta`/`done`/`error` SSE events until the UI Message Stream migration is complete.
 
 ## Assumptions
 

@@ -79,3 +79,18 @@ description: "Actionable, user-story-sliced implementation tasks for 005-ai-co-r
 - [ ] T020 Execute real iPhone & iPad simulator/device verification on real English long-form articles (`en` & `zh-Hans` queries): verify selected-text Q&A, term explanations, background context, 100% valid citation jumps, in-article vs. external visual/VoiceOver separation, Airplane Mode offline degradation, and Light/Dark/Sepia/Pure-Black + Dynamic Type compliance with screenshots/recordings
 - [ ] T021 Record real Cloudflare AI Gateway baselines (TTFT p50/p95, completion latency, token usage, stripped-citation rate, estimated USD cost per query) before locking production SLAs
 - [ ] T022 Run `/speckit-analyze` and `/speckit-converge` to confirm zero spec-to-implementation drift before opening feature PR
+
+---
+
+## Phase 6: Issue `#107` Vercel AI SDK / Cloudflare AI Gateway Migration (Binding Amendment)
+
+**Purpose**: Replace brittle handwritten upstream parsing and regex extraction with Vercel AI SDK structured output while preserving Cloudflare AI Gateway, Gate D cost governance, and current iOS compatibility.
+
+- [x] T023 [P] Create `docs/adr/ADR-0107-vercel-ai-sdk-cloudflare-ai-gateway-migration.md` documenting the `/compat` choice, AI SDK structured-output boundary, cache-version migration, Gateway-native retry boundary, and the documented lack of exact Vertex `global -> us` region control in dynamic routes
+- [x] T024 [P] Implement shared Edge provider factory with `@ai-sdk/openai-compatible`, Cloudflare AI Gateway authentication, `cf-aig-*` retry/cache metadata, and Gate D fail-closed admission in `infra/workers/ai/provider.ts`
+- [x] T025 Implement Zod summary schema and AI SDK `generateText` / `streamText` + `Output.object` Summary generation in `infra/workers/ai/schemas.ts` and `infra/workers/ai/summary.ts`
+- [x] T026 Migrate Summary R2 cache keys to `cache/summaries/v2/`, prompt version to `2026-12-10.ai-sdk-v1`, and iOS disk cache to `folio_summaries_v3.json`
+- [x] T027 Update Worker regression tests to assert `/compat/chat/completions`, OpenAI `response_format: json_schema`, Gateway-native retry headers, zero app-level Summary `global/us` hedge, clean streamed bullets, cache behavior, and kill-switch fail-closed behavior
+- [ ] T028 Verify live Cloudflare AI Gateway + Vertex structured-output behavior with production-safe credentials before enabling any cross-provider dynamic-route fallback (no production mutation from this task)
+- [ ] T029 Migrate Folio Q&A to AI SDK UI Message Stream protocol in a follow-up phase, including standard `text-delta`, `source-url`, `data-citations`, and `data-follow-ups` parts plus explicit iOS protocol negotiation
+- [ ] T030 Migrate translation arrays and entity resolution to `Output.array` / structured objects in follow-up phases, then delete legacy regex/state-machine extraction paths only after replacement paths are fully verified

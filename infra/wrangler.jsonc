@@ -15,7 +15,7 @@
     "CF_VERTEX_PROJECT_ID": "crucial-robot-487704-q4",
     "CF_VERTEX_REGION": "global",
     "CF_VERTEX_HEDGE_REGION": "us",
-    "AI_GATEWAY_MODEL": "google-vertex-ai/gemini-3.8-flash",
+    "AI_GATEWAY_MODEL": "google-vertex-ai/google/gemini-3.8-flash",
     "DISCOVER_JEV_PERSONALIZED_RERANK": "true",
     "JEV_MONTHLY_BUDGET_USD": "5.0",
     "PLOY_SITE_ORIGIN": "https://my-site-267c9698.ploy.build",
