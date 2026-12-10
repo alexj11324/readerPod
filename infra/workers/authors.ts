@@ -40,6 +40,7 @@ import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+  canonicalizeIdentityUrl,
   DEFAULT_AUTHOR_PAGE_SIZE,
   MAX_AUTHOR_PAGE_SIZE,
   MAX_PERSISTED_AUTHOR_ARTICLES,
@@ -4655,6 +4656,26 @@ function didFirecrawlDeepSearchSucceed(fc: {
   return fc.endpointsUsed.includes("search") && !fc.errors.some((error) => error.startsWith("search:"));
 }
 
+export function resolveXBioWebsiteIdentity(rawUrl: string | null | undefined): {
+  websiteUrl: string | null;
+  domain: string | null;
+  isPersonalHomepage: boolean;
+} {
+  const websiteUrl = canonicalizeIdentityUrl(rawUrl);
+  if (!websiteUrl) return { websiteUrl: null, domain: null, isPersonalHomepage: false };
+  const domain = normalizeDomain(null, websiteUrl);
+  if (!domain || isXHost(domain) || isMultiTenantUgcHost(domain)) {
+    return { websiteUrl, domain: null, isPersonalHomepage: false };
+  }
+  let isRoot = false;
+  try {
+    isRoot = new URL(websiteUrl).pathname.replace(/\/+$/, "") === "";
+  } catch {
+    isRoot = false;
+  }
+  return { websiteUrl, domain, isPersonalHomepage: isRoot };
+}
+
 async function enrichXAuthor(
   params: {
     rawAuthor: string;
@@ -4704,12 +4725,8 @@ async function enrichXAuthor(
   }
 
   const fxUser: FxTwitterUser | null = handle ? await fetchFxTwitterUser(handle) : null;
-  let personalDomain: string | null = fxUser?.websiteUrl
-    ? normalizeDomain(null, fxUser.websiteUrl)
-    : null;
-  if (personalDomain && (isXHost(personalDomain) || isMultiTenantUgcHost(personalDomain))) {
-    personalDomain = null;
-  }
+  const xWebsite = resolveXBioWebsiteIdentity(fxUser?.websiteUrl);
+  let personalDomain = xWebsite.isPersonalHomepage ? xWebsite.domain : null;
 
   const displayName = fxUser?.name || cleanedAuthor || (handle ? `@${handle}` : "x.com");
   let avatarUrl: string | null = fxUser?.avatarUrl || null;
@@ -4721,7 +4738,7 @@ async function enrichXAuthor(
 
   const sameAs = new Set<string>();
   if (handle) sameAs.add(`https://x.com/${handle}`);
-  if (personalDomain) sameAs.add(`https://${personalDomain}`);
+  if (xWebsite.websiteUrl) sameAs.add(xWebsite.websiteUrl);
 
   const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
     authorName: displayName,

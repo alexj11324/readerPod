@@ -11,10 +11,23 @@ import {
   layer1DiscoveryRecoveredWorks,
   layer1RecoveredWorksForProfile,
   parsePublicXArticlesHtml,
+  resolveXBioWebsiteIdentity,
 } from "../authors.ts";
 import { discoverAuthorViaLayer1, fetchAndParseFeed } from "../author-rsshub.ts";
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
+  it("does not reduce non-root X bio links to shared publication homepages", () => {
+    const staffPage = resolveXBioWebsiteIdentity("https://publisher.example/staff/jane-smith?utm_source=x");
+    assert.equal(staffPage.websiteUrl, "https://publisher.example/staff/jane-smith");
+    assert.equal(staffPage.domain, "publisher.example");
+    assert.equal(staffPage.isPersonalHomepage, false);
+
+    const homepage = resolveXBioWebsiteIdentity("https://writer.example/?utm_source=x");
+    assert.equal(homepage.websiteUrl, "https://writer.example");
+    assert.equal(homepage.domain, "writer.example");
+    assert.equal(homepage.isPersonalHomepage, true);
+  });
+
   it("isArticleStrictlyForXAuthor rejects foreign X authors (Thariq, OpenAI Developers) for dominik kundel", () => {
     assert.equal(isXHost("x.com"), true);
     assert.equal(isXHost("twitter.com"), true);
