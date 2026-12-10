@@ -76,8 +76,14 @@ def _payload(canonical_url: str, *, cover: str | None = "https://images.example.
     }
 
 
-def _edge_run_payload(generated_at: str, *, item_count: int = 1, jev_input_tokens: int = 1200) -> dict:
-    return {
+def _edge_run_payload(
+    generated_at: str,
+    *,
+    item_count: int = 1,
+    jev_input_tokens: int = 1200,
+    completion_time_source: str | None = "run_completed_at",
+) -> dict:
+    payload = {
         "generated_at": generated_at,
         "source_count": 7,
         "synced_sources": 6,
@@ -108,6 +114,9 @@ def _edge_run_payload(generated_at: str, *, item_count: int = 1, jev_input_token
             "paid_x_api_calls": 0,
         },
     }
+    if completion_time_source is not None:
+        payload["completion_time_source"] = completion_time_source
+    return payload
 
 
 def test_catalog_sync_replicates_edge_daily_run_ledger_with_stale_replay_protection(catalog_sync_client):
@@ -162,6 +171,43 @@ def test_catalog_sync_replicates_edge_daily_run_ledger_with_stale_replay_protect
     assert ledger.items_created == 13
     assert ledger.jev_input_tokens == 1600
     assert ledger.completed_at == datetime(2026, 12, 10, 6, 0, tzinfo=UTC)
+
+
+def test_catalog_sync_trusted_legacy_completion_time_corrects_mutable_patch_time(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/legacy-run-time-correction"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    legacy_patch = _payload(url)
+    legacy_patch["run"] = _edge_run_payload(
+        "2026-12-10T06:30:00Z",
+        item_count=11,
+        jev_input_tokens=1200,
+        completion_time_source=None,
+    )
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=legacy_patch)
+    assert first.status_code == 200, first.content
+    ledger = DiscoverDailyRunLedger.objects.get(run_date="2026-12-10")
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 30, tzinfo=UTC)
+
+    correction = _payload(url)
+    correction["run"] = _edge_run_payload(
+        "2026-12-10T05:00:00Z",
+        item_count=11,
+        jev_input_tokens=1200,
+        completion_time_source="daily_run_marker",
+    )
+    corrected = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=correction)
+    assert corrected.status_code == 200, corrected.content
+    ledger.refresh_from_db()
+    assert ledger.completed_at == datetime(2026, 12, 10, 5, 0, tzinfo=UTC)
+    assert ledger.per_source_metrics["edge_snapshot"]["completion_time_source"] == "daily_run_marker"
+
+    mutable_replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=legacy_patch)
+    assert mutable_replay.status_code == 200, mutable_replay.content
+    ledger.refresh_from_db()
+    assert ledger.completed_at == datetime(2026, 12, 10, 5, 0, tzinfo=UTC), (
+        "mutable legacy serving timestamps must not overwrite a trusted collection completion timestamp"
+    )
 
 
 def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sync_client, monkeypatch):
