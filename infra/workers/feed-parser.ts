@@ -254,6 +254,48 @@ function isAudioUrlOrMime(url: string, mime?: string | null): boolean {
   return /\.(?:mp3|m4a|aac|ogg|opus|wav)(?:[?#]|$)/i.test(url);
 }
 
+function appendMediaNamespacePlaybackEnclosures(
+  media: Record<string, unknown> | undefined,
+  baseUrl: string,
+  enclosures: CanonicalFeedEnclosure[]
+): void {
+  if (!media) return;
+  const addItems = (items: unknown): void => {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const rawUrl = typeof rec.url === "string" ? rec.url : null;
+      if (!rawUrl) continue;
+      const medium = typeof rec.medium === "string" ? rec.medium.toLowerCase() : "";
+      const type = typeof rec.type === "string" ? rec.type.toLowerCase() : "";
+      const isPlayback =
+        medium === "audio" ||
+        medium === "video" ||
+        type.startsWith("audio/") ||
+        type.startsWith("video/") ||
+        /\.(?:mp3|m4a|ogg|wav|aac|mp4|m4v|mov|webm)(?:[?#]|$)/i.test(rawUrl);
+      if (!isPlayback) continue;
+      const resolved = resolveFeedUrl(rawUrl, baseUrl);
+      if (!resolved) continue;
+      if (enclosures.some((existing) => existing.url === resolved)) continue;
+      enclosures.push({
+        url: resolved,
+        type: typeof rec.type === "string" ? rec.type : medium || null,
+        length: typeof rec.fileSize === "number" ? rec.fileSize : null,
+      });
+    }
+  };
+
+  addItems(media.contents);
+  if (Array.isArray(media.groups)) {
+    for (const group of media.groups) {
+      if (!group || typeof group !== "object") continue;
+      addItems((group as Record<string, unknown>).contents);
+    }
+  }
+}
+
 function resolveMediaNamespaceCover(media: Record<string, unknown> | undefined, baseUrl: string): string | null {
   if (!media) return null;
 
@@ -582,6 +624,7 @@ export function parseCanonicalFeed(
       const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
 
       const media = entry.media as Record<string, unknown> | undefined;
+      appendMediaNamespacePlaybackEnclosures(media, entryBase, enclosures);
       const coverImageUrl =
         resolveMediaNamespaceCover(media, entryBase) ||
         enclosures.find((e) => isImageUrlOrMime(e.url, e.type))?.url ||
@@ -745,6 +788,7 @@ export function parseCanonicalFeed(
     }
 
     const media = item.media as Record<string, unknown> | undefined;
+    appendMediaNamespacePlaybackEnclosures(media, baseUrl, enclosures);
     const coverImageUrl =
       resolveMediaNamespaceCover(media, baseUrl) ||
       enclosures.find((e) => isImageUrlOrMime(e.url, e.type))?.url ||

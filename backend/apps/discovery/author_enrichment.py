@@ -1029,7 +1029,7 @@ def _extract_entry_cover_image(entry: Any) -> str:
     return str(entry.get("image") or "").strip()
 
 
-def _extract_entry_audio_url(entry: Any) -> str:
+def _extract_entry_audio_url(entry: Any, *, feed_url: str) -> str:
     """Extract a recording enclosure/media attachment from an RSS or Atom entry."""
     for enc in entry.get("enclosures") or []:
         if not isinstance(enc, dict):
@@ -1037,7 +1037,7 @@ def _extract_entry_audio_url(entry: Any) -> str:
         href = str(enc.get("href") or enc.get("url") or "").strip()
         mime = str(enc.get("type") or "").strip().lower()
         if href and (mime.startswith("audio/") or re.search(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", href, re.IGNORECASE)):
-            return href
+            return urljoin(feed_url, href)
     media_content = entry.get("media_content") or []
     if isinstance(media_content, list):
         for media in media_content:
@@ -1047,7 +1047,7 @@ def _extract_entry_audio_url(entry: Any) -> str:
             mime = str(media.get("type") or "").strip().lower()
             medium = str(media.get("medium") or "").strip().lower()
             if url and (mime.startswith("audio/") or medium == "audio"):
-                return url
+                return urljoin(feed_url, url)
     return ""
 
 
@@ -1223,7 +1223,7 @@ def parse_feed_payload(
         published_at = _parse_feed_datetime(entry)
         summary = _clean_summary_text(str(entry.get("summary") or entry.get("description") or ""))
         absolute_link = urljoin(feed_url, link)
-        entry_audio_url = _extract_entry_audio_url(entry)
+        entry_audio_url = _extract_entry_audio_url(entry, feed_url=feed_url)
         entry_kind = classify_firecrawl_content_kind(
             absolute_link,
             title=title,

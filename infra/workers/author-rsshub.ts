@@ -60,6 +60,8 @@ export interface Layer1Article {
   author_name?: string | null;
   content_kind?: "podcast" | "video";
   audio_url?: string | null;
+  /** Explicit per-entry bylines before feed-level fallback; used only for author isolation. */
+  byline_authors?: string[];
 }
 
 export interface ParsedFeedDocument {
@@ -72,6 +74,10 @@ export interface ParsedFeedDocument {
   articles: Layer1Article[];
   distinctAuthors: string[];
   nextPageUrl?: string | null;
+  /** Raw entries scanned before editorial-noise filtering; lets pagination distinguish empty feeds from filtered pages. */
+  scannedEntryCount?: number;
+  /** Explicit entry bylines scanned before editorial-noise filtering; used only for feed ownership validation. */
+  authorEvidenceNames?: string[];
 }
 
 export interface Layer1AuthorDiscoveryInput {
@@ -531,13 +537,31 @@ export function isFeedAuthoredByTarget(
   const target = (authorName || "").trim();
   if (!target) return true;
 
-  const attributed = parsed.articles.filter((a) => Boolean(a.author_name && a.author_name.trim()));
-  if (attributed.length >= 2) {
-    const matchCount = attributed.filter((a) => authorNamesMatchForFeed(target, a.author_name!)).length;
+  const evidenceNames = (
+    parsed.authorEvidenceNames && parsed.authorEvidenceNames.length > 0
+      ? parsed.authorEvidenceNames
+      : parsed.articles.map((a) => a.author_name || "")
+  ).filter((name) => Boolean(name && name.trim()));
+  if (evidenceNames.length >= 2) {
+    const matchCount = evidenceNames.filter((name) => authorNamesMatchForFeed(target, name)).length;
     if (matchCount === 0) return false;
-    if (parsed.distinctAuthors.length >= 3 && matchCount * 2 < attributed.length) return false;
+    if (parsed.distinctAuthors.length >= 3 && matchCount * 2 < evidenceNames.length) return false;
   }
   return true;
+}
+
+function filterLayer1ArticlesForTargetByline(
+  articles: ReadonlyArray<Layer1Article>,
+  input: { authorName?: string | null; isPersonalSite: boolean }
+): Layer1Article[] {
+  const target = (input.authorName || "").trim();
+  if (input.isPersonalSite || !target) return [...articles];
+  return articles.filter((article) => {
+    const explicitBylines = (article.byline_authors || []).filter((name) => Boolean(name && name.trim()));
+    // Missing bylines are not negative evidence. Explicit conflicting bylines are.
+    if (explicitBylines.length === 0) return true;
+    return explicitBylines.some((name) => authorNamesMatchForFeed(target, name));
+  });
 }
 
 /**
@@ -565,8 +589,10 @@ export function parseFeedDocument(
   };
 
   const articles: Layer1Article[] = [];
+  const authorEvidenceNames: string[] = [];
   for (const entry of canonical.entries) {
-    if (articles.length >= limit) break;
+    authorEvidenceNames.push(...entry.authors);
+    if (articles.length >= limit) continue;
     const audioUrl =
       entry.podcast?.audio_url ||
       entry.enclosures.find((enclosure) => {
@@ -588,6 +614,7 @@ export function parseFeedDocument(
       author_name: entry.primary_author || canonical.author_name,
       content_kind: audioUrl ? "podcast" : hasVideoAttachment ? "video" : undefined,
       audio_url: audioUrl,
+      byline_authors: entry.authors.length > 0 ? [...entry.authors] : undefined,
     };
     // Filter noise before occupying the limited feed slots; otherwise catalog/event rows can
     // starve valid older works that appear later in the same feed.
@@ -605,6 +632,8 @@ export function parseFeedDocument(
     articles,
     distinctAuthors: canonical.distinct_authors,
     nextPageUrl: canonical.next_page_url,
+    scannedEntryCount: canonical.entries.length,
+    authorEvidenceNames,
   };
 }
 
@@ -1173,7 +1202,7 @@ async function paginateParsedFeed(
 
   if (
     maxPages <= 1 ||
-    firstPage.articles.length === 0 ||
+    (firstPage.scannedEntryCount ?? firstPage.articles.length) === 0 ||
     firstPage.articles.length >= maxArticles
   ) {
     return firstPage;
@@ -1207,8 +1236,9 @@ async function paginateParsedFeed(
       timeoutMs: paginationTimeoutMs,
       maxArticles: Math.max(remaining, firstPage.articles.length),
     });
-    if (!parsedPage || parsedPage.articles.length === 0) {
-      // Stop immediately on 404 / error / empty page
+    if (!parsedPage || (parsedPage.scannedEntryCount ?? parsedPage.articles.length) === 0) {
+      // Stop immediately on 404 / error / truly empty page. A page whose entries were all
+      // editorial noise may still link forward to older valid works.
       break;
     }
 
@@ -1226,8 +1256,10 @@ async function paginateParsedFeed(
     }
 
     currentNextUrl = parsedPage.nextPageUrl || null;
-    if (addedCount === 0) {
-      // Server ignored `?paged=N` and returned duplicate items -> stop immediately
+    if (addedCount === 0 && parsedPage.articles.length > 0) {
+      // Server ignored `?paged=N` and returned duplicate visible items -> stop immediately.
+      // If every scanned entry was filtered as noise, keep following the bounded pagination
+      // chain instead of mistaking editorial filtering for end-of-feed.
       break;
     }
   }
@@ -1373,7 +1405,7 @@ export async function discoverAuthorViaLayer1(
             avatarUrl: parsed.avatarUrl,
             bio: parsed.bio,
             authorName: parsed.authorName,
-            articles: parsed.articles.slice(0, maxArticles),
+            articles: filterLayer1ArticlesForTargetByline(parsed.articles, input).slice(0, maxArticles),
             distinctAuthors: parsed.distinctAuthors,
           };
         }
@@ -1425,6 +1457,7 @@ export async function discoverAuthorViaLayer1(
   for (const feedCandidate of candidateFeeds) {
     const parsed = await fetchAndParseFeed(feedCandidate, { maxArticles });
     if (parsed) {
+      if (!input.isPersonalSite && !isFeedAuthoredByTarget(parsed, input.authorName)) continue;
       const resolvedProfileUrl = profileUrl || deriveProfileUrlFromAuthorFeedUrl(parsed.feedUrl);
       if (resolvedProfileUrl) input.onProfileUrlDiscovered?.(resolvedProfileUrl);
       const paginated = await paginateParsedFeed(parsed, { maxArticles });
@@ -1436,7 +1469,7 @@ export async function discoverAuthorViaLayer1(
         avatarUrl: paginated.avatarUrl,
         bio: paginated.bio,
         authorName: paginated.authorName,
-        articles: paginated.articles.slice(0, maxArticles),
+        articles: filterLayer1ArticlesForTargetByline(paginated.articles, input).slice(0, maxArticles),
         distinctAuthors: paginated.distinctAuthors,
       };
     }
@@ -1470,7 +1503,7 @@ export async function discoverAuthorViaLayer1(
           avatarUrl: paginated.avatarUrl,
           bio: paginated.bio,
           authorName: paginated.authorName,
-          articles: paginated.articles.slice(0, maxArticles),
+          articles: filterLayer1ArticlesForTargetByline(paginated.articles, input).slice(0, maxArticles),
           distinctAuthors: paginated.distinctAuthors,
         };
       }
@@ -1504,7 +1537,7 @@ export async function discoverAuthorViaLayer1(
           avatarUrl: paginated.avatarUrl,
           bio: paginated.bio,
           authorName: paginated.authorName,
-          articles: paginated.articles.slice(0, maxArticles),
+          articles: filterLayer1ArticlesForTargetByline(paginated.articles, input).slice(0, maxArticles),
           distinctAuthors: paginated.distinctAuthors,
         };
       }
@@ -1542,7 +1575,7 @@ export async function discoverAuthorViaLayer1(
           avatarUrl: paginated.avatarUrl,
           bio: paginated.bio,
           authorName: paginated.authorName,
-          articles: paginated.articles.slice(0, maxArticles),
+          articles: filterLayer1ArticlesForTargetByline(paginated.articles, input).slice(0, maxArticles),
           distinctAuthors: paginated.distinctAuthors,
         };
       }

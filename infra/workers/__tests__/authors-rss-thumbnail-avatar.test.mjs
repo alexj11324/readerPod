@@ -397,6 +397,124 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     }
   });
 
+  it("continues pagination when a feed page contains only filtered non-media notices", async () => {
+    const originalFetch = globalThis.fetch;
+    const requested = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        requested.push(url);
+        if (url === "https://blog.example/authors/ada-lovelace/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Ada Lovelace",
+              items: [
+                { title: "Book Talk: Event One", url: "https://blog.example/events/book-talk-1", author: "Ada Lovelace" },
+                { title: "Book Talk: Event Two", url: "https://blog.example/events/book-talk-2", author: "Ada Lovelace" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://blog.example/authors/ada-lovelace/feed/?paged=2") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Ada Lovelace",
+              items: [
+                { title: "A Real Essay About Computing", url: "https://blog.example/2026/01/08/real-essay-computing", author: "Ada Lovelace" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await fetchAndParseFeedWithPagination("https://blog.example/authors/ada-lovelace/feed/");
+      assert.equal(res?.articles.length, 1, "notice-only first page must not terminate pagination");
+      assert.equal(res?.articles[0].title, "A Real Essay About Computing");
+      assert.ok(requested.includes("https://blog.example/authors/ada-lovelace/feed/?paged=2"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses unfiltered byline evidence for wrong-author feeds and drops explicit conflicting rows", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://misconfigured.example/authors/alice-chen/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Site Wide Feed",
+              items: [
+                { title: "Book Talk: Noise One", url: "https://misconfigured.example/events/noise-1", author: "Bob Smith" },
+                { title: "Book Talk: Noise Two", url: "https://misconfigured.example/events/noise-2", author: "Bob Smith" },
+                { title: "Bob's Real Essay", url: "https://misconfigured.example/2026/01/08/bob-real-essay", author: "Bob Smith" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://mixed.example/authors/alice-chen/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Mixed Author Feed",
+              items: [
+                { title: "Book Talk: Noise One", url: "https://mixed.example/events/noise-1", author: "Bob Smith" },
+                { title: "Alice's Real Essay", url: "https://mixed.example/2026/01/08/alice-real-essay", author: "Alice Chen" },
+                { title: "Bob's Real Essay", url: "https://mixed.example/2026/01/09/bob-real-essay", author: "Bob Smith" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const wrongOnly = await discoverAuthorViaLayer1({
+        domain: "misconfigured.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(wrongOnly.layer, "none", "noise filtering must not erase wrong-author feed evidence");
+      assert.equal(wrongOnly.articles.length, 0);
+
+      const mixed = await discoverAuthorViaLayer1({
+        domain: "mixed.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(mixed.layer, "native_rss");
+      assert.deepEqual(
+        mixed.articles.map((a) => a.title),
+        ["Alice's Real Essay"],
+        "explicit conflicting bylines must not be appended to the target author bibliography"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("preserves Media RSS audio playback links without an enclosure", () => {
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+        <channel><title>Writer Feed</title>
+          <item>
+            <title>Book Talk: Capitalism. A Global History</title>
+            <link>https://writer.example/events/book-talk-capitalism</link>
+            <pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate>
+            <media:content url="https://cdn.writer.example/audio/book-talk-capitalism.mp3" medium="audio" type="audio/mpeg" />
+          </item>
+        </channel>
+      </rss>`;
+    const parsed = parseFeedDocument(rss, "https://writer.example/feed.xml", "application/rss+xml");
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(parsed?.articles[0].content_kind, "podcast");
+    assert.equal(parsed?.articles[0].audio_url, "https://cdn.writer.example/audio/book-talk-capitalism.mp3");
+  });
+
   it("rejects misconfigured CMS feeds that serve unrelated site-wide authors on an author slug URL", async () => {
     const originalFetch = globalThis.fetch;
     try {

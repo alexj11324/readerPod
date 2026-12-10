@@ -935,6 +935,20 @@ def test_feed_event_recordings_with_audio_attachments_remain_media_works():
     assert len(rss_video_parsed["articles"]) == 1
     assert rss_video_parsed["articles"][0]["content_kind"] == "video"
 
+    atom_xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Sven Beckert</title>
+<entry><title>Book Talk: Capitalism. A Global History</title><link rel="alternate" href="https://writer.example/events/book-talk"/><link rel="enclosure" href="/audio/book-talk.mp3" type="audio/mpeg"/><published>2026-01-05T00:00:00Z</published></entry>
+</feed>"""
+    atom_parsed = parse_feed_payload(
+        atom_xml,
+        feed_url="https://writer.example/feed.atom",
+        requested_author="Sven Beckert",
+        is_author_scoped_feed=True,
+    )
+    assert len(atom_parsed["articles"]) == 1
+    assert atom_parsed["articles"][0]["content_kind"] == "podcast"
+    assert atom_parsed["articles"][0]["audio_url"] == "https://writer.example/audio/book-talk.mp3"
+
     json_feed = json.dumps(
         {
             "version": "https://jsonfeed.org/version/1.1",
