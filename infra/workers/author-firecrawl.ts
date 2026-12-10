@@ -3123,6 +3123,29 @@ function scoreDiscoveredProfileUrl(
   return score;
 }
 
+function normalizeAuthorEvidenceText(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9一-鿿]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function hasCompleteAuthorNameEvidence(authorName: string, url: string, title?: string | null): boolean {
+  const fullName = normalizeAuthorEvidenceText(authorName);
+  if (!fullName) return false;
+  const urlText = normalizeAuthorEvidenceText(url);
+  const titleText = normalizeAuthorEvidenceText(title || "");
+  const needle = ` ${fullName} `;
+  return ` ${urlText} `.includes(needle) || ` ${titleText} `.includes(needle);
+}
+
+function isBibliographyIndexPathname(pathname: string): boolean {
+  return /(?:^|\/)(?:publications|bibliography|writing|articles)\/?$/i.test(pathname);
+}
+
 function isProfilePageCandidate(url: string, authorName: string, title?: string | null): boolean {
   const host = extractDomainFromUrl(url);
   if (!host || isChromeOrHelpdeskHost(host)) return false;
@@ -3158,11 +3181,11 @@ function isProfilePageCandidate(url: string, authorName: string, title?: string 
   // match in the page title or URL so generic publication directories do not qualify.
   try {
     const pathname = new URL(url).pathname.toLowerCase();
-    if (
-      matchesAuthorToken &&
-      /(?:^|\/)(?:publications|bibliography|writing|articles)\/?$/i.test(pathname)
-    ) {
-      return true;
+    if (isBibliographyIndexPathname(pathname)) {
+      // A bibliography/publications index is authoritative only when the complete author
+      // name is visible in the title or URL. A shared surname (or a generic index title)
+      // is not enough to trust every unbylined link on that page as this writer's work.
+      return hasCompleteAuthorNameEvidence(authorName, url, title);
     }
   } catch {
     return false;
@@ -3838,7 +3861,14 @@ export async function enrichAuthorViaFirecrawl(
           break;
         }
         const candidateHost = extractDomainFromUrl(candidateProfileUrl);
-        if (!candidateHost || scrapedProfileDomains.has(candidateHost)) continue;
+        if (!candidateHost) continue;
+        let candidateIsBibliographyIndex = false;
+        try {
+          candidateIsBibliographyIndex = isBibliographyIndexPathname(new URL(candidateProfileUrl).pathname);
+        } catch {
+          candidateIsBibliographyIndex = false;
+        }
+        if (scrapedProfileDomains.has(candidateHost) && !candidateIsBibliographyIndex) continue;
         if (!profileUrl) profileUrl = candidateProfileUrl;
         sameAs.add(candidateProfileUrl);
         if (isUrlInCanonicalSet(candidateProfileUrl, fetchedLedger)) continue;

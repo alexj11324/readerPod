@@ -1561,6 +1561,80 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
   });
 
 
+  it("archive-only pagination preserves a legacy discovery version instead of upgrading exhaustion to current-strategy terminal state", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "legacy-writer.example",
+      authorName: "Legacy Sparse Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "legacy-writer.example",
+        display_name: "Legacy Sparse Writer",
+        normalized_name: "legacy sparse writer",
+        is_personal_site: false,
+        avatar_source_url: "https://legacy-writer.example/portrait.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        feed_url: null,
+        profile_url: "https://legacy-writer.example/authors/legacy-sparse-writer",
+        bio: "Writer.",
+        same_as: [],
+        articles: Array.from({ length: 6 }, (_, i) => ({
+          title: `Legacy sparse work ${i + 1}`,
+          url: `https://legacy-writer.example/work-${i + 1}`,
+          source_domain: "legacy-writer.example",
+          content_kind: "article",
+        })),
+        article_count: 6,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: ["https://legacy-writer.example/authors/legacy-sparse-writer"],
+        next_archive_urls: ["https://legacy-writer.example/authors/legacy-sparse-writer/page/2"],
+        bibliography_exhausted: false,
+      }
+    );
+
+    const resp = await handleAuthorArticlesPage(
+      new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=0&limit=20`),
+      authorId,
+      createWaitUntilCtx(),
+      { CONTENT_BUCKET: bucket },
+      {
+        pageFetcher: async (pageUrl) => ({
+          pageUrl,
+          finalUrl: pageUrl,
+          discoveredNextUrls: [],
+          articles: [
+            {
+              title: "Legacy sparse work 7",
+              url: "https://legacy-writer.example/work-7",
+              source_domain: "legacy-writer.example",
+              content_kind: "article",
+            },
+          ],
+        }),
+      }
+    );
+    assert.equal(resp.status, 200);
+    const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+    assert.equal(persisted.record?.article_count, 7);
+    assert.notEqual(
+      persisted.record?.bibliography_discovery_version,
+      AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+      "archive-only pagination must not upgrade a legacy sparse record to the current discovery strategy"
+    );
+  });
+
   it("bottom-scroll continuation searches beyond the initial 20-work page and exhausts only after a duplicate-free deep search", async () => {
     const bucket = createMemoryR2();
     const authorId = await computeDeterministicAuthorId({
