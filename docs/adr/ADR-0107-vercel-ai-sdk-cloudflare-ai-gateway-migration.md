@@ -7,7 +7,7 @@
 
 ## Context
 
-ReaderPod's Folio AI paths historically mixed handwritten Vertex AI request construction, handwritten SSE parsing, regex/state-machine cleanup for inline `[[locator_id]]` and `<<<FOLLOW_UPS>>>` markers, and application-level `global -> us -> global` hedging. This made the Summary protocol brittle and allowed marker pollution to reach the iOS client.
+ReaderPod's Folio AI, translation, and entity-resolution paths historically mixed handwritten Vertex AI request construction, handwritten SSE/JSON parsing, regex/state-machine cleanup for inline `[[locator_id]]` and `<<<FOLLOW_UPS>>>` markers, private `%%` translation separators, and application-level `global -> us -> global` hedging. This made the protocols brittle and allowed marker pollution or malformed partial output to reach clients.
 
 Issue `#107` requires migration to Vercel AI SDK official practices while preserving ReaderPod's Cloudflare-first architecture, Gate D cost governance, cache/version isolation, and existing native iOS SSE compatibility. The user additionally directed that Google Web Search is replaceable and that Cloudflare AI Gateway native retry/routing/fallback should be preferred where its documented capabilities permit.
 
@@ -27,7 +27,7 @@ The provider factory (`infra/workers/ai/provider.ts`) MUST:
 - set `cf-aig-skip-cache` for user-triggered generation paths unless a deliberate cache policy is introduced;
 - delegate transient upstream retries to Cloudflare AI Gateway using `cf-aig-max-attempts`, `cf-aig-retry-delay`, and `cf-aig-backoff`;
 - use `maxRetries: 0` at migrated AI SDK call sites so SDK-level retries do not duplicate Gateway-native retry attempts;
-- preserve the legacy low-thinking/cost posture by explicitly sending provider-option `reasoningEffort: "low"` for Summary calls;
+- preserve the legacy low-thinking/cost posture by explicitly sending provider-option `reasoningEffort: "low"` for migrated generation calls;
 - preserve Gate D fail-closed admission (`admitEdgeVertexCall`) before any outbound AI call and reconcile every admitted request.
 
 `/compat` is retained intentionally for this migration even though Cloudflare documents newer single-model REST API paths: it is the documented gateway-scoped OpenAI-compatible shape used by ReaderPod's existing Django client, remains required for dynamic-route invocation, and allows least-privilege gateway authentication without broad Cloudflare API access.
@@ -59,8 +59,7 @@ Official Cloudflare documentation verifies that AI Gateway supports request retr
 
 Therefore:
 
-- migrated Summary calls use Gateway-native request retries through `/compat` and do not perform application-level region hedging;
-- legacy unmigrated paths may temporarily retain existing application-level hedging until their own migration phase;
+- migrated Summary, Q&A, translation, and entity-resolution calls use Gateway-native request retries through `/compat` and do not perform application-level region hedging;
 - cross-provider dynamic-route fallback is not enabled by default because Gate D SKU pricing, quality, grounding behavior, and structured-output compatibility must be verified per provider first;
 - if Cloudflare later documents region-aware Vertex routing or ReaderPod verifies an equivalent dynamic-route configuration through a controlled spike, this ADR should be revisited.
 
@@ -79,25 +78,36 @@ Old iOS clients that do not send the negotiation header continue to receive Read
 
 The native iOS decoder is pure Swift in `ReaderPodCore` (`VercelUIMessageStreamDecoder`) and consumes UI Message Stream v1 byte-incrementally through the existing `SSEEventParser`. No JavaScript or web dependency is added to the Apple client.
 
-### 6. External Search Is Not Treated as a Google-only Capability
+### 6. Translation Arrays and Entity Resolution Use Structured Output
 
-Google Web Search is not architecturally indispensable and is not preserved in migrated Q&A. Future Chat Ask grounding may use Exa, Firecrawl, or another verified provider behind explicit cost governance and quality evaluation. Until that provider decision is verified, migrated Q&A answers from article context plus carefully bounded general knowledge and emits no external `source-url` parts. No unverified Exa/Firecrawl dependency is introduced in Phase 1 or Phase 2.
+Phase 3 migrates block translation to `Output.array` with a `block_translations` schema whose elements contain exact `locator_id` and `translated_text` fields. AI SDK represents root arrays in object form (`{ elements: [...] }`) because most providers cannot reliably generate a root array directly. Streaming uses `elementStream`, which emits complete schema-validated elements as they finish; ReaderPod therefore preserves progressive block-level outbound SSE but no longer emits intra-paragraph token deltas. This is an intentional protocol simplification: quality validation, Markdown marker protection, CJK validation, cache behavior, and the external cached/model `block` events remain authoritative.
+
+The deleted `%%` separator, `<source_paragraphs>` wire format, handwritten Vertex stream parsing, and application-level translation hedge state machine must not be reintroduced. Cached blocks are emitted before model output and are never sent back to the model. Omitted, duplicate, malformed, or quality-failed structured elements are never cached; bounded single-block structured retries may recover independent paragraphs without accepting malformed batch output.
+
+Entity resolution uses `generateText` + `Output.object` with an `entity_resolution` Zod schema for `display_name`, `is_personal_site`, optional `feed_url`, and optional `avatar_url`. Invalid or unavailable model output falls back to deterministic HTML metadata extraction; Gate D admission errors remain fail-closed instead of being hidden as deterministic fallbacks.
+
+### 7. External Search Is Not Treated as a Google-only Capability
+
+Google Web Search is not architecturally indispensable and is not preserved in migrated Q&A. Future Chat Ask grounding may use Exa, Firecrawl, or another verified provider behind explicit cost governance and quality evaluation. Until that provider decision is verified, migrated Q&A answers from article context plus carefully bounded general knowledge and emits no external `source-url` parts. No unverified Exa/Firecrawl dependency is introduced in Phases 1–3.
 
 ## Consequences
 
 1. Phase 1 replaces the Summary generation path with AI SDK structured output while preserving the current outbound SSE shape for existing iOS clients.
 2. Summary no longer emits citations or follow-up questions as model-controlled inline markup. The structured summary output contains clean bullets only.
-3. Phase 2 Q&A no longer uses Google Web Search, fake serialized conversation history, handwritten Vertex SSE parsing, or regex extraction of inline citation/follow-up markers. Translation and entity resolution remain on legacy paths until later phases of Issue `#107`; deleting their regex/state machines before migration would break existing behavior.
-4. Any future dynamic-route fallback requires a Gate D SKU registry entry, price verification, structured-output compatibility verification, and quality evaluation for every fallback provider/model.
-5. Production deployment remains CI-only through `.github/workflows/deploy-cloudflare.yml`; no local production `wrangler deploy` is permitted.
-6. Permanent tests must assert:
-   - `/compat/chat/completions` is used for migrated Summary calls;
+3. Phase 2 Q&A no longer uses Google Web Search, fake serialized conversation history, handwritten Vertex SSE parsing, or regex extraction of inline citation/follow-up markers.
+4. Phase 3 translation and entity resolution no longer use handwritten Vertex response parsing, `%%` separators, JSON regex/state-machine extraction, or application-level translation region hedging. Translation streaming clients receive progressive complete blocks rather than intra-paragraph deltas.
+5. Any future dynamic-route fallback requires a Gate D SKU registry entry, price verification, structured-output compatibility verification, and quality evaluation for every fallback provider/model.
+6. Production deployment remains CI-only through `.github/workflows/deploy-cloudflare.yml`; no local production `wrangler deploy` is permitted.
+7. Permanent tests must assert:
+   - `/compat/chat/completions` is used for migrated Summary/Q&A/translation/entity-resolution calls;
    - OpenAI `response_format: json_schema` is emitted;
    - Gateway retry headers are present;
-   - migrated Summary does not perform app-level `global/us` hedging;
+   - migrated generation does not perform app-level `global/us` hedging;
    - outbound legacy SSE events remain compatible with current iOS clients;
    - negotiated Q&A responses emit UI Message Stream v1 headers, ordered text/data/finish parts, terminal `[DONE]`, native multi-turn `messages`, and no fake conversation-history wrapper;
    - the pure Swift decoder handles byte-split CJK text, structured data parts, `source-url`, errors, aborts, and `[DONE]`;
+   - translation uses `Output.array` / `elementStream`, emits only complete validated block elements, preserves cache ordering and quality/Markdown/CJK validation, and deletes the `%%` / `<source_paragraphs>` wire format;
+   - entity resolution uses schema-validated structured output with deterministic fallback only for model/schema unavailability, not Gate D denial;
    - kill-switch/budget failures close before outbound fetches.
 
 ## References
