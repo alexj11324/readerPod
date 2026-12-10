@@ -212,6 +212,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var authorAvatarURL: String? = nil
     public var originalURL: String? = nil
     public var savedVia: SavedVia = .manual
+    public var bodyCompleteness: BodyCompleteness = .unknown
+    public var contentVersion: Int = 1
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
@@ -321,6 +323,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             savedVia: savedVia.rawValue,
             importStatus: importStatus,
             wordCount: max(1, estimatedMinutes * 220),
+            contentVersion: max(1, contentVersion),
+            bodyCompleteness: bodyCompleteness.rawValue,
             publishedAt: publishedAt,
             savedAt: savedAt
         )
@@ -346,7 +350,9 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             lhs.transcriptSegments.count == rhs.transcriptSegments.count &&
             lhs.authorID == rhs.authorID &&
             lhs.authorAvatarURL == rhs.authorAvatarURL &&
-            lhs.savedVia == rhs.savedVia
+            lhs.savedVia == rhs.savedVia &&
+            lhs.bodyCompleteness == rhs.bodyCompleteness &&
+            lhs.contentVersion == rhs.contentVersion
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -392,6 +398,19 @@ public extension LibraryItemViewModel {
             }
             return nil
         }()
+        let resolvedAccessState = AccessState(rawValue: record.accessState) ?? .publicFull
+        let persistedCompleteness = BodyCompleteness(rawValue: record.bodyCompleteness)
+        let resolvedCompleteness: BodyCompleteness = {
+            if let persistedCompleteness, persistedCompleteness != .unknown {
+                return persistedCompleteness
+            }
+            return BodyCompletenessPolicy.inferLegacyCompleteness(
+                accessState: resolvedAccessState,
+                importStatus: record.importStatus,
+                blocks: blocks,
+                savedVia: record.savedVia
+            )
+        }()
 
         self.init(
             id: record.id,
@@ -408,7 +427,7 @@ public extension LibraryItemViewModel {
             isFavorite: record.isFavorite,
             tags: record.tags,
             note: record.note,
-            accessState: AccessState(rawValue: record.accessState) ?? .publicFull,
+            accessState: resolvedAccessState,
             fallbackReason: record.fallbackReason,
             importStatus: record.importStatus,
             estimatedMinutes: record.estimatedMinutes,
@@ -419,7 +438,9 @@ public extension LibraryItemViewModel {
             blocks: blocks,
             transcriptMetadata: resolvedTranscriptMetadata,
             transcriptSegments: transcriptSegments,
-            savedVia: SavedVia(rawValue: record.savedVia) ?? .manual
+            savedVia: SavedVia(rawValue: record.savedVia) ?? .manual,
+            bodyCompleteness: resolvedCompleteness,
+            contentVersion: max(1, record.contentVersion)
         )
     }
 }
