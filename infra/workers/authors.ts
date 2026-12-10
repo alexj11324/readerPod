@@ -2399,16 +2399,25 @@ async function discoverHtmlIndexArticlesWithPagination(
 
   const fetchedUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
-  let bestArticles: ResolvedAuthorArticle[] = [];
+  const collectedArticles: ResolvedAuthorArticle[] = [];
+  const collectedKeys = new Set<string>();
+  const appendUniqueExtracted = (items: ReadonlyArray<ResolvedAuthorArticle>) => {
+    for (const article of items) {
+      const canonical = canonicalizeArticleUrlForDedup(article.url) || article.url;
+      const key = canonical.toLowerCase().replace(/\/+$/, "");
+      if (!key || collectedKeys.has(key)) continue;
+      collectedKeys.add(key);
+      collectedArticles.push(article);
+    }
+  };
 
   for (let i = 0; i < pages.length; i += 1) {
     const page = pages[i];
     if (!page) continue;
     fetchedUrls.push(targetUrls[i], page.finalUrl);
     nextArchiveUrls.push(...extractPaginationLinksFromHtml(page.html, page.finalUrl, domain));
-    const extracted = extractArticlesFromHtml(page.html, page.finalUrl, domain, sourceName, options);
-    if (extracted.length > bestArticles.length) bestArticles = extracted;
-    if (bestArticles.length >= MIN_SUFFICIENT_ARTICLES) break;
+    appendUniqueExtracted(extractArticlesFromHtml(page.html, page.finalUrl, domain, sourceName, options));
+    if (collectedArticles.length >= MIN_SUFFICIENT_ARTICLES) break;
   }
 
   if (homepagePage) {
@@ -2416,19 +2425,14 @@ async function discoverHtmlIndexArticlesWithPagination(
     nextArchiveUrls.push(
       ...extractPaginationLinksFromHtml(homepagePage.html, homepagePage.finalUrl, domain)
     );
-    if (bestArticles.length < MIN_COMPLETED_ARTICLES) {
-      const homeArticles = extractArticlesFromHtml(
-        homepagePage.html,
-        homepagePage.finalUrl,
-        domain,
-        sourceName,
-        options
+    if (collectedArticles.length < MIN_COMPLETED_ARTICLES) {
+      appendUniqueExtracted(
+        extractArticlesFromHtml(homepagePage.html, homepagePage.finalUrl, domain, sourceName, options)
       );
-      if (homeArticles.length > bestArticles.length) bestArticles = homeArticles;
     }
   }
 
-  return { articles: bestArticles, fetchedUrls, nextArchiveUrls };
+  return { articles: collectedArticles, fetchedUrls, nextArchiveUrls };
 }
 
 async function fetchGoogleNewsRssArticles(authorName: string): Promise<ResolvedAuthorArticle[]> {
