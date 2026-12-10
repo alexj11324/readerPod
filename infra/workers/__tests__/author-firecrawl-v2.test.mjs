@@ -30,6 +30,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKERS_DIR = path.resolve(__dirname, "..");
 
 function buildSampleArchiveMarkdown(pageNum, count, domain = "example-daily.org", slug = "oliver-bullough") {
+  const displayName = slug.split("-").map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(" ");
   const startIdx = (pageNum - 1) * count + 1;
   const entries = [];
   for (let i = 0; i < count; i += 1) {
@@ -38,13 +39,13 @@ function buildSampleArchiveMarkdown(pageNum, count, domain = "example-daily.org"
     entries.push(
       `[![Cover ${n}](https://cdn.${domain}/covers/story-${n}.jpg)](https://${domain}/2026/11/${monthDay}/investigation-story-${n})\n` +
         `## [Investigation Story ${n}: Tracing Capital Flows Across Borders](https://${domain}/2026/11/${monthDay}/investigation-story-${n})\n` +
-        `Nov ${monthDay}, 2026 — Deep investigative report number ${n} into offshore legal structures.`
+        `Nov ${monthDay}, 2026 — By ${displayName}. Deep investigative report number ${n} into offshore legal structures.`
     );
   }
   const nextPage = pageNum + 1;
   const nextPage2 = pageNum + 2;
   return [
-    "# Oliver Bullough | Example Daily",
+    `# ${displayName} | Example Daily`,
     "",
     `![Oliver Bullough](https://cdn.${domain}/portraits/oliver-headshot.jpg)`,
     "",
@@ -53,11 +54,11 @@ function buildSampleArchiveMarkdown(pageNum, count, domain = "example-daily.org"
     `[Follow on X](https://x.com/oliverbullough) · [Personal Website](https://oliverbullough.example/) · [Author RSS](https://${domain}/profile/${slug}/rss)`,
     `[Share on X](https://twitter.com/intent/tweet?text=hi) · [Site RSS](https://${domain}/rss.xml)`,
     `[B | Contributors](https://${domain}/index/contributors)`,
-    `[Moneyland by Oliver Bullough review – the shadow world](https://${domain}/books/2018/sep/moneyland-by-oliver-bullough-review)`,
+    `[Moneyland by ${displayName} review – the shadow world](https://${domain}/books/2018/sep/moneyland-by-${slug}-review)`,
     "",
     ...entries,
     "",
-    `[Podcast Episode 42: Following the Money](https://podcasts.apple.com/us/podcast/following-money/id12345?i=1000${pageNum})`,
+    `[Podcast Episode 42: Following the Money with ${displayName}](https://podcasts.apple.com/us/podcast/following-money/id12345?i=1000${pageNum})`,
     "",
     `[Next page](https://${domain}/profile/${slug}?page=${nextPage})`,
     `[Page ${nextPage2}](https://${domain}/profile/${slug}?page=${nextPage2})`,
@@ -234,6 +235,7 @@ describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Determin
     assert.equal(parsed.articles[0].cover_image_url, "https://cdn.example-daily.org/covers/story-1.jpg");
     assert.equal(parsed.articles[0].published_at, "2026-11-01T00:00:00.000Z");
     assert.ok(parsed.articles[0].summary?.includes("Deep investigative report number 1"));
+    assert.ok(parsed.articles[0].summary?.includes("By Oliver Bullough"));
 
     const podItem = parsed.articles.find((a) => a.content_kind === "podcast");
     assert.ok(podItem, "Must classify Apple Podcasts episode as content_kind='podcast'");
@@ -735,8 +737,8 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       // Exactly 1 batched Jev call ONLY for the 3 uncertain cross-web items (0 Jev calls for the 21 profile items!)
       assert.equal(jevCalls.length, 1, "Must batch all uncertain cross-web items into 1 single Jev call");
       const jevCandidateKeys = Object.keys(jevCalls[0].inputs.state.candidates);
-      assert.equal(jevCandidateKeys.length, 3, "Only uncertain cross-web search items go to Jev (0 profile articles)");
-      assert.equal(res.jevVerifiedCount, 2, "Must accept 2 verified cross-web works and reject 1 namesake");
+      assert.equal(jevCandidateKeys.length, 1, "Only the namesake remains for Jev; exact-evidence cross-web items are accepted deterministically and reviews are pre-rejected");
+      assert.equal(res.jevVerifiedCount, 0, "The only Jev candidate is the rejected namesake; exact-evidence works do not consume Jev verification");
 
       // Cross-platform works carry their OWN source_domain + content_kind!
       const crossPub = res.articles.find((a) => a.url.includes("second-magazine.example"));
@@ -814,7 +816,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       );
 
       assert.deepEqual(scrapedProfileUrls, profileUrls);
-      assert.equal(res.articles.filter((a) => a.content_kind === "article").length, 6);
+      assert.equal(res.articles.filter((a) => a.content_kind === "article").length, 3);
       assert.ok(res.sameAs.includes("https://second-magazine.example/by/elena-vance"));
       assert.ok(res.sameAs.includes("https://third-journal.example/writers/elena-vance"));
     } finally {
@@ -859,6 +861,8 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
                   { title: "Sven Beckert - The New York Times", url: "https://www.nytimes.com/by/sven-beckert" },
                   { title: "Publications | Sven Beckert", url: "https://sbeckert.scholars.harvard.edu/publications" },
                   { title: "Publications | John Beckert", url: "https://jbeckert.scholars.harvard.edu/publications" },
+                  { title: "Publications", url: "https://svenbeckert.com/publications" },
+                  { title: "Publications", url: "https://scholars.example/people/beckert/publications" },
                   {
                     title: "Empire of Cotton",
                     url: "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
@@ -965,8 +969,16 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         "an independently discovered bibliography index must not be skipped merely because a profile on the same host was scraped"
       );
       assert.ok(
+        scrapedUrls.includes("https://svenbeckert.com/publications"),
+        "a compact full-name bibliography host must qualify even when the index title is generic"
+      );
+      assert.ok(
         !scrapedUrls.includes("https://jbeckert.scholars.harvard.edu/publications"),
         "a same-surname publication index without complete-name evidence must not be trusted as this author's bibliography"
+      );
+      assert.ok(
+        !scrapedUrls.includes("https://scholars.example/people/beckert/publications"),
+        "a shared surname nested under /people must not bypass complete-name bibliography verification"
       );
       for (const expected of [
         "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html",
@@ -978,6 +990,105 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         assert.ok(
           res.articles.some((article) => article.url === expected),
           `targeted bibliographic discovery must include ${expected}`
+        );
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rejects site-wide PBS recommendations unless the candidate page carries exact author evidence", async () => {
+    const originalFetch = globalThis.fetch;
+    const correctCapitalism = "https://www.pbs.org/newshour/nation/west-got-rich-modern-capitalism-born";
+    const correctSlavery = "https://www.pbs.org/newshour/nation/americas-first-big-business-railroads-slavery";
+    const negativeUrls = [
+      "https://www.pbs.org/my-station/",
+      "https://www.pbs.org/newshour/politics/senate-turns-down-resolution-to-reject-trumps-nuclear-deal-with-saudi-arabia",
+      "https://www.pbs.org/newshour/politics/shamed-for-slow-election-results-california-sped-up-vote-counting-this-year-heres-how",
+      "https://www.pbs.org/newshour/world/syria-faces-multiple-crises-and-slow-progress-two-years-after-assads-regime-ended",
+      "https://www.pbs.org/newshour/world/lawsuit-says-chatgpt-helped-canada-school-shooter-avoid-detection-as-she-plotted-killings",
+      "https://www.pbs.org/newshour/nation/nypd-and-national-guard-increase-subway-presence-after-fatal-attack-on-chinese-chef",
+    ];
+    const pbsMarkdown = [
+      "# Sven Beckert | PBS NewsHour",
+      "",
+      `[How the West got rich and modern capitalism was born](${correctCapitalism})`,
+      `[America's first big business? Not the railroads, but slavery](${correctSlavery})`,
+      `[Explore More from My Station](${negativeUrls[0]})`,
+      `[Senate turns down resolution to reject Trump's nuclear deal with Saudi Arabia](${negativeUrls[1]})`,
+      `[Shamed for slow election results, California sped up vote counting this year. Here's how](${negativeUrls[2]})`,
+      `[Syria faces multiple crises and slow progress two years after Assad's regime ended](${negativeUrls[3]})`,
+      `[Lawsuit says ChatGPT helped Canada school shooter avoid detection as she plotted killings](${negativeUrls[4]})`,
+      `[NYPD and National Guard increase subway presence after fatal attack on Chinese chef](${negativeUrls[5]})`,
+    ].join("\n");
+
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({
+            success: true,
+            data: {
+              markdown: pbsMarkdown,
+              links: [],
+              metadata: { sourceURL: body?.url, author: "Sven Beckert" },
+            },
+          });
+        }
+        if (url === correctCapitalism || url === correctSlavery) {
+          const phrase = url === correctCapitalism
+            ? "argues Harvard historian Sven Beckert, author of Empire of Cotton"
+            : "For too long, historian Sven Beckert argues, historians have depicted slavery as a non-capitalist Southern pathology";
+          return new Response(
+            `<html><head><title>PBS transcript</title><meta name="description" content="${phrase}"></head><body>${phrase}</body></html>`,
+            { status: 200, headers: { "content-type": "text/html" } }
+          );
+        }
+        if (negativeUrls.includes(url)) {
+          return new Response(
+            "<html><head><title>PBS NewsHour</title><meta name=\"description\" content=\"Unrelated news report\"></head><body>Unrelated news report</body></html>",
+            { status: 200, headers: { "content-type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "aeon.co",
+          isPersonalSite: false,
+          profileUrl: "https://www.pbs.org/newshour/author/sven-beckert",
+          existingArticlesCount: 0,
+        },
+        {
+          FIRECRAWL_API_KEY: "fc-pbs-precision-test",
+          AI: {
+            async run(model, inputs) {
+              const answers = {};
+              for (const questionKey of Object.keys(inputs.questions || {})) {
+                const candidateKey = questionKey.replace("_authored_or_featured", "");
+                const candidate = inputs.state.candidates[candidateKey];
+                const hasSvenEvidence = String(candidate?.page_evidence || "").includes("Sven Beckert");
+                answers[questionKey] = { type: "noul", noul: hasSvenEvidence ? 0.95 : 0.05 };
+              }
+              return { model: "jev-1.14.0", answers, usage: { input_tokens: 1, output_tokens: 0 } };
+            },
+          },
+        }
+      );
+
+      for (const expected of [correctCapitalism, correctSlavery]) {
+        assert.ok(
+          res.articles.some((article) => article.url === expected),
+          `exact-evidence PBS Sven work must be retained: ${expected}`
+        );
+      }
+      for (const forbidden of negativeUrls) {
+        assert.ok(
+          !res.articles.some((article) => article.url === forbidden),
+          `site-wide/navigation PBS item must be rejected: ${forbidden}`
         );
       }
     } finally {
@@ -1336,7 +1447,7 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
             return Response.json({
               success: true,
               data: {
-                markdown: buildSampleArchiveMarkdown(1, 20, "primary-daily.example", "oliverbullough"),
+                markdown: buildSampleArchiveMarkdown(1, 20, "primary-daily.example", "oliver-bullough"),
                 metadata: {
                   sourceURL: "https://primary-daily.example/profile/oliverbullough",
                   author: "Oliver Bullough",
