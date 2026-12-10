@@ -1752,8 +1752,30 @@ export async function fetchHackerBlogPostsCandidates(options: {
   const rejected: ColdStartCandidateRejection[] = [];
   const errors: string[] = [];
   const pageCount = Math.ceil(maxEntries / 50);
+  const rankedEntries: Array<{
+    seedKey: string;
+    authorName: string;
+    domain: string;
+    detailUrl: string;
+    rank: number;
+  }> = [];
 
-  for (let page = 1; page <= pageCount && candidates.length < maxEntries; page += 1) {
+  const reject = (entry: {
+    seedKey: string;
+    authorName: string;
+    domain: string;
+    rank?: number;
+  }, reason: string) => {
+    rejected.push({
+      seed_key: entry.seedKey,
+      author_name: entry.authorName,
+      primary_domain: entry.domain,
+      reason,
+      discovery_channel: "hacker_blog_posts_personal_ranking",
+    });
+  };
+
+  for (let page = 1; page <= pageCount && rankedEntries.length < maxEntries; page += 1) {
     const url = `https://hackerblogposts.com/blogs?kind=personal${page > 1 ? `&page=${page}` : ""}`;
     if (options.requestCounts) options.requestCounts.hacker_blog_posts = (options.requestCounts.hacker_blog_posts || 0) + 1;
     try {
@@ -1763,7 +1785,7 @@ export async function fetchHackerBlogPostsCandidates(options: {
         continue;
       }
       for (const row of text.split("<tr>").slice(1)) {
-        if (candidates.length >= maxEntries) break;
+        if (rankedEntries.length >= maxEntries) break;
         const rank = Number.parseInt((row.match(/<td class="num rank">(\d+)<\/td>/) || [])[1] || "", 10);
         const blogMatch = row.match(/<a class="blog-cell" href="\/blog\/([^"]+)"[\s\S]*?<span><strong>([\s\S]*?)<\/strong><small>([\s\S]*?)<\/small><\/span><\/a>/);
         if (!Number.isFinite(rank) || !blogMatch) continue;
@@ -1780,28 +1802,140 @@ export async function fetchHackerBlogPostsCandidates(options: {
           });
           continue;
         }
-        candidates.push({
-          seed_key: `hacker-blog-posts:${domain}`,
-          author_name: authorName,
-          primary_domain: domain,
-          primary_category: "independent_blog",
-          discovery_channel: "hacker_blog_posts_personal_ranking",
-          homepage_url: `https://${domain}/`,
-          original_rank: rank,
-          observed_at: nowIso,
-          evidence: [{
-            kind: "curated_blog_ranking",
-            url: detailUrl,
-            title: authorName,
-            source_name: "Hacker Blog Posts personal blogs ranked by HN points",
-            original_rank: rank,
-            observed_at: nowIso,
-          }],
-          input_priority: 14_000 + rank,
+        rankedEntries.push({
+          seedKey: `hacker-blog-posts:${domain}`,
+          authorName,
+          domain,
+          detailUrl,
+          rank,
         });
       }
     } catch (err) {
       errors.push(`page${page}:${err instanceof Error ? err.message : "fetch_failed"}`);
+    }
+  }
+
+  const detailRows: Array<(typeof rankedEntries)[number] & { detailHtml?: string; detailFailure?: string }> = [];
+  for (const entry of rankedEntries) {
+    try {
+      if (options.requestCounts) options.requestCounts.hacker_blog_post_details = (options.requestCounts.hacker_blog_post_details || 0) + 1;
+      const detail = await fetchTextWithThrottle(entry.detailUrl, fetchImpl, throttleState, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1");
+      detailRows.push(detail.status === 200
+        ? { ...entry, detailHtml: detail.text }
+        : { ...entry, detailFailure: `hacker_blog_detail_http_${detail.status}` });
+    } catch (err) {
+      detailRows.push({
+        ...entry,
+        detailFailure: `hacker_blog_detail_${err instanceof Error && err.name === "TimeoutError" ? "timeout" : "fetch_failed"}`,
+      });
+    }
+  }
+
+  const addObservedName = (counts: Map<string, { display: string; count: number }>, rawName: string | null | undefined) => {
+    const display = cleanIndependentBlogByline(String(rawName || ""));
+    const key = normalizeNameKey(display);
+    if (!display || !key || !looksLikePersonStyledTitle(display) || looksLikeOrganizationOrPublicationName(display, "")) return;
+    const existing = counts.get(key);
+    if (existing) existing.count += 1;
+    else counts.set(key, { display, count: 1 });
+  };
+
+  const verified = await mapWithConcurrency(detailRows, 8, async (entry) => {
+    try {
+      if (entry.detailFailure) {
+        return { rejection: { ...entry, reason: entry.detailFailure } };
+      }
+      const detailHtml = entry.detailHtml || "";
+      const homepageMatch = detailHtml.match(/<a\b[^>]*class="[^"]*btn[^"]*primary[^"]*"[^>]*href="([^"]+)"[^>]*>/i)
+        || detailHtml.match(/<a\b[^>]*href="([^"]+)"[^>]*class="[^"]*btn[^"]*primary[^"]*"[^>]*>/i);
+      const feedMatch = detailHtml.match(/<a\b[^>]*href="([^"]+)"[^>]*>\s*RSS feed\s*<\/a>/i);
+      const homepageUrl = homepageMatch?.[1] || `https://${entry.domain}/`;
+      const canonicalDomain = normalizeHost(homepageUrl) || entry.domain;
+      const feedUrl = feedMatch?.[1] ? resolveFeedUrl(feedMatch[1], entry.detailUrl) : null;
+      if (!feedUrl) {
+        return { rejection: { ...entry, domain: canonicalDomain, reason: "hacker_blog_feed_undocumented" } };
+      }
+
+      if (options.requestCounts) options.requestCounts.hacker_blog_feeds = (options.requestCounts.hacker_blog_feeds || 0) + 1;
+      const feedResponse = await fetchSafePublicHttp(fetchImpl, feedUrl, {
+        headers: {
+          Accept: "application/rss+xml,application/atom+xml,application/json,application/xml,text/xml;q=0.9,*/*;q=0.1",
+          "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (feedResponse.status !== 200) {
+        return { rejection: { ...entry, domain: canonicalDomain, reason: `hacker_blog_feed_http_${feedResponse.status}` } };
+      }
+      const parsed = parseCanonicalFeed(await feedResponse.text(), feedResponse.url || feedUrl, { maxEntries: 8 });
+      if (!parsed) {
+        return { rejection: { ...entry, domain: canonicalDomain, reason: "hacker_blog_feed_unparseable" } };
+      }
+
+      const observed = new Map<string, { display: string; count: number }>();
+      addObservedName(observed, parsed.author_name);
+      for (const item of parsed.entries || []) {
+        addObservedName(observed, item.primary_author);
+        for (const author of item.authors || []) addObservedName(observed, author);
+      }
+      const rankedKey = normalizeNameKey(entry.authorName);
+      const rankedTitleIsNatural = looksLikePersonStyledTitle(entry.authorName) && !looksLikeOrganizationOrPublicationName(entry.authorName, canonicalDomain);
+      const feedTitleMatchesRankedPerson = rankedTitleIsNatural && normalizeNameKey(parsed.title || "") === rankedKey;
+      let verifiedName: string | null = null;
+      if (rankedTitleIsNatural && (observed.has(rankedKey) || feedTitleMatchesRankedPerson) && personNameMatchesDomain(entry.authorName, canonicalDomain)) {
+        verifiedName = entry.authorName;
+      } else {
+        const sorted = [...observed.values()].sort((a, b) => b.count - a.count || a.display.localeCompare(b.display));
+        const top = sorted[0];
+        if (top && top.count >= 2 && (!sorted[1] || sorted[1].count < top.count)) {
+          verifiedName = top.display;
+        }
+      }
+      if (!verifiedName) {
+        return { rejection: { ...entry, domain: canonicalDomain, reason: "hacker_blog_feed_author_unverified" } };
+      }
+
+      return { candidate: {
+        seed_key: entry.seedKey,
+        author_name: verifiedName,
+        primary_domain: canonicalDomain,
+        primary_category: "independent_blog" as const,
+        discovery_channel: "hacker_blog_posts_personal_ranking",
+        homepage_url: homepageUrl,
+        feed_url: feedUrl,
+        original_rank: entry.rank,
+        observed_at: nowIso,
+        evidence: [
+          {
+            kind: "curated_blog_ranking" as const,
+            url: entry.detailUrl,
+            title: entry.authorName,
+            source_name: "Hacker Blog Posts personal blogs ranked by HN points",
+            original_rank: entry.rank,
+            observed_at: nowIso,
+          },
+          {
+            kind: "author_feed" as const,
+            url: feedUrl,
+            title: verifiedName,
+            source_name: "Hacker Blog Posts documented site feed author verification",
+            observed_at: nowIso,
+          },
+        ],
+        input_priority: 14_000 + entry.rank,
+      } satisfies ColdStartCandidate };
+    } catch (err) {
+      return { rejection: {
+        ...entry,
+        reason: `hacker_blog_verification_${err instanceof Error && err.name === "TimeoutError" ? "timeout" : "fetch_failed"}`,
+      } };
+    }
+  });
+
+  for (const result of verified) {
+    if ("candidate" in result && result.candidate) candidates.push(result.candidate);
+    if ("rejection" in result && result.rejection) {
+      reject(result.rejection, result.rejection.reason);
     }
   }
   return { candidates, rejected, errors };

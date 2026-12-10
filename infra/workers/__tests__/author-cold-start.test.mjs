@@ -719,25 +719,45 @@ describe("author cold-start selection", () => {
     assert.deepEqual(queue.sent[0]?.seedFeedUrls, ["https://casey.substack.com/feed"]);
   });
 
-  it("extracts ranked personal-blog candidates from Hacker Blog Posts without inventing feeds", async () => {
-    const html = `<html><body><table><tbody>
+  it("verifies ranked Hacker Blog Posts people through their documented site feeds", async () => {
+    const listHtml = `<html><body><table><tbody>
       <tr><td class="num rank">1</td><td><a class="blog-cell" href="/blog/krebsonsecurity.com"><span><strong>Krebs on Security</strong><small>krebsonsecurity.com</small></span></a></td><td class="hide-sm top-post"><a href="/p/one">Post</a></td><td class="num">10</td><td class="num">1,000</td></tr>
       <tr><td class="num rank">2</td><td><a class="blog-cell" href="/blog/paulgraham.com"><span><strong>Paul Graham</strong><small>paulgraham.com</small></span></a></td><td class="hide-sm top-post"><a href="/p/two">Post</a></td><td class="num">9</td><td class="num">900</td></tr>
     </tbody></table></body></html>`;
+    const detailHtml = (domain, feedUrl) => `<html><body>
+      <a class="btn primary" href="https://${domain}/">Visit ${domain}</a>
+      <a class="btn" href="${feedUrl}" rel="noopener">RSS feed</a>
+    </body></html>`;
+    const paulFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Paul Graham</title>
+      <item><title>Essay</title><link>https://paulgraham.com/essay.html</link></item>
+    </channel></rss>`;
+    const krebsFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Krebs on Security</title>
+      <item><title>Security post</title><link>https://krebsonsecurity.com/post/</link></item>
+    </channel></rss>`;
     const result = await fetchHackerBlogPostsCandidates({
       maxEntries: 2,
       minIntervalMs: 0,
       nowIso: "2026-12-10T00:00:00.000Z",
-      fetchImpl: async () => new Response(html, { status: 200 }),
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://hackerblogposts.com/blogs?")) return new Response(listHtml, { status: 200 });
+        if (url === "https://hackerblogposts.com/blog/paulgraham.com") return new Response(detailHtml("paulgraham.com", "https://paulgraham.com/feed.xml"), { status: 200 });
+        if (url === "https://hackerblogposts.com/blog/krebsonsecurity.com") return new Response(detailHtml("krebsonsecurity.com", "https://krebsonsecurity.com/feed/"), { status: 200 });
+        if (url === "https://paulgraham.com/feed.xml") return new Response(paulFeed, { status: 200 });
+        if (url === "https://krebsonsecurity.com/feed/") return new Response(krebsFeed, { status: 200 });
+        return new Response("missing", { status: 404 });
+      },
     });
     assert.deepEqual(result.errors, []);
-    assert.equal(result.candidates.length, 2);
-    assert.equal(result.candidates[1]?.author_name, "Paul Graham");
-    assert.equal(result.candidates[1]?.primary_domain, "paulgraham.com");
-    assert.equal(result.candidates[1]?.homepage_url, "https://paulgraham.com/");
-    assert.equal(result.candidates[1]?.feed_url, undefined);
-    assert.equal(result.candidates[1]?.evidence[0]?.kind, "curated_blog_ranking");
-    assert.equal(result.candidates[1]?.evidence[0]?.original_rank, 2);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Paul Graham");
+    assert.equal(result.candidates[0]?.primary_domain, "paulgraham.com");
+    assert.equal(result.candidates[0]?.homepage_url, "https://paulgraham.com/");
+    assert.equal(result.candidates[0]?.feed_url, "https://paulgraham.com/feed.xml");
+    assert.equal(result.candidates[0]?.evidence[0]?.kind, "curated_blog_ranking");
+    assert.equal(result.candidates[0]?.evidence[1]?.kind, "author_feed");
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0]?.reason, "hacker_blog_feed_author_unverified");
   });
 
   it("verifies Flipboard editorial candidates against structured original-article bylines", async () => {
