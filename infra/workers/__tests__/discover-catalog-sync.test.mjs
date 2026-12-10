@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   DJANGO_CATALOG_SYNC_TIMEOUT_MS,
+  catalogItemIdentityFingerprint,
+  catalogItemsFingerprint,
   discoverCatalogRunPayload,
   drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
@@ -504,6 +506,91 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.ok(syncedByUrl.has(replacementItem.canonical_url), "replacement snapshot item must sync");
     assert.ok(syncedByUrl.has(rotatedItem.canonical_url), "rotated article must be recovered from the durable outbox");
     assert.equal(syncedByUrl.size, 3);
+  });
+
+
+  it("preserves the original audit projection identity when the serving catalog rotates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const rotatedItem = {
+      ...catalogItem,
+      id: "item-rotated-audit",
+      canonical_url: "https://www.bbc.com/news/articles/rotated-audit-item",
+      title: "Rotated audit article",
+    };
+    const originalItems = [catalogItem, rotatedItem];
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:00:00.000Z",
+      run_completed_at: "2026-12-10T05:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: originalItems,
+    }));
+    const failingQueue = {
+      async send() {
+        throw new Error("queue unavailable");
+      },
+    };
+    const originalRun = discoverCatalogRunPayload({
+      generated_at: "2026-12-10T05:00:00.000Z",
+      run_completed_at: "2026-12-10T05:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: originalItems,
+    });
+    assert.equal(await enqueueDiscoverCatalogPgSync(
+      {
+        CONTENT_BUCKET: bucket,
+        IMPORT_QUEUE: failingQueue,
+        BACKEND_ORIGIN: "https://django.example.internal",
+      },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10", run: originalRun }
+    ), false);
+
+    const replacementItem = {
+      ...catalogItem,
+      id: "item-replacement-audit",
+      canonical_url: "https://www.bbc.com/news/articles/replacement-audit-item",
+      title: "Replacement audit article",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T06:00:00.000Z",
+      run_completed_at: "2026-12-10T06:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: [replacementItem],
+    }));
+    const queue = makeQueue();
+    assert.equal(await drainDiscoverCatalogPgSyncOutbox({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), 1);
+
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    try {
+      await handleDiscoverCatalogPgSyncQueue([{
+        body: queue.messages[0].body,
+        ack() { events.push("ack"); },
+        retry() { events.push("retry"); },
+      }], {
+        CONTENT_BUCKET: bucket,
+        BACKEND_ORIGIN: "https://django.example.internal",
+        WORKER_SHARED_SECRET: "test-secret",
+      }, [source]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 1);
+    assert.equal(
+      calls[0].run.item_identity_fingerprint,
+      await catalogItemIdentityFingerprint(originalItems),
+      "rotating the serving catalog must not reattribute the original run's metrics to replacement items"
+    );
   });
 
   it("retries without deleting the outbox when the captured-item record cannot be read", async () => {
@@ -1018,6 +1105,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       sync_key: "full:2026-12-10",
       run_date: "2026-12-10",
       item_count: 1,
+      run_item_identity_fingerprint: await catalogItemIdentityFingerprint([catalogItem]),
       run_generated_at: "2026-12-10T06:30:00.000Z",
       synced_at: "2026-12-10T06:35:00.000Z",
     }));
@@ -1030,6 +1118,38 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(queue.messages.length, 1);
     assert.equal(queue.messages[0].body.run.generated_at, "2026-12-10T05:00:00.000Z");
     assert.equal(queue.messages[0].body.run.completion_time_source, "daily_run_marker");
+  });
+
+
+  it("does not requeue an older trusted snapshot over a newer different projection", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/daily-run/v1/2026-12-10.json", JSON.stringify({
+      run_date: "2026-12-10",
+      completed_at: "2026-12-10T05:00:00.000Z",
+    }));
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:30:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(successKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_success",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      item_count: 1,
+      run_item_identity_fingerprint: "newer-unpublished-projection",
+      run_generated_at: "2026-12-10T06:30:00.000Z",
+      synced_at: "2026-12-10T06:35:00.000Z",
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "already_synced");
+    assert.equal(queue.messages.length, 0);
   });
 
   it("heals a legacy successful catalog sync whose daily run audit was never replicated", async () => {

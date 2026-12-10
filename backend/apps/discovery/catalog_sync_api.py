@@ -73,6 +73,7 @@ class DiscoverCatalogSyncItemSchema(Schema):
 class DiscoverCatalogSyncRunSchema(Schema):
     generated_at: datetime
     completion_time_source: str | None = None
+    item_identity_fingerprint: str | None = None
     source_count: int = 0
     synced_sources: int = 0
     skipped_inactive_sources: int = 0
@@ -139,7 +140,9 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
     """Replicate the Edge-owned daily collection run into the durable PostgreSQL audit ledger.
 
     Queue delivery is at-least-once and same-day force refreshes are legal. Trusted collection
-    completion timestamps win over mutable legacy serving timestamps; within the same trust level
+    completion timestamps win over mutable legacy serving timestamps only when both revisions are
+    known to describe the same item projection. Different or unknown projections use timestamp
+    ordering so an older reconciled snapshot cannot erase a newer run. Within the same trust level
     the newest `generated_at` wins while equal/older replay remains idempotent. Exact Edge-native metrics are
     preserved in JSON because several legacy numeric columns predate the Edge-owned pipeline.
     """
@@ -202,10 +205,15 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
         stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at")) or ledger.completed_at
         incoming_source_rank = _completion_time_source_rank(run.completion_time_source)
         stored_source_rank = _completion_time_source_rank(edge_snapshot.get("completion_time_source"))
-        if incoming_source_rank < stored_source_rank:
+        same_projection = bool(
+            run.item_identity_fingerprint
+            and edge_snapshot.get("item_identity_fingerprint")
+            and run.item_identity_fingerprint == edge_snapshot.get("item_identity_fingerprint")
+        )
+        if same_projection and incoming_source_rank < stored_source_rank:
             return
         if (
-            incoming_source_rank == stored_source_rank
+            (not same_projection or incoming_source_rank == stored_source_rank)
             and stored_generated_at is not None
             and incoming_generated_at < stored_generated_at
         ):

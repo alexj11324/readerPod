@@ -50,6 +50,7 @@ interface DiscoverCatalogSyncSuccessRecord {
   items_fingerprint?: string;
   run_generated_at?: string;
   run_completion_time_source?: string;
+  run_item_identity_fingerprint?: string;
   synced_at: string;
 }
 
@@ -114,11 +115,19 @@ async function readCatalogSyncSuccessRecord(
   return parsed && parsed.kind === "discover_catalog_pg_sync_success" && parsed.sync_key === syncKey ? parsed : null;
 }
 
-async function catalogItemsFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
+export async function catalogItemsFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
   const payloads = items
     .map((item) => itemPayload(item))
     .sort((left, right) => String(left.canonical_url).localeCompare(String(right.canonical_url)));
   return sha256Hex(JSON.stringify(payloads));
+}
+
+export async function catalogItemIdentityFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
+  const identities = items
+    .map((item) => String(item.canonical_url || ""))
+    .filter(Boolean)
+    .sort();
+  return sha256Hex(JSON.stringify(identities));
 }
 
 function catalogRunGeneratedAt(run: Record<string, unknown> | null | undefined): string | null {
@@ -146,19 +155,39 @@ function completionTimeSourceRank(source: string | null | undefined): number {
   return source === "run_completed_at" || source === "daily_run_marker" ? 1 : 0;
 }
 
+function catalogRunItemIdentityFingerprint(run: Record<string, unknown> | null | undefined): string | null {
+  const value = run?.item_identity_fingerprint;
+  return typeof value === "string" && value ? value : null;
+}
+
+function withCatalogRunItemIdentityFingerprint(
+  run: Record<string, unknown> | null | undefined,
+  itemIdentityFingerprint: string
+): Record<string, unknown> | null | undefined {
+  if (!run || !itemIdentityFingerprint || catalogRunItemIdentityFingerprint(run)) return run;
+  return { ...run, item_identity_fingerprint: itemIdentityFingerprint };
+}
+
 function isCatalogRunCovered(
   successRecord: DiscoverCatalogSyncSuccessRecord,
   run: Record<string, unknown> | null | undefined
 ): boolean {
   const runGeneratedAt = catalogRunGeneratedAt(run);
   if (!runGeneratedAt) return true;
-  const incomingRank = completionTimeSourceRank(catalogRunCompletionTimeSource(run));
-  const syncedRank = completionTimeSourceRank(successRecord.run_completion_time_source);
-  if (incomingRank > syncedRank) return false;
-  if (incomingRank < syncedRank) return true;
   const incomingMs = Date.parse(runGeneratedAt);
   if (!Number.isFinite(incomingMs)) return false;
   const syncedMs = Date.parse(successRecord.run_generated_at || "");
+  const sameProjection = Boolean(
+    catalogRunItemIdentityFingerprint(run) &&
+    successRecord.run_item_identity_fingerprint &&
+    catalogRunItemIdentityFingerprint(run) === successRecord.run_item_identity_fingerprint
+  );
+  if (sameProjection) {
+    const incomingRank = completionTimeSourceRank(catalogRunCompletionTimeSource(run));
+    const syncedRank = completionTimeSourceRank(successRecord.run_completion_time_source);
+    if (incomingRank > syncedRank) return false;
+    if (incomingRank < syncedRank) return true;
+  }
   return Number.isFinite(syncedMs) && syncedMs >= incomingMs;
 }
 
@@ -219,6 +248,7 @@ async function writeCatalogSyncOutbox(
   try {
     const pointInTimeItems = capturedItems ?? (await captureCatalogItemsForOutbox(env, payload.canonical_urls));
     payload.items_fingerprint = await catalogItemsFingerprint(pointInTimeItems);
+    payload.run = withCatalogRunItemIdentityFingerprint(payload.run, await catalogItemIdentityFingerprint(pointInTimeItems)) || undefined;
     const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
       ...payload,
       captured_items: pointInTimeItems,
@@ -312,6 +342,7 @@ async function writeCatalogSyncSuccess(
     items_fingerprint: itemsFingerprint,
     run_generated_at: catalogRunGeneratedAt(run) || undefined,
     run_completion_time_source: catalogRunCompletionTimeSource(run) || undefined,
+    run_item_identity_fingerprint: catalogRunItemIdentityFingerprint(run) || undefined,
     synced_at: new Date().toISOString(),
   };
   await env.CONTENT_BUCKET.put(catalogSyncSuccessKey(message.sync_key), JSON.stringify(record));
@@ -337,7 +368,10 @@ export async function reconcileDiscoverCatalogPgSync(
   if (items.length === 0 || !/^\d{4}-\d{2}-\d{2}$/.test(runDate)) return "missing_snapshot";
 
   const syncKey = `full:${runDate}`;
-  const run = discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, runDate));
+  const run = withCatalogRunItemIdentityFingerprint(
+    discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, runDate)),
+    await catalogItemIdentityFingerprint(items)
+  ) as Record<string, unknown>;
   await drainDiscoverCatalogPgSyncOutbox(env);
   const successRecord = await readCatalogSyncSuccessRecord(env, syncKey);
   if (successRecord && isCatalogRunCovered(successRecord, run)) {
@@ -701,11 +735,23 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const itemsFingerprint = await catalogItemsFingerprint(items);
       const snapshotRunDate = (snapshot?.daily_run_date || snapshot?.generated_at || "").slice(0, 10);
       const isFullCatalogSync = !Array.isArray(body.canonical_urls) || body.canonical_urls.length === 0;
-      const replicatedRun = effectiveMessage.run && typeof effectiveMessage.run === "object"
+      const runFromMessage = effectiveMessage.run && typeof effectiveMessage.run === "object"
+        ? effectiveMessage.run
+        : null;
+      const replicatedRunBase = runFromMessage
         ? effectiveMessage.run
         : isFullCatalogSync && snapshot?.generated_at && snapshotRunDate === body.run_date
           ? discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, body.run_date))
           : null;
+      const capturedItems = Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : [];
+      const identityItems = runFromMessage
+        ? capturedItems.length > 0
+          ? capturedItems
+          : null
+        : items;
+      const replicatedRun = identityItems
+        ? withCatalogRunItemIdentityFingerprint(replicatedRunBase, await catalogItemIdentityFingerprint(identityItems)) || null
+        : replicatedRunBase || null;
       if (
         successRecord?.items_fingerprint === itemsFingerprint &&
         isCatalogRunCovered(successRecord, replicatedRun)
