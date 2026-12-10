@@ -202,6 +202,7 @@ export interface DiscoverCatalogArticle {
 export interface DiscoverCatalogSnapshot {
   version: 1;
   generated_at: string;
+  run_completed_at?: string;
   daily_run_date?: string;
   cadence_hours?: 24;
   source_count: number;
@@ -4265,6 +4266,7 @@ export async function refreshDiscoverCatalog(
     const snapshot: DiscoverCatalogSnapshot = {
       version: 1,
       generated_at: nowIso,
+      run_completed_at: nowIso,
       daily_run_date: runDateUtc,
       cadence_hours: DISCOVER_CADENCE_HOURS,
       source_count: activeSources.length,

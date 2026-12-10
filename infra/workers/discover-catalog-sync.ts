@@ -48,6 +48,7 @@ interface DiscoverCatalogSyncSuccessRecord {
   run_date: string;
   item_count: number;
   items_fingerprint?: string;
+  run_generated_at?: string;
   synced_at: string;
 }
 
@@ -119,13 +120,30 @@ async function catalogItemsFingerprint(items: readonly DiscoverCatalogArticle[])
   return sha256Hex(JSON.stringify(payloads));
 }
 
+function catalogRunGeneratedAt(run: Record<string, unknown> | null | undefined): string | null {
+  const value = run?.generated_at;
+  return typeof value === "string" && value ? value : null;
+}
+
+function isCatalogRunCovered(
+  successRecord: DiscoverCatalogSyncSuccessRecord,
+  runGeneratedAt: string | null
+): boolean {
+  if (!runGeneratedAt) return true;
+  const incomingMs = Date.parse(runGeneratedAt);
+  if (!Number.isFinite(incomingMs)) return false;
+  const syncedMs = Date.parse(successRecord.run_generated_at || "");
+  return Number.isFinite(syncedMs) && syncedMs >= incomingMs;
+}
+
 function isCompletedCatalogSyncRedelivery(
   message: DiscoverCatalogPgSyncQueueMessage,
   successRecord: DiscoverCatalogSyncSuccessRecord | null
 ): boolean {
   if (!successRecord) return false;
   if (message.items_fingerprint && successRecord.items_fingerprint) {
-    return message.items_fingerprint === successRecord.items_fingerprint;
+    if (message.items_fingerprint !== successRecord.items_fingerprint) return false;
+    return isCatalogRunCovered(successRecord, catalogRunGeneratedAt(message.run));
   }
   const queuedAtMs = Date.parse(message.queued_at || "");
   const syncedAtMs = Date.parse(successRecord.synced_at || "");
@@ -256,7 +274,8 @@ async function writeCatalogSyncSuccess(
   env: DiscoverCatalogPgSyncEnv,
   message: DiscoverCatalogPgSyncQueueMessage,
   itemCount: number,
-  itemsFingerprint: string
+  itemsFingerprint: string,
+  runGeneratedAt?: string | null
 ): Promise<void> {
   if (!env.CONTENT_BUCKET) return;
   const record: DiscoverCatalogSyncSuccessRecord = {
@@ -265,6 +284,7 @@ async function writeCatalogSyncSuccess(
     run_date: message.run_date,
     item_count: itemCount,
     items_fingerprint: itemsFingerprint,
+    run_generated_at: runGeneratedAt || undefined,
     synced_at: new Date().toISOString(),
   };
   await env.CONTENT_BUCKET.put(catalogSyncSuccessKey(message.sync_key), JSON.stringify(record));
@@ -290,8 +310,12 @@ export async function reconcileDiscoverCatalogPgSync(
   if (items.length === 0 || !/^\d{4}-\d{2}-\d{2}$/.test(runDate)) return "missing_snapshot";
 
   const syncKey = `full:${runDate}`;
+  const run = discoverCatalogRunPayload(snapshot);
   await drainDiscoverCatalogPgSyncOutbox(env);
-  if (await env.CONTENT_BUCKET.get(catalogSyncSuccessKey(syncKey))) return "already_synced";
+  const successRecord = await readCatalogSyncSuccessRecord(env, syncKey);
+  if (successRecord && isCatalogRunCovered(successRecord, catalogRunGeneratedAt(run))) {
+    return "already_synced";
+  }
   if (await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey))) return "outbox_pending";
 
   const sent = await enqueueDiscoverCatalogPgSync(
@@ -299,6 +323,7 @@ export async function reconcileDiscoverCatalogPgSync(
     {
       sync_key: syncKey,
       run_date: runDate,
+      run,
     },
     { capturedItems: items }
   );
@@ -341,7 +366,7 @@ export function discoverCatalogRunPayload(snapshot: DiscoverCatalogSnapshot): Re
   const failedSources = Array.isArray(snapshot.failed_sources) ? snapshot.failed_sources : [];
   const skippedInactiveSources = Array.isArray(snapshot.skipped_inactive_sources) ? snapshot.skipped_inactive_sources : [];
   return {
-    generated_at: snapshot.generated_at,
+    generated_at: snapshot.run_completed_at || snapshot.generated_at,
     source_count: snapshot.source_count || 0,
     synced_sources: snapshot.synced_sources || 0,
     skipped_inactive_sources: skippedInactiveSources.length,
@@ -599,7 +624,18 @@ export async function handleDiscoverCatalogPgSyncQueue(
     try {
       const body = message.body;
       const successRecord = await readCatalogSyncSuccessRecord(env, body.sync_key);
-      if (isCompletedCatalogSyncRedelivery(body, successRecord)) {
+      const outboxRecord = await readCatalogSyncOutboxRecord(env, body.sync_key);
+      const effectiveMessage: DiscoverCatalogPgSyncQueueMessage = {
+        ...body,
+        items_fingerprint: outboxRecord?.items_fingerprint || body.items_fingerprint,
+        run:
+          outboxRecord?.run && typeof outboxRecord.run === "object"
+            ? outboxRecord.run
+            : body.run && typeof body.run === "object"
+              ? body.run
+              : undefined,
+      };
+      if (isCompletedCatalogSyncRedelivery(effectiveMessage, successRecord)) {
         await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
         message.ack();
         continue;
@@ -608,7 +644,6 @@ export async function handleDiscoverCatalogPgSyncQueue(
         ? new Set(body.canonical_urls)
         : null;
       const itemsByUrl = new Map<string, DiscoverCatalogArticle>();
-      const outboxRecord = await readCatalogSyncOutboxRecord(env, body.sync_key);
       // Prefer the freshest serving snapshot for URLs still present there, but retain the captured
       // point-in-time copy for rotated-out articles. This avoids both stale overwrites and losing
       // long-term PostgreSQL catalog rows when a feed stops returning an article before replay.
@@ -628,19 +663,24 @@ export async function handleDiscoverCatalogPgSyncQueue(
         throw new Error("catalog_sync_items_unavailable");
       }
       const itemsFingerprint = await catalogItemsFingerprint(items);
-      if (successRecord?.items_fingerprint === itemsFingerprint) {
+      const snapshotRunDate = (snapshot?.daily_run_date || snapshot?.generated_at || "").slice(0, 10);
+      const isFullCatalogSync = !Array.isArray(body.canonical_urls) || body.canonical_urls.length === 0;
+      const replicatedRun = effectiveMessage.run && typeof effectiveMessage.run === "object"
+        ? effectiveMessage.run
+        : isFullCatalogSync && snapshot?.generated_at && snapshotRunDate === body.run_date
+          ? discoverCatalogRunPayload(snapshot)
+          : null;
+      const replicatedRunGeneratedAt = catalogRunGeneratedAt(replicatedRun);
+      if (
+        successRecord?.items_fingerprint === itemsFingerprint &&
+        isCatalogRunCovered(successRecord, replicatedRunGeneratedAt)
+      ) {
         await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
         message.ack();
         continue;
       }
-      const snapshotRunDate = (snapshot?.daily_run_date || snapshot?.generated_at || "").slice(0, 10);
-      const replicatedRun = body.run && typeof body.run === "object"
-        ? body.run
-        : snapshot?.generated_at && snapshotRunDate === body.run_date
-          ? discoverCatalogRunPayload(snapshot)
-          : null;
       await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key, replicatedRun);
-      await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint);
+      await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint, replicatedRunGeneratedAt);
       // Cleanup is part of successful completion. If R2 delete fails, the success marker lets a retry
       // finish cleanup without rewriting every PostgreSQL row.
       await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
