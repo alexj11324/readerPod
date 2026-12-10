@@ -107,6 +107,7 @@ export interface ParseMarkdownOptions {
 export interface HtmlToCanonicalMarkdownOptions {
   figureCaptions?: Map<string, FigureCaptionEntry>;
   tightenCjkSpacing?: boolean;
+  preserveLeadingH1?: boolean;
 }
 
 export interface LegacyBlockInput {
@@ -1480,6 +1481,62 @@ export function runDefuddleCreateMarkdown(cleanedHtml: string, baseUrl: string):
  * Converts cleaned article HTML to canonical `markdown_v1` via Defuddle's official
  * `createMarkdownContent` + pre-Turndown `<figure>/<figcaption>` binding + `markdown-it`.
  */
+/**
+ * Inserts blank lines around standalone image / linked-image lines outside fenced code blocks
+ * so Defuddle/Turndown single-newline outputs after lists or consecutive images never collapse
+ * into lazy continuation lines or merged inline paragraphs.
+ */
+function separateStandaloneImagesOutsideFences(markdown: string): string {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let activeFenceChar: "`" | "~" | null = null;
+  let activeFenceLen = 0;
+
+  const isStandaloneImageLine = (line: string): boolean => {
+    const trimmed = line.trim();
+    if (!trimmed) return false;
+    // Matches `![alt](url)` or `[![alt](img)](href)` (with optional title)
+    return (
+      /^!\[[^\n]*\]\([^\s)]+(?:\s+"[^"\n]*")?\)$/.test(trimmed) ||
+      /^\[!\[[^\n]*\]\([^\s)]+(?:\s+"[^"\n]*")?\)\]\([^\s)]+(?:\s+"[^"\n]*")?\)$/.test(trimmed)
+    );
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const ch = marker[0] as "`" | "~";
+      if (!activeFenceChar) {
+        activeFenceChar = ch;
+        activeFenceLen = marker.length;
+      } else if (activeFenceChar === ch && marker.length >= activeFenceLen && /^\s*$/.test(line.slice(fenceMatch[0].length))) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (!activeFenceChar && isStandaloneImageLine(line)) {
+      if (out.length > 0 && out[out.length - 1].trim() !== "") {
+        out.push("");
+      }
+      out.push(line.trim());
+      const nextLine = i + 1 < lines.length ? lines[i + 1] : "";
+      if (nextLine.trim() !== "") {
+        out.push("");
+      }
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function htmlToCanonicalMarkdown(
   cleanedHtml: string,
   baseUrl: string,
@@ -1498,6 +1555,15 @@ export function htmlToCanonicalMarkdown(
     }
   }
 
+  // Ensure every image (including `<picture><source srcset>`) has an explicit `src` BEFORE
+  // unwrapping any `<figure>` wrappers so parent `<picture>` elements remain intact during resolution.
+  for (const img of Array.from(workDoc.querySelectorAll("img"))) {
+    const resolved = resolveDomImageUrl(img, baseUrl);
+    if (resolved) {
+      img.setAttribute("src", resolved);
+    }
+  }
+
   // Bind short editorial <figcaption> directly onto its figure's <img alt> and remove the
   // detached <figcaption> node BEFORE Turndown so Defuddle outputs `![caption](url)` cleanly
   // without creating orphan caption paragraphs.
@@ -1513,21 +1579,43 @@ export function htmlToCanonicalMarkdown(
     }
   }
 
-  // Ensure every image inside `<picture>` has an explicit `src` for Turndown
-  for (const img of Array.from(workDoc.querySelectorAll("img"))) {
-    const resolved = resolveDomImageUrl(img, baseUrl);
-    if (resolved) {
-      img.setAttribute("src", resolved);
+  // Replace image-only <figure> wrappers (never containing video/audio/iframe/svg) with
+  // one <p> per <img> so Defuddle/Turndown emits separate standalone Markdown image blocks
+  // and never collapses multi-image galleries or list-adjacent images into paragraphs/list items.
+  for (const figure of Array.from(workDoc.querySelectorAll("figure"))) {
+    if (figure.querySelector("video, audio, iframe, svg")) continue;
+    const imgs = Array.from(figure.querySelectorAll("img"));
+    const remainingText = cleanWhitespace(figure.textContent || "");
+    if (imgs.length > 0 && remainingText.length === 0 && figure.parentNode) {
+      const fragment = workDoc.createDocumentFragment();
+      for (const img of imgs) {
+        const p = workDoc.createElement("p");
+        p.appendChild(img);
+        fragment.appendChild(p);
+      }
+      figure.parentNode.replaceChild(fragment, figure);
     }
   }
 
   const preparedHtml = workDoc.body ? workDoc.body.innerHTML : cleanedHtml;
-  const rawMarkdown = runDefuddleCreateMarkdown(preparedHtml, baseUrl);
+  // Pure alphanumeric sentinel (zero Markdown metacharacters like `_` that Turndown would escape)
+  const h1Sentinel = "RPXPRESERVELEADINGH1SENTINEL9F3A";
+  const defuddleInput = options?.preserveLeadingH1
+    ? `<p>${h1Sentinel}</p>${preparedHtml}`
+    : preparedHtml;
+  const rawMarkdown = runDefuddleCreateMarkdown(defuddleInput, baseUrl);
 
-  // Guard against Defuddle's Turndown error sentinel
-  const markdownBody = rawMarkdown.startsWith("Partial conversion completed with errors.")
+  // Guard against Defuddle's Turndown error sentinel, strip alphanumeric H1 sentinel cleanly,
+  // and separate standalone image lines outside fenced code blocks.
+  let cleanedMarkdown = rawMarkdown.startsWith("Partial conversion completed with errors.")
     ? ""
-    : rawMarkdown.trim();
+    : rawMarkdown;
+  if (options?.preserveLeadingH1 && cleanedMarkdown) {
+    cleanedMarkdown = cleanedMarkdown.replace(new RegExp(`^\\s*${h1Sentinel}\\s*`), "");
+  }
+  const markdownBody = cleanedMarkdown
+    ? separateStandaloneImagesOutsideFences(cleanedMarkdown)
+    : "";
 
   const parsed = parseMarkdownToCanonicalDocument(markdownBody, null, {
     baseUrl,
@@ -1684,8 +1772,12 @@ export function joinMarkdownFragments(
   let out = "";
   for (let i = 0; i < fragments.length; i += 1) {
     const current = fragments[i];
-    const frag = current.md_fragment.trim();
-    if (!frag) continue;
+    // Preserve leading list indentation for nested list items (`  - ...`) so markdown_body itself stays nested
+    const frag =
+      current.block_type === "list_item"
+        ? current.md_fragment.replace(/^\r?\n+/, "").trimEnd()
+        : current.md_fragment.trim();
+    if (!frag.trim()) continue;
     if (!out) {
       out = frag;
       continue;
