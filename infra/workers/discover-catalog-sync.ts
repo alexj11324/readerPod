@@ -368,12 +368,8 @@ export async function handleDiscoverCatalogPgSyncQueue(
   }
 
   const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
-  if (!object) {
-    for (const message of messages) message.ack();
-    return;
-  }
-  const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
-  const catalogItems = Array.isArray(snapshot.items) ? snapshot.items : [];
+  const snapshot = object ? ((await object.json()) as DiscoverCatalogSnapshot) : null;
+  const catalogItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
 
   for (const message of messages) {
     try {
@@ -398,6 +394,9 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const items = wanted
         ? recoverableItems.filter((item) => wanted.has(item.canonical_url))
         : recoverableItems;
+      if (items.length === 0) {
+        throw new Error("catalog_sync_items_unavailable");
+      }
       await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key);
       // Cleanup is part of successful completion. If R2 delete fails, retrying the idempotent batch is
       // safer than leaving a stale outbox record that would be republished indefinitely.

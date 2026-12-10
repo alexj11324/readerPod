@@ -257,6 +257,66 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(bucket.store.has(outboxKey), true, "unreadable captured items must not be deleted as missing");
   });
 
+
+  it("uses captured outbox items when the serving snapshot is unavailable", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      captured_items: [catalogItem],
+    }));
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        {
+          CONTENT_BUCKET: bucket,
+          BACKEND_ORIGIN: "https://django.example.internal",
+          WORKER_SHARED_SECRET: "test-secret",
+        },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].items.length, 1);
+    assert.equal(calls[0].items[0].canonical_url, catalogItem.canonical_url);
+    assert.equal(bucket.store.has(outboxKey), false, "successful PostgreSQL sync consumes the durable outbox");
+  });
+
+  it("retries instead of acking when neither snapshot nor outbox contains sync items", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:missing", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    await handleDiscoverCatalogPgSyncQueue(
+      [message],
+      { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+      [source]
+    );
+
+    assert.deepEqual(events, ["retry:60"]);
+  });
+
   it("posts bounded idempotent batches with source provenance and worker auth", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify({
