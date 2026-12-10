@@ -533,7 +533,7 @@ export function isFeedAuthoredByTarget(
   parsed: ParsedFeedDocument,
   authorName?: string | null
 ): boolean {
-  if (parsed.articles.length === 0) return false;
+  if ((parsed.scannedEntryCount ?? parsed.articles.length) === 0) return false;
   const target = (authorName || "").trim();
   if (!target) return true;
 
@@ -550,18 +550,23 @@ export function isFeedAuthoredByTarget(
   return true;
 }
 
+function layer1ArticleMatchesTargetByline(
+  article: Layer1Article,
+  input: { authorName?: string | null; isPersonalSite: boolean }
+): boolean {
+  const target = (input.authorName || "").trim();
+  if (input.isPersonalSite || !target) return true;
+  const explicitBylines = (article.byline_authors || []).filter((name) => Boolean(name && name.trim()));
+  // Missing bylines are not negative evidence. Explicit conflicting bylines are.
+  if (explicitBylines.length === 0) return true;
+  return explicitBylines.some((name) => authorNamesMatchForFeed(target, name));
+}
+
 function filterLayer1ArticlesForTargetByline(
   articles: ReadonlyArray<Layer1Article>,
   input: { authorName?: string | null; isPersonalSite: boolean }
 ): Layer1Article[] {
-  const target = (input.authorName || "").trim();
-  if (input.isPersonalSite || !target) return [...articles];
-  return articles.filter((article) => {
-    const explicitBylines = (article.byline_authors || []).filter((name) => Boolean(name && name.trim()));
-    // Missing bylines are not negative evidence. Explicit conflicting bylines are.
-    if (explicitBylines.length === 0) return true;
-    return explicitBylines.some((name) => authorNamesMatchForFeed(target, name));
-  });
+  return articles.filter((article) => layer1ArticleMatchesTargetByline(article, input));
 }
 
 /**
@@ -572,7 +577,8 @@ export function parseFeedDocument(
   rawText: string,
   feedUrl: string,
   contentType: string = "",
-  maxArticles: number = LAYER1_MAX_ARTICLES
+  maxArticles: number = LAYER1_MAX_ARTICLES,
+  targetAuthor?: { authorName?: string | null; isPersonalSite?: boolean }
 ): ParsedFeedDocument | null {
   const limit = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, maxArticles));
   const scanLimit = Math.max(limit * 5, 200);
@@ -590,6 +596,10 @@ export function parseFeedDocument(
 
   const articles: Layer1Article[] = [];
   const authorEvidenceNames: string[] = [];
+  const targetInput = {
+    authorName: targetAuthor?.authorName,
+    isPersonalSite: targetAuthor?.isPersonalSite === true,
+  };
   for (const entry of canonical.entries) {
     authorEvidenceNames.push(...entry.authors);
     if (articles.length >= limit) continue;
@@ -616,8 +626,9 @@ export function parseFeedDocument(
       audio_url: audioUrl,
       byline_authors: entry.authors.length > 0 ? [...entry.authors] : undefined,
     };
-    // Filter noise before occupying the limited feed slots; otherwise catalog/event rows can
-    // starve valid older works that appear later in the same feed.
+    // Filter explicit wrong-author rows and noise before occupying the limited feed slots;
+    // otherwise catalog/event rows or mismatched bylines can starve valid older target works.
+    if (!layer1ArticleMatchesTargetByline(candidate, targetInput)) continue;
     if (!isCleanAuthorWorkItem(candidate, { isPersonalSite: true })) continue;
     articles.push(candidate);
   }
@@ -1072,7 +1083,7 @@ async function fetchAndParseRssHubContainerFeed(
   env: RssHubEnv | undefined,
   routePath: string,
   parseBaseUrl: string,
-  options: { timeoutMs?: number; maxArticles?: number; keepWarm?: boolean } = {}
+  options: { timeoutMs?: number; maxArticles?: number; keepWarm?: boolean; authorName?: string | null; isPersonalSite?: boolean } = {}
 ): Promise<ParsedFeedDocument | null> {
   const resp = await fetchFromRssHubContainer(env, routePath, {
     keepWarm: options.keepWarm,
@@ -1089,7 +1100,10 @@ async function fetchAndParseRssHubContainerFeed(
   try {
     const contentType = resp.headers.get("content-type") || "";
     const text = await resp.text();
-    return parseFeedDocument(text, parseBaseUrl, contentType, options.maxArticles);
+    return parseFeedDocument(text, parseBaseUrl, contentType, options.maxArticles, {
+      authorName: options.authorName,
+      isPersonalSite: options.isPersonalSite,
+    });
   } catch {
     return null;
   }
@@ -1097,7 +1111,7 @@ async function fetchAndParseRssHubContainerFeed(
 
 export async function fetchAndParseFeed(
   feedUrl: string,
-  options: { timeoutMs?: number; maxArticles?: number; signal?: AbortSignal } = {}
+  options: { timeoutMs?: number; maxArticles?: number; signal?: AbortSignal; authorName?: string | null; isPersonalSite?: boolean } = {}
 ): Promise<ParsedFeedDocument | null> {
   if (options.signal?.aborted) return null;
   const controller = new AbortController();
@@ -1122,7 +1136,10 @@ export async function fetchAndParseFeed(
     }
     const contentType = resp.headers.get("content-type") || "";
     const text = await resp.text();
-    return parseFeedDocument(text, resp.url || feedUrl, contentType, options.maxArticles);
+    return parseFeedDocument(text, resp.url || feedUrl, contentType, options.maxArticles, {
+      authorName: options.authorName,
+      isPersonalSite: options.isPersonalSite,
+    });
   } catch {
     return null;
   } finally {
@@ -1133,7 +1150,7 @@ export async function fetchAndParseFeed(
 
 async function raceFirstValidFeed(
   urls: string[],
-  options: { timeoutMs: number; maxArticles: number },
+  options: { timeoutMs: number; maxArticles: number; authorName?: string | null; isPersonalSite?: boolean },
   validate: (doc: ParsedFeedDocument) => boolean
 ): Promise<ParsedFeedDocument | null> {
   if (urls.length === 0) return null;
@@ -1158,6 +1175,8 @@ async function raceFirstValidFeed(
         timeoutMs: options.timeoutMs,
         maxArticles: options.maxArticles,
         signal: controllers[idx].signal,
+        authorName: options.authorName,
+        isPersonalSite: options.isPersonalSite,
       })
         .then((doc) => {
           if (!resolved && doc && validate(doc)) {
@@ -1194,6 +1213,8 @@ async function paginateParsedFeed(
     maxArticles?: number;
     maxPages?: number;
     paginationTimeoutMs?: number;
+    authorName?: string | null;
+    isPersonalSite?: boolean;
   } = {}
 ): Promise<ParsedFeedDocument> {
   const maxArticles = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, options.maxArticles ?? LAYER1_MAX_ARTICLES));
@@ -1235,6 +1256,8 @@ async function paginateParsedFeed(
     const parsedPage = await fetchAndParseFeed(nextUrl, {
       timeoutMs: paginationTimeoutMs,
       maxArticles: Math.max(remaining, firstPage.articles.length),
+      authorName: options.authorName,
+      isPersonalSite: options.isPersonalSite,
     });
     if (!parsedPage || (parsedPage.scannedEntryCount ?? parsedPage.articles.length) === 0) {
       // Stop immediately on 404 / error / truly empty page. A page whose entries were all
@@ -1278,17 +1301,23 @@ export async function fetchAndParseFeedWithPagination(
     paginationTimeoutMs?: number;
     maxArticles?: number;
     maxPages?: number;
+    authorName?: string | null;
+    isPersonalSite?: boolean;
   } = {}
 ): Promise<ParsedFeedDocument | null> {
   const firstPage = await fetchAndParseFeed(feedUrl, {
     timeoutMs: options.timeoutMs,
     maxArticles: options.maxArticles,
+    authorName: options.authorName,
+    isPersonalSite: options.isPersonalSite,
   });
   if (!firstPage) return null;
   return paginateParsedFeed(firstPage, {
     maxArticles: options.maxArticles,
     maxPages: options.maxPages,
     paginationTimeoutMs: options.paginationTimeoutMs,
+    authorName: options.authorName,
+    isPersonalSite: options.isPersonalSite,
   });
 }
 
@@ -1383,7 +1412,11 @@ export async function discoverAuthorViaLayer1(
 
         if (transport.kind === "http") {
           reportedFeedUrl = `${transport.baseUrl}${matchedRoute}`;
-          parsed = await fetchAndParseFeed(reportedFeedUrl, { maxArticles });
+          parsed = await fetchAndParseFeed(reportedFeedUrl, {
+            maxArticles,
+            authorName: input.authorName,
+            isPersonalSite: input.isPersonalSite,
+          });
         } else {
           const parseBaseUrl =
             profileUrl || input.homepageUrl || input.articleUrl || `https://${input.domain}`;
@@ -1393,6 +1426,8 @@ export async function discoverAuthorViaLayer1(
           parsed = await fetchAndParseRssHubContainerFeed(env, matchedRoute, parseBaseUrl, {
             maxArticles,
             keepWarm: callerKeepsWarm,
+            authorName: input.authorName,
+            isPersonalSite: input.isPersonalSite,
           });
         }
 
@@ -1455,12 +1490,20 @@ export async function discoverAuthorViaLayer1(
 
   // Try explicitly declared alternate feeds first
   for (const feedCandidate of candidateFeeds) {
-    const parsed = await fetchAndParseFeed(feedCandidate, { maxArticles });
+    const parsed = await fetchAndParseFeed(feedCandidate, {
+      maxArticles,
+      authorName: input.authorName,
+      isPersonalSite: input.isPersonalSite,
+    });
     if (parsed) {
       if (!input.isPersonalSite && !isFeedAuthoredByTarget(parsed, input.authorName)) continue;
       const resolvedProfileUrl = profileUrl || deriveProfileUrlFromAuthorFeedUrl(parsed.feedUrl);
       if (resolvedProfileUrl) input.onProfileUrlDiscovered?.(resolvedProfileUrl);
-      const paginated = await paginateParsedFeed(parsed, { maxArticles });
+      const paginated = await paginateParsedFeed(parsed, {
+        maxArticles,
+        authorName: input.authorName,
+        isPersonalSite: input.isPersonalSite,
+      });
       return {
         layer: "native_rss",
         feedUrl: paginated.feedUrl,
@@ -1483,7 +1526,12 @@ export async function discoverAuthorViaLayer1(
     if (profileCandidates.length > 0) {
       const winner = await raceFirstValidFeed(
         profileCandidates,
-        { timeoutMs: PROFILE_PROBE_TIMEOUT_MS, maxArticles },
+        {
+          timeoutMs: PROFILE_PROBE_TIMEOUT_MS,
+          maxArticles,
+          authorName: input.authorName,
+          isPersonalSite: input.isPersonalSite,
+        },
         (p) => {
           if (input.isPersonalSite) return true;
           const stillScoped =
@@ -1494,7 +1542,11 @@ export async function discoverAuthorViaLayer1(
       );
       if (winner) {
         input.onProfileUrlDiscovered?.(profileUrl);
-        const paginated = await paginateParsedFeed(winner, { maxArticles });
+        const paginated = await paginateParsedFeed(winner, {
+          maxArticles,
+          authorName: input.authorName,
+          isPersonalSite: input.isPersonalSite,
+        });
         return {
           layer: "native_rss",
           feedUrl: paginated.feedUrl,
@@ -1520,7 +1572,12 @@ export async function discoverAuthorViaLayer1(
     if (cmsSlugCandidates.length > 0) {
       const winner = await raceFirstValidFeed(
         cmsSlugCandidates,
-        { timeoutMs: PROFILE_PROBE_TIMEOUT_MS, maxArticles },
+        {
+          timeoutMs: PROFILE_PROBE_TIMEOUT_MS,
+          maxArticles,
+          authorName: input.authorName,
+          isPersonalSite: input.isPersonalSite,
+        },
         (p) =>
           isAuthorScopedFeedUrl(p.feedUrl, input.authorName) &&
           isFeedAuthoredByTarget(p, input.authorName)
@@ -1528,7 +1585,11 @@ export async function discoverAuthorViaLayer1(
       if (winner) {
         const derivedProfileUrl = deriveProfileUrlFromAuthorFeedUrl(winner.feedUrl);
         if (derivedProfileUrl) input.onProfileUrlDiscovered?.(derivedProfileUrl);
-        const paginated = await paginateParsedFeed(winner, { maxArticles });
+        const paginated = await paginateParsedFeed(winner, {
+          maxArticles,
+          authorName: input.authorName,
+          isPersonalSite: input.isPersonalSite,
+        });
         return {
           layer: "native_rss",
           feedUrl: paginated.feedUrl,
@@ -1562,11 +1623,20 @@ export async function discoverAuthorViaLayer1(
     if (rootCandidates.length > 0) {
       const winner = await raceFirstValidFeed(
         rootCandidates,
-        { timeoutMs: PROFILE_PROBE_TIMEOUT_MS, maxArticles },
+        {
+          timeoutMs: PROFILE_PROBE_TIMEOUT_MS,
+          maxArticles,
+          authorName: input.authorName,
+          isPersonalSite: input.isPersonalSite,
+        },
         () => true
       );
       if (winner) {
-        const paginated = await paginateParsedFeed(winner, { maxArticles });
+        const paginated = await paginateParsedFeed(winner, {
+          maxArticles,
+          authorName: input.authorName,
+          isPersonalSite: input.isPersonalSite,
+        });
         return {
           layer: "native_rss",
           feedUrl: paginated.feedUrl,

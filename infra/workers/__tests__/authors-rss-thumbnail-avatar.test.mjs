@@ -430,10 +430,21 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         return new Response("Not Found", { status: 404 });
       };
 
-      const res = await fetchAndParseFeedWithPagination("https://blog.example/authors/ada-lovelace/feed/");
-      assert.equal(res?.articles.length, 1, "notice-only first page must not terminate pagination");
-      assert.equal(res?.articles[0].title, "A Real Essay About Computing");
+      const direct = await fetchAndParseFeedWithPagination("https://blog.example/authors/ada-lovelace/feed/");
+      assert.equal(direct?.articles.length, 1, "notice-only first page must not terminate pagination");
+      assert.equal(direct?.articles[0].title, "A Real Essay About Computing");
       assert.ok(requested.includes("https://blog.example/authors/ada-lovelace/feed/?paged=2"));
+
+      const discovered = await discoverAuthorViaLayer1({
+        domain: "blog.example",
+        authorName: "Ada Lovelace",
+        isPersonalSite: false,
+      });
+      assert.equal(discovered.layer, "native_rss", "feed ownership validation must not reject a notice-only first page");
+      assert.deepEqual(
+        discovered.articles.map((a) => a.title),
+        ["A Real Essay About Computing"]
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -458,13 +469,18 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
           );
         }
         if (url === "https://mixed.example/authors/alice-chen/feed/") {
+          const bobEssays = Array.from({ length: 30 }, (_, index) => ({
+            title: `Bob's Real Essay ${index + 1}`,
+            url: `https://mixed.example/2026/01/${String((index % 28) + 1).padStart(2, "0")}/bob-real-essay-${index + 1}`,
+            author: "Bob Smith",
+          }));
           return new Response(
             buildRssPageXml({
               channelTitle: "Mixed Author Feed",
               items: [
+                ...bobEssays,
                 { title: "Book Talk: Noise One", url: "https://mixed.example/events/noise-1", author: "Bob Smith" },
                 { title: "Alice's Real Essay", url: "https://mixed.example/2026/01/08/alice-real-essay", author: "Alice Chen" },
-                { title: "Bob's Real Essay", url: "https://mixed.example/2026/01/09/bob-real-essay", author: "Bob Smith" },
               ],
             }),
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
@@ -490,7 +506,7 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
       assert.deepEqual(
         mixed.articles.map((a) => a.title),
         ["Alice's Real Essay"],
-        "explicit conflicting bylines must not be appended to the target author bibliography"
+        "explicit conflicting bylines must not be appended or consume target work slots"
       );
     } finally {
       globalThis.fetch = originalFetch;
