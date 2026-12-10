@@ -61,6 +61,15 @@ def _payload(canonical_url: str, *, cover: str | None = "https://images.example.
                 "content_kind": "article",
                 "external_guid": "bbc:test",
                 "metadata_enrichment_state": "succeeded",
+                "quality_weight": 0.93,
+                "external_bookmarks": 321,
+                "jev_assessed": True,
+                "jev_intel_version": "article_intel_v2",
+                "jev_content_format": "standalone_essay_or_report",
+                "jev_standalone_prob": 0.94,
+                "jev_timeliness_type": "evergreen_deep",
+                "jev_composite_score": 0.86,
+                "jev_triage_action": "pass",
             }
         ],
     }
@@ -120,6 +129,13 @@ def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog
     assert item.source.discovery_method == "edge_discover_v2"
     assert item.cover_image_url == "https://images.example.com/cover.jpg"
     assert item.published_at == datetime(2026, 12, 10, 1, 0, tzinfo=UTC)
+    assert item.quality_score == pytest.approx(0.86)
+    assert item.quality_score_source == "edge_jev_article_intel_v2"
+    assert item.triage_action == CatalogItem.TriageAction.PASS
+    assert item.ranking_features["timeliness_type"] == "evergreen_deep"
+    assert item.ranking_features["source_prior"] == pytest.approx(0.93)
+    assert item.ranking_features["external_bookmarks"] == 321
+    assert item.ranking_features["jev_composite_score"] == pytest.approx(0.86)
 
     changed = _payload(url, cover="https://images.example.com/completed-cover.jpg")
     changed["items"][0]["title"] = "A verified public article with completed metadata"
@@ -196,6 +212,28 @@ def test_catalog_sync_stale_replay_does_not_overwrite_newer_enriched_metadata(ca
     assert item.authors == [{"name": "Real Byline", "slug": "real-byline"}]
     assert item.ranking_features["edge_metadata_enriched_at"] == "2026-12-10T01:20:00+00:00"
     assert item.ranking_features["edge_stale_metadata_replay_skipped"] is True
+
+
+def test_catalog_sync_replicates_jev_suppression_for_sql_recall(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/suppressed-sync-test"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    payload["items"][0].update(
+        {
+            "jev_timeliness_type": "breaking_news",
+            "jev_composite_score": 0.18,
+            "jev_triage_action": "suppress_from_discover",
+        }
+    )
+
+    response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+
+    assert response.status_code == 200, response.content
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.triage_action == CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER
+    assert item.quality_score == pytest.approx(0.18)
+    assert item.ranking_features["timeliness_type"] == "breaking_news"
+    assert item not in list(_active_discover_base_qs())
 
 
 def test_library_article_summary_schema_accepts_metadata_only_state():

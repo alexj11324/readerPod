@@ -714,6 +714,8 @@ export type JevContentFormat =
   | "link_roundup_or_stub"
   | "promotional_or_ad";
 
+export type JevTimelinessType = "breaking_news" | "timely_discussion" | "evergreen_deep";
+
 export const NON_STANDALONE_JEV_FORMATS: ReadonlySet<JevContentFormat> = new Set<JevContentFormat>([
   "community_open_thread_or_ama",
   "classifieds_or_job_board",
@@ -728,6 +730,7 @@ export interface JevArticleIntelDecision {
   intelVersion: string;
   contentFormat?: JevContentFormat;
   standaloneProbability?: number;
+  timelinessType?: JevTimelinessType;
   primaryTopic?: string;
   secondaryTopics: string[];
   compositeScore?: number;
@@ -753,6 +756,12 @@ export const JEV_CONTENT_FORMAT_CRITERIA: Record<JevContentFormat, string> = {
     "A short list of assorted external links, bare software version tag release note, or teaser stub missing the main content.",
   promotional_or_ad:
     "Advertising copy, product sales pitch, affiliate listicle, or sponsored landing page.",
+};
+
+export const JEV_TIMELINESS_CRITERIA: Record<JevTimelinessType, string> = {
+  breaking_news: "Time-sensitive news item whose relevance decays within 24-48 hours.",
+  timely_discussion: "Tied to current industry/cultural developments relevant for days to weeks.",
+  evergreen_deep: "Enduring concepts, history, science, tutorials, or essays valuable months or years later.",
 };
 
 export const JEV_DISCOVER_TOPIC_CRITERIA: Record<string, string> = {
@@ -836,6 +845,11 @@ export function buildDiscoverArticleIntelQuestions(
       instructions: `Which single canonical topic best describes ${subjectRef}?`,
       criteria: JEV_DISCOVER_TOPIC_CRITERIA,
     },
+    timeliness_type: {
+      type: "choice",
+      instructions: `How quickly does the value of ${subjectRef} decay over time?`,
+      criteria: JEV_TIMELINESS_CRITERIA,
+    },
     substantive_depth_score: {
       type: "score",
       instructions: `Rate the analytical depth and standalone reading value evidenced in ${subjectRef}.`,
@@ -859,6 +873,7 @@ export function evaluateDiscoverArticleJevAnswers(
 ): {
   contentFormat?: JevContentFormat;
   standaloneProbability: number;
+  timelinessType?: JevTimelinessType;
   primaryTopic?: string;
   secondaryTopics: string[];
   compositeScore: number;
@@ -894,6 +909,11 @@ export function evaluateDiscoverArticleJevAnswers(
       pFormat =
         ans.content_format.probabilities?.[chosen] ?? ans.content_format.confidence ?? 0;
     }
+  }
+
+  let timelinessType: JevTimelinessType | undefined;
+  if (ans.timeliness_type?.type === "choice" && ans.timeliness_type.choice in JEV_TIMELINESS_CRITERIA) {
+    timelinessType = ans.timeliness_type.choice as JevTimelinessType;
   }
 
   let primaryTopic: string | undefined;
@@ -964,6 +984,7 @@ export function evaluateDiscoverArticleJevAnswers(
   return {
     contentFormat,
     standaloneProbability: Number(pStandalone.toFixed(4)),
+    timelinessType,
     primaryTopic,
     secondaryTopics,
     compositeScore,
@@ -1001,7 +1022,7 @@ export async function classifyDiscoverArticleWithJev(
     {
       timeoutMs: 8_000,
       maxRetries: 1,
-      estimatedInputTokens: 1_050,
+      estimatedInputTokens: 1_600,
       preloadedLedger: options?.preloadedLedger,
       skipBudgetWrite: options?.skipBudgetWrite,
       action: "discover:jev_article_intel",
@@ -1031,6 +1052,7 @@ export async function classifyDiscoverArticleWithJev(
     intelVersion: JEV_ARTICLE_INTEL_VERSION,
     contentFormat: evaluated.contentFormat,
     standaloneProbability: evaluated.standaloneProbability,
+    timelinessType: evaluated.timelinessType,
     primaryTopic: evaluated.primaryTopic,
     secondaryTopics: evaluated.secondaryTopics,
     compositeScore: evaluated.compositeScore,
@@ -1059,6 +1081,7 @@ const ARTICLE_INTEL_QUESTION_KEYS = [
   "has_substantive_information",
   "fits_canonical_topic",
   "primary_topic",
+  "timeliness_type",
   "substantive_depth_score",
 ] as const;
 
@@ -1066,7 +1089,7 @@ const ARTICLE_INTEL_QUESTION_KEYS = [
  * Multi-item batched Jev Article Intelligence v2 (`cookbooks/parallel_questions.md`,
  * `demos/content-audit.md`, `demos/airbnb-listing-search.md`).
  *
- * Packs up to 10 articles per single Jev System One call (`state.articles.a0..a9`, ~8K tokens —
+ * Packs up to 10 articles per single Jev System One call (`state.articles.a0..a9`, ~15K tokens —
  * well within Jev 1.14's 64k/32k context window) and runs chunks in parallel waves of up to 8 so
  * an entire 700+ item Discover catalog can be 100% audited in ~75 subrequests / ~2-3s / ~$0.026.
  *
@@ -1136,7 +1159,7 @@ export async function classifyDiscoverArticleBatchWithJev(
     // whole concurrent wave. Individual calls in the wave share one mutable in-memory ledger,
     // so checking only one arbitrary chunk would undercount concurrent admissions.
     const waveProjectedCostUsd = wave.reduce(
-      (sum, chunk) => sum + estimateJevCostUsd(400 + chunk.slice.length * 850),
+      (sum, chunk) => sum + estimateJevCostUsd(400 + chunk.slice.length * 1_500),
       0
     );
     if (preloadedLedger.estimated_cost_usd + waveProjectedCostUsd > capUsd) {
@@ -1176,7 +1199,7 @@ export async function classifyDiscoverArticleBatchWithJev(
           }
         }
 
-        const estimatedInputTokens = 400 + chunk.slice.length * 850;
+        const estimatedInputTokens = 400 + chunk.slice.length * 1_500;
         const outcome = await callJevSystemOne(
           env,
           { articles: articlesState },
@@ -1255,6 +1278,7 @@ export async function classifyDiscoverArticleBatchWithJev(
           intelVersion: JEV_ARTICLE_INTEL_VERSION,
           contentFormat: evaluated.contentFormat,
           standaloneProbability: evaluated.standaloneProbability,
+          timelinessType: evaluated.timelinessType,
           primaryTopic: evaluated.primaryTopic,
           secondaryTopics: evaluated.secondaryTopics,
           compositeScore: evaluated.compositeScore,
