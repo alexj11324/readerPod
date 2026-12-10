@@ -82,6 +82,7 @@ def _edge_run_payload(
     item_count: int = 1,
     jev_input_tokens: int = 1200,
     completion_time_source: str | None = "run_completed_at",
+    item_identity_fingerprint: str | None = "test-catalog-identity",
 ) -> dict:
     payload = {
         "generated_at": generated_at,
@@ -116,6 +117,8 @@ def _edge_run_payload(
     }
     if completion_time_source is not None:
         payload["completion_time_source"] = completion_time_source
+    if item_identity_fingerprint is not None:
+        payload["item_identity_fingerprint"] = item_identity_fingerprint
     return payload
 
 
@@ -208,6 +211,40 @@ def test_catalog_sync_trusted_legacy_completion_time_corrects_mutable_patch_time
     assert ledger.completed_at == datetime(2026, 12, 10, 5, 0, tzinfo=UTC), (
         "mutable legacy serving timestamps must not overwrite a trusted collection completion timestamp"
     )
+
+
+def test_catalog_sync_older_trusted_run_cannot_erase_newer_different_projection(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/projection-ordering"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    newer_untagged = _payload(url)
+    newer_untagged["run"] = _edge_run_payload(
+        "2026-12-10T06:30:00Z",
+        item_count=13,
+        jev_input_tokens=1600,
+        completion_time_source=None,
+        item_identity_fingerprint="newer-unpublished-projection",
+    )
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=newer_untagged)
+    assert first.status_code == 200, first.content
+    ledger = DiscoverDailyRunLedger.objects.get(run_date="2026-12-10")
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 30, tzinfo=UTC)
+    assert ledger.items_created == 13
+
+    older_trusted = _payload(url)
+    older_trusted["run"] = _edge_run_payload(
+        "2026-12-10T05:00:00Z",
+        item_count=11,
+        jev_input_tokens=1200,
+        completion_time_source="daily_run_marker",
+        item_identity_fingerprint="older-serving-projection",
+    )
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=older_trusted)
+    assert replay.status_code == 200, replay.content
+    ledger.refresh_from_db()
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 30, tzinfo=UTC)
+    assert ledger.items_created == 13
+    assert ledger.jev_input_tokens == 1600
 
 
 def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sync_client, monkeypatch):

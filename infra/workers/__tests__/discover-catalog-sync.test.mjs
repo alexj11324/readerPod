@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   DJANGO_CATALOG_SYNC_TIMEOUT_MS,
+  catalogItemIdentityFingerprint,
+  catalogItemsFingerprint,
   discoverCatalogRunPayload,
   drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
@@ -1018,6 +1020,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       sync_key: "full:2026-12-10",
       run_date: "2026-12-10",
       item_count: 1,
+      run_item_identity_fingerprint: await catalogItemIdentityFingerprint([catalogItem]),
       run_generated_at: "2026-12-10T06:30:00.000Z",
       synced_at: "2026-12-10T06:35:00.000Z",
     }));
@@ -1030,6 +1033,38 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(queue.messages.length, 1);
     assert.equal(queue.messages[0].body.run.generated_at, "2026-12-10T05:00:00.000Z");
     assert.equal(queue.messages[0].body.run.completion_time_source, "daily_run_marker");
+  });
+
+
+  it("does not requeue an older trusted snapshot over a newer different projection", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/daily-run/v1/2026-12-10.json", JSON.stringify({
+      run_date: "2026-12-10",
+      completed_at: "2026-12-10T05:00:00.000Z",
+    }));
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      generated_at: "2026-12-10T05:30:00.000Z",
+      daily_run_date: "2026-12-10",
+      items: [catalogItem],
+    }));
+    const successKey = "discover/pg_sync_success/" + encodeURIComponent("full:2026-12-10") + ".json";
+    await bucket.put(successKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_success",
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+      item_count: 1,
+      run_item_identity_fingerprint: "newer-unpublished-projection",
+      run_generated_at: "2026-12-10T06:30:00.000Z",
+      synced_at: "2026-12-10T06:35:00.000Z",
+    }));
+
+    assert.equal(await reconcileDiscoverCatalogPgSync({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    }), "already_synced");
+    assert.equal(queue.messages.length, 0);
   });
 
   it("heals a legacy successful catalog sync whose daily run audit was never replicated", async () => {
