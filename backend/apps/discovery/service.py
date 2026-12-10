@@ -12,7 +12,7 @@ from uuid import UUID
 
 import feedparser
 import httpx
-from django.db import transaction
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Q, QuerySet
 from django.utils import timezone
 
@@ -883,14 +883,149 @@ def _get_user_recent_signals(user: UserProfile, pref: UserPreference) -> list[Us
 
 STAGE1_RECALL_LIMIT = 100
 SQL_BOUNDED_RECALL_LIMIT = 150
-_LEXICAL_TOKEN_RE = re.compile(r"[a-z0-9\u4e00-\u9fff]{3,}")
+_LEXICAL_TOKEN_RE = re.compile(r"[a-z0-9\u4e00-\u9fff]{2,}")
 _LEXICAL_STOPWORDS = frozenset(
-    {"the", "and", "for", "that", "with", "from", "this", "into", "about", "what", "how", "why", "are"}
+    {
+        "the", "and", "for", "that", "with", "from", "this", "into", "about", "what",
+        "how", "why", "are", "you", "your", "its", "our", "their", "was", "were",
+        "will", "would", "can", "could", "has", "have", "had", "not", "or", "but",
+        "all", "new",
+    }
 )
 
 
 def _tokenize_text(text: str) -> set[str]:
     return {t for t in _LEXICAL_TOKEN_RE.findall((text or "").lower()) if t not in _LEXICAL_STOPWORDS}
+
+
+@dataclass(frozen=True)
+class BM25RecallHit:
+    """Bounded managed-BM25 lexical recall hit with normalized relevance evidence."""
+
+    item: CatalogItem
+    relative_score: float
+    evidence: str
+
+
+def _ordered_lexical_query_terms(texts: list[str], max_terms: int = 8) -> list[str]:
+    """Build a bounded, TINQL-safe OR term list from internal interest/anchor evidence."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        for token in _LEXICAL_TOKEN_RE.findall((text or "").lower()):
+            if token in _LEXICAL_STOPWORDS or token in seen:
+                continue
+            seen.add(token)
+            terms.append(token)
+            if len(terms) >= max_terms:
+                return terms
+    return terms
+
+
+def _build_tinql_query(terms: list[str]) -> str:
+    """Build a precision-conscious TINQL query from pre-sanitized lowercase terms."""
+    if len(terms) >= 3:
+        return f"AT LEAST 2 OF [{' '.join(terms)}]"
+    return " OR ".join(terms)
+
+
+def _tin_indexes_available() -> bool:
+    if connection.vendor != "postgresql":
+        return False
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT to_regclass('public.discovery_catalog_title_tin'), "
+                "to_regclass('public.discovery_catalog_summary_tin')"
+            )
+            row = cursor.fetchone()
+    except DatabaseError:
+        return False
+    return bool(row and row[0] and row[1])
+
+
+def _bm25_candidate_recall(
+    *,
+    base_qs: QuerySet[CatalogItem],
+    query_texts: list[str],
+    exclude_ids: set[UUID],
+    suppression: _SuppressionFilter,
+    limit: int = SQL_BOUNDED_RECALL_LIMIT,
+) -> list[BM25RecallHit]:
+    """Recall qualified historical catalog rows through PlanetScale TIN BM25 (managed inverted index).
+
+    TIN is intentionally unavailable in plain local PostgreSQL/SQLite test databases unless the
+    TIN-compatible Lead extension is installed. In those environments Discover degrades to the
+    indexed SQL recall channels, exactly as it must if the managed index is unavailable.
+    """
+    terms = _ordered_lexical_query_terms(query_texts)
+    if not terms or not _tin_indexes_available():
+        return []
+    tinql = _build_tinql_query(terms)
+    raw_limit = max(1, min(250, limit * 2))
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.id,
+                       tin.score(c.ctid) AS bm25_score,
+                       tin.score(c.ctid) / NULLIF(tin.max_score(c.ctid), 0) AS bm25_relative
+                FROM discovery_catalog_item c
+                JOIN library_canonical_article a ON a.id = c.article_id
+                WHERE ((c.title ==> %s) OR (c.summary ==> %s))
+                  AND c.is_dead_link = FALSE
+                  AND c.is_suppressed = FALSE
+                  AND c.canonical_duplicate_of_id IS NULL
+                  AND c.triage_action IN ('pass', 'downrank', 'uncertain')
+                  AND c.rights_state <> 'withdrawn'
+                  AND a.visibility_zone = 'public'
+                  AND a.access_state IN ('public_full', 'paywall_preview', 'metadata_only')
+                ORDER BY bm25_score DESC, c.id
+                LIMIT %s
+                """,
+                [tinql, tinql, raw_limit],
+            )
+            rows = cursor.fetchall()
+    except DatabaseError as exc:
+        logger.warning(
+            "Discover BM25 recall unavailable; falling back to indexed SQL recall: %s", exc
+        )
+        return []
+
+    ids = [row[0] for row in rows]
+    items_by_id = {item.id: item for item in base_qs.filter(id__in=ids)[:250]}
+    hits: list[BM25RecallHit] = []
+    for item_id, _raw_score, relative_score in rows:
+        item = items_by_id.get(item_id)
+        if item is None or item.id in exclude_ids or suppression.is_suppressed(item):
+            continue
+        hits.append(
+            BM25RecallHit(
+                item=item,
+                relative_score=max(0.0, min(1.0, float(relative_score or 0.0))),
+                evidence="bm25_title_summary",
+            )
+        )
+        if len(hits) >= max(1, min(limit, 150)):
+            break
+    return hits
+
+
+def _merge_recall_items(
+    bounded_pool: list[CatalogItem], bm25_hits: list[BM25RecallHit]
+) -> list[CatalogItem]:
+    """Union bounded SQL and BM25 recall channels without unbounded scans or duplicate candidates."""
+    merged: list[CatalogItem] = []
+    seen: set[UUID] = set()
+    for item in bounded_pool:
+        if item.id not in seen:
+            seen.add(item.id)
+            merged.append(item)
+    for hit in bm25_hits:
+        if hit.item.id not in seen:
+            seen.add(hit.item.id)
+            merged.append(hit.item)
+    return merged
 
 
 def _active_discover_base_qs() -> QuerySet[CatalogItem]:
@@ -1090,7 +1225,8 @@ def _assemble_section_candidates(
             for a in normalize_authors(sig.catalog_item.authors):
                 author_affinity[a["slug"]] = author_affinity.get(a["slug"], 0.0) + w
 
-        # Bounded SQL recall across the FULL qualified recent catalog (NOT truncated to Top Picks!)
+        # Multi-channel recall across the qualified long-term catalog: indexed SQL recency plus
+        # managed PlanetScale TIN BM25 lexical evidence. Neither channel is truncated to Top Picks.
         bounded_pool = _sql_bounded_candidate_recall(
             base_qs=base_qs,
             exclude_ids=read_item_ids,
@@ -1098,9 +1234,21 @@ def _assemble_section_candidates(
             limit=SQL_BOUNDED_RECALL_LIMIT,
             now=now,
         )
+        interest_texts = list(preferred_topics)
+        for sig in recent_signals[:5]:
+            interest_texts.extend([sig.catalog_item.title, sig.catalog_item.summary[:400]])
+        bm25_hits = _bm25_candidate_recall(
+            base_qs=base_qs,
+            query_texts=interest_texts,
+            exclude_ids=read_item_ids,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+        )
+        bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
+        recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
 
         pre_ranked: list[tuple[float, CatalogItem, dict[str, Any]]] = []
-        for item in bounded_pool:
+        for item in recall_pool:
             matched_topics = [
                 slugify_token(str(t))
                 for t in (item.topics or [])
@@ -1111,7 +1259,8 @@ def _assemble_section_candidates(
                 a for a in normalize_authors(item.authors) if a["slug"] in author_affinity
             ]
             author_score = sum(author_affinity[a["slug"]] for a in matched_authors)
-            if topic_score <= 0.0 and author_score <= 0.0:
+            lexical_score = bm25_by_id.get(item.id, 0.0)
+            if topic_score <= 0.0 and author_score <= 0.0 and lexical_score <= 0.0:
                 continue
 
             rf = item.ranking_features or {}
@@ -1124,6 +1273,7 @@ def _assemble_section_candidates(
                 triage_action=item.triage_action,
                 topic_affinity=topic_score,
                 author_affinity=author_score,
+                lexical_relevance=lexical_score,
                 source_prior=float(rf.get("source_prior") or 0.5),
             )
             if matched_authors and author_score >= topic_score:
@@ -1133,10 +1283,17 @@ def _assemble_section_candidates(
                     "is_external_signal": False,
                     "anchor_article_id": None,
                 }
-            else:
+            elif matched_topics:
                 reason = {
                     "reason_type": "topic_match",
                     "label": f"Matches your interest in {matched_topics[0]}",
+                    "is_external_signal": False,
+                    "anchor_article_id": None,
+                }
+            else:
+                reason = {
+                    "reason_type": "lexical_interest_match",
+                    "label": "Matches your long-term reading interests",
                     "is_external_signal": False,
                     "anchor_article_id": None,
                 }
@@ -1192,9 +1349,18 @@ def _assemble_section_candidates(
             limit=SQL_BOUNDED_RECALL_LIMIT,
             now=now,
         )
+        bm25_hits = _bm25_candidate_recall(
+            base_qs=base_qs,
+            query_texts=[anchor.title, anchor.summary[:600]],
+            exclude_ids=exclude_ids,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+        )
+        bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
+        recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
 
         scored_related: list[tuple[float, CatalogItem, dict[str, Any]]] = []
-        for item in bounded_pool:
+        for item in recall_pool:
             rel_row = persisted_related.get(item.id)
             if rel_row is not None and rel_row.validated_duplicate:
                 continue
@@ -1202,12 +1368,14 @@ def _assemble_section_candidates(
             item_tokens = _tokenize_text(f"{item.title} {item.summary}")
             lex_overlap = len(anchor_tokens & item_tokens)
             jev_rel_score = rel_row.related_score if rel_row is not None else 0.0
-            if overlap == 0 and lex_overlap < 2 and jev_rel_score < 0.45:
+            bm25_score = bm25_by_id.get(item.id, 0.0)
+            if overlap == 0 and lex_overlap < 2 and jev_rel_score < 0.45 and bm25_score < 0.25:
                 continue
 
             rf = item.ranking_features or {}
             score = (
                 (jev_rel_score * 3.5)
+                + (bm25_score * 2.4)
                 + (overlap * 1.3)
                 + (min(lex_overlap, 6) * 0.45)
                 + compute_discover_rank_score(

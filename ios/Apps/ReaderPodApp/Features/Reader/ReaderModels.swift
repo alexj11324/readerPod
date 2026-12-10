@@ -56,6 +56,7 @@ public enum DiscoverReasonKind: String, Sendable {
     case becauseYouRead = "because_you_read"
     case favoriteAuthor = "favorite_author"
     case topicMatch = "topic_match"
+    case lexicalInterestMatch = "lexical_interest_match"
     case timelessClassic = "timeless_classic"
 
     public var iconName: String {
@@ -66,6 +67,7 @@ public enum DiscoverReasonKind: String, Sendable {
         case .becauseYouRead: return "text.book.closed"
         case .favoriteAuthor: return "person.crop.circle"
         case .topicMatch: return "tag"
+        case .lexicalInterestMatch: return "text.magnifyingglass"
         case .timelessClassic: return "clock.arrow.circlepath"
         }
     }

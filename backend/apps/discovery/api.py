@@ -46,6 +46,7 @@ ReasonTypeLiteral = Literal[
     "because_you_read",
     "favorite_author",
     "topic_match",
+    "lexical_interest_match",
     "timeless_classic",
 ]
 FeedbackActionLiteral = Literal["not_interested", "undo_not_interested"]

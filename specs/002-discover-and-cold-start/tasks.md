@@ -19,6 +19,7 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 - [ ] V2-007 Implement TypeSafe Jev System One engine (`backend/apps/discovery/jev/client.py`, `questions.py`, `scoring.py`) with `$5/mo` hard budget cap, 429 `Retry-After` backoff, privacy guard, truth-table triage, composite scoring, semantic dedup, and selective rerank
 - [ ] V2-008 Implement free-first daily supply pipeline (`backend/apps/discovery/supply.py`), bounded SQL recall (`backend/apps/discovery/service.py`), snapshot caching, and offline eval + 7-day zero-background-AI verification gate (`backend/apps/discovery/evals.py`, `scripts/discover-v2-gate.sh`)
 - [ ] V2-009 Verify iOS client DTO compatibility (`published_at: null`, empty `summary`, `content_kind`, zero background AI on save/open/refresh/sync) and run all architecture/contract/test gates
+- [ ] V2-010 Implement managed PlanetScale TIN BM25 long-term catalog recall (`backend/apps/discovery/migrations/0009_catalog_tin_bm25.py`, `backend/apps/discovery/service.py`) merged with SQL channels for `For You` / `Because You Read`, including deterministic fallback tests and post-deploy live TIN verification
 **Prerequisites**: `spec.md`, `plan.md`, `data-model.md`, `contracts/discover-api.yaml`, and `001-article-import-and-library` canonical article & `Queue` contracts
 
 ## Format: `[ID] [P?] [Story] Description`

@@ -358,6 +358,7 @@ def compute_discover_rank_score(
     topic_affinity: float = 0.0,
     author_affinity: float = 0.0,
     external_trend_boost: float = 0.0,
+    lexical_relevance: float = 0.0,
     source_prior: float = 0.5,
     jev_rerank_score: float | None = None,
 ) -> float:
@@ -381,6 +382,7 @@ def compute_discover_rank_score(
         + (min(topic_affinity, 5.0) * 0.45)
         + (min(author_affinity, 5.0) * 0.65)
         + (min(external_trend_boost, 2.0) * 0.35)
+        + (min(max(lexical_relevance, 0.0), 1.0) * 0.85)
     )
     if jev_rerank_score is not None:
         score += jev_rerank_score * 1.2
