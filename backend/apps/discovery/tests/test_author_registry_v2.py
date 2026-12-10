@@ -25,10 +25,13 @@ from apps.discovery.author_enrichment import (
     match_rsshub_radar_route,
 )
 from apps.discovery.models import (
+    AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+    ArticleDiscoveryEvidence,
     AuthorArticle,
     AuthorEnrichmentJob,
     AuthorIdentity,
     AuthorProfile,
+    CatalogItem,
     DiscoverySource,
     EditorialPick,
     PublisherProfile,
@@ -49,6 +52,7 @@ from apps.discovery.service import (
     get_related_catalog_items,
     ingest_editorial_seed,
 )
+from apps.library.models import CanonicalArticle
 
 pytestmark = pytest.mark.django_db
 
@@ -318,6 +322,8 @@ def test_author_article_unique_constraint_and_catalog_linking():
         acquisition_layer="rsshub",
     )
     assert len(coauthor_saved) == 1
+    catalog_item.refresh_from_db()
+    assert {a["name"] for a in catalog_item.authors} == {"Elena Rostova", "Marcus Vance"}
 
     # Duplicate (author, url_hash) at raw DB level raises IntegrityError
     with pytest.raises(IntegrityError):
@@ -328,6 +334,192 @@ def test_author_article_unique_constraint_and_catalog_linking():
             title="Duplicate",
             source_domain="indie-essays.example",
         )
+
+
+def test_author_bibliography_enters_long_term_catalog_and_survives_rotation():
+    published = timezone.now() - timedelta(days=800)
+    author = resolve_or_upsert_author(
+        display_name="Mira Chen",
+        primary_domain="letters.example",
+        feed_url="https://letters.example/feed.xml",
+    ).author
+
+    saved = upsert_author_articles(
+        author,
+        [
+            {
+                "title": "An Old Systems Essay",
+                "url": "https://letters.example/posts/old-systems-essay",
+                "summary": "A durable essay discovered from the author archive.",
+                "published_at": published,
+                "cover_image_url": "https://letters.example/images/old-systems.jpg",
+                "reading_time_minutes": 14,
+            }
+        ],
+        acquisition_layer="native_rss",
+    )
+
+    assert len(saved) == 1
+    item = CatalogItem.objects.get(url_hash=saved[0].url_hash)
+    assert saved[0].catalog_item_id == item.id
+    assert saved[0].canonical_article_id == item.article_id
+    assert item.article.access_state == "metadata_only"
+    assert item.rights_state == CatalogItem.RightsState.METADATA_ONLY
+    assert item.rights_basis == "author_feed_or_archive_metadata_only"
+    assert item.quality_score is None
+    assert item.published_at == published
+    assert item.source is not None
+    assert item.source.discovery_method == AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+    assert ArticleDiscoveryEvidence.objects.filter(
+        catalog_item=item,
+        source=item.source,
+        evidence_url="https://letters.example/feed.xml",
+    ).exists()
+
+    # The bounded author first-page/cache may rotate, but the long-term catalog row must remain.
+    saved[0].delete()
+    assert CatalogItem.objects.filter(id=item.id).exists()
+
+
+def test_author_bibliography_preserves_original_curated_source_and_adds_evidence():
+    from apps.extraction.security import canonicalize_url
+
+    curated_source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.CURATED_LIST,
+        name="Curated Essay Index",
+        feed_url="https://shared.example/feed.xml",
+        site_domain="curated.example",
+    )
+    canonical_url, url_hash = canonicalize_url("https://shared.example/posts/shared-essay")
+    article = CanonicalArticle.objects.create(
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        canonical_url=canonical_url,
+        source_domain="shared.example",
+        title="Shared Essay",
+        authors=[],
+        detected_language="und",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    item = CatalogItem.objects.create(
+        article=article,
+        source=curated_source,
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        title="Shared Essay",
+        authors=[],
+        source_name="Curated Essay Index",
+        source_domain="shared.example",
+        detected_language="und",
+        rights_state=CatalogItem.RightsState.METADATA_ONLY,
+    )
+    author = resolve_or_upsert_author(
+        display_name="Shared Writer",
+        primary_domain="shared.example",
+        feed_url="https://shared.example/feed.xml",
+    ).author
+
+    saved = upsert_author_articles(
+        author,
+        [{"title": "Shared Essay", "url": "https://shared.example/posts/shared-essay"}],
+    )
+
+    item.refresh_from_db()
+    assert len(saved) == 1
+    assert saved[0].catalog_item_id == item.id
+    assert item.source_id == curated_source.id
+    assert any(a.get("name") == "Shared Writer" for a in item.authors)
+    author_source = DiscoverySource.objects.get(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD)
+    assert author_source.id != curated_source.id
+    assert ArticleDiscoveryEvidence.objects.filter(
+        catalog_item=item,
+        source=author_source,
+        evidence_url="https://shared.example/feed.xml",
+    ).exists()
+
+
+def test_author_bibliography_sources_do_not_consume_daily_supply_budget():
+    from apps.discovery.supply import HttpConditionalResponse, run_daily_discover_pipeline
+
+    author = resolve_or_upsert_author(
+        display_name="Budgeted Writer",
+        primary_domain="budgeted.example",
+        feed_url="https://budgeted.example/feed.xml",
+    ).author
+    upsert_author_articles(
+        author,
+        [{"title": "Archive Essay", "url": "https://budgeted.example/posts/archive-essay"}],
+    )
+    bibliography_source = DiscoverySource.objects.get(
+        discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+    )
+    normal_source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Normal Daily Supply",
+        feed_url="https://daily.example/feed.xml",
+        site_domain="daily.example",
+    )
+
+    fetch_log: list[str] = []
+
+    def fake_fetcher(url: str, etag: str | None, last_modified: str | None, timeout: float):
+        fetch_log.append(url)
+        return HttpConditionalResponse(
+            status_code=200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel>
+            <item><title>Daily Essay</title><link>https://daily.example/posts/one</link></item>
+            </channel></rss>""",
+        )
+
+    class DisabledJev:
+        is_configured = False
+
+    ledger = run_daily_discover_pipeline(
+        run_date="2026-12-11",
+        fetcher=fake_fetcher,
+        jev_client=DisabledJev(),
+    )
+
+    assert bibliography_source.feed_url not in fetch_log
+    assert normal_source.feed_url in fetch_log
+    assert ledger.sources_eligible == 1
+
+
+def test_author_catalog_backfill_migration_links_preexisting_rows():
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    from apps.extraction.security import canonicalize_url
+
+    migration = importlib.import_module("apps.discovery.migrations.0013_backfill_author_catalog")
+    author = resolve_or_upsert_author(
+        display_name="Legacy Writer",
+        primary_domain="legacy.example",
+        feed_url="https://legacy.example/feed.xml",
+    ).author
+    _, legacy_hash = canonicalize_url("https://legacy.example/posts/preexisting")
+    row = AuthorArticle.objects.create(
+        author=author,
+        canonical_url="https://legacy.example/posts/preexisting",
+        url_hash=legacy_hash,
+        title="Preexisting Archive Essay",
+        source_domain="legacy.example",
+        summary="Already approved author bibliography metadata.",
+    )
+
+    migration.backfill_author_catalog(django_apps, None)
+
+    row.refresh_from_db()
+    assert row.catalog_item is not None
+    assert row.canonical_article is not None
+    assert row.catalog_item.rights_state == CatalogItem.RightsState.METADATA_ONLY
+    assert row.catalog_item.source is not None
+    assert row.catalog_item.source.discovery_method == AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+    assert ArticleDiscoveryEvidence.objects.filter(
+        catalog_item=row.catalog_item,
+        daily_run_date="author_backfill",
+    ).exists()
 
 
 # ---------------------------------------------------------------------------

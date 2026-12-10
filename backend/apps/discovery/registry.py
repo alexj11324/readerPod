@@ -19,13 +19,21 @@ from django.db.models import F
 from django.utils import timezone
 
 from apps.discovery.models import (
+    AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+    ArticleDiscoveryEvidence,
     AuthorArticle,
     AuthorIdentity,
     AuthorProfile,
     CatalogItem,
+    DiscoverySource,
     PublisherProfile,
 )
-from apps.extraction.security import UnsafeURLError, assert_safe_public_url, canonicalize_url
+from apps.extraction.security import (
+    UnsafeURLError,
+    assert_safe_public_url,
+    canonicalize_url,
+    detect_source_type,
+)
 from apps.library.models import CanonicalArticle
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -804,6 +812,207 @@ def upsert_author_identity(
     return existing, False
 
 
+def _author_bibliography_evidence_url(author: AuthorProfile) -> str:
+    """Best stable evidence URL for the already-approved author acquisition channel."""
+    if author.feed_url:
+        return author.feed_url
+    identity = author.identities.exclude(feed_url="").first() or author.identities.exclude(profile_url="").first()
+    if identity is not None:
+        return identity.feed_url or identity.profile_url
+    if author.personal_website:
+        return author.personal_website
+    if author.primary_domain:
+        return f"https://{author.primary_domain}/"
+    return f"urn:readerpod:author:{author.id}:bibliography"
+
+
+def _author_bibliography_source_key(evidence_url: str) -> str:
+    """Stable logical channel key for one shared author/media acquisition entrance.
+
+    `DiscoverySource.feed_url` is unique and non-null, so reusing the real feed URL here would
+    collide with — or silently masquerade as — an existing daily curated source. The real feed,
+    archive, or profile URL is preserved in `ArticleDiscoveryEvidence.evidence_url`; this URN is
+    only a deterministic provenance-channel key shared by coauthors using the same entrance.
+    """
+    if evidence_url.startswith(("http://", "https://")):
+        try:
+            key_input = canonicalize_url(evidence_url)[0]
+        except ValueError:
+            key_input = evidence_url
+    else:
+        key_input = evidence_url
+    digest = hashlib.sha256(key_input.encode("utf-8")).hexdigest()[:32]
+    return f"urn:readerpod:author-bibliography:{digest}"
+
+
+def _author_bibliography_discovery_source(author: AuthorProfile) -> DiscoverySource:
+    """Register the independent author/media acquisition channel without adding it to daily supply.
+
+    Multiple authors on the same publication converge on one logical source row instead of
+    duplicate per-author feed entries. Rows created here are marked `author_bibliography_backfill`;
+    the daily Discover pipeline explicitly excludes that method so author/history retention cannot
+    consume the 420–700 recommendation budget.
+    """
+    evidence_url = _author_bibliography_evidence_url(author)
+    domain = normalize_domain(evidence_url) or author.primary_domain or "authors.local"
+    source, _ = DiscoverySource.objects.get_or_create(
+        feed_url=_author_bibliography_source_key(evidence_url),
+        defaults={
+            "source_kind": DiscoverySource.SourceKind.RSS,
+            "source_category": DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+            "name": f"Author bibliography: {domain}"[:255],
+            "site_domain": domain,
+            "display_scope": DiscoverySource.DisplayScope.METADATA_AND_EXCERPT,
+            "discovery_method": AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+            "is_active": True,
+            "daily_candidate_budget": 1,
+        },
+    )
+    return source
+
+
+def _catalog_content_kind_for_author_work(content_kind: str) -> str | None:
+    if content_kind == "book":
+        return None
+    if content_kind == "podcast":
+        return CatalogItem.ContentKind.PODCAST_EPISODE
+    if content_kind == "x_article":
+        return CatalogItem.ContentKind.X_ARTICLE
+    if content_kind == "video":
+        return CatalogItem.ContentKind.VIDEO
+    return CatalogItem.ContentKind.ARTICLE
+
+
+def _append_author_attribution(item: CatalogItem, article: CanonicalArticle, display_name: str) -> None:
+    """Preserve true multi-author relationships when coauthors upsert the same canonical work."""
+    clean_name = display_name.strip()
+    if not clean_name:
+        return
+    item_changed = False
+    article_changed = False
+    if not any(
+        str(a.get("name", "") if isinstance(a, dict) else a).casefold() == clean_name.casefold()
+        for a in item.authors or []
+    ):
+        slug = re.sub(r"[^a-z0-9]+", "-", clean_name.lower()).strip("-") or "unknown"
+        item.authors = list(item.authors or []) + [{"name": clean_name, "slug": slug}]
+        item_changed = True
+    if not any(str(a).casefold() == clean_name.casefold() for a in article.authors or []):
+        article.authors = list(article.authors or []) + [clean_name]
+        article_changed = True
+    if item_changed:
+        item.save(update_fields=["authors", "updated_at"])
+    if article_changed:
+        article.save(update_fields=["authors", "updated_at"])
+
+
+def _upsert_author_article_catalog_entry(
+    author: AuthorProfile,
+    entry: dict[str, Any],
+    *,
+    source: DiscoverySource,
+) -> tuple[CatalogItem, CanonicalArticle] | None:
+    """Persist an approved author-work metadata record in the long-term Zone A catalog.
+
+    This records metadata and provenance only: it performs no network fetch, body extraction,
+    Jev inference, embedding, translation, summary, TTS, or STT. Once upserted, the catalog row
+    is authoritative long-term metadata and survives later author-first-page/R2 cache rotation.
+    """
+    catalog_kind = _catalog_content_kind_for_author_work(entry["content_kind"])
+    if catalog_kind is None:
+        return None
+
+    article, _ = CanonicalArticle.objects.get_or_create(
+        url_hash=entry["url_hash"],
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        defaults={
+            "source_type": detect_source_type(entry["canonical_url"]),
+            "canonical_url": entry["canonical_url"],
+            "source_domain": entry["source_domain"],
+            "title": entry["title"][:500],
+            "authors": [author.display_name],
+            "published_at": entry["published_at"],
+            "detected_language": entry["detected_language"],
+            "access_state": CanonicalArticle.AccessState.METADATA_ONLY,
+            "word_count": entry["reading_time_minutes"] * 225,
+        },
+    )
+    if article.access_state not in {
+        CanonicalArticle.AccessState.PUBLIC_FULL,
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        CanonicalArticle.AccessState.METADATA_ONLY,
+    }:
+        return None
+
+    audio_enclosure = entry["audio_url"] if len(entry["audio_url"] or "") <= 1000 else ""
+    item, _ = CatalogItem.objects.get_or_create(
+        url_hash=entry["url_hash"],
+        defaults={
+            "article": article,
+            "source": source,
+            "canonical_url": entry["canonical_url"],
+            "title": entry["title"][:500],
+            "summary": entry["summary"][:320],
+            "cover_image_url": entry["cover_image_url"] or None,
+            "authors": [
+                {
+                    "name": author.display_name,
+                    "slug": re.sub(r"[^a-z0-9]+", "-", author.display_name.lower()).strip("-") or "unknown",
+                }
+            ],
+            "source_name": entry["source_name"] or entry["source_domain"],
+            "source_domain": entry["source_domain"],
+            "detected_language": entry["detected_language"],
+            "topics": [],
+            "reading_time_minutes": entry["reading_time_minutes"],
+            "published_at": entry["published_at"],
+            "discovered_at": timezone.now(),
+            "quality_score": None,
+            "quality_score_source": "",
+            "content_kind": catalog_kind,
+            "rights_state": CatalogItem.RightsState.METADATA_ONLY,
+            "rights_basis": "author_feed_or_archive_metadata_only",
+            "content_hash": entry["url_hash"],
+            "audio_enclosure_url": audio_enclosure,
+        },
+    )
+
+    # Coauthor jobs may concurrently upsert the same canonical work from the same shared
+    # publication feed. Lock both rows before sparse JSON/metadata updates so multi-author
+    # attribution is merged rather than overwritten by a last-writer-wins JSON update.
+    item = CatalogItem.objects.select_for_update().get(pk=item.pk)
+    article = CanonicalArticle.objects.select_for_update().get(pk=article.pk)
+
+    update_fields: list[str] = []
+    if not item.summary and entry["summary"]:
+        item.summary = entry["summary"][:320]
+        update_fields.append("summary")
+    if not item.cover_image_url and entry["cover_image_url"]:
+        item.cover_image_url = entry["cover_image_url"]
+        update_fields.append("cover_image_url")
+    if item.published_at is None and entry["published_at"] is not None:
+        item.published_at = entry["published_at"]
+        update_fields.append("published_at")
+    if not item.audio_enclosure_url and audio_enclosure:
+        item.audio_enclosure_url = audio_enclosure
+        update_fields.append("audio_enclosure_url")
+    if item.source_id is None:
+        item.source = source
+        update_fields.append("source")
+    if update_fields:
+        item.save(update_fields=[*update_fields, "updated_at"])
+
+    _append_author_attribution(item, article, author.display_name)
+    evidence_url = _author_bibliography_evidence_url(author)
+    ArticleDiscoveryEvidence.objects.get_or_create(
+        catalog_item=item,
+        source=source,
+        daily_run_date=timezone.now().strftime("%Y-%m-%d"),
+        defaults={"evidence_url": evidence_url},
+    )
+    return item, article
+
+
 @transaction.atomic
 def upsert_author_articles(
     author: AuthorProfile,
@@ -854,6 +1063,7 @@ def upsert_author_articles(
         published_at = _parse_optional_datetime(raw.get("published_at"))
         raw_rt = raw.get("reading_time_minutes")
         reading_time_minutes = max(1, int(raw_rt)) if isinstance(raw_rt, int) and raw_rt > 0 else 5
+        detected_language = str(raw.get("detected_language") or raw.get("language") or "und").strip()[:16] or "und"
         layer = str(raw.get("acquisition_layer") or acquisition_layer or "rsshub").strip()[:32]
 
         normalized_entries.append(
@@ -869,6 +1079,7 @@ def upsert_author_articles(
                 "cover_image_url": cover_image_url,
                 "published_at": published_at,
                 "reading_time_minutes": reading_time_minutes,
+                "detected_language": detected_language,
                 "acquisition_layer": layer,
             }
         )
@@ -888,6 +1099,14 @@ def upsert_author_articles(
             visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
         ).only("id", "url_hash")
     }
+
+    bibliography_source = _author_bibliography_discovery_source(author)
+    for entry in normalized_entries:
+        linked = _upsert_author_article_catalog_entry(author, entry, source=bibliography_source)
+        if linked is not None:
+            catalog_item, canonical_article = linked
+            catalog_by_hash[entry["url_hash"]] = catalog_item
+            canonical_by_hash[entry["url_hash"]] = canonical_article
 
     persisted: list[AuthorArticle] = []
     for entry in normalized_entries:
