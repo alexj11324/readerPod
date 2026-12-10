@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   discoverOfficialArchiveFeedArticles,
+  didFetchPrimaryBibliographySource,
   extractArticlesFromHtml,
   handleAuthorResolve,
   isArticleStrictlyForXAuthor,
   isXHost,
+  layer1DiscoveryRecoveredWorks,
   parsePublicXArticlesHtml,
 } from "../authors.ts";
-import { fetchAndParseFeed } from "../author-rsshub.ts";
+import { discoverAuthorViaLayer1, fetchAndParseFeed } from "../author-rsshub.ts";
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("isArticleStrictlyForXAuthor rejects foreign X authors (Thariq, OpenAI Developers) for dominik kundel", () => {
@@ -732,6 +734,80 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe("primary bibliography source provenance", () => {
+  it("accepts successful same-publisher RSSHub route provenance without requiring HTTP feed ledger evidence", () => {
+    assert.equal(
+      didFetchPrimaryBibliographySource({
+        domain: "nytimes.com",
+        profileUrl: "https://www.nytimes.com/by/sven-beckert",
+        feedUrl: null,
+        rsshubRoute: "/nytimes/author/sven-beckert",
+        rsshubRouteSourceUrl: "https://www.nytimes.com/by/sven-beckert",
+        fetchedPageUrls: [],
+      }),
+      true,
+      "container transport has no public feed URL to ledger, but a successful route result is itself fetch evidence"
+    );
+  });
+
+  it("carries Radar source provenance independently of RSSHub transport", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://www.nytimes.com/by/sven-beckert";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              www: [{ title: "New York Times author", source: ["/by/:byline"], target: "/nytimes/author/:byline" }],
+            },
+          });
+        }
+        if (url === "https://rsshub.test/nytimes/author/sven-beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>NYT</title><item><title>Article</title><link>https://www.nytimes.com/article</link><dc:creator>Sven Beckert</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await discoverAuthorViaLayer1(
+        {
+          domain: "nytimes.com",
+          authorName: "Sven Beckert",
+          isPersonalSite: false,
+          profileUrl: archiveUrl,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(result.rsshubRoute, "/nytimes/author/sven-beckert");
+      assert.equal(result.rsshubRouteSourceUrl, archiveUrl);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not treat metadata-only Layer 1 feeds as recovered archive works", () => {
+    assert.equal(layer1DiscoveryRecoveredWorks({ layer: "rsshub", articles: [] }), false);
+    assert.equal(layer1DiscoveryRecoveredWorks({ layer: "rsshub", articles: [{}] }), true);
+    assert.equal(layer1DiscoveryRecoveredWorks({ layer: "none", articles: [{}] }), false);
+  });
+
+  it("rejects secondary-publisher RSSHub route provenance as primary-source evidence", () => {
+    assert.equal(
+      didFetchPrimaryBibliographySource({
+        domain: "aeon.co",
+        profileUrl: "https://aeon.co/users/sven-beckert",
+        feedUrl: null,
+        rsshubRoute: "/nytimes/author/sven-beckert",
+        rsshubRouteSourceUrl: "https://www.nytimes.com/by/sven-beckert",
+        fetchedPageUrls: [],
+      }),
+      false
+    );
   });
 });
 

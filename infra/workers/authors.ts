@@ -3759,11 +3759,16 @@ function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): b
   return true;
 }
 
-function didFetchPrimaryBibliographySource(params: {
+export function layer1DiscoveryRecoveredWorks(layer1: { layer: "rsshub" | "native_rss" | "none"; articles: ReadonlyArray<unknown> }): boolean {
+  return layer1.layer !== "none" && layer1.articles.length > 0;
+}
+
+export function didFetchPrimaryBibliographySource(params: {
   domain: string;
   feedUrl: string | null;
   profileUrl: string | null;
   rsshubRoute?: string | null;
+  rsshubRouteSourceUrl?: string | null;
   fetchedPageUrls?: string[];
 }): boolean {
   const recordDomain = normalizeRegistryDomain(params.domain);
@@ -3790,16 +3795,17 @@ function didFetchPrimaryBibliographySource(params: {
     const canonical = normalizeArchivePageUrl(candidate);
     if (canonical && fetched.has(canonical)) return true;
   }
-  const routePath = (params.rsshubRoute || "").split("?")[0].replace(/\/+$/, "");
-  if (routePath && params.profileUrl && normalizeRegistryDomain(params.profileUrl) === recordDomain) {
-    for (const fetchedUrl of fetched) {
-      try {
-        const fetchedPath = new URL(fetchedUrl).pathname.replace(/\/+$/, "");
-        if (fetchedPath === routePath) return true;
-      } catch {
-        // ignore malformed ledger entries
-      }
-    }
+  if (
+    params.rsshubRoute &&
+    params.profileUrl &&
+    normalizeRegistryDomain(params.profileUrl) === recordDomain &&
+    params.rsshubRouteSourceUrl &&
+    normalizeRegistryDomain(params.rsshubRouteSourceUrl) === recordDomain
+  ) {
+    // A successful RSSHub route result is itself proof that the route was fetched in both HTTP
+    // and container transports. Require primary-domain route provenance so a secondary publisher's
+    // successful cross-media route cannot masquerade as the primary bibliography source.
+    return true;
   }
   return false;
 }
@@ -4164,6 +4170,7 @@ async function finalizeAndPersistAuthorRecord(
     feedUrl: string | null;
     profileUrl: string | null;
     rsshubRoute: string | null;
+    rsshubRouteSourceUrl?: string | null;
     bio: string | null;
     sameAs: string[];
     articles: ResolvedAuthorArticle[];
@@ -4428,6 +4435,7 @@ async function finalizeAndPersistAuthorRecord(
         feedUrl: resolvedFeedUrl,
         profileUrl: resolvedProfileUrl,
         rsshubRoute: resolvedRsshubRoute,
+        rsshubRouteSourceUrl: params.rsshubRouteSourceUrl,
         fetchedPageUrls: mergedLedgers.fetchedPageUrls,
       }),
     source: resolvedAvatarSource,
@@ -5001,6 +5009,7 @@ async function enrichMultiAuthorWriter(
   let bio: string | null = null;
   let feedUrl: string | null = null;
   let rsshubRoute: string | null = null;
+  let rsshubRouteSourceUrl: string | null = null;
   let publisherAuthorProfileUrl: string | null = null;
   const knownPublisherLogos = new Set<string>();
   const sameAs = new Set<string>();
@@ -5269,7 +5278,10 @@ async function enrichMultiAuthorWriter(
 
   let effectiveLayer1Kind: "rsshub" | "native_rss" | "none" = layer1.layer;
 
-  if (layer1.rsshubRoute) rsshubRoute = layer1.rsshubRoute;
+  if (layer1.rsshubRoute) {
+    rsshubRoute = layer1.rsshubRoute;
+    rsshubRouteSourceUrl = layer1DiscoveryRecoveredWorks(layer1) ? layer1.rsshubRouteSourceUrl || null : null;
+  }
   if (
     layer1.feedUrl &&
     (layer1.layer === "rsshub" || isAuthorScopedFeedUrl(layer1.feedUrl, rawAuthor))
@@ -5467,12 +5479,19 @@ async function enrichMultiAuthorWriter(
         }
 
         if (postLayer1 && postLayer1.layer !== "none") {
-          for (const resolvedProfileUrl of [fc.profileUrl, postProfilePage?.finalUrl]) {
-            const resolvedProfileKey = resolvedProfileUrl ? canonicalizeArticleUrlForDedup(resolvedProfileUrl) : null;
-            if (resolvedProfileKey) layer1ResolvedProfileKeys.add(resolvedProfileKey);
+          if (layer1DiscoveryRecoveredWorks(postLayer1)) {
+            for (const resolvedProfileUrl of [fc.profileUrl, postProfilePage?.finalUrl]) {
+              const resolvedProfileKey = resolvedProfileUrl ? canonicalizeArticleUrlForDedup(resolvedProfileUrl) : null;
+              if (resolvedProfileKey) layer1ResolvedProfileKeys.add(resolvedProfileKey);
+            }
           }
           effectiveLayer1Kind = postLayer1.layer;
-          if (postLayer1.rsshubRoute && !rsshubRoute) rsshubRoute = postLayer1.rsshubRoute;
+          if (postLayer1.rsshubRoute && !rsshubRoute) {
+            rsshubRoute = postLayer1.rsshubRoute;
+            rsshubRouteSourceUrl = layer1DiscoveryRecoveredWorks(postLayer1)
+              ? postLayer1.rsshubRouteSourceUrl || fc.profileUrl || null
+              : null;
+          }
           if (
             postLayer1.feedUrl &&
             (postLayer1.layer === "rsshub" || isAuthorScopedFeedUrl(postLayer1.feedUrl, rawAuthor))
@@ -5623,6 +5642,7 @@ async function enrichMultiAuthorWriter(
       feedUrl,
       profileUrl: publisherAuthorProfileUrl,
       rsshubRoute,
+      rsshubRouteSourceUrl,
       bio,
       sameAs: Array.from(sameAs).slice(0, 20),
       articles: finalArticles,

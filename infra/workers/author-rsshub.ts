@@ -104,6 +104,8 @@ export interface Layer1AuthorDiscoveryResult {
   layer: "rsshub" | "native_rss" | "none";
   feedUrl: string | null;
   rsshubRoute: string | null;
+  /** Source page whose Radar match produced rsshubRoute; present whether transport is HTTP or container. */
+  rsshubRouteSourceUrl?: string | null;
   profileUrl: string | null;
   avatarUrl: string | null;
   bio: string | null;
@@ -1439,6 +1441,7 @@ export async function discoverAuthorViaLayer1(
   // 1. RSSHub / RSSHub Radar (HTTP RSSHUB_BASE_URL priority, else serverless RSSHUB_CONTAINER)
   if (transport.kind !== "none") {
     let matchedRoute: string | null = null;
+    let matchedRouteSourceUrl: string | null = null;
     const callerKeepsWarm = Boolean(env?.RSSHUB_KEEP_WARM);
     let wokeContainerForColdRadar = false;
 
@@ -1462,7 +1465,10 @@ export async function discoverAuthorViaLayer1(
         );
         for (const target of targetCandidates) {
           matchedRoute = matchRssHubRadarRoute(radarRules, target);
-          if (matchedRoute) break;
+          if (matchedRoute) {
+            matchedRouteSourceUrl = target;
+            break;
+          }
         }
       }
       if (!matchedRoute) {
@@ -1472,6 +1478,7 @@ export async function discoverAuthorViaLayer1(
           profileUrl,
           sameAs: input.sameAs,
         });
+        if (matchedRoute) matchedRouteSourceUrl = profileUrl || input.homepageUrl || input.articleUrl || null;
       }
 
       if (matchedRoute) {
@@ -1505,6 +1512,7 @@ export async function discoverAuthorViaLayer1(
             layer: "rsshub",
             feedUrl: reportedFeedUrl,
             rsshubRoute: matchedRoute,
+            rsshubRouteSourceUrl: matchedRouteSourceUrl,
             profileUrl,
             avatarUrl: parsed.avatarUrl,
             bio: parsed.bio,
