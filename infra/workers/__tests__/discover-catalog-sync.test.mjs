@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   DJANGO_CATALOG_SYNC_TIMEOUT_MS,
+  discoverCatalogRunPayload,
   drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
   handleDiscoverCatalogPgSyncQueue,
@@ -154,6 +155,91 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(sent, true);
     assert.equal(queue.messages.length, 1);
     assert.equal(queue.messages[0].body.queued_at, prepared.queued_at);
+  });
+
+  it("replicates point-in-time daily run metrics even after the serving snapshot rotates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    const snapshot = {
+      version: 1,
+      generated_at: "2026-12-10T05:00:00.000Z",
+      daily_run_date: "2026-12-10",
+      source_count: 7,
+      synced_sources: 6,
+      skipped_inactive_sources: ["inactive-source"],
+      failed_sources: ["failed-source"],
+      item_count: 1,
+      daily_candidate_count: 42,
+      xworkmind_item_count: 2,
+      podcast_item_count: 3,
+      jev_route_mode: "cloudflare_ai_binding",
+      jev_enriched_count: 1,
+      jev_total_assessed_count: 1,
+      jev_batch_request_count: 2,
+      jev_input_tokens: 1200,
+      jev_output_tokens: 180,
+      jev_estimated_cost_usd: 0.000012,
+      jev_last_error: null,
+      items: [catalogItem],
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+    const sent = await enqueueDiscoverCatalogPgSync(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      {
+        sync_key: "full:2026-12-10",
+        run_date: "2026-12-10",
+        run: discoverCatalogRunPayload(snapshot),
+      }
+    );
+    assert.equal(sent, true);
+
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({
+      ...snapshot,
+      generated_at: "2026-12-11T05:00:00.000Z",
+      daily_run_date: "2026-12-11",
+      source_count: 99,
+      jev_input_tokens: 9999,
+    }));
+    const drained = await drainDiscoverCatalogPgSyncOutbox({
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    });
+    assert.equal(drained, 0, "the original queue message is already published and not due for republication");
+
+    const calls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    };
+    const events = [];
+    const message = {
+      body: queue.messages[0].body,
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        {
+          CONTENT_BUCKET: bucket,
+          BACKEND_ORIGIN: "https://django.example.internal",
+          WORKER_SHARED_SECRET: "test-secret",
+        },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["ack"]);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].run.generated_at, "2026-12-10T05:00:00.000Z");
+    assert.equal(calls[0].run.source_count, 7);
+    assert.equal(calls[0].run.jev_input_tokens, 1200);
+    assert.equal(calls[0].run.jev_estimated_cost_usd, 0.000012);
+    assert.equal(calls[0].run.zero_background_ai.translation_calls, 0);
   });
 
   it("does not send a replication message when the durable outbox write fails", async () => {
