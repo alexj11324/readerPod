@@ -9,6 +9,7 @@ This verification plan covers the migration bounded by `ADR-0107`:
 3. Pure Swift incremental decoding of UI Message Stream v1 in `ReaderPodCore` without adding JavaScript dependencies to the Apple client.
 4. Edge Worker block translation through `Output.array` / `elementStream`, preserving R2 cache behavior, translation quality validation, CJK/Markdown protections, and the existing outbound block-level SSE contract.
 5. Edge Worker entity resolution through `Output.object` with Zod validation instead of handwritten JSON parsing of provider responses.
+6. iOS deletion of the legacy locator-stripping regex cleanup while preserving pure CJK/CommonMark emphasis normalization.
 
 It does not claim completion of external Exa/Firecrawl retrieval migration.
 
@@ -52,6 +53,10 @@ It does not claim completion of external Exa/Firecrawl retrieval migration.
    - Command for concurrency regression: `swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread`
 8. **iOS build acceptance**
    - ReaderPodApp Debug simulator build succeeds after `xcodegen generate` without committing generated Xcode/SwiftPM artifacts.
+9. **Client legacy-regex cleanup assertions**
+   - `FolioMarkdownNormalizer` contains no `stripLeakedLocatorIDs` helper and no `blk_v*` / `seg_v*` scrubbing regex.
+   - CJK emphasis regression tests continue to pass, including preservation of fenced and inline code.
+   - `swift test --package-path ios/Packages/ReaderPodCore --filter FolioMarkdownNormalizerTests` passes.
 
 ## Required Live/Staging Verification Before Production Enablement
 

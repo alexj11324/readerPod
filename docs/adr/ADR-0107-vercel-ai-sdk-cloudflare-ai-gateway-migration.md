@@ -96,9 +96,10 @@ Google Web Search is not architecturally indispensable and is not preserved in m
 2. Summary no longer emits citations or follow-up questions as model-controlled inline markup. The structured summary output contains clean bullets only.
 3. Phase 2 Q&A no longer uses Google Web Search, fake serialized conversation history, handwritten Vertex SSE parsing, or regex extraction of inline citation/follow-up markers.
 4. Phase 3 translation and entity resolution no longer use handwritten Vertex response parsing, `%%` separators, JSON regex/state-machine extraction, or application-level translation region hedging. Translation streaming clients receive progressive complete blocks rather than intra-paragraph deltas.
-5. Any future dynamic-route fallback requires a Gate D SKU registry entry, price verification, structured-output compatibility verification, and quality evaluation for every fallback provider/model.
-6. Production deployment remains CI-only through `.github/workflows/deploy-cloudflare.yml`; no local production `wrangler deploy` is permitted.
-7. Permanent tests must assert:
+5. Phase 4 removes the remaining iOS locator-stripping regex patch. `FolioMarkdownNormalizer` survives only as a pure CJK/CommonMark emphasis normalizer; schema validation at the Edge is the authoritative marker-contamination boundary, and client rendering must not silently rewrite legitimate `blk_v*` / `seg_v*` prose.
+6. Any future dynamic-route fallback requires a Gate D SKU registry entry, price verification, structured-output compatibility verification, and quality evaluation for every fallback provider/model.
+7. Production deployment remains CI-only through `.github/workflows/deploy-cloudflare.yml`; no local production `wrangler deploy` is permitted.
+8. Permanent tests must assert:
    - `/compat/chat/completions` is used for migrated Summary/Q&A/translation/entity-resolution calls;
    - OpenAI `response_format: json_schema` is emitted;
    - Gateway retry headers are present;
@@ -108,7 +109,8 @@ Google Web Search is not architecturally indispensable and is not preserved in m
    - the pure Swift decoder handles byte-split CJK text, structured data parts, `source-url`, errors, aborts, and `[DONE]`;
    - translation uses `Output.array` / `elementStream`, emits only complete validated block elements, preserves cache ordering and quality/Markdown/CJK validation, and deletes the `%%` / `<source_paragraphs>` wire format;
    - entity resolution uses schema-validated structured output with deterministic fallback only for model/schema unavailability, not Gate D denial;
-   - kill-switch/budget failures close before outbound fetches.
+   - kill-switch/budget failures close before outbound fetches;
+   - iOS `FolioMarkdownNormalizer` has no locator-stripping regex path while CJK emphasis normalization remains regression-tested.
 
 ## References
 
