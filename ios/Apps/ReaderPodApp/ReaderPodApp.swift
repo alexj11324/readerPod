@@ -958,6 +958,16 @@ private struct AdaptiveRootView: View {
                 }
                 .id(screen)
             }
+        case "reader_native_highlights":
+            let nativeSeedItem = store.items.first(where: { $0.id == ReaderNativeAcceptanceSeed.itemID })
+                ?? ReaderNativeAcceptanceSeed.makeSeedItem()
+            NavigationStack {
+                ArticleReaderView(item: nativeSeedItem, store: store, initialLanguageMode: .original)
+                    .onAppear {
+                        ReaderNativeAcceptanceSeed.prepareItem(in: store)
+                    }
+            }
+            .id(screen)
         case "reader_audio":
             if let firstItem {
                 NavigationStack {
@@ -1203,13 +1213,21 @@ private struct ReaderPodCommands: Commands {
 
             Divider()
 
-            Button("Find in Library") {
-                dismissModals()
-                store.selectedPrimaryTab = .search
-                store.selectedSidebarDestination = .primary(.search)
+            if store.activeReaderDepth > 0 {
+                Button("Find in Article") {
+                    NotificationCenter.default.post(name: .readerPodPresentNativeFind, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(commandsDisabled)
+            } else {
+                Button("Find in Library") {
+                    dismissModals()
+                    store.selectedPrimaryTab = .search
+                    store.selectedSidebarDestination = .primary(.search)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(commandsDisabled)
             }
-            .keyboardShortcut("f", modifiers: .command)
-            .disabled(commandsDisabled)
         }
     }
 }

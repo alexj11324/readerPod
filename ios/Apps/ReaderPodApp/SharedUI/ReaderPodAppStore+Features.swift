@@ -755,7 +755,15 @@ public extension ReaderPodAppStore {
                 articleTitle: title ?? ann.articleTitle,
                 sourceDomain: sourceDomain ?? ann.sourceDomain,
                 locatorID: ann.locatorID,
+                utf16Start: ann.utf16Start,
+                utf16Length: ann.utf16Length,
                 quotedText: ann.quotedText,
+                prefixContext: ann.prefixContext,
+                suffixContext: ann.suffixContext,
+                track: ann.track,
+                isLegacyTrackInferred: ann.isLegacyTrackInferred,
+                contentVersion: ann.contentVersion,
+                presentationStyle: ann.presentationStyle,
                 noteBody: ann.noteBody,
                 color: ann.color,
                 viewLanguage: ann.viewLanguage,
@@ -784,21 +792,45 @@ public extension ReaderPodAppStore {
         noteBody: String = "",
         color: HighlightColor = .yellow,
         viewLanguage: String = "en",
-        allowEmptyNoteClear: Bool = false
+        allowEmptyNoteClear: Bool = false,
+        utf16Start: Int? = nil,
+        utf16Length: Int? = nil,
+        prefixContext: String? = nil,
+        suffixContext: String? = nil,
+        track: HighlightTrack = .original,
+        contentVersion: Int = 1,
+        presentationStyle: HighlightPresentationStyle = .highlight
     ) -> ReaderAnnotation {
         let normalizedQuote = Self.normalizedAnnotationQuote(quotedText)
+        let hasExplicitRange = (utf16Start != nil && (utf16Length ?? 0) > 0)
         let matchIndex: Int?
-        if !normalizedQuote.isEmpty {
-            matchIndex = annotations.firstIndex {
-                ($0.itemID == item.id || (!item.articleID.isEmpty && $0.articleID == item.articleID))
-                    && $0.locatorID == locatorID
-                    && Self.normalizedAnnotationQuote($0.quotedText) == normalizedQuote
+        if hasExplicitRange, let start = utf16Start, let length = utf16Length {
+            matchIndex = annotations.firstIndex { existing in
+                let sameItem = existing.itemID == item.id || (!item.articleID.isEmpty && existing.articleID == item.articleID)
+                guard sameItem, existing.locatorID == locatorID, existing.track == track else {
+                    return false
+                }
+                if let existingStart = existing.utf16Start, let existingLength = existing.utf16Length {
+                    return existingStart == start && existingLength == length
+                }
+                return false
+            }
+        } else if !normalizedQuote.isEmpty {
+            matchIndex = annotations.firstIndex { existing in
+                let sameItem = existing.itemID == item.id || (!item.articleID.isEmpty && existing.articleID == item.articleID)
+                return sameItem
+                    && existing.locatorID == locatorID
+                    && existing.track == track
+                    && existing.utf16Start == nil
+                    && Self.normalizedAnnotationQuote(existing.quotedText) == normalizedQuote
             }
         } else {
-            matchIndex = annotations.firstIndex {
-                ($0.itemID == item.id || (!item.articleID.isEmpty && $0.articleID == item.articleID))
-                    && $0.locatorID == locatorID
-                    && Self.normalizedAnnotationQuote($0.quotedText).isEmpty
+            matchIndex = annotations.firstIndex { existing in
+                let sameItem = existing.itemID == item.id || (!item.articleID.isEmpty && existing.articleID == item.articleID)
+                return sameItem
+                    && existing.locatorID == locatorID
+                    && existing.track == track
+                    && Self.normalizedAnnotationQuote(existing.quotedText).isEmpty
             }
         }
         if let idx = matchIndex {
@@ -806,6 +838,7 @@ public extension ReaderPodAppStore {
                 annotations[idx].noteBody = noteBody
             }
             annotations[idx].color = color
+            annotations[idx].presentationStyle = presentationStyle
             annotations[idx].updatedAt = Date()
             return annotations[idx]
         }
@@ -815,13 +848,46 @@ public extension ReaderPodAppStore {
             articleTitle: item.title,
             sourceDomain: item.sourceDomain,
             locatorID: locatorID,
+            utf16Start: utf16Start,
+            utf16Length: utf16Length,
             quotedText: quotedText,
+            prefixContext: prefixContext,
+            suffixContext: suffixContext,
+            track: track,
+            isLegacyTrackInferred: false,
+            contentVersion: contentVersion,
+            presentationStyle: presentationStyle,
             noteBody: noteBody,
             color: color,
             viewLanguage: viewLanguage
         )
         annotations.insert(created, at: 0)
         return created
+    }
+
+    @discardableResult
+    func upsertAnchoredAnnotation(
+        item: LibraryItemViewModel,
+        anchor: HighlightAnchor,
+        noteBody: String = "",
+        color: HighlightColor = .yellow,
+        presentationStyle: HighlightPresentationStyle = .highlight
+    ) -> ReaderAnnotation {
+        upsertAnnotation(
+            item: item,
+            locatorID: anchor.locatorID,
+            quotedText: anchor.quotedText,
+            noteBody: noteBody,
+            color: color,
+            viewLanguage: anchor.viewLanguage,
+            utf16Start: anchor.utf16Start,
+            utf16Length: anchor.utf16Length,
+            prefixContext: anchor.prefixContext,
+            suffixContext: anchor.suffixContext,
+            track: anchor.track,
+            contentVersion: anchor.contentVersion,
+            presentationStyle: presentationStyle
+        )
     }
 
     func updateAnnotationNote(id: String, noteBody: String) {
@@ -833,6 +899,12 @@ public extension ReaderPodAppStore {
     func updateAnnotationColor(id: String, color: HighlightColor) {
         guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
         annotations[idx].color = color
+        annotations[idx].updatedAt = Date()
+    }
+
+    func updateAnnotationStyle(id: String, style: HighlightPresentationStyle) {
+        guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
+        annotations[idx].presentationStyle = style
         annotations[idx].updatedAt = Date()
     }
 

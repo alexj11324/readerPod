@@ -3292,12 +3292,26 @@ private struct PersistedAnnotationDTO: Codable {
     let articleTitle: String
     let sourceDomain: String
     let locatorID: String
+    let utf16Start: Int?
+    let utf16Length: Int?
     let quotedText: String
+    let prefixContext: String?
+    let suffixContext: String?
+    let trackRaw: String?
+    let contentVersion: Int?
+    let presentationStyleRaw: String?
     let noteBody: String
     let colorRaw: String
     let viewLanguage: String
     let createdAt: Date
     let updatedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id, itemID, articleID, articleTitle, sourceDomain, locatorID
+        case utf16Start, utf16Length, quotedText, prefixContext, suffixContext
+        case trackRaw, contentVersion, presentationStyleRaw
+        case noteBody, colorRaw, viewLanguage, createdAt, updatedAt
+    }
 
     init(from item: ReaderAnnotation) {
         self.id = item.id
@@ -3306,7 +3320,14 @@ private struct PersistedAnnotationDTO: Codable {
         self.articleTitle = item.articleTitle
         self.sourceDomain = item.sourceDomain
         self.locatorID = item.locatorID
+        self.utf16Start = item.utf16Start
+        self.utf16Length = item.utf16Length
         self.quotedText = item.quotedText
+        self.prefixContext = item.prefixContext
+        self.suffixContext = item.suffixContext
+        self.trackRaw = item.isLegacyTrackInferred ? nil : item.track.rawValue
+        self.contentVersion = item.contentVersion
+        self.presentationStyleRaw = item.presentationStyle.rawValue
         self.noteBody = item.noteBody
         self.colorRaw = item.color.rawValue
         self.viewLanguage = item.viewLanguage
@@ -3314,15 +3335,47 @@ private struct PersistedAnnotationDTO: Codable {
         self.updatedAt = item.updatedAt
     }
 
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.itemID = try c.decode(String.self, forKey: .itemID)
+        self.articleID = try c.decode(String.self, forKey: .articleID)
+        self.articleTitle = try c.decode(String.self, forKey: .articleTitle)
+        self.sourceDomain = try c.decode(String.self, forKey: .sourceDomain)
+        self.locatorID = try c.decode(String.self, forKey: .locatorID)
+        self.utf16Start = try c.decodeIfPresent(Int.self, forKey: .utf16Start)
+        self.utf16Length = try c.decodeIfPresent(Int.self, forKey: .utf16Length)
+        self.quotedText = try c.decode(String.self, forKey: .quotedText)
+        self.prefixContext = try c.decodeIfPresent(String.self, forKey: .prefixContext)
+        self.suffixContext = try c.decodeIfPresent(String.self, forKey: .suffixContext)
+        self.trackRaw = try c.decodeIfPresent(String.self, forKey: .trackRaw)
+        self.contentVersion = try c.decodeIfPresent(Int.self, forKey: .contentVersion)
+        self.presentationStyleRaw = try c.decodeIfPresent(String.self, forKey: .presentationStyleRaw)
+        self.noteBody = try c.decode(String.self, forKey: .noteBody)
+        self.colorRaw = try c.decode(String.self, forKey: .colorRaw)
+        self.viewLanguage = try c.decode(String.self, forKey: .viewLanguage)
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+    }
+
     func toModel() -> ReaderAnnotation {
-        ReaderAnnotation(
+        let explicitTrack = trackRaw.flatMap(HighlightTrack.init(rawValue:))
+        return ReaderAnnotation(
             id: id,
             itemID: itemID,
             articleID: articleID,
             articleTitle: articleTitle,
             sourceDomain: sourceDomain,
             locatorID: locatorID,
+            utf16Start: utf16Start,
+            utf16Length: utf16Length,
             quotedText: quotedText,
+            prefixContext: prefixContext,
+            suffixContext: suffixContext,
+            track: explicitTrack ?? .original,
+            isLegacyTrackInferred: explicitTrack == nil,
+            contentVersion: contentVersion ?? 1,
+            presentationStyle: presentationStyleRaw.flatMap(HighlightPresentationStyle.init(rawValue:)) ?? .highlight,
             noteBody: noteBody,
             color: HighlightColor(rawValue: colorRaw) ?? .yellow,
             viewLanguage: viewLanguage,
