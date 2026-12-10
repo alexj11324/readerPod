@@ -30,6 +30,46 @@ type ColdStartCategory = (typeof CATEGORY_ORDER)[number];
 
 type FetchLike = typeof fetch;
 
+
+interface SubstackPerson {
+  id?: unknown;
+  user_id?: unknown;
+  name?: unknown;
+  handle?: unknown;
+  owner?: boolean;
+}
+
+interface SubstackPublication {
+  name?: unknown;
+  copyright?: unknown;
+  base_url?: unknown;
+  hostname?: unknown;
+  subdomain?: unknown;
+  contributors?: SubstackPerson[];
+  primary_user_id?: unknown;
+  author_id?: unknown;
+  user_id?: unknown;
+}
+
+interface SubstackLeaderboardItem {
+  publication?: SubstackPublication;
+  user?: SubstackPerson;
+}
+
+interface SubstackCategory {
+  id?: unknown;
+  slug?: unknown;
+  name?: unknown;
+  rank?: unknown;
+  deprecated?: boolean;
+  leaderboard_enabled?: boolean;
+}
+
+interface SubstackLeaderboardPayload {
+  items?: SubstackLeaderboardItem[];
+  more?: boolean;
+}
+
 interface CatalogEvidence {
   canonical_url: string;
   title?: string;
@@ -199,7 +239,7 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
   return !looksLikeNaturalPersonName(name);
 }
 
-function substackNaturalPersonName(person: any, publication: any): string {
+function substackNaturalPersonName(person: SubstackPerson | null, publication: SubstackPublication): string {
   const personName = String(person?.name || "").trim();
   if (looksLikeNaturalPersonName(personName)) return personName;
   const copyrightName = String(publication?.copyright || "").trim();
@@ -259,12 +299,12 @@ function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPriority:
   };
 }
 
-function substackPersonEvidence(item: any): { person: any; rejection: string | null } {
+function substackPersonEvidence(item: SubstackLeaderboardItem): { person: SubstackPerson | null; rejection: string | null } {
   const publication = item?.publication && typeof item.publication === "object" ? item.publication : null;
   const user = item?.user && typeof item.user === "object" ? item.user : null;
   if (!publication) return { person: null, rejection: "missing_publication" };
   const contributors = Array.isArray(publication.contributors) ? publication.contributors : [];
-  const owner = contributors.find((entry: any) => entry && entry.owner === true) || null;
+  const owner = contributors.find((entry) => entry && entry.owner === true) || null;
   const primaryUserId = publication.primary_user_id ?? publication.author_id ?? publication.user_id ?? null;
   if (user?.id && primaryUserId && String(user.id) === String(primaryUserId)) {
     return { person: user, rejection: null };
@@ -277,7 +317,7 @@ function substackPersonEvidence(item: any): { person: any; rejection: string | n
   return { person: null, rejection: "publication_without_verified_person_owner" };
 }
 
-function substackBaseUrl(publication: any): string {
+function substackBaseUrl(publication: SubstackPublication): string {
   const raw = typeof publication?.base_url === "string" ? publication.base_url.trim() : "";
   if (/^https:\/\//i.test(raw)) return raw.replace(/\/+$/, "");
   const hostname = typeof publication?.hostname === "string" ? publication.hostname.trim() : "";
@@ -291,7 +331,7 @@ async function fetchSubstackJson(
   fetchImpl: FetchLike,
   requestCounts: Record<string, number>,
   throttleState?: { nextAt: number; minIntervalMs: number }
-): Promise<any> {
+): Promise<unknown> {
   if (throttleState && throttleState.minIntervalMs > 0) {
     const waitMs = Math.max(0, throttleState.nextAt - Date.now());
     if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
@@ -326,7 +366,7 @@ export async function fetchSubstackLeaderboardCandidates(options: {
   const byIdentity = new Map<string, ColdStartCandidate>();
   const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 150) };
 
-  let categories: any[] = [];
+  let categories: SubstackCategory[] = [];
   try {
     const rawCategories = await fetchSubstackJson(
       "https://substack.com/api/v1/categories?purpose=leaderboard",
@@ -334,7 +374,7 @@ export async function fetchSubstackLeaderboardCandidates(options: {
       requestCounts,
       throttleState
     );
-    categories = (Array.isArray(rawCategories) ? rawCategories : [])
+    categories = (Array.isArray(rawCategories) ? rawCategories as SubstackCategory[] : [])
       .filter((category) => category && category.deprecated !== true && category.leaderboard_enabled !== false)
       .sort((a, b) => {
         const rankA = typeof a.rank === "number" ? a.rank : 999;
@@ -352,9 +392,9 @@ export async function fetchSubstackLeaderboardCandidates(options: {
     for (const kind of ["paid", "trending"] as const) {
       for (let page = 1; page <= maxPages; page += 1) {
         const endpoint = `https://substack.com/api/v1/category/leaderboard/${encodeURIComponent(String(category.id))}/${kind}?page=${page}`;
-        let payload: any;
+        let payload: SubstackLeaderboardPayload;
         try {
-          payload = await fetchSubstackJson(endpoint, fetchImpl, requestCounts, throttleState);
+          payload = (await fetchSubstackJson(endpoint, fetchImpl, requestCounts, throttleState)) as SubstackLeaderboardPayload;
         } catch (err) {
           errors.push(`${category.slug || category.id}/${kind}/p${page}:${err instanceof Error ? err.message : "fetch_failed"}`);
           continue;
@@ -427,7 +467,7 @@ function backendConfigured(env: AuthorRegistryEnv): boolean {
   return Boolean(env.DJANGO_BACKEND || (env.BACKEND_ORIGIN || "").trim());
 }
 
-async function fetchDjangoJson(env: AuthorRegistryEnv, path: string): Promise<any> {
+async function fetchDjangoJson(env: AuthorRegistryEnv, path: string): Promise<unknown> {
   const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
   if (!workerSecret) throw new Error("missing_worker_secret");
   const headers = {
@@ -803,7 +843,7 @@ export async function handleAuthorColdStartRun(
   _ctx: ExecutionContext | undefined,
   env: AuthorRegistryEnv
 ): Promise<Response> {
-  let body: any = {};
+  let body: Record<string, unknown> = {};
   if (request.method !== "GET") {
     try {
       body = await request.json();
