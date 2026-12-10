@@ -635,6 +635,28 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+
+    try {
+      let firstPageAttempts = 0;
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
+          firstPageAttempts += 1;
+          if (firstPageAttempts === 1) return new Response("upstream unavailable", { status: 502 });
+          return Response.json({ code: 200, results: [status], cursor: { bottom: "" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/status/2128880064855204219") {
+          return Response.json({ code: 200, status });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const retried = await fetchPublicXAuthorArticles("ryangrowthh", "Ryan");
+      assert.equal(firstPageAttempts, 2);
+      assert.equal(retried.articles.length, 1);
+      assert.equal(retried.enumerationComplete, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("does not erase a valid refreshed feed merely because the stale route was an X timeline", () => {

@@ -3206,6 +3206,7 @@ export async function fetchPublicXAuthorArticles(
   let avatarUrl: string | null = null;
   let observedTerminalPage = false;
   let transportIncomplete = false;
+  let firstPageRetries = 0;
 
   for (let page = 0; page < 6 && statuses.length < MAX_RESOLVED_ARTICLES; page += 1) {
     const controller = new AbortController();
@@ -3223,11 +3224,21 @@ export async function fetchPublicXAuthorArticles(
         headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
       });
       if (!resp.ok) {
+        if (page === 0 && statuses.length === 0 && firstPageRetries < 2) {
+          firstPageRetries += 1;
+          page = -1;
+          continue;
+        }
         transportIncomplete = true;
         break;
       }
       const data = (await resp.json()) as FxTwitterProfileArticlesPage;
       if (data.code !== 200 || !Array.isArray(data.results)) {
+        if (page === 0 && statuses.length === 0 && firstPageRetries < 2) {
+          firstPageRetries += 1;
+          page = -1;
+          continue;
+        }
         transportIncomplete = true;
         break;
       }
@@ -3271,6 +3282,11 @@ export async function fetchPublicXAuthorArticles(
       seenCursors.add(nextCursor);
       cursor = nextCursor;
     } catch {
+      if (page === 0 && statuses.length === 0 && firstPageRetries < 2) {
+        firstPageRetries += 1;
+        page = -1;
+        continue;
+      }
       transportIncomplete = true;
       break;
     } finally {
