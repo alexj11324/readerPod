@@ -74,6 +74,18 @@ def test_tinql_query_terms_are_bounded_deduped_and_operator_safe() -> None:
     assert _build_tinql_query(terms[:2]) == "artificial OR intelligence"
 
 
+def test_tin_index_readiness_requires_valid_and_ready_rows() -> None:
+    rows = [
+        ("discovery_catalog_title_tin", True, True),
+        ("discovery_catalog_summary_tin", True, True),
+    ]
+    assert service_module._tin_index_rows_ready(rows)
+    assert not service_module._tin_index_rows_ready(rows[:-1])
+    assert not service_module._tin_index_rows_ready(
+        [rows[0], ("discovery_catalog_summary_tin", False, True)]
+    )
+
+
 @pytest.mark.django_db
 def test_bm25_recall_degrades_cleanly_without_tin_index() -> None:
     hits = _bm25_candidate_recall(

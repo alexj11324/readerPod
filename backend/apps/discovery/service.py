@@ -929,19 +929,31 @@ def _build_tinql_query(terms: list[str]) -> str:
     return " OR ".join(terms)
 
 
+def _tin_index_rows_ready(rows: list[tuple[str, bool, bool]]) -> bool:
+    states = {name: (valid, ready) for name, valid, ready in rows}
+    return all(
+        states.get(name) == (True, True)
+        for name in ("discovery_catalog_title_tin", "discovery_catalog_summary_tin")
+    )
+
+
 def _tin_indexes_available() -> bool:
     if connection.vendor != "postgresql":
         return False
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT to_regclass('public.discovery_catalog_title_tin'), "
-                "to_regclass('public.discovery_catalog_summary_tin')"
+                "SELECT cls.relname, idx.indisvalid, idx.indisready "
+                "FROM pg_class cls "
+                "JOIN pg_namespace ns ON ns.oid = cls.relnamespace "
+                "JOIN pg_index idx ON idx.indexrelid = cls.oid "
+                "WHERE ns.nspname = 'public' "
+                "AND cls.relname IN ('discovery_catalog_title_tin', 'discovery_catalog_summary_tin')"
             )
-            row = cursor.fetchone()
+            rows = cursor.fetchall()
     except DatabaseError:
         return False
-    return bool(row and row[0] and row[1])
+    return _tin_index_rows_ready(rows)
 
 
 def _bm25_candidate_recall(
