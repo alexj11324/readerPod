@@ -25,6 +25,7 @@ import {
   authorRegistryByCompositeKey,
   authorRegistryByIdKey,
   authorRegistryPersonalSiteKey,
+  canonicalizeArticleUrlForDedup,
   computeDeterministicAuthorId,
   detectImageMagicBytes,
   disambiguateAuthorIdentityWithJev,
@@ -2221,6 +2222,27 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     assert.equal(queue.sent[0].kind, "author_enrich");
     assert.equal(queue.sent[0].trigger, "extract");
     assert.equal(queue.sent[0].authorName, "Elena Vance");
+  });
+
+  it("canonical dedupe strips pagination state only when the path already identifies the work", () => {
+    assert.equal(
+      canonicalizeArticleUrlForDedup("https://www.jstor.org/stable/3659276?seq=1"),
+      canonicalizeArticleUrlForDedup("http://www.jstor.org/stable/3659276")
+    );
+    assert.equal(
+      canonicalizeArticleUrlForDedup("https://publisher.example/news/deep-article-slug?page=2"),
+      canonicalizeArticleUrlForDedup("https://publisher.example/news/deep-article-slug")
+    );
+    assert.notEqual(
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?pg=123"),
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?pg=456"),
+      "query-addressed endpoints can use pg as the article identifier"
+    );
+    assert.notEqual(
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?seq=1"),
+      canonicalizeArticleUrlForDedup("https://publisher.example/article?seq=2"),
+      "query-addressed endpoints can use seq as the article identifier"
+    );
   });
 
   it("auto-heals production-shaped canonical duplicates, subscription utility links, and award-news mentions", async () => {

@@ -409,6 +409,15 @@ export function normalizeArchivePageUrl(rawUrl: string | null | undefined): stri
   }
 }
 
+function hasPathBasedWorkIdentifier(cleanPath: string): boolean {
+  const path = cleanPath.replace(/\/+$/, "");
+  if (!path || path === "/") return false;
+  if (/(?:^|\/)(?:article|articles|doi|papers?|stable|pii)\/[^/]+/i.test(path)) return true;
+  const leaf = path.split("/").filter(Boolean).pop() || "";
+  if (leaf.length < 8) return false;
+  return /\d/.test(leaf) || leaf.includes("-") || leaf.includes("_");
+}
+
 export function canonicalizeArticleUrlForDedup(rawUrl: string | null | undefined): string | null {
   const normalized = normalizeArchivePageUrl(rawUrl);
   if (!normalized) return null;
@@ -419,8 +428,16 @@ export function canonicalizeArticleUrlForDedup(rawUrl: string | null | undefined
     const netloc = parsed.port ? `${host}:${parsed.port}` : host;
     const cleanPath = parsed.pathname.replace(/\/+$/, "");
     const keptParams: Array<[string, string]> = [];
+    const pathHasWorkIdentifier = hasPathBasedWorkIdentifier(cleanPath);
     for (const [k, v] of parsed.searchParams.entries()) {
-      if (ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS.has(k.toLowerCase())) continue;
+      const lowerKey = k.toLowerCase();
+      if (ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS.has(lowerKey)) {
+        // `redirectedFrom` is navigation state, but page/pg/seq are only safe to erase
+        // when the path already carries the work identifier (for example `/stable/<id>`
+        // or a deep article slug). On query-addressed endpoints such as `/article?pg=123`,
+        // those parameters are the content identifier and must remain part of the key.
+        if (lowerKey === "redirectedfrom" || pathHasWorkIdentifier) continue;
+      }
       keptParams.push([k, v]);
     }
     const queryStr = keptParams.length > 0 ? `?${new URLSearchParams(keptParams).toString()}` : "";
