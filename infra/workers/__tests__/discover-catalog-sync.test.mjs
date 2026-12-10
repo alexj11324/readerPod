@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  DJANGO_CATALOG_SYNC_TIMEOUT_MS,
   drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
   handleDiscoverCatalogPgSyncQueue,
@@ -365,7 +366,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       ack() { events.push("ack"); },
       retry() { events.push("retry"); },
     });
-    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" };
+    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" };
     try {
       await bucket.put(outboxKey, JSON.stringify({
         kind: "discover_catalog_pg_sync",
@@ -411,7 +412,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       ack() { events.push("ack"); },
       retry() { events.push("retry"); },
     });
-    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" };
+    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" };
     try {
       await bucket.put(outboxKey, JSON.stringify({
         kind: "discover_catalog_pg_sync",
@@ -541,6 +542,40 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     );
 
     assert.deepEqual(events, ["retry:60"]);
+  });
+
+
+  it("keeps catalog batches aligned with PostgreSQL write latency instead of the legacy six-second timeout", () => {
+    assert.equal(DJANGO_CATALOG_SYNC_TIMEOUT_MS, 60_000);
+  });
+
+  it("fails closed without calling Django when the catalog replication secret is missing", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.deepEqual(events, ["retry:60"]);
+    assert.equal(fetchCalls, 0, "unauthenticated catalog replication attempts must never reach Django");
   });
 
   it("posts bounded idempotent batches with source provenance and worker auth", async () => {
