@@ -17,6 +17,9 @@ struct ReaderContentBlockView: View {
     let block: ContentBlock
     let languageMode: ReaderLanguageMode
     let targetLanguage: SupportedLanguage
+    var articleDetectedLanguage: String = "en"
+    var contentVersion: Int = 1
+    var locatorAliases: [String: String]? = nil
     let appearance: ReaderAppearanceSettings
     let annotation: ReaderAnnotation?
     var paragraphAnnotations: [ReaderAnnotation] = []
@@ -24,15 +27,18 @@ struct ReaderContentBlockView: View {
     let isPlayingAudio: Bool
     let audioTickState: AudioPlaybackTickState?
     let isCenteredAudioPreview: Bool
-    let searchQuery: String
-    let isCurrentSearchMatch: Bool
+    var originalSearchMatchRanges: [NSRange] = []
+    var activeOriginalSearchMatchRange: NSRange? = nil
+    var translationSearchMatchRanges: [NSRange] = []
+    var activeTranslationSearchMatchRange: NSRange? = nil
     let isCitationFlash: Bool
-    let onQuickHighlight: (HighlightColor, String?) -> Void
-    let onEditNote: (String?) -> Void
+    let onQuickHighlight: (HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void
+    let onEditNote: (HighlightAnchor?, String?) -> Void
     let onCopyText: () -> Void
     let onAskFolio: (String?) -> Void
     let onRemoveHighlight: () -> Void
     var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
+    var onChangeHighlightStyle: ((ReaderAnnotation, HighlightPresentationStyle) -> Void)? = nil
     var onRemoveSpecificHighlight: ((ReaderAnnotation) -> Void)? = nil
     let onListenFromHere: () -> Void
     var onOpenFullScreen: ((URL) -> Void)? = nil
@@ -44,6 +50,24 @@ struct ReaderContentBlockView: View {
     private var theme: ReaderTheme { appearance.theme }
     private var fontSize: CGFloat { CGFloat(appearance.fontSize) }
     private var primaryAnnotation: ReaderAnnotation? { annotation ?? paragraphAnnotations.first }
+    private var isDarkSurface: Bool {
+        switch theme {
+        case .dark, .carbon, .pureBlack:
+            return true
+        case .matchSystem:
+            return systemColorScheme == .dark
+        default:
+            return false
+        }
+    }
+
+    private var hasCurrentSearchMatch: Bool {
+        activeOriginalSearchMatchRange != nil || activeTranslationSearchMatchRange != nil
+    }
+
+    private var firstNotedAnnotation: ReaderAnnotation? {
+        paragraphAnnotations.first { !$0.noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
 
     private var translatedText: String {
         if let live = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) {
@@ -67,8 +91,8 @@ struct ReaderContentBlockView: View {
         if isCitationFlash {
             return Color.accentColor.opacity(0.18)
         }
-        if isCurrentSearchMatch {
-            return Color.orange.opacity(0.12)
+        if hasCurrentSearchMatch {
+            return Color.orange.opacity(0.10)
         }
         if isAudioPlayingBlock {
             return Color.accentColor.opacity(0.10)
@@ -76,7 +100,7 @@ struct ReaderContentBlockView: View {
         if showCenteredAudioPreview {
             return Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.07)
         }
-        if let primaryAnnotation, !isInlineTextKitBlock {
+        if let primaryAnnotation, !isInlineTextKitBlock, primaryAnnotation.presentationStyle == .highlight {
             return primaryAnnotation.color.fillColor
         }
         return Color.clear
@@ -108,10 +132,7 @@ struct ReaderContentBlockView: View {
                 let bilingualLeadingPadding: CGFloat = isListBlock
                     ? DesignTokens.Spacing.lg * CGFloat(listIndentLevel + 1)
                     : 0
-                Text(bilingualTranslationAttributedString(translatedText))
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                    .lineSpacing(appearance.opticalChineseLineSpacing)
-                    .fixedSize(horizontal: false, vertical: true)
+                bilingualTranslationTrackView(translatedText: translatedText)
                     .padding(.leading, 10)
                     .overlay(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 1.5)
@@ -155,6 +176,20 @@ struct ReaderContentBlockView: View {
                 .offset(y: -26)
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
                 .accessibilityLabel("Play from here")
+            } else if let noted = firstNotedAnnotation {
+                Button {
+                    onEditNote(noted.highlightAnchor(articleDetectedLanguage: articleDetectedLanguage), noted.quotedText)
+                } label: {
+                    Image(systemName: "note.text")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(noted.color.tintColor)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .topTrailing)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .offset(x: 14, y: -4)
+                .accessibilityLabel("Open note on this passage")
+                .accessibilityIdentifier("reader_block_note_pin_\(block.locatorID)")
             }
         }
         .zIndex(showCenteredAudioPreview ? 5 : 0)
@@ -168,7 +203,40 @@ struct ReaderContentBlockView: View {
         }
     }
 
-    private func highlightedAttributedString(_ text: String) -> AttributedString {
+    @ViewBuilder
+    private func bilingualTranslationTrackView(translatedText: String) -> some View {
+        #if canImport(UIKit)
+        if isInlineTextKitBlock {
+            makeTextKit2Paragraph(
+                text: translatedText,
+                font: appearance.pairedBodyUIFont(
+                    size: fontSize,
+                    italic: block.blockType == "blockquote" || block.blockType == "quote"
+                ),
+                textColor: theme.secondaryTextColor(for: systemColorScheme),
+                richSpans: [],
+                track: .translation,
+                viewLanguage: targetLanguage.rawValue,
+                isBilingualSecondaryTrack: true
+            )
+        } else {
+            Text(bilingualTranslationAttributedString(translatedText))
+                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                .lineSpacing(appearance.opticalChineseLineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        #else
+        Text(bilingualTranslationAttributedString(translatedText))
+            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+            .lineSpacing(appearance.opticalChineseLineSpacing)
+            .fixedSize(horizontal: false, vertical: true)
+        #endif
+    }
+
+    private func highlightedAttributedString(
+        _ text: String,
+        track: HighlightTrack = .original
+    ) -> AttributedString {
         var attr = AttributedString(text)
         if isAudioPlayingBlock, let audioTickState {
             let primary = theme.primaryTextColor(for: systemColorScheme)
@@ -180,49 +248,55 @@ struct ReaderContentBlockView: View {
                 dimmedColor: primary.opacity(0.36)
             )
         }
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            let matchBG = isCurrentSearchMatch
-                ? Color(red: 1.0, green: 0.62, blue: 0.14)
-                : Color(red: 0.96, green: 0.82, blue: 0.24)
-            var searchRange = attr.startIndex..<attr.endIndex
-            while let range = attr[searchRange].range(of: trimmed, options: [.caseInsensitive]) {
-                attr[range].backgroundColor = matchBG
-                attr[range].foregroundColor = .black
-                searchRange = range.upperBound..<attr.endIndex
+        let matchRanges = track == .translation ? translationSearchMatchRanges : originalSearchMatchRanges
+        let activeRange = track == .translation ? activeTranslationSearchMatchRange : activeOriginalSearchMatchRange
+        if !matchRanges.isEmpty {
+            let inactiveBG = Color.yellow.opacity(0.65)
+            let activeBG = Color.orange
+            for nsRange in matchRanges {
+                guard let swiftRange = Range(nsRange, in: text),
+                      let attrRange = Range(swiftRange, in: attr) else { continue }
+                let isActive = activeRange == nsRange
+                attr[attrRange].backgroundColor = isActive ? activeBG : inactiveBG
+                attr[attrRange].foregroundColor = .black
             }
         }
-        if let primaryAnnotation, !primaryAnnotation.noteBody.isEmpty {
-            attr.underlineStyle = .single
-            #if canImport(UIKit)
-            attr.underlineColor = UIColor(primaryAnnotation.color.tintColor)
-            #endif
+        if let primaryAnnotation,
+           primaryAnnotation.resolvedTrack(articleDetectedLanguage: articleDetectedLanguage) == track {
+            if primaryAnnotation.presentationStyle == .underline {
+                attr.swiftUI.underlineStyle = Text.LineStyle(pattern: .solid, color: primaryAnnotation.color.tintColor)
+            } else if !primaryAnnotation.noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                attr.swiftUI.underlineStyle = Text.LineStyle(pattern: .dot, color: primaryAnnotation.color.tintColor)
+            }
         }
         return attr
     }
 
     private func bilingualTranslationAttributedString(_ text: String) -> AttributedString {
-        var attr = highlightedAttributedString(text)
+        var attr = highlightedAttributedString(text, track: .translation)
         appearance.applyPairedTranslationFonts(to: &attr, sourceText: text)
         return attr
     }
 
-    private func headingAttributedString(_ text: String, level: Int) -> AttributedString {
-        var attr = highlightedAttributedString(text)
+    private func headingAttributedString(_ text: String, level: Int, track: HighlightTrack) -> AttributedString {
+        var attr = highlightedAttributedString(text, track: track)
         appearance.applyPairedHeadingFonts(to: &attr, sourceText: text, level: level, baseSize: fontSize)
         return attr
     }
 
     @ViewBuilder
     private var primaryBlockBody: some View {
+        let isFullTranslated = languageMode == .fullTranslation && translatedText != block.plainText
         let displayText = languageMode == .fullTranslation
             ? translatedText
             : block.plainText
+        let primaryTrack: HighlightTrack = isFullTranslated ? .translation : .original
+        let primaryViewLanguage = primaryTrack == .translation ? targetLanguage.rawValue : articleDetectedLanguage
         let effectiveSpans: [RichSpan] = languageMode != .fullTranslation ? (block.richSpans ?? []) : []
 
         switch block.blockType {
         case "heading":
-            Text(headingAttributedString(displayText, level: block.level ?? 2))
+            Text(headingAttributedString(displayText, level: block.level ?? 2, track: primaryTrack))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .padding(.top, 8)
                 .accessibilityAddTraits(.isHeader)
@@ -237,10 +311,12 @@ struct ReaderContentBlockView: View {
                     text: displayText,
                     font: appearance.pairedBodyUIFont(size: fontSize, italic: true),
                     textColor: theme.secondaryTextColor(for: systemColorScheme),
-                    richSpans: effectiveSpans
+                    richSpans: effectiveSpans,
+                    track: primaryTrack,
+                    viewLanguage: primaryViewLanguage
                 )
                 #else
-                Text(highlightedAttributedString(displayText))
+                Text(highlightedAttributedString(displayText, track: primaryTrack))
                     .font(appearance.fontFamily.bodyFont(size: fontSize).italic())
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
@@ -259,7 +335,7 @@ struct ReaderContentBlockView: View {
                         .padding(.top, DesignTokens.Spacing.sm)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
-                    Text(highlightedAttributedString(block.plainText))
+                    Text(highlightedAttributedString(block.plainText, track: .original))
                         .font(.footnote.monospaced())
                         .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                         .padding(DesignTokens.Spacing.md)
@@ -297,10 +373,12 @@ struct ReaderContentBlockView: View {
                     text: displayText,
                     font: appearance.pairedBodyUIFont(size: fontSize),
                     textColor: theme.primaryTextColor(for: systemColorScheme),
-                    richSpans: effectiveSpans
+                    richSpans: effectiveSpans,
+                    track: primaryTrack,
+                    viewLanguage: primaryViewLanguage
                 )
                 #else
-                Text(highlightedAttributedString(displayText))
+                Text(highlightedAttributedString(displayText, track: primaryTrack))
                     .font(appearance.fontFamily.bodyFont(size: fontSize))
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
@@ -366,10 +444,12 @@ struct ReaderContentBlockView: View {
                 text: displayText,
                 font: appearance.pairedBodyUIFont(size: fontSize),
                 textColor: theme.primaryTextColor(for: systemColorScheme),
-                richSpans: effectiveSpans
+                richSpans: effectiveSpans,
+                track: primaryTrack,
+                viewLanguage: primaryViewLanguage
             )
             #else
-            Text(highlightedAttributedString(displayText))
+            Text(highlightedAttributedString(displayText, track: primaryTrack))
                 .font(appearance.fontFamily.bodyFont(size: fontSize))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .lineSpacing(CGFloat(appearance.lineSpacing))
@@ -383,19 +463,27 @@ struct ReaderContentBlockView: View {
         text: String,
         font: UIFont,
         textColor: Color,
-        richSpans: [RichSpan] = []
+        richSpans: [RichSpan] = [],
+        track: HighlightTrack,
+        viewLanguage: String,
+        isBilingualSecondaryTrack: Bool = false
     ) -> TextKit2ParagraphView {
-        let resolvedNoteColor: UIColor? = {
-            guard let primaryAnnotation, !primaryAnnotation.noteBody.isEmpty else { return nil }
-            return UIColor(primaryAnnotation.color.tintColor)
-        }()
         let hasCJK = ScriptFontRunDetector.containsCJK(text)
         let effectiveCJKFont: UIFont? = (appearance.fontFamily.isLatinScript && hasCJK)
-            ? appearance.chineseBodyUIFont(size: fontSize, opticalScale: languageMode == .fullTranslation ? 0.90 : 0.92)
+            ? appearance.chineseBodyUIFont(
+                size: fontSize,
+                opticalScale: (languageMode == .fullTranslation || isBilingualSecondaryTrack) ? 0.90 : 0.92
+            )
             : nil
         let effectiveLineSpacing = hasCJK
             ? appearance.opticalChineseLineSpacing
             : CGFloat(appearance.lineSpacing)
+        let trackAnnotations = paragraphAnnotations.filter {
+            $0.resolvedTrack(articleDetectedLanguage: articleDetectedLanguage) == track
+        }
+        let matchRanges = track == .translation ? translationSearchMatchRanges : originalSearchMatchRanges
+        let activeMatchRange = track == .translation ? activeTranslationSearchMatchRange : activeOriginalSearchMatchRange
+
         return TextKit2ParagraphView(
             text: text,
             font: font,
@@ -403,22 +491,33 @@ struct ReaderContentBlockView: View {
             lineSpacing: effectiveLineSpacing,
             primaryColor: UIColor(textColor),
             dimmedColor: UIColor(textColor.opacity(0.36)),
-            searchQuery: searchQuery,
-            isCurrentSearchMatch: isCurrentSearchMatch,
-            noteUnderlineColor: resolvedNoteColor,
-            highlightedQuote: primaryAnnotation?.quotedText,
-            highlightFillColor: primaryAnnotation.map { UIColor($0.color.fillColor) },
-            isAudioPlayingBlock: isAudioPlayingBlock,
-            audioTickState: audioTickState,
-            onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
-            onNoteSelection: { selected in onEditNote(selected.isEmpty ? primaryAnnotation?.quotedText : selected) },
-            onAskFolioSelection: { selected in onAskFolio(selected.isEmpty ? primaryAnnotation?.quotedText : selected) },
+            locatorID: block.locatorID,
+            track: track,
+            viewLanguage: viewLanguage,
+            articleDetectedLanguage: articleDetectedLanguage,
+            contentVersion: contentVersion,
+            locatorAliases: locatorAliases,
+            isDarkSurface: isDarkSurface,
+            searchMatchRanges: matchRanges,
+            activeSearchMatchRange: activeMatchRange,
+            isAudioPlayingBlock: isAudioPlayingBlock && !isBilingualSecondaryTrack,
+            audioTickState: isBilingualSecondaryTrack ? nil : audioTickState,
+            onHighlightSelection: { anchor, color, style in
+                onQuickHighlight(anchor, color, style)
+            },
+            onNoteSelection: { anchor, selected in
+                onEditNote(anchor, selected.isEmpty ? primaryAnnotation?.quotedText : selected)
+            },
+            onAskFolioSelection: { selected in
+                onAskFolio(selected.isEmpty ? primaryAnnotation?.quotedText : selected)
+            },
             onCopyHighlight: onCopyText,
             onRemoveHighlight: onRemoveHighlight,
             onListenFromHere: onListenFromHere,
-            paragraphAnnotations: paragraphAnnotations,
+            paragraphAnnotations: trackAnnotations,
             richSpans: richSpans,
             onChangeHighlightColor: onChangeHighlightColor,
+            onChangeHighlightStyle: onChangeHighlightStyle,
             onRemoveSpecificHighlight: onRemoveSpecificHighlight
         )
     }
@@ -561,15 +660,27 @@ private struct ReaderFormulaBlockView: View {
 enum ReaderAnnotationMatcher {
     static func matchingAnnotation(
         in blockAnnotations: [ReaderAnnotation],
+        anchor: HighlightAnchor? = nil,
         selectedQuote: String?
     ) -> ReaderAnnotation? {
+        if let anchor, let start = anchor.utf16Start, let length = anchor.utf16Length, length > 0 {
+            if let exact = blockAnnotations.first(where: {
+                $0.track == anchor.track
+                    && $0.utf16Start == start
+                    && $0.utf16Length == length
+            }) {
+                return exact
+            }
+            return nil
+        }
         guard let trimmed = selectedQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return blockAnnotations.first
         }
         return blockAnnotations.first {
-            $0.quotedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                .caseInsensitiveCompare(trimmed) == .orderedSame
+            $0.utf16Start == nil
+                && $0.quotedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .caseInsensitiveCompare(trimmed) == .orderedSame
         }
     }
 }
@@ -577,7 +688,7 @@ enum ReaderAnnotationMatcher {
 enum ReaderActiveSheet: Identifiable {
     case folio(selectedBlock: ContentBlock?, selectedQuote: String?, initialPrompt: String?)
     case audioPlayer, notebook, similar, editTags, appearance
-    case annotationEditor(block: ContentBlock, selectedQuote: String?)
+    case annotationEditor(block: ContentBlock, anchor: HighlightAnchor?, selectedQuote: String?)
     case safari(URL)
 
     var id: String {
@@ -588,7 +699,9 @@ enum ReaderActiveSheet: Identifiable {
         case .similar: return "similar"
         case .editTags: return "editTags"
         case .appearance: return "appearance"
-        case .annotationEditor(let b, _): return "annotationEditor-\(b.locatorID)"
+        case .annotationEditor(let b, let anchor, _):
+            let offsetKey = anchor?.utf16Start.map(String.init) ?? "block"
+            return "annotationEditor-\(b.locatorID)-\(offsetKey)"
         case .safari(let url): return "safari-\(url.absoluteString)"
         }
     }

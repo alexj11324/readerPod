@@ -57,6 +57,10 @@ public struct HighlightRecord: Codable, FetchableRecord, PersistableRecord, Equa
     public var startOffset: Int
     public var endOffset: Int
     public var quotedText: String
+    public var prefixContext: String?
+    public var suffixContext: String?
+    public var track: String
+    public var presentationStyle: String
     public var noteBody: String
     public var color: String
     public var viewLanguage: String
@@ -67,6 +71,14 @@ public struct HighlightRecord: Codable, FetchableRecord, PersistableRecord, Equa
     public var createdAt: Date
     public var updatedAt: Date
     public var deletedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, libraryItemID, articleID, contentVersion, kind
+        case startLocatorID, endLocatorID, startOffset, endOffset
+        case quotedText, prefixContext, suffixContext, track, presentationStyle
+        case noteBody, color, viewLanguage, viewMode, version
+        case hasConflict, syncStatus, createdAt, updatedAt, deletedAt
+    }
 
     public init(
         id: String = UUID().uuidString.lowercased(),
@@ -79,6 +91,10 @@ public struct HighlightRecord: Codable, FetchableRecord, PersistableRecord, Equa
         startOffset: Int = 0,
         endOffset: Int = 0,
         quotedText: String,
+        prefixContext: String? = nil,
+        suffixContext: String? = nil,
+        track: HighlightTrack = .original,
+        presentationStyle: HighlightPresentationStyle = .highlight,
         noteBody: String = "",
         color: HighlightColor = .yellow,
         viewLanguage: String = "en",
@@ -100,6 +116,10 @@ public struct HighlightRecord: Codable, FetchableRecord, PersistableRecord, Equa
         self.startOffset = max(0, startOffset)
         self.endOffset = max(self.startOffset, endOffset)
         self.quotedText = quotedText
+        self.prefixContext = prefixContext?.isEmpty == true ? nil : prefixContext
+        self.suffixContext = suffixContext?.isEmpty == true ? nil : suffixContext
+        self.track = track.rawValue
+        self.presentationStyle = presentationStyle.rawValue
         self.noteBody = noteBody
         self.color = color.rawValue
         self.viewLanguage = viewLanguage
@@ -110,6 +130,34 @@ public struct HighlightRecord: Codable, FetchableRecord, PersistableRecord, Equa
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.libraryItemID = try c.decode(String.self, forKey: .libraryItemID)
+        self.articleID = try c.decode(String.self, forKey: .articleID)
+        self.contentVersion = try c.decodeIfPresent(Int.self, forKey: .contentVersion) ?? 1
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? AnnotationKind.highlight.rawValue
+        self.startLocatorID = try c.decode(String.self, forKey: .startLocatorID)
+        self.endLocatorID = try c.decodeIfPresent(String.self, forKey: .endLocatorID) ?? self.startLocatorID
+        self.startOffset = max(0, try c.decodeIfPresent(Int.self, forKey: .startOffset) ?? 0)
+        self.endOffset = max(self.startOffset, try c.decodeIfPresent(Int.self, forKey: .endOffset) ?? self.startOffset)
+        self.quotedText = try c.decodeIfPresent(String.self, forKey: .quotedText) ?? ""
+        self.prefixContext = try c.decodeIfPresent(String.self, forKey: .prefixContext)
+        self.suffixContext = try c.decodeIfPresent(String.self, forKey: .suffixContext)
+        self.track = try c.decodeIfPresent(String.self, forKey: .track) ?? HighlightTrack.original.rawValue
+        self.presentationStyle = try c.decodeIfPresent(String.self, forKey: .presentationStyle) ?? HighlightPresentationStyle.highlight.rawValue
+        self.noteBody = try c.decodeIfPresent(String.self, forKey: .noteBody) ?? ""
+        self.color = try c.decodeIfPresent(String.self, forKey: .color) ?? HighlightColor.yellow.rawValue
+        self.viewLanguage = try c.decodeIfPresent(String.self, forKey: .viewLanguage) ?? "en"
+        self.viewMode = try c.decodeIfPresent(String.self, forKey: .viewMode) ?? ReadingDisplayMode.original.rawValue
+        self.version = max(1, try c.decodeIfPresent(Int.self, forKey: .version) ?? 1)
+        self.hasConflict = try c.decodeIfPresent(Bool.self, forKey: .hasConflict) ?? false
+        self.syncStatus = try c.decodeIfPresent(String.self, forKey: .syncStatus) ?? "pending_upsert"
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? self.createdAt
+        self.deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
     }
 
     public var annotationKind: AnnotationKind {
@@ -127,8 +175,33 @@ public struct HighlightRecord: Codable, FetchableRecord, PersistableRecord, Equa
         set { viewMode = newValue.rawValue }
     }
 
+    public var highlightTrack: HighlightTrack {
+        get { HighlightTrack(rawValue: track) ?? .original }
+        set { track = newValue.rawValue }
+    }
+
+    public var highlightPresentationStyle: HighlightPresentationStyle {
+        get { HighlightPresentationStyle(rawValue: presentationStyle) ?? .highlight }
+        set { presentationStyle = newValue.rawValue }
+    }
+
     public var isDeleted: Bool {
         deletedAt != nil
+    }
+
+    public func toHighlightAnchor() -> HighlightAnchor {
+        let length = endOffset > startOffset ? (endOffset - startOffset) : nil
+        return HighlightAnchor(
+            locatorID: startLocatorID,
+            utf16Start: length != nil ? startOffset : nil,
+            utf16Length: length,
+            quotedText: quotedText,
+            prefixContext: prefixContext,
+            suffixContext: suffixContext,
+            track: highlightTrack,
+            viewLanguage: viewLanguage,
+            contentVersion: contentVersion
+        )
     }
 }
 
