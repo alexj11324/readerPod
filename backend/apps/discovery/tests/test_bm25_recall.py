@@ -516,6 +516,34 @@ def test_related_endpoint_recall_uses_canonical_url_anchor_and_bm25_history(monk
 
 
 @pytest.mark.django_db
+def test_unicode_author_feedback_matches_canonical_and_legacy_catalog_slugs() -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="unicode_feedback_user", email="unicode-feedback@example.com")
+    item = _make_item(
+        slug="unicode-feedback-target",
+        title="Unicode Author Essay",
+        domain="unicode-feedback.example.org",
+        topics=["essays"],
+        published_at=now - timedelta(days=3),
+    )
+    item.authors = [{"name": "王芳", "slug": "unknown"}]
+    item.save(update_fields=["authors"])
+
+    applied = service_module.submit_feedback(
+        user=user,
+        action="not_interested",
+        target_type=UserDiscoveryFeedback.TargetType.AUTHOR,
+        target_value="王芳",
+        event_at=now,
+    )
+
+    assert applied is True
+    feedback = UserDiscoveryFeedback.objects.get(user=user, target_type=UserDiscoveryFeedback.TargetType.AUTHOR)
+    assert feedback.target_value == "王芳"
+    assert service_module._load_suppression_filter(user).is_suppressed(item) is True
+
+
+@pytest.mark.django_db
 def test_favorite_authors_integrates_structured_long_term_json_recall(monkeypatch) -> None:
     now = timezone.now()
     user = UserProfile.objects.create(clerk_user_id="author_recall_user", email="author-recall@example.com")
@@ -535,6 +563,10 @@ def test_favorite_authors_integrates_structured_long_term_json_recall(monkeypatc
         published_at=now - timedelta(days=1400),
         summary="An evergreen archive piece with no recent-SQL visibility.",
     )
+    read_item.authors = [{"name": "王芳", "slug": "unknown"}]
+    read_item.save(update_fields=["authors"])
+    historical.authors = [{"name": "王芳", "slug": "王芳"}]
+    historical.save(update_fields=["authors"])
     UserSignal.objects.create(
         user=user,
         catalog_item=read_item,
@@ -544,7 +576,7 @@ def test_favorite_authors_integrates_structured_long_term_json_recall(monkeypatc
 
     def fake_json_recall(**kwargs):
         if kwargs.get("author_slugs"):
-            assert "test-author" in kwargs["author_slugs"]
+            assert "王芳" in kwargs["author_slugs"]
             return [historical]
         return []
 

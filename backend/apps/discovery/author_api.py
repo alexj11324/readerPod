@@ -159,6 +159,7 @@ class AuthorArticleUpsertSchema(Schema):
     published_at: datetime | str | None = None
     reading_time_minutes: int | None = Field(default=5, ge=1, le=240)
     acquisition_layer: str | None = None
+    evidence_url: str | None = Field(default=None, max_length=2000)
 
 
 class AuthorUpsertRequestSchema(Schema):
