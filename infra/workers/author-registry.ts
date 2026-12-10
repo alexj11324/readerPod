@@ -948,15 +948,10 @@ function registryNamesConflict(a: string, b: string): boolean {
   const foldedTokenKey = (value: string) =>
     value
       .split(/\s+/)
-      .filter((token) => token.length >= 2)
+      .filter(Boolean)
       .sort()
       .join(" ");
   if (foldedTokenKey(foldedA) && foldedTokenKey(foldedA) === foldedTokenKey(foldedB)) return false;
-  const tokensA = new Set(normA.split(/\s+/).filter((t) => t.length >= 2));
-  const tokensB = new Set(normB.split(/\s+/).filter((t) => t.length >= 2));
-  for (const tok of tokensA) {
-    if (tokensB.has(tok)) return false;
-  }
   return true;
 }
 

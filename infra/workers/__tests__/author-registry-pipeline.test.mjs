@@ -3133,6 +3133,26 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "name_mismatch");
   });
 
+  it("does not merge writers with conflicting middle initials through shared links", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose A Alvarez",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {
+        displayName: "Jose B Alvarez",
+        domain: "wikidata.org",
+        bio: "unrelated writer",
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "different_person");
+    assert.equal(result.method, "name_mismatch");
+  });
+
   it("accepts reordered and canonically equivalent accented byline names", async () => {
     const reordered = await disambiguateAuthorIdentityWithJev(
       {
