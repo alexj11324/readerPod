@@ -1625,6 +1625,7 @@ export function isCleanAuthorWorkItem(
     effectiveKind !== "x_article"
   ) {
     if (BARE_SECTION_INDEX_PATH_RE.test(cleanPath)) return false;
+    if (NON_ARTICLE_DIRECTORY_PATH_RE.test(cleanPath)) return false;
     if (isUndatedAcademicResearchAreaPath(cleanPath, rawUrl, cleanPublishedAt)) return false;
   }
 
