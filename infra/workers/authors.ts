@@ -4424,6 +4424,40 @@ async function fetchR2CatalogArticlesForAuthor(
 // Signal-Driven Multi-Author Publication Classifier (ZERO Hardcoded Lists!)
 // ============================================================================
 
+function hasNaturalPersonNameShape(authorName: string): boolean {
+  const clean = authorName.trim();
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2 || tokens.length > 5) return false;
+  const functionWords = new Set(["a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "the", "to", "with"]);
+  const titleLikeWords = new Set(["after", "before", "blog", "coding", "daily", "digital", "letters", "life", "notes", "online", "software", "tech", "weekly", "world"]);
+  return tokens.every((token) => {
+    const normalized = token.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!normalized || functionWords.has(normalized) || titleLikeWords.has(normalized)) return false;
+    return /^[\p{L}][\p{L}.'’-]*$/u.test(token);
+  });
+}
+
+/**
+ * Multi-author publisher input may reject obvious brands/organizations before author work begins.
+ * A person's own eponymous domain is positive identity evidence, not publication evidence: domain
+ * overlap alone must not silently drop writers such as "Troy Hunt" at troyhunt.com.
+ */
+export function shouldRejectPublicationAuthorName(authorName: string, domain: string): boolean {
+  const clean = authorName.trim().toLowerCase();
+  if (!clean) return true;
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(clean)) return true;
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return true;
+  if (/\b(staff|editorial|editors|newsroom|desk|magazine|times|post|journal|review|press|media|news|podcast|radio|network)\b/i.test(clean)) return true;
+  const domainCore = domain.toLowerCase().replace(/^www\./, "").split(".")[0] || "";
+  const compactAuthor = clean.replace(/^the\s+/i, "").replace(/[^a-z0-9]/g, "");
+  const overlapsDomain = Boolean(
+    domainCore.length >= 3 &&
+      (compactAuthor === domainCore || compactAuthor.includes(domainCore) || domainCore.includes(compactAuthor))
+  );
+  return overlapsDomain && !hasNaturalPersonNameShape(authorName);
+}
+
 export function looksLikePublicationName(authorName: string, domain: string): boolean {
   const clean = authorName.trim().toLowerCase();
   if (!clean) return true;
@@ -6851,7 +6885,7 @@ async function enrichMultiAuthorWriter(
 ): Promise<AuthorResolvePayload> {
   const { domain, rawAuthor, rawArticleUrl } = params;
 
-  if (!rawAuthor || looksLikePublicationName(rawAuthor, domain)) {
+  if (!rawAuthor || shouldRejectPublicationAuthorName(rawAuthor, domain)) {
     capturePostHogEvent(
       env,
       "publisher_logo_missing",

@@ -16,6 +16,7 @@ import {
   mergeAuthorSourceFeedReferences,
   mergeSameAsWithIdentityRevalidation,
   looksLikePublicationName,
+  shouldRejectPublicationAuthorName,
   resolvePersistedAuthorSubscriptionReferences,
   resolveGoogleNewsArticleUrlCachedForAuthorRecall,
   resolveXBioWebsiteIdentity,
@@ -45,6 +46,13 @@ describe("publication-name hygiene", () => {
     assert.equal(looksLikePublicationName("J. R. R. Tolkien", "example.com"), false);
     assert.equal(looksLikePublicationName("post.substack.com", "post.substack.com"), true);
     assert.equal(looksLikePublicationName("The Post", "post.substack.com"), true);
+  });
+
+  it("does not silently reject natural persons merely because their name matches their personal domain", () => {
+    assert.equal(shouldRejectPublicationAuthorName("Troy Hunt", "troyhunt.com"), false);
+    assert.equal(shouldRejectPublicationAuthorName("Steve Blank", "steveblank.com"), false);
+    assert.equal(shouldRejectPublicationAuthorName("Joel on Software", "joelonsoftware.com"), true);
+    assert.equal(shouldRejectPublicationAuthorName("WIRED", "wired.com"), true);
   });
 });
 
