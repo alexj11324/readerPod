@@ -23,8 +23,8 @@ import {
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("does not reduce non-root X bio links to shared publication homepages", () => {
-    const staffPage = resolveXBioWebsiteIdentity("https://publisher.example/staff/jane-smith?utm_source=x");
-    assert.equal(staffPage.websiteUrl, "https://publisher.example/staff/jane-smith");
+    const staffPage = resolveXBioWebsiteIdentity("https://publisher.example/Staff/Jane-Smith?utm_source=x");
+    assert.equal(staffPage.websiteUrl, "https://publisher.example/Staff/Jane-Smith");
     assert.equal(staffPage.domain, "publisher.example");
     assert.equal(staffPage.isPersonalHomepage, false);
 

@@ -308,7 +308,8 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
     const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/^mobile\./, "");
     // Normalize twitter.com -> x.com so identical handles unify cleanly
     const canonicalHost = host === "twitter.com" ? "x.com" : host;
-    const path = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+    const rawPath = parsed.pathname.replace(/\/+$/, "");
+    const path = canonicalHost === "x.com" ? rawPath.toLowerCase() : rawPath;
     const trackingParams = new Set(["fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "source", "spm", "lang", "locale", "hl"]);
     const semanticParams = new URLSearchParams();
     Array.from(parsed.searchParams.keys()).sort().forEach((key) => {
