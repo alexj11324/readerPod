@@ -2417,7 +2417,7 @@ async function discoverHtmlIndexArticlesWithPagination(
     fetchedUrls.push(targetUrls[i], page.finalUrl);
     nextArchiveUrls.push(...extractPaginationLinksFromHtml(page.html, page.finalUrl, domain));
     appendUniqueExtracted(extractArticlesFromHtml(page.html, page.finalUrl, domain, sourceName, options));
-    if (collectedArticles.length >= MIN_SUFFICIENT_ARTICLES) break;
+    if (countEditorialBibliographyWorks(collectedArticles) >= MIN_SUFFICIENT_ARTICLES) break;
   }
 
   if (homepagePage) {
@@ -2425,7 +2425,7 @@ async function discoverHtmlIndexArticlesWithPagination(
     nextArchiveUrls.push(
       ...extractPaginationLinksFromHtml(homepagePage.html, homepagePage.finalUrl, domain)
     );
-    if (collectedArticles.length < MIN_COMPLETED_ARTICLES) {
+    if (countEditorialBibliographyWorks(collectedArticles) < MIN_COMPLETED_ARTICLES) {
       appendUniqueExtracted(
         extractArticlesFromHtml(homepagePage.html, homepagePage.finalUrl, domain, sourceName, options)
       );
@@ -3555,7 +3555,7 @@ async function discoverPersonalWebsiteForWriter(
     );
   }
 
-  if (articles.length < MIN_SUFFICIENT_ARTICLES && signals.indexPageUrls.length > 0) {
+  if (countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES && signals.indexPageUrls.length > 0) {
     const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
       `https://${candidateDomain}`,
       page,
@@ -4400,7 +4400,7 @@ async function enrichXAuthor(
         });
       }
 
-      if (articles.length < MIN_SUFFICIENT_ARTICLES) {
+      if (countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
         const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
           siteOrigin,
           homepagePage,
@@ -4544,7 +4544,7 @@ async function enrichXAuthor(
       nextArchiveUrls,
       deepDiscoveryCompleted,
       enrichmentLayer,
-      enrichmentStatus: determineEnrichmentStatus(avatarUrl, articles.length, false),
+      enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false),
       identityConflict: false,
       existingAuthorId: params.existingAuthorId,
       persistToRegistry: true,
@@ -4950,7 +4950,7 @@ async function enrichMultiAuthorWriter(
   }
 
   // 4. Articles from profile page HTML (if Layer 1 didn't already populate a full first page)
-  if (profilePage && articles.length < MIN_SUFFICIENT_ARTICLES) {
+  if (profilePage && countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
     const profileArticles = extractArticlesFromHtml(
       profilePage.html,
       profilePage.finalUrl,
@@ -5182,7 +5182,7 @@ async function enrichMultiAuthorWriter(
       nextArchiveUrls,
       deepDiscoveryCompleted,
       enrichmentLayer,
-      enrichmentStatus: determineEnrichmentStatus(avatarUrl, finalArticles.length, false),
+      enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict: wikiLookup.disambiguationCandidates.length > 0,
       existingAuthorId: params.existingAuthorId,
       persistToRegistry: true,
@@ -5452,7 +5452,7 @@ async function enrichPersonalSiteAuthor(
   }
 
   // Supplement with HTML article index when Layer 1 feed didn't yield a full first page (20)
-  if (articles.length < MIN_SUFFICIENT_ARTICLES) {
+  if (countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
     const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
       canonicalOrigin,
       homepagePage,
@@ -5570,7 +5570,7 @@ async function enrichPersonalSiteAuthor(
       nextArchiveUrls,
       deepDiscoveryCompleted,
       enrichmentLayer,
-      enrichmentStatus: determineEnrichmentStatus(avatarUrl, finalArticles.length, false),
+      enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
       identityConflict,
       existingAuthorId: params.existingAuthorId,
       persistToRegistry: true,
