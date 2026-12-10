@@ -2228,6 +2228,8 @@ function mergeLayer1DiscoveryResults(
       result: firstHit,
       sourceUrl:
         firstHit.rsshubRouteSourceUrl ||
+        firstHit.discoveryRsshubRouteSourceUrl ||
+        firstHit.discoverySourceUrl ||
         firstHit.profileUrl ||
         input.profileUrl ||
         (input.isPersonalSite ? input.homepageUrl || null : null),

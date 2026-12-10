@@ -11,6 +11,7 @@ import {
   isXHost,
   layer1DiscoveryRecoveredWorks,
   layer1RecoveredWorksForProfile,
+  mergeAuthorSourceFeedReferences,
   resolvePersistedAuthorSubscriptionReferences,
   resolveXBioWebsiteIdentity,
 } from "../authors.ts";
@@ -32,6 +33,31 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     assert.equal(homepage.websiteUrl, "https://writer.example");
     assert.equal(homepage.domain, "writer.example");
     assert.equal(homepage.isPersonalHomepage, true);
+  });
+
+  it("replaces a retired feed for the same source instead of preserving it behind the current feed", () => {
+    const merged = mergeAuthorSourceFeedReferences(
+      [
+        {
+          layer: "native_rss",
+          sourceUrl: "https://newsletter.example.com",
+          feedUrl: "https://newsletter.example.com/feed.xml",
+          rsshubRoute: null,
+          rsshubRouteSourceUrl: null,
+        },
+      ],
+      [
+        {
+          layer: "native_rss",
+          sourceUrl: "https://newsletter.example.com",
+          feedUrl: "https://old-newsletter.example.com/feed.xml",
+          rsshubRoute: null,
+          rsshubRouteSourceUrl: null,
+        },
+      ]
+    );
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].feedUrl, "https://newsletter.example.com/feed.xml");
   });
 
   it("isArticleStrictlyForXAuthor rejects foreign X authors (Thariq, OpenAI Developers) for dominik kundel", () => {
@@ -1436,7 +1462,9 @@ describe("primary bibliography source provenance", () => {
       assert.equal(result.layer, "native_rss");
       assert.ok(result.feedUrl, "a verified non-social feed should become the canonical primary feed");
       assert.ok(!result.feedUrl.includes("/twitter/user/"));
-      assert.ok((result.sourceFeeds || []).some((source) => source.rsshubRoute === "/twitter/user/mtaibbi"));
+      const xSourceFeed = (result.sourceFeeds || []).find((source) => source.rsshubRoute === "/twitter/user/mtaibbi");
+      assert.ok(xSourceFeed);
+      assert.equal(xSourceFeed.sourceUrl, "https://x.com/mtaibbi");
       assert.ok((result.sourceFeeds || []).some((source) => source.feedUrl === "https://medium.com/feed/@mtaibbi"));
       assert.ok((result.sourceFeeds || []).some((source) => source.feedUrl === "https://www.racket.news/feed"));
     } finally {
@@ -1466,7 +1494,7 @@ describe("primary bibliography source provenance", () => {
         }
         if (url === "https://medium.com/feed/@mtaibbi") {
           return new Response(
-            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Matt Taibbi on Medium</title><item><title>Medium linked essay</title><link>https://medium.com/@mtaibbi/medium-linked-essay</link><dc:creator>Matt Taibbi</dc:creator></item></channel></rss>`,
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Matt Taibbi on Medium</title><item><title>Medium linked essay</title><link>https://medium.com/@mtaibbi/medium-linked-essay</link><dc:creator>Other Writer</dc:creator><dc:creator>Matt Taibbi</dc:creator></item></channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
         }

@@ -150,6 +150,7 @@ export interface ResolvedAuthorArticle {
   content_kind?: AuthorContentKind;
   audio_url?: string | null;
   author_name?: string | null;
+  byline_authors?: string[];
   evidence_url?: string | null;
   evidence_source_url?: string | null;
   x_article_verified?: boolean;
@@ -4408,6 +4409,31 @@ export function resolvePersistedAuthorSubscriptionReferences(
   };
 }
 
+export function mergeAuthorSourceFeedReferences(
+  currentFeeds: ReadonlyArray<AuthorSourceFeedReference> = [],
+  existingFeeds: ReadonlyArray<AuthorSourceFeedReference> = [],
+  maxCount = 12
+): AuthorSourceFeedReference[] {
+  const merged: AuthorSourceFeedReference[] = [];
+  const seenKeys = new Set<string>();
+  for (const sourceFeed of [...currentFeeds, ...existingFeeds]) {
+    if (!sourceFeed || (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) continue;
+    const identityKey = sourceFeed.sourceUrl || sourceFeed.rsshubRoute || sourceFeed.feedUrl || "";
+    const key = `${sourceFeed.layer}:${identityKey}`.toLowerCase();
+    if (!identityKey || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    merged.push({
+      layer: sourceFeed.layer,
+      sourceUrl: sourceFeed.sourceUrl || null,
+      feedUrl: sourceFeed.feedUrl || null,
+      rsshubRoute: sourceFeed.rsshubRoute || null,
+      rsshubRouteSourceUrl: sourceFeed.rsshubRouteSourceUrl || null,
+    });
+    if (merged.length >= maxCount) break;
+  }
+  return merged;
+}
+
 async function finalizeAndPersistAuthorRecord(
   params: {
     requestedDomain: string;
@@ -4633,22 +4659,10 @@ async function finalizeAndPersistAuthorRecord(
   const resolvedFeedUrl = subscriptionRefs.feedUrl;
   const resolvedProfileUrl = params.profileUrl ?? existingRecord?.profile_url ?? null;
   const resolvedRsshubRoute = subscriptionRefs.rsshubRoute;
-  const mergedSourceFeeds: AuthorSourceFeedReference[] = [];
-  const seenSourceFeedKeys = new Set<string>();
-  for (const sourceFeed of [...(params.sourceFeeds || []), ...(existingRecord?.source_feeds || [])]) {
-    if (!sourceFeed || (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) continue;
-    const key = `${sourceFeed.layer}:${sourceFeed.sourceUrl || ""}:${sourceFeed.feedUrl || ""}:${sourceFeed.rsshubRoute || ""}`.toLowerCase();
-    if (seenSourceFeedKeys.has(key)) continue;
-    seenSourceFeedKeys.add(key);
-    mergedSourceFeeds.push({
-      layer: sourceFeed.layer,
-      sourceUrl: sourceFeed.sourceUrl || null,
-      feedUrl: sourceFeed.feedUrl || null,
-      rsshubRoute: sourceFeed.rsshubRoute || null,
-      rsshubRouteSourceUrl: sourceFeed.rsshubRouteSourceUrl || null,
-    });
-    if (mergedSourceFeeds.length >= 12) break;
-  }
+  const mergedSourceFeeds = mergeAuthorSourceFeedReferences(
+    params.sourceFeeds || [],
+    existingRecord?.source_feeds || []
+  );
   const resolvedBio = params.bio ?? existingRecord?.bio ?? null;
 
   // Mirror portrait to R2 (`authors/avatars/<sha256>.<ext>`) with magic-byte, Content-Type & <=2MB validation
@@ -4933,7 +4947,12 @@ async function enrichXAuthor(
     for (const article of l1X.articles) {
       const host = normalizeDomain(null, article.url);
       if (!host || isXHost(host)) continue;
+      const normalizedTargetName = normalizeAuthorKeyName(displayName);
+      const exactCoauthor = (article.byline_authors || []).some(
+        (byline) => normalizeAuthorKeyName(byline) === normalizedTargetName
+      );
       if (
+        exactCoauthor ||
         isArticleStrictlyForXAuthor(
           article.url,
           article.title,
