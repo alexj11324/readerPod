@@ -871,6 +871,28 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
         data.avatar_url.startsWith("https://api.readerpod.app/v1/authors/avatar/"),
         `Expected R2 CDN mirrored avatar URL, got: ${data.avatar_url}`
       );
+
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId: data.author_id });
+      assert.equal(
+        persisted.record?.bibliography_continuation_article_count,
+        4,
+        "a full deep enrichment must persist the catalog watermark used by bottom-scroll continuation"
+      );
+      assert.ok(persisted.record?.bibliography_continuation_attempted_at);
+
+      const callsAfterEnrich = firecrawlCalls;
+      const pageResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${data.author_id}/articles?cursor=0&limit=20`),
+        data.author_id,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-supplement-key" }
+      );
+      assert.equal(pageResp.status, 200);
+      assert.equal(
+        firecrawlCalls,
+        callsAfterEnrich,
+        "bottom scroll immediately after a full deep enrichment must not repeat the same paid discovery round"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -1080,14 +1080,44 @@ describe("cross-publication official archive feed discovery", () => {
           authorName: "Sven Beckert",
           archiveUrls: [archiveUrl],
           archiveHtmlByUrl: {
-            [archiveUrl]: `<html><head><link rel="alternate" type="application/rss+xml" href="${authorFeedUrl}"></head><body></body></html>`,
+            [archiveUrl]: `<html><head><link rel="alternate" type="application/rss+xml" href="${authorFeedUrl}"></head><body><article><a href="https://news.example/articles/2025/01/verified-sven-essay"><h3>Verified Sven Essay</h3></a><span>Sven Beckert</span></article></body></html>`,
           },
           maxArchives: 1,
         },
         { RSSHUB_BASE_URL: "https://rsshub.test" }
       );
 
-      assert.equal(result.articles.length, 0, "a redirect to a non-author-scoped final feed must not contaminate the writer bibliography");
+      assert.equal(result.articles.length, 1, "validated archive cards may still be recovered when the declared feed is rejected");
+      assert.equal(result.articles[0]?.url, "https://news.example/articles/2025/01/verified-sven-essay");
+      assert.deepEqual(result.feedUrls, [], "a rejected site-wide feed redirect must not become the author's subscription feed");
+      assert.deepEqual(result.layers, ["native_rss"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not recover other writers or invalid cards from a feedless author archive", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://magazine.example/author/sven-beckert";
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [archiveUrl],
+          archiveHtmlByUrl: {
+            [archiveUrl]: `<html><body>
+              <article><a href="https://magazine.example/articles/other-writer-piece"><h3>Other Writer Piece</h3></a><span>Jane Writer</span></article>
+              <article><a href="https://magazine.example/account/add-podcast"><h3>Add Podcast</h3></a><span>Sven Beckert</span></article>
+            </body></html>`,
+          },
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.equal(result.articles.length, 0);
+      assert.deepEqual(result.archiveUrls, [], "an archive whose candidates all fail validation must remain a recall failure, not recovery evidence");
       assert.deepEqual(result.layers, []);
     } finally {
       globalThis.fetch = originalFetch;
