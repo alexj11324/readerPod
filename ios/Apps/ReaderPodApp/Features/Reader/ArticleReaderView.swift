@@ -72,23 +72,15 @@ public struct ArticleReaderView: View {
         let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }
         if let idx = unreadQueue.firstIndex(where: { $0.id == liveItem.id }) {
             let nextIdx = unreadQueue.index(after: idx)
-            if nextIdx < unreadQueue.endIndex {
-                return unreadQueue[nextIdx]
-            }
-            if let first = unreadQueue.first, first.id != liveItem.id {
-                return first
-            }
+            if nextIdx < unreadQueue.endIndex { return unreadQueue[nextIdx] }
+            if let first = unreadQueue.first, first.id != liveItem.id { return first }
         }
         return unreadQueue.first(where: { $0.id != liveItem.id })
     }
 
     private func openNextArticle() {
         if let nextItem = nextQueueArticle {
-            if store.selectedArticleID == liveItem.id {
-                store.selectedArticleID = nextItem.id
-            } else {
-                pushedSimilarArticle = nextItem
-            }
+            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedSimilarArticle = nextItem }
         } else if let firstSimilar = similarCandidates.first {
             pushedSimilarArticle = store.makePreviewItem(from: firstSimilar)
         } else {
@@ -256,13 +248,16 @@ public struct ArticleReaderView: View {
                 let currentItem = liveItem
                 let blocks = displayBlocks
                 let previewTextBlocks = blocks.filter { $0.blockType != "image" && $0.blockType != "video" }
-                let isPaywallHandoff = !currentItem.isTranscriptItem && currentItem.accessState == .paywallPreview
+                let articleRefererURL = ImageRefererPolicy.originReferer(forArticleURLString: currentItem.canonicalURL)
+                let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
+                    accessState: currentItem.accessState, bodyCompleteness: currentItem.bodyCompleteness,
+                    importStatus: currentItem.importStatus, proseBlockCount: previewTextBlocks.count,
+                    isTranscriptOrMedia: currentItem.isTranscriptItem
+                )
+                let isPaywallHandoff = openAction == .showPaywallHandoff
                 let isDirectPaywallHandoff = isPaywallHandoff && previewTextBlocks.isEmpty
-                let hasOnlyPlaceholderBlocks = hasQueuedPlaceholderBlock
-                    || (blocks.count == 1 && blocks.first?.locatorID == "blk_0001_summary")
-                let isAwaitingExtraction = !isPaywallHandoff
-                    && (blocks.isEmpty || hasOnlyPlaceholderBlocks)
-                    && (isExtractingContent || currentItem.importStatus == "queued" || !hasCompletedExtractionCheck)
+                let isAwaitingExtraction = openAction == .showSkeletonAndFetchFull
+                    && (isExtractingContent || !hasCompletedExtractionCheck)
                 let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isDirectPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: currentItem)
                 let heroBannerURL: URL? = (isAwaitingExtraction || isDirectPaywallHandoff || heroVideo != nil) ? nil : ArticleEditorialMetadata.heroBannerURL(for: currentItem)
                 let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
@@ -285,6 +280,12 @@ public struct ArticleReaderView: View {
                         }
                         LazyVStack(alignment: .leading, spacing: 18) {
                             if isAwaitingExtraction {
+                                if !currentItem.title.isEmpty {
+                                    Text(currentItem.title)
+                                        .font(store.appearance.fontFamily.titleFont(size: CGFloat(store.appearance.fontSize) + 8))
+                                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                                 ArticleLoadingSkeletonView(theme: theme)
                             } else if isDirectPaywallHandoff {
                                 PaywallDirectHandoffView(
@@ -323,12 +324,13 @@ public struct ArticleReaderView: View {
                                 ArticleReaderHeroMediaSection(
                                     heroVideo: heroVideo,
                                     heroBannerURL: heroBannerURL,
+                                    articleRefererURL: articleRefererURL,
                                     heroLoadFailed: heroLoadFailed,
                                     caption: ArticleEditorialMetadata.heroCaption(for: currentItem),
                                     theme: theme,
                                     onPlayVideo: { activeFullScreenMedia = .video($0) },
                                     onImageLoadFailed: { heroLoadFailed = true },
-                                    onOpenFullScreenImage: { activeFullScreenMedia = .image($0) }
+                                    onOpenFullScreenImage: { activeFullScreenMedia = .image($0, referer: articleRefererURL) }
                                 )
 
                                 if languageMode != .original && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
@@ -342,9 +344,11 @@ public struct ArticleReaderView: View {
                                     )
                                 }
 
-                                let hasSubstantialBody = previewTextBlocks.count >= 5
+                                let isVerifiedOrLegacyFull = currentItem.bodyCompleteness == .full
+                                    || (currentItem.bodyCompleteness == .unknown && currentItem.importStatus == "ready" && previewTextBlocks.count >= 2)
+                                let hasSubstantialBody = isVerifiedOrLegacyFull && previewTextBlocks.count >= 5
                                 let showsAccessBanner = !currentItem.isTranscriptItem && !hasSubstantialBody
-                                    && currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull
+                                    && (currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull || !isVerifiedOrLegacyFull)
                                 if showsAccessBanner {
                                     AccessStateBannerView(
                                         accessState: currentItem.accessState,
@@ -420,9 +424,11 @@ public struct ArticleReaderView: View {
                                         removeHighlightWithUndo(target)
                                     },
                                     onListenFromHere: { startAudio(startingAt: block.locatorID, expandPlayer: false) },
-                                    onOpenFullScreen: { activeFullScreenMedia = .image($0) },
+                                    onOpenFullScreen: { activeFullScreenMedia = .image($0, referer: articleRefererURL) },
                                     tableData: ArticleDocumentProjectionCache.shared.tableData(for: currentItem.articleID, locatorID: block.locatorID),
-                                    codeLanguage: ArticleDocumentProjectionCache.shared.codeLanguage(for: currentItem.articleID, locatorID: block.locatorID)
+                                    codeLanguage: ArticleDocumentProjectionCache.shared.codeLanguage(for: currentItem.articleID, locatorID: block.locatorID),
+                                    articleRefererURL: articleRefererURL,
+                                    isDeviceOffline: store.isOfflineMode
                                 )
                                 .id(block.locatorID)
                             }
@@ -1117,13 +1123,20 @@ public struct ArticleReaderView: View {
     @MainActor
     private func runContentExtraction(taskKey: String, forceResetAnchors: Bool) async {
         hasCompletedExtractionCheck = false
-        let startedWithPlaceholder = forceResetAnchors || displayBlocks.isEmpty || hasPlaceholderOnlyBlocks
-        openTracker.beginOpen(item: liveItem, startedWithPlaceholder: startedWithPlaceholder, isOffline: store.isOfflineMode)
+        let initialItem = liveItem
+        let initialProseCount = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
+        let initialAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: initialItem.accessState, bodyCompleteness: initialItem.bodyCompleteness,
+            importStatus: initialItem.importStatus, proseBlockCount: initialProseCount,
+            isTranscriptOrMedia: initialItem.isTranscriptItem
+        )
+        let startedWithPlaceholder = forceResetAnchors || initialAction == .showSkeletonAndFetchFull || displayBlocks.isEmpty || hasPlaceholderOnlyBlocks
+        openTracker.beginOpen(item: initialItem, startedWithPlaceholder: startedWithPlaceholder, isOffline: store.isOfflineMode)
         if startedWithPlaceholder { isExtractingContent = true }
-        if store.items.contains(where: { $0.id == liveItem.id }) {
-            await store.ensureExtractedIfPlaceholder(for: liveItem.id)
+        if store.items.contains(where: { $0.id == initialItem.id }) {
+            await store.ensureExtractedIfPlaceholder(for: initialItem.id)
         } else {
-            previewItem = await store.extractPreviewItem(liveItem)
+            previewItem = await store.extractPreviewItem(initialItem)
         }
         guard !Task.isCancelled else {
             openTracker.cancelIfPending(isOffline: store.isOfflineMode)
@@ -1133,34 +1146,30 @@ public struct ArticleReaderView: View {
         hasCompletedExtractionCheck = true
         completedExtractionTaskKey = taskKey
         refreshAuthorIdentityState()
-        if startedWithPlaceholder {
-            scrollMetrics.blockFrames.removeAll()
-            centeredBlockLocatorID = nil
-            firstVisibleBlockLocatorID = nil
-        }
+        let updatedItem = liveItem
         let resolvedBlocks = displayBlocks
-        if !resolvedBlocks.isEmpty { applyInitialTranslationMode() }
-        await openTracker.completeAfterExtraction(item: liveItem, blocks: resolvedBlocks, hasPlaceholderOnly: hasPlaceholderOnlyBlocks, isOffline: store.isOfflineMode)
-        if languageMode == .bilingual || languageMode == .fullTranslation {
-            await requestLiveTranslationsIfNeeded()
+        openTracker.recordUnexpectedReplaceIfNeeded(
+            startedWithPlaceholder: startedWithPlaceholder, initialItem: initialItem, updatedItem: updatedItem,
+            preservedScrollAnchor: activeLocatorID != nil || firstVisibleBlockLocatorID != nil, isOffline: store.isOfflineMode
+        )
+        if startedWithPlaceholder {
+            scrollMetrics.blockFrames.removeAll(); centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil
         }
+        if !resolvedBlocks.isEmpty { applyInitialTranslationMode() }
+        await openTracker.completeAfterExtraction(item: updatedItem, blocks: resolvedBlocks, hasPlaceholderOnly: hasPlaceholderOnlyBlocks, isOffline: store.isOfflineMode)
+        if languageMode == .bilingual || languageMode == .fullTranslation { await requestLiveTranslationsIfNeeded() }
     }
 
     private func retryExtraction() {
         guard !isExtractingContent else { return }
         completedExtractionTaskKey = nil
-        Task { @MainActor in
-            await runContentExtraction(taskKey: readerArticleTaskKey, forceResetAnchors: true)
-        }
+        Task { @MainActor in await runContentExtraction(taskKey: readerArticleTaskKey, forceResetAnchors: true) }
     }
 
     private func handleHeadphoneHighlightNotification(_ notification: Notification) {
         guard store.audioPlayer.activeItem?.id == liveItem.id,
               let locatorID = (notification.userInfo?["locatorID"] as? String) ?? store.audioPlayer.activeLocatorID else { return }
-        if notification.userInfo?["alreadySaved"] as? Bool == true {
-            showToast(icon: "highlighter", message: "Highlighted spoken passage")
-            return
-        }
+        if notification.userInfo?["alreadySaved"] as? Bool == true { showToast(icon: "highlighter", message: "Highlighted spoken passage"); return }
         guard let block = displayBlocks.first(where: { $0.locatorID == locatorID }) else { return }
         let quote = activeDisplayText(for: block).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !quote.isEmpty else { return }
@@ -1176,7 +1185,10 @@ public struct ArticleReaderView: View {
 
     private func updateProgress(for block: ContentBlock) {
         activeLocatorID = block.locatorID
-        guard liveItem.sourceType != .podcast, liveItem.sourceType != .youtube,
+        let canComplete = BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
+            bodyCompleteness: liveItem.bodyCompleteness, accessState: liveItem.accessState, isTranscriptItem: liveItem.isTranscriptItem
+        )
+        guard liveItem.sourceType != .podcast, liveItem.sourceType != .youtube, canComplete,
               !displayBlocks.isEmpty, !hasPlaceholderOnlyBlocks,
               let idx = displayBlocks.firstIndex(where: { $0.id == block.id }) else { return }
         let ratio = (isNearArticleEnd && displayBlocks.count <= 4) ? 1.0 : min(1.0, Double(idx + 1) / Double(displayBlocks.count))

@@ -88,6 +88,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { handleWebExtract } from "./workers/extract.ts";
+import { handleFeedFetch } from "./workers/feed-fetch.ts";
 import { handleAuthorResolve } from "./workers/authors.ts";
 import {
   handlePublisherAssetServe,
@@ -470,6 +471,72 @@ function assertKeys(obj, keys, label) {
   );
   assert.equal(traversalResp.status, 400);
   console.log("  ✔ GET /v1/publishers/asset/:key contract verified");
+}
+
+// 6. POST /v1/feeds/fetch canonical contract (Issue #49)
+{
+  const sspaiXml = fs.readFileSync(path.resolve("workers/__tests__/fixtures/sspai-feed.xml"), "utf8");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(sspaiXml, {
+      status: 200,
+      headers: { "Content-Type": "application/xml; charset=UTF-8" },
+    });
+  try {
+    const feedReq = new Request("https://api.readerpod.app/v1/feeds/fetch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Request-Id": "contract_feed_001",
+      },
+      body: JSON.stringify({ url: "https://sspai.com/feed", max_entries: 15 }),
+    });
+    const feedResp = await handleFeedFetch(feedReq, {});
+    assert.equal(feedResp.status, 200);
+    assert.equal(feedResp.headers.get("X-Request-Id"), "contract_feed_001");
+    const feedData = await feedResp.json();
+    assertKeys(
+      feedData,
+      [
+        "contract_version",
+        "status",
+        "not_modified",
+        "parser_version",
+        "content_version",
+        "format",
+        "feed_url",
+        "resolved_feed_url",
+        "title",
+        "distinct_authors",
+        "upstream_status",
+        "fetched_at",
+        "request_id",
+        "entries",
+      ],
+      "POST /v1/feeds/fetch"
+    );
+    assert.equal(feedData.status, "ok");
+    assert.ok(Array.isArray(feedData.entries) && feedData.entries.length === 10);
+    assertKeys(
+      feedData.entries[0],
+      [
+        "url",
+        "canonical_url",
+        "title",
+        "authors",
+        "primary_author",
+        "has_full_content",
+        "body_completeness",
+        "content_version",
+        "media",
+      ],
+      "POST /v1/feeds/fetch entries[0]"
+    );
+    assert.equal(feedData.entries[0].body_completeness, "summary_only");
+    console.log("  ✔ POST /v1/feeds/fetch contract verified");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 }
 
 console.log("PASS: All Edge Worker & Django Ninja API contracts verified.");

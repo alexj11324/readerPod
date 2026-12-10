@@ -306,12 +306,12 @@ struct ArticleHeroVideoBannerView: View {
 
 enum ReaderFullScreenMedia: Identifiable {
     case video(ArticleHeroVideoDescriptor)
-    case image(URL)
+    case image(URL, referer: URL? = nil)
 
     var id: String {
         switch self {
         case .video(let video): return "video-\(video.id)"
-        case .image(let url): return "image-\(url.absoluteString)"
+        case .image(let url, _): return "image-\(url.absoluteString)"
         }
     }
 }
@@ -331,8 +331,8 @@ struct ReaderFullScreenMediaView: View {
                     title: video.title
                 )
             }
-        case .image(let imageURL):
-            FullScreenImageViewer(url: imageURL)
+        case .image(let imageURL, let refererURL):
+            FullScreenImageViewer(url: imageURL, refererURL: refererURL)
         }
     }
 }
