@@ -160,4 +160,28 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     }
     assert.deepEqual(events, ["retry:60"]);
   });
+
+  it("retries instead of acknowledging partial Django batches with skipped items", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, skipped_items: 1 }), { status: 200 });
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    try {
+      await handleDiscoverCatalogPgSyncQueue(
+        [message],
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+        [source]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.deepEqual(events, ["retry:60"]);
+  });
+
 });

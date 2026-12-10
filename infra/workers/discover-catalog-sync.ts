@@ -121,7 +121,10 @@ async function postBatchToDjango(
       const body = await resp.text().catch(() => "");
       throw new Error(`django_catalog_sync_http_${resp.status}:${body.slice(0, 160)}`);
     }
-    await resp.body?.cancel().catch(() => {});
+    const result = (await resp.json().catch(() => null)) as { skipped_items?: number } | null;
+    if ((result?.skipped_items || 0) > 0) {
+      throw new Error(`django_catalog_sync_skipped_items_${result?.skipped_items}`);
+    }
   } finally {
     clearTimeout(timer);
   }
