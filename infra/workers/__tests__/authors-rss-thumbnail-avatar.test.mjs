@@ -756,6 +756,26 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     assert.equal(isFeedAuthoredByTarget(combinedParsed, "Alicia Chen"), false);
   });
 
+  it("matches Turkish uppercase dotted I bylines case-insensitively without stripping accents", () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Mixed Essays</title>
+      <item>
+        <title>Turkish Essay</title>
+        <link>https://mixed.example/essays/turkish-essay</link>
+        <dc:creator>ELİF ŞAFAK</dc:creator>
+      </item>
+    </channel></rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://mixed.example/authors/elif-safak/rss",
+      "application/rss+xml",
+      30,
+      { authorName: "Elif Şafak", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(parsed, "Elif Şafak"), true);
+    assert.equal(isFeedAuthoredByTarget(parsed, "Elif Safak"), false);
+  });
+
   it("does not let an empty metadata-only RSSHub route starve a valid native author feed", async () => {
     const originalFetch = globalThis.fetch;
     try {

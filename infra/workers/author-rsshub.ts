@@ -510,6 +510,7 @@ function authorNameTokens(rawName: string): string[] {
   return rawName
     .normalize("NFKD")
     .toLowerCase()
+    .replace(/i\u0307/g, "i")
     .replace(/[^\p{L}\p{M}\p{N}\s]+/gu, " ")
     .split(/\s+/)
     .filter(Boolean);
