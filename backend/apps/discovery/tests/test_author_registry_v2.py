@@ -1400,7 +1400,12 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
             "avatar_source": "json_ld_author_image",
             "avatar_license": "first_party",
             "feed_url": "https://news-hub.example/profile/hannah-wohl/rss",
-            "same_as": ["https://x.com/hannahwohl"],
+            "same_as": [
+                "https://www.wikidata.org/wiki/Q123456",
+                "https://en.wikipedia.org/wiki/Hannah_Wohl",
+                "https://x.com/hannahwohl",
+                "https://hannahwohl.example/",
+            ],
             "enrichment_layer": "rsshub",
             "enrichment_status": "ready",
             "articles": [
@@ -1420,6 +1425,12 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
     assert upserted["is_personal_site"] is False
     assert upserted["article_count"] == 1
     assert upserted["articles"][0]["title"] == "Creative Vision in Art Worlds"
+    x_identity = AuthorIdentity.objects.get(author_id=deterministic_id, domain="x.com", platform="x")
+    assert x_identity.profile_url == "https://x.com/hannahwohl"
+    assert x_identity.profile_slug == "hannahwohl"
+    assert AuthorIdentity.objects.filter(author_id=deterministic_id, domain="wikidata.org", platform="wikidata").exists()
+    assert AuthorIdentity.objects.filter(author_id=deterministic_id, domain="en.wikipedia.org", platform="wikipedia").exists()
+    assert AuthorIdentity.objects.filter(author_id=deterministic_id, domain="hannahwohl.example", platform="web").exists()
 
     # 3. GET /authors/{author_id} (O(1) Registry read, anonymous allowed)
     by_id_resp = author_api_client.get(f"/authors/{deterministic_id}")

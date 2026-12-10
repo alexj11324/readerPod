@@ -736,6 +736,59 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       globalThis.fetch = originalFetch;
     }
   });
+  it("seeds Layer 1 RSSHub discovery from the Wikidata author identity graph", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://www.wikidata.org/w/api.php")) {
+          const parsed = new URL(url);
+          if (parsed.searchParams.get("action") === "wbsearchentities") {
+            return Response.json({ search: [{ id: "Q7651945" }] });
+          }
+          return Response.json({
+            entities: {
+              Q7651945: {
+                id: "Q7651945",
+                labels: { en: { value: "Sven Beckert" } },
+                descriptions: { en: { value: "German-American historian" } },
+                sitelinks: { enwiki: { title: "Sven_Beckert" } },
+                claims: {
+                  P31: [{ mainsnak: { datavalue: { value: { id: "Q5" } } } }],
+                  P856: [{ mainsnak: { datavalue: { value: "https://www.svenbeckert.com/" } } }],
+                  P2002: [{ mainsnak: { datavalue: { value: "Sven_Beckert" } } }],
+                },
+              },
+            },
+          });
+        }
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/Sven_Beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Sven Beckert</title>
+              <item><title>Post</title><link>https://x.com/Sven_Beckert/status/1</link></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url.startsWith("https://itunes.apple.com/search")) return Response.json({ results: [] });
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=aeon.co&author=Sven%20Beckert&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.feed_url, "https://rsshub.test/twitter/user/Sven_Beckert");
+      assert.ok(data.same_as.includes("https://www.wikidata.org/wiki/Q7651945"));
+      assert.ok(data.same_as.includes("https://x.com/Sven_Beckert"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
 describe("primary bibliography source provenance", () => {
