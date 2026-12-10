@@ -237,19 +237,23 @@ function assertKeys(obj, keys, label) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () =>
     Response.json({
-      candidates: [
+      id: "chatcmpl-contract-test",
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model: "google-vertex-ai/google/gemini-3.8-flash",
+      choices: [
         {
-          content: {
-            parts: [
-              {
-                text: JSON.stringify({
-                  translations: [{ locator_id: "b1", translated_text: "这是一个用于契约验证的中文段落。" }],
-                }),
-              },
-            ],
+          index: 0,
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              elements: [{ locator_id: "b1", translated_text: "这是一个用于契约验证的中文段落。" }],
+            }),
           },
+          finish_reason: "stop",
         },
       ],
+      usage: { prompt_tokens: 32, completion_tokens: 16, total_tokens: 48 },
     });
   try {
     const req = new Request("https://api.readerpod.app/v1/translations/blocks", {
