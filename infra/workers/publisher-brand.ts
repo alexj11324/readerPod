@@ -27,6 +27,7 @@
  */
 
 import { getContainer } from "@cloudflare/containers";
+import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import { resolveFirecrawlTransport, type FirecrawlEnv } from "./author-firecrawl";
@@ -1649,10 +1650,17 @@ async function scrapeBrandfetchViaFirecrawl(
   const timer = setTimeout(() => controller.abort(), FIRECRAWL_BRANDFETCH_TIMEOUT_MS);
 
   try {
+    const headers = { ...transport.headers };
+    if (transport.mode === "cf_ai_gateway_byok") {
+      headers["cf-aig-metadata"] = edgeAIGatewayMetadata(
+        "publishers:firecrawl_brandfetch_scrape",
+        "system_publisher_brand_enrichment"
+      );
+    }
     const resp = await fetch(`${transport.baseUrl}/scrape`, {
       method: "POST",
       signal: controller.signal,
-      headers: transport.headers,
+      headers,
       body: JSON.stringify({
         url: `https://brandfetch.com/${domain}`,
         formats: ["markdown"],
