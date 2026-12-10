@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  AUTHOR_COLD_START_MANIFEST_PREFIX,
+  fetchSubstackLeaderboardCandidates,
+  runColdStartAuthorSelection,
+  selectColdStartCandidates,
+} from "../author-cold-start.ts";
+import { authorResolveEnvironmentForQueueTrigger } from "../author-registry.ts";
+
+function createMemoryR2() {
+  const store = new Map();
+  return {
+    store,
+    async get(key) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return {
+        async json() { return JSON.parse(entry.value); },
+        async text() { return entry.value; },
+      };
+    },
+    async put(key, value) {
+      store.set(key, { value: String(value) });
+    },
+    async delete(keys) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
+    },
+  };
+}
+
+function createMemoryQueue() {
+  const sent = [];
+  return {
+    sent,
+    async send(message) {
+      sent.push(message);
+    },
+  };
+}
+
+function substackMockFetch() {
+  const calls = [];
+  return {
+    calls,
+    async fetch(input) {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(url);
+      if (url === "https://substack.com/api/v1/categories?purpose=leaderboard") {
+        return Response.json([{ id: 96, slug: "culture", name: "Culture", rank: 1 }]);
+      }
+      if (url === "https://substack.com/api/v1/category/leaderboard/96/paid?page=1") {
+        return Response.json({
+          more: false,
+          items: [
+            {
+              publication: {
+                name: "The Audacity.",
+                base_url: "https://roxanegay.substack.com",
+                primary_user_id: 1849120,
+                contributors: [{ user_id: 1849120, owner: true, name: "Roxane Gay", handle: "roxanegay" }],
+              },
+              user: { id: 1849120, name: "Roxane Gay", handle: "roxanegay" },
+            },
+            {
+              publication: {
+                name: "The 4 Percent Club",
+                base_url: "https://shallon.substack.com",
+                author_id: 2306895,
+                primary_user_id: null,
+                contributors: [{ user_id: 2306895, owner: true, name: "Shallon Lester", handle: "shallon" }],
+              },
+              user: null,
+            },
+            {
+              publication: {
+                name: "Tova | Wholesome Filth",
+                base_url: "https://cheftova.substack.com",
+                primary_user_id: 13857261,
+                copyright: "Tova Sterling",
+                contributors: [{ user_id: 13857261, owner: true, name: "Tova | Wholesome Filth", handle: "cheftova" }],
+              },
+              user: { id: 13857261, name: "Tova | Wholesome Filth", handle: "cheftova" },
+            },
+            {
+              publication: {
+                name: "Institutional Review",
+                base_url: "https://institutional.substack.com",
+                primary_user_id: null,
+                contributors: [],
+              },
+              user: null,
+            },
+          ],
+        });
+      }
+      if (url === "https://substack.com/api/v1/category/leaderboard/96/trending?page=1") {
+        return Response.json({ more: false, items: [] });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  };
+}
+
+describe("author cold-start selection", () => {
+  it("extracts verified natural-person owners from Substack leaderboards without treating publications as people", async () => {
+    const mock = substackMockFetch();
+    const result = await fetchSubstackLeaderboardCandidates({
+      maxCategories: 1,
+      maxPagesPerCategory: 1,
+      minIntervalMs: 0,
+      fetchImpl: mock.fetch,
+      nowIso: "2026-12-10T00:00:00.000Z",
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 3);
+    assert.ok(result.candidates.some((candidate) => candidate.author_name === "Roxane Gay"));
+    assert.ok(
+      result.candidates.some((candidate) => candidate.author_name === "Shallon Lester"),
+      "owner-only leaderboard rows with a verified owner contributor are valid person evidence"
+    );
+    assert.ok(
+      result.candidates.some((candidate) => candidate.author_name === "Tova Sterling"),
+      "a single verified owner may use the publication copyright legal name when the display name is publication-shaped"
+    );
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0]?.reason, "publication_without_verified_person_owner");
+    const roxane = result.candidates.find((candidate) => candidate.author_name === "Roxane Gay");
+    assert.equal(roxane.feed_url, "https://roxanegay.substack.com/feed");
+    assert.equal(roxane.primary_category, "substack");
+    assert.equal(roxane.original_rank, 1);
+  });
+
+  it("selects deterministically by quota and rejects organizations or source-less candidates", () => {
+    const candidate = (name, category, rank, domain = `${name.toLowerCase().replaceAll(" ", "-")}.example`) => ({
+      seed_key: `${category}:${domain}:${name.toLowerCase()}`,
+      author_name: name,
+      primary_domain: domain,
+      primary_category: category,
+      discovery_channel: "test",
+      feed_url: `https://${domain}/feed`,
+      original_rank: rank,
+      evidence: [{ kind: "author_feed", url: `https://${domain}/feed` }],
+      input_priority: rank,
+    });
+    const result = selectColdStartCandidates(
+      [
+        candidate("Zed Writer", "traditional_media", 3),
+        candidate("Ada Writer", "traditional_media", 1),
+        candidate("Sub Writer", "substack", 2, "subwriter.substack.com"),
+        {
+          ...candidate("Example.com", "independent_blog", 4, "example.com"),
+          author_name: "The Editors",
+        },
+        {
+          ...candidate("Heather Cocks and Jessica Morgan", "substack", 5, "joint.substack.com"),
+          author_name: "Heather Cocks and Jessica Morgan",
+        },
+      ],
+      { traditional_media: 1, substack: 1, medium: 0, independent_blog: 1, x_articles: 0 },
+      3
+    );
+    assert.deepEqual(result.selected.map((entry) => entry.author_name), ["Ada Writer", "Sub Writer", "Zed Writer"]);
+    assert.equal(result.quota_counts.traditional_media, 2);
+    assert.equal(result.initial_quota_counts.traditional_media, 1);
+    assert.equal(result.redistributed_count, 1);
+    assert.ok(result.rejected.some((entry) => entry.reason === "organization_or_publication_not_natural_person"));
+  });
+
+
+  it("removes paid Firecrawl credentials from cold-start queue enrichment environments", () => {
+    const baseEnv = { FIRECRAWL_API_KEY: "fc-live-key", OTHER_SETTING: "preserved" };
+    const coldStartEnv = authorResolveEnvironmentForQueueTrigger(baseEnv, "cold_start");
+    assert.equal(coldStartEnv.FIRECRAWL_API_KEY, "");
+    assert.equal(coldStartEnv.OTHER_SETTING, "preserved");
+    assert.equal(baseEnv.FIRECRAWL_API_KEY, "fc-live-key", "the original queue environment must not be mutated");
+    assert.equal(authorResolveEnvironmentForQueueTrigger(baseEnv, "manual_enrich").FIRECRAWL_API_KEY, "fc-live-key");
+  });
+
+  it("writes an auditable manifest and enqueues cold-start registry jobs", async () => {
+    const mock = substackMockFetch();
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const manifest = await runColdStartAuthorSelection(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      {
+        maxSelections: 10,
+        substackMaxCategories: 1,
+        substackMaxPagesPerCategory: 1,
+        substackMinIntervalMs: 0,
+        fetchImpl: mock.fetch,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      }
+    );
+    assert.equal(manifest.selected_count, 3);
+    assert.equal(manifest.queued_count, 3);
+    assert.equal(manifest.queue_failed_count, 0);
+    assert.equal(queue.sent.length, 3);
+    assert.ok(queue.sent.every((message) => message.trigger === "cold_start"));
+    assert.ok(queue.sent.every((message) => message.kind === "author_enrich"));
+    assert.ok(manifest.input_errors.includes("catalog:missing_django_backend"));
+    assert.ok(bucket.store.has(`${AUTHOR_COLD_START_MANIFEST_PREFIX}latest.json`));
+    const persisted = JSON.parse(bucket.store.get(`${AUTHOR_COLD_START_MANIFEST_PREFIX}latest.json`).value);
+    assert.equal(persisted.run_id, manifest.run_id);
+    assert.equal(persisted.entries.filter((entry) => entry.state === "queued").length, 3);
+    assert.ok(persisted.entries.filter((entry) => entry.state === "queued").every((entry) => entry.identity_verification_state === "queued_for_verification"));
+    assert.equal(typeof persisted.cross_platform_candidate_count, "number");
+    assert.equal(persisted.estimated_paid_cost_usd, 0);
+  });
+});

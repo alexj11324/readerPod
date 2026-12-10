@@ -1,0 +1,785 @@
+import { getContainer } from "@cloudflare/containers";
+
+import {
+  computeCompositeAuthorId,
+  enqueueAuthorEnrichJob,
+  lookupAuthorRegistry,
+  type AuthorRegistryEnv,
+} from "./author-registry";
+import { sha256Hex } from "./r2-cache";
+
+export const AUTHOR_COLD_START_MANIFEST_PREFIX = "authors/cold-start/v1/";
+export const AUTHOR_COLD_START_TARGET = 1000;
+export const AUTHOR_COLD_START_QUOTAS = {
+  traditional_media: 350,
+  substack: 250,
+  medium: 200,
+  independent_blog: 150,
+  x_articles: 50,
+} as const;
+
+const CATEGORY_ORDER = [
+  "traditional_media",
+  "substack",
+  "medium",
+  "independent_blog",
+  "x_articles",
+] as const;
+
+type ColdStartCategory = (typeof CATEGORY_ORDER)[number];
+
+type FetchLike = typeof fetch;
+
+interface CatalogEvidence {
+  canonical_url: string;
+  title?: string;
+  source_feed_url?: string | null;
+  source_category?: string | null;
+  source_name?: string | null;
+  published_at?: string | null;
+  discovered_at?: string | null;
+}
+
+interface CatalogCandidate {
+  seed_key: string;
+  author_name: string;
+  author_slug: string;
+  primary_domain: string;
+  categories?: string[];
+  distinct_article_count: number;
+  independent_source_count: number;
+  latest_published_at?: string | null;
+  evidence?: CatalogEvidence[];
+}
+
+interface CatalogCandidatesResponse {
+  generated_at: string;
+  candidate_count: number;
+  category_counts?: Record<string, number>;
+  candidates?: CatalogCandidate[];
+}
+
+export interface ColdStartEvidence {
+  kind: "catalog_article" | "substack_leaderboard" | "author_feed" | "author_profile";
+  url: string;
+  title?: string | null;
+  source_name?: string | null;
+  source_category?: string | null;
+  original_rank?: number | null;
+  topic?: string | null;
+  observed_at?: string | null;
+  canonical_url?: string | null;
+  source_feed_url?: string | null;
+}
+
+export interface ColdStartCandidate {
+  seed_key: string;
+  author_name: string;
+  primary_domain: string;
+  primary_category: ColdStartCategory | "uncategorized";
+  discovery_channel: string;
+  article_url?: string | null;
+  profile_url?: string | null;
+  homepage_url?: string | null;
+  feed_url?: string | null;
+  handle?: string | null;
+  original_rank?: number | null;
+  topic?: string | null;
+  observed_at?: string | null;
+  evidence: ColdStartEvidence[];
+  input_priority: number;
+}
+
+export interface ColdStartCandidateRejection {
+  seed_key: string;
+  author_name: string;
+  primary_domain: string;
+  reason: string;
+  discovery_channel: string;
+}
+
+export interface ColdStartSelectionResult {
+  selected: ColdStartCandidate[];
+  rejected: ColdStartCandidateRejection[];
+  quota_counts: Record<string, number>;
+  initial_quota_counts: Record<string, number>;
+  quota_targets: Record<string, number>;
+  redistributed_count: number;
+}
+
+export interface ColdStartManifestEntry extends ColdStartCandidate {
+  state:
+    | "admitted_existing_registry"
+    | "already_registered_incomplete"
+    | "queued"
+    | "queue_failed"
+    | "rejected";
+  canonical_author_id?: string | null;
+  matched_by?: string | null;
+  queue_reason?: string | null;
+  idempotency_key?: string | null;
+  rejection_reason?: string | null;
+  identity_verification_state?: "verified_existing" | "incomplete_existing" | "queued_for_verification" | "rejected" | "queue_failed" | null;
+}
+
+export interface ColdStartManifest {
+  schema_version: 1;
+  run_id: string;
+  generated_at: string;
+  target_total: number;
+  quota_targets: Record<string, number>;
+  max_selections: number;
+  candidate_count: number;
+  selected_count: number;
+  queued_count: number;
+  admitted_existing_count: number;
+  already_registered_incomplete_count: number;
+  queue_failed_count: number;
+  rejected_count: number;
+  deduplicated_registered_author_count: number;
+  deduplicated_candidate_count: number;
+  cross_platform_candidate_count: number;
+  category_counts: Record<string, number>;
+  quota_counts: Record<string, number>;
+  quota_gaps: Record<string, number>;
+  redistributed_count: number;
+  input_counts: Record<string, number>;
+  input_errors: string[];
+  api_request_counts: Record<string, number>;
+  estimated_paid_cost_usd: 0;
+  entries: ColdStartManifestEntry[];
+  rejected_candidates: ColdStartCandidateRejection[];
+}
+
+function normalizeNameKey(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function normalizeHost(raw: string | null | undefined): string {
+  const clean = (raw || "").trim().toLowerCase().replace(/^www\./, "").replace(/\/+$/, "");
+  if (!clean) return "";
+  if (clean.includes("://")) {
+    try {
+      return new URL(clean).hostname.toLowerCase().replace(/^www\./, "");
+    } catch {
+      return "";
+    }
+  }
+  return clean;
+}
+
+function looksLikeNaturalPersonName(name: string): boolean {
+  const clean = name.trim().replace(/\s+/g, " ");
+  if (!clean || clean.length < 3) return false;
+  if (/[|@#*_=+\[\]{}<>]/.test(clean)) return false;
+  const tokens = clean.split(" ");
+  if (tokens.length < 2 || tokens.length > 5) return false;
+  return tokens.every((token) => /^[\p{L}][\p{L}'’\-.]*$/u.test(token));
+}
+
+function looksLikeOrganizationOrPublicationName(name: string, _domain: string): boolean {
+  const clean = normalizeNameKey(name);
+  if (!clean || clean.length < 2) return true;
+  const orgMarkers = [
+    "editorial board",
+    "staff writer",
+    "staff writers",
+    "newsroom",
+    "editorial team",
+    "the editors",
+    "magazine",
+    "review of books",
+    "associated press",
+    "reuters",
+    "bbc news",
+  ];
+  if (orgMarkers.some((marker) => clean.includes(marker))) return true;
+  if (/\band\b|^&|\s&\s/.test(clean)) return true;
+  return !looksLikeNaturalPersonName(name);
+}
+
+function substackNaturalPersonName(person: any, publication: any): string {
+  const personName = String(person?.name || "").trim();
+  if (looksLikeNaturalPersonName(personName)) return personName;
+  const copyrightName = String(publication?.copyright || "").trim();
+  const publicationName = String(publication?.name || "").trim();
+  if (
+    looksLikeNaturalPersonName(copyrightName) &&
+    normalizeNameKey(copyrightName) !== normalizeNameKey(publicationName)
+  ) {
+    return copyrightName;
+  }
+  return personName;
+}
+
+function platformCategoryForDomain(domain: string): ColdStartCategory | null {
+  const host = normalizeHost(domain);
+  if (!host) return null;
+  if (host === "medium.com" || host.endsWith(".medium.com")) return "medium";
+  if (host === "substack.com" || host.endsWith(".substack.com")) return "substack";
+  if (host === "x.com" || host === "twitter.com") return "x_articles";
+  return null;
+}
+
+function catalogPrimaryCategory(candidate: CatalogCandidate): ColdStartCategory | "uncategorized" {
+  const platform = platformCategoryForDomain(candidate.primary_domain);
+  if (platform) return platform;
+  for (const category of CATEGORY_ORDER) {
+    if ((candidate.categories || []).includes(category)) return category;
+  }
+  return "uncategorized";
+}
+
+function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPriority: number): ColdStartCandidate {
+  const evidence = (candidate.evidence || []).map((item) => ({
+    kind: "catalog_article" as const,
+    url: item.canonical_url,
+    canonical_url: item.canonical_url,
+    title: item.title || null,
+    source_name: item.source_name || null,
+    source_category: item.source_category || null,
+    observed_at: item.published_at || item.discovered_at || null,
+    source_feed_url: item.source_feed_url || null,
+  }));
+  const sourceFeedUrl = (candidate.evidence || [])
+    .map((item) => (item.source_feed_url || "").trim())
+    .find((url) => /^https?:\/\//i.test(url)) || null;
+  return {
+    seed_key: candidate.seed_key,
+    author_name: candidate.author_name,
+    primary_domain: candidate.primary_domain,
+    primary_category: catalogPrimaryCategory(candidate),
+    discovery_channel: "existing_catalog_byline",
+    article_url: candidate.evidence?.[0]?.canonical_url || null,
+    feed_url: sourceFeedUrl,
+    observed_at: candidate.latest_published_at || null,
+    evidence,
+    input_priority: inputPriority,
+  };
+}
+
+function substackPersonEvidence(item: any): { person: any; rejection: string | null } {
+  const publication = item?.publication && typeof item.publication === "object" ? item.publication : null;
+  const user = item?.user && typeof item.user === "object" ? item.user : null;
+  if (!publication) return { person: null, rejection: "missing_publication" };
+  const contributors = Array.isArray(publication.contributors) ? publication.contributors : [];
+  const owner = contributors.find((entry: any) => entry && entry.owner === true) || null;
+  const primaryUserId = publication.primary_user_id ?? publication.author_id ?? publication.user_id ?? null;
+  if (user?.id && primaryUserId && String(user.id) === String(primaryUserId)) {
+    return { person: user, rejection: null };
+  }
+  if (owner?.user_id && primaryUserId && String(owner.user_id) === String(primaryUserId)) {
+    return { person: owner, rejection: null };
+  }
+  if (owner?.user_id && !primaryUserId) return { person: owner, rejection: null };
+  if (user?.id && !primaryUserId) return { person: user, rejection: null };
+  return { person: null, rejection: "publication_without_verified_person_owner" };
+}
+
+function substackBaseUrl(publication: any): string {
+  const raw = typeof publication?.base_url === "string" ? publication.base_url.trim() : "";
+  if (/^https:\/\//i.test(raw)) return raw.replace(/\/+$/, "");
+  const hostname = typeof publication?.hostname === "string" ? publication.hostname.trim() : "";
+  if (hostname) return `https://${hostname.replace(/\/+$/, "")}`;
+  const subdomain = typeof publication?.subdomain === "string" ? publication.subdomain.trim() : "";
+  return subdomain ? `https://${subdomain}.substack.com` : "";
+}
+
+async function fetchSubstackJson(
+  url: string,
+  fetchImpl: FetchLike,
+  requestCounts: Record<string, number>,
+  throttleState?: { nextAt: number; minIntervalMs: number }
+): Promise<any> {
+  if (throttleState && throttleState.minIntervalMs > 0) {
+    const waitMs = Math.max(0, throttleState.nextAt - Date.now());
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
+  }
+  requestCounts.substack_api = (requestCounts.substack_api || 0) + 1;
+  const resp = await fetchImpl(url, {
+    headers: {
+      Accept: "application/json",
+      "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
+    },
+  } as RequestInit);
+  if (!resp.ok) throw new Error(`substack_http_${resp.status}`);
+  return resp.json();
+}
+
+export async function fetchSubstackLeaderboardCandidates(options: {
+  maxCategories?: number;
+  maxPagesPerCategory?: number;
+  minIntervalMs?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}): Promise<{ candidates: ColdStartCandidate[]; rejected: ColdStartCandidateRejection[]; errors: string[] }> {
+  const fetchImpl = options.fetchImpl || fetch;
+  const requestCounts = options.requestCounts || {};
+  const observedAt = options.nowIso || new Date().toISOString();
+  const maxCategories = Math.max(1, Math.min(37, options.maxCategories ?? 37));
+  const maxPages = Math.max(1, Math.min(4, options.maxPagesPerCategory ?? 1));
+  const errors: string[] = [];
+  const rejected: ColdStartCandidateRejection[] = [];
+  const byIdentity = new Map<string, ColdStartCandidate>();
+  const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 150) };
+
+  let categories: any[] = [];
+  try {
+    const rawCategories = await fetchSubstackJson(
+      "https://substack.com/api/v1/categories?purpose=leaderboard",
+      fetchImpl,
+      requestCounts,
+      throttleState
+    );
+    categories = (Array.isArray(rawCategories) ? rawCategories : [])
+      .filter((category) => category && category.deprecated !== true && category.leaderboard_enabled !== false)
+      .sort((a, b) => {
+        const rankA = typeof a.rank === "number" ? a.rank : 999;
+        const rankB = typeof b.rank === "number" ? b.rank : 999;
+        if (rankA !== rankB) return rankA - rankB;
+        return String(a.slug || a.id).localeCompare(String(b.slug || b.id));
+      })
+      .slice(0, maxCategories);
+  } catch (err) {
+    errors.push(`categories:${err instanceof Error ? err.message : "fetch_failed"}`);
+  }
+
+  let inputPriority = 10_000;
+  for (const category of categories) {
+    for (const kind of ["paid", "trending"] as const) {
+      for (let page = 1; page <= maxPages; page += 1) {
+        const endpoint = `https://substack.com/api/v1/category/leaderboard/${encodeURIComponent(String(category.id))}/${kind}?page=${page}`;
+        let payload: any;
+        try {
+          payload = await fetchSubstackJson(endpoint, fetchImpl, requestCounts, throttleState);
+        } catch (err) {
+          errors.push(`${category.slug || category.id}/${kind}/p${page}:${err instanceof Error ? err.message : "fetch_failed"}`);
+          continue;
+        }
+        const items = Array.isArray(payload?.items) ? payload.items : [];
+        for (const [index, item] of items.entries()) {
+          const publication = item?.publication || {};
+          const { person, rejection } = substackPersonEvidence(item);
+          const authorName = substackNaturalPersonName(person, publication);
+          const baseUrl = substackBaseUrl(publication);
+          const domain = normalizeHost(baseUrl);
+          const rank = index + 1 + (page - 1) * 25;
+          const seedKey = `substack:${domain}:${String(person?.id || authorName).toLowerCase()}`;
+          if (!person || !authorName || !domain) {
+            rejected.push({
+              seed_key: seedKey,
+              author_name: authorName || String(publication.name || ""),
+              primary_domain: domain,
+              reason: rejection || "missing_verified_person_or_source",
+              discovery_channel: `substack_leaderboard_${kind}`,
+            });
+            continue;
+          }
+          const handle = String(person.handle || "").trim().replace(/^@+/, "") || null;
+          const candidate: ColdStartCandidate = {
+            seed_key: seedKey,
+            author_name: authorName,
+            primary_domain: domain,
+            primary_category: "substack",
+            discovery_channel: `substack_leaderboard_${kind}`,
+            profile_url: handle ? `https://substack.com/@${encodeURIComponent(handle)}` : null,
+            homepage_url: baseUrl || null,
+            feed_url: baseUrl ? `${baseUrl}/feed` : null,
+            original_rank: rank,
+            topic: String(category.name || category.slug || "") || null,
+            observed_at: observedAt,
+            evidence: [
+              {
+                kind: "substack_leaderboard",
+                url: `https://substack.com/leaderboard/${encodeURIComponent(String(category.slug || category.id))}`,
+                title: String(publication.name || authorName),
+                source_name: "Substack official leaderboard",
+                original_rank: rank,
+                topic: String(category.name || category.slug || "") || null,
+                observed_at: observedAt,
+              },
+              ...(baseUrl
+                ? [{ kind: "author_feed" as const, url: `${baseUrl}/feed`, title: String(publication.name || authorName) }]
+                : []),
+            ],
+            input_priority: inputPriority,
+          };
+          inputPriority += 1;
+          const dedupeKey = `${String(person.id || "")}:${domain}`;
+          const existing = byIdentity.get(dedupeKey);
+          if (!existing || (candidate.original_rank || 9999) < (existing.original_rank || 9999)) {
+            byIdentity.set(dedupeKey, candidate);
+          }
+        }
+        if (!payload?.more) break;
+      }
+    }
+  }
+
+  return { candidates: Array.from(byIdentity.values()), rejected, errors };
+}
+
+function backendConfigured(env: AuthorRegistryEnv): boolean {
+  return Boolean(env.DJANGO_BACKEND || (env.BACKEND_ORIGIN || "").trim());
+}
+
+async function fetchDjangoJson(env: AuthorRegistryEnv, path: string): Promise<any> {
+  const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (!workerSecret) throw new Error("missing_worker_secret");
+  const headers = {
+    Accept: "application/json",
+    "X-Worker-Secret": workerSecret,
+  };
+  const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
+  if (backendOrigin) {
+    const resp = await fetch(`${backendOrigin}${path}`, { headers });
+    if (!resp.ok) throw new Error(`django_http_${resp.status}`);
+    return resp.json();
+  }
+  if (!env.DJANGO_BACKEND) throw new Error("missing_django_backend");
+  const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+  const resp = await container.fetch(new Request(`https://django.readerpod.internal${path}`, { headers }));
+  if (!resp.ok) throw new Error(`django_http_${resp.status}`);
+  return resp.json();
+}
+
+export async function fetchCatalogColdStartCandidates(
+  env: AuthorRegistryEnv,
+  limit = 2000,
+  requestCounts: Record<string, number> = {}
+): Promise<CatalogCandidatesResponse> {
+  requestCounts.django_catalog_candidates = (requestCounts.django_catalog_candidates || 0) + 1;
+  return (await fetchDjangoJson(
+    env,
+    `/v1/authors/cold-start/catalog-candidates?limit=${encodeURIComponent(String(limit))}`
+  )) as CatalogCandidatesResponse;
+}
+
+function rejectCandidate(candidate: ColdStartCandidate, reason: string): ColdStartCandidateRejection {
+  return {
+    seed_key: candidate.seed_key,
+    author_name: candidate.author_name,
+    primary_domain: candidate.primary_domain,
+    reason,
+    discovery_channel: candidate.discovery_channel,
+  };
+}
+
+export function selectColdStartCandidates(
+  candidates: ColdStartCandidate[],
+  quotas: Record<string, number> = { ...AUTHOR_COLD_START_QUOTAS },
+  targetTotal = AUTHOR_COLD_START_TARGET
+): ColdStartSelectionResult {
+  const rejected: ColdStartCandidateRejection[] = [];
+  const eligible: ColdStartCandidate[] = [];
+  const seenSeeds = new Set<string>();
+  for (const candidate of [...candidates].sort((a, b) => a.input_priority - b.input_priority || a.seed_key.localeCompare(b.seed_key))) {
+    const seedDedupe = `${normalizeHost(candidate.primary_domain)}::${normalizeNameKey(candidate.author_name)}`;
+    if (!candidate.author_name.trim() || !normalizeHost(candidate.primary_domain)) {
+      rejected.push(rejectCandidate(candidate, "missing_identity_or_domain"));
+      continue;
+    }
+    if (seenSeeds.has(seedDedupe)) {
+      rejected.push(rejectCandidate(candidate, "duplicate_seed_identity"));
+      continue;
+    }
+    seenSeeds.add(seedDedupe);
+    if (candidate.primary_category === "uncategorized") {
+      rejected.push(rejectCandidate(candidate, "uncategorized_discovery_evidence"));
+      continue;
+    }
+    if (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain)) {
+      rejected.push(rejectCandidate(candidate, "organization_or_publication_not_natural_person"));
+      continue;
+    }
+    if (!candidate.article_url && !candidate.feed_url && !candidate.profile_url && !candidate.homepage_url) {
+      rejected.push(rejectCandidate(candidate, "no_homepage_feed_route_or_archive_candidate"));
+      continue;
+    }
+    eligible.push(candidate);
+  }
+
+  const selected: ColdStartCandidate[] = [];
+  const selectedKeys = new Set<string>();
+  const quotaCounts: Record<string, number> = Object.fromEntries(CATEGORY_ORDER.map((category) => [category, 0]));
+  const initialQuotaCounts: Record<string, number> = Object.fromEntries(CATEGORY_ORDER.map((category) => [category, 0]));
+  const byCategory = new Map<string, ColdStartCandidate[]>();
+  for (const candidate of eligible) {
+    const list = byCategory.get(candidate.primary_category) || [];
+    list.push(candidate);
+    byCategory.set(candidate.primary_category, list);
+  }
+  for (const category of CATEGORY_ORDER) {
+    const target = Math.max(0, quotas[category] ?? 0);
+    for (const candidate of (byCategory.get(category) || []).slice(0, target)) {
+      if (selected.length >= targetTotal) break;
+      selected.push(candidate);
+      selectedKeys.add(candidate.seed_key);
+      quotaCounts[category] += 1;
+      initialQuotaCounts[category] += 1;
+    }
+  }
+
+  let redistributed = 0;
+  if (selected.length < targetTotal) {
+    for (const candidate of eligible) {
+      if (selected.length >= targetTotal) break;
+      if (selectedKeys.has(candidate.seed_key)) continue;
+      selected.push(candidate);
+      selectedKeys.add(candidate.seed_key);
+      quotaCounts[candidate.primary_category] = (quotaCounts[candidate.primary_category] || 0) + 1;
+      redistributed += 1;
+    }
+  }
+
+  return {
+    selected,
+    rejected,
+    quota_counts: quotaCounts,
+    initial_quota_counts: initialQuotaCounts,
+    quota_targets: Object.fromEntries(CATEGORY_ORDER.map((category) => [category, quotas[category] ?? 0])),
+    redistributed_count: redistributed,
+  };
+}
+
+function coldStartEvidenceHost(url: string | null | undefined): string {
+  if (!url || !/^https?:\/\//i.test(url)) return "";
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+function isCrossPlatformColdStartCandidate(candidate: ColdStartCandidate): boolean {
+  const hosts = new Set<string>();
+  for (const evidence of candidate.evidence || []) {
+    const evidenceHost = coldStartEvidenceHost(evidence.canonical_url || evidence.url);
+    if (evidenceHost) hosts.add(evidenceHost);
+  }
+  for (const url of [candidate.article_url, candidate.profile_url, candidate.homepage_url, candidate.feed_url]) {
+    const host = coldStartEvidenceHost(url);
+    if (host) hosts.add(host);
+  }
+  return hosts.size > 1;
+}
+
+async function writeManifest(bucket: R2Bucket, manifest: ColdStartManifest): Promise<void> {
+  const body = JSON.stringify(manifest);
+  const httpMetadata = { contentType: "application/json; charset=utf-8" };
+  await bucket.put(`${AUTHOR_COLD_START_MANIFEST_PREFIX}runs/${manifest.run_id}.json`, body, { httpMetadata });
+  await bucket.put(`${AUTHOR_COLD_START_MANIFEST_PREFIX}latest.json`, body, { httpMetadata });
+}
+
+export async function runColdStartAuthorSelection(
+  env: AuthorRegistryEnv,
+  options: {
+    maxSelections?: number;
+    catalogLimit?: number;
+    substackMaxCategories?: number;
+    substackMaxPagesPerCategory?: number;
+    substackMinIntervalMs?: number;
+    includeSubstack?: boolean;
+    fetchImpl?: FetchLike;
+    nowIso?: string;
+  } = {}
+): Promise<ColdStartManifest> {
+  const nowIso = options.nowIso || new Date().toISOString();
+  const requestCounts: Record<string, number> = {};
+  const inputErrors: string[] = [];
+  const inputCounts: Record<string, number> = {};
+  const rawCandidates: ColdStartCandidate[] = [];
+  const rejectedInputs: ColdStartCandidateRejection[] = [];
+
+  if (backendConfigured(env)) {
+    try {
+      const catalog = await fetchCatalogColdStartCandidates(env, options.catalogLimit ?? 2000, requestCounts);
+      const catalogCandidates = (catalog.candidates || []).map((candidate, index) =>
+        catalogCandidateToColdStart(candidate, index)
+      );
+      inputCounts.existing_catalog = catalogCandidates.length;
+      rawCandidates.push(...catalogCandidates);
+    } catch (err) {
+      inputCounts.existing_catalog = 0;
+      inputErrors.push(`catalog:${err instanceof Error ? err.message : "fetch_failed"}`);
+    }
+  } else {
+    inputCounts.existing_catalog = 0;
+    inputErrors.push("catalog:missing_django_backend");
+  }
+
+  if (options.includeSubstack !== false) {
+    const substack = await fetchSubstackLeaderboardCandidates({
+      maxCategories: options.substackMaxCategories,
+      maxPagesPerCategory: options.substackMaxPagesPerCategory,
+      minIntervalMs: options.substackMinIntervalMs,
+      fetchImpl: options.fetchImpl,
+      requestCounts,
+      nowIso,
+    });
+    inputCounts.substack_leaderboard = substack.candidates.length;
+    rawCandidates.push(...substack.candidates);
+    rejectedInputs.push(...substack.rejected);
+    inputErrors.push(...substack.errors.map((error) => `substack:${error}`));
+  } else {
+    inputCounts.substack_leaderboard = 0;
+  }
+
+  const maxSelections = Math.max(1, Math.min(AUTHOR_COLD_START_TARGET, options.maxSelections ?? AUTHOR_COLD_START_TARGET));
+  const selection = selectColdStartCandidates(rawCandidates, { ...AUTHOR_COLD_START_QUOTAS }, maxSelections);
+  const entries: ColdStartManifestEntry[] = [];
+  const dedupedAuthorIds = new Set<string>();
+  let queuedCount = 0;
+  let admittedExisting = 0;
+  let alreadyIncomplete = 0;
+  let queueFailed = 0;
+
+  for (const candidate of selection.selected) {
+    const lookup = await lookupAuthorRegistry(env, {
+      domain: candidate.primary_domain,
+      authorName: candidate.author_name,
+      handle: candidate.handle,
+      sameAs: [candidate.profile_url, candidate.homepage_url].filter((url): url is string => Boolean(url)),
+    });
+    if (lookup.hit && lookup.record) {
+      const record = lookup.record;
+      const hasValidWorks = (record.article_count || record.articles.length) > 0;
+      dedupedAuthorIds.add(record.author_id);
+      if (hasValidWorks && record.enrichment_status !== "failed") {
+        admittedExisting += 1;
+        entries.push({
+          ...candidate,
+          state: "admitted_existing_registry",
+          canonical_author_id: record.author_id,
+          matched_by: lookup.matchedBy,
+          identity_verification_state: "verified_existing",
+        });
+      } else {
+        alreadyIncomplete += 1;
+        entries.push({
+          ...candidate,
+          state: "already_registered_incomplete",
+          canonical_author_id: record.author_id,
+          matched_by: lookup.matchedBy,
+          identity_verification_state: "incomplete_existing",
+        });
+      }
+      continue;
+    }
+
+    const authorId = await computeCompositeAuthorId(candidate.primary_domain, candidate.author_name, false, candidate.handle);
+    const queued = await enqueueAuthorEnrichJob(env, {
+      authorId,
+      domain: candidate.primary_domain,
+      authorName: candidate.author_name,
+      articleUrl: candidate.article_url || null,
+      handle: candidate.handle || null,
+      trigger: "cold_start",
+      forceRefresh: false,
+    });
+    if (queued.enqueued) queuedCount += 1;
+    else queueFailed += 1;
+    entries.push({
+      ...candidate,
+      state: queued.enqueued ? "queued" : "queue_failed",
+      canonical_author_id: authorId,
+      queue_reason: queued.reason,
+      idempotency_key: queued.idempotencyKey || null,
+      identity_verification_state: queued.enqueued ? "queued_for_verification" : "queue_failed",
+    });
+  }
+
+  for (const rejected of selection.rejected.concat(rejectedInputs)) {
+    entries.push({
+      seed_key: rejected.seed_key,
+      author_name: rejected.author_name,
+      primary_domain: rejected.primary_domain,
+      primary_category: "uncategorized",
+      discovery_channel: rejected.discovery_channel,
+      evidence: [],
+      input_priority: 999999,
+      state: "rejected",
+      rejection_reason: rejected.reason,
+      identity_verification_state: "rejected",
+    });
+  }
+
+  const crossPlatformCandidateCount = entries.filter(
+    (entry) => entry.state !== "rejected" && isCrossPlatformColdStartCandidate(entry)
+  ).length;
+  const categoryCounts: Record<string, number> = {};
+  for (const entry of entries) {
+    if (entry.state === "rejected") continue;
+    categoryCounts[entry.primary_category] = (categoryCounts[entry.primary_category] || 0) + 1;
+  }
+  const quotaGaps = Object.fromEntries(
+    CATEGORY_ORDER.map((category) => [
+      category,
+      Math.max(0, (AUTHOR_COLD_START_QUOTAS[category] || 0) - (selection.initial_quota_counts[category] || 0)),
+    ])
+  );
+  const runHash = await sha256Hex(`${nowIso}:${selection.selected.map((candidate) => candidate.seed_key).join(",")}`);
+  const manifest: ColdStartManifest = {
+    schema_version: 1,
+    run_id: `${nowIso.slice(0, 10)}-${runHash.slice(0, 12)}`,
+    generated_at: nowIso,
+    target_total: AUTHOR_COLD_START_TARGET,
+    quota_targets: { ...AUTHOR_COLD_START_QUOTAS },
+    max_selections: maxSelections,
+    candidate_count: rawCandidates.length,
+    selected_count: selection.selected.length,
+    queued_count: queuedCount,
+    admitted_existing_count: admittedExisting,
+    already_registered_incomplete_count: alreadyIncomplete,
+    queue_failed_count: queueFailed,
+    rejected_count: selection.rejected.length + rejectedInputs.length,
+    deduplicated_registered_author_count: dedupedAuthorIds.size,
+    deduplicated_candidate_count: selection.rejected.concat(rejectedInputs).filter((entry) => entry.reason === "duplicate_seed_identity").length,
+    cross_platform_candidate_count: crossPlatformCandidateCount,
+    category_counts: categoryCounts,
+    quota_counts: selection.quota_counts,
+    quota_gaps: quotaGaps,
+    redistributed_count: selection.redistributed_count,
+    input_counts: inputCounts,
+    input_errors: inputErrors,
+    api_request_counts: requestCounts,
+    estimated_paid_cost_usd: 0,
+    entries,
+    rejected_candidates: selection.rejected.concat(rejectedInputs),
+  };
+  if (env.CONTENT_BUCKET) await writeManifest(env.CONTENT_BUCKET, manifest);
+  return manifest;
+}
+
+export async function handleAuthorColdStartRun(
+  request: Request,
+  _ctx: ExecutionContext | undefined,
+  env: AuthorRegistryEnv
+): Promise<Response> {
+  let body: any = {};
+  if (request.method !== "GET") {
+    try {
+      body = await request.json();
+    } catch {
+      body = {};
+    }
+  }
+  const url = new URL(request.url);
+  const numeric = (value: unknown): number | undefined => {
+    const parsed = Number.parseInt(String(value ?? ""), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  };
+  const manifest = await runColdStartAuthorSelection(env, {
+    maxSelections: numeric(body.max_selections ?? url.searchParams.get("max_selections")),
+    catalogLimit: numeric(body.catalog_limit ?? url.searchParams.get("catalog_limit")),
+    substackMaxCategories: numeric(body.substack_max_categories ?? url.searchParams.get("substack_max_categories")),
+    substackMaxPagesPerCategory: numeric(body.substack_max_pages ?? url.searchParams.get("substack_max_pages")),
+    includeSubstack: body.include_substack !== false && url.searchParams.get("include_substack") !== "false",
+  });
+  return Response.json(manifest, {
+    status: 200,
+    headers: { "Cache-Control": "no-store" },
+  });
+}

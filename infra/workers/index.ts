@@ -23,6 +23,7 @@ import {
   handleAuthorResolve,
   type AuthorEnrichQueueMessage,
 } from "./authors";
+import { handleAuthorColdStartRun } from "./author-cold-start";
 import { normalizeRssHubBaseUrl } from "./author-rsshub";
 import { RssHubContainer, stopRssHubContainer } from "./rsshub-container";
 import {
@@ -3053,6 +3054,15 @@ export default {
       const limited = checkEdgeRateLimit(request, env, "authors");
       if (limited) return limited;
       return handleAuthorBatchLookup(request, env);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/authors/cold-start/run") {
+      if (!hasValidWorkerSecret(request, env)) {
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Valid worker secret required" },
+          { status: 401, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      return handleAuthorColdStartRun(request, ctx, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/authors/enrich") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);

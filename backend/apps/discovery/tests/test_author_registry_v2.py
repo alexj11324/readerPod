@@ -1726,6 +1726,104 @@ def test_openapi_schema_exposes_author_registry_v2_routes_and_discover_card_fiel
     assert REQUIRED_AUTHOR_WIRE_KEYS.issubset(set(reg_schema_props.keys()))
 
 
+def test_author_cold_start_catalog_candidates_worker_only_and_auditable(author_api_client):
+    from apps.extraction.security import canonicalize_url
+
+    longreads = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.CURATED_LIST,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Longreads",
+        feed_url="https://longreads.com/feed/",
+        site_domain="longreads.com",
+    )
+    medium = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.MEDIUM_CURATED,
+        source_category=DiscoverySource.SourceCategory.MEDIUM,
+        name="Medium Technology",
+        feed_url="https://medium.com/feed/tag/technology",
+        site_domain="medium.com",
+    )
+
+    def add_item(url, title, author_names, source, content_kind=CatalogItem.ContentKind.ARTICLE):
+        canonical_url, url_hash = canonicalize_url(url)
+        article = CanonicalArticle.objects.create(
+            url_hash=url_hash,
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            canonical_url=canonical_url,
+            source_domain=url.split("/")[2],
+            title=title,
+            authors=[],
+            detected_language="en",
+            access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+        )
+        return CatalogItem.objects.create(
+            article=article,
+            source=source,
+            canonical_url=canonical_url,
+            url_hash=url_hash,
+            title=title,
+            authors=[{"name": name, "slug": name.lower().replace(" ", "-")} for name in author_names],
+            source_name=source.name,
+            source_domain=url.split("/")[2],
+            detected_language="en",
+            published_at=timezone.now() - timedelta(days=2),
+            rights_state=CatalogItem.RightsState.METADATA_ONLY,
+            content_kind=content_kind,
+        )
+
+    add_item(
+        "https://essays.example/posts/one",
+        "Essay One",
+        ["Ada Writer"],
+        longreads,
+    )
+    add_item(
+        "https://essays.example/posts/two",
+        "Essay Two",
+        ["Ada Writer"],
+        medium,
+    )
+    add_item(
+        "https://essays.example/posts/org",
+        "Organization Post",
+        ["Longreads"],
+        longreads,
+    )
+    add_item(
+        "https://essays.example/posts/podcast",
+        "Podcast Appearance",
+        ["Ada Writer"],
+        longreads,
+        content_kind=CatalogItem.ContentKind.PODCAST_EPISODE,
+    )
+
+    unauth = author_api_client.get("/authors/cold-start/catalog-candidates")
+    assert unauth.status_code == 401
+
+    resp = author_api_client.get(
+        "/authors/cold-start/catalog-candidates",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["candidate_count"] == 1
+    candidate = body["candidates"][0]
+    assert candidate["author_name"] == "Ada Writer"
+    assert candidate["primary_domain"] == "essays.example"
+    assert candidate["seed_key"] == "catalog:essays.example:ada-writer"
+    assert candidate["distinct_article_count"] == 2
+    assert candidate["independent_source_count"] == 2
+    assert sorted(candidate["categories"]) == ["independent_blog", "medium"]
+    assert len(candidate["evidence"]) == 2
+    assert {row["title"] for row in candidate["evidence"]} == {"Essay One", "Essay Two"}
+    assert all(row["canonical_url"].startswith("https://essays.example/") for row in candidate["evidence"])
+    assert {row["source_feed_url"] for row in candidate["evidence"]} == {
+        "https://longreads.com/feed/",
+        "https://medium.com/feed/tag/technology",
+    }
+    assert body["category_counts"] == {"independent_blog": 1, "medium": 1}
+
+
 # ---------------------------------------------------------------------------
 # 5. Discover Card Hydration (author_id + avatar_url + primary_author_id + author_avatar_url)
 # ---------------------------------------------------------------------------

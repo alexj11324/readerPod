@@ -188,6 +188,13 @@ export interface AuthorRegistryEnv extends JevEnv {
   INTERNAL_WORKER_SECRET?: string;
 }
 
+export function authorResolveEnvironmentForQueueTrigger<TEnv extends { FIRECRAWL_API_KEY?: string }>(
+  env: TEnv,
+  trigger?: string
+): TEnv {
+  return trigger === "cold_start" ? { ...env, FIRECRAWL_API_KEY: "" } : env;
+}
+
 export interface AuthorEnrichQueueMessage {
   kind: "author_enrich";
   authorId?: string;
@@ -201,7 +208,8 @@ export interface AuthorEnrichQueueMessage {
     | "discover_feed"
     | "extract"
     | "manual_enrich"
-    | "incomplete_revalidate";
+    | "incomplete_revalidate"
+    | "cold_start";
   forceRefresh?: boolean;
   idempotencyKey: string;
   enqueuedAt: string;
