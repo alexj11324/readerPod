@@ -120,7 +120,7 @@ const DEFAULT_MAX_FEED_PAGES = 4;
 const RADAR_FETCH_TIMEOUT_MS = 3_000;
 const CONTAINER_FEED_FETCH_TIMEOUT_MS = 15_000;
 const CONTAINER_RADAR_FETCH_TIMEOUT_MS = 12_000;
-export const RADAR_CACHE_R2_KEY = "authors/rsshub-radar-rules/v1.json";
+export const RADAR_CACHE_R2_KEY = "authors/rsshub-radar-rules/v2.json";
 export const RSSHUB_CONTAINER_CACHE_SOURCE = "container://rsshub";
 const RADAR_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_FEED_TEXT_CHARS = 550_000;
@@ -1150,10 +1150,15 @@ export async function fetchAndParseFeed(
     }
     for (let hop = 0; hop < 4; hop += 1) {
       let validated = validateSafePublicHttpUrl(currentUrl);
-      if (!validated.ok && hop === 0 && trustedInitialOrigin) {
+      if (!validated.ok && trustedInitialOrigin) {
         try {
           const initial = new URL(currentUrl);
-          if ((initial.protocol === "http:" || initial.protocol === "https:") && !initial.username && !initial.password) {
+          if (
+            initial.origin === trustedInitialOrigin &&
+            (initial.protocol === "http:" || initial.protocol === "https:") &&
+            !initial.username &&
+            !initial.password
+          ) {
             validated = { ok: true, url: initial };
           }
         } catch {

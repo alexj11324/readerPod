@@ -34,6 +34,7 @@ import {
   type FirecrawlEnv,
 } from "./author-firecrawl";
 import { isJevConfigured } from "./jev";
+import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
@@ -1835,33 +1836,49 @@ async function fetchHtmlWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(targetUrl, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
-      },
-    });
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
+    let currentUrl = targetUrl;
+    for (let hop = 0; hop < 4; hop += 1) {
+      const validated = validateSafePublicHttpUrl(currentUrl);
+      if (!validated.ok) return null;
+      currentUrl = validated.url.toString();
+      const resp = await fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": USER_AGENT,
+          Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+        },
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get("location");
+        await resp.body?.cancel().catch(() => {});
+        if (!location) return null;
+        const redirected = validateSafePublicHttpUrl(location, currentUrl);
+        if (!redirected.ok) return null;
+        currentUrl = redirected.url.toString();
+        continue;
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      }
+      const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+      if (
+        contentType &&
+        !contentType.includes("text/html") &&
+        !contentType.includes("application/xhtml")
+      ) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      }
+      const text = await resp.text();
+      return {
+        html: text.slice(0, MAX_HTML_CHARS),
+        finalUrl: currentUrl,
+      };
     }
-    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
-    if (
-      contentType &&
-      !contentType.includes("text/html") &&
-      !contentType.includes("application/xhtml")
-    ) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
-    }
-    const text = await resp.text();
-    return {
-      html: text.slice(0, MAX_HTML_CHARS),
-      finalUrl: resp.url || targetUrl,
-    };
+    return null;
   } catch {
     return null;
   } finally {

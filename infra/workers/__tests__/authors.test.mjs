@@ -894,6 +894,64 @@ describe("cross-publication official archive feed discovery", () => {
     }
   });
 
+  it("does not follow direct archive HTML redirects into private or metadata destinations", async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
+    const archiveUrl = "https://news.example/author/sven-beckert";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
+        if (url === archiveUrl) {
+          return new Response(null, { status: 302, headers: { Location: "http://169.254.169.254/latest/meta-data" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [archiveUrl],
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.equal(result.articles.length, 0);
+      assert.equal(
+        fetchedUrls.some((url) => url.includes("169.254.169.254")),
+        false,
+        "archive HTML fallback must validate every redirect destination before following it"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("allows private RSSHub redirects only when they stay on the trusted RSSHub origin", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "http://rsshub.internal/author-feed") {
+          return new Response(null, { status: 302, headers: { Location: "/feeds/author.xml" } });
+        }
+        if (url === "http://rsshub.internal/feeds/author.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel><title>Author feed</title><item><title>One</title><link>https://news.example/one</link></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      };
+      const parsed = await fetchAndParseFeed("http://rsshub.internal/author-feed", { allowPrivateInitialUrl: true });
+      assert.ok(parsed, "same-origin redirects inside the configured RSSHub service must not be dropped");
+      assert.equal(parsed.feedUrl, "http://rsshub.internal/feeds/author.xml");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("uses RSSHub Radar author-archive routes for high-precision editorial profiles", async () => {
     // Shape follows RSSHub's real `/theatlantic/author/:id` route and API-emitted namespaced target.
     const originalFetch = globalThis.fetch;
