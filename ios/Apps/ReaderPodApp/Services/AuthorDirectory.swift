@@ -335,7 +335,8 @@ public enum AuthorDirectory {
         hasMore: Bool? = nil,
         nextCursor: String? = nil,
         contentKinds: [String]? = nil,
-        sourceDomains: [String]? = nil
+        sourceDomains: [String]? = nil,
+        bibliographyExhausted: Bool? = nil
     ) {
         guard isPersonalSite else { return }
         cacheStore.recordDiscovered(
@@ -357,7 +358,8 @@ public enum AuthorDirectory {
             hasMore: hasMore,
             nextCursor: nextCursor,
             contentKinds: contentKinds,
-            sourceDomains: sourceDomains
+            sourceDomains: sourceDomains,
+            bibliographyExhausted: bibliographyExhausted
         )
     }
 
@@ -736,7 +738,8 @@ public enum AuthorDirectory {
                 hasMore: entityProfile.hasMore,
                 nextCursor: entityProfile.nextCursor,
                 contentKinds: entityProfile.contentKinds,
-                sourceDomains: entityProfile.sourceDomains
+                sourceDomains: entityProfile.sourceDomains,
+                bibliographyExhausted: entityProfile.bibliographyExhausted
             )
         }
 
@@ -770,7 +773,8 @@ public enum AuthorDirectory {
                 hasMore: entityProfile.hasMore,
                 nextCursor: entityProfile.nextCursor,
                 contentKinds: entityProfile.contentKinds,
-                sourceDomains: entityProfile.sourceDomains
+                sourceDomains: entityProfile.sourceDomains,
+                bibliographyExhausted: entityProfile.bibliographyExhausted
             )
         } else {
             recordWriterProfile(

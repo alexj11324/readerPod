@@ -894,6 +894,11 @@ public struct AuthorDetailView: View {
         return (trimmed.contains(".") && !trimmed.contains(" ")) ? nil : trimmed
     }
 
+    private func isIncompletePartialProfile(_ profile: AuthorEntityProfile?) -> Bool {
+        guard let profile, profile.enrichmentStatus == "partial" || profile.enrichmentStatus == "completed", profile.hasMore != true, profile.bibliographyExhausted != true else { return false }
+        return profile.primaryDomainWorkCount < 3 || profile.avatarURL == nil
+    }
+
     @MainActor
     private func loadAuthorProfileAndFeed(forceRefresh: Bool = false) async {
         feedErrorMessage = nil
@@ -907,10 +912,7 @@ public struct AuthorDetailView: View {
             applyResolvedProfile(local)
             if !local.articles.isEmpty {
                 let cachedDomain = AuthorDirectory.normalizedDomain(from: local.domain.isEmpty ? cachedPrimaryDomain : local.domain)
-                liveEssays = AuthorDirectory.makeDiscoverCards(
-                    from: local.articles, fallbackAuthor: local.displayName, fallbackDomain: cachedDomain,
-                    authorID: local.authorID ?? authorID, avatarURL: local.avatarURL ?? authorAvatarURLHint
-                )
+                liveEssays = AuthorDirectory.makeDiscoverCards(from: local.articles, fallbackAuthor: local.displayName, fallbackDomain: cachedDomain, authorID: local.authorID ?? authorID, avatarURL: local.avatarURL ?? authorAvatarURLHint)
             }
         } else {
             profile = nil; resolvedProfile = nil
@@ -928,6 +930,7 @@ public struct AuthorDetailView: View {
             || (profile?.bio == nil && profile?.enrichmentStatus != "completed")
             || (profile?.articles.isEmpty ?? true) || profile?.staleWhileRevalidate == true
             || profile?.enrichmentStatus == "pending" || profile?.enrichmentStatus == "stale_refreshing"
+            || isIncompletePartialProfile(profile)
 
         let lookupID = effectiveAuthorID
         if needsRemoteResolve && (lookupID != nil || !initialDomain.isEmpty) {
@@ -946,39 +949,38 @@ public struct AuthorDetailView: View {
         let fallbackDomain = AuthorDirectory.normalizedDomain(from: compatibleResolvedProfile?.domain ?? cachedPrimaryDomain)
 
         if let resolvedArticles = compatibleResolvedProfile?.articles, !resolvedArticles.isEmpty {
-            liveEssays = AuthorDirectory.makeDiscoverCards(
-                from: resolvedArticles, fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain,
-                authorID: effectiveAuthorID, avatarURL: cachedAvatarURL?.absoluteString
-            )
+            liveEssays = AuthorDirectory.makeDiscoverCards(from: resolvedArticles, fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain, authorID: effectiveAuthorID, avatarURL: cachedAvatarURL?.absoluteString)
             feedErrorMessage = nil
         }
         rebuildDerivedState()
 
-        let isStaleRefreshing = compatibleResolvedProfile?.staleWhileRevalidate == true
-            || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing"
+        let isStaleRefreshing = compatibleResolvedProfile?.staleWhileRevalidate == true || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing"
         let isPendingEnrichment = compatibleResolvedProfile?.enrichmentStatus == "pending"
+        let isIncompletePartial = isIncompletePartialProfile(compatibleResolvedProfile)
 
-        if !(compatibleResolvedProfile?.articles.isEmpty ?? true) && !isStaleRefreshing && !isPendingEnrichment {
+        if !(compatibleResolvedProfile?.articles.isEmpty ?? true) && !isStaleRefreshing && !isPendingEnrichment && !isIncompletePartial {
             feedErrorMessage = nil; return
         }
 
-        if (isStaleRefreshing || isPendingEnrichment) && (!liveEssays.isEmpty || resolvedFeedURL == nil) {
+        if (isStaleRefreshing || isPendingEnrichment || isIncompletePartial) && (!liveEssays.isEmpty || resolvedFeedURL == nil) {
             isLoadingFeed = false; isRefreshingInBackground = true
-            try? await Task.sleep(for: .milliseconds(2500))
-            guard !Task.isCancelled else { return }
-            if let refreshed = await AuthorDirectory.resolveRemote(
-                domain: initialDomain, sampleTitle: remoteAuthorHint, authorID: effectiveAuthorID,
-                xHandle: cachedTargetXHandle, articleURL: sourceArticleURLHint, refresh: false
-            ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: refreshed.displayName) {
-                applyResolvedProfile(refreshed)
-                if !refreshed.articles.isEmpty {
-                    let refreshedDomain = AuthorDirectory.normalizedDomain(from: refreshed.domain.isEmpty ? fallbackDomain : refreshed.domain)
-                    liveEssays = AuthorDirectory.makeDiscoverCards(
-                        from: refreshed.articles, fallbackAuthor: refreshed.displayName, fallbackDomain: refreshedDomain,
-                        authorID: refreshed.authorID ?? effectiveAuthorID, avatarURL: refreshed.avatarURL ?? cachedAvatarURL?.absoluteString
-                    )
+            let retryDelaysMs = isIncompletePartial && !isStaleRefreshing && !isPendingEnrichment ? [2500, 5000, 10000] : [2500]
+            for delayMs in retryDelaysMs {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled else { return }
+                if let refreshed = await AuthorDirectory.resolveRemote(
+                    domain: initialDomain, sampleTitle: remoteAuthorHint, authorID: effectiveAuthorID,
+                    xHandle: cachedTargetXHandle, articleURL: sourceArticleURLHint, refresh: false
+                ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: refreshed.displayName) {
+                    applyResolvedProfile(refreshed)
+                    if !refreshed.articles.isEmpty {
+                        let refreshedDomain = AuthorDirectory.normalizedDomain(from: refreshed.domain.isEmpty ? fallbackDomain : refreshed.domain)
+                        liveEssays = AuthorDirectory.makeDiscoverCards(from: refreshed.articles, fallbackAuthor: refreshed.displayName, fallbackDomain: refreshedDomain, authorID: refreshed.authorID ?? effectiveAuthorID, avatarURL: refreshed.avatarURL ?? cachedAvatarURL?.absoluteString)
+                    }
+                    rebuildDerivedState()
                 }
-                rebuildDerivedState()
+                let stillRevalidating = compatibleResolvedProfile?.staleWhileRevalidate == true || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing" || compatibleResolvedProfile?.enrichmentStatus == "pending" || isIncompletePartialProfile(compatibleResolvedProfile)
+                if !stillRevalidating { break }
             }
             return
         }

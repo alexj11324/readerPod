@@ -12,6 +12,7 @@ import {
 } from "../author-rsshub.ts";
 import {
   backfillMissingArticleCovers,
+  extractArticlesFromHtml,
   extractAuthorPortraitImgFromHtml,
   extractProfileBioFromHtml,
   handleAuthorResolve,
@@ -90,6 +91,51 @@ function createCatalogBucket(items) {
 }
 
 describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", () => {
+  it("extracts editorial headlines from complex article cards without concatenating metadata, summaries, or bylines", () => {
+    const html = `<!doctype html><html><body><main>
+      <a href="/essays/we-need-to-rethink-global-capitalism-to-see-asias-role">
+        <div class="card">
+          <div><img alt="Medieval painting of traders" src="cover.jpg" /></div>
+          <button><span>Save</span></button>
+          <p><span>essay</span><span>Global history</span></p>
+          <p class="font-serif">The whole of capitalism</p>
+          <p>The economic order that made the modern world is as much Asian as European. Only its full history can explain the present</p>
+          <p>Sven Beckert</p>
+        </div>
+      </a>
+      <a href="/essays/the-capitalist-transformations-of-the-countryside">
+        <div class="card">
+          <p><span>essay</span><span>Global history</span></p>
+          <p class="font-serif">Ever more land and labour</p>
+          <p>Centuries of capitalism saw the global countryside ruthlessly converted into cheap commodities. But at what cost?</p>
+          <p>Sven Beckert &amp; Ulbe Bosma</p>
+        </div>
+      </a>
+    </main></body></html>`;
+
+    const articles = extractArticlesFromHtml(
+      html,
+      "https://aeon.example/users/sven-beckert",
+      "aeon.example",
+      "aeon.example",
+      { isPersonalSite: false }
+    );
+
+    assert.deepEqual(
+      articles.map((a) => ({ title: a.title, url: a.url })),
+      [
+        {
+          title: "The whole of capitalism",
+          url: "https://aeon.example/essays/we-need-to-rethink-global-capitalism-to-see-asias-role",
+        },
+        {
+          title: "Ever more land and labour",
+          url: "https://aeon.example/essays/the-capitalist-transformations-of-the-countryside",
+        },
+      ]
+    );
+  });
+
   it("builds accent-safe slugs, CMS feed candidates, and parent profile URLs generically", () => {
     assert.equal(buildAuthorSlug("Erica Klarreich"), "erica-klarreich");
     assert.equal(buildAuthorSlug("José Álvarez"), "jose-alvarez");

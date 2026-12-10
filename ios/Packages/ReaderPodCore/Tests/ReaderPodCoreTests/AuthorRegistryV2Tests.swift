@@ -383,7 +383,8 @@ struct AuthorRegistryV2Tests {
           "enrichment_status": "stale_refreshing",
           "stale_while_revalidate": true,
           "cached_at": "2026-12-08T08:00:00Z",
-          "identity_conflict": false
+          "identity_conflict": false,
+          "bibliography_exhausted": true
         }
         """
 
@@ -403,6 +404,7 @@ struct AuthorRegistryV2Tests {
         #expect(entity.resolvedArticleCount == 24)
         #expect(entity.articles.first?.readingTimeMinutes == 11)
         #expect(entity.identityConflict == false)
+        #expect(entity.bibliographyExhausted == true)
 
         let discoverCardJSON = """
         {
@@ -497,6 +499,7 @@ struct AuthorRegistryV2Tests {
         #expect(profile.contentKinds == ["article", "podcast"])
         #expect(profile.sourceDomains == ["theguardian.com", "nytimes.com", "podcasts.apple.com"])
         #expect(profile.resolvedArticleCount == 38)
+        #expect(profile.primaryDomainWorkCount == 1)
         #expect(profile.articles.count == 2)
         #expect(profile.articles[0].resolvedSourceDomain == "theguardian.com")
         #expect(profile.articles[0].normalizedContentKind == "article")

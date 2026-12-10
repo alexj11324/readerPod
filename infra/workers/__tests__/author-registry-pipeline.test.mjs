@@ -989,8 +989,12 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         rsshub_route: null,
         bio: "Mathematician.",
         same_as: [],
-        articles: [{ title: "Notes on Engine", url: "https://writer-cache.example/notes" }],
-        article_count: 1,
+        articles: [
+          { title: "Notes on Engine", url: "https://writer-cache.example/notes" },
+          { title: "Sketch of the Engine", url: "https://writer-cache.example/sketch" },
+          { title: "Engines and Memory", url: "https://writer-cache.example/engines-memory" },
+        ],
+        article_count: 3,
         source: "json_ld_author_image",
         enrichment_layer: "native_rss",
         enrichment_status: "completed",
@@ -1019,8 +1023,12 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         rsshub_route: null,
         bio: "Compiler pioneer.",
         same_as: [],
-        articles: [{ title: "FLOW-MATIC", url: "https://writer-cache.example/flowmatic" }],
-        article_count: 1,
+        articles: [
+          { title: "FLOW-MATIC", url: "https://writer-cache.example/flowmatic" },
+          { title: "COBOL Notes", url: "https://writer-cache.example/cobol-notes" },
+          { title: "Compilers and Machines", url: "https://writer-cache.example/compilers-machines" },
+        ],
+        article_count: 3,
         source: "firecrawl_scrape",
         enrichment_layer: "firecrawl",
         enrichment_status: "completed",
@@ -1081,6 +1089,167 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("fresh partial cache HIT schedules bounded incomplete bibliography revalidation with dedup cooldown and exhausts cleanly", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "partial-outlet.example",
+      authorName: "Sparse Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    const baseRecord = {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "partial-outlet.example",
+      display_name: "Sparse Writer",
+      normalized_name: "sparse writer",
+      is_personal_site: false,
+      avatar_source_url: "https://cdn.partial-outlet.example/sparse.jpg",
+      avatar_r2_key: null,
+      avatar_source: "json_ld_author_image",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://partial-outlet.example/users/sparse-writer",
+      rsshub_route: null,
+      bio: "Contributing writer.",
+      same_as: [],
+      articles: [
+        {
+          title: "A substantial reported essay",
+          url: "https://partial-outlet.example/2026/01/02/a-substantial-reported-essay",
+          published_at: "2026-01-02T10:00:00Z",
+        },
+      ],
+      article_count: 1,
+      source: "json_ld_author_image",
+      enrichment_layer: "native_signals",
+      enrichment_status: "partial",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, baseRecord);
+
+    const originalFetch = globalThis.fetch;
+    let externalFetchCount = 0;
+    try {
+      globalThis.fetch = async () => {
+        externalFetchCount += 1;
+        throw new Error("fresh partial Registry HIT must remain R2/queue-only and never scrape upstream inline");
+      };
+      const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+      const url = "https://api.readerpod.app/v1/authors/resolve?domain=partial-outlet.example&author=Sparse%20Writer";
+
+      const firstResp = await worker.fetch(new Request(url), env, ctx);
+      await ctx.flush();
+      assert.equal(firstResp.status, 200);
+      assert.equal(firstResp.headers.get("X-ReaderPod-Author-Cache"), "HIT");
+      const firstData = await firstResp.json();
+      assert.equal(firstData.bibliography_exhausted, false);
+      assert.equal(queue.sent.length, 1);
+      assert.equal(queue.sent[0].kind, "author_enrich");
+      assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+      assert.equal(queue.sent[0].forceRefresh, undefined);
+      assert.equal(queue.sent[0].authorId, authorId);
+
+      const secondResp = await worker.fetch(new Request(url), env, ctx);
+      await ctx.flush();
+      assert.equal(secondResp.status, 200);
+      assert.equal(queue.sent.length, 1, "R2 negative-cache dedup cooldown must prevent repeated paid re-enrichment");
+
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        { ...baseRecord, bibliography_exhausted: true }
+      );
+      const exhaustedResp = await worker.fetch(new Request(url), env, ctx);
+      await ctx.flush();
+      const exhaustedData = await exhaustedResp.json();
+      assert.equal(exhaustedData.bibliography_exhausted, true);
+      assert.equal(queue.sent.length, 1, "legitimately exhausted sparse bibliographies must terminate without requeueing");
+      assert.equal(externalFetchCount, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("completed cross-platform records still revalidate when the primary publisher bibliography is sparse", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "aeon.example",
+      authorName: "Sparse Essayist",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "aeon.example",
+        display_name: "Sparse Essayist",
+        normalized_name: "sparse essayist",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.aeon.example/portrait.jpg",
+        avatar_r2_key: null,
+        avatar_source: "rsshub_feed",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://aeon.example/users/sparse-essayist",
+        rsshub_route: null,
+        bio: null,
+        same_as: ["https://x.com/sparseessayist"],
+        articles: [
+          {
+            title: "The whole of capitalism",
+            url: "https://aeon.example/essays/the-whole-of-capitalism",
+            published_at: "2026-01-02T10:00:00Z",
+            source_domain: "aeon.example",
+            content_kind: "article",
+          },
+          {
+            title: "A short status update",
+            url: "https://x.com/sparseessayist/status/123",
+            published_at: "2026-01-03T10:00:00Z",
+            source_domain: "x.com",
+            content_kind: "x_article",
+          },
+          {
+            title: "Another short status update",
+            url: "https://x.com/sparseessayist/status/124",
+            published_at: "2026-01-04T10:00:00Z",
+            source_domain: "x.com",
+            content_kind: "x_article",
+          },
+        ],
+        article_count: 3,
+        source: "rsshub_feed",
+        enrichment_layer: "rsshub",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const resp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/authors/resolve?domain=aeon.example&author=Sparse%20Essayist"),
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      ctx
+    );
+    await ctx.flush();
+    assert.equal(resp.status, 200);
+    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+    assert.equal(queue.sent[0].authorId, authorId);
   });
 
   it("mirrors valid raster portraits to R2 (magic bytes + <=2MB), rejects spoofed/oversized payloads, and serves GET/HEAD /v1/authors/avatar/:key with immutable headers", async () => {

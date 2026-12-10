@@ -113,9 +113,18 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
     public let nextCursor: String?
     public let contentKinds: [String]?
     public let sourceDomains: [String]?
+    public let bibliographyExhausted: Bool?
 
     public var resolvedArticleCount: Int {
         max(articleCount ?? 0, articles.count)
+    }
+
+    /// Counts works hosted on the author's canonical registry domain, excluding cross-platform
+    /// posts that happen to be merged into the same verified identity record.
+    public var primaryDomainWorkCount: Int {
+        let normalizedProfileDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
+        guard !normalizedProfileDomain.isEmpty else { return 0 }
+        return articles.filter { $0.resolvedSourceDomain == normalizedProfileDomain }.count
     }
 
     public var resolvedContentKinds: [String] {
@@ -177,7 +186,8 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         hasMore: Bool? = nil,
         nextCursor: String? = nil,
         contentKinds: [String]? = nil,
-        sourceDomains: [String]? = nil
+        sourceDomains: [String]? = nil,
+        bibliographyExhausted: Bool? = nil
     ) {
         self.authorID = authorID
         self.domain = domain
@@ -198,6 +208,7 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         self.nextCursor = nextCursor
         self.contentKinds = contentKinds
         self.sourceDomains = sourceDomains
+        self.bibliographyExhausted = bibliographyExhausted
     }
 
     enum CodingKeys: String, CodingKey {
@@ -220,6 +231,7 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         case nextCursor
         case contentKinds
         case sourceDomains
+        case bibliographyExhausted
     }
 
     public init(from decoder: any Decoder) throws {
@@ -243,6 +255,7 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
         contentKinds = try container.decodeIfPresent([String].self, forKey: .contentKinds)
         sourceDomains = try container.decodeIfPresent([String].self, forKey: .sourceDomains)
+        bibliographyExhausted = try container.decodeIfPresent(Bool.self, forKey: .bibliographyExhausted)
     }
 }
 
@@ -272,6 +285,7 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
     public let nextCursor: String?
     public let contentKinds: [String]?
     public let sourceDomains: [String]?
+    public let bibliographyExhausted: Bool?
 
     enum CodingKeys: String, CodingKey {
         case authorID = "author_id"
@@ -297,6 +311,7 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
         case nextCursor = "next_cursor"
         case contentKinds = "content_kinds"
         case sourceDomains = "source_domains"
+        case bibliographyExhausted = "bibliography_exhausted"
     }
 
     public var hasVerifiedPersonalPortrait: Bool {
@@ -382,7 +397,8 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
             hasMore: hasMore,
             nextCursor: cleanedNextCursor,
             contentKinds: cleanedKinds,
-            sourceDomains: cleanedDomains
+            sourceDomains: cleanedDomains,
+            bibliographyExhausted: bibliographyExhausted
         )
     }
 }
@@ -727,6 +743,7 @@ public final class AuthorRegistryCacheStore: Sendable {
         nextCursor: String? = nil,
         contentKinds: [String]? = nil,
         sourceDomains: [String]? = nil,
+        bibliographyExhausted: Bool? = nil,
         now: Date = Date()
     ) {
         guard isPersonalSite else { return }
@@ -797,6 +814,7 @@ public final class AuthorRegistryCacheStore: Sendable {
                 incoming: sourceDomains,
                 articles: resolvedArticles
             )
+            let resolvedBibliographyExhausted = bibliographyExhausted ?? existing?.bibliographyExhausted
 
             guard resolvedAuthorID != nil
                 || resolvedDisplayName != nil
@@ -825,7 +843,8 @@ public final class AuthorRegistryCacheStore: Sendable {
                 hasMore: resolvedHasMore,
                 nextCursor: resolvedNextCursor,
                 contentKinds: resolvedContentKinds,
-                sourceDomains: resolvedSourceDomains
+                sourceDomains: resolvedSourceDomains,
+                bibliographyExhausted: resolvedBibliographyExhausted
             )
 
             var didChange = false
@@ -1069,7 +1088,8 @@ public final class AuthorRegistryCacheStore: Sendable {
                 hasMore: resolvedHasMore,
                 nextCursor: resolvedNextCursor,
                 contentKinds: resolvedContentKinds,
-                sourceDomains: resolvedSourceDomains
+                sourceDomains: resolvedSourceDomains,
+                bibliographyExhausted: existing?.bibliographyExhausted
             )
 
             var didChange = false
@@ -1351,7 +1371,8 @@ public final class AuthorRegistryCacheStore: Sendable {
             hasMore: cached.hasMore ?? seed.hasMore,
             nextCursor: cached.nextCursor ?? seed.nextCursor,
             contentKinds: cached.contentKinds ?? seed.contentKinds,
-            sourceDomains: cached.sourceDomains ?? seed.sourceDomains
+            sourceDomains: cached.sourceDomains ?? seed.sourceDomains,
+            bibliographyExhausted: cached.bibliographyExhausted ?? seed.bibliographyExhausted
         )
     }
 
@@ -1395,6 +1416,7 @@ public final class AuthorRegistryCacheStore: Sendable {
             incoming: incoming.sourceDomains,
             articles: resolvedArticles
         )
+        let resolvedBibliographyExhausted = incoming.bibliographyExhausted ?? existing?.bibliographyExhausted
 
         return AuthorEntityProfile(
             authorID: effectiveAuthorID ?? existing?.authorID,
@@ -1415,7 +1437,8 @@ public final class AuthorRegistryCacheStore: Sendable {
             hasMore: resolvedHasMore,
             nextCursor: resolvedNextCursor,
             contentKinds: resolvedContentKinds,
-            sourceDomains: resolvedSourceDomains
+            sourceDomains: resolvedSourceDomains,
+            bibliographyExhausted: resolvedBibliographyExhausted
         )
     }
 

@@ -50,6 +50,7 @@ import {
   normalizeAuthorContentKind,
   normalizeAuthorKeyName,
   normalizeRegistryArticle,
+  normalizeRegistryDomain,
   parseAuthorContentKindFilter,
   processAuthorEnrichQueueBatch,
   resolvePublicAvatarUrl,
@@ -158,6 +159,7 @@ export interface AuthorResolvePayload {
   stale_while_revalidate: boolean;
   cached_at: string | null;
   identity_conflict: boolean;
+  bibliography_exhausted?: boolean;
 }
 
 export interface AuthorArticlesPagePayload {
@@ -239,6 +241,7 @@ const MAX_HTML_CHARS = 650_000;
 const MAX_RESOLVED_ARTICLES = MAX_PERSISTED_AUTHOR_ARTICLES;
 const MIN_SUFFICIENT_ARTICLES = DEFAULT_AUTHOR_PAGE_SIZE;
 const MIN_COMPLETED_ARTICLES = 3;
+const INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_INCREMENTAL_ARCHIVE_PAGES_PER_CALL = 3;
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 
@@ -1992,6 +1995,68 @@ function extractDateFromUrlOrContext(url: string, surrounding: string): string |
   return null;
 }
 
+const ANCHOR_CONTROL_OR_METADATA_TITLE_RE =
+  /^(?:save|saved|share|bookmark|read\s+more|listen|watch|subscribe|sign\s+in|log\s+in|essay|essays|article|articles|video|videos|podcast|podcasts|audio|news|opinion|analysis|review|reviews|column|columns|story|stories)$/i;
+
+function normalizeAnchorTitleCandidate(raw: string): string | null {
+  const cleaned = stripTagsAndClean(raw).replace(/\s+/g, " ").trim();
+  if (cleaned.length < 8 || cleaned.length > 160) return null;
+  const lower = cleaned.toLowerCase();
+  if (NON_ARTICLE_TITLES.has(lower) || ANCHOR_CONTROL_OR_METADATA_TITLE_RE.test(cleaned)) {
+    return null;
+  }
+  if (!/[a-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/i.test(cleaned)) return null;
+  if (!cleaned.includes(" ") && cleaned.length < 14) return null;
+  return cleaned;
+}
+
+function anchorTitleScore(text: string, tagWeight: number): number {
+  const length = text.length;
+  const wordCount = text.split(/\s+/).filter(Boolean).length;
+  let score = tagWeight;
+  if (length >= 18 && length <= 90) score += 30;
+  else if (length >= 91 && length <= 130) score += 14;
+  else score += 6;
+  if (wordCount >= 3 && wordCount <= 14) score += 14;
+  if (/^(?:essay|article|video|podcast|audio|news)\s+/i.test(text)) score -= 55;
+  if (/^(?:by|written\s+by)\s+/i.test(text)) score -= 70;
+  return score;
+}
+
+/**
+ * Extracts the editorial headline inside complex article-card anchors without
+ * concatenating metadata, summaries, bylines, image captions, or save controls.
+ * Falls back to the legacy whole-anchor text only for simple anchors.
+ */
+function extractArticleTitleFromAnchor(innerHtml: string, attrs: Record<string, string>): string {
+  const candidates: Array<{ text: string; score: number; position: number }> = [];
+  for (const tag of ["h1", "h2", "h3", "h4", "h5", "h6", "p", "span", "div"]) {
+    const elementRegex = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "gi");
+    let match: RegExpExecArray | null;
+    while ((match = elementRegex.exec(innerHtml)) !== null) {
+      const text = normalizeAnchorTitleCandidate(match[1]);
+      if (!text) continue;
+      const tagWeight = tag.startsWith("h") ? 110 : tag === "p" ? 76 : tag === "span" ? 38 : 24;
+      candidates.push({ text, score: anchorTitleScore(text, tagWeight), position: match.index });
+    }
+  }
+
+  for (const rawAttr of [attrs["aria-label"], attrs.title]) {
+    const text = normalizeAnchorTitleCandidate(
+      (rawAttr || "").replace(/^(?:read|open|view)\s+(?:article\s+)?/i, "")
+    );
+    if (text) {
+      candidates.push({ text, score: anchorTitleScore(text, 96), position: -1 });
+    }
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.score - a.score || a.position - b.position);
+    return candidates[0].text;
+  }
+  return stripTagsAndClean(innerHtml);
+}
+
 function extractArticlesFromHtmlChunk(
   html: string,
   pageUrl: string,
@@ -2071,7 +2136,7 @@ function extractArticlesFromHtmlChunk(
       continue;
     }
 
-    const title = stripTagsAndClean(match[2]);
+    const title = extractArticleTitleFromAnchor(match[2], attrs);
     if (title.length < 8 || title.length > 160) continue;
     const lowerTitle = title.toLowerCase();
     if (NON_ARTICLE_TITLES.has(lowerTitle)) continue;
@@ -2252,7 +2317,7 @@ function extractNextFeedUrlsFromFeedDocument(rawText: string, feedUrl: string): 
   return found;
 }
 
-function extractArticlesFromHtml(
+export function extractArticlesFromHtml(
   html: string,
   pageUrl: string,
   domain: string,
@@ -3469,6 +3534,7 @@ function formatRegistryRecordAsPayload(
     stale_while_revalidate: options.staleWhileRevalidate,
     cached_at: record.cached_at ?? null,
     identity_conflict: Boolean(record.identity_conflict),
+    bibliography_exhausted: record.bibliography_exhausted === true,
   };
 }
 
@@ -3488,6 +3554,47 @@ function buildAuthorJsonResponse(
       "X-ReaderPod-Author-Cache": cacheHeader,
     },
   });
+}
+
+function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
+  if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
+  if (record.bibliography_exhausted === true) return false;
+  if (mergePaginationLedgers({ existingNext: record.next_archive_urls }).nextArchiveUrls.length > 0) return false;
+  const recordDomain = normalizeRegistryDomain(record.domain);
+  const primaryDomainWorkCount = (Array.isArray(record.articles) ? record.articles : []).filter((article) => {
+    const articleDomain = normalizeRegistryDomain(article.source_domain || article.url);
+    return Boolean(recordDomain) && articleDomain === recordDomain;
+  }).length;
+  const missingPortrait = !record.avatar_r2_key && !record.avatar_source_url;
+  return primaryDomainWorkCount < MIN_COMPLETED_ARTICLES || missingPortrait;
+}
+
+async function enqueueIncompleteAuthorRevalidation(
+  record: AuthorRegistryRecord,
+  env: AuthorResolveEnv | undefined,
+  ctx: ExecutionContext | undefined,
+  params?: { articleUrl?: string | null; handle?: string | null }
+): Promise<void> {
+  if (!shouldRevalidateIncompleteAuthorRecord(record)) return;
+  const enqueuePromise = enqueueAuthorEnrichJob(
+    env,
+    {
+      authorId: record.author_id,
+      domain: record.domain,
+      authorName: record.display_name,
+      articleUrl: params?.articleUrl ?? null,
+      handle: params?.handle ?? null,
+      trigger: "incomplete_revalidate",
+      forceRefresh: false,
+      dedupTtlMs: INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS,
+    },
+    ctx
+  ).catch(() => ({ enqueued: false, reason: "enqueue_error" }));
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(enqueuePromise);
+  } else {
+    await enqueuePromise;
+  }
 }
 
 function createArticleAppender(
@@ -3753,6 +3860,7 @@ async function finalizeAndPersistAuthorRecord(
     article_count: persistedArticles.length,
     fetched_page_urls: mergedLedgers.fetchedPageUrls,
     next_archive_urls: mergedLedgers.nextArchiveUrls,
+    bibliography_exhausted: mergedLedgers.nextArchiveUrls.length === 0 && persistedArticles.length > 0,
     source: params.avatarSource,
     enrichment_layer: params.enrichmentLayer,
     enrichment_status: params.enrichmentStatus,
@@ -5348,6 +5456,8 @@ export async function handleAuthorById(
     return buildAuthorJsonResponse(stalePayload, "STALE");
   }
 
+  await enqueueIncompleteAuthorRevalidation(lookup.record, env, ctx);
+
   const freshPayload = formatRegistryRecordAsPayload(lookup.record, {
     requestUrl: request.url,
     env,
@@ -5745,6 +5855,7 @@ export async function handleAuthorArticlesPage(
     article_count: Math.max(record.article_count || 0, mergedArticles.length),
     fetched_page_urls: updatedLedgers.fetchedPageUrls,
     next_archive_urls: updatedLedgers.nextArchiveUrls,
+    bibliography_exhausted: updatedLedgers.nextArchiveUrls.length === 0 && mergedArticles.length > 0,
     updated_at: nowIso,
   };
 
@@ -5861,6 +5972,11 @@ export async function handleAuthorResolve(
         });
         return buildAuthorJsonResponse(stalePayload, "STALE");
       }
+
+      await enqueueIncompleteAuthorRevalidation(lookup.record, env, ctx, {
+        articleUrl: rawArticleUrl,
+        handle: rawHandle,
+      });
 
       const freshPayload = formatRegistryRecordAsPayload(lookup.record, {
         requestUrl: request.url,

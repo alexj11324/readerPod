@@ -108,6 +108,7 @@ export interface AuthorRegistryRecord {
   article_count: number;
   fetched_page_urls?: string[];
   next_archive_urls?: string[];
+  bibliography_exhausted?: boolean;
   source: string;
   enrichment_layer: AuthorEnrichmentLayer;
   enrichment_status: AuthorEnrichmentStatus;
@@ -148,7 +149,8 @@ export interface AuthorEnrichQueueMessage {
     | "discover_refresh"
     | "discover_feed"
     | "extract"
-    | "manual_enrich";
+    | "manual_enrich"
+    | "incomplete_revalidate";
   forceRefresh?: boolean;
   idempotencyKey: string;
   enqueuedAt: string;
@@ -1677,6 +1679,7 @@ export async function enqueueAuthorEnrichJob(
     handle?: string | null;
     trigger: AuthorEnrichQueueMessage["trigger"];
     forceRefresh?: boolean;
+    dedupTtlMs?: number;
   },
   ctx?: ExecutionContext
 ): Promise<{ enqueued: boolean; reason: string; idempotencyKey?: string }> {
@@ -1699,7 +1702,7 @@ export async function enqueueAuthorEnrichJob(
         const parsed = (await existing.json()) as { enqueued_at?: number };
         if (
           typeof parsed.enqueued_at === "number" &&
-          Date.now() - parsed.enqueued_at < AUTHOR_ENRICH_DEDUP_TTL_MS
+          Date.now() - parsed.enqueued_at < (job.dedupTtlMs ?? AUTHOR_ENRICH_DEDUP_TTL_MS)
         ) {
           return { enqueued: false, reason: "dedup_cooldown" };
         }
