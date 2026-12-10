@@ -5168,6 +5168,8 @@ async function enrichMultiAuthorWriter(
       source_domain: extractArticleOwnDomain(a.url, domain),
       source_name: a.source_name || domain,
       cover_image_url: a.cover_image_url,
+      content_kind: a.content_kind,
+      audio_url: a.audio_url ?? null,
     });
   }
 
@@ -5696,6 +5698,8 @@ async function enrichPersonalSiteAuthor(
       source_domain: extractArticleOwnDomain(a.url, domain),
       source_name: a.source_name || (displayName !== domain ? displayName : domain),
       cover_image_url: a.cover_image_url,
+      content_kind: a.content_kind,
+      audio_url: a.audio_url ?? null,
     });
   }
 
