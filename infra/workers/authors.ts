@@ -6246,11 +6246,13 @@ export async function handleAuthorEnrichQueue(
         handle: msg.handle,
       });
       if (existing.hit && existing.isFresh && existing.record) {
+        const needsIncompleteBackfill = shouldRevalidateIncompleteAuthorRecord(existing.record);
         if (msg.trigger === "incomplete_revalidate") {
-          if (!shouldRevalidateIncompleteAuthorRecord(existing.record)) {
+          if (!needsIncompleteBackfill) {
             return;
           }
         } else if (
+          !needsIncompleteBackfill &&
           existing.record.avatar_r2_key &&
           existing.record.articles.length >= MIN_SUFFICIENT_ARTICLES
         ) {

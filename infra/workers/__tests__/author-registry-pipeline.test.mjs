@@ -1344,6 +1344,11 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         }
         return new Response("Not Found", { status: 404 });
       };
+      const originalSparseRecord = (
+        await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId })
+      ).record;
+      assert.ok(originalSparseRecord);
+
       const result = await handleAuthorEnrichQueue(
         [
           {
@@ -1392,6 +1397,38 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         persisted.record?.bibliography_exhausted,
         true,
         "a fetched single-page primary author bibliography with no next cursor is a legitimate terminal state"
+      );
+
+      await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, originalSparseRecord);
+      upstreamFetchCount = 0;
+      const extractTriggerResult = await handleAuthorEnrichQueue(
+        [
+          {
+            id: "msg-extract-cross-platform",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              authorId,
+              domain: "aeon.example",
+              authorName: "Sparse Essayist",
+              trigger: "extract",
+              idempotencyKey: "test-extract-cross-platform",
+              enqueuedAt: nowIso,
+            },
+            ack() {},
+            retry() {
+              assert.fail("extract-triggered sparse backfill should fail closed without throwing");
+            },
+          },
+        ],
+        { CONTENT_BUCKET: bucket },
+        createWaitUntilCtx()
+      );
+      assert.equal(extractTriggerResult.succeeded, 1);
+      assert.ok(
+        upstreamFetchCount > 0,
+        "ordinary extract/discover triggers must not use abundant cross-platform posts to skip sparse primary bibliography backfill"
       );
 
       const failedAuthorId = await computeDeterministicAuthorId({
