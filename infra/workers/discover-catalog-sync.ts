@@ -20,6 +20,7 @@ export interface DiscoverCatalogPgSyncQueueMessage {
   run_date: string;
   queued_at: string;
   canonical_urls?: string[];
+  items_fingerprint?: string;
 }
 
 
@@ -116,6 +117,19 @@ async function catalogItemsFingerprint(items: readonly DiscoverCatalogArticle[])
   return sha256Hex(JSON.stringify(payloads));
 }
 
+function isCompletedCatalogSyncRedelivery(
+  message: DiscoverCatalogPgSyncQueueMessage,
+  successRecord: DiscoverCatalogSyncSuccessRecord | null
+): boolean {
+  if (!successRecord) return false;
+  if (message.items_fingerprint && successRecord.items_fingerprint) {
+    return message.items_fingerprint === successRecord.items_fingerprint;
+  }
+  const queuedAtMs = Date.parse(message.queued_at || "");
+  const syncedAtMs = Date.parse(successRecord.synced_at || "");
+  return Number.isFinite(queuedAtMs) && Number.isFinite(syncedAtMs) && queuedAtMs <= syncedAtMs;
+}
+
 export interface DiscoverUserSignalQueueMessage {
   kind: "discover_user_signal";
   queued_at: string;
@@ -157,9 +171,11 @@ async function writeCatalogSyncOutbox(
   // message unless the point-in-time item projection is durably written first: a worker crash or a
   // rotated serving snapshot must not leave PostgreSQL without a recoverable copy.
   try {
+    const pointInTimeItems = capturedItems ?? (await captureCatalogItemsForOutbox(env, payload.canonical_urls));
+    payload.items_fingerprint = await catalogItemsFingerprint(pointInTimeItems);
     const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
       ...payload,
-      captured_items: capturedItems ?? (await captureCatalogItemsForOutbox(env, payload.canonical_urls)),
+      captured_items: pointInTimeItems,
     };
     await env.CONTENT_BUCKET.put(outboxKey, JSON.stringify(outboxRecord));
     return true;
@@ -527,6 +543,11 @@ export async function handleDiscoverCatalogPgSyncQueue(
     try {
       const body = message.body;
       const successRecord = await readCatalogSyncSuccessRecord(env, body.sync_key);
+      if (isCompletedCatalogSyncRedelivery(body, successRecord)) {
+        await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
+        message.ack();
+        continue;
+      }
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;

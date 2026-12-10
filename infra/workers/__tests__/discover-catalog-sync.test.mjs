@@ -439,6 +439,93 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     }
   });
 
+  it("acknowledges completed full-sync redeliveries without replaying rotated replacement data", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+      WORKER_SHARED_SECRET: "test-secret",
+    };
+    assert.equal(await enqueueDiscoverCatalogPgSync(env, {
+      sync_key: "full:2026-12-10",
+      run_date: "2026-12-10",
+    }), true);
+    const originalBody = queue.messages[0].body;
+    assert.ok(originalBody.items_fingerprint);
+
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const makeMessage = (events) => ({
+      body: originalBody,
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    });
+    try {
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.deepEqual(firstEvents, ["ack"]);
+      assert.equal(fetchCalls, 1);
+
+      const replacementItem = {
+        ...catalogItem,
+        canonical_url: "https://www.bbc.com/news/articles/replacement-after-success",
+        title: "Replacement after success",
+      };
+      await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [replacementItem] }));
+      const redeliveryEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(redeliveryEvents)], env, [source]);
+      assert.deepEqual(redeliveryEvents, ["ack"]);
+      assert.equal(fetchCalls, 1, "an at-least-once redelivery of completed work must not sync the replacement snapshot under the old run date");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("acknowledges completed metadata redeliveries even after every target URL rotates out", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+      WORKER_SHARED_SECRET: "test-secret",
+    };
+    assert.equal(await enqueueDiscoverCatalogPgSync(env, {
+      sync_key: "metadata:batch-rotate",
+      run_date: "2026-12-10",
+      canonical_urls: [catalogItem.canonical_url],
+    }), true);
+    const originalBody = queue.messages[0].body;
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+    const makeMessage = (events) => ({
+      body: originalBody,
+      ack() { events.push("ack"); },
+      retry() { events.push("retry"); },
+    });
+    try {
+      const firstEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(firstEvents)], env, [source]);
+      assert.deepEqual(firstEvents, ["ack"]);
+
+      await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [] }));
+      const redeliveryEvents = [];
+      await handleDiscoverCatalogPgSyncQueue([makeMessage(redeliveryEvents)], env, [source]);
+      assert.deepEqual(redeliveryEvents, ["ack"], "completed metadata redeliveries must not dead-letter after rotation");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("retries instead of acking when neither snapshot nor outbox contains sync items", async () => {
     const bucket = makeMemoryR2Bucket();
     const events = [];
