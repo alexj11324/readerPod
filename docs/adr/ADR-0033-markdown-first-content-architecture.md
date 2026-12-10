@@ -1,9 +1,9 @@
 # ADR-0033: Markdown-First Authoritative Content Architecture, Conformance Contract & Phased Migration
 
-- **Status**: Accepted
-- **Date**: 2026-12-09
-- **Related Issue**: `#33`
-- **Related Spec**: `#28`, `#34`, `#19`, `specs/001-article-import-and-library/data-model.md`, `specs/003-cross-language-reading/data-model.md`, `specs/004-native-reader-audio-and-locator/data-model.md`, `specs/005-ai-co-reader/data-model.md`
+- **Status**: Accepted & Verified (Technical Gate `#33` + Production Inventory `#34`)
+- **Date**: 2026-12-09 (Last Verified: 2026-12-10)
+- **Related Issue**: `#33`, `#34`, `#38`
+- **Related Spec**: `#28`, `#34`, `#38`, `#19`, `specs/001-article-import-and-library/data-model.md`, `specs/003-cross-language-reading/data-model.md`, `specs/004-native-reader-audio-and-locator/data-model.md`, `specs/005-ai-co-reader/data-model.md`
 - **Extends / Evolves**: `docs/adr/ADR-0019-unified-defuddle-extraction-and-ssot.md`, `docs/adr/0006-ai-provider-cost-governance-and-routing.md`, `docs/adr/ADR-0011-content-supply-extraction-waterfall-and-blocklist.md`, `docs/adr/ADR-0014-zone-a-discover-r2-prewarm-tts-and-video-cdn.md`
 - **Owners**: Edge Extraction, Django Backend & Native iOS/iPadOS Reader Engineering
 
@@ -69,7 +69,7 @@ Cloudflare Workers single HTTP fetch
 | iOS / iPadOS (`ReaderPodCore`) | `swiftlang/swift-markdown` (`from: "0.7.3"`) | Apache-2.0 | Native Swift AST parser depending on `swiftlang/swift-cmark` (`>= 0.7.0`, aligning cleanly with `MarkdownUI >= 2.4.0`). Wrapped inside synchronous `Sendable`-returning `MarkdownBlockProjector` — `Document`/`any Markup` never crosses Swift 6 actor boundaries and never runs inside SwiftUI `body`/scroll/TTS hot paths. |
 
 ### Retired Hand-Rolled Converters
-- **Edge**: Retired `walkDomToBlocks`, `collectInlineText`, `appendTextSegment`, regex image counter (`infra/workers/extract.ts`), and `formatMarkdownToContentBlocks`, `stripInlineMarkdown`, FNV-1a `computeSyncLocator` (`infra/workers/apify.ts`).
+- **Edge**: Retired `walkDomToBlocks`, `collectInlineText`, `appendTextSegment`, regex image counter (`infra/workers/extract.ts`), `formatMarkdownToContentBlocks`, `stripInlineMarkdown`, FNV-1a `computeSyncLocator` (`infra/workers/apify.ts`), and parallel Defuddle/DOM block divergence in `infra/workers/newsletter-parser.ts` (now unified onto `htmlToCanonicalMarkdown(..., { preserveLeadingH1: true })` so Newsletter `markdown_body` and `blocks[]` achieve 100% `<figure>` image & locator round-trip parity).
 - **Django**: Retired hand-rolled line parser `parse_markdown_to_blocks` (`backend/apps/extraction/service.py`) and ad-hoc `_extract_newsletter_blocks` (`backend/apps/extended/service.py`).
 - **iOS**: Replaced hand-rolled `FileImportParsers.parseMarkdown` (which dropped lists/links/tables/inline spans and emitted `"quote"` instead of `"blockquote"`) and fixed X Article `MARKDOWN` → `"code"` projection in `LiveWebArticleExtractor.swift`. `LiveWebArticleExtractor`'s offline HTML fallback remains fail-safe only per `ADR-0019` §3.
 
@@ -83,41 +83,51 @@ Cloudflare Workers single HTTP fetch
 - **Minimal Sidecar Schema (`.sidecar.json` — ZERO duplicated `plain_text`)**:
   - Top-level: `schema_version: 1`, `content_format: "markdown_v1"`, `dialect`, `offset_encoding: "utf16"`, `content_sha256`, `blocks[]`, `locator_aliases`.
   - Per-block entry: `locator_id`, `position`, `block_type`, `level`, `md_start`, `md_end`, `plain_text_sha256`, `media_ref`, `caption`, `alt`, `media_meta` (for `cover`/`video`/`tweet`/table/code-language metadata), `rich_spans` (`start`, `end`, `kind: bold|italic|code|strike|link`, `href` restricted to `http:`/`https:`/`mailto:`), and `legacy_v1_locator_id` (preserving historical v1 locators 100%).
-- **Shared Conformance Suite**: `evals/markdown-v1-conformance.json` (5 deterministic multi-feature cases covering inline spans, CJK + emoji surrogate pairs + combining marks, nested lists + code + GFM tables + math + images, XSS `javascript:` filtering + RTL, and sidecar `cover`/legacy-locator/alias overlays) is enforced in CI across Edge (`markdown-content.test.mjs`), Django (`test_markdown_conformance.py`), and iOS (`MarkdownBlockProjectorTests.swift`).
+- **Shared Conformance Suite**: `evals/markdown-v1-conformance.json` (**6 deterministic multi-feature cases** covering inline spans, CJK + emoji surrogate pairs + combining marks, nested lists + code + GFM tables + math + images, XSS `javascript:` filtering + RTL, sidecar `cover`/legacy-locator/alias overlays, and `#38` multi-section Newsletter digest with long query links, currency `$1.1B`/`$1.4B`, GFM metrics table, styled lists, and figure image) is enforced in CI across Edge (`markdown-content.test.mjs`), Django (`test_markdown_conformance.py`), and iOS (`MarkdownBlockProjectorTests.swift`).
 
-## 5. Empirical Benchmarks & Real Production R2 Inventory (`2026-12-09`)
+## 5. Empirical Benchmarks & Real Production Inventory (`2026-12-10`)
 
-### A. Cloudflare Workers Bundle Verification (`npx wrangler deploy --dry-run`)
-- **Result**: PASS (`0` bundle errors, **`0` `node:` built-in imports**, strict `workerd` compatibility without `nodejs_compat`).
-- **Worker JS (`index.js`)**: `3,188,616 B` (`3,113.88 KiB`) raw / `723,100 B` (`706.15 KiB`) gzip.
-- **Total Upload (incl. 2.4 MiB `resvg` WASM)**: `5,534.40 KiB` raw / **`1,642.57 KiB` gzip** (16% of Cloudflare Workers' 10 MiB paid compressed ceiling).
+### A. Cloudflare Workers Bundle Verification (`npx --yes wrangler deploy --dry-run --containers-rollout=none`)
+- **Result**: PASS (`0` bundle errors on `2026-12-10`).
+- **Total Upload (full Worker incl. `defuddle/full`, `markdown-it`, `feedsmith`, `postal-mime`, `ai@7.1.4`, `zod`, and 2.4 MiB `resvg` WASM)**: `8,166.29 KiB` raw / **`2,147.98 KiB` gzip** (`21.0%` of Cloudflare Workers' 10 MiB paid compressed ceiling).
+- **Runtime Built-Ins**: The Markdown/Feed/Newsletter pipeline (`defuddle/full` + `markdown-it` + `feedsmith` + `postal-mime`) requires **`0` `node:` built-ins** (the only `node:async_hooks` / `node:diagnostics_channel` references in the bundle come from `ai@7.1.4`, supported natively by `workerd`).
 
-### B. Baseline A (`json_v1`) vs. Target B (`markdown_v1` + Minimal Sidecar)
-Measured reproducibly via `node --import ./workers/__tests__/ts-loader.mjs infra/scripts/benchmark-markdown-v1.mjs` (Node 22, 25 iterations/fixture) and a 140-block realistic long-form essay benchmark:
+### B. Reproducible Baseline A (`json_v1`) vs. Target B (`markdown_v1` + Minimal Sidecar)
+Measured reproducibly via `cd infra && node --import ./workers/__tests__/ts-loader.mjs ./scripts/benchmark-markdown-v1.mjs` (Node 24, 25 iterations/fixture) and `swift test --package-path ios/Packages/ReaderPodCore` (`arm64e-apple-macos14.0`):
 
-| Workload | Metric | Baseline A (`json_v1`) | Target B (`markdown_v1` body only) | Target B (`markdown_v1` + sidecar) | Observed Delta (Body / Combined) |
+| Workload | Metric | Baseline A (`json_v1`) | Target B (`markdown_v1` body only) | Target B (`markdown_v1` + sidecar) | Observed Delta & Fidelity |
 |---|---|---:|---:|---:|---|
-| **16 L1 Golden HTML Fixtures** (short/mixed 1–4 block fixtures) | Raw bytes | `17,269 B` | `9,994 B` | `21,448 B` | `-42.13%` / `+24.20%` (fixed sidecar header on tiny fixtures) |
-| **16 L1 Golden HTML Fixtures** | Gzip bytes | `9,266 B` | `6,647 B` | `12,152 B` (single env) | `-28.26%` / `+31.15%` |
-| **16 L1 Golden HTML Fixtures** | Folio AI context tokens (est.) | `2,940` | — | `2,769` | **`-5.82%`** |
-| **16 L1 Golden HTML Fixtures** | `markdown-it` parse CPU | — | — | `0.517 ms` avg (`8.27 ms` total) | Sub-millisecond |
-| **140-Block Long-Form Essay** (~17 KB prose + headings/quotes/lists/images) | Raw bytes | `63,020 B` | `17,153 B` | `34,580 B` | **`-72.78%` / `-45.13%`** |
-| **140-Block Long-Form Essay** | Gzip bytes | `5,189 B` | `1,124 B` | `4,239 B` | **`-78.34%` / `-18.31%`** |
-| **140-Block Long-Form Essay** | Folio AI context tokens (est.) | `1,221` | — | `995` | **`-18.51%`** |
-| **140-Block Long-Form Essay** | `markdown-it` parse CPU | — | — | `10.178 ms` (~`0.07 ms`/block) | Well inside CF Worker CPU budget |
-| **Fidelity & Parity Gate** (16 fixtures) | Editorial images / Locator parity / Zero duplicate prose | `8/8` | — | `8/8` (100%) / 100% / 100% | **0 regressions**; inline links/styles/tables/formulas unlocked |
+| **19 L1 Golden HTML Fixtures** (incl. `rich-technical-essay.html` & real `sspai-apple-at-work.html`) | Raw bytes | `31,121 B` | `18,777 B` | `36,405 B` | `-39.66%` body / `+16.98%` combined (fixed sidecar header on tiny 1–4 block fixtures) |
+| **19 L1 Golden HTML Fixtures** | Gzip bytes | `15,100 B` | `11,492 B` | `18,910 B` (single env) / `19,440 B` (separate) | `-23.89%` body / `+25.23%` single env / `+28.74%` combined |
+| **19 L1 Golden HTML Fixtures** | Folio AI context tokens (est.) | `5,163` | — | `4,837` | **`-6.31%`** |
+| **19 L1 Golden HTML Fixtures** | `markdown-it` parse CPU | — | — | `0.101 ms` avg (`1.922 ms` total) | Sub-millisecond; `sspai` `7/7` editorial images (`6` body + `1` hero), `rich-technical-essay` `2` safe links (`0` XSS), `9` inline styles, `1` code, `1` table, 3-level nested lists |
+| **140-Block Multilingual Long-Form Essay** (rich-formatted: 20 links, 120 styles, 20 images, CJK+emoji) | Raw bytes | `31,587 B` | `16,155 B` | `33,694 B` | **`-48.86%` body** / `+6.67%` combined (per-block locators + UTF-16 `md_start`/`md_end` + media metadata in sidecar) |
+| **140-Block Multilingual Long-Form Essay** | Gzip bytes | `2,959 B` | `1,135 B` | `4,260 B` (separate) / `4,406 B` (single env) | **`-61.64%` body** / `+43.97%` combined / `+48.90%` single env (high-entropy per-block locator hashes in sidecar) |
+| **140-Block Multilingual Long-Form Essay** | Folio AI context tokens (est.) | `1,100` | — | `1,025` | **`-6.82%`** |
+| **140-Block Multilingual Long-Form Essay** | Parse CPU (Edge JS / Swift macOS) | — | — | `1.877 ms` Edge / `23.48 ms` cold, `19.97 ms` warm Swift (`71.63 ms` / `54.05 ms` TSan) | Runs once off SwiftUI/scroll/TTS hot paths |
+| **`#38` RSS/Atom/JSON Feed Suite** (5 feeds incl. `sspai-feed.xml` & JSON Feed 1.1) | Fidelity & Parse CPU | `0` links/tables | `100%` Markdown | `0.016–0.041 ms` parse, **`0` outbound fetches** | `100%` locator parity, `0` duplicate prose; preserves links/styles/tables |
+| **`#38` Multi-Table Newsletter Digest** (Gmail vs Email Routing `postal-mime`) | Fidelity & Parse CPU | `0` links/styles | `672 B` (`-43.29%` raw / `-16.91%` gz) | `0.089 ms` Edge / `1.55 ms` cold, `0.72 ms` warm Swift | **`100%` Gmail/Forwarding parity**, **`100%` `markdown_body`↔`blocks[]` locator & image parity** (`6` blocks), preheader/tracker/footer stripped, **`0` outbound fetches** |
 
-**Honest Trade-Off Note**: On very short snippets (1–4 blocks), storing a separate `.sidecar.json` adds fixed JSON envelope overhead (+24%–31% bytes), while on realistic long-form articles (40–140+ blocks, matching production R2 `cache/extract/v5/` sizes of 9–27 KB / 24–60 blocks), `markdown_v1` + minimal sidecar saves **45.13% raw / 18.31% gzip storage** and **18.51% Folio context tokens** while unlocking full inline formatting and retiring 3 hand-rolled parsers.
+**Honest Trade-Off Note**: Authoritative Markdown prose itself is **39.7%–48.9% smaller raw** (**16.9%–61.6% smaller gzip**) than `json_v1`, and cuts Folio AI context tokens by **6.3%–6.8%**. Storing an explicit `.sidecar.json` carrying per-block `locator_id`s, UTF-16 `md_start`/`md_end` ranges, block types, and media/embed metadata (while `rich_spans` are derived on parse from `markdown_body` rather than duplicated in sidecars) adds structured metadata overhead (**`+6.7%` to `+17.0%` combined raw**; **`+25.2%` to `+48.9%` combined/single-envelope gzip** due to incompressible SHA-256 locator hashes). This is an intentional, bounded trade-off that unlocks inline typography, GFM tables, formulas, zero-silent-reanchor locator parity, and retirement of 4 hand-rolled converters.
 
-### C. Verified Real Production Cloudflare R2 Inventory (`readerpod-content`)
-Enumerated read-only via Cloudflare API on `2026-12-09T16:39:37Z` (complete 2-page scan, `truncated: false`; sole ReaderPod R2 bucket):
-- **Total objects**: `1,549` (`128,327,583 B` / `122.38 MiB`)
-- **Edge Extraction Cache (`cache/extract/*`)**: **`76` objects** (`1,169,603 B`: `v5=12`, `v4=3`, `v3=3`, `v2=4`, `v1=54`) — Zone A public cache; sample `v5` objects inspected (`24–60` blocks: `cover`, `heading`, `paragraph`, `image`, `code`).
-- **Edge Translation Cache (`cache/translations/v1/*`)**: **`616` objects** (`248,091 B`) — preserved via `v2` write + `v1` read-only fallback (zero forced re-translation).
-- **Edge Summary Cache (`cache/summaries/v1/*`)**: `39` objects (`61,598 B`).
-- **Edge TTS Audio Cache (`cache/tts/v1/*`)**: `434` objects (`114,938,972 B`, untouched).
-- **Django `public-catalog/` & `private/` R2 objects**: `0` currently present in `readerpod-content`.
-- **Unverified Item (Explicit)**: Live PlanetScale PostgreSQL `CanonicalArticle` / `TranslationArtifact` row counts cannot be queried from this sandbox without production DB credentials; operators MUST run `python manage.py migrate_content_markdown --inventory-only` inside the production Django container before executing `--apply`.
+### C. Verified Real Production PlanetScale PostgreSQL + Cloudflare R2 Inventory (`2026-12-10T15:27Z`)
+Verified read-only via `GET https://getreaderpod.app/v1/health/deep`, `pscale sql readerpod main --org alexjiang20232024` (default `reader` role), and Cloudflare R2 API (`readerpod-content`, full paginated scan):
+- **Production Deep Readiness (`/v1/health/deep`)**: `HTTP 200`, `db_ok: true`, `db_vendor: "postgresql"`, `pending_migrations_count: 0`, `r2_enabled: true`, `storage_backend: "r2"`, `r2_bucket: "readerpod-content"`, `degraded_reasons: []`.
+- **Production L3 Live Synthetic Canary (`EDGE_BASE_URL=https://getreaderpod.app bash scripts/synthetic-canary.sh`)**: **5/5 PASS (0 FAIL)** (`open_essay 802ms`, `author_portrait 735ms`, `non_allowlisted_paywall 367ms`, `open_illustrated 456ms`, `live_translation 669ms`).
+- **PlanetScale PostgreSQL (`library_canonical_article` = `891` total, exact non-overlapping `GROUP BY` snapshot at `2026-12-10T15:27Z`)**:
+  - **`71/71` (`100%`) eligible body-bearing articles are `content_format = 'markdown_v1'`** (`public_full`: 22 web + 6 x_post; `fetch_failed`: 32 web; `paywall_preview`: 4 web; `partial_extraction`: 3 web + 3 podcast + 1 wechat — 100% have `r2_markdown_key`, `r2_sidecar_key`, `content_sha256`; **`unmigrated_articles_with_body = 0`**).
+  - Remaining **`820` `json_v1` rows have `content_json IS NULL AND r2_content_key IS NULL`** (`has_v1_body = false`): **`802`** Discover `metadata_only` stubs (`web=675`, `x_post=101`, `podcast=25`, `youtube=1`) + **`18`** `public_full` empty-body RSS metadata rows (`71 + 802 + 18 = 891`).
+- **Migration Ledger (`library_content_migration_ledger` = `70` rows)**:
+  - `prod-canary-20261209` (`2026-12-09T22:00:58Z`): `1` article `verified`, `locator_parity_ok = true`, `0` failed.
+  - `prod-full-20261209` (`2026-12-09T22:01:03Z`–`22:02:02Z`): `29` articles `verified` + `40` `skipped_metadata_only`, **`70/70` `locator_parity_ok = true`, `0` failed**. (Additional `41` `markdown_v1` rows ingested natively after the migration run.)
+- **Dependent User Locators Verified Live**:
+  - `1` `library_annotation` (`4f94435c-55a9-4c72-b786-b30bdf5b434e` on Paul Graham *"The Need to Read"* `7ff1243b-2f84-41ca-a066-bfbe0dbf9d08`, `start_locator_id = blk_v1_0000_58942969`) + `1` `audio_annotation_note`; `0` `sync_highlight`, `0` `sync_note`, `0` `ai_companion_message`, `0` `audio_segment`, `0` `documents_asset`.
+  - Live R2 verification of `public-catalog/7ff1243b-2f84-41ca-a066-bfbe0dbf9d08/v1.md` + `v1.sidecar.json` confirmed **`blk_v1_0000_58942969` (`legacy_v1_locator_id`) is 100% preserved** and sidecar contains zero `plain_text`.
+- **Cloudflare R2 (`readerpod-content` = `3,256` objects / `149,892,791 B` / `142.95 MiB`)**:
+  - `public-catalog/`: **`60/60` unique articles have BOTH `.md` AND `.sidecar.json`** (`0` missing sidecar, `0` missing `.md`, `0` legacy-only); `24` retain untouched legacy `v1.json` rollback artifacts.
+  - `cache/extract/v6/`: `29` objects (`737,296 B`); `cache/translations/v2/`: `118` objects + `v1/`: `717` objects (read-only fallback preserved, zero re-translation); `cache/summaries/v2/`: `1` + `v1/`: `44`; `cache/tts/v1/`: `453` (`119.67 MiB`). `public-translations/`: `0`; `private/`: `0`.
+- **Explicit Production Exception Register (Accounted — Zero Silent Skips)**:
+  - `translation_article_cache` row `f2224081-32c0-4820-802d-804097dcf139` (`article_id = 7ff1243b-2f84-41ca-a066-bfbe0dbf9d08`, `zh-Hans`, `prompt_version = v1`, created `2026-12-07T13:07:07Z` prior to PR #63 wiring real production R2 S3 credentials on Dec 9): its `r2_translation_key` (`public-translations/7ff1243b-2f84-41ca-a066-bfbe0dbf9d08/v1/zh-Hans/v1.json`) returns HTTP 404 in R2 and `translation_segment` has `0` rows (body was written to ephemeral container `/tmp/readerpod-r2` before R2 was active). Per `#34`'s strict **zero-forced-retranslation** rule, it is NOT auto-retranslated and NOT silently flipped to `markdown_v1`. `migrate_content_markdown` (`--inventory-only`/`--dry-run`/`--apply`) now explicitly surfaces missing-source translations in `exceptions[]` and writes an audited `ContentMigrationLedger` (`SKIPPED_METADATA_ONLY`, `error_code="missing_v1_translation_source"`) row. Owner: Backend/Content Ops; remediation: on-demand user re-translation or operator-approved cleanup under an explicit PlanetScale Change Gate ID.
 
 ## 6. Storage Layout, Compatibility, Historical Migration & Rollback
 
@@ -134,7 +144,9 @@ Enumerated read-only via Cloudflare API on `2026-12-09T16:39:37Z` (complete 2-pa
 3. **Historical Conversion (`manage.py migrate_content_markdown`)**: Supports `--inventory-only`, `--dry-run`, `--apply`, `--verify`, `--rollback --run-id`, `--article-id` (canary), `--resume-after-id`, `--batch-size`, `--rate-limit-rps`. Enforces `OutboundNetworkGuard` (zero network/AI calls), per-item `markdown-it-py` round-trip locator parity + SHA-256 read-back verification, and fail-closed `ContentMigrationLedger` recording.
 4. **Instant Rollback**: Setting `CONTENT_READ_PREFER_MARKDOWN=false` (Django) and/or disabling PostHog `reader_markdown_first_enabled` (iOS) immediately reverts all reads to untouched `json_v1` without re-scraping, re-translating, or reinstalling apps; `--rollback --run-id <id>` atomically resets PG pointers without deleting rollback assets. Legacy `json_v1` retirement happens only in a bounded follow-up after rollout telemetry confirms zero read errors and zero locator parity regressions.
 
-## 7. Explicitly Unverified Items (Require macOS CI / Physical Device / Production Container)
-- **iOS Compilation, `swift test --sanitize=thread`, `SwiftLint`, `xcodebuild` & `ReaderPodUITests`**: Executed by GitHub Actions `macos-26` CI runner (not available locally on Linux devbox).
-- **Physical Device Instruments / MetricKit Cold-Warm Parse & Scroll Budgets (`#30`)**: Must be verified on physical iPhone/iPad hardware before retiring legacy `json_v1` rollback assets.
-- **Production PlanetScale PostgreSQL Row Count & Canary Apply (`#34`)**: Must be executed via CI-deployed container (`manage.py migrate_content_markdown --inventory-only` → `--dry-run` → `--article-id <canary>` → `--apply` → `--verify`) after PR merge and `.github/workflows/deploy-cloudflare.yml` + L3 synthetic canary pass.
+## 7. Verification Scope & Explicit Post-Rollout Boundaries
+- **Verified (`2026-12-10`)**:
+  - Cross-stack 6-case `evals/markdown-v1-conformance.json` byte-for-byte parity across Cloudflare Workers (`markdown-it`), Django (`markdown-it-py`), and Swift (`ReaderPodCore` / `swift-markdown`, Swift 6 strict concurrency + `--sanitize=thread` on `arm64e-apple-macos14.0`).
+  - Edge Worker bundle (`wrangler deploy --dry-run --containers-rollout=none`), `433/433` Worker unit/integration tests, L1 Golden HTML + `#38` RSS/Atom/JSON Feed + `#38` Gmail/Email Routing Newsletter benchmarks, Django migration/rollback/exception-audit tests (`38/38`), and live production PlanetScale Postgres (`71/71` body articles `markdown_v1`, `0` unmigrated body articles) + Cloudflare R2 (`60/60` `public-catalog/` `.md`+`.sidecar.json` pairs, `70/70` ledger parity, live highlight `blk_v1_0000_58942969` intact) + L3 live synthetic canary (`5/5 PASS`).
+- **Explicitly Deferred Post-Rollout Boundary (NOT marked PASS — prerequisite ONLY for retiring legacy `json_v1` rollback assets)**:
+  - Physical iPhone & iPad hardware Instruments/MetricKit end-to-end 120Hz scroll-hitch, memory, and energy soak (tracked under Gate B `#30`; no physical iPad hardware was attached during this acceptance run). Until `#30` completes, all legacy `v1.json` rollback assets in R2 and `CONTENT_READ_PREFER_MARKDOWN` / `reader_markdown_first_enabled` instant rollback switches remain preserved untouched.
