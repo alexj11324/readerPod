@@ -12,6 +12,7 @@ struct SpotlightPrivacySettingsSection: View {
             get: { store.isSpotlightIndexingEnabled },
             set: { newValue in
                 let includePrivate = newValue ? store.includePrivateSpotlightContent : false
+                store.spotlightPreferenceMutationVersion &+= 1
                 store.isSpotlightIndexingEnabled = newValue
                 if !newValue {
                     store.includePrivateSpotlightContent = false
@@ -30,6 +31,7 @@ struct SpotlightPrivacySettingsSection: View {
         Binding(
             get: { store.includePrivateSpotlightContent },
             set: { newValue in
+                store.spotlightPreferenceMutationVersion &+= 1
                 store.includePrivateSpotlightContent = newValue
                 let enabled = store.isSpotlightIndexingEnabled
                 Task { @MainActor in
