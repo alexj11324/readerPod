@@ -1306,12 +1306,42 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       }
     );
 
+    await bucket.put(
+      "discover/catalog_v1.json",
+      JSON.stringify({
+        items: [
+          {
+            canonical_url: "https://aeon.example/essays/the-whole-of-capitalism",
+            title: "The whole of capitalism",
+            author_name: "Sparse Essayist",
+            source_domain: "aeon.example",
+          },
+          {
+            canonical_url: "https://aeon.example/essays/another-writer-piece",
+            title: "Another writer piece",
+            author_name: "Other Writer",
+            source_domain: "aeon.example",
+          },
+        ],
+      })
+    );
+
     const originalFetch = globalThis.fetch;
     let upstreamFetchCount = 0;
     let acked = 0;
     try {
-      globalThis.fetch = async () => {
+      globalThis.fetch = async (input) => {
         upstreamFetchCount += 1;
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://aeon.example/users/sparse-essayist") {
+          return new Response(
+            `<!doctype html><html><body>
+              <a href="/essays/the-whole-of-capitalism"><h2>The whole of capitalism</h2></a>
+              <a href="/essays/the-capitalist-transformations-of-the-countryside"><h2>Ever more land and labour</h2></a>
+            </body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
         return new Response("Not Found", { status: 404 });
       };
       const result = await handleAuthorEnrichQueue(
@@ -1350,6 +1380,14 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       assert.equal(persisted.record?.profile_url, "https://aeon.example/users/sparse-essayist");
       assert.equal(persisted.record?.avatar_source_url, "https://cdn.aeon.example/portrait.jpg");
       assert.ok(persisted.record?.same_as.includes("https://x.com/sparseessayist"));
+      assert.ok(
+        persisted.record?.articles.some(
+          (article) =>
+            article.title === "Ever more land and labour" &&
+            article.url === "https://aeon.example/essays/the-capitalist-transformations-of-the-countryside"
+        ),
+        "seeded registry profile_url must drive incomplete bibliography backfill"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -4297,6 +4297,8 @@ async function enrichMultiAuthorWriter(
     rawArticleUrl: string | null;
     preFetchedArticlePage?: { html: string; finalUrl: string } | null;
     existingAuthorId?: string | null;
+    existingProfileUrl?: string | null;
+    existingSameAs?: ReadonlyArray<string> | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -4388,6 +4390,19 @@ async function enrichMultiAuthorWriter(
   let publisherAuthorProfileUrl: string | null = null;
   const knownPublisherLogos = new Set<string>();
   const sameAs = new Set<string>();
+  for (const existingSameAsUrl of params.existingSameAs || []) {
+    if (typeof existingSameAsUrl === "string" && existingSameAsUrl.trim()) {
+      sameAs.add(existingSameAsUrl.trim());
+    }
+  }
+  if (
+    params.existingProfileUrl &&
+    normalizeRegistryDomain(params.existingProfileUrl) === domain &&
+    isAuthorScopedFeedUrl(params.existingProfileUrl, rawAuthor)
+  ) {
+    publisherAuthorProfileUrl = params.existingProfileUrl;
+    sameAs.add(params.existingProfileUrl);
+  }
   const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
     authorName: rawAuthor,
     isPersonalSite: false,
@@ -4501,6 +4516,21 @@ async function enrichMultiAuthorWriter(
 
   if (preProbedLayer1) {
     layer1 = preProbedLayer1;
+    if (publisherAuthorProfileUrl) {
+      profilePage =
+        earlyProfilePagePromise &&
+        normalizeComparableUrl(earlyProfileTargetUrl) === normalizeComparableUrl(publisherAuthorProfileUrl)
+          ? await earlyProfilePagePromise
+          : await fetchHtmlWithTimeout(publisherAuthorProfileUrl, 3_000);
+      fetchedProfileUrl = profilePage?.finalUrl || publisherAuthorProfileUrl;
+      if (profilePage) {
+        fetchedPageUrls.push(publisherAuthorProfileUrl, profilePage.finalUrl);
+        nextArchiveUrls.push(
+          ...extractPaginationLinksFromHtml(profilePage.html, profilePage.finalUrl, domain)
+        );
+        applyProfilePageSignals(profilePage);
+      }
+    }
   } else if (publisherAuthorProfileUrl) {
     const [fetchedPage, initialLayer1] = await Promise.all([
       fetchHtmlWithTimeout(publisherAuthorProfileUrl, 3_000),
@@ -5324,6 +5354,27 @@ export async function enrichAuthorAndPersist(
     );
   }
 
+  const existingRegistryRecord = env?.CONTENT_BUCKET
+    ? (
+        await lookupAuthorRegistry(env, {
+          authorId: params.existingAuthorId,
+          domain,
+          authorName: rawAuthor || null,
+          handle: rawHandle,
+        })
+      ).record
+    : null;
+  const existingSameAs = Array.isArray(existingRegistryRecord?.same_as)
+    ? existingRegistryRecord.same_as
+    : [];
+  const existingProfileUrl =
+    existingRegistryRecord?.profile_url ??
+    existingSameAs.find(
+      (url) =>
+        normalizeRegistryDomain(url) === domain && isAuthorScopedFeedUrl(url, rawAuthor)
+    ) ??
+    null;
+
   const catalogStats = await countDistinctCatalogAuthorsForDomain(env, domain);
   if (catalogStats.distinctCount >= 2) {
     return enrichMultiAuthorWriter(
@@ -5332,6 +5383,8 @@ export async function enrichAuthorAndPersist(
         rawAuthor,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
+        existingProfileUrl,
+        existingSameAs,
       },
       env,
       ctx,
@@ -5403,6 +5456,8 @@ export async function enrichAuthorAndPersist(
         rawArticleUrl,
         preFetchedArticlePage: articlePage,
         existingAuthorId: params.existingAuthorId,
+        existingProfileUrl,
+        existingSameAs,
       },
       env,
       ctx,
