@@ -375,6 +375,41 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
+
+  it("fails the daily refresh before publication when the PostgreSQL outbox cannot be written", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const originalPut = bucket.put;
+    bucket.put = async (key, value) => {
+      if (key.startsWith("discover/pg_sync_outbox/")) throw new Error("temporary R2 write failure");
+      return originalPut(key, value);
+    };
+    const queue = { messages: [], async send(body) { this.messages.push({ body }); } };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml" } });
+    try {
+      const source = CURATED_DISCOVER_SOURCES.find((entry) => entry.slug === "quanta-magazine");
+      await assert.rejects(
+        refreshDiscoverCatalog(
+          { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+          undefined,
+          [source],
+          { dailyRunDate: "2026-12-10", enrichCovers: false }
+        ),
+        /discover_catalog_pg_sync_outbox_write_failed/
+      );
+      assert.equal(bucket.store.has("discover/catalog_v1.json"), false, "failed durable replication setup must not publish a rotatable snapshot");
+      assert.equal(bucket.store.has("discover/daily-run/v1/2026-12-10.json"), false, "failed durable replication setup must not mark the daily run complete");
+      assert.equal(
+        queue.messages.filter((message) => message.body?.kind === "discover_catalog_pg_sync").length,
+        0,
+        "failed durable replication setup must not enqueue PostgreSQL catalog sync"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
+
   it("daily refresh carries forward recovered origin metadata for recurring sparse feed entries", async () => {
     resetDiscoverCacheForTests();
     const bucket = makeMemoryR2Bucket();

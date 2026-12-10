@@ -38,7 +38,12 @@ import {
   prepareDiscoverMetadataTasks,
   type DiscoverMetadataEnrichmentState,
 } from "./discover-metadata";
-import { drainDiscoverCatalogPgSyncOutbox, enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
+import {
+  drainDiscoverCatalogPgSyncOutbox,
+  enqueueDiscoverCatalogPgSync,
+  isDiscoverCatalogPgSyncConfigured,
+  prepareDiscoverCatalogPgSyncOutbox,
+} from "./discover-catalog-sync";
 import {
   DISCOVER_CONTRACT,
   assertDiscoverCandidateBudget,
@@ -4262,8 +4267,21 @@ export async function refreshDiscoverCatalog(
     };
 
     if (items.length > 0) {
-      inMemoryCatalog = { snapshot, loadedAt: Date.now() };
       if (env.CONTENT_BUCKET) {
+        const pgSyncMessage = {
+          sync_key: `full:${runDateUtc}`,
+          run_date: runDateUtc,
+        };
+        // Prepare the durable PostgreSQL outbox before publishing the serving snapshot or daily-run
+        // marker. If this write fails, the run must fail visibly instead of silently losing articles
+        // that may rotate out before the next daily crawl.
+        const preparedPgSyncPayload = isDiscoverCatalogPgSyncConfigured(env)
+          ? await prepareDiscoverCatalogPgSyncOutbox(env, pgSyncMessage, items)
+          : null;
+        if (isDiscoverCatalogPgSyncConfigured(env) && !preparedPgSyncPayload) {
+          throw new Error("discover_catalog_pg_sync_outbox_write_failed");
+        }
+
         await Promise.all([
           env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), {
             httpMetadata: { contentType: "application/json; charset=utf-8" },
@@ -4314,11 +4332,11 @@ export async function refreshDiscoverCatalog(
         // at-least-once queue retries can recover transient Django/container failures. Upserts are
         // idempotently keyed by canonical URL hash, making duplicate delivery safe.
         await drainDiscoverCatalogPgSyncOutbox(env).catch(() => 0);
-        await enqueueDiscoverCatalogPgSync(env, {
-          sync_key: `full:${runDateUtc}`,
-          run_date: runDateUtc,
-        });
+        if (preparedPgSyncPayload) {
+          await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
+        }
       }
+      inMemoryCatalog = { snapshot, loadedAt: Date.now() };
     }
 
     capturePostHogEvent(

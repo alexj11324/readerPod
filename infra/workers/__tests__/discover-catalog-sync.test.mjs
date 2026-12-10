@@ -4,6 +4,7 @@ import {
   drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
   handleDiscoverCatalogPgSyncQueue,
+  prepareDiscoverCatalogPgSyncOutbox,
 } from "../discover-catalog-sync.ts";
 
 function makeMemoryR2Bucket() {
@@ -117,6 +118,50 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(outbox.captured_items.length, 1);
   });
 
+
+
+  it("prepares a point-in-time outbox from memory before catalog publication", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    const prepared = await prepareDiscoverCatalogPgSyncOutbox(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      [catalogItem]
+    );
+    assert.ok(prepared);
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
+    const outbox = JSON.parse(bucket.store.get(outboxKey));
+    assert.equal(outbox.captured_items.length, 1);
+    assert.equal(outbox.captured_items[0].canonical_url, catalogItem.canonical_url);
+    assert.equal(queue.messages.length, 0, "preparation must not send the queue message before the serving snapshot is published");
+
+    const sent = await enqueueDiscoverCatalogPgSync(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      { sync_key: "full:2026-12-10", run_date: "2026-12-10" },
+      { preparedPayload: prepared }
+    );
+    assert.equal(sent, true);
+    assert.equal(queue.messages.length, 1);
+    assert.equal(queue.messages[0].body.queued_at, prepared.queued_at);
+  });
+
+  it("does not send a replication message when the durable outbox write fails", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const originalPut = bucket.put;
+    bucket.put = async (key, value) => {
+      if (key.startsWith("discover/pg_sync_outbox/")) throw new Error("temporary R2 write failure");
+      return originalPut(key, value);
+    };
+    const queue = makeQueue();
+    const sent = await enqueueDiscoverCatalogPgSync(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+      { sync_key: "full:write-failure", run_date: "2026-12-10" },
+      [catalogItem]
+    );
+    assert.equal(sent, false);
+    assert.equal(queue.messages.length, 0);
+    assert.equal(bucket.store.has("discover/pg_sync_outbox/full%3Awrite-failure.json"), false);
+  });
 
   it("durably outboxes failed queue sends and drains them idempotently after transport recovery", async () => {
     const bucket = makeMemoryR2Bucket();

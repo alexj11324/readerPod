@@ -73,16 +73,26 @@ function backendConfigured(env: DiscoverCatalogPgSyncEnv): boolean {
   return Boolean(env.DJANGO_BACKEND || (env.BACKEND_ORIGIN || "").trim());
 }
 
-export async function enqueueDiscoverCatalogPgSync(
-  env: DiscoverCatalogPgSyncEnv,
-  message: Omit<DiscoverCatalogPgSyncQueueMessage, "kind" | "queued_at">
-): Promise<boolean> {
-  if (!env.IMPORT_QUEUE || !env.CONTENT_BUCKET || !backendConfigured(env)) return false;
-  const payload = {
+type DiscoverCatalogPgSyncInput = Omit<DiscoverCatalogPgSyncQueueMessage, "kind" | "queued_at">;
+
+function buildCatalogSyncPayload(message: DiscoverCatalogPgSyncInput): DiscoverCatalogPgSyncQueueMessage {
+  return {
     kind: "discover_catalog_pg_sync",
     queued_at: new Date().toISOString(),
     ...message,
-  } satisfies DiscoverCatalogPgSyncQueueMessage;
+  };
+}
+
+export function isDiscoverCatalogPgSyncConfigured(env: DiscoverCatalogPgSyncEnv): boolean {
+  return Boolean(env.IMPORT_QUEUE && env.CONTENT_BUCKET && backendConfigured(env));
+}
+
+async function writeCatalogSyncOutbox(
+  env: DiscoverCatalogPgSyncEnv,
+  payload: DiscoverCatalogPgSyncQueueMessage,
+  capturedItems?: DiscoverCatalogArticle[]
+): Promise<boolean> {
+  if (!env.CONTENT_BUCKET) return false;
   const outboxKey = catalogSyncOutboxKey(payload.sync_key);
   // R2 is the durable outbox for the authoritative PostgreSQL projection. Never send the queue
   // message unless the point-in-time item projection is durably written first: a worker crash or a
@@ -90,14 +100,38 @@ export async function enqueueDiscoverCatalogPgSync(
   try {
     const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
       ...payload,
-      captured_items: await captureCatalogItemsForOutbox(env, payload.canonical_urls),
+      captured_items: capturedItems ?? (await captureCatalogItemsForOutbox(env, payload.canonical_urls)),
     };
     await env.CONTENT_BUCKET.put(outboxKey, JSON.stringify(outboxRecord));
+    return true;
   } catch {
     return false;
   }
+}
+
+export async function prepareDiscoverCatalogPgSyncOutbox(
+  env: DiscoverCatalogPgSyncEnv,
+  message: DiscoverCatalogPgSyncInput,
+  capturedItems?: DiscoverCatalogArticle[]
+): Promise<DiscoverCatalogPgSyncQueueMessage | null> {
+  if (!isDiscoverCatalogPgSyncConfigured(env)) return null;
+  const payload = buildCatalogSyncPayload(message);
+  return (await writeCatalogSyncOutbox(env, payload, capturedItems)) ? payload : null;
+}
+
+export async function enqueueDiscoverCatalogPgSync(
+  env: DiscoverCatalogPgSyncEnv,
+  message: DiscoverCatalogPgSyncInput,
+  options: { capturedItems?: DiscoverCatalogArticle[]; preparedPayload?: DiscoverCatalogPgSyncQueueMessage } = {}
+): Promise<boolean> {
+  const queue = env.IMPORT_QUEUE;
+  if (!queue || !isDiscoverCatalogPgSyncConfigured(env)) return false;
+  const payload = options.preparedPayload ?? buildCatalogSyncPayload(message);
+  if (!options.preparedPayload && !(await writeCatalogSyncOutbox(env, payload, options.capturedItems))) {
+    return false;
+  }
   try {
-    await env.IMPORT_QUEUE.send(payload);
+    await queue.send(payload);
     return true;
   } catch {
     return false;
