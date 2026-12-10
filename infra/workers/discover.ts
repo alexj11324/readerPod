@@ -199,6 +199,7 @@ export interface DiscoverCatalogArticle {
   jev_composite_score?: number | null;
   jev_triage_action?: JevTriageAction;
   jev_evidence_level?: "metadata_only" | "excerpt" | null;
+  jev_evidence_hash?: string | null;
   jev_answers?: Record<string, JevAnswer> | null;
   jev_primary_topic?: string | null;
   jev_secondary_topics?: string[] | null;
@@ -4104,6 +4105,7 @@ export async function refreshDiscoverCatalog(
           item.jev_composite_score = decision.compositeScore ?? null;
           item.jev_triage_action = decision.triageAction;
           item.jev_evidence_level = decision.evidenceLevel ?? null;
+          item.jev_evidence_hash = decision.evidenceHash ?? null;
           item.jev_answers = decision.answers ?? null;
           item.jev_primary_topic = decision.primaryTopic ?? null;
           item.jev_secondary_topics = decision.secondaryTopics;

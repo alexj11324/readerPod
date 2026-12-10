@@ -278,6 +278,7 @@ def test_catalog_sync_persists_complete_edge_jev_article_decision_idempotently(c
     item.update(
         {
             "jev_evidence_level": "excerpt",
+            "jev_evidence_hash": "b" * 64,
             "jev_answers": answers,
             "jev_primary_topic": "science",
             "jev_secondary_topics": ["technology"],
@@ -302,7 +303,7 @@ def test_catalog_sync_persists_complete_edge_jev_article_decision_idempotently(c
     assert decision.evidence_level == ArticleDecision.EvidenceLevel.EXCERPT
     assert decision.answers_json == answers
     assert decision.content_hash == catalog_item.content_hash
-    assert decision.evidence_hash
+    assert decision.evidence_hash == "b" * 64
     assert decision.composite_score == pytest.approx(0.86)
     assert decision.triage_action == CatalogItem.TriageAction.PASS
     assert decision.primary_topic == "science"

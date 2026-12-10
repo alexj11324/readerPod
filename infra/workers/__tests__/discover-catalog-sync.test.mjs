@@ -95,6 +95,7 @@ const catalogItem = {
   jev_composite_score: 0.86,
   jev_triage_action: "pass",
   jev_evidence_level: "metadata_only",
+  jev_evidence_hash: "a".repeat(64),
   jev_answers: {
     is_standalone_reading: { type: "noul", noul: 0.94 },
     content_format: {
@@ -1127,6 +1128,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(calls[0].body.items[0].jev_assessed_at, "2026-12-10T01:06:00.000Z");
     assert.equal(calls[0].body.items[0].jev_composite_score, 0.86);
     assert.equal(calls[0].body.items[0].jev_triage_action, "pass");
+    assert.equal(calls[0].body.items[0].jev_evidence_hash, "a".repeat(64));
     assert.equal(calls[0].body.items[0].jev_answers.is_standalone_reading.noul, 0.94);
     assert.equal(calls[0].body.items[0].jev_primary_topic, "science");
     assert.deepEqual(calls[0].body.items[0].jev_secondary_topics, ["technology"]);

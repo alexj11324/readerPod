@@ -76,6 +76,7 @@ class DiscoverCatalogSyncItemSchema(Schema):
     jev_composite_score: float | None = None
     jev_triage_action: str | None = None
     jev_evidence_level: str | None = None
+    jev_evidence_hash: str | None = None
     jev_answers: dict[str, Any] | None = None
     jev_primary_topic: str | None = None
     jev_secondary_topics: list[str] = Field(default_factory=list)
@@ -242,7 +243,7 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
 
 
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _edge_decision_evidence_hash(item_payload: DiscoverCatalogSyncItemSchema, evidence_level: str) -> str:
@@ -282,7 +283,12 @@ def _build_edge_article_decision(
             else ArticleDecision.EvidenceLevel.METADATA_ONLY
         )
     )
-    evidence_hash = _edge_decision_evidence_hash(item_payload, evidence_level)
+    replicated_evidence_hash = (item_payload.jev_evidence_hash or "").strip().lower()
+    evidence_hash = (
+        replicated_evidence_hash
+        if len(replicated_evidence_hash) == 64 and all(c in "0123456789abcdef" for c in replicated_evidence_hash)
+        else _edge_decision_evidence_hash(item_payload, evidence_level)
+    )
     content_hash = catalog_item.content_hash or catalog_item.url_hash
     idempotency_key = hashlib.sha256(
         f"{catalog_item.id}|v{catalog_item.content_version}|{evidence_level}|{evidence_hash[:16]}|{question_set_version}".encode()

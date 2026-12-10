@@ -552,6 +552,7 @@ function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
     jev_composite_score: item.jev_composite_score ?? null,
     jev_triage_action: item.jev_triage_action || null,
     jev_evidence_level: item.jev_evidence_level || null,
+    jev_evidence_hash: item.jev_evidence_hash || null,
     jev_answers: item.jev_answers || null,
     jev_primary_topic: item.jev_primary_topic || null,
     jev_secondary_topics: item.jev_secondary_topics || [],

@@ -24,6 +24,7 @@ import {
   type CostGuardEnv,
 } from "./cost-budget-guard";
 import { edgeAIGatewayMetadataFields, type EdgeAIGatewayTrigger } from "./ai/gateway-metadata";
+import { sha256Hex } from "./r2-cache";
 
 export const DEFAULT_JEV_BASE_URL = "https://api.typesafe.ai";
 export const DEFAULT_CF_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace";
@@ -741,9 +742,23 @@ export interface JevArticleIntelDecision {
   httpStatus?: number;
   errorDetail?: string;
   evidenceLevel?: "metadata_only" | "excerpt";
+  evidenceHash?: string;
   answers?: Record<string, JevAnswer>;
   requestCorrelationId?: string;
   modelId?: string;
+}
+
+
+function canonicalEvidenceStateJson(state: Record<string, unknown>): string {
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(state).sort(([left], [right]) => left.localeCompare(right))
+    )
+  );
+}
+
+async function evidenceStateHash(state: Record<string, unknown>): Promise<string> {
+  return sha256Hex(canonicalEvidenceStateJson(state));
 }
 
 export const JEV_CONTENT_FORMAT_CRITERIA: Record<JevContentFormat, string> = {
@@ -1013,16 +1028,17 @@ export async function classifyDiscoverArticleWithJev(
   const hasSummary = cleanSummary.length >= 40;
   const evidenceLevel = hasSummary ? "excerpt" : "metadata_only";
   const requestCorrelationId = crypto.randomUUID();
+  const evidenceState = {
+    title: item.title.slice(0, 280),
+    source: item.source_name.slice(0, 120),
+    domain: item.source_domain.slice(0, 120),
+    content_kind: item.content_kind || "article",
+    evidence_level: evidenceLevel,
+    ...(hasSummary ? { excerpt: cleanSummary.slice(0, 650) } : {}),
+  };
   const outcome = await callJevSystemOne(
     env,
-    {
-      title: item.title.slice(0, 280),
-      source: item.source_name.slice(0, 120),
-      domain: item.source_domain.slice(0, 120),
-      content_kind: item.content_kind || "article",
-      evidence_level: evidenceLevel,
-      ...(hasSummary ? { excerpt: cleanSummary.slice(0, 650) } : {}),
-    },
+    evidenceState,
     buildDiscoverArticleIntelQuestions(),
     {
       timeoutMs: 8_000,
@@ -1067,6 +1083,7 @@ export async function classifyDiscoverArticleWithJev(
     estimatedCostUsd: outcome.estimatedCostUsd,
     httpStatus: outcome.httpStatus,
     evidenceLevel,
+    evidenceHash: await evidenceStateHash(evidenceState),
     answers: outcome.response.answers,
     requestCorrelationId,
     modelId: outcome.response.model,
@@ -1223,12 +1240,12 @@ export async function classifyDiscoverArticleBatchWithJev(
             action: "discover:jev_article_intel_batch",
           }
         );
-        return { chunk, hasSummaryFlags, outcome, requestCorrelationId };
+        return { chunk, hasSummaryFlags, outcome, requestCorrelationId, articlesState };
       })
     );
 
     let waveAllHardFailed = true;
-    for (const { chunk, hasSummaryFlags, outcome, requestCorrelationId } of waveOutcomes) {
+    for (const { chunk, hasSummaryFlags, outcome, requestCorrelationId, articlesState } of waveOutcomes) {
       requestCount += 1;
       if (!outcome.ok || !outcome.response) {
         const errCode = `http_${outcome.httpStatus ?? 0}:${outcome.errorDetail || outcome.unavailableReason || "unavailable"}`;
@@ -1298,6 +1315,7 @@ export async function classifyDiscoverArticleBatchWithJev(
           estimatedCostUsd: perItemCost,
           httpStatus: outcome.httpStatus,
           evidenceLevel: hasSummaryFlags[i] ? "excerpt" : "metadata_only",
+          evidenceHash: await evidenceStateHash(articlesState[key]),
           answers: itemAnswers,
           requestCorrelationId,
           modelId: outcome.response.model,
