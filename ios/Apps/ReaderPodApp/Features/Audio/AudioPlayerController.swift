@@ -621,7 +621,7 @@ public final class AudioPlayerController: NSObject {
         // so both immediate switch and subsequent Resume use the newly selected voice.
         cancelAllPrefetches()
         if !isPlayingRemoteStream {
-            stopLocalAndCloudTTS()
+            stopLocalAndCloudTTS(shuttingDownEngine: !shouldResume)
             if shouldResume {
                 speakCurrentBlock()
             }
@@ -744,7 +744,7 @@ public final class AudioPlayerController: NSObject {
         }
         let preservedLocator = activeLocatorID
         let wasPlaying = isPlaying
-        stopLocalAndCloudTTS()
+        stopLocalAndCloudTTS(shuttingDownEngine: !wasPlaying)
         audioMode = newMode
         // Automatically switch to the user's saved default voice for the active language (Issue #6)
         let targetLangCode = activeSpokenLanguageCode
@@ -793,7 +793,7 @@ public final class AudioPlayerController: NSObject {
         }
         guard let idx = spokenBlocks.firstIndex(where: { $0.locatorID == locatorID }) else { return }
         let wasPlaying = isPlaying
-        stopLocalAndCloudTTS()
+        stopLocalAndCloudTTS(shuttingDownEngine: !wasPlaying)
         currentBlockIndex = idx
         activeLocatorID = locatorID
         elapsedSeconds = cumulativeDuration(before: idx)
@@ -901,7 +901,7 @@ public final class AudioPlayerController: NSObject {
             return
         }
         let wasPlaying = isPlaying
-        stopLocalAndCloudTTS()
+        stopLocalAndCloudTTS(shuttingDownEngine: !wasPlaying)
         currentBlockIndex = targetIndex
         activeLocatorID = spokenBlocks[targetIndex].locatorID
         elapsedSeconds = targetTime
@@ -927,11 +927,15 @@ public final class AudioPlayerController: NSObject {
 
     // MARK: - Private Speech & Media Session
 
-    private func stopLocalAndCloudTTS() {
+    private func stopLocalAndCloudTTS(shuttingDownEngine: Bool = true) {
         activeSynthTask?.cancel()
         activeSynthTask = nil
         isBuffering = false
-        streamingPlayer.stop()
+        if shuttingDownEngine {
+            streamingPlayer.stop()
+        } else {
+            streamingPlayer.stopForNewPlayback()
+        }
         streamingBlockHasStarted = false
         streamingBlockAudioData = nil
         stopCloudWordTimer()
@@ -1443,7 +1447,7 @@ public final class AudioPlayerController: NSObject {
             stopCloudWordTimer()
             return
         }
-        stopLocalAndCloudTTS()
+        stopLocalAndCloudTTS(shuttingDownEngine: false)
 
         let block = spokenBlocks[currentBlockIndex]
         let blockIdx = currentBlockIndex

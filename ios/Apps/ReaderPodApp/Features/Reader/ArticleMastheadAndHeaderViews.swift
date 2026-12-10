@@ -1,3 +1,4 @@
+import os
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -6,27 +7,39 @@ import UIKit
 
 /// RAII lease tracking `ReaderPodAppStore.activeReaderDepth` cleanly across interactive push/pop transitions.
 final class ReaderDepthLease: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var store: ReaderPodAppStore?
 
     @MainActor func acquire(store: ReaderPodAppStore) {
-        let acquired = lock.withLock { () -> Bool in
-            guard self.store == nil else { return false }
+        lock.lock()
+        let acquired: Bool
+        if self.store == nil {
             self.store = store
-            return true
+            acquired = true
+        } else {
+            acquired = false
         }
+        lock.unlock()
         if acquired { store.activeReaderDepth += 1 }
     }
 
     @MainActor func release(isShowingAuthorDetail: Bool, hasPushedSimilar: Bool) {
         guard !isShowingAuthorDetail && !hasPushedSimilar else { return }
-        if let target = lock.withLock({ let cur = self.store; self.store = nil; return cur }) {
+        lock.lock()
+        let target = self.store
+        self.store = nil
+        lock.unlock()
+        if let target {
             target.activeReaderDepth = max(0, target.activeReaderDepth - 1)
         }
     }
 
     deinit {
-        if let target = lock.withLock({ let cur = self.store; self.store = nil; return cur }) {
+        lock.lock()
+        let target = self.store
+        self.store = nil
+        lock.unlock()
+        if let target {
             Task { @MainActor in target.activeReaderDepth = max(0, target.activeReaderDepth - 1) }
         }
     }
@@ -374,6 +387,7 @@ struct ArticlePublicationMastheadView: View {
 struct ArticleReaderHeroMediaSection: View {
     let heroVideo: ArticleHeroVideoDescriptor?
     let heroBannerURL: URL?
+    var articleRefererURL: URL? = nil
     let heroLoadFailed: Bool
     let caption: String?
     let theme: ReaderTheme
@@ -402,6 +416,7 @@ struct ArticleReaderHeroMediaSection: View {
         } else if let heroBannerURL, !heroLoadFailed {
             ArticleHeroBannerView(
                 url: heroBannerURL,
+                refererURL: articleRefererURL,
                 caption: caption,
                 theme: theme,
                 horizontalPadding: 0,
@@ -414,6 +429,7 @@ struct ArticleReaderHeroMediaSection: View {
 
 struct ArticleHeroBannerView: View {
     let url: URL
+    var refererURL: URL? = nil
     let caption: String?
     let theme: ReaderTheme
     let horizontalPadding: CGFloat
@@ -427,6 +443,7 @@ struct ArticleHeroBannerView: View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             FixedAspectImage(
                 url: url,
+                refererURL: refererURL,
                 aspectRatio: 1.5,
                 cornerRadius: DesignTokens.Radius.md,
                 contentMode: .fill,
