@@ -865,3 +865,74 @@ def test_default_feed_fetcher_preserves_redirect_trailing_slash(monkeypatch):
     response = ingestion_service.default_feed_fetcher("https://feed.example/feed")
     assert response.status_code == 200
     assert requested_paths == ["/feed", "/feed/"]
+
+
+@pytest.mark.django_db
+def test_internal_import_processing_selects_public_rss_item_not_private_capture(monkeypatch, users, auth_client):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.ingestion import internal_api
+    from apps.library.models import CanonicalArticle
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-worker-secret")
+    user = users["alice"]
+    canonical_url, url_hash = canonicalize_url("https://example.org/shared-url")
+    private_article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner_user=user,
+        source_domain="example.org",
+        title="Private capture",
+        access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
+        content_json={"schema_version": 1, "blocks": [{"locator_id": "private", "plain_text": "private"}]},
+    )
+    public_article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        owner_user=None,
+        source_domain="example.org",
+        title="Public RSS metadata",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    LibraryItem.objects.create(
+        user=user,
+        article=private_article,
+        import_status=LibraryItem.ImportStatus.READY,
+    )
+    public_item = LibraryItem.objects.create(
+        user=user,
+        article=public_article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-public-private-selection",
+        submitted_url=canonical_url,
+        source_type="web",
+    )
+
+    calls = []
+
+    def fake_mark(*, article, item, job):
+        calls.append((article.id, item.id))
+        job.status = ImportJob.Status.COMPLETED
+        job.completed_at = timezone.now()
+        job.save(update_fields=["status", "completed_at"])
+        return job
+
+    monkeypatch.setattr(internal_api, "mark_import_job_extracted", fake_mark)
+    response = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps({"job_id": str(job.id), "url": canonical_url, "user_id": str(user.id)}),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-rss-worker-secret",
+    )
+
+    assert response.status_code == 200, response.content
+    assert calls == [(public_article.id, public_item.id)]

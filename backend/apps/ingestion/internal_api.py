@@ -19,7 +19,7 @@ from apps.ingestion.models import FeedSource, FeedSubscription
 from apps.ingestion.service import poll_feed_source
 from apps.library.api import ErrorResponseSchema
 from apps.library.import_processing import mark_import_job_extracted
-from apps.library.models import LibraryItem
+from apps.library.models import CanonicalArticle, LibraryItem
 
 router = Router(tags=["internal-ingestion"])
 MAX_DUE_FEEDS_PER_TICK = 100
@@ -173,7 +173,7 @@ def process_internal_import_job(request: Any, payload: InternalImportProcessRequ
 
     item = (
         LibraryItem.objects.select_related("article")
-        .filter(user=job.user, article__url_hash=url_hash)
+        .filter(user=job.user, article__url_hash=url_hash, article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
         .first()
     )
     if item is None:
