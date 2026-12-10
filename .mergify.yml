@@ -8,9 +8,59 @@
 #   scales dynamically up to 8 PRs/batch with clean power-of-2 bisection under burst load.
 # - Single-step CI (omitting separate `merge_conditions`) unlocks Direct Merge when a PR is already
 #   up-to-date with `main` or behind only in disjoint scopes, avoiding redundant queue CI runs.
-# - Apply `ready-to-merge` (default dynamic parallel queue) or `urgent` (high-priority solo lane).
+# - Apply `ready-to-merge` (default dynamic parallel queue) or `urgent` (high-priority solo lane)
+#   to auto-queue, OR comment `@Mergifyio queue` (allowed for maintainers & `devin-ai-integration[bot]`).
 # - Branch cleanup is handled natively by GitHub (`delete_branch_on_merge: true`).
 # - Uses modern `merge_protections_settings.auto_merge_conditions` + `merge_protections` + `queue_rules`.
+
+commands_restrictions:
+  queue:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender = devin-ai-integration[bot]
+  dequeue:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender = devin-ai-integration[bot]
+  requeue:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender = devin-ai-integration[bot]
+  refresh:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender = devin-ai-integration[bot]
+          - and:
+              - sender = {{author}}
+              - from-fork
+  update:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender = devin-ai-integration[bot]
+          - and:
+              - sender = {{author}}
+              - from-fork
+  rebase:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender = devin-ai-integration[bot]
+          - and:
+              - sender = {{author}}
+              - from-fork
+  squash:
+    conditions:
+      - or:
+          - sender-permission >= write
+          - sender = devin-ai-integration[bot]
+          - and:
+              - sender = {{author}}
+              - from-fork
 
 merge_queue:
   mode: parallel
@@ -134,7 +184,6 @@ queue_rules:
       - -conflict
       - -closed
       - -label = do-not-merge
-      - label = ready-to-merge
       - check-success = Verify Spec Kit integrity, hygiene & SDD traceability
       - check-success = SwiftLint Strict Gate (macOS)
       - check-success = Backend CI Gate
