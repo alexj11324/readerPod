@@ -8,6 +8,7 @@ import {
   discoverAuthorViaLayer1,
   extractFeedItemCoverImage,
   fetchAndParseFeedWithPagination,
+  isFeedAuthoredByTarget,
   parseFeedDocument,
 } from "../author-rsshub.ts";
 import {
@@ -34,7 +35,9 @@ function buildRssPageXml({ channelTitle, channelImageUrl, channelImageSize, item
         <title><![CDATA[${item.title}]]></title>
         <link>${item.url}</link>
         <pubDate>${item.pubDate || "Tue, 08 Dec 2026 10:00:00 GMT"}</pubDate>
-        <dc:creator><![CDATA[${item.author || "Erica Klarreich"}]]></dc:creator>
+        ${(Array.isArray(item.author) ? item.author : [item.author || "Erica Klarreich"])
+          .map((author) => `<dc:creator><![CDATA[${author}]]></dc:creator>`)
+          .join("\n        ")}
         <description><![CDATA[<p>${item.summary || "Long-form science reporting."}</p>]]></description>
         ${
           item.coverUrl
@@ -508,6 +511,51 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         ["Alice's Real Essay"],
         "explicit conflicting bylines must not be appended or consume target work slots"
       );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("validates feed ownership by target-bearing entries, not raw collaborator mention counts", async () => {
+    const rss = buildRssPageXml({
+      channelTitle: "Collaborative Essays",
+      items: [1, 2, 3].map((index) => ({
+        title: `Collaborative Essay ${index}`,
+        url: `https://mixed.example/essays/collaborative-${index}`,
+        author: ["Alice Chen", "Bob Smith", "Carol Jones"],
+      })),
+    });
+    const parsed = parseFeedDocument(
+      rss,
+      "https://mixed.example/authors/alice-chen/feed/",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 3);
+    assert.equal(
+      isFeedAuthoredByTarget(parsed, "Alice Chen"),
+      true,
+      "target appearing on every coauthored entry must not lose to collaborator mention count"
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://mixed.example/authors/alice-chen/feed/") {
+          return new Response(rss, { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const discovered = await discoverAuthorViaLayer1({
+        domain: "mixed.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(discovered.layer, "native_rss");
+      assert.equal(discovered.articles.length, 3);
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -78,6 +78,8 @@ export interface ParsedFeedDocument {
   scannedEntryCount?: number;
   /** Explicit entry bylines scanned before editorial-noise filtering; used only for feed ownership validation. */
   authorEvidenceNames?: string[];
+  /** Per-entry explicit byline groups; ownership is measured by entries containing the target, not raw collaborator mentions. */
+  authorEvidenceGroups?: string[][];
 }
 
 export interface Layer1AuthorDiscoveryInput {
@@ -537,6 +539,18 @@ export function isFeedAuthoredByTarget(
   const target = (authorName || "").trim();
   if (!target) return true;
 
+  const evidenceGroups = (parsed.authorEvidenceGroups || [])
+    .map((group) => group.filter((name) => Boolean(name && name.trim())))
+    .filter((group) => group.length > 0);
+  if (evidenceGroups.length > 0) {
+    const targetEntryCount = evidenceGroups.filter((group) =>
+      group.some((name) => authorNamesMatchForFeed(target, name))
+    ).length;
+    if (targetEntryCount === 0) return false;
+    if (parsed.distinctAuthors.length >= 3 && targetEntryCount * 2 < evidenceGroups.length) return false;
+    return true;
+  }
+
   const evidenceNames = (
     parsed.authorEvidenceNames && parsed.authorEvidenceNames.length > 0
       ? parsed.authorEvidenceNames
@@ -596,12 +610,14 @@ export function parseFeedDocument(
 
   const articles: Layer1Article[] = [];
   const authorEvidenceNames: string[] = [];
+  const authorEvidenceGroups: string[][] = [];
   const targetInput = {
     authorName: targetAuthor?.authorName,
     isPersonalSite: targetAuthor?.isPersonalSite === true,
   };
   for (const entry of canonical.entries) {
     authorEvidenceNames.push(...entry.authors);
+    authorEvidenceGroups.push([...entry.authors]);
     if (articles.length >= limit) continue;
     const audioUrl =
       entry.podcast?.audio_url ||
@@ -645,6 +661,7 @@ export function parseFeedDocument(
     nextPageUrl: canonical.next_page_url,
     scannedEntryCount: canonical.entries.length,
     authorEvidenceNames,
+    authorEvidenceGroups,
   };
 }
 
