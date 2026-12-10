@@ -606,6 +606,66 @@ def test_author_catalog_backfill_migration_links_preexisting_rows():
     ).exists()
 
 
+def test_author_catalog_backfill_migration_merges_coauthors_in_batches():
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    from apps.extraction.security import canonicalize_url
+
+    migration = importlib.import_module("apps.discovery.migrations.0013_backfill_author_catalog")
+    assert migration.Migration.atomic is False
+    first = resolve_or_upsert_author(
+        display_name="First Writer",
+        primary_domain="first.example",
+        feed_url="https://first.example/feed.xml",
+    ).author
+    second = resolve_or_upsert_author(
+        display_name="Second Writer",
+        primary_domain="second.example",
+        feed_url="https://second.example/feed.xml",
+    ).author
+    url = "https://shared.example/posts/coauthored"
+    _, url_hash = canonicalize_url(url)
+    first_row = AuthorArticle.objects.create(
+        author=first,
+        canonical_url=url,
+        url_hash=url_hash,
+        title="Coauthored Essay",
+        source_domain="shared.example",
+    )
+    second_row = AuthorArticle.objects.create(
+        author=second,
+        canonical_url=url,
+        url_hash=url_hash,
+        title="Coauthored Essay",
+        source_domain="shared.example",
+    )
+
+    migration.backfill_author_catalog(django_apps, None)
+
+    first_row.refresh_from_db()
+    second_row.refresh_from_db()
+    assert first_row.catalog_item_id == second_row.catalog_item_id
+    assert first_row.canonical_article_id == second_row.canonical_article_id
+    first_row.catalog_item.refresh_from_db()
+    first_row.canonical_article.refresh_from_db()
+    assert sorted(first_row.catalog_item.authors, key=lambda entry: entry["name"]) == [
+        {"name": "First Writer", "slug": "first-writer"},
+        {"name": "Second Writer", "slug": "second-writer"},
+    ]
+    assert sorted(first_row.canonical_article.authors) == ["First Writer", "Second Writer"]
+    evidence_sources = list(
+        ArticleDiscoveryEvidence.objects.filter(catalog_item=first_row.catalog_item).values_list(
+            "evidence_url", flat=True
+        )
+    )
+    assert sorted(evidence_sources) == [
+        "https://first.example/feed.xml",
+        "https://second.example/feed.xml",
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 2. Author Registry SSOT Priority & Strict Cross-Author Isolation
 # ---------------------------------------------------------------------------
