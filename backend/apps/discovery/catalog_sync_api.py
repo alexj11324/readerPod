@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
+from django.db import transaction
 from django.utils import timezone
 from ninja import Router, Schema, Status
 from pydantic import Field
@@ -53,6 +54,7 @@ class DiscoverCatalogSyncItemSchema(Schema):
     audio_enclosure_url: str = ""
     duration_seconds: int | None = None
     metadata_enrichment_state: str | None = None
+    metadata_enriched_at: datetime | None = None
     metadata_failure_reason: str | None = None
 
 
@@ -70,6 +72,20 @@ class DiscoverCatalogSyncResponseSchema(Schema):
     sources_upserted: int
     items_upserted: int
     skipped_items: int
+
+
+def _aware_datetime(value: datetime) -> datetime:
+    return timezone.make_aware(value, UTC) if timezone.is_naive(value) else value
+
+
+def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
+    raw = (catalog_item.ranking_features or {}).get("edge_metadata_enriched_at")
+    if not raw:
+        return None
+    try:
+        return _aware_datetime(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+    except (TypeError, ValueError):
+        return None
 
 
 def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
@@ -157,51 +173,73 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 audio_enclosure_url=item_payload.audio_enclosure_url,
                 article_access_state="metadata_only",
             )
-            preexisting_withdrawn = catalog_item.rights_state == CatalogItem.RightsState.WITHDRAWN
-            preexisting_dead_link = catalog_item.is_dead_link
-
-            # The Edge snapshot is the freshest Zone A metadata projection. Unlike the initial
-            # creation helper, sync may update existing rows so asynchronous metadata completion
-            # does not wait for a destructive catalog rebuild.
-            if item_payload.title.strip():
-                catalog_item.title = item_payload.title.strip()[:500]
-            if item_payload.summary.strip():
-                catalog_item.summary = item_payload.summary[:320]
-            # PostgreSQL is the long-term catalog: never erase an already recovered truthful cover or
-            # metadata field merely because a later Edge serving snapshot has not completed enrichment yet.
-            if item_payload.cover_image_url:
-                catalog_item.cover_image_url = item_payload.cover_image_url
-            if item_payload.author_name:
-                catalog_item.authors = [
-                    {"name": item_payload.author_name, "slug": item_payload.author_name.lower().replace(" ", "-")}
-                ]
-            catalog_item.source = source_by_slug.get(item_payload.source_slug)
-            catalog_item.source_name = item_payload.source_name[:255]
-            catalog_item.source_domain = item_payload.source_domain[:255]
-            catalog_item.detected_language = item_payload.detected_language or "en"
-            catalog_item.topics = item_payload.topics
-            catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
-            if item_payload.published_at is not None:
-                catalog_item.published_at = item_payload.published_at
-            catalog_item.discovered_at = item_payload.discovered_at or now
-            catalog_item.external_guid = item_payload.external_guid or ""
-            catalog_item.duration_seconds = item_payload.duration_seconds
-            catalog_item.audio_enclosure_url = item_payload.audio_enclosure_url or ""
-            if not preexisting_withdrawn:
-                catalog_item.rights_state = CatalogItem.RightsState.METADATA_ONLY
-                catalog_item.rights_basis = "edge_discover_metadata_only"
-            # Catalog replication is not a dead-link probe or editorial reinstatement path. Never clear
-            # withdrawal/dead-link markers merely because a URL still appears in a later Edge snapshot.
-            catalog_item.is_dead_link = preexisting_dead_link
-            catalog_item.ranking_features = {
-                **(catalog_item.ranking_features or {}),
-                "edge_curation_at": item_payload.curation_at.isoformat() if item_payload.curation_at else None,
-                "edge_metadata_enrichment_state": item_payload.metadata_enrichment_state,
-                "edge_metadata_failure_reason": item_payload.metadata_failure_reason,
-                "edge_sync_key": payload.sync_key,
-                "edge_run_date": payload.run_date,
-            }
-            catalog_item.save()
+            with transaction.atomic():
+                catalog_item = CatalogItem.objects.select_for_update().get(pk=catalog_item.pk)
+                preexisting_withdrawn = catalog_item.rights_state == CatalogItem.RightsState.WITHDRAWN
+                preexisting_dead_link = catalog_item.is_dead_link
+                stored_metadata_version = _stored_edge_metadata_version(catalog_item)
+                incoming_metadata_version = (
+                    _aware_datetime(item_payload.metadata_enriched_at)
+                    if item_payload.metadata_enriched_at is not None
+                    else None
+                )
+                stale_metadata_replay = stored_metadata_version is not None and (
+                    incoming_metadata_version is None or incoming_metadata_version < stored_metadata_version
+                )
+                # The Edge snapshot is normally the freshest Zone A metadata projection, but queue/outbox
+                # replay is at-least-once and can arrive after selective metadata enrichment. Compare the
+                # per-item enrichment version before allowing replayed sparse metadata to overwrite it.
+                if not stale_metadata_replay:
+                    if item_payload.title.strip():
+                        catalog_item.title = item_payload.title.strip()[:500]
+                    if item_payload.summary.strip():
+                        catalog_item.summary = item_payload.summary[:320]
+                    # PostgreSQL is the long-term catalog: never erase an already recovered truthful cover or
+                    # metadata field merely because a later Edge serving snapshot has not completed enrichment yet.
+                    if item_payload.cover_image_url:
+                        catalog_item.cover_image_url = item_payload.cover_image_url
+                    if item_payload.author_name:
+                        catalog_item.authors = [
+                            {"name": item_payload.author_name, "slug": item_payload.author_name.lower().replace(" ", "-")}
+                        ]
+                    catalog_item.source = source_by_slug.get(item_payload.source_slug)
+                    catalog_item.source_name = item_payload.source_name[:255]
+                    catalog_item.source_domain = item_payload.source_domain[:255]
+                    catalog_item.detected_language = item_payload.detected_language or "en"
+                    catalog_item.topics = item_payload.topics
+                    catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
+                    if item_payload.published_at is not None:
+                        catalog_item.published_at = item_payload.published_at
+                    catalog_item.discovered_at = item_payload.discovered_at or now
+                    catalog_item.external_guid = item_payload.external_guid or ""
+                    catalog_item.duration_seconds = item_payload.duration_seconds
+                    catalog_item.audio_enclosure_url = item_payload.audio_enclosure_url or ""
+                if not preexisting_withdrawn:
+                    catalog_item.rights_state = CatalogItem.RightsState.METADATA_ONLY
+                    catalog_item.rights_basis = "edge_discover_metadata_only"
+                # Catalog replication is not a dead-link probe or editorial reinstatement path. Never clear
+                # withdrawal/dead-link markers merely because a URL still appears in a later Edge snapshot.
+                catalog_item.is_dead_link = preexisting_dead_link
+                ranking_features = {
+                    **(catalog_item.ranking_features or {}),
+                    "edge_sync_key": payload.sync_key,
+                    "edge_run_date": payload.run_date,
+                }
+                if stale_metadata_replay:
+                    ranking_features["edge_stale_metadata_replay_skipped"] = True
+                else:
+                    ranking_features.update(
+                        {
+                            "edge_curation_at": item_payload.curation_at.isoformat() if item_payload.curation_at else None,
+                            "edge_metadata_enrichment_state": item_payload.metadata_enrichment_state,
+                            "edge_metadata_failure_reason": item_payload.metadata_failure_reason,
+                        }
+                    )
+                    if incoming_metadata_version is not None:
+                        ranking_features["edge_metadata_enriched_at"] = incoming_metadata_version.isoformat()
+                    ranking_features.pop("edge_stale_metadata_replay_skipped", None)
+                catalog_item.ranking_features = ranking_features
+                catalog_item.save()
             upserted += 1
         except Exception:
             logger.exception("discover_catalog_sync_item_failed url=%s", item_payload.canonical_url)

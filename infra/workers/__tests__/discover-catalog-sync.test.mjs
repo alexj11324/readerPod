@@ -81,6 +81,7 @@ const catalogItem = {
   content_kind: "article",
   rights_state: "metadata_only",
   metadata_enrichment_state: "succeeded",
+  metadata_enriched_at: "2026-12-10T01:10:00.000Z",
 };
 
 describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
@@ -288,6 +289,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(calls[0].body.items.length, 1);
     assert.equal(calls[0].body.items[0].canonical_url, catalogItem.canonical_url);
     assert.equal(calls[0].body.items[0].metadata_enrichment_state, "succeeded");
+    assert.equal(calls[0].body.items[0].metadata_enriched_at, "2026-12-10T01:10:00.000Z");
   });
 
   it("retries the queue message when Django sync fails instead of acknowledging data loss", async () => {

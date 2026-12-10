@@ -190,6 +190,7 @@ function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
     audio_enclosure_url: item.audio_enclosure_url || "",
     duration_seconds: item.duration_seconds ?? null,
     metadata_enrichment_state: item.metadata_enrichment_state || null,
+    metadata_enriched_at: item.metadata_enriched_at || null,
     metadata_failure_reason: item.metadata_failure_reason || null,
   };
 }
