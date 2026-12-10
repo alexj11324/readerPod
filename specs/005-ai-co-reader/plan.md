@@ -92,7 +92,13 @@ infra/
     └── ai/
         ├── provider.ts           # Shared Cloudflare AI Gateway /compat provider factory with Gate D admission
         ├── schemas.ts            # Zod structured-output schemas for migrated Folio paths
-        └── summary.ts            # AI SDK generateText/streamText Summary implementation + legacy SSE adapter
+        ├── summary.ts            # AI SDK generateText/streamText Summary implementation + legacy SSE adapter
+        └── folio-chat.ts         # AI SDK structured Q&A + UI Message Stream v1 / legacy SSE adapters
+```
+
+```text
+ios/Packages/ReaderPodCore/Sources/ReaderPodCore/
+└── VercelUIMessageStreamDecoder.swift  # Pure Swift UI Message Stream v1 SSE decoder
 ```
 
 ## Complexity Tracking
