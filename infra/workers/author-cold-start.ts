@@ -250,6 +250,7 @@ export interface ColdStartManifest {
   input_counts: Record<string, number>;
   input_errors: string[];
   api_request_counts: Record<string, number>;
+  source_duration_ms: Record<string, number>;
   estimated_paid_cost_usd: 0;
   entries: ColdStartManifestEntry[];
   rejected_candidates: ColdStartCandidateRejection[];
@@ -1906,57 +1907,66 @@ export async function runColdStartAuthorSelection(
   const inputCounts: Record<string, number> = {};
   const rawCandidates: ColdStartCandidate[] = [];
   const rejectedInputs: ColdStartCandidateRejection[] = [];
+  const sourceDurationMs: Record<string, number> = {};
+  const timedHarvest = async <T>(name: string, promise: Promise<T>): Promise<T> => {
+    const startedAt = Date.now();
+    try {
+      return await promise;
+    } finally {
+      sourceDurationMs[name] = Date.now() - startedAt;
+    }
+  };
 
   const emptyHarvest = { candidates: [], rejected: [], errors: [] };
   const catalogTask = backendConfigured(env)
-    ? fetchCatalogColdStartCandidates(env, options.catalogLimit ?? 2000, requestCounts)
+    ? timedHarvest("existing_catalog", fetchCatalogColdStartCandidates(env, options.catalogLimit ?? 2000, requestCounts))
         .then((value) => ({ value, error: null as unknown }))
         .catch((error: unknown) => ({ value: null, error }))
     : Promise.resolve({ value: null, error: new Error("missing_django_backend") });
   const traditionalTask = options.includeTraditionalSitemaps !== false
-    ? fetchTraditionalMediaSitemapCandidates({
+    ? timedHarvest("traditional_media_sitemaps", fetchTraditionalMediaSitemapCandidates({
         maxProfilesPerSource: options.traditionalMaxProfilesPerSource,
         minIntervalMs: options.traditionalMinIntervalMs,
         fetchImpl: options.fetchImpl,
         requestCounts,
         nowIso,
-      })
+      }))
     : Promise.resolve(emptyHarvest);
   const xworkmindTask = options.includeXWorkMind !== false
-    ? fetchXWorkMindArticleCandidates({
+    ? timedHarvest("xworkmind", fetchXWorkMindArticleCandidates({
         maxEntriesPerSort: options.xworkmindMaxEntriesPerSort,
         fetchImpl: options.fetchImpl,
         requestCounts,
         nowIso,
-      })
+      }))
     : Promise.resolve(emptyHarvest);
   const substackTask = options.includeSubstack !== false
-    ? fetchSubstackLeaderboardCandidates({
+    ? timedHarvest("substack_leaderboard", fetchSubstackLeaderboardCandidates({
         maxCategories: options.substackMaxCategories,
         maxPagesPerCategory: options.substackMaxPagesPerCategory,
         minIntervalMs: options.substackMinIntervalMs,
         fetchImpl: options.fetchImpl,
         requestCounts,
         nowIso,
-      })
+      }))
     : Promise.resolve(emptyHarvest);
   const kagiTask = options.includeKagiSmallWeb !== false
-    ? fetchKagiSmallWebCandidates({
+    ? timedHarvest("kagi_small_web", fetchKagiSmallWebCandidates({
         maxEntries: options.kagiMaxEntries,
         maxAuthors: options.kagiMaxAuthors,
         fetchImpl: options.fetchImpl,
         requestCounts,
         nowIso,
-      })
+      }))
     : Promise.resolve(emptyHarvest);
   const mediumTask = options.includeMedium !== false
-    ? fetchMediumTagCandidates({
+    ? timedHarvest("medium_tag_rss", fetchMediumTagCandidates({
         maxTags: options.mediumMaxTags,
         minIntervalMs: options.mediumMinIntervalMs,
         fetchImpl: options.fetchImpl,
         requestCounts,
         nowIso,
-      })
+      }))
     : Promise.resolve(emptyHarvest);
 
   const [catalogResult, traditional, xworkmind, substack, kagi, medium] = await Promise.all([
@@ -1967,6 +1977,9 @@ export async function runColdStartAuthorSelection(
     kagiTask,
     mediumTask,
   ]);
+  for (const name of ["existing_catalog", "traditional_media_sitemaps", "xworkmind", "substack_leaderboard", "kagi_small_web", "medium_tag_rss"]) {
+    sourceDurationMs[name] = sourceDurationMs[name] || 0;
+  }
 
   if (catalogResult.value) {
     const catalogCandidates = (catalogResult.value.candidates || []).map((candidate, index) =>
@@ -2206,6 +2219,7 @@ export async function runColdStartAuthorSelection(
     input_counts: inputCounts,
     input_errors: inputErrors,
     api_request_counts: requestCounts,
+    source_duration_ms: sourceDurationMs,
     estimated_paid_cost_usd: 0,
     entries,
     rejected_candidates: selection.rejected.concat(rejectedInputs),
