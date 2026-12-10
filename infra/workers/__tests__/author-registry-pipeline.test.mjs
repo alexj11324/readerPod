@@ -3348,6 +3348,55 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(withHomepageQuery, withoutHomepageEvidence);
   });
 
+  it("does not seed deterministic author identity from shared publisher contributor pages", async () => {
+    const sharedContributorPage = "https://publisher.example/contributors";
+    const janeWithSharedPage = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [sharedContributorPage],
+    });
+    const janeWithoutWeakEvidence = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [],
+    });
+    const janetWithSharedPage = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Janet Smith",
+      isPersonalSite: false,
+      sameAs: [sharedContributorPage],
+    });
+
+    assert.equal(janeWithSharedPage, janeWithoutWeakEvidence);
+    assert.notEqual(janeWithSharedPage, janetWithSharedPage);
+  });
+
+  it("keeps exact author-slug publisher profiles usable as deterministic identity evidence", async () => {
+    const withProfile = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://publisher.example/users/jane-smith"],
+    });
+    const withoutProfile = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [],
+    });
+    const crossDomainWithProfile = await computeDeterministicAuthorId({
+      domain: "other-outlet.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://publisher.example/users/jane-smith"],
+    });
+
+    assert.notEqual(withProfile, withoutProfile);
+    assert.equal(withProfile, crossDomainWithProfile);
+  });
+
   it("matches X identity links regardless of locale query parameters", async () => {
     const result = await disambiguateAuthorIdentityWithJev(
       {

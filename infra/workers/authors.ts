@@ -4338,7 +4338,9 @@ async function finalizeAndPersistAuthorRecord(
   const nowIso = new Date().toISOString();
   const normalizedName = normalizeAuthorKeyName(params.displayName || params.requestedAuthor);
 
-  // Check if a cross-domain existing record matches via same_as or name (consult Jev if cross-domain without same_as overlap)
+  // Check whether an existing record matches via same_as. Even same-domain hits must pass
+  // identity disambiguation because publisher profile links are weak evidence and can be shared
+  // by distinct writers; exact-name/strong-evidence cases still resolve deterministically.
   let identityConflict = params.identityConflict;
   let canonicalAuthorId = params.existingAuthorId?.trim() || "";
 
@@ -4348,31 +4350,27 @@ async function finalizeAndPersistAuthorRecord(
       authorName: params.displayName,
     });
     if (sameAsHit.hit && sameAsHit.record) {
-      if (sameAsHit.record.domain !== params.domain) {
-        const disambig = await disambiguateAuthorIdentityWithJev(
-          {
-            displayName: params.displayName,
-            domain: params.domain,
-            bio: params.bio,
-            sameAs: params.sameAs,
-            sampleTitles: params.articles.slice(0, 5).map((a) => a.title),
-          },
-          {
-            displayName: sameAsHit.record.display_name,
-            domain: sameAsHit.record.domain,
-            bio: sameAsHit.record.bio,
-            sameAs: sameAsHit.record.same_as,
-            sampleTitles: sameAsHit.record.articles.slice(0, 5).map((a) => a.title),
-          },
-          env
-        );
-        if (disambig.decision === "same_person") {
-          canonicalAuthorId = sameAsHit.record.author_id;
-        } else if (disambig.identityConflict) {
-          identityConflict = true;
-        }
-      } else {
+      const disambig = await disambiguateAuthorIdentityWithJev(
+        {
+          displayName: params.displayName,
+          domain: params.domain,
+          bio: params.bio,
+          sameAs: params.sameAs,
+          sampleTitles: params.articles.slice(0, 5).map((a) => a.title),
+        },
+        {
+          displayName: sameAsHit.record.display_name,
+          domain: sameAsHit.record.domain,
+          bio: sameAsHit.record.bio,
+          sameAs: sameAsHit.record.same_as,
+          sampleTitles: sameAsHit.record.articles.slice(0, 5).map((a) => a.title),
+        },
+        env
+      );
+      if (disambig.decision === "same_person") {
         canonicalAuthorId = sameAsHit.record.author_id;
+      } else if (disambig.identityConflict) {
+        identityConflict = true;
       }
     }
   }

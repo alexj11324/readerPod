@@ -889,6 +889,41 @@ function filterCanonicalSameAsUrls(
   return Array.from(out).sort();
 }
 
+
+function decodedUrlPathSegments(url: string): string[] {
+  try {
+    return new URL(url).pathname.split("/").filter(Boolean).map((segment) => {
+      try {
+        return decodeURIComponent(segment).toLowerCase().replace(/[._+]+/g, "-").replace(/-+/g, "-");
+      } catch {
+        return segment.toLowerCase().replace(/[._+]+/g, "-").replace(/-+/g, "-");
+      }
+    });
+  } catch {
+    return [];
+  }
+}
+
+function isExactAuthorSlugIdentityUrl(url: string, authorName?: string | null): boolean {
+  const slug = normalizeAuthorKeySlug(authorName);
+  if (!slug) return false;
+  return decodedUrlPathSegments(url).some((segment) => segment === slug || segment === `@${slug}`);
+}
+
+function filterDeterministicIdentitySeedUrls(
+  sameAs: string[] | undefined,
+  domain: string,
+  isPersonalSite: boolean,
+  authorName?: string | null
+): string[] {
+  const cleanDomain = normalizeRegistryDomain(domain);
+  const publisherDomains = new Set(cleanDomain ? [cleanDomain] : []);
+  return filterCanonicalSameAsUrls(sameAs, cleanDomain, isPersonalSite).filter((url) => {
+    if (isStrongPersonalIdentityUrl(url, publisherDomains)) return true;
+    return isExactAuthorSlugIdentityUrl(url, authorName);
+  });
+}
+
 /**
  * Computes a deterministic RFC-4122 UUID v5-style `author_id`.
  *
@@ -903,10 +938,11 @@ export async function computeDeterministicAuthorId(
   const cleanDomain = normalizeRegistryDomain(input.domain) || "unknown.invalid";
   const slugName = normalizeAuthorKeySlug(input.authorName);
   const cleanHandle = (input.handle || "").trim().toLowerCase().replace(/^@+/, "");
-  const canonicalSameAs = filterCanonicalSameAsUrls(
+  const canonicalSameAs = filterDeterministicIdentitySeedUrls(
     input.sameAs,
     cleanDomain,
-    input.isPersonalSite
+    input.isPersonalSite,
+    input.authorName
   );
 
   let seed: string;
