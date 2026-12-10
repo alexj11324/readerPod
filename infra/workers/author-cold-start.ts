@@ -394,6 +394,7 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
   if (orgMarkers.some((marker) => clean.includes(marker))) return true;
   const organizationTokens = new Set([
     "agency",
+    "assets",
     "capital",
     "center",
     "centre",
@@ -402,13 +403,17 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "corp",
     "corporation",
     "cloud",
+    "crypto",
     "daily",
+    "digital",
+    "funded",
     "games",
     "institute",
     "letter",
     "lab",
     "labs",
     "media",
+    "model",
     "news",
     "press",
     "repair",
@@ -419,7 +424,10 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "studio",
     "team",
     "tech",
+    "trader",
+    "trading",
     "ventures",
+    "world",
   ]);
   if (clean.split(/\s+/).some((token) => organizationTokens.has(token))) return true;
   if (/\band\b|^&|\s&\s/.test(clean)) return true;
@@ -834,6 +842,46 @@ function rejectCandidate(candidate: ColdStartCandidate, reason: string): ColdSta
 }
 
 
+function compactNameEvidenceToken(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function xHandleAlignsWithDisplayName(name: string, handle: string): boolean {
+  const tokens = name.trim().toLowerCase().match(/[a-z]+/g) || [];
+  if (tokens.length < 2) return false;
+  const first = tokens[0] || "";
+  const last = tokens[tokens.length - 1] || "";
+  if (!first || !last) return false;
+  const rest = tokens.slice(1).join("");
+  const full = tokens.join("");
+  const firstLast = `${first}${last}`;
+  const firstInitial = first[0] || "";
+  const compactHandle = compactNameEvidenceToken(handle.replace(/^@+/, ""));
+  if (!compactHandle) return false;
+  const alignedForms = [full, firstLast, `${rest}${firstInitial}`, `${firstInitial}${rest}`, rest];
+  return alignedForms.some((form) =>
+    form.length >= 4 && (compactHandle.includes(form) || (compactHandle.length >= 4 && form.includes(compactHandle)))
+  );
+}
+
+function hasPlausibleXNaturalPersonIdentity(candidate: ColdStartCandidate): boolean {
+  const clean = normalizeNameKey(candidate.author_name);
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  if (!looksLikeNaturalPersonName(candidate.author_name)) return false;
+  if (!clean.startsWith("the ") && tokens.length >= 2 && ((tokens[tokens.length - 1] || "").length >= 2 || tokens.length >= 3)) {
+    const handle = (candidate.handle || "").trim();
+    const compactHandle = compactNameEvidenceToken(handle);
+    const fullName = compactNameEvidenceToken(candidate.author_name);
+    const exactDisplayHandle = Boolean(fullName && compactHandle === fullName);
+    // A media/channel suffix is not evidence of an individual writer unless the complete
+    // display name itself is the handle. Partial surname matches on YouTube/channel-style
+    // handles are too weak for first-wave natural-person admission.
+    if (!exactDisplayHandle && /(?:youtube|channel|show|podcast)/i.test(compactHandle)) return false;
+    return Boolean(handle) && xHandleAlignsWithDisplayName(candidate.author_name, handle);
+  }
+  return false;
+}
+
 function hasVerifiedXArticleSeedEvidence(candidate: ColdStartCandidate): boolean {
   if (candidate.primary_category !== "x_articles") return false;
   const handle = (candidate.handle || candidate.author_name.replace(/^@+/, "")).trim();
@@ -894,7 +942,7 @@ export function selectColdStartCandidates(
       continue;
     }
     const hasXArticleEvidence = hasVerifiedXArticleSeedEvidence(candidate);
-    if (hasXArticleEvidence && !looksLikeNaturalPersonName(candidate.author_name)) {
+    if (hasXArticleEvidence && !hasPlausibleXNaturalPersonIdentity(candidate)) {
       rejected.push(rejectCandidate(candidate, "natural_person_evidence_missing"));
       continue;
     }

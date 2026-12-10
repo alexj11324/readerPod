@@ -1345,10 +1345,16 @@ describe("author cold-start selection", () => {
     const result = selectColdStartCandidates([
       xCandidate("catalog:x.com:writerhandle", "@writerhandle", "writerhandle", 1),
       xCandidate("catalog:x.com:janewriter", "Jane Writer", "janewriter", 2),
-    ], { traditional_media: 0, substack: 0, medium: 0, independent_blog: 0, x_articles: 2 }, 2);
-    assert.deepEqual(result.selected.map((entry) => entry.author_name), ["Jane Writer"]);
-    assert.equal(result.rejected.length, 1);
-    assert.equal(result.rejected[0]?.reason, "natural_person_evidence_missing");
+      xCandidate("catalog:x.com:robinhoodcrypto", "Robinhood Crypto", "RobinhoodCrypto", 3),
+      xCandidate("catalog:x.com:actionmodelai", "Action Model", "ActionModelAI", 4),
+      xCandidate("catalog:x.com:therealplanc", "Plan C", "TheRealPlanC", 5),
+      xCandidate("catalog:x.com:michaeljburry", "Cassandra Unchained", "michaeljburry", 6),
+      xCandidate("catalog:x.com:faradayyoutube", "Daniel Faraday", "FaradayYouTube", 7),
+      xCandidate("catalog:x.com:rauchg", "Guillermo Rauch", "rauchg", 8),
+    ], { traditional_media: 0, substack: 0, medium: 0, independent_blog: 0, x_articles: 8 }, 8);
+    assert.deepEqual(result.selected.map((entry) => entry.author_name), ["Jane Writer", "Guillermo Rauch"]);
+    assert.equal(result.rejected.length, 6);
+    assert.ok(result.rejected.every((entry) => entry.reason === "natural_person_evidence_missing" || entry.reason === "organization_or_publication_not_natural_person"));
   });
 
   it("rejects brand-shaped publication accounts even when the name is syntactically capitalized", () => {
