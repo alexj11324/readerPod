@@ -260,7 +260,17 @@ public struct SourceFaviconView: View {
     }
 
     private var strokeColor: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08)
+        let ink: Color = colorScheme == .dark ? .white : .black
+        return ink.opacity(colorScheme == .dark ? 0.16 : 0.14)
+    }
+
+    @ViewBuilder
+    private var containerStrokeOverlay: some View {
+        if effectiveIsCircular {
+            Circle().strokeBorder(strokeColor, lineWidth: 0.75)
+        } else {
+            badgeShape.strokeBorder(strokeColor, lineWidth: 0.75)
+        }
     }
 
     public var body: some View {
@@ -275,7 +285,7 @@ public struct SourceFaviconView: View {
                             .scaledToFill()
                             .frame(width: size, height: size)
                             .clipShape(containerShape)
-                            .overlay(containerShape.stroke(strokeColor, lineWidth: 0.5))
+                            .overlay(containerStrokeOverlay)
                     },
                     placeholder: {
                         loadingSkeleton
@@ -300,7 +310,7 @@ public struct SourceFaviconView: View {
             .clipShape(badgeShape)
             .overlay(
                 badgeShape
-                    .stroke(strokeColor, lineWidth: 0.5)
+                    .strokeBorder(strokeColor, lineWidth: 0.75)
             )
     }
 
@@ -312,14 +322,9 @@ public struct SourceFaviconView: View {
                 .interpolation(.high)
                 .scaledToFill()
         } else if let r2IconURL = EditorialBrandMetadataCache.iconURL(for: cleanDomain) {
-            CachedRemoteImage(
+            TrimmedRemoteIconView(
                 url: r2IconURL,
-                content: { image in
-                    image
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFill()
-                },
+                backdropColor: remoteFaviconBackground,
                 placeholder: { loadingSkeleton },
                 failure: { googleFaviconContent }
             )
@@ -331,14 +336,9 @@ public struct SourceFaviconView: View {
     @ViewBuilder
     private var googleFaviconContent: some View {
         if let faviconURL {
-            CachedRemoteImage(
+            TrimmedRemoteIconView(
                 url: faviconURL,
-                content: { image in
-                    image
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFill()
-                },
+                backdropColor: remoteFaviconBackground,
                 placeholder: { loadingSkeleton },
                 failure: { fallbackGlobe }
             )
@@ -368,6 +368,208 @@ public struct SourceFaviconView: View {
             }
         }
     }
+}
+
+#if canImport(UIKit)
+private enum RemoteIconTrimCache {
+    struct ProcessedIcon: Sendable {
+        let image: UIImage
+        let hasAlphaTransparency: Bool
+    }
+
+    private struct CacheState: Sendable {
+        var entries: [String: ProcessedIcon] = [:]
+        var order: [String] = []
+    }
+
+    private static let maxCacheEntries = 256
+    private static let lock = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
+
+    static func cachedIcon(for key: String) -> ProcessedIcon? {
+        lock.withLock { $0.entries[key] }
+    }
+
+    static func storeIcon(_ value: ProcessedIcon, for key: String) {
+        lock.withLock { state in
+            if state.entries[key] == nil {
+                state.order.append(key)
+                if state.order.count > maxCacheEntries {
+                    let evicted = state.order.removeFirst()
+                    state.entries.removeValue(forKey: evicted)
+                }
+            }
+            state.entries[key] = value
+        }
+    }
+
+    static nonisolated func trimTransparentMarginsAsync(_ image: UIImage) async -> ProcessedIcon {
+        trimTransparentMargins(image)
+    }
+
+    /// Inspects real RGBA alpha bounds and crops excess transparent margins (`< 86%` fill)
+    /// into a centered square so small favicons fill their container edge-to-edge.
+    static nonisolated func trimTransparentMargins(_ image: UIImage) -> ProcessedIcon {
+        guard let cgImage = image.cgImage,
+              cgImage.width >= 16,
+              cgImage.height >= 16 else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: false)
+        }
+        let width = cgImage.width
+        let height = cgImage.height
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &pixels,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: false)
+        }
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        var transparentCornerPixels = 0
+
+        for y in 0..<height {
+            let rowOffset = y * bytesPerRow
+            for x in 0..<width {
+                let alpha = pixels[rowOffset + x * 4 + 3]
+                if alpha >= 24 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                } else if (x < 2 || x >= width - 2) && (y < 2 || y >= height - 2) {
+                    transparentCornerPixels += 1
+                }
+            }
+        }
+
+        let hasAlpha = transparentCornerPixels >= 4
+        guard maxX >= minX, maxY >= minY else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha)
+        }
+
+        let contentW = maxX - minX + 1
+        let contentH = maxY - minY + 1
+        let fillRatio = max(Double(contentW) / Double(width), Double(contentH) / Double(height))
+        guard fillRatio < 0.86, contentW >= 8, contentH >= 8 else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha)
+        }
+
+        let side = max(contentW, contentH)
+        let centerX = (minX + maxX) / 2
+        let centerY = (minY + maxY) / 2
+        let cropX = max(0, min(width - side, centerX - side / 2))
+        let cropY = max(0, min(height - side, centerY - side / 2))
+        let cropW = min(side, width - cropX)
+        let cropH = min(side, height - cropY)
+        guard cropW >= 8, cropH >= 8,
+              let croppedCG = cgImage.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) else {
+            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha)
+        }
+        return ProcessedIcon(
+            image: UIImage(cgImage: croppedCG, scale: image.scale, orientation: image.imageOrientation),
+            hasAlphaTransparency: hasAlpha
+        )
+    }
+}
+#endif
+
+/// Signal-driven remote icon renderer that trims excess transparent padding from downloaded
+/// favicons/R2 icons so emblems fill their rounded-square container cleanly edge-to-edge
+/// instead of floating small inside an empty dark border.
+private struct TrimmedRemoteIconView<Placeholder: View, Failure: View>: View {
+    let url: URL
+    let backdropColor: Color
+    @ViewBuilder let placeholder: () -> Placeholder
+    @ViewBuilder let failure: () -> Failure
+
+    #if canImport(UIKit)
+    @State private var processed: RemoteIconTrimCache.ProcessedIcon?
+    @State private var didFail: Bool = false
+
+    init(
+        url: URL,
+        backdropColor: Color,
+        @ViewBuilder placeholder: @escaping () -> Placeholder,
+        @ViewBuilder failure: @escaping () -> Failure
+    ) {
+        self.url = url
+        self.backdropColor = backdropColor
+        self.placeholder = placeholder
+        self.failure = failure
+        let key = url.absoluteString
+        if let cached = RemoteIconTrimCache.cachedIcon(for: key) {
+            self._processed = State(initialValue: cached)
+        } else {
+            self._processed = State(initialValue: nil)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let processed {
+                ZStack {
+                    if processed.hasAlphaTransparency {
+                        backdropColor
+                    }
+                    Image(uiImage: processed.image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                }
+            } else if didFail {
+                failure()
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: url) {
+            let key = url.absoluteString
+            if let cached = RemoteIconTrimCache.cachedIcon(for: key) {
+                processed = cached
+                didFail = false
+                return
+            }
+            processed = nil
+            didFail = false
+            guard let raw = await RemoteImageCache.shared.image(for: url, maxPixelSize: 256) else {
+                didFail = true
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let trimmed = await RemoteIconTrimCache.trimTransparentMarginsAsync(raw)
+            guard !Task.isCancelled else { return }
+            RemoteIconTrimCache.storeIcon(trimmed, for: key)
+            processed = trimmed
+            didFail = false
+        }
+    }
+    #else
+    var body: some View {
+        CachedRemoteImage(
+            url: url,
+            content: { image in
+                image
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+            },
+            placeholder: placeholder,
+            failure: failure
+        )
+    }
+    #endif
 }
 
 /// Canonical personal author avatar view used across Reader header and Author Detail screens.
@@ -414,7 +616,18 @@ public struct AuthorPortraitAvatarView: View {
         guard !isPersonalSite else { return false }
         let trimmed = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(".") else { return false }
-        return !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: trimmed, domain: cleanDomain)
+        if AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: trimmed, domain: cleanDomain) {
+            return false
+        }
+        if let resolvedDomain = LiveWebArticleExtractor.canonicalPublisherDomain(forDisplayName: trimmed),
+           resolvedDomain == cleanDomain {
+            return false
+        }
+        if let cachedSiteName = EditorialBrandMetadataCache.siteName(for: cleanDomain),
+           cachedSiteName.caseInsensitiveCompare(trimmed) == .orderedSame {
+            return false
+        }
+        return true
     }
 
     private var monogramText: String {
@@ -437,6 +650,17 @@ public struct AuthorPortraitAvatarView: View {
         size >= 64 ? .title.weight(.semibold) : .headline.weight(.semibold)
     }
 
+    private var avatarBorderColor: Color {
+        let ink: Color = colorScheme == .dark ? .white : .black
+        return ink.opacity(colorScheme == .dark ? 0.16 : 0.14)
+    }
+
+    private var prefersBundledPublicationAsset: Bool {
+        !isPersonalSite
+            && !shouldUsePersonalMonogramFallback
+            && SourceFaviconView.hasBundledBrand(for: cleanDomain)
+    }
+
     @ViewBuilder
     private var fallbackView: some View {
         if shouldUsePersonalMonogramFallback {
@@ -453,7 +677,7 @@ public struct AuthorPortraitAvatarView: View {
             .frame(width: size, height: size)
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+                    .strokeBorder(avatarBorderColor, lineWidth: 0.75)
             )
         } else {
             SourceFaviconView(domain: domain, fallbackTitle: authorName, size: size, cornerRadius: cornerRadius)
@@ -462,7 +686,9 @@ public struct AuthorPortraitAvatarView: View {
 
     public var body: some View {
         Group {
-            if let avatarURL {
+            if !prefersBundledPublicationAsset,
+               let avatarURL,
+               !LiveWebArticleExtractor.isWrapperAppIconURL(avatarURL) {
                 FixedAspectImage(url: avatarURL, aspectRatio: 1, cornerRadius: cornerRadius) {
                     fallbackView
                 } failure: {
@@ -471,7 +697,7 @@ public struct AuthorPortraitAvatarView: View {
                 .frame(width: size, height: size)
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+                        .strokeBorder(avatarBorderColor, lineWidth: 0.75)
                 )
             } else {
                 fallbackView

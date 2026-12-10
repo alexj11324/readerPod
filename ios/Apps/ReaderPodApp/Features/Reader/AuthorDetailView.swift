@@ -251,10 +251,12 @@ public struct AuthorDetailView: View {
         }()
 
         let libraryMatches: [DiscoverCardItem] = store.items.compactMap { item in
+            let effectiveDomain = item.effectivePublisherDomain
+            let byline = item.effectiveBylineDisplay
             guard AuthorIdentityMatcher.matchesArticle(
                 targetAuthorNames: authorNames, targetDomain: normDomain, targetXHandle: xHandle,
-                isMultiAuthorHost: multiAuthor, itemAuthors: item.authors, itemAuthorsDisplay: item.authorsDisplay,
-                itemDomain: item.sourceDomain, itemCanonicalURL: item.canonicalURL
+                isMultiAuthorHost: multiAuthor, itemAuthors: item.authors, itemAuthorsDisplay: byline,
+                itemDomain: effectiveDomain, itemCanonicalURL: item.canonicalURL
             ) else { return nil }
             let itemContentKind: String = switch item.sourceType {
             case .podcast: "podcast"
@@ -264,8 +266,8 @@ public struct AuthorDetailView: View {
             }
             return DiscoverCardItem(
                 id: "local-\(item.id)", articleID: item.articleID, canonicalURL: item.canonicalURL,
-                sourceName: item.authorsDisplay.isEmpty ? displayName : item.authorsDisplay,
-                sourceDomain: item.sourceDomain, authors: item.authors.isEmpty ? [displayName] : item.authors,
+                sourceName: byline.isEmpty ? displayName : byline,
+                sourceDomain: effectiveDomain, authors: item.authors.isEmpty ? [displayName] : item.authors,
                 primaryAuthorID: item.authorID ?? effectiveID, authorAvatarURL: item.authorAvatarURL ?? avatarURL?.absoluteString,
                 title: item.title, summary: item.summary, detectedLanguage: "en",
                 translatedTitle: nil, translatedSummary: nil, readingTimeMinutes: max(1, item.estimatedMinutes),
