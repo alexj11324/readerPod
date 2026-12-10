@@ -764,6 +764,8 @@ export async function deduplicateAndMergeArticles(
         audio_url: mergedAudioUrl,
         content_kind: mergedKind,
         x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
+        author_attribution_precision_version:
+          Math.max(prev.author_attribution_precision_version ?? 0, norm.author_attribution_precision_version ?? 0) || undefined,
       };
       continue;
     }
