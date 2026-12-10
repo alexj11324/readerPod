@@ -666,6 +666,45 @@ def test_author_catalog_backfill_migration_merges_coauthors_in_batches():
     ]
 
 
+def test_author_catalog_straggler_migration_restores_interrupted_provenance():
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    from apps.extraction.security import canonicalize_url
+
+    migration_0013 = importlib.import_module("apps.discovery.migrations.0013_backfill_author_catalog")
+    migration_0015 = importlib.import_module(
+        "apps.discovery.migrations.0015_reconcile_author_catalog_provenance"
+    )
+    author = resolve_or_upsert_author(
+        display_name="Interrupted Writer",
+        primary_domain="interrupted.example",
+        feed_url="https://interrupted.example/feed.xml",
+    ).author
+    url = "https://interrupted.example/posts/linked-before-evidence"
+    _, url_hash = canonicalize_url(url)
+    row = AuthorArticle.objects.create(
+        author=author,
+        canonical_url=url,
+        url_hash=url_hash,
+        title="Linked Before Evidence",
+        source_domain="interrupted.example",
+    )
+
+    migration_0013.backfill_author_catalog(django_apps, None)
+    row.refresh_from_db()
+    ArticleDiscoveryEvidence.objects.filter(catalog_item=row.catalog_item).delete()
+
+    migration_0015.reconcile_author_catalog_provenance(django_apps, None)
+
+    assert ArticleDiscoveryEvidence.objects.filter(
+        catalog_item=row.catalog_item,
+        daily_run_date="author_backfill",
+        evidence_url="https://interrupted.example/feed.xml",
+    ).exists()
+
+
 # ---------------------------------------------------------------------------
 # 2. Author Registry SSOT Priority & Strict Cross-Author Isolation
 # ---------------------------------------------------------------------------
