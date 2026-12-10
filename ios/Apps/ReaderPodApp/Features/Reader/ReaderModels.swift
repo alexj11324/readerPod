@@ -2393,6 +2393,10 @@ public enum ArticleTranslationHelper {
             "只有当开放的 JSON 和 Markdown 导出随时可用时，个人知识档案才真正属于你。",
         "Idempotency keys and monotonic cursors eliminate duplicate writes when mobile clients reconnect after hours offline.":
             "幂等键与单调游标能够彻底消除移动客户端在离线数小时重连后产生的重复写入问题。",
+        "Treat your to-read pile like a river, not a bucket":
+            "把待读清单当作河流，而非水桶",
+        "Most readers treat their list of saved articles and books like a bucket that demands to be emptied. Every new recommendation adds weight, until opening your reading app feels less like curiosity and more like overdue chores.":
+            "许多读者把收藏的文章和书籍清单当作一只必须清空的水桶。每一条新推荐都会增加重量，直到打开阅读应用时感觉不再像好奇探索，反而像处理逾期杂务。",
         "The healthier mental model is to treat your reading queue like a river: a stream that flows past you, from which you pluck a few intriguing pieces here and there, without any guilt about the rest flowing onward to the sea.":
             "更健康的心智模型是把你的待读清单当作一条河流：它从你面前缓缓流过，你只需随手掬起几篇打动你的文章，完全不必为流向大海的其余内容感到愧疚。",
         "Once you accept that you will never read everything worth reading, your attention shifts from throughput to resonance. You read what genuinely pulls at your curiosity today, archive what no longer fits, and leave room for deeper reflection.":
