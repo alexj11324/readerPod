@@ -896,18 +896,21 @@ function matchRadarPathTemplate(
  * Resolves standard protocol-level RSSHub routes (e.g. X/Twitter, GitHub, Medium, YouTube, Mastodon)
  * ONLY when `env.RSSHUB_BASE_URL` is configured. Never hardcodes editorial newspaper lists.
  */
-export function buildStandardRssHubRoute(input: {
+function buildStandardRssHubRouteMatch(input: {
   domain: string;
   handle?: string | null;
   profileUrl?: string | null;
   sameAs?: string[];
-}): string | null {
+}): { route: string; sourceUrl: string | null } | null {
   const cleanDomain = input.domain.trim().toLowerCase().replace(/^www\./, "");
   const cleanHandle = (input.handle || "").trim().replace(/^@+/, "");
 
   // 1. X / Twitter protocol route
   if ((cleanDomain === "x.com" || cleanDomain === "twitter.com") && cleanHandle) {
-    return `/twitter/user/${encodeURIComponent(cleanHandle)}`;
+    return {
+      route: `/twitter/user/${encodeURIComponent(cleanHandle)}`,
+      sourceUrl: input.profileUrl || null,
+    };
   }
 
   // 2. Inspect profileUrl and sameAs for standard platform URLs
@@ -928,25 +931,34 @@ export function buildStandardRssHubRoute(input: {
     if ((host === "x.com" || host === "twitter.com") && segs.length === 1) {
       const h = segs[0].replace(/^@+/, "");
       if (/^[a-zA-Z0-9_]{1,15}$/.test(h)) {
-        return `/twitter/user/${encodeURIComponent(h)}`;
+        return { route: `/twitter/user/${encodeURIComponent(h)}`, sourceUrl: raw };
       }
     }
     if (host === "medium.com" && segs.length >= 1 && segs[0].startsWith("@")) {
       const user = segs[0].slice(1);
-      if (user) return `/medium/user/${encodeURIComponent(user)}`;
+      if (user) return { route: `/medium/user/${encodeURIComponent(user)}`, sourceUrl: raw };
     }
     if (host === "youtube.com" && segs.length >= 1 && segs[0].startsWith("@")) {
-      return `/youtube/user/${encodeURIComponent(segs[0])}`;
+      return { route: `/youtube/user/${encodeURIComponent(segs[0])}`, sourceUrl: raw };
     }
     if (host === "github.com" && segs.length === 1) {
       const user = segs[0];
       if (/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/.test(user)) {
-        return `/github/repos/${encodeURIComponent(user)}`;
+        return { route: `/github/repos/${encodeURIComponent(user)}`, sourceUrl: raw };
       }
     }
   }
 
   return null;
+}
+
+export function buildStandardRssHubRoute(input: {
+  domain: string;
+  handle?: string | null;
+  profileUrl?: string | null;
+  sameAs?: string[];
+}): string | null {
+  return buildStandardRssHubRouteMatch(input)?.route ?? null;
 }
 
 export function normalizeRssHubBaseUrl(raw?: string | null): string | null {
@@ -1472,13 +1484,14 @@ export async function discoverAuthorViaLayer1(
         }
       }
       if (!matchedRoute) {
-        matchedRoute = buildStandardRssHubRoute({
+        const standardMatch = buildStandardRssHubRouteMatch({
           domain: input.domain,
           handle: input.handle,
           profileUrl,
           sameAs: input.sameAs,
         });
-        if (matchedRoute) matchedRouteSourceUrl = profileUrl || input.homepageUrl || input.articleUrl || null;
+        matchedRoute = standardMatch?.route ?? null;
+        matchedRouteSourceUrl = standardMatch?.sourceUrl ?? null;
       }
 
       if (matchedRoute) {
