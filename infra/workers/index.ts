@@ -57,6 +57,8 @@ import {
   handleDiscoverRelated,
   handleDiscoverSectionPage,
   handleDiscoverSignals,
+  mergeBackendPersonalizedDiscoverFeed,
+  normalizeBackendDiscoverSectionPayload,
   CURATED_DISCOVER_SOURCES,
   isDailyDiscoverRunDue,
   refreshDiscoverCatalog,
@@ -3864,26 +3866,72 @@ export default {
       (url.pathname === "/v1/discover/feed" || url.pathname.startsWith("/v1/discover/sections/"))
     ) {
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
-      if (hasUserCredential && (env.DJANGO_BACKEND || containerFetchOverride)) {
-        try {
-          const backendResp = await fetchDjangoContainer(
+      const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
+        ? decodeURIComponent(url.pathname.slice("/v1/discover/sections/".length)).replace(/\/+$/, "")
+        : "";
+      const backendOwnsSection = sectionSlug === "for_you" || sectionSlug === "because_you_read";
+      const canUseBackend =
+        hasUserCredential &&
+        Boolean(env.DJANGO_BACKEND || containerFetchOverride) &&
+        (url.pathname === "/v1/discover/feed" || backendOwnsSection);
+      const backendPromise = canUseBackend
+        ? fetchDjangoContainer(
             env,
             buildContainerForwardRequest(request, {
               verifiedApiUserId,
               workerSecret: getConfiguredWorkerSecret(env),
             })
-          );
-          if (backendResp.status !== 404 && backendResp.status < 500) {
-            return backendResp;
+          ).catch(() => null)
+        : null;
+
+      if (url.pathname === "/v1/discover/feed") {
+        const edgeResp = await handleDiscoverFeed(request, env, ctx);
+        const backendResp = backendPromise ? await backendPromise : null;
+        if (backendResp?.status === 200) {
+          try {
+            const [edgePayload, backendPayload] = await Promise.all([
+              edgeResp.clone().json() as Promise<Record<string, unknown>>,
+              backendResp.json() as Promise<Record<string, unknown>>,
+            ]);
+            const merged = mergeBackendPersonalizedDiscoverFeed(edgePayload, backendPayload);
+            return Response.json(merged, {
+              status: 200,
+              headers: {
+                "Cache-Control": edgeResp.headers.get("Cache-Control") || "private, max-age=60",
+                "X-Discover-Cache": edgeResp.headers.get("X-Discover-Cache") || "hybrid",
+                "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
+              },
+            });
+          } catch {
+            // Fall through to the complete Edge feed if either payload is malformed.
           }
-        } catch {
-          // Fall back to the bounded R2 snapshot when the Django container is unavailable.
+        }
+        return edgeResp;
+      }
+
+      const slug = sectionSlug;
+      if (backendOwnsSection && backendPromise) {
+        const backendResp = await backendPromise;
+        if (backendResp?.status === 200) {
+          try {
+            const payload = normalizeBackendDiscoverSectionPayload(
+              (await backendResp.json()) as Record<string, unknown>
+            );
+            const cards = Array.isArray(payload.cards) ? payload.cards : [];
+            if (cards.length > 0) {
+              return Response.json(payload, {
+                status: 200,
+                headers: {
+                  "Cache-Control": backendResp.headers.get("Cache-Control") || "private, max-age=60",
+                  "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
+                },
+              });
+            }
+          } catch {
+            // Fall through to the bounded R2 snapshot when the Django payload is malformed.
+          }
         }
       }
-      if (url.pathname === "/v1/discover/feed") {
-        return handleDiscoverFeed(request, env, ctx);
-      }
-      const slug = decodeURIComponent(url.pathname.slice("/v1/discover/sections/".length)).replace(/\/+$/, "");
       return handleDiscoverSectionPage(request, slug, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {

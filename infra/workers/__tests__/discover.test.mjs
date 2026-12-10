@@ -26,6 +26,7 @@ import {
   rankRelatedArticles,
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
+  stableArticleId,
 } from "../discover.ts";
 import { buildCompleteDiscoverSourceAccessRegistry } from "../discover-source-registry.ts";
 import {
@@ -233,6 +234,14 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(atomItems[0].author_name, "Simon Willison");
     assert.ok(atomItems[0].topics.includes("ai"));
     assert.equal(canonicalizeUrl("https://example.com/a/?utm_source=x&fbclid=1#top"), "https://example.com/a");
+    assert.equal(
+      canonicalizeUrl("HTTPS://Example.COM:443/a/../post/hello/?z=2&id=42&utm_source=x#top"),
+      "https://example.com/post/hello?id=42&z=2"
+    );
+    assert.equal(
+      canonicalizeUrl("https://example.com/post/hello?z=2&empty=&id=42"),
+      "https://example.com/post/hello?id=42&z=2"
+    );
   });
 
   it("applyPublisherDiversityCap enforces max 2 items per source_domain", () => {
@@ -341,10 +350,30 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
-  it("authenticated GET /v1/discover/feed uses Django PostgreSQL recall and falls back when unavailable", async () => {
+  it("authenticated GET /v1/discover/feed merges Django PostgreSQL recall without losing Edge sections", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
-    const djangoPayload = {
+    const backendCanonical = "https://example.com/evergreen-ai-classic";
+    const backendStableId = stableArticleId(backendCanonical);
+    const backendCard = {
+      id: "11111111-1111-4111-8111-111111111111",
+      article_id: "11111111-1111-4111-8111-111111111111",
+      catalog_item_id: "11111111-1111-4111-8111-111111111111",
+      canonical_url: backendCanonical,
+      title: "Evergreen AI Classic",
+      summary: "A historical high-quality article recalled through BM25.",
+      authors: [{ name: "Historical Author", slug: "historical-author" }],
+      source_name: "Example Archive",
+      source_domain: "example.com",
+      detected_language: "en",
+      topics: ["ai"],
+      reading_time_minutes: 24,
+      published_at: "2021-04-12T00:00:00Z",
+      score: 0.91,
+      reason: { reason_type: "lexical_interest_match", label: "Matches AI", is_external_signal: false },
+      is_saved: false,
+    };
+    const djangoFeedPayload = {
       personalization_state: "personalized",
       generated_at: "2026-12-10T00:00:00Z",
       sections: [
@@ -354,18 +383,41 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
           subtitle: "PostgreSQL BM25 recall",
           layout: "carousel_standard",
           has_more: false,
-          cards: [],
+          cards: [backendCard],
+        },
+        {
+          section_key: "because_you_read",
+          title: "Because You Read",
+          subtitle: "Historical recall",
+          layout: "carousel_standard",
+          has_more: false,
+          cards: [
+            {
+              ...backendCard,
+              canonical_url: "https://example.com/related-evergreen-systems",
+              title: "Related Evergreen Systems",
+            },
+          ],
         },
       ],
+    };
+    const djangoSectionPayload = {
+      section_key: "for_you",
+      title: "For You",
+      subtitle: "PostgreSQL BM25 recall",
+      total_count: 1,
+      next_cursor: null,
+      cards: [backendCard],
     };
     const seen = [];
     try {
       setContainerFetchForTests(async (request) => {
+        const path = new URL(request.url).pathname;
         seen.push({
-          path: new URL(request.url).pathname,
+          path,
           authorization: request.headers.get("Authorization"),
         });
-        return Response.json(djangoPayload);
+        return Response.json(path.includes("/sections/") ? djangoSectionPayload : djangoFeedPayload);
       });
       const resp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/feed", {
@@ -375,7 +427,18 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         { waitUntil() {} }
       );
       assert.equal(resp.status, 200);
-      assert.deepEqual(await resp.json(), djangoPayload);
+      const merged = await resp.json();
+      assert.equal(merged.personalization_state, "personalized");
+      assert.equal(merged.ranking_engine, "postgres_bm25_sql_hybrid");
+      assert.deepEqual(
+        merged.sections.map((section) => section.section_key),
+        ["top_picks", "for_you", "because_you_read", "deep_reads", "five_min_reads", "rising", "topics"]
+      );
+      const forYou = merged.sections.find((section) => section.section_key === "for_you");
+      assert.equal(forYou.cards[0].canonical_url, backendCanonical);
+      assert.equal(forYou.cards[0].catalog_item_id, backendStableId);
+      assert.equal(forYou.cards[0].article_id, backendStableId);
+      assert.ok(merged.sections.some((section) => section.section_key === "deep_reads"));
       assert.equal(seen[0]?.path, "/v1/discover/feed");
       assert.equal(seen[0]?.authorization, "Bearer clerk-test-token");
 
@@ -387,6 +450,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         { waitUntil() {} }
       );
       assert.equal(sectionResp.status, 200);
+      const sectionPayload = await sectionResp.json();
+      assert.equal(sectionPayload.cards[0].catalog_item_id, backendStableId);
       assert.equal(seen[1]?.path, "/v1/discover/sections/for_you");
 
       setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));

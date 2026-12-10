@@ -1009,13 +1009,23 @@ export function canonicalizeUrl(rawUrl: string): string | null {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     parsed.hash = "";
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      if (TRACKING_QUERY_PARAMS.has(key.toLowerCase())) {
-        parsed.searchParams.delete(key);
+    const retainedParams: Array<[string, string]> = [];
+    for (const [key, value] of parsed.searchParams.entries()) {
+      const lowerKey = key.toLowerCase();
+      if (lowerKey.startsWith("utm_") || TRACKING_QUERY_PARAMS.has(lowerKey) || value === "") {
+        continue;
       }
+      retainedParams.push([key, value]);
     }
-    const normalized = parsed.toString();
-    return normalized.endsWith("/") && parsed.pathname !== "/" ? normalized.slice(0, -1) : normalized;
+    retainedParams.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    parsed.search = "";
+    for (const [key, value] of retainedParams) {
+      parsed.searchParams.append(key, value);
+    }
+    if (parsed.pathname !== "/" && parsed.pathname.endsWith("/")) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+    }
+    return parsed.toString();
   } catch {
     return null;
   }
@@ -1048,6 +1058,178 @@ export function stableArticleId(canonicalUrl: string): string {
   const hex4 = ((Math.imul(h1, 31) ^ h2) >>> 0).toString(16).padStart(8, "0");
   const full = `${hex1}${hex2}${hex3}${hex4}`;
   return `${full.slice(0, 8)}-${full.slice(8, 12)}-4${full.slice(13, 16)}-8${full.slice(17, 20)}-${full.slice(20, 32)}`;
+}
+
+type DiscoverApiCardPayload = Record<string, unknown> & {
+  canonical_url?: unknown;
+  url?: unknown;
+};
+
+type DiscoverApiSectionPayload = Record<string, unknown> & {
+  section_key?: unknown;
+  slug?: unknown;
+  cards?: unknown;
+  items?: unknown;
+};
+
+export function stabilizeDiscoverCardIdentity<T extends DiscoverApiCardPayload>(card: T): T {
+  const canonicalUrl =
+    typeof card.canonical_url === "string" && card.canonical_url.trim()
+      ? card.canonical_url.trim()
+      : typeof card.url === "string"
+        ? card.url.trim()
+        : "";
+  if (!canonicalUrl) return { ...card };
+  // Edge cards have always used this deterministic URL-derived UUID-shaped ID. PostgreSQL rows use
+  // database UUIDs internally, but client dismissals and cross-surface dedupe must remain stable when
+  // the same canonical article is served by either the R2 snapshot or PostgreSQL BM25 recall.
+  const stableId = stableArticleId(canonicalUrl);
+  return {
+    ...card,
+    id: stableId,
+    article_id: stableId,
+    catalog_item_id: stableId,
+  };
+}
+
+function normalizeBackendDiscoverSection(section: DiscoverApiSectionPayload): DiscoverApiSectionPayload {
+  const rawCards = Array.isArray(section.cards)
+    ? section.cards
+    : Array.isArray(section.items)
+      ? section.items
+      : [];
+  const cards = rawCards
+    .filter((card): card is DiscoverApiCardPayload => Boolean(card) && typeof card === "object" && !Array.isArray(card))
+    .map((card) => stabilizeDiscoverCardIdentity(card));
+  const key =
+    typeof section.section_key === "string" && section.section_key
+      ? section.section_key
+      : typeof section.slug === "string"
+        ? section.slug
+        : "";
+  return {
+    ...section,
+    section_key: key,
+    slug: key,
+    cards,
+    items: cards,
+  };
+}
+
+export function normalizeBackendDiscoverSectionPayload<T extends Record<string, unknown>>(payload: T): T {
+  const rawCards = Array.isArray(payload.cards)
+    ? payload.cards
+    : Array.isArray(payload.items)
+      ? payload.items
+      : [];
+  const cards = rawCards
+    .filter((card): card is DiscoverApiCardPayload => Boolean(card) && typeof card === "object" && !Array.isArray(card))
+    .map((card) => stabilizeDiscoverCardIdentity(card));
+  return {
+    ...payload,
+    cards,
+    items: cards,
+  };
+}
+
+function canonicalUrlFromApiCard(card: DiscoverApiCardPayload): string {
+  if (typeof card.canonical_url === "string") return card.canonical_url;
+  if (typeof card.url === "string") return card.url;
+  return "";
+}
+
+export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, unknown>>(
+  edgePayload: T,
+  backendPayload: Record<string, unknown>
+): T {
+  const edgeSections = Array.isArray(edgePayload.sections)
+    ? (edgePayload.sections as DiscoverApiSectionPayload[])
+    : [];
+  const backendSections = Array.isArray(backendPayload.sections)
+    ? (backendPayload.sections as DiscoverApiSectionPayload[])
+    : [];
+  const backendByKey = new Map<string, DiscoverApiSectionPayload>();
+  for (const rawSection of backendSections) {
+    const section = normalizeBackendDiscoverSection(rawSection);
+    const key = typeof section.section_key === "string" ? section.section_key : "";
+    const cards = Array.isArray(section.cards) ? section.cards : [];
+    if (key && cards.length > 0) {
+      backendByKey.set(key, section);
+    }
+  }
+
+  const usedCanonicalUrls = new Set<string>();
+  const mergedSections: DiscoverApiSectionPayload[] = [];
+  const filterUnusedCards = (cards: unknown[]): unknown[] => {
+    const kept: unknown[] = [];
+    for (const rawCard of cards) {
+      if (!rawCard || typeof rawCard !== "object" || Array.isArray(rawCard)) continue;
+      const canonical = canonicalUrlFromApiCard(rawCard as DiscoverApiCardPayload);
+      if (canonical && usedCanonicalUrls.has(canonical)) continue;
+      if (canonical) usedCanonicalUrls.add(canonical);
+      kept.push(rawCard);
+    }
+    return kept;
+  };
+  const markEdgeSectionUsed = (section: DiscoverApiSectionPayload): void => {
+    const cards = Array.isArray(section.cards) ? section.cards : [];
+    for (const rawCard of cards) {
+      if (!rawCard || typeof rawCard !== "object" || Array.isArray(rawCard)) continue;
+      const canonical = canonicalUrlFromApiCard(rawCard as DiscoverApiCardPayload);
+      if (canonical) usedCanonicalUrls.add(canonical);
+    }
+  };
+
+  for (const edgeSection of edgeSections) {
+    const key =
+      typeof edgeSection.section_key === "string"
+        ? edgeSection.section_key
+        : typeof edgeSection.slug === "string"
+          ? edgeSection.slug
+          : "";
+    if (key === "for_you") {
+      const backendForYou = backendByKey.get("for_you");
+      const backendCards = backendForYou && Array.isArray(backendForYou.cards) ? backendForYou.cards : [];
+      if (backendForYou && backendCards.length > 0) {
+        const filteredCards = filterUnusedCards(backendCards);
+        const cards = filteredCards.length > 0 ? filteredCards : backendCards;
+        mergedSections.push({
+          ...edgeSection,
+          cards,
+          items: cards,
+          has_more: Boolean(backendForYou.has_more),
+        });
+      } else {
+        markEdgeSectionUsed(edgeSection);
+        mergedSections.push(edgeSection);
+      }
+
+      const becauseYouRead = backendByKey.get("because_you_read");
+      const becauseCards = becauseYouRead && Array.isArray(becauseYouRead.cards) ? becauseYouRead.cards : [];
+      if (becauseYouRead && becauseCards.length > 0) {
+        const cards = filterUnusedCards(becauseCards);
+        if (cards.length > 0) {
+          mergedSections.push({
+            ...becauseYouRead,
+            cards,
+            items: cards,
+          });
+        }
+      }
+      continue;
+    }
+    markEdgeSectionUsed(edgeSection);
+    mergedSections.push(edgeSection);
+  }
+
+  return {
+    ...edgePayload,
+    ...(typeof backendPayload.personalization_state === "string"
+      ? { personalization_state: backendPayload.personalization_state }
+      : {}),
+    sections: mergedSections,
+    ranking_engine: "postgres_bm25_sql_hybrid",
+  };
 }
 
 function stripHtmlTags(raw: string): string {
