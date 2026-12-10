@@ -230,6 +230,37 @@ describe("Author Registry V2 — Layer 1 (RSSHub / Radar / Native RSS)", () => {
     assert.equal(parsedJson.articles[0].cover_image_url, "https://sora.design/hero.jpg");
   });
 
+
+  it("preserves feed event recordings as media and fills slots after filtered noise", () => {
+    const noisyItems = Array.from({ length: 35 }, (_, index) => `<item>
+      <title>Book Talk: Event ${index + 1}</title>
+      <link>https://writer.example/events/book-talk-${index + 1}</link>
+      <pubDate>Mon, 05 Jan 2026 00:00:00 GMT</pubDate>
+    </item>`).join("\n");
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><title>Writer Feed</title>
+      ${noisyItems}
+      <item>
+        <title>Book Talk: Capitalism. A Global History</title>
+        <link>https://writer.example/events/book-talk-capitalism</link>
+        <pubDate>Tue, 06 Jan 2026 00:00:00 GMT</pubDate>
+        <enclosure url="https://cdn.writer.example/audio/book-talk-capitalism.mp3" type="audio/mpeg" />
+      </item>
+      <item>
+        <title>A Real Essay About Capitalism</title>
+        <link>https://writer.example/2026/01/08/a-real-essay-about-capitalism</link>
+        <pubDate>Thu, 08 Jan 2026 00:00:00 GMT</pubDate>
+      </item>
+      </channel></rss>`;
+    const parsed = parseFeedDocument(rssXml, "https://writer.example/feed.xml", "application/rss+xml");
+    assert.ok(parsed);
+    assert.equal(parsed.articles.length, 2, "35 non-media notices must not consume the default feed work slots");
+    assert.equal(parsed.articles[0].title, "Book Talk: Capitalism. A Global History");
+    assert.equal(parsed.articles[0].content_kind, "podcast");
+    assert.equal(parsed.articles[0].audio_url, "https://cdn.writer.example/audio/book-talk-capitalism.mp3");
+    assert.equal(parsed.articles[1].title, "A Real Essay About Capitalism");
+  });
+
   it("resolves RSSHub Radar rules dynamically when RSSHUB_BASE_URL is configured and skips remote RSSHub when unset", async () => {
     const radarRules = {
       "example-journal.org": {

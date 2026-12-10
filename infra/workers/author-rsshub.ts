@@ -24,6 +24,7 @@
  */
 
 import { parseCanonicalFeed } from "./feed-parser";
+import { isCleanAuthorWorkItem } from "./author-firecrawl";
 import {
   fetchFromRssHubContainer,
   stopRssHubContainer,
@@ -57,6 +58,8 @@ export interface Layer1Article {
   source_name: string | null;
   cover_image_url: string | null;
   author_name?: string | null;
+  content_kind?: "podcast" | "video";
+  audio_url?: string | null;
 }
 
 export interface ParsedFeedDocument {
@@ -548,9 +551,10 @@ export function parseFeedDocument(
   maxArticles: number = LAYER1_MAX_ARTICLES
 ): ParsedFeedDocument | null {
   const limit = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, maxArticles));
+  const scanLimit = Math.max(limit * 5, limit);
   const canonical = parseCanonicalFeed(rawText.slice(0, MAX_FEED_TEXT_CHARS), feedUrl, {
     contentType,
-    maxEntries: limit,
+    maxEntries: scanLimit,
   });
   if (!canonical) return null;
 
@@ -560,15 +564,36 @@ export function parseFeedDocument(
     return url;
   };
 
-  const articles: Layer1Article[] = canonical.entries.slice(0, limit).map((entry) => ({
-    title: entry.title,
-    url: entry.url,
-    published_at: entry.published_at,
-    summary: cleanExcerpt(entry.summary_text || entry.content_text || entry.summary_html || entry.content_html),
-    source_name: entry.source_name || canonical.title,
-    cover_image_url: filterAvatar(entry.cover_image_url),
-    author_name: entry.primary_author || canonical.author_name,
-  }));
+  const articles: Layer1Article[] = [];
+  for (const entry of canonical.entries) {
+    if (articles.length >= limit) break;
+    const audioUrl =
+      entry.podcast?.audio_url ||
+      entry.enclosures.find((enclosure) => {
+        const mime = (enclosure.type || "").toLowerCase();
+        return mime.startsWith("audio/") || /\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)/i.test(enclosure.url);
+      })?.url ||
+      null;
+    const hasVideoAttachment = entry.enclosures.some((enclosure) => {
+      const mime = (enclosure.type || "").toLowerCase();
+      return mime.startsWith("video/") || /\.(?:mp4|m4v|mov|webm)(?:[?#]|$)/i.test(enclosure.url);
+    });
+    const candidate: Layer1Article = {
+      title: entry.title,
+      url: entry.url,
+      published_at: entry.published_at,
+      summary: cleanExcerpt(entry.summary_text || entry.content_text || entry.summary_html || entry.content_html),
+      source_name: entry.source_name || canonical.title,
+      cover_image_url: filterAvatar(entry.cover_image_url),
+      author_name: entry.primary_author || canonical.author_name,
+      content_kind: audioUrl ? "podcast" : hasVideoAttachment ? "video" : undefined,
+      audio_url: audioUrl,
+    };
+    // Filter noise before occupying the limited feed slots; otherwise catalog/event rows can
+    // starve valid older works that appear later in the same feed.
+    if (!isCleanAuthorWorkItem(candidate, { isPersonalSite: true })) continue;
+    articles.push(candidate);
+  }
 
   return {
     format: canonical.format === "json" ? "json_feed" : canonical.format === "atom" ? "atom" : "rss",

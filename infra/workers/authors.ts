@@ -3559,6 +3559,8 @@ async function discoverPersonalWebsiteForWriter(
         source_domain: extractArticleOwnDomain(a.url, candidateDomain),
         source_name: a.source_name || authorName,
         cover_image_url: a.cover_image_url,
+        content_kind: a.content_kind,
+        audio_url: a.audio_url ?? null,
       })
     );
   }
