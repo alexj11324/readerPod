@@ -54,7 +54,7 @@ Cloudflare Workers single HTTP fetch
 |---|---|---|---|
 | `extract.ts:fetchFirecrawlLocalFallback` | `["html", "markdown"]` (self-hosted only; hard-rejects `api.firecrawl.dev`) | **0 credits** | Optional Stage 2a (`ADR-0011`) |
 | `extract.ts:fetchFirecrawlFallback` | `["markdown", "html"]` (`onlyMainContent: true`) | **1 credit / page** (no LLM JSON surcharge) | **Disabled by default** (`ALLOW_PAID_EXTRACTION_FALLBACK=true` required; always blocked in Discover) |
-| `author-firecrawl.ts` (Layer 2 Author Registry) | `/v1/scrape`, `/v1/batch/scrape`, `/v1/crawl` with `formats: ["json"]` + `jsonOptions` | **5 credits / page** (1 base + 4 LLM structured extraction add-on) | Author Registry Layer 2 fallback only (`ADR-0020`, 24h R2+PG cached) |
+| `author-firecrawl.ts` (Layer 2 Author Registry) | `/v2/scrape`, `/v2/batch/scrape`, `/v2/crawl`; default `formats: ["markdown", "links"]`, optional structured `{"type":"json"}` format | **1 credit / page** by default; JSON mode costs 5 credits/page when explicitly enabled | Author Registry Layer 2 fallback only (`ADR-0020`, 24h R2+PG cached) |
 | ReaderPod R2 JSON / Sidecar serialization | Local Worker / Django serialization | **0 credits** | Internal storage only |
 
 **Clarification**: R2 JSON/sidecar serialization incurs **0 Firecrawl credits**. The 5-credit multiplier applies solely to Firecrawl Cloud's server-side LLM `formats: ["json"]` mode (confined to `author-firecrawl.ts`). This migration adds **zero** new Firecrawl or third-party scraping calls.

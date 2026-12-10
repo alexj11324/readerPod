@@ -832,7 +832,7 @@ class CloudflareBrowserRunProvider:
 
 
 class FirecrawlProvider:
-    """Clean Firecrawl Scrape adapter implementing ContentAcquisitionProvider (ADR 0005)."""
+    """Firecrawl Cloud v2 scrape adapter implementing ContentAcquisitionProvider (ADR 0005)."""
 
     provider_name = "firecrawl"
 
@@ -840,28 +840,28 @@ class FirecrawlProvider:
         self,
         *,
         api_key: str | None = None,
-        base_url: str = "https://api.firecrawl.dev/v1/scrape",
+        base_url: str = "https://api.firecrawl.dev/v2",
         client: httpx.Client | None = None,
         resolve_dns: bool = False,
     ) -> None:
-        if api_key is None:
-            api_key = os.environ.get("FIRECRAWL_API_KEY", "")
-            if not api_key:
-                try:
-                    from django.conf import settings
-                    from django.core.exceptions import ImproperlyConfigured
+        from apps.discovery.author_enrichment import FirecrawlCloudAuthorClient
 
-                    api_key = getattr(settings, "FIRECRAWL_API_KEY", "")
-                except (ImportError, ImproperlyConfigured):
-                    api_key = ""
-        self._api_key = api_key
-        self.base_url = base_url
+        normalized_base = base_url.strip().rstrip("/")
+        if normalized_base.endswith("/scrape"):
+            normalized_base = normalized_base[: -len("/scrape")]
+        self.base_url = normalized_base
         self._client = client
         self.resolve_dns = resolve_dns
+        self._cloud_client = FirecrawlCloudAuthorClient(
+            api_key=api_key,
+            base_url=normalized_base,
+            http_client=client,
+            timeout=25.0,
+        )
 
     @property
     def is_configured(self) -> bool:
-        return bool(self._api_key)
+        return self._cloud_client.is_configured
 
     def fetch(self, url: str, *, timeout_seconds: float = 25.0) -> FetchedDocument:
         started = time.monotonic()
@@ -879,89 +879,55 @@ class FirecrawlProvider:
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
 
-        owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=timeout_seconds)
-        try:
-            response = client.post(
-                self.base_url,
-                headers={
-                    "Authorization": f"Bearer {self._api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "url": canonical_url,
-                    "formats": ["html", "markdown"],
-                    "onlyMainContent": True,
-                },
-            )
-            latency_ms = int((time.monotonic() - started) * 1000)
-            if response.status_code in {401, 403}:
-                return FetchedDocument(
-                    url=url,
-                    canonical_url=canonical_url,
-                    source_domain=domain,
-                    status_code=response.status_code,
-                    provider_used=self.provider_name,
-                    error_category="provider_auth_error",
-                    latency_ms=latency_ms,
-                )
-            if response.status_code >= 400:
-                return FetchedDocument(
-                    url=url,
-                    canonical_url=canonical_url,
-                    source_domain=domain,
-                    status_code=response.status_code,
-                    provider_used=self.provider_name,
-                    error_category="provider_http_error",
-                    latency_ms=latency_ms,
-                )
-
-            payload = response.json()
-            data = payload.get("data") if isinstance(payload, dict) else {}
-            if not isinstance(data, dict):
-                data = {}
-            metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-            source_status = int(metadata.get("statusCode", 200))
-            source_url = metadata.get("sourceURL") or canonical_url
-            resolved_canonical, _ = canonicalize_url(source_url)
-            resolved_domain = (urlsplit(resolved_canonical).hostname or "").lower()
-
+        payload, provider_status, provider_error = self._cloud_client.scrape(
+            canonical_url,
+            formats=["html", "markdown"],
+            only_main_content=True,
+            timeout=timeout_seconds,
+        )
+        latency_ms = int((time.monotonic() - started) * 1000)
+        if payload is None:
+            error_category = "provider_http_error"
+            if provider_error == "timeout":
+                error_category = "timeout"
+            elif provider_error == "unconfigured":
+                error_category = "provider_unconfigured"
+            elif provider_status in {401, 403}:
+                error_category = "provider_auth_error"
+            elif provider_status == 0:
+                error_category = "parse_failed"
             return FetchedDocument(
                 url=url,
-                canonical_url=resolved_canonical,
-                source_domain=resolved_domain,
-                status_code=source_status,
-                content_type="text/html",
-                html=data.get("html") or "",
-                markdown=data.get("markdown"),
-                metadata=metadata,
+                canonical_url=canonical_url,
+                source_domain=domain,
+                status_code=provider_status,
                 provider_used=self.provider_name,
+                error_category=error_category,
                 latency_ms=latency_ms,
-                cost_units=1.0,
             )
-        except httpx.TimeoutException:
-            return FetchedDocument(
-                url=url,
-                canonical_url=canonical_url,
-                source_domain=domain,
-                status_code=0,
-                provider_used=self.provider_name,
-                error_category="timeout",
-                latency_ms=int((time.monotonic() - started) * 1000),
-            )
-        except (httpx.HTTPError, ValueError):
-            return FetchedDocument(
-                url=url,
-                canonical_url=canonical_url,
-                source_domain=domain,
-                status_code=0,
-                provider_used=self.provider_name,
-                error_category="parse_failed",
-                latency_ms=int((time.monotonic() - started) * 1000),
-            )
-        finally:
-            if owns_client:
-                client.close()
+
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        source_status = int(metadata.get("statusCode", 200))
+        source_url = metadata.get("sourceURL") or canonical_url
+        resolved_canonical, _ = canonicalize_url(source_url)
+        resolved_domain = (urlsplit(resolved_canonical).hostname or "").lower()
+
+        return FetchedDocument(
+            url=url,
+            canonical_url=resolved_canonical,
+            source_domain=resolved_domain,
+            status_code=source_status,
+            content_type="text/html",
+            html=data.get("html") or "",
+            markdown=data.get("markdown"),
+            metadata=metadata,
+            provider_used=self.provider_name,
+            latency_ms=latency_ms,
+            cost_units=1.0,
+        )
 
 
 # ---------------------------------------------------------------------------

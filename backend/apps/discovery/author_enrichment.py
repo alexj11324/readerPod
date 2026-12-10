@@ -2164,6 +2164,8 @@ class FirecrawlCloudAuthorClient:
             raise ValueError(
                 "FirecrawlCloudAuthorClient strictly requires https://api.firecrawl.dev/v2 or Cloudflare AI Gateway (Firecrawl Local prohibited)."
             )
+        if host == "api.firecrawl.dev" and not parsed.path.rstrip("/").startswith("/v2"):
+            raise ValueError("Firecrawl Cloud base URL must use /v2; Firecrawl v1 returns HTTP 410 after shutdown.")
         self.api_key = _get_firecrawl_api_key(api_key)
         self.cf_aig_token = _get_cf_aig_setting(
             cf_aig_token,
@@ -2232,17 +2234,19 @@ class FirecrawlCloudAuthorClient:
             "User-Agent": USER_AGENT,
         }
 
-    def _request_json(
+    def _request_json_details(
         self,
         method: str,
         path: str,
         *,
         payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any] | None, int, str | None]:
         if not self.is_configured:
-            return None
+            return None, 0, "unconfigured"
+        effective_timeout = timeout or self.timeout
         owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=self.timeout)
+        client = self._client or httpx.Client(timeout=effective_timeout)
         try:
             url = f"{self.base_url}/{path.lstrip('/')}"
             resp = client.request(
@@ -2250,19 +2254,51 @@ class FirecrawlCloudAuthorClient:
                 url,
                 headers=self._headers(),
                 json=payload,
-                timeout=self.timeout,
+                timeout=effective_timeout,
             )
             if 200 <= resp.status_code < 300:
                 data = resp.json()
-                return data if isinstance(data, dict) else None
+                if isinstance(data, dict):
+                    return data, resp.status_code, None
+                return None, resp.status_code, "invalid_json_response"
             logger.warning("Firecrawl Cloud v2 %s %s returned HTTP %s", method, path, resp.status_code)
-            return None
+            return None, resp.status_code, f"http_{resp.status_code}"
+        except httpx.TimeoutException as exc:
+            logger.warning("Firecrawl Cloud v2 %s %s timed out: %s", method, path, exc)
+            return None, 0, "timeout"
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Firecrawl Cloud v2 %s %s failed: %s", method, path, exc)
-            return None
+            return None, 0, "request_failed"
         finally:
             if owns_client:
                 client.close()
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        data, _status, _error = self._request_json_details(method, path, payload=payload)
+        return data
+
+    def scrape(
+        self,
+        url: str,
+        *,
+        formats: list[Any] | None = None,
+        only_main_content: bool = True,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any] | None, int, str | None]:
+        """Generic Firecrawl Cloud `/v2/scrape` call shared by non-author extraction fallbacks."""
+        safe_url = assert_safe_public_url(url)
+        body: dict[str, Any] = {
+            "url": safe_url,
+            "formats": formats or ["markdown", "html"],
+            "onlyMainContent": only_main_content,
+        }
+        return self._request_json_details("POST", "/scrape", payload=body, timeout=timeout)
 
     def search(
         self,
@@ -2360,18 +2396,19 @@ class FirecrawlCloudAuthorClient:
                 }
             )
         if include_change_tracking:
-            formats.append("changeTracking")
+            formats.append(
+                {
+                    "type": "changeTracking",
+                    "modes": ["git-diff", "json"],
+                    **({"tag": monitor_tag} if monitor_tag else {}),
+                }
+            )
 
         body: dict[str, Any] = {
             "url": safe_url,
             "formats": formats,
             "onlyMainContent": True,
         }
-        if include_change_tracking:
-            body["changeTrackingOptions"] = {
-                "modes": ["git-diff", "json"],
-                **({"tag": monitor_tag} if monitor_tag else {}),
-            }
         return self._request_json("POST", "/scrape", payload=body)
 
     def map_urls(
@@ -2530,11 +2567,14 @@ class FirecrawlCloudAuthorClient:
             "provider": "firecrawl_cloud_monitor",
             "endpoint": f"{FIRECRAWL_CLOUD_API_BASE}/scrape",
             "url": target_url,
-            "formats": ["markdown", "changeTracking"],
-            "changeTrackingOptions": {
-                "modes": ["git-diff", "json"],
-                "tag": tag[:128],
-            },
+            "formats": [
+                "markdown",
+                {
+                    "type": "changeTracking",
+                    "modes": ["git-diff", "json"],
+                    "tag": tag[:128],
+                },
+            ],
             "schedule_hint": "daily",
         }
         if webhook_url.strip():

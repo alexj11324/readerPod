@@ -124,6 +124,8 @@ struct CustomizeSettingsView: View {
             } footer: {
                 Text("Keep Screen Awake prevents your screen from dimming while reading.")
             }
+
+            SpotlightPrivacySettingsSection(store: store)
         }
         .listStyle(.insetGrouped)
         .navigationTitle("General")
