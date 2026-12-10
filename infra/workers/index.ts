@@ -46,6 +46,7 @@ import {
   type InboundEmailMessage,
   type IntegrationsEnv,
 } from "./integrations";
+import { capturePostHogEvent } from "./authors";
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
 import { handleListDynamicVoices } from "./voices";
 import { handleFolioSseStream } from "./folio-stream";
@@ -4143,8 +4144,18 @@ export default {
         if (await isDailyDiscoverRunDue(env, todayUtc)) {
           await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: todayUtc });
         }
-      } catch {
-        // Discover daily refresh failures are logged/reported via PostHog; never break other schedules
+      } catch (error) {
+        capturePostHogEvent(
+          env,
+          "discover_supply_failed",
+          {
+            distinct_id: "readerpod-discover-cron",
+            daily_run_date: todayUtc,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          ctx
+        );
+        // Discover daily refresh failures must not break the shared RSS/canary schedules.
       }
       return;
     }
