@@ -8,6 +8,10 @@ from django.utils import timezone
 from apps.accounts.models import UserProfile
 from apps.library.models import CanonicalArticle
 
+# Author/media bibliography ingestion is an independent bounded retention channel. It is
+# deliberately excluded from the daily 420–700 Discover recommendation candidate budget.
+AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD = "author_bibliography_backfill"
+
 
 class DiscoverySource(models.Model):
     """Zone A compliant public discovery source (RSS/Atom, HN API, Curated, Podcast Charts)."""

@@ -36,6 +36,7 @@ from django.utils import timezone
 
 from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.models import (
+    AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDiscoveryEvidence,
     CatalogItem,
     DiscoverDailyRunLedger,
@@ -973,7 +974,11 @@ def run_daily_discover_pipeline(
     else:
         ledger = DiscoverDailyRunLedger.objects.create(run_date=target_date, status="running")
 
-    all_sources = list(sources) if sources is not None else list(DiscoverySource.objects.all())
+    all_sources = [
+        src
+        for src in (list(sources) if sources is not None else list(DiscoverySource.objects.all()))
+        if src.discovery_method != AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+    ]
     client = jev_client or JevDecisionClient()
 
     sources_eligible = 0
