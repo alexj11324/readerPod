@@ -212,25 +212,32 @@ async function readResponsePrefix(response: Response, maxBytes: number): Promise
   return text;
 }
 
-function looksLikeFeedDocument(contentType: string, prefix: string): boolean {
-  const type = contentType.toLowerCase();
-  const leading = prefix.slice(0, 2048).trimStart().toLowerCase();
-  const hasFeedRoot =
-    leading.startsWith("<rss") ||
-    leading.startsWith("<feed") ||
-    leading.startsWith("<rdf:rdf") ||
-    (leading.startsWith("<?xml") &&
-      (leading.includes("<rss") || leading.includes("<feed") || leading.includes("<rdf:rdf")));
-  if (!hasFeedRoot) return false;
-  return (
-    type.includes("xml") ||
-    type.includes("rss") ||
-    type.includes("atom") ||
-    leading.startsWith("<?xml") ||
-    leading.startsWith("<rss") ||
-    leading.startsWith("<feed") ||
-    leading.startsWith("<rdf:rdf")
-  );
+function looksLikeFeedDocument(prefix: string): boolean {
+  let leading = prefix.slice(0, 4096).trimStart().toLowerCase();
+  for (let index = 0; index < 8; index += 1) {
+    if (leading.startsWith("<?xml")) {
+      const end = leading.indexOf("?>", 5);
+      if (end < 0) return false;
+      leading = leading.slice(end + 2).trimStart();
+      continue;
+    }
+    if (leading.startsWith("<!--")) {
+      const end = leading.indexOf("-->", 4);
+      if (end < 0) return false;
+      leading = leading.slice(end + 3).trimStart();
+      continue;
+    }
+    if (leading.startsWith("<!doctype")) {
+      const end = leading.indexOf(">", 9);
+      if (end < 0) return false;
+      leading = leading.slice(end + 1).trimStart();
+      continue;
+    }
+    break;
+  }
+  const rootMatch = /^<([a-z][a-z0-9:._-]*)[\s>/]/.exec(leading);
+  const root = rootMatch?.[1] ?? "";
+  return root === "rss" || root === "feed" || root === "rdf:rdf";
 }
 
 async function verifyFeedUrlCandidate(rawUrl: string, baseUrl: string): Promise<string | null> {
@@ -250,7 +257,7 @@ async function verifyFeedUrlCandidate(rawUrl: string, baseUrl: string): Promise<
       return null;
     }
     const prefix = await readResponsePrefix(result.response, FEED_PROBE_BYTES);
-    if (!looksLikeFeedDocument(result.response.headers.get("content-type") || "", prefix)) return null;
+    if (!looksLikeFeedDocument(prefix)) return null;
     return result.finalUrl;
   } catch {
     return null;
