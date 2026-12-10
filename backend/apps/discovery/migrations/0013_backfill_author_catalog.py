@@ -37,7 +37,17 @@ def evidence_domain(evidence_url, fallback="authors.local"):
     return host or fallback
 
 
-def evidence_url_for_author(author):
+def evidence_url_for_author(author, row=None):
+    source_domain = (getattr(row, "source_domain", "") or "").strip().lower()
+    if source_domain:
+        identities = list(author.identities.all())
+        matching = [identity for identity in identities if identity.domain == source_domain]
+        for identity in matching:
+            if identity.feed_url:
+                return identity.feed_url
+        for identity in matching:
+            if identity.profile_url:
+                return identity.profile_url
     if author.feed_url:
         return author.feed_url
     if author.personal_website:
@@ -76,6 +86,7 @@ def backfill_author_catalog(apps, schema_editor):
 
     rows = (
         AuthorArticle.objects.select_related("author")
+        .prefetch_related("author__identities")
         .filter(catalog_item__isnull=True)
         .exclude(content_kind="book")
         .order_by("author_id", "id")
@@ -92,7 +103,7 @@ def backfill_author_catalog(apps, schema_editor):
             continue
 
         author = row.author
-        evidence_url = evidence_url_for_author(author)
+        evidence_url = evidence_url_for_author(author, row)
         if evidence_url not in source_cache:
             domain = evidence_domain(evidence_url, author.primary_domain or "authors.local")
             source_cache[evidence_url], _ = DiscoverySource.objects.get_or_create(

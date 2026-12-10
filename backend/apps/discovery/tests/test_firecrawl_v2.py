@@ -873,6 +873,7 @@ def test_rss_feed_event_notices_are_excluded_before_sufficiency():
     )
     assert len(parsed["articles"]) == 2
     assert all("Book Talk" not in article["title"] for article in parsed["articles"])
+    assert all(article["evidence_url"] == "https://writer.example/feed.xml" for article in parsed["articles"])
     result = AuthorAcquisitionResult(
         avatar_url="https://writer.example/portrait.jpg",
         articles=parsed["articles"],
@@ -905,6 +906,7 @@ def test_json_feed_filtered_noise_does_not_consume_work_slots():
     )
     assert len(parsed["articles"]) == 1
     assert parsed["articles"][0]["title"] == "A Real Essay About Capitalism"
+    assert parsed["articles"][0]["evidence_url"] == "https://writer.example/feed.json"
 
 
 def test_feed_event_recordings_with_audio_attachments_remain_media_works():

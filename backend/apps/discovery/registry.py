@@ -813,11 +813,33 @@ def upsert_author_identity(
     return existing, False
 
 
-def _author_bibliography_evidence_url(author: AuthorProfile) -> str:
-    """Best stable evidence URL for the already-approved author acquisition channel."""
+def _author_bibliography_evidence_url(
+    author: AuthorProfile,
+    entry: dict[str, Any] | None = None,
+    *,
+    identities: Iterable[AuthorIdentity] | None = None,
+) -> str:
+    """Best stable evidence URL for the already-approved acquisition channel of one work."""
+    explicit = str((entry or {}).get("evidence_url") or "").strip()
+    if explicit:
+        return explicit
+
+    source_domain = str((entry or {}).get("source_domain") or "").strip().lower()
+    identity_rows = list(identities) if identities is not None else list(author.identities.all())
+    if source_domain:
+        matching = [identity for identity in identity_rows if identity.domain == source_domain]
+        for identity in matching:
+            if identity.feed_url:
+                return identity.feed_url
+        for identity in matching:
+            if identity.profile_url:
+                return identity.profile_url
+
     if author.feed_url:
         return author.feed_url
-    identity = author.identities.exclude(feed_url="").first() or author.identities.exclude(profile_url="").first()
+    identity = next((row for row in identity_rows if row.feed_url), None) or next(
+        (row for row in identity_rows if row.profile_url), None
+    )
     if identity is not None:
         return identity.feed_url or identity.profile_url
     if author.personal_website:
@@ -846,7 +868,11 @@ def _author_bibliography_source_key(evidence_url: str) -> str:
     return f"urn:readerpod:author-bibliography:{digest}"
 
 
-def _author_bibliography_discovery_source(author: AuthorProfile) -> DiscoverySource:
+def _author_bibliography_discovery_source(
+    author: AuthorProfile,
+    *,
+    evidence_url: str | None = None,
+) -> DiscoverySource:
     """Register the independent author/media acquisition channel without adding it to daily supply.
 
     Multiple authors on the same publication converge on one logical source row instead of
@@ -854,7 +880,7 @@ def _author_bibliography_discovery_source(author: AuthorProfile) -> DiscoverySou
     the daily Discover pipeline explicitly excludes that method so author/history retention cannot
     consume the 420–700 recommendation budget.
     """
-    evidence_url = _author_bibliography_evidence_url(author)
+    evidence_url = evidence_url or _author_bibliography_evidence_url(author)
     domain = normalize_domain(evidence_url) or author.primary_domain or "authors.local"
     source, _ = DiscoverySource.objects.get_or_create(
         feed_url=_author_bibliography_source_key(evidence_url),
@@ -911,6 +937,7 @@ def _upsert_author_article_catalog_entry(
     entry: dict[str, Any],
     *,
     source: DiscoverySource,
+    evidence_url: str,
 ) -> tuple[CatalogItem, CanonicalArticle] | None:
     """Persist an approved author-work metadata record in the long-term Zone A catalog.
 
@@ -998,7 +1025,6 @@ def _upsert_author_article_catalog_entry(
         item.save(update_fields=[*update_fields, "updated_at"])
 
     _append_author_attribution(item, article, author.display_name)
-    evidence_url = _author_bibliography_evidence_url(author)
     ArticleDiscoveryEvidence.objects.get_or_create(
         catalog_item=item,
         source=source,
@@ -1050,6 +1076,13 @@ def upsert_author_articles(
         audio_url = str(raw.get("audio_url") or "").strip()
         if audio_url and not audio_url.startswith(("http://", "https://")):
             audio_url = ""
+        evidence_url = ""
+        raw_evidence_url = str(raw.get("evidence_url") or raw.get("acquisition_url") or "").strip()
+        if raw_evidence_url.startswith(("http://", "https://")):
+            try:
+                evidence_url = canonicalize_url(assert_safe_public_url(raw_evidence_url))[0]
+            except (UnsafeURLError, ValueError):
+                evidence_url = ""
         content_kind = normalize_content_kind(
             raw.get("content_kind"),
             url=canonical_url,
@@ -1071,6 +1104,7 @@ def upsert_author_articles(
                 "source_name": source_name,
                 "content_kind": content_kind,
                 "audio_url": audio_url,
+                "evidence_url": evidence_url,
                 "cover_image_url": cover_image_url,
                 "published_at": published_at,
                 "reading_time_minutes": reading_time_minutes,
@@ -1095,9 +1129,21 @@ def upsert_author_articles(
         ).only("id", "url_hash")
     }
 
-    bibliography_source = _author_bibliography_discovery_source(author)
+    identity_rows = list(author.identities.all())
+    bibliography_sources: dict[str, DiscoverySource] = {}
     for entry in normalized_entries:
-        linked = _upsert_author_article_catalog_entry(author, entry, source=bibliography_source)
+        evidence_url = _author_bibliography_evidence_url(author, entry, identities=identity_rows)
+        if evidence_url not in bibliography_sources:
+            bibliography_sources[evidence_url] = _author_bibliography_discovery_source(
+                author,
+                evidence_url=evidence_url,
+            )
+        linked = _upsert_author_article_catalog_entry(
+            author,
+            entry,
+            source=bibliography_sources[evidence_url],
+            evidence_url=evidence_url,
+        )
         if linked is not None:
             catalog_item, canonical_article = linked
             catalog_by_hash[entry["url_hash"]] = catalog_item

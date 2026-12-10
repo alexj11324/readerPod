@@ -396,6 +396,41 @@ def test_author_bibliography_enters_long_term_catalog_and_survives_rotation():
     assert CatalogItem.objects.filter(id=item.id).exists()
 
 
+def test_author_bibliography_uses_per_entry_feed_evidence_for_mixed_feeds():
+    author = resolve_or_upsert_author(
+        display_name="Mixed Feed Writer",
+        primary_domain="mixed.example",
+        feed_url="https://mixed.example/primary-feed.xml",
+    ).author
+
+    saved = upsert_author_articles(
+        author,
+        [
+            {
+                "title": "Primary Feed Essay",
+                "url": "https://mixed.example/posts/primary",
+                "evidence_url": "https://mixed.example/primary-feed.xml",
+            },
+            {
+                "title": "Secondary Feed Essay",
+                "url": "https://mixed.example/posts/secondary",
+                "evidence_url": "https://mixed.example/secondary-feed.xml",
+            },
+        ],
+    )
+
+    assert len(saved) == 2
+    evidence_by_title = {
+        evidence.catalog_item.title: evidence.evidence_url
+        for evidence in ArticleDiscoveryEvidence.objects.filter(catalog_item__url_hash__in=[row.url_hash for row in saved])
+    }
+    assert evidence_by_title == {
+        "Primary Feed Essay": "https://mixed.example/primary-feed.xml",
+        "Secondary Feed Essay": "https://mixed.example/secondary-feed.xml",
+    }
+    assert DiscoverySource.objects.filter(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD).count() == 2
+
+
 def test_author_bibliography_preserves_original_curated_source_and_adds_evidence():
     from apps.extraction.security import canonicalize_url
 
