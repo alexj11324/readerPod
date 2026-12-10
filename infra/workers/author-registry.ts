@@ -55,10 +55,11 @@ const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
 export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 2 as const;
 export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 1 as const;
 
-export type AuthorContentKind = "article" | "podcast" | "newsletter" | "x_article" | "video";
+export type AuthorContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
 export const CANONICAL_CONTENT_KIND_ORDER: readonly AuthorContentKind[] = [
   "article",
+  "book",
   "podcast",
   "newsletter",
   "x_article",
@@ -324,7 +325,11 @@ export function normalizeAuthorContentKind(
     host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be";
 
   if (url && !isXPlatform && !isVideoPlatform) {
-    if (classifyFirecrawlContentKind(url, title || null, null, audio || null) === "podcast") {
+    const classifiedKind = classifyFirecrawlContentKind(url, title || null, null, audio || null);
+    if (classifiedKind === "book") {
+      return "book";
+    }
+    if (classifiedKind === "podcast") {
       return "podcast";
     }
   } else if (!url && title && PODCAST_TITLE_SUFFIX_RE.test(title)) {
@@ -715,7 +720,7 @@ export async function deduplicateAndMergeArticles(
   const cap = Math.max(1, Math.min(MAX_PERSISTED_AUTHOR_ARTICLES, maxCount));
   const merged: RegistryAuthorArticle[] = [];
   const indexByHash = new Map<string, number>();
-  const seenTitles = new Set<string>();
+  const seenTitleKeys = new Set<string>();
 
   for (const raw of existing) {
     if (merged.length >= cap) break;
@@ -725,7 +730,7 @@ export async function deduplicateAndMergeArticles(
     const urlHash = await sha256Hex(canonUrl);
     if (indexByHash.has(urlHash)) continue;
     indexByHash.set(urlHash, merged.length);
-    seenTitles.add(norm.title.toLowerCase());
+    seenTitleKeys.add(`${norm.content_kind}:${norm.title.toLowerCase()}`);
     merged.push(norm);
   }
 
@@ -762,12 +767,12 @@ export async function deduplicateAndMergeArticles(
       continue;
     }
 
-    const titleKey = norm.title.toLowerCase();
-    if (seenTitles.has(titleKey)) continue;
+    const titleKey = `${norm.content_kind}:${norm.title.toLowerCase()}`;
+    if (seenTitleKeys.has(titleKey)) continue;
     if (merged.length >= cap) break;
 
     indexByHash.set(urlHash, merged.length);
-    seenTitles.add(titleKey);
+    seenTitleKeys.add(titleKey);
     merged.push(norm);
     addedCount += 1;
   }

@@ -107,6 +107,10 @@ _AUDIO_EXT_RE = re.compile(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", re.IGNORECASE
 _RETAIL_SEARCH_PATH_RE = re.compile(r"(?:^|/)s(?:/ref=[^/]*)?/?$", re.IGNORECASE)
 _RETAIL_SEARCH_QUERY_PARAMS = frozenset({"rh", "k", "field-keywords"})
 _RETAIL_PRODUCT_PATH_RE = re.compile(r"(?:^|/)(?:dp|gp/product)/[^/?#]+", re.IGNORECASE)
+_BOOK_METADATA_CATALOG_PATH_RE = re.compile(r"(?:^|/)(?:book/show|work/editions|works/editions)(?:/|$)", re.IGNORECASE)
+_PUBLISHER_BOOK_PRODUCT_PATH_RE = re.compile(r"(?:^|/)books?/\d{5,}(?:/|$)", re.IGNORECASE)
+_EVENT_NOTICE_TITLE_RE = re.compile(r"^(?:book talk|author talk|author event|book signing|webinar)\b|\b(?:book talk|author event|book signing)\s*[:\-–—]", re.IGNORECASE)
+_GENERIC_INFO_OR_EDITIONS_TITLE_RE = re.compile(r"^(?:more info|\d+\s+editions?)(?:\s*[|—–-]\s*.*)?$", re.IGNORECASE)
 _PUBLISHER_AUDIO_PATH_RE = re.compile(r"(?:^|/)audio/[^/]+", re.IGNORECASE)
 _PODCAST_SLUG_SUFFIX_RE = re.compile(r"-podcast/?$", re.IGNORECASE)
 _PODCAST_TITLE_SUFFIX_RE = re.compile(r"[-–—|]\s*podcast\s*$", re.IGNORECASE)
@@ -1451,6 +1455,9 @@ def classify_firecrawl_content_kind(
     if re.search(r"\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b", combined, re.IGNORECASE):
         return "podcast"
 
+    if _is_publisher_book_product_url(url):
+        return "book"
+
     return "article"
 
 
@@ -1619,12 +1626,32 @@ def _is_static_asset_or_document_url(url: str) -> bool:
     return bool(decoded_path and _STATIC_ASSET_EXT_RE.search(decoded_path))
 
 
+def _is_book_metadata_catalog_url(url: str) -> bool:
+    """Reject bibliographic metadata/edition/scanned-object pages as editorial works."""
+    parsed = urlsplit(url)
+    path = (parsed.path or "").strip().rstrip("/")
+    if not path:
+        return False
+    if _BOOK_METADATA_CATALOG_PATH_RE.search(path):
+        return True
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    return (host == "archive.org" or host.endswith(".archive.org")) and bool(re.match(r"^/details/[^/]+", path, re.IGNORECASE))
+
+
+def _is_publisher_book_product_url(url: str) -> bool:
+    """Identify canonical publisher book-product pages without treating them as articles."""
+    path = (urlsplit(url).path or "").strip().rstrip("/")
+    return bool(_PUBLISHER_BOOK_PRODUCT_PATH_RE.search(path))
+
+
 def _is_retail_bookstore_catalog_url(url: str) -> bool:
     """Reject retail bookstore search/product catalog URLs via URL structure (ZERO domain lists)."""
     parsed = urlsplit(url)
     path = (parsed.path or "").strip()
     if not path:
         return False
+    if _is_book_metadata_catalog_url(url):
+        return True
     if _RETAIL_PRODUCT_PATH_RE.search(path):
         return True
     if _RETAIL_SEARCH_PATH_RE.search(path):
@@ -1698,6 +1725,7 @@ def _is_chrome_or_boilerplate_title(
     lower = normalized.lower()
     if (
         lower in _NON_ARTICLE_TITLES
+        or bool(_GENERIC_INFO_OR_EDITIONS_TITLE_RE.match(normalized))
         or "| contributor" in lower
         or bool(re.search(r"\bcontributors?\s+index\b", lower))
         or bool(_PAGINATION_LABEL_RE.match(normalized))
@@ -1781,6 +1809,19 @@ def _is_taxonomy_or_category_title(title: str) -> bool:
     return False
 
 
+def _is_non_media_event_notice(title: str, content_kind: str) -> bool:
+    """Event announcements are notices, not readable author works; recordings remain media works."""
+    return content_kind not in {"book", "podcast", "video", "x_article"} and bool(_EVENT_NOTICE_TITLE_RE.search(title or ""))
+
+
+def _count_textual_author_articles(articles: list[dict[str, Any]]) -> int:
+    return sum(
+        1
+        for article in articles
+        if str(article.get("content_kind") or "article").strip().lower() in {"article", "newsletter", "x_article"}
+    )
+
+
 def _has_genuine_article_work_signal(
     *,
     url: str,
@@ -1792,7 +1833,7 @@ def _has_genuine_article_work_signal(
     """Require at least one genuine article/work signal on scraped multi-author archive pages."""
     if published_at:
         return True
-    if content_kind in {"podcast", "video", "x_article"}:
+    if content_kind in {"book", "podcast", "video", "x_article"}:
         return True
 
     has_dated_path = _has_dated_article_url(url)
@@ -2053,6 +2094,8 @@ def parse_firecrawl_archive_markdown_and_links(
 
         audio_url = abs_href if _AUDIO_EXT_RE.search(abs_href) else ""
         content_kind = classify_firecrawl_content_kind(abs_href, title=title, audio_url=audio_url)
+        if _is_non_media_event_notice(title, content_kind):
+            continue
         if content_kind not in {"podcast", "video", "x_article"} and (
             _NON_ARTICLE_DIRECTORY_PATH_RE.search(h_path)
             or _is_undated_department_research_area_url(abs_href, published_at=published_at)
@@ -2713,6 +2756,8 @@ def _merge_firecrawl_structured(
                 summary=str(raw_art.get("summary") or ""),
                 audio_url=audio_url,
             )
+            if _is_non_media_event_notice(title, content_kind):
+                continue
             art_path = urlsplit(url).path.rstrip("/")
             if content_kind not in {"podcast", "video", "x_article"} and (
                 not art_path
@@ -2952,7 +2997,7 @@ def run_layer2_firecrawl(
     if (
         not skip_cross_web_search
         and effective_name
-        and (not merged.avatar_url or len(merged.articles) < TARGET_INITIAL_ARTICLES or not merged.profile_url)
+        and (not merged.avatar_url or _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES or not merged.profile_url)
     ):
         search_resp = client.search(
             query=f'"{effective_name}"',
@@ -3014,6 +3059,8 @@ def run_layer2_firecrawl(
                     summary=r_summary,
                     audio_url=audio_url,
                 )
+                if _is_non_media_event_notice(r_title, content_kind):
+                    continue
                 if content_kind not in {"podcast", "video", "x_article"} and (
                     _NON_ARTICLE_DIRECTORY_PATH_RE.search(r_path)
                     or _is_undated_department_research_area_url(r_url, published_at=r_published)
@@ -3112,7 +3159,7 @@ def run_layer2_firecrawl(
 
     # Supplement with cross-web search results (filtering out unattributed same-domain mentions
     # on domains whose authoritative profile page was already scraped)
-    if buffered_search_articles and len(merged.articles) < TARGET_INITIAL_ARTICLES:
+    if buffered_search_articles and _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES:
         norm_target = normalize_author_name(effective_name)
         filtered_cross_web: list[dict[str, Any]] = []
         for art in buffered_search_articles:
@@ -3131,7 +3178,7 @@ def run_layer2_firecrawl(
         if effective_domain and is_personal_site
         else ""
     )
-    if map_base and len(merged.articles) < TARGET_INITIAL_ARTICLES:
+    if map_base and _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES:
         if not merged.next_archive_urls:
             mapped_urls = client.map_urls(map_base, search=effective_name, limit=15)
             endpoints_used.append("map")

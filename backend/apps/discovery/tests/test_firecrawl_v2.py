@@ -15,8 +15,11 @@ from apps.discovery.author_enrichment import (
     TARGET_INITIAL_ARTICLES,
     AuthorAcquisitionResult,
     FirecrawlCloudAuthorClient,
+    _count_textual_author_articles,
     _has_dated_or_deep_article_slug,
     _is_chrome_or_boilerplate_title,
+    _is_non_media_event_notice,
+    _is_retail_bookstore_catalog_url,
     _is_undated_department_research_area_url,
     canonicalize_firecrawl_url,
     classify_firecrawl_content_kind,
@@ -25,6 +28,7 @@ from apps.discovery.author_enrichment import (
     run_layer2_firecrawl,
     should_trigger_firecrawl_fallback,
 )
+from apps.discovery.registry import normalize_content_kind
 
 
 def _sample_archive_markdown(page_num: int, count: int, domain: str = "example-daily.org") -> str:
@@ -794,6 +798,42 @@ def test_run_layer2_firecrawl_search_rejects_documents_and_retail_and_classifies
         or "/dp/" in a["url"].lower()
         or "/gp/product/" in a["url"].lower()
         for a in res.articles
+    )
+
+
+def test_editorial_book_metadata_event_classification_and_textual_count():
+    publisher_book_url = "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/"
+    assert classify_firecrawl_content_kind(publisher_book_url, title="Empire of Cotton") == "book"
+    assert (
+        classify_firecrawl_content_kind(
+            "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html",
+            title="The Old Order Is Dead. Do Not Resuscitate.",
+        )
+        == "article"
+    )
+
+    assert _is_retail_bookstore_catalog_url("https://www.goodreads.com/book/show/20758057-global-history-globally")
+    assert _is_retail_bookstore_catalog_url("https://www.goodreads.com/work/editions/32645067-empire-of-cotton")
+    assert _is_retail_bookstore_catalog_url("https://archive.org/details/empireofcottongl0000beck")
+    assert not _is_retail_bookstore_catalog_url(publisher_book_url)
+    assert normalize_content_kind("article", url=publisher_book_url) == "book"
+
+    assert _is_chrome_or_boilerplate_title("More Info | Mysite - Sven Beckert", url="https://www.svenbeckert.com/more-info")
+    assert _is_chrome_or_boilerplate_title("49 editions", url="https://www.goodreads.com/work/editions/32645067-empire-of-cotton")
+    assert _is_non_media_event_notice("Book Talk: Capitalism. A Global History", "article")
+    assert not _is_non_media_event_notice("Book Talk: Capitalism. A Global History", "video")
+
+    assert (
+        _count_textual_author_articles(
+            [
+                {"content_kind": "article"},
+                {"content_kind": "book"},
+                {"content_kind": "podcast"},
+                {"content_kind": "newsletter"},
+                {"content_kind": "x_article"},
+            ]
+        )
+        == 3
     )
 
 

@@ -28,6 +28,7 @@ import {
   authorRegistryPersonalSiteKey,
   canonicalizeArticleUrlForDedup,
   computeDeterministicAuthorId,
+  deduplicateAndMergeArticles,
   detectImageMagicBytes,
   disambiguateAuthorIdentityWithJev,
   handleAuthorAvatarServe,
@@ -845,6 +846,41 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
 });
 
 describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Routes & Queue)", () => {
+  it("deduplicates canonical books without collapsing same-titled articles", async () => {
+    const result = await deduplicateAndMergeArticles(
+      [
+        {
+          title: "Empire of Cotton",
+          url: "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+          published_at: "2014-12-12T00:00:00.000Z",
+          source_domain: "theatlantic.com",
+          content_kind: "article",
+        },
+      ],
+      [
+        {
+          title: "Empire of Cotton",
+          url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+          published_at: null,
+          source_domain: "penguinrandomhouse.com",
+          content_kind: "article",
+        },
+        {
+          title: "Empire of Cotton",
+          url: "https://books.example/books/541160/empire-of-cotton-by-sven-beckert/",
+          published_at: null,
+          source_domain: "books.example",
+          content_kind: "article",
+        },
+      ]
+    );
+
+    assert.equal(result.merged.length, 2, "the article and one canonical book representation must coexist");
+    assert.equal(result.addedCount, 1, "same-titled publisher book product pages must canonical-dedupe");
+    assert.equal(result.merged.filter((article) => article.content_kind === "book").length, 1);
+    assert.equal(result.merged.filter((article) => article.content_kind === "article").length, 1);
+  });
+
   it("enforces strict multi-author isolation: Oliver Bullough and Hannah Wohl on same domain NEVER collide or write bare domain key", async () => {
     const bucket = createMemoryR2();
     const idOliver = await computeDeterministicAuthorId({
@@ -1708,8 +1744,50 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
             source_domain: "pbs.org",
             content_kind: "article",
           })),
+          {
+            title: "Empire of Cotton",
+            url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+            published_at: null,
+            source_domain: "penguinrandomhouse.com",
+            content_kind: "article",
+          },
+          {
+            title: "Global History, Globally: Research and Practice around the World",
+            url: "https://www.goodreads.com/book/show/20758057-global-history-globally",
+            published_at: null,
+            source_domain: "goodreads.com",
+            content_kind: "article",
+          },
+          {
+            title: "49 editions",
+            url: "https://www.goodreads.com/work/editions/32645067-empire-of-cotton",
+            published_at: null,
+            source_domain: "goodreads.com",
+            content_kind: "article",
+          },
+          {
+            title: "Empire of Cotton",
+            url: "https://archive.org/details/empireofcottongl0000beck",
+            published_at: null,
+            source_domain: "archive.org",
+            content_kind: "article",
+          },
+          {
+            title: "More Info",
+            url: "https://www.svenbeckert.com/more-info",
+            published_at: null,
+            source_domain: "svenbeckert.com",
+            content_kind: "article",
+          },
+          {
+            title: "Book Talk: Capitalism. A Global History",
+            url: "https://www.hist.uzh.ch/en/aktuelles/news/Book_talk_Capitalism_A_Global_History.html",
+            published_at: null,
+            source_domain: "hist.uzh.ch",
+            content_kind: "article",
+          },
         ],
-        article_count: 26,
+        article_count: 32,
         bibliography_exhausted: true,
         bibliography_discovery_version: 2,
         source: "firecrawl_scrape",
@@ -1820,7 +1898,20 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       for (const forbidden of negativePbs) {
         assert.equal(urls.has(forbidden), false, `poisoned PBS row must be deleted: ${forbidden}`);
       }
-      assert.equal(persisted.record?.articles.length, 21, "precision healing shrinks the inflated 26-row registry while newly verified catalog work may be merged");
+      assert.equal(persisted.record?.articles.length, 22, "precision healing shrinks the inflated registry while preserving the canonical book and verified article works");
+      const publisherBook = persisted.record?.articles.find(
+        (article) => article.url === "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/"
+      );
+      assert.equal(publisherBook?.content_kind, "book", "publisher product pages must be reclassified as non-textual books");
+      for (const forbidden of [
+        "https://www.goodreads.com/book/show/20758057-global-history-globally",
+        "https://www.goodreads.com/work/editions/32645067-empire-of-cotton",
+        "https://archive.org/details/empireofcottongl0000beck",
+        "https://www.svenbeckert.com/more-info",
+        "https://www.hist.uzh.ch/en/aktuelles/news/Book_talk_Capitalism_A_Global_History.html",
+      ]) {
+        assert.equal(urls.has(forbidden), false, `metadata/event notice must be healed out of the registry: ${forbidden}`);
+      }
       assert.equal(persisted.record?.bibliography_precision_version, 1);
     } finally {
       globalThis.fetch = originalFetch;

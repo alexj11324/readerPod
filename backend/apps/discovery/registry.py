@@ -39,7 +39,7 @@ MAX_AUTHOR_PAGE_SIZE = 50
 MAX_PERSISTED_AUTHOR_ARTICLES = 200
 MAX_FETCHED_PAGE_URLS = 500
 MAX_NEXT_ARCHIVE_URLS = 100
-CANONICAL_CONTENT_KIND_ORDER = ("article", "podcast", "newsletter", "x_article", "video")
+CANONICAL_CONTENT_KIND_ORDER = ("article", "book", "podcast", "newsletter", "x_article", "video")
 VALID_AUTHOR_CONTENT_KINDS = frozenset(CANONICAL_CONTENT_KIND_ORDER)
 _TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "s"})
 
@@ -235,19 +235,22 @@ def normalize_content_kind(
     url: str = "",
     audio_url: str = "",
 ) -> str:
-    """Normalize an AuthorArticle content_kind to the shared 5-value enum."""
+    """Normalize an AuthorArticle content_kind to the shared 6-value enum."""
     cleaned = str(raw or "").strip().lower()
     if cleaned == "podcast_episode":
         cleaned = "podcast"
     elif cleaned == "x_post":
         cleaned = "x_article"
-    if cleaned in VALID_AUTHOR_CONTENT_KINDS:
+    if cleaned and cleaned != "article" and cleaned in VALID_AUTHOR_CONTENT_KINDS:
         return cleaned
 
     if (audio_url or "").strip().startswith(("http://", "https://")):
         return "podcast"
 
     host = normalize_domain(url)
+    path = urlsplit(url).path if url else ""
+    if re.search(r"(?:^|/)books?/\d{5,}(?:/|$)", path, re.IGNORECASE):
+        return "book"
     if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
         return "x_article"
     if host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com"):

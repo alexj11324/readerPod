@@ -6231,7 +6231,7 @@ export async function handleAuthorArticlesPage(
     return Response.json(
       {
         code: "INVALID_CONTENT_KIND",
-        message: "kind must be one of all, article, podcast, newsletter, x_article, video.",
+        message: "kind must be one of all, article, book, podcast, newsletter, x_article, video.",
       },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
