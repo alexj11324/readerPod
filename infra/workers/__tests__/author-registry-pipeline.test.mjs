@@ -1760,7 +1760,17 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
           );
         }
         if (url === "https://api.firecrawl.dev/v2/search") {
-          return Response.json({ success: true, data: [] });
+          return Response.json({
+            success: true,
+            data: [
+              {
+                title: "X Writer editorial article",
+                url: "https://publisher.example/x-writer-editorial",
+                author: "X Writer",
+                publishedDate: "2026-12-01T10:00:00.000Z",
+              },
+            ],
+          });
         }
         if (url === "https://api.firecrawl.dev/v2/scrape") {
           return Response.json({ success: true, data: { markdown: "", links: [] } });
@@ -2964,6 +2974,53 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     }
   });
 
+  it("preserves X endpoint, cursor, and source-post provenance when duplicate works merge", async () => {
+    const url = "https://x.com/xwriter/article/2128880064855204219";
+    const appender = createArticleAppender(10);
+    appender.append({
+      title: "Verified X article",
+      url,
+      content_kind: "x_article",
+      evidence_url: "https://rsshub.test/twitter/user/xwriter",
+      evidence_source_url: "https://x.com/xwriter",
+      x_article_verified: true,
+    });
+    appender.append({
+      title: "Verified X article",
+      url,
+      content_kind: "x_article",
+      evidence_url: "https://api.fxtwitter.com/2/profile/xwriter/articles?cursor=cursor-1",
+      x_article_verified: true,
+      x_article_id: "2128880064855204220",
+      x_source_post_id: "2128880064855204219",
+      x_discovery_endpoint: "https://api.fxtwitter.com/2/profile/xwriter/articles",
+      x_discovery_cursor: "cursor-1",
+    });
+    assert.equal(appender.articles.length, 1);
+    assert.equal(appender.articles[0].evidence_url, "https://rsshub.test/twitter/user/xwriter");
+    assert.equal(appender.articles[0].x_discovery_endpoint, "https://api.fxtwitter.com/2/profile/xwriter/articles");
+    assert.equal(appender.articles[0].x_discovery_cursor, "cursor-1");
+    assert.equal(appender.articles[0].x_source_post_id, "2128880064855204219");
+
+    const registryMerge = await deduplicateAndMergeArticles(
+      [
+        {
+          title: "Verified X article",
+          url,
+          content_kind: "x_article",
+          evidence_url: "https://rsshub.test/twitter/user/xwriter",
+          x_article_verified: true,
+        },
+      ],
+      [appender.articles[0]]
+    );
+    assert.equal(registryMerge.merged.length, 1);
+    assert.equal(registryMerge.merged[0].x_discovery_endpoint, "https://api.fxtwitter.com/2/profile/xwriter/articles");
+    assert.equal(registryMerge.merged[0].x_discovery_cursor, "cursor-1");
+    assert.equal(registryMerge.merged[0].x_source_post_id, "2128880064855204219");
+    assert.equal(registryMerge.merged[0].x_article_id, "2128880064855204220");
+  });
+
   it("does not exhaust an X bibliography while articles-only enumeration is incomplete", async () => {
     const bucket = createMemoryR2();
     const authorId = await computeDeterministicAuthorId({
@@ -3018,7 +3075,17 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input.url;
         if (url === "https://api.firecrawl.dev/v2/search") {
-          return Response.json({ success: true, data: [] });
+          return Response.json({
+            success: true,
+            data: [
+              {
+                title: "X Writer editorial article",
+                url: "https://publisher.example/x-writer-editorial",
+                author: "X Writer",
+                publishedDate: "2026-12-01T10:00:00.000Z",
+              },
+            ],
+          });
         }
         if (url === "https://api.firecrawl.dev/v2/map") {
           return Response.json({ success: true, links: [] });
@@ -3036,6 +3103,10 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" }
       );
       assert.equal(resp.status, 200);
+      const page = await resp.json();
+      assert.equal(page.articles[0]?.url, "https://publisher.example/x-writer-editorial");
+      assert.equal(page.has_more, true);
+      assert.equal(page.next_cursor, "2", "new continuation works must advance pagination even when the parallel X scan is incomplete");
       const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
       assert.equal(persisted.record?.x_articles_enumeration_complete, false);
       assert.equal(
@@ -3416,6 +3487,11 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       canonicalizeIdentityUrl("https://publisher.example/Staff/Jane-Smith?utm_source=x"),
       "https://publisher.example/Staff/Jane-Smith",
       "non-X profile paths are case-sensitive identity targets and must not be lowercased away"
+    );
+    assert.equal(
+      canonicalizeIdentityUrl("https://en.wikipedia.org/wiki/sven_Beckert"),
+      "https://en.wikipedia.org/wiki/Sven_Beckert",
+      "MediaWiki treats the first title letter case-insensitively, so those links must share one identity key"
     );
     assert.equal(
       canonicalizeIdentityUrl("https://profiles.example/author?id=123&utm_source=share"),

@@ -504,6 +504,29 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
 
     try {
+      const requestedUrls = [];
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
+          return Response.json({ code: 200, results: [], cursor: { bottom: "cursor-empty-1" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles?cursor=cursor-empty-1") {
+          return new Response("upstream unavailable", { status: 404 });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const emptyCursorPage = await fetchPublicXAuthorArticles("ryangrowthh", "Ryan");
+      assert.equal(emptyCursorPage.enumerationComplete, false);
+      assert.deepEqual(requestedUrls, [
+        "https://api.fxtwitter.com/2/profile/ryangrowthh/articles",
+        "https://api.fxtwitter.com/2/profile/ryangrowthh/articles?cursor=cursor-empty-1",
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
