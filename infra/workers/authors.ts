@@ -4647,7 +4647,35 @@ function registryArticleAsAttributionCandidate(article: RegistryAuthorArticle): 
   };
 }
 
+function registryBookProductUrlHasAuthorSlug(article: RegistryAuthorArticle, authorName: string): boolean {
+  const kind = normalizeAuthorContentKind(article.content_kind, {
+    url: article.url,
+    title: article.title,
+    audioUrl: article.audio_url,
+  });
+  if (kind !== "book") return false;
+  const normalizedName = authorName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (!normalizedName) return false;
+  try {
+    const path = new URL(article.url).pathname.toLowerCase();
+    const hyphenSlug = normalizedName.replace(/\s+/g, "-");
+    const compactSlug = normalizedName.replace(/\s+/g, "");
+    return Boolean(
+      (hyphenSlug.length >= 6 && (path.includes(`/by-${hyphenSlug}`) || path.includes(`-by-${hyphenSlug}`))) ||
+        (compactSlug.length >= 6 && (path.includes(`/by-${compactSlug}`) || path.includes(`-by-${compactSlug}`)))
+    );
+  } catch {
+    return false;
+  }
+}
+
 function registryArticleHasExplicitAttribution(article: RegistryAuthorArticle, authorName: string): boolean {
+  if (registryBookProductUrlHasAuthorSlug(article, authorName)) return true;
   return hasExplicitAuthorAttribution(
     {
       title: article.title,

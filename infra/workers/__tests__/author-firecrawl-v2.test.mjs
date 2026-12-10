@@ -694,6 +694,27 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     assert.equal(verified.rejectedCount, 1);
   });
 
+  it("does not treat publisher URL slugs about a reviewed book as article authorship", () => {
+    for (const candidate of [
+      {
+        title: "‘Empire of Cotton,’ by Sven Beckert",
+        url: "https://www.nytimes.com/2015/01/04/books/review/empire-of-cotton-by-sven-beckert.html",
+        summary: null,
+      },
+      {
+        title: "Capitalism, as Woven Through Cotton",
+        url: "https://www.nytimes.com/2014/12/30/books/empire-of-cotton-by-sven-beckert.html",
+        summary: null,
+      },
+    ]) {
+      assert.equal(
+        hasExplicitAuthorAttribution(candidate, "Sven Beckert"),
+        false,
+        `${candidate.url} describes the reviewed book's author, not the review article byline`
+      );
+    }
+  });
+
   it("does not preaccept or destructively reject a false-positive byline contradicted by wrong-author metadata", async () => {
     const candidate = {
       title: "This 1300-page anticapitalist history gets a few things wrong",

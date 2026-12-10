@@ -3450,20 +3450,9 @@ export function hasExplicitAuthorAttribution(
   const guestBeforeName = new RegExp(`\\bguest\\b[^.\\n]{0,30}\\b${escapedName}\\b`, "i");
   if (roleBeforeName.test(rawEvidence) || episodeContextBeforeName.test(rawEvidence) || guestBeforeName.test(rawEvidence)) return true;
 
-  // Publisher/book URLs often encode `by-<full-name>` even when no structured byline is available.
-  try {
-    const path = new URL(article.url).pathname.toLowerCase();
-    const hyphenSlug = normalizedName.replace(/\s+/g, "-");
-    const compactSlug = normalizedName.replace(/\s+/g, "");
-    if (
-      (hyphenSlug.length >= 6 && (path.includes(`/by-${hyphenSlug}`) || path.includes(`-by-${hyphenSlug}`))) ||
-      (compactSlug.length >= 6 && (path.includes(`/by-${compactSlug}`) || path.includes(`-by-${compactSlug}`)))
-    ) {
-      return true;
-    }
-  } catch {
-    // ignore malformed candidate URL
-  }
+  // URL slugs are only weak retrieval hints. In particular, publisher review URLs such as
+  // `empire-of-cotton-by-sven-beckert` encode the reviewed book's author, not the article
+  // byline, so a path match must never be deterministic authorship evidence.
   return false;
 }
 
