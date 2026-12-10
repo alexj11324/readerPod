@@ -495,25 +495,6 @@ def _find_by_same_as_urls(normalized_same_as: list[str]) -> AuthorProfile | None
     return None
 
 
-def _find_by_same_as_target(*, normalized_same_as: list[str], normalized_name: str) -> AuthorProfile | None:
-    """Match a profile whose canonical personal domain is explicitly linked by incoming sameAs evidence."""
-    incoming_hosts = {host for host in (normalize_domain(url) for url in normalized_same_as) if host}
-    if not incoming_hosts or not normalized_name:
-        return None
-    for candidate in AuthorProfile.objects.filter(normalized_name=normalized_name).order_by("created_at"):
-        candidate_hosts = {
-            host
-            for host in (
-                normalize_domain(candidate.primary_domain),
-                normalize_domain(candidate.personal_website),
-            )
-            if host
-        }
-        if incoming_hosts & candidate_hosts:
-            return candidate
-    return None
-
-
 def _find_by_author_identity(
     *,
     domain: str = "",
@@ -1355,12 +1336,12 @@ def resolve_or_upsert_author(
             identity_conflict=updated.identity_conflict,
         )
 
-    # 3. Strongest cross-domain signal: overlapping same_as_urls, or explicit
-    # verified sameAs evidence pointing at an existing canonical personal domain.
-    same_as_match = _find_by_same_as_urls(norm_same_as) or _find_by_same_as_target(
-        normalized_same_as=norm_same_as,
-        normalized_name=norm_name,
-    )
+    # 3. Strongest cross-domain signal: overlapping same_as_urls.
+    # Do not treat an incoming claimed alias as proof that it points at another
+    # same-named profile's canonical domain; unverified publisher metadata could
+    # otherwise overwrite that profile. Curated seed migration aliases are handled
+    # only inside the trusted seeder path.
+    same_as_match = _find_by_same_as_urls(norm_same_as)
     if same_as_match is not None:
         updated = _apply_author_updates(same_as_match, **update_kwargs)
         _maybe_attach_identity(updated)

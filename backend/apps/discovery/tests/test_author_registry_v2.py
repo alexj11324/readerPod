@@ -743,6 +743,28 @@ def test_lookup_priority_and_personal_site_stale_while_revalidate():
     assert payload["stale_while_revalidate"] is True
 
 
+def test_untrusted_same_as_target_does_not_overwrite_same_named_profile():
+    victim = resolve_or_upsert_author(
+        display_name="Scott Alexander",
+        primary_domain="astralcodexten.com",
+        personal_website="https://www.astralcodexten.com/",
+    ).author
+
+    result = resolve_or_upsert_author(
+        display_name="Scott Alexander",
+        primary_domain="slatestarcodex.com",
+        personal_website="https://slatestarcodex.com/",
+        same_as_urls=["https://slatestarcodex.com/", "https://www.astralcodexten.com/"],
+    )
+
+    authors = list(AuthorProfile.objects.filter(normalized_name="scott alexander"))
+    assert len(authors) == 2
+    assert result.author.id != victim.id
+    victim.refresh_from_db()
+    assert victim.primary_domain == "astralcodexten.com"
+    assert "https://slatestarcodex.com" not in victim.same_as_urls
+
+
 def test_signal_driven_multi_author_cardinality_flip():
     """Adding a second distinct author to a domain flips is_domain_multi_author without any domain list."""
     resolve_or_upsert_publisher(

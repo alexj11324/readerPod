@@ -21,8 +21,9 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.discovery.catalog_seed import CURATED_SOURCES, CuratedSource
-from apps.discovery.models import CatalogItem, DiscoverySource
+from apps.discovery.models import AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.registry import (
+    normalize_author_name,
     normalize_domain,
     resolve_or_upsert_author,
     resolve_or_upsert_publisher,
@@ -242,7 +243,12 @@ def seed_curated_sources(
             curated.name if curated.kind == "author" else ""
         )
         if author_display_name:
+            trusted_migration_author = find_trusted_curated_migration_author(
+                display_name=author_display_name,
+                same_as_urls=curated.author_same_as_urls,
+            )
             author_result = resolve_or_upsert_author(
+                author_id=trusted_migration_author.id if trusted_migration_author else None,
                 display_name=author_display_name,
                 primary_domain=norm_domain,
                 personal_website=f"https://{norm_domain}",
@@ -258,6 +264,32 @@ def seed_curated_sources(
         seeded_pairs.append((curated, discovery_source))
 
     return seeded_pairs, summary
+
+
+def find_trusted_curated_migration_author(
+    *, display_name: str, same_as_urls: Sequence[str]
+) -> AuthorProfile | None:
+    """Find a same-name profile explicitly targeted by trusted curated migration aliases.
+
+    This scoped seeder rule must not be generalized into author resolution: curated seed
+    aliases are reviewed startup input, whereas runtime publisher metadata is untrusted.
+    """
+    normalized_name = normalize_author_name(display_name)
+    alias_hosts = {host for host in (normalize_domain(url) for url in same_as_urls) if host}
+    if not normalized_name or not alias_hosts:
+        return None
+    for candidate in AuthorProfile.objects.filter(normalized_name=normalized_name).order_by("created_at"):
+        candidate_hosts = {
+            host
+            for host in (
+                normalize_domain(candidate.primary_domain),
+                normalize_domain(candidate.personal_website),
+            )
+            if host
+        }
+        if alias_hosts & candidate_hosts:
+            return candidate
+    return None
 
 
 def ingest_curated_feed(
