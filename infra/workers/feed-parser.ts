@@ -458,7 +458,10 @@ export function parseCanonicalFeed(
         ? [feed.author]
         : [];
     const firstFeedAuthor = feedAuthorsRaw[0] as { name?: string; avatar?: string } | undefined;
-    const authorName = normalizeAuthorLabel(firstFeedAuthor?.name);
+    const feedAuthorNames = dedupeStrings(
+      feedAuthorsRaw.map((a) => normalizeAuthorLabel((a as { name?: string } | undefined)?.name))
+    );
+    const authorName = feedAuthorNames[0] || null;
     const avatarUrl =
       resolveFeedUrl(firstFeedAuthor?.avatar, feedUrl) ||
       resolveFeedUrl(feed.icon, feedUrl) ||
@@ -473,11 +476,13 @@ export function parseCanonicalFeed(
         : item.author
           ? [item.author]
           : [];
-      const authors = dedupeStrings(
+      const explicitAuthors = dedupeStrings(
         itemAuthorsRaw.map((a) =>
           a && typeof a === "object" ? normalizeAuthorLabel((a as { name?: string }).name) : null
         )
       );
+      // JSON Feed top-level authors are the default item authors when an item omits them.
+      const authors = explicitAuthors.length > 0 ? explicitAuthors : [...feedAuthorNames];
       for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
       if (entries.length >= maxEntries) continue;
 
@@ -568,7 +573,8 @@ export function parseCanonicalFeed(
     const siteUrl = resolveFeedUrl(siteLink?.href, baseUrl);
     const nextPageUrl = resolveFeedUrl(nextLink?.href, baseUrl);
     const feedAuthorsRaw = Array.isArray(feed.authors) ? (feed.authors as Array<Record<string, unknown>>) : [];
-    const authorName = normalizeAuthorLabel(feedAuthorsRaw[0]?.name);
+    const feedAuthorNames = dedupeStrings(feedAuthorsRaw.map((a) => normalizeAuthorLabel(a?.name)));
+    const authorName = feedAuthorNames[0] || null;
     const avatarUrl = resolveFeedUrl(feed.logo || feed.icon, baseUrl);
 
     const rawEntries = Array.isArray(feed.entries) ? feed.entries : [];
@@ -580,10 +586,12 @@ export function parseCanonicalFeed(
 
       const entryAuthorsRaw = Array.isArray(entry.authors) ? (entry.authors as Array<Record<string, unknown>>) : [];
       const dc = entry.dc as { creators?: string[]; dates?: string[] } | undefined;
-      const authors = dedupeStrings([
+      const explicitAuthors = dedupeStrings([
         ...entryAuthorsRaw.map((a) => normalizeAuthorLabel(a?.name)),
         ...(Array.isArray(dc?.creators) ? dc.creators.map((c) => normalizeAuthorLabel(c)) : []),
       ]);
+      // Atom feed-level authors are inherited by entries that do not override them.
+      const authors = explicitAuthors.length > 0 ? explicitAuthors : [...feedAuthorNames];
       for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
       if (entries.length >= maxEntries) continue;
 

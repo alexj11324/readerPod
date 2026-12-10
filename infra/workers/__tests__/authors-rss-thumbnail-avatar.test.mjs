@@ -595,6 +595,69 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     );
   });
 
+
+  it("uses inherited Atom and JSON Feed default authors as ownership evidence", () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Bob Smith Essays</title>
+        <author><name>Bob Smith</name></author>
+        <entry><title>Bob Essay One</title><link href="https://mixed.example/bob/essay-one"/><updated>2026-01-01T00:00:00Z</updated></entry>
+        <entry><title>Bob Essay Two</title><link href="https://mixed.example/bob/essay-two"/><updated>2026-01-02T00:00:00Z</updated></entry>
+      </feed>`;
+    const atomParsed = parseFeedDocument(
+      atom,
+      "https://mixed.example/authors/alice-chen/feed.atom",
+      "application/atom+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(atomParsed?.articles.length, 0, "inherited conflicting Atom default authors must be filtered");
+    assert.equal(isFeedAuthoredByTarget(atomParsed, "Alice Chen"), false);
+
+    const jsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Bob Smith Essays",
+      authors: [{ name: "Bob Smith" }],
+      items: [1, 2].map((index) => ({
+        id: `https://mixed.example/bob/json-essay-${index}`,
+        url: `https://mixed.example/bob/json-essay-${index}`,
+        title: `Bob JSON Essay ${index}`,
+        date_published: "2026-01-01T00:00:00Z",
+      })),
+    });
+    const jsonParsed = parseFeedDocument(
+      jsonFeed,
+      "https://mixed.example/authors/alice-chen/feed.json",
+      "application/feed+json",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(jsonParsed?.articles.length, 0, "inherited conflicting JSON Feed default authors must be filtered");
+    assert.equal(isFeedAuthoredByTarget(jsonParsed, "Alice Chen"), false);
+
+    const overrideJsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Mixed Essays",
+      authors: [{ name: "Bob Smith" }],
+      items: [{
+        id: "https://mixed.example/alice/override-essay",
+        url: "https://mixed.example/alice/override-essay",
+        title: "Alice Override Essay",
+        date_published: "2026-01-01T00:00:00Z",
+        authors: [{ name: "Alice Chen" }],
+      }],
+    });
+    const overrideParsed = parseFeedDocument(
+      overrideJsonFeed,
+      "https://mixed.example/authors/alice-chen/feed.json",
+      "application/feed+json",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(overrideParsed?.articles.length, 1, "explicit item authors must override the feed default");
+    assert.equal(isFeedAuthoredByTarget(overrideParsed, "Alice Chen"), true);
+  });
+
   it("preserves Media RSS audio playback links without an enclosure", () => {
     const rss = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
