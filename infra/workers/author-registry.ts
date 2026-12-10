@@ -2271,6 +2271,23 @@ async function enrichDedupKey(domain: string, authorName: string): Promise<strin
   return `authors/enqueue-dedup/${hash}.json`;
 }
 
+
+async function authorEnrichJobEvidenceKey(job: {
+  articleUrl?: string | null;
+  handle?: string | null;
+  profileUrl?: string | null;
+  homepageUrl?: string | null;
+  feedUrl?: string | null;
+}): Promise<string> {
+  return sha256Hex(JSON.stringify({
+    articleUrl: (job.articleUrl || "").trim(),
+    handle: (job.handle || "").trim(),
+    profileUrl: (job.profileUrl || "").trim(),
+    homepageUrl: (job.homepageUrl || "").trim(),
+    feedUrl: (job.feedUrl || "").trim(),
+  }));
+}
+
 export async function enqueueAuthorEnrichJob(
   env: AuthorRegistryEnv | undefined,
   job: {
@@ -2302,15 +2319,18 @@ export async function enqueueAuthorEnrichJob(
 
   const bucket = env?.CONTENT_BUCKET;
   const dedupKey = await enrichDedupKey(cleanDomain, cleanName || job.handle || "");
+  const evidenceKey = await authorEnrichJobEvidenceKey(job);
   if (bucket && job.bypassDedup !== true) {
     try {
       const existing = await bucket.get(dedupKey);
       if (existing) {
-        const parsed = (await existing.json()) as { enqueued_at?: number; status?: string };
-        if (
-          (!parsed.status || parsed.status === "queued") &&
+        const parsed = (await existing.json()) as { enqueued_at?: number; status?: string; evidence_key?: string };
+        const withinCooldown =
           typeof parsed.enqueued_at === "number" &&
-          Date.now() - parsed.enqueued_at < (job.dedupTtlMs ?? AUTHOR_ENRICH_DEDUP_TTL_MS)
+          Date.now() - parsed.enqueued_at < (job.dedupTtlMs ?? AUTHOR_ENRICH_DEDUP_TTL_MS);
+        if (
+          withinCooldown &&
+          (!parsed.status || parsed.status === "queued" || !parsed.evidence_key || parsed.evidence_key === evidenceKey)
         ) {
           return { enqueued: false, reason: "dedup_cooldown" };
         }
@@ -2346,7 +2366,7 @@ export async function enqueueAuthorEnrichJob(
       // immediate repeated trigger cannot slip through before the negative-cache object exists.
       await bucket.put(
         dedupKey,
-        JSON.stringify({ enqueued_at: Date.now(), idempotency_key: idempotencyKey, status: "queued" }),
+        JSON.stringify({ enqueued_at: Date.now(), idempotency_key: idempotencyKey, status: "queued", evidence_key: evidenceKey }),
         { httpMetadata: { contentType: "application/json; charset=utf-8" } }
       );
     }
@@ -2365,7 +2385,8 @@ async function writeAuthorEnrichDedupStatus(
   domain: string,
   authorName: string,
   handle: string | null | undefined,
-  status: "completed" | "failed" | "queued"
+  status: "completed" | "failed" | "queued",
+  evidenceKey?: string
 ): Promise<void> {
   const bucket = env?.CONTENT_BUCKET;
   if (!bucket) return;
@@ -2373,7 +2394,7 @@ async function writeAuthorEnrichDedupStatus(
     const key = await enrichDedupKey(domain, authorName || handle || "");
     await bucket.put(
       key,
-      JSON.stringify({ enqueued_at: Date.now(), status }),
+      JSON.stringify({ enqueued_at: Date.now(), status, ...(evidenceKey ? { evidence_key: evidenceKey } : {}) }),
       { httpMetadata: { contentType: "application/json; charset=utf-8" } }
     );
   } catch {
@@ -2408,13 +2429,13 @@ export async function processAuthorEnrichQueueBatch(
     try {
       await enricher(body, env, ctx);
       message.ack();
-      await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "completed");
+      await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "completed", await authorEnrichJobEvidenceKey(body));
       succeeded += 1;
     } catch {
       const attempts = typeof message.attempts === "number" ? message.attempts : 1;
       if (attempts >= AUTHOR_ENRICH_MAX_ATTEMPTS) {
         message.ack();
-        await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "failed");
+        await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "failed", await authorEnrichJobEvidenceKey(body));
         dropped += 1;
       } else {
         message.retry({ delaySeconds: Math.min(300, 30 * attempts) });

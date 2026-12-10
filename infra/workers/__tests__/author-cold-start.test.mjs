@@ -535,6 +535,13 @@ describe("author cold-start selection", () => {
     };
     await processAuthorEnrichQueueBatch([message], env, undefined, async () => {});
     assert.equal(message.acked, true);
+    const repeated = await enqueueAuthorEnrichJob(env, {
+      domain: "writer.example",
+      authorName: "Finished Writer",
+      trigger: "incomplete_revalidate",
+    });
+    assert.equal(repeated.enqueued, false);
+    assert.equal(repeated.reason, "dedup_cooldown");
     const second = await enqueueAuthorEnrichJob(env, {
       domain: "writer.example",
       authorName: "Finished Writer",
