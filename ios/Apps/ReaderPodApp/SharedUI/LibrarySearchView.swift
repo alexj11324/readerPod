@@ -598,7 +598,6 @@ private struct SearchResultRowView: View {
     }
 
     var body: some View {
-        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
         let sourceLabel = item.effectiveBylineDisplay
         let safeMinutes = max(1, item.estimatedMinutes)
         let isCompleted = item.progressRatio >= 0.95
@@ -608,13 +607,10 @@ private struct SearchResultRowView: View {
             : "\(safeMinutes) min"
 
         HStack(alignment: .top, spacing: 12) {
-            SourceFaviconView(
-                domain: item.effectivePublisherDomain,
-                fallbackTitle: sourceLabel.isEmpty ? item.title : sourceLabel,
-                artworkURL: artwork.url,
+            EntityLeadingArtworkView(
+                descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item),
                 size: 40,
-                cornerRadius: 10,
-                isCircular: artwork.isCircular
+                cornerRadius: 10
             )
 
             VStack(alignment: .leading, spacing: 5) {
@@ -1033,18 +1029,15 @@ private struct CollectionArticleRowView: View {
     }
 
     var body: some View {
-        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
+        let imageDescriptor = ArticleEditorialMetadata.rowImageDescriptor(for: item)
         let sourceLabel = item.effectiveBylineDisplay
         let excerpt = previewStyle == .summary ? ArticleEditorialMetadata.displayExcerpt(for: item) : ""
 
         HStack(alignment: .top, spacing: 12) {
-            SourceFaviconView(
-                domain: item.effectivePublisherDomain,
-                fallbackTitle: sourceLabel.isEmpty ? item.title : sourceLabel,
-                artworkURL: artwork.url,
+            EntityLeadingArtworkView(
+                descriptor: imageDescriptor,
                 size: 40,
-                cornerRadius: 10,
-                isCircular: artwork.isCircular
+                cornerRadius: 10
             )
 
             VStack(alignment: .leading, spacing: 4) {

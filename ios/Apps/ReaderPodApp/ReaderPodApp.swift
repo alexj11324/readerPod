@@ -41,6 +41,7 @@ struct ReaderPodApp: App {
         case paywallSafari(URL)
         case proPaywall
         case subscriptions
+        case addSources(SourceAddRoute)
         case signIn(reauthenticate: Bool)
 
         var id: String {
@@ -53,6 +54,8 @@ struct ReaderPodApp: App {
                 return "proPaywall"
             case .subscriptions:
                 return "subscriptions"
+            case .addSources(let route):
+                return "addSources-\(route.id)"
             case .signIn(let reauthenticate):
                 return reauthenticate ? "signIn-reauth" : "signIn"
             }
@@ -319,6 +322,21 @@ struct ReaderPodApp: App {
                         }
                     }
                 }
+                .onChange(of: store.sourceAddCoordinator.activeRoute) { _, route in
+                    if let route {
+                        presentSheet(.addSources(route))
+                    } else {
+                        if case .addSources = pendingSheetAfterDismiss {
+                            pendingSheetAfterDismiss = nil
+                        }
+                        if case .addSources = pendingSheetAfterCoverDismiss {
+                            pendingSheetAfterCoverDismiss = nil
+                        }
+                        if case .addSources = activeSheet {
+                            activeSheet = nil
+                        }
+                    }
+                }
                 .onChange(of: store.isPresentingProfileSheet) { _, isPresenting in
                     if isPresenting {
                         presentCover(.profile)
@@ -406,6 +424,8 @@ struct ReaderPodApp: App {
                                         }
                                     }
                             }
+                        case .addSources(let route):
+                            AddSourcesView(store: store, initialRoute: route)
                         case .signIn(let reauthenticate):
                             SignInSheet(store: store, reauthenticate: reauthenticate) {
                                 activeSheet = nil
@@ -457,6 +477,8 @@ struct ReaderPodApp: App {
             presentSheet(.paywallNotice(paywallItem))
         } else if store.isPresentingProPaywall {
             presentSheet(.proPaywall)
+        } else if let route = store.sourceAddCoordinator.activeRoute {
+            presentSheet(.addSources(route))
         } else if store.isPresentingSubscriptions {
             presentSheet(.subscriptions)
         }
@@ -590,6 +612,11 @@ struct ReaderPodApp: App {
             if pendingSheetAfterDismiss != .subscriptions {
                 store.isPresentingSubscriptions = false
             }
+        case .addSources:
+            if case .addSources = pendingSheetAfterDismiss {
+                break
+            }
+            store.sourceAddCoordinator.dismiss()
         case .signIn, nil:
             break
         }
@@ -709,6 +736,7 @@ struct ReaderPodApp: App {
         store.isPresentingProfileSheet = false
         store.isPresentingProPaywall = false
         store.isPresentingSubscriptions = false
+        store.sourceAddCoordinator.dismiss()
         store.isPresentingSaveLinkSheet = false
         store.isPresentingOnboardingReplay = false
         store.isPresentingRootAudioSheet = false
@@ -919,6 +947,7 @@ private struct AdaptiveRootView: View {
         store.isPresentingProfileSheet = false
         store.isPresentingProPaywall = false
         store.isPresentingSubscriptions = false
+        store.sourceAddCoordinator.dismiss()
         store.isPresentingSaveLinkSheet = false
         store.isPresentingOnboardingReplay = false
         debugRoute = (target == "live" || target == "reset") ? nil : target
@@ -1118,6 +1147,11 @@ private struct AdaptiveRootView: View {
             NavigationStack {
                 DiscoverWritersView(store: store, onToast: { _ in })
             }
+        case "add_sources":
+            AddSourcesView(
+                store: store,
+                initialRoute: .hub(initialTab: .feedsAndWriters)
+            )
         case "save_link":
             NavigationStack {
                 QueueListView(store: store)
@@ -1414,6 +1448,7 @@ private struct ReaderPodCommands: Commands {
         store.isPresentingProfileSheet = false
         store.isPresentingProPaywall = false
         store.isPresentingSubscriptions = false
+        store.sourceAddCoordinator.dismiss()
         store.isPresentingSaveLinkSheet = false
         store.isPresentingOnboardingReplay = false
         store.isPresentingRootAudioSheet = false

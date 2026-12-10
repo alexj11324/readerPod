@@ -250,6 +250,10 @@ public enum AuthorDirectory {
         migrateLegacyDefaults: true
     )
 
+    private nonisolated static let batchHydrationCoordinator = AuthorBatchHydrationCoordinator(
+        maxBatchSize: AuthorBatchHydrationCoordinator.defaultMaxBatchSize
+    )
+
     // MARK: - Domain Normalization & Nonisolated Seed Lookup
 
     public nonisolated static func normalizedDomain(from raw: String) -> String {
@@ -331,7 +335,8 @@ public enum AuthorDirectory {
         hasMore: Bool? = nil,
         nextCursor: String? = nil,
         contentKinds: [String]? = nil,
-        sourceDomains: [String]? = nil
+        sourceDomains: [String]? = nil,
+        bibliographyExhausted: Bool? = nil
     ) {
         guard isPersonalSite else { return }
         cacheStore.recordDiscovered(
@@ -353,7 +358,8 @@ public enum AuthorDirectory {
             hasMore: hasMore,
             nextCursor: nextCursor,
             contentKinds: contentKinds,
-            sourceDomains: sourceDomains
+            sourceDomains: sourceDomains,
+            bibliographyExhausted: bibliographyExhausted
         )
     }
 
@@ -401,6 +407,76 @@ public enum AuthorDirectory {
         }
     }
 
+    /// Bounded, read-only R2 batch hydration (`POST /v1/authors/batch`, <= 25 writers/request)
+    /// for Discover Writers, Writer Categories, Search, and Following lists.
+    ///
+    /// Guarantees:
+    /// - Zero network calls for writers already present in positive or negative TTL cache.
+    /// - Concurrent calls deduplicate in-flight keys automatically.
+    /// - Zero upstream scrapes or paid Firecrawl calls (Edge endpoint is strictly R2 read-only).
+    @discardableResult
+    public static func hydrateWritersBatch(_ items: [AuthorBatchLookupItem]) async -> Int {
+        let claim = batchHydrationCoordinator.claimBatches(
+            for: items,
+            avatarStore: AuthorAvatarCache.sharedStore
+        )
+        guard !claim.batches.isEmpty else { return 0 }
+        defer { batchHydrationCoordinator.finish(keys: claim.claimedKeys) }
+
+        let timer = ReliabilityOperationTimer()
+        let endpoint = LiveServicesManager.apiBaseURL
+            .appendingPathComponent("authors")
+            .appendingPathComponent("batch")
+
+        var totalHydrated = 0
+        var hadNetworkFailure = false
+        for batch in claim.batches {
+            guard !Task.isCancelled else { break }
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 8
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let body = try? JSONEncoder().encode(AuthorBatchLookupRequestDTO(authors: batch)) else {
+                continue
+            }
+            request.httpBody = body
+
+            do {
+                let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    hadNetworkFailure = true
+                    continue
+                }
+                let decoded = try JSONDecoder().decode(AuthorBatchLookupResponseDTO.self, from: data)
+                let hydrated = batchHydrationCoordinator.apply(
+                    response: decoded,
+                    requestedItems: batch,
+                    avatarStore: AuthorAvatarCache.sharedStore,
+                    registryStore: cacheStore
+                )
+                totalHydrated += hydrated
+            } catch {
+                hadNetworkFailure = true
+                logger.debug("Read-only author batch hydration skipped: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        if totalHydrated > 0 {
+            AuthorAvatarRegistryObserver.shared.notifyUpdated()
+        }
+
+        LiveServicesManager.reliabilityTelemetry.recordAuthorAvatarResolved(
+            operationID: timer.operationID,
+            resolutionSource: totalHydrated > 0 ? .verifiedPortrait : (hadNetworkFailure ? .none : .monogramFallback),
+            result: totalHydrated > 0 ? .success : (hadNetworkFailure ? .failure : .fallback),
+            cacheHit: totalHydrated > 0 ? .network : .none,
+            durationMS: timer.elapsedMilliseconds(),
+            networkState: hadNetworkFailure ? .unknown : .online
+        )
+        return totalHydrated
+    }
+
     public static func clearCache() {
         cacheStore.clearCache()
     }
@@ -430,6 +506,7 @@ public enum AuthorDirectory {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "GET"
         request.timeoutInterval = 12
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
@@ -491,6 +568,7 @@ public enum AuthorDirectory {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "GET"
         request.timeoutInterval = 18
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
@@ -592,6 +670,7 @@ public enum AuthorDirectory {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "GET"
         request.timeoutInterval = 18
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
@@ -662,7 +741,8 @@ public enum AuthorDirectory {
                 hasMore: entityProfile.hasMore,
                 nextCursor: entityProfile.nextCursor,
                 contentKinds: entityProfile.contentKinds,
-                sourceDomains: entityProfile.sourceDomains
+                sourceDomains: entityProfile.sourceDomains,
+                bibliographyExhausted: entityProfile.bibliographyExhausted
             )
         }
 
@@ -696,7 +776,8 @@ public enum AuthorDirectory {
                 hasMore: entityProfile.hasMore,
                 nextCursor: entityProfile.nextCursor,
                 contentKinds: entityProfile.contentKinds,
-                sourceDomains: entityProfile.sourceDomains
+                sourceDomains: entityProfile.sourceDomains,
+                bibliographyExhausted: entityProfile.bibliographyExhausted
             )
         } else {
             recordWriterProfile(
@@ -1428,24 +1509,57 @@ public enum AuthorDirectory {
         isMultiAuthorHost: Bool,
         normalizedDomain: String,
         displayAuthorName: String,
-        authorName: String
+        authorName: String,
+        authorID: String? = nil
     ) -> FeedSubscriptionItem? {
+        let cleanAuthorID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !cleanAuthorID.isEmpty,
+           let byAuthorID = subscriptions.first(where: {
+               $0.authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleanAuthorID
+           }) {
+            return byAuthorID
+        }
+
         if let feedURL = resolvedFeedURL {
-            let normalizedTargetFeed = normalizeFeedURL(feedURL)
+            let normalizedTargetFeed = AuthorIdentityMatcher.normalizedFeedURL(feedURL)
             if !normalizedTargetFeed.isEmpty,
-               let byFeed = subscriptions.first(where: { normalizeFeedURL($0.feedURL) == normalizedTargetFeed }) {
+               let byFeed = subscriptions.first(where: {
+                   AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) == normalizedTargetFeed
+               }) {
                 return byFeed
             }
         }
+
+        let normDisplay = AuthorIdentityMatcher.normalizedAuthorName(displayAuthorName)
+        let normRaw = AuthorIdentityMatcher.normalizedAuthorName(authorName)
+        let cleanTargetDomain = Self.normalizedDomain(from: normalizedDomain)
+
         return subscriptions.first { sub in
+            let subDomain = Self.normalizedDomain(from: sub.siteDomain)
+            let subAuthorID = sub.authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if !cleanAuthorID.isEmpty && !subAuthorID.isEmpty && cleanAuthorID != subAuthorID {
+                return false
+            }
+
+            // 1. Personal single-author site match by exact domain (never on multi-author/shared hosts)
             if !isMultiAuthorHost,
-               !normalizedDomain.isEmpty,
+               !cleanTargetDomain.isEmpty,
+               !AuthorIdentityMatcher.isSharedHostingDomain(cleanTargetDomain),
                !isMultiAuthorFeedURL(sub.feedURL),
-               Self.normalizedDomain(from: sub.siteDomain) == normalizedDomain {
+               subDomain == cleanTargetDomain {
                 return true
             }
-            return sub.title.caseInsensitiveCompare(displayAuthorName) == .orderedSame
-                || sub.title.caseInsensitiveCompare(authorName) == .orderedSame
+
+            // 2. Composite (domain + normalized author name) match — prevents same-name collisions across domains
+            let subNormTitle = AuthorIdentityMatcher.normalizedAuthorName(sub.title)
+            let nameMatches = (!normDisplay.isEmpty && subNormTitle == normDisplay)
+                || (!normRaw.isEmpty && subNormTitle == normRaw)
+            guard nameMatches else { return false }
+
+            if !cleanTargetDomain.isEmpty && !subDomain.isEmpty {
+                return subDomain == cleanTargetDomain
+            }
+            return cleanTargetDomain.isEmpty
         }
     }
 

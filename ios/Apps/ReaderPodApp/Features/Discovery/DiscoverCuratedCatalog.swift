@@ -80,15 +80,31 @@ public enum ArticleEditorialMetadata {
         return caption.isEmpty ? nil : caption
     }
 
-    public static func rowArtwork(for item: LibraryItemViewModel) -> (url: URL?, isCircular: Bool) {
+    /// Explicit 4-Class leading media resolver for article rows (Inbox, Queue, Search, Notebook):
+    /// 1. Article Artwork (`cover` / first inline `image`)
+    /// 2. Newsletter Badge (authorized email / forwarded / newsletter items)
+    /// 3. Verified Writer Portrait (explicit `authorAvatarURL` or strictly scoped `AuthorAvatarCache` / personal-site portrait)
+    /// 4. Publisher Logo (`SourceFaviconView(..., preferSiteIconOnly: true)`)
+    public static func rowImageDescriptor(for item: LibraryItemViewModel) -> EntityRowImageDescriptor {
         if let hero = heroImageURL(for: item) {
-            return (hero, false)
+            return .articleArtwork(hero)
         }
+
         let effectiveDomain = item.effectivePublisherDomain
+        let cleanDomain = AuthorIdentityMatcher.normalizedDomain(from: effectiveDomain)
         let trimmedAuthor = item.effectiveBylineDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isNewsletter = ReaderPodAppStore.isEmailNewsletterItem(item)
+            || item.tags.contains(where: { $0.localizedCaseInsensitiveContains("newsletter") })
+        if isNewsletter {
+            return .newsletterSender(
+                senderName: trimmedAuthor.isEmpty ? item.title : trimmedAuthor,
+                domain: cleanDomain,
+                iconURL: nil
+            )
+        }
+
         let isVerifiedPersonalSite = AuthorDirectory.curatedSeedProfile(forDomain: effectiveDomain)?.isPersonalSite == true
             || AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedAuthor)?.isPersonalSite == true
-
         let isPublicationByline: Bool = {
             guard !isVerifiedPersonalSite else { return false }
             if trimmedAuthor.isEmpty { return true }
@@ -113,36 +129,73 @@ public enum ArticleEditorialMetadata {
             return false
         }()
 
-        if isPublicationByline {
-            return (nil, false)
+        if !isPublicationByline {
+            if let rawAvatar = item.authorAvatarURL,
+               let url = URL(string: rawAvatar),
+               !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
+                return .writerPortrait(
+                    authorID: item.authorID,
+                    authorName: trimmedAuthor,
+                    domain: cleanDomain,
+                    avatarURL: url
+                )
+            }
+            if let cached = AuthorAvatarCache.url(
+                authorID: item.authorID,
+                itemID: item.id,
+                authorName: trimmedAuthor,
+                domain: cleanDomain
+            ), !LiveWebArticleExtractor.isWrapperAppIconURL(cached) {
+                return .writerPortrait(
+                    authorID: item.authorID,
+                    authorName: trimmedAuthor,
+                    domain: cleanDomain,
+                    avatarURL: cached
+                )
+            }
+            if !cleanDomain.isEmpty,
+               let seed = AuthorDirectory.curatedSeedProfile(forDomain: cleanDomain),
+               seed.isPersonalSite,
+               AuthorRegistryCacheStore.isAuthorNameCompatible(requested: trimmedAuthor, candidate: seed.displayName),
+               let raw = seed.avatarURL,
+               let url = URL(string: raw) {
+                return .writerPortrait(
+                    authorID: seed.authorID ?? item.authorID,
+                    authorName: trimmedAuthor.isEmpty ? seed.displayName : trimmedAuthor,
+                    domain: cleanDomain,
+                    avatarURL: url
+                )
+            }
+            if let seed = AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedAuthor),
+               seed.isPersonalSite,
+               let raw = seed.avatarURL,
+               let url = URL(string: raw) {
+                return .writerPortrait(
+                    authorID: seed.authorID ?? item.authorID,
+                    authorName: trimmedAuthor.isEmpty ? seed.displayName : trimmedAuthor,
+                    domain: cleanDomain,
+                    avatarURL: url
+                )
+            }
         }
 
-        if let rawAvatar = item.authorAvatarURL,
-           let url = URL(string: rawAvatar),
-           !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
-            return (url, true)
+        return .publisherLogo(
+            domain: cleanDomain,
+            title: trimmedAuthor.isEmpty ? item.title : trimmedAuthor
+        )
+    }
+
+    public static func rowArtwork(for item: LibraryItemViewModel) -> (url: URL?, isCircular: Bool) {
+        switch rowImageDescriptor(for: item) {
+        case .articleArtwork(let url):
+            return (url, false)
+        case .writerPortrait(_, _, _, let avatarURL):
+            return (avatarURL, avatarURL != nil)
+        case .newsletterSender(_, _, let iconURL):
+            return (iconURL, false)
+        case .publisherLogo:
+            return (nil, false)
         }
-        if let cached = AuthorAvatarCache.url(
-            authorID: item.authorID,
-            itemID: item.id,
-            authorName: item.authorsDisplay,
-            domain: effectiveDomain
-        ), !LiveWebArticleExtractor.isWrapperAppIconURL(cached) {
-            return (cached, true)
-        }
-        if let seed = AuthorDirectory.curatedSeedProfile(forDomain: effectiveDomain),
-           seed.isPersonalSite,
-           let raw = seed.avatarURL,
-           let url = URL(string: raw) {
-            return (url, true)
-        }
-        if let seed = AuthorDirectory.curatedSeedProfile(forAuthorName: item.authorsDisplay),
-           seed.isPersonalSite,
-           let raw = seed.avatarURL,
-           let url = URL(string: raw) {
-            return (url, true)
-        }
-        return (nil, false)
     }
 
     public static func displayExcerpt(for item: LibraryItemViewModel) -> String {
