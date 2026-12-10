@@ -67,15 +67,15 @@ function buildSampleArchiveMarkdown(pageNum, count, domain = "example-daily.org"
 describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Deterministic Parser", () => {
   it("resolves Firecrawl v2 transport (CF AI Gateway BYOK primary without Authorization header, direct /v2 fallback, fail-closed unconfigured)", () => {
     assert.equal(FIRECRAWL_CLOUD_BASE_URL, "https://api.firecrawl.dev/v2");
-    assert.equal(FIRECRAWL_TRIGGER_MIN_ARTICLES, 5);
+    assert.equal(FIRECRAWL_TRIGGER_MIN_ARTICLES, 20);
     assert.equal(TARGET_INITIAL_ARTICLES, 20);
     assert.equal(MAX_FIRECRAWL_SEARCH_LIMIT, 10);
 
-    // Cost-saving Layer 2 trigger gate: < 5 works OR missing avatar
-    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 5 }), false);
-    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 12 }), false);
-    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 4 }), true);
-    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: null, articlesCount: 8 }), true);
+    // Cost-saving Layer 2 trigger gate: < 20 textual works OR missing avatar.
+    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 20 }), false);
+    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 24 }), false);
+    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: "https://cdn.example/a.jpg", articlesCount: 19 }), true);
+    assert.equal(shouldTriggerFirecrawlFallback({ avatarUrl: null, articlesCount: 20 }), true);
 
     const byok = resolveFirecrawlTransport({
       CF_AIG_TOKEN: "tok-aig",
@@ -591,20 +591,37 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       assert.equal(inc.skippedAlreadyFetchedCount, 1);
       assert.equal(calledUrls.length, 0);
 
-      // 5. Cost-saving trigger gate: Layer 1 already has avatar + >= 5 works -> 0 Firecrawl calls!
+      // 5. Cost-saving trigger gate: Layer 1 already has avatar + >= 20 textual works -> 0 Firecrawl calls!
       const gated = await enrichAuthorViaFirecrawl(
         {
           authorName: "Jane Doe",
           domain: "example-daily.org",
           isPersonalSite: false,
           existingAvatarUrl: "https://cdn.example-daily.org/jane.jpg",
-          existingArticlesCount: 5,
+          existingArticlesCount: 20,
         },
         env
       );
       assert.equal(gated.usedFirecrawl, false);
       assert.deepEqual(gated.endpointsUsed, []);
       assert.equal(calledUrls.length, 0);
+
+      // 6. Podcast/video URL volume must never satisfy the textual-work target. Even when 20
+      // podcast URLs already exist, an explicit textual count of 0 still triggers cross-web discovery.
+      const podcastOnly = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Jane Doe",
+          domain: "example-daily.org",
+          isPersonalSite: false,
+          existingAvatarUrl: "https://cdn.example-daily.org/jane.jpg",
+          existingArticlesCount: 0,
+          existingArticleUrls: Array.from({ length: 20 }, (_, i) => `https://podcasts.apple.com/episode-${i + 1}`),
+        },
+        env
+      );
+      assert.equal(podcastOnly.usedFirecrawl, true);
+      assert.ok(podcastOnly.endpointsUsed.includes("search"));
+      assert.ok(calledUrls.some((call) => call.url === "https://api.firecrawl.dev/v2/search"));
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -738,6 +755,68 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       // Fetched profile page recorded in ledger; unseen pagination URL preserved for bottom-scroll!
       assert.ok(res.fetchedPageUrls.includes("https://primary-paper.example/profile/elena-vance"));
       assert.ok(res.nextArchiveUrls.includes("https://primary-paper.example/profile/elena-vance?page=2"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("continues across multiple distinct authoritative author profiles while textual works remain below 20", async () => {
+    const originalFetch = globalThis.fetch;
+    const scrapedProfileUrls = [];
+    const profileUrls = [
+      "https://primary-paper.example/author/elena-vance",
+      "https://second-magazine.example/by/elena-vance",
+      "https://third-journal.example/writers/elena-vance",
+    ];
+
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          return Response.json({
+            success: true,
+            data: {
+              web: profileUrls.map((profileUrl, i) => ({
+                title: `Elena Vance | Profile ${i + 1}`,
+                url: profileUrl,
+              })),
+              news: [],
+            },
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          scrapedProfileUrls.push(body?.url);
+          const host = new URL(body.url).hostname.replace(/^www\./, "");
+          return Response.json({
+            success: true,
+            data: {
+              markdown: buildSampleArchiveMarkdown(1, 1, host, "elena-vance"),
+              links: [],
+              metadata: { sourceURL: body.url, author: "Elena Vance" },
+            },
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Elena Vance",
+          domain: "primary-paper.example",
+          isPersonalSite: false,
+          existingArticlesCount: 0,
+        },
+        { FIRECRAWL_API_KEY: "fc-multi-profile-test" }
+      );
+
+      assert.deepEqual(scrapedProfileUrls, profileUrls);
+      assert.equal(res.articles.filter((a) => a.content_kind === "article").length, 6);
+      assert.ok(res.sameAs.includes("https://second-magazine.example/by/elena-vance"));
+      assert.ok(res.sameAs.includes("https://third-journal.example/writers/elena-vance"));
     } finally {
       globalThis.fetch = originalFetch;
     }
