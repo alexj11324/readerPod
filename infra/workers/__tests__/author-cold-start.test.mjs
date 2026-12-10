@@ -129,14 +129,14 @@ function sharedPublicationMockFetch(publications) {
       if (url === "https://substack.com/api/v1/category/leaderboard/96/paid?page=1") {
         return Response.json({
           more: false,
-          items: publications.map((publication) => ({
+          items: publications.map((publication, publicationIndex) => ({
             publication: {
               name: publication.name,
               base_url: publication.baseUrl,
-              primary_user_id: 42,
-              contributors: [{ user_id: 42, owner: true, name: publication.ownerName || "Shared Writer", handle: publication.ownerHandle || "sharedwriter" }],
+              primary_user_id: publication.ownerId || 42 + publicationIndex,
+              contributors: [{ user_id: publication.ownerId || 42 + publicationIndex, owner: true, name: publication.ownerName || "Shared Writer", handle: publication.ownerHandle || "sharedwriter" }],
             },
-            user: { id: 42, name: publication.ownerName || "Shared Writer", handle: publication.ownerHandle || "sharedwriter" },
+            user: { id: publication.ownerId || 42 + publicationIndex, name: publication.ownerName || "Shared Writer", handle: publication.ownerHandle || "sharedwriter" },
           })),
         });
       }
@@ -384,6 +384,25 @@ describe("author cold-start selection", () => {
     assert.ok(archiveCandidate.evidence.some((entry) => entry.kind === "catalog_article" && entry.canonical_url === archiveCandidate.article_url));
     assert.equal(result.rejected.length, 1);
     assert.equal(result.rejected[0]?.reason, "author_profile_biography_missing");
+  });
+
+
+  it("deduplicates one Substack person across multiple publications while preserving source evidence", async () => {
+    const mock = sharedPublicationMockFetch([
+      { name: "One Publication", baseUrl: "https://one.substack.com", ownerId: 42 },
+      { name: "Two Publication", baseUrl: "https://two.substack.com", ownerId: 42 },
+    ]);
+    const result = await fetchSubstackLeaderboardCandidates({
+      maxCategories: 1,
+      maxPagesPerCategory: 1,
+      minIntervalMs: 0,
+      fetchImpl: mock.fetch,
+      nowIso: "2026-12-10T00:00:00.000Z",
+    });
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Shared Writer");
+    const feedEvidence = result.candidates[0]?.evidence.filter((entry) => entry.kind === "author_feed").map((entry) => entry.url);
+    assert.deepEqual(feedEvidence, ["https://one.substack.com/feed", "https://two.substack.com/feed"]);
   });
 
   it("extracts auditable Medium authors only when the article exposes a verified Medium handle", async () => {

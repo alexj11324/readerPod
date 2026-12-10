@@ -590,10 +590,26 @@ export async function fetchSubstackLeaderboardCandidates(options: {
             input_priority: inputPriority,
           };
           inputPriority += 1;
-          const dedupeKey = `${String(person.id || "")}:${domain}`;
+          const personId = String(person.id || person.user_id || normalizeNameKey(authorName));
+          const dedupeKey = `substack-user:${personId}`;
           const existing = byIdentity.get(dedupeKey);
-          if (!existing || (candidate.original_rank || 9999) < (existing.original_rank || 9999)) {
+          if (!existing) {
             byIdentity.set(dedupeKey, candidate);
+          } else {
+            for (const item of candidate.evidence) {
+              if (!existing.evidence.some((current) => current.kind === item.kind && current.url === item.url)) {
+                existing.evidence.push(item);
+              }
+            }
+            existing.input_priority = Math.min(existing.input_priority, candidate.input_priority);
+            if ((candidate.original_rank || 9999) < (existing.original_rank || 9999)) {
+              existing.original_rank = candidate.original_rank;
+              existing.topic = candidate.topic;
+              existing.primary_domain = candidate.primary_domain;
+              existing.homepage_url = candidate.homepage_url;
+              existing.feed_url = candidate.feed_url;
+              existing.article_url = candidate.article_url;
+            }
           }
         }
         if (!payload?.more) break;
