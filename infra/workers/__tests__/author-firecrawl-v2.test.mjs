@@ -851,6 +851,42 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     assert.equal(
       hasExplicitAuthorAttribution(
         {
+          title: "Editor-credit archive card article",
+          url: "https://news.example/2025/01/04/editor-credit-archive-card-article",
+          summary: "Byline: Written by Jane Doe and edited by John Smith",
+        },
+        "John Smith"
+      ),
+      false,
+      "an editing role after the writer byline is not article authorship evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Trailing photo-credit archive card article",
+          url: "https://news.example/2025/01/04/trailing-photo-credit-archive-card-article",
+          summary: "Byline: Jane Doe (photo credit)",
+        },
+        "Jane Doe"
+      ),
+      false,
+      "a photo-credit role qualifier after the name is not writer evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Editor-credit writer archive card article",
+          url: "https://news.example/2025/01/04/editor-credit-writer-archive-card-article",
+          summary: "Byline: Written by Jane Doe and edited by John Smith",
+        },
+        "Jane Doe"
+      ),
+      true,
+      "the writer remains valid when a later editor is credited"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
           title: "Unicode-equivalent archive card article",
           url: "https://news.example/2025/01/04/unicode-equivalent-archive-card-article",
           summary: "Byline: Sinéad O’Neill",

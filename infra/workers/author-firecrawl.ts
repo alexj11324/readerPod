@@ -3375,7 +3375,13 @@ function summaryContainsStandaloneBylineLabel(summary: string | null | undefined
       const targetIndex = normalizedPart.indexOf(normalizedTarget);
       if (targetIndex < 0) continue;
       const beforeTarget = normalizedPart.slice(0, targetIndex).trim();
-      if (mediaCreditBeforeNameRe.test(part)) {
+      const afterTarget = normalizedPart.slice(targetIndex + normalizedTarget.length).trim();
+      if (
+        mediaCreditBeforeNameRe.test(beforeTarget) ||
+        /\b(?:edited|editor|editing)\b/.test(beforeTarget) ||
+        /^(?:photo|photograph|photography|illustration|image|video|credit)s?\b/.test(afterTarget) ||
+        /^(?:edited|editor|editing)\b/.test(afterTarget)
+      ) {
         continue;
       }
       const hasByBeforeTarget = /(?:^| )by(?: |$)/.test(beforeTarget);

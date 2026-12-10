@@ -15,6 +15,7 @@ import { lookupWikidataAuthorIdentity } from "./author-identity";
 import {
   buildAuthorSlug,
   discoverAuthorViaLayer1,
+  feedUrlMatchesProfilePrefix,
   isAuthorScopedFeedUrl,
   parseFeedDocument,
   type Layer1Article,
@@ -5189,7 +5190,12 @@ async function enrichMultiAuthorWriter(
         null;
     }
 
-    if (!feedUrl && profSignals.feedUrl && isAuthorScopedFeedUrl(profSignals.feedUrl, rawAuthor)) {
+    if (
+      !feedUrl &&
+      profSignals.feedUrl &&
+      (isAuthorScopedFeedUrl(profSignals.feedUrl, rawAuthor) ||
+        feedUrlMatchesProfilePrefix(profSignals.feedUrl, page.finalUrl))
+    ) {
       feedUrl = profSignals.feedUrl;
     }
     for (const u of profSignals.jsonLdSameAs) sameAs.add(u);
@@ -5381,7 +5387,9 @@ async function enrichMultiAuthorWriter(
   }
   if (
     layer1.feedUrl &&
-    (layer1.layer === "rsshub" || isAuthorScopedFeedUrl(layer1.feedUrl, rawAuthor))
+    (layer1.layer === "rsshub" ||
+      isAuthorScopedFeedUrl(layer1.feedUrl, rawAuthor) ||
+      (publisherAuthorProfileUrl ? feedUrlMatchesProfilePrefix(layer1.feedUrl, publisherAuthorProfileUrl) : false))
   ) {
     feedUrl = layer1.feedUrl;
     fetchedPageUrls.push(layer1.feedUrl);
@@ -5595,7 +5603,9 @@ async function enrichMultiAuthorWriter(
           }
           if (
             postLayer1.feedUrl &&
-            (postLayer1.layer === "rsshub" || isAuthorScopedFeedUrl(postLayer1.feedUrl, rawAuthor))
+            (postLayer1.layer === "rsshub" ||
+              isAuthorScopedFeedUrl(postLayer1.feedUrl, rawAuthor) ||
+              (fc.profileUrl ? feedUrlMatchesProfilePrefix(postLayer1.feedUrl, fc.profileUrl) : false))
           ) {
             feedUrl = postLayer1.feedUrl;
             fetchedPageUrls.push(postLayer1.feedUrl);

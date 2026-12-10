@@ -1401,6 +1401,59 @@ describe("cross-publication official archive feed discovery", () => {
     }
   });
 
+  it("persists an accepted author-branded feed beneath a custom author profile path", async () => {
+    const originalFetch = globalThis.fetch;
+    const articleUrl = "https://brandnew-paper.example/2026/r1";
+    const profileUrl = "https://brandnew-paper.example/team/claire-wu";
+    const feedUrl = "https://brandnew-paper.example/team/claire-wu/rss";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === articleUrl) {
+          return new Response(
+            `<!doctype html><html><head>
+              <script type="application/ld+json">
+                {"@type":"NewsArticle","author":{"@type":"Person","name":"Claire Wu","url":"${profileUrl}"}}
+              </script>
+            </head><body><p>Story body</p></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === profileUrl || url === `${profileUrl}/`) {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Claire Wu</title>
+              <link rel="alternate" type="application/rss+xml" href="/team/claire-wu/rss" />
+            </head><body><h1>Claire Wu</h1></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === feedUrl) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Claire Wu</title>
+              <item><title>Report 1</title><link>https://brandnew-paper.example/2026/r1</link></item>
+              <item><title>Report 2</title><link>https://brandnew-paper.example/2026/r2</link></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        `https://api.readerpod.internal/v1/authors/resolve?author=Claire%20Wu&refresh=1&url=${encodeURIComponent(articleUrl)}`
+      );
+      const resp = await handleAuthorResolve(req, undefined, {});
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.feed_url, feedUrl);
+      assert.equal(data.articles.length, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("still gives RSSHub Radar a blocked author-archive input URL", async () => {
     const originalFetch = globalThis.fetch;
     const archiveUrl = "https://www.nytimes.com/by/sven-beckert";
