@@ -1995,7 +1995,10 @@ function finalizeCanonicalMarkdownBlocks(
     } else if (raw.block_type === "divider") {
       mdFragment = "---";
     } else if (raw.md_fragment && raw.md_fragment.trim().length > 0) {
-      mdFragment = raw.md_fragment.trim();
+      mdFragment =
+        raw.block_type === "list_item"
+          ? raw.md_fragment.replace(/^\r?\n+/, "").trimEnd()
+          : raw.md_fragment.trim();
     } else {
       mdFragment = raw.plain_text.replace(/\r?\n+/g, " ").trim();
     }
