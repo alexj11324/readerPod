@@ -1486,7 +1486,16 @@ export async function lookupAuthorRegistry(
         if (cleanName && parsed.display_name && registryNamesConflict(cleanName, parsed.display_name)) {
           continue;
         }
-        const healed = healAuthorRegistryRecord(parsed as AuthorRegistryRecord);
+        const canonical = await readRecordOrAliasById(bucket, parsed.author_id);
+        const canonicalIsNewer =
+          canonical && Date.parse(canonical.updated_at || "") >= Date.parse(parsed.updated_at || "");
+        const sourceRecord = (canonicalIsNewer ? canonical : parsed) as AuthorRegistryRecord;
+        if (canonicalIsNewer) {
+          await bucket.put(key, JSON.stringify(canonical), {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+          });
+        }
+        const healed = healAuthorRegistryRecord(sourceRecord);
         const fresh = isRegistryRecordFresh(healed.record, nowMs);
         return {
           hit: true,
@@ -2297,8 +2306,9 @@ export async function enqueueAuthorEnrichJob(
     try {
       const existing = await bucket.get(dedupKey);
       if (existing) {
-        const parsed = (await existing.json()) as { enqueued_at?: number };
+        const parsed = (await existing.json()) as { enqueued_at?: number; status?: string };
         if (
+          (!parsed.status || parsed.status === "queued") &&
           typeof parsed.enqueued_at === "number" &&
           Date.now() - parsed.enqueued_at < (job.dedupTtlMs ?? AUTHOR_ENRICH_DEDUP_TTL_MS)
         ) {
@@ -2336,7 +2346,7 @@ export async function enqueueAuthorEnrichJob(
       // immediate repeated trigger cannot slip through before the negative-cache object exists.
       await bucket.put(
         dedupKey,
-        JSON.stringify({ enqueued_at: Date.now(), idempotency_key: idempotencyKey }),
+        JSON.stringify({ enqueued_at: Date.now(), idempotency_key: idempotencyKey, status: "queued" }),
         { httpMetadata: { contentType: "application/json; charset=utf-8" } }
       );
     }
@@ -2346,6 +2356,28 @@ export async function enqueueAuthorEnrichJob(
       enqueued: false,
       reason: err instanceof Error ? err.message.slice(0, 120) : "queue_send_error",
     };
+  }
+}
+
+
+async function writeAuthorEnrichDedupStatus(
+  env: AuthorRegistryEnv,
+  domain: string,
+  authorName: string,
+  handle: string | null | undefined,
+  status: "completed" | "failed" | "queued"
+): Promise<void> {
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return;
+  try {
+    const key = await enrichDedupKey(domain, authorName || handle || "");
+    await bucket.put(
+      key,
+      JSON.stringify({ enqueued_at: Date.now(), status }),
+      { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+    );
+  } catch {
+    // Queue processing must not fail only because the dedup state ledger is unavailable.
   }
 }
 
@@ -2376,11 +2408,13 @@ export async function processAuthorEnrichQueueBatch(
     try {
       await enricher(body, env, ctx);
       message.ack();
+      await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "completed");
       succeeded += 1;
     } catch {
       const attempts = typeof message.attempts === "number" ? message.attempts : 1;
       if (attempts >= AUTHOR_ENRICH_MAX_ATTEMPTS) {
         message.ack();
+        await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "failed");
         dropped += 1;
       } else {
         message.retry({ delaySeconds: Math.min(300, 30 * attempts) });

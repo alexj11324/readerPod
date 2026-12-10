@@ -8,8 +8,12 @@ import {
   selectColdStartCandidates,
 } from "../author-cold-start.ts";
 import {
+  authorRegistryByCompositeKey,
   authorResolveEnvironmentForQueueTrigger,
   computeCompositeAuthorId,
+  enqueueAuthorEnrichJob,
+  lookupAuthorRegistry,
+  processAuthorEnrichQueueBatch,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
 
@@ -341,6 +345,81 @@ describe("author cold-start selection", () => {
     ], { traditional_media: 0, substack: 0, medium: 0, independent_blog: 0, x_articles: 1 }, 1);
     assert.equal(result.selected.length, 1);
     assert.equal(result.selected[0]?.handle, "writerhandle");
+  });
+
+
+  it("uses the canonical by-id record instead of a stale cross-domain composite snapshot", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await saveColdStartRegistryRecord(bucket, {
+      updated_at: "2026-12-10T00:02:00.000Z",
+      articles: [{
+        title: "Canonical Work",
+        url: "https://one.substack.com/p/canonical-work",
+        published_at: "2026-12-10T00:01:00.000Z",
+        content_kind: "article",
+      }],
+      article_count: 1,
+    });
+    const staleKey = authorRegistryByCompositeKey("old.example", "Shared Writer");
+    await bucket.put(staleKey, JSON.stringify({
+      schema_version: 2,
+      author_id: authorId,
+      domain: "old.example",
+      display_name: "Shared Writer",
+      normalized_name: "shared writer",
+      is_personal_site: false,
+      articles: [],
+      article_count: 0,
+      source_feeds: [],
+      same_as: [],
+      cached_at: "2026-12-10T00:00:00.000Z",
+      updated_at: "2026-12-10T00:00:00.000Z",
+    }));
+    const lookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, {
+      domain: "old.example",
+      authorName: "Shared Writer",
+    });
+    assert.equal(lookup.hit, true);
+    assert.equal(lookup.record?.domain, "one.substack.com");
+    assert.equal(lookup.record?.article_count, 1);
+    const healedComposite = JSON.parse(bucket.store.get(staleKey)?.value || "{}");
+    assert.equal(healedComposite.domain, "one.substack.com");
+  });
+
+  it("marks completed enrichment jobs in dedup state so new evidence can be requeued", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+    const first = await enqueueAuthorEnrichJob(env, {
+      domain: "writer.example",
+      authorName: "Finished Writer",
+      trigger: "cold_start",
+    });
+    assert.equal(first.enqueued, true);
+    const blocked = await enqueueAuthorEnrichJob(env, {
+      domain: "writer.example",
+      authorName: "Finished Writer",
+      trigger: "cold_start",
+    });
+    assert.equal(blocked.reason, "dedup_cooldown");
+    const message = {
+      body: queue.sent[0],
+      attempts: 1,
+      ack() { this.acked = true; },
+      retry() { this.retried = true; },
+    };
+    await processAuthorEnrichQueueBatch([message], env, undefined, async () => {});
+    assert.equal(message.acked, true);
+    const second = await enqueueAuthorEnrichJob(env, {
+      domain: "writer.example",
+      authorName: "Finished Writer",
+      feedUrl: "https://writer.example/new-feed.xml",
+      trigger: "cold_start",
+      forceRefresh: true,
+    });
+    assert.equal(second.enqueued, true);
+    assert.equal(queue.sent.length, 2);
+    assert.equal(queue.sent[1]?.feedUrl, "https://writer.example/new-feed.xml");
   });
 
   it("does not spend multiple cold-start slots on publications that resolve to the same registered author", async () => {

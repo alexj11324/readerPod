@@ -672,6 +672,7 @@ function canonicalMediumArticleUrl(rawUrl: string): string {
 
 export async function fetchMediumTagCandidates(options: {
   tags?: readonly string[];
+  maxTags?: number;
   minIntervalMs?: number;
   fetchImpl?: FetchLike;
   requestCounts?: Record<string, number>;
@@ -680,14 +681,17 @@ export async function fetchMediumTagCandidates(options: {
   const fetchImpl = options.fetchImpl || fetch;
   const requestCounts = options.requestCounts || {};
   const observedAt = options.nowIso || new Date().toISOString();
-  const tags = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, 20);
+  const maxTags = Math.max(1, Math.min(50, options.maxTags ?? 30));
+  const tagQueue = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, maxTags);
+  const seenTags = new Set(tagQueue.map((tag) => tag.toLowerCase()));
   const throttleState = { nextAt: 0, minIntervalMs: Math.max(0, options.minIntervalMs ?? 200) };
   const errors: string[] = [];
   const rejected: ColdStartCandidateRejection[] = [];
   const byHandle = new Map<string, ColdStartCandidate>();
   let inputPriority = 20_000;
 
-  for (const tag of tags) {
+  for (let tagIndex = 0; tagIndex < tagQueue.length && tagIndex < maxTags; tagIndex += 1) {
+    const tag = tagQueue[tagIndex];
     const feedUrl = `https://medium.com/feed/tag/${encodeURIComponent(tag)}`;
     if (throttleState.minIntervalMs > 0) {
       const waitMs = Math.max(0, throttleState.nextAt - Date.now());
@@ -713,6 +717,14 @@ export async function fetchMediumTagCandidates(options: {
     if (!parsed) {
       errors.push(`${tag}:invalid_feed`);
       continue;
+    }
+    for (const entry of parsed.entries) {
+      for (const relatedTag of entry.categories || []) {
+        const cleanTag = relatedTag.trim().toLowerCase();
+        if (!/^[a-z0-9][a-z0-9-]{1,48}$/.test(cleanTag) || seenTags.has(cleanTag)) continue;
+        seenTags.add(cleanTag);
+        if (tagQueue.length < maxTags) tagQueue.push(cleanTag);
+      }
     }
     for (const [index, entry] of parsed.entries.entries()) {
       const authorName = (entry.primary_author || entry.authors[0] || "").trim();
@@ -800,6 +812,7 @@ export async function runColdStartAuthorSelection(
     includeMedium?: boolean;
     mediumMaxTags?: number;
     mediumMinIntervalMs?: number;
+    quotas?: Partial<Record<ColdStartCategory, number>>;
     fetchImpl?: FetchLike;
     nowIso?: string;
   } = {}
@@ -847,7 +860,7 @@ export async function runColdStartAuthorSelection(
 
   if (options.includeMedium !== false) {
     const medium = await fetchMediumTagCandidates({
-      tags: options.mediumMaxTags ? MEDIUM_COLD_START_TAGS.slice(0, options.mediumMaxTags) : MEDIUM_COLD_START_TAGS,
+      maxTags: options.mediumMaxTags,
       minIntervalMs: options.mediumMinIntervalMs,
       fetchImpl: options.fetchImpl,
       requestCounts,
@@ -862,7 +875,7 @@ export async function runColdStartAuthorSelection(
   }
 
   const maxSelections = Math.max(1, Math.min(AUTHOR_COLD_START_TARGET, options.maxSelections ?? AUTHOR_COLD_START_TARGET));
-  const selection = selectColdStartCandidates(rawCandidates, { ...AUTHOR_COLD_START_QUOTAS }, maxSelections);
+  const selection = selectColdStartCandidates(rawCandidates, { ...AUTHOR_COLD_START_QUOTAS, ...(options.quotas || {}) }, maxSelections);
   const entries: ColdStartManifestEntry[] = [];
   const dedupedAuthorIds = new Set<string>();
   let queuedCount = 0;
@@ -870,12 +883,23 @@ export async function runColdStartAuthorSelection(
   let alreadyIncomplete = 0;
   let queueFailed = 0;
 
-  const orderedCandidates = selection.selected.concat(selection.remaining);
+  const candidatePool = selection.selected
+    .concat(selection.remaining)
+    .sort((a, b) => a.input_priority - b.input_priority || a.seed_key.localeCompare(b.seed_key));
   const seenRegistryAuthorIds = new Set<string>();
   let effectiveSelections = 0;
+  const categoryCounts: Record<string, number> = {};
 
-  for (const candidate of orderedCandidates) {
-    if (effectiveSelections >= maxSelections) break;
+  while (candidatePool.length > 0 && effectiveSelections < maxSelections) {
+    const preferredCategory = CATEGORY_ORDER.find(
+      (category) =>
+        (categoryCounts[category] || 0) < (selection.quota_targets[category] || 0) &&
+        candidatePool.some((candidate) => candidate.primary_category === category)
+    );
+    const candidateIndex = preferredCategory
+      ? candidatePool.findIndex((candidate) => candidate.primary_category === preferredCategory)
+      : 0;
+    const candidate = candidatePool.splice(Math.max(0, candidateIndex), 1)[0];
     const lookup = await lookupAuthorRegistry(env, {
       domain: candidate.primary_domain,
       authorName: candidate.author_name,
@@ -900,6 +924,7 @@ export async function runColdStartAuthorSelection(
       const hasValidWorks = (record.article_count || record.articles.length) > 0;
       if (hasValidWorks && record.enrichment_status !== "failed") {
         effectiveSelections += 1;
+        categoryCounts[candidate.primary_category] = (categoryCounts[candidate.primary_category] || 0) + 1;
         admittedExisting += 1;
         entries.push({
           ...candidate,
@@ -926,8 +951,10 @@ export async function runColdStartAuthorSelection(
       const queuedOrInProgress = queued.enqueued || queued.reason === "dedup_cooldown";
       if (queued.enqueued) queuedCount += 1;
       else if (!queuedOrInProgress) queueFailed += 1;
-      if (queuedOrInProgress) effectiveSelections += 1;
-      else alreadyIncomplete += 1;
+      if (queuedOrInProgress) {
+        effectiveSelections += 1;
+        categoryCounts[candidate.primary_category] = (categoryCounts[candidate.primary_category] || 0) + 1;
+      } else alreadyIncomplete += 1;
       entries.push({
         ...candidate,
         state: queuedOrInProgress ? "queued" : "already_registered_incomplete",
@@ -956,7 +983,10 @@ export async function runColdStartAuthorSelection(
     const queuedOrInProgress = queued.enqueued || queued.reason === "dedup_cooldown";
     if (queued.enqueued) queuedCount += 1;
     else if (!queuedOrInProgress) queueFailed += 1;
-    if (queuedOrInProgress) effectiveSelections += 1;
+    if (queuedOrInProgress) {
+      effectiveSelections += 1;
+      categoryCounts[candidate.primary_category] = (categoryCounts[candidate.primary_category] || 0) + 1;
+    }
     entries.push({
       ...candidate,
       state: queuedOrInProgress ? "queued" : "queue_failed",
@@ -985,15 +1015,10 @@ export async function runColdStartAuthorSelection(
   const crossPlatformCandidateCount = entries.filter(
     (entry) => entry.state !== "rejected" && isCrossPlatformColdStartCandidate(entry)
   ).length;
-  const categoryCounts: Record<string, number> = {};
-  for (const entry of entries) {
-    if (entry.state === "rejected") continue;
-    categoryCounts[entry.primary_category] = (categoryCounts[entry.primary_category] || 0) + 1;
-  }
   const quotaGaps = Object.fromEntries(
     CATEGORY_ORDER.map((category) => [
       category,
-      Math.max(0, (AUTHOR_COLD_START_QUOTAS[category] || 0) - (selection.initial_quota_counts[category] || 0)),
+      Math.max(0, (selection.quota_targets[category] || 0) - (categoryCounts[category] || 0)),
     ])
   );
   const runHash = await sha256Hex(`${nowIso}:${selection.selected.map((candidate) => candidate.seed_key).join(",")}`);

@@ -7494,6 +7494,8 @@ async function enrichMultiAuthorWriter(
         cover_image_url: a.cover_image_url,
         content_kind: a.content_kind,
         audio_url: a.audio_url ?? null,
+        evidence_url: seedNativeFeed.feedUrl,
+        evidence_source_url: seedNativeFeed.feedUrl,
       });
     }
   }
@@ -8166,6 +8168,8 @@ async function enrichPersonalSiteAuthor(
         cover_image_url: a.cover_image_url,
         content_kind: a.content_kind,
         audio_url: a.audio_url ?? null,
+        evidence_url: seedNativeFeed.feedUrl,
+        evidence_source_url: seedNativeFeed.feedUrl,
       });
     }
   }
@@ -8300,7 +8304,7 @@ async function enrichPersonalSiteAuthor(
       feedUrl,
       profileUrl: homepagePage?.finalUrl || `${canonicalOrigin}/`,
       rsshubRoute,
-      sourceFeeds: layer1.sourceFeeds || [],
+      sourceFeeds: mergeAuthorSourceFeedReferences(seedSourceFeeds, layer1.sourceFeeds || []),
       bio,
       sameAs: Array.from(sameAs).slice(0, 25),
       articles: finalArticles,

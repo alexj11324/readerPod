@@ -293,8 +293,8 @@ describe("POST /v1/authors/batch — Bounded Read-Only R2 Hydration & 4-Class Id
       // Zero upstream fetches & zero queue enqueues
       assert.equal(upstreamFetchCalls, 0);
       assert.equal(queueSendCalls, 0);
-      // Dedup verified: 8 unique authors queried, not 9
-      assert.equal(bucket.getCount, 8);
+      // Dedup verified: 8 unique composite lookups, not 9; each hit may resolve one canonical by-id backreference.
+      assert.equal(bucket.getCount, 14);
     } finally {
       globalThis.fetch = originalFetch;
     }
