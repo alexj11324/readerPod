@@ -1888,13 +1888,12 @@ export async function enqueueAuthorEnrichJob(
   try {
     await queue.send(message);
     if (bucket) {
-      await scheduleR2Write(
-        ctx,
-        bucket.put(
-          dedupKey,
-          JSON.stringify({ enqueued_at: Date.now(), idempotency_key: idempotencyKey }),
-          { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-        )
+      // Dedup state is part of the cost guard, not an optional cache write. Await it so an
+      // immediate repeated trigger cannot slip through before the negative-cache object exists.
+      await bucket.put(
+        dedupKey,
+        JSON.stringify({ enqueued_at: Date.now(), idempotency_key: idempotencyKey }),
+        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
       );
     }
     return { enqueued: true, reason: "enqueued", idempotencyKey };
