@@ -1274,6 +1274,109 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     }
   });
 
+  it("metadata-inflated v2 exhausted registries revalidate under editorial counting semantics", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "metadata-inflated.example",
+      authorName: "Inflated Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    const metadataRows = [
+      ...Array.from({ length: 15 }, (_, index) => ({
+        title: `Metadata catalog title ${index + 1}`,
+        url: `https://www.goodreads.com/book/show/${10000000 + index}-metadata-title-${index + 1}`,
+        published_at: null,
+        content_kind: "article",
+      })),
+      ...Array.from({ length: 10 }, (_, index) => ({
+        title: `${index + 2} editions`,
+        url: `https://www.goodreads.com/work/editions/${20000000 + index}-metadata-title-${index + 1}`,
+        published_at: null,
+        content_kind: "article",
+      })),
+      ...Array.from({ length: 5 }, (_, index) => ({
+        title: `Scanned archive object ${index + 1}`,
+        url: `https://archive.org/details/scannedarchiveobject${index + 1}`,
+        published_at: null,
+        content_kind: "article",
+      })),
+    ];
+    const legacyRecord = {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "metadata-inflated.example",
+      display_name: "Inflated Writer",
+      normalized_name: "inflated writer",
+      is_personal_site: false,
+      avatar_source_url: "https://cdn.metadata-inflated.example/writer.jpg",
+      avatar_r2_key: `authors/avatars/${"e".repeat(64)}.jpg`,
+      avatar_source: "json_ld_author_image",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://metadata-inflated.example/authors/inflated-writer",
+      rsshub_route: null,
+      bio: null,
+      same_as: [],
+      articles: [
+        {
+          title: "A real essay about capitalism",
+          url: "https://metadata-inflated.example/2026/01/02/a-real-essay-about-capitalism",
+          published_at: "2026-01-02T10:00:00Z",
+          content_kind: "article",
+        },
+        {
+          title: "Capitalism: A Global History",
+          url: "https://www.penguinrandomhouse.com/books/541160/capitalism-by-sven-beckert/",
+          published_at: null,
+          content_kind: "article",
+        },
+        {
+          title: "Empire of Cotton",
+          url: "https://www.penguinrandomhouse.com/books/10461/empire-of-cotton-by-sven-beckert/",
+          published_at: null,
+          content_kind: "article",
+        },
+        ...metadataRows,
+      ],
+      article_count: 33,
+      bibliography_exhausted: true,
+      bibliography_discovery_version: 2,
+      bibliography_precision_version: 2,
+      source: "firecrawl_scrape",
+      enrichment_layer: "firecrawl",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+    await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, legacyRecord);
+
+    const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+    const url = "https://api.readerpod.app/v1/authors/resolve?domain=metadata-inflated.example&author=Inflated%20Writer";
+    const firstResp = await worker.fetch(new Request(url), env, ctx);
+    await ctx.flush();
+    assert.equal(firstResp.status, 200);
+    assert.equal(queue.sent.length, 1, "an exhausted v2 registry inflated by metadata/catalog rows must revalidate once under v3 editorial counting");
+    assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+    assert.equal(queue.sent[0].forceRefresh, true);
+
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        ...legacyRecord,
+        bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+      }
+    );
+    const currentResp = await worker.fetch(new Request(url), env, ctx);
+    await ctx.flush();
+    assert.equal(currentResp.status, 200);
+    assert.equal(queue.sent.length, 1, "a current-v3 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
+  });
+
   it("precision-outdated completed records revalidate even when textual count already reaches 20", async () => {
     const bucket = createMemoryR2();
     const queue = createMemoryQueue();
