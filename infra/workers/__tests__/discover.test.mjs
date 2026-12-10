@@ -1319,6 +1319,11 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       screenName: "0xMovez",
       statusId: "2129225587289890865",
     });
+    assert.deepEqual(parseXStatusUrl("https://x.com/0xMovez/article/2129225587289890865"), {
+      screenName: "0xMovez",
+      statusId: "2129225587289890865",
+    });
+    assert.equal(parseXStatusUrl("https://x.com/i/article/2128139610777645056"), null);
     assert.equal(isFirecrawlCloudEndpoint("https://api.firecrawl.dev/v1/scrape"), true);
     assert.equal(isFirecrawlCloudEndpoint("http://firecrawl-local:3002"), false);
 
@@ -1370,6 +1375,11 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(direct.blocks.some((b) => b.block_type === "cover"), true);
       assert.equal(direct.blocks.some((b) => b.block_type === "heading"), true);
       assert.equal(direct.blocks.some((b) => b.block_type === "image"), true);
+
+      const canonicalArticle = await extractXPostOrArticleViaFxTwitter("https://x.com/0xMovez/article/2129225587289890865");
+      assert.ok(canonicalArticle);
+      assert.equal(canonicalArticle.extractor_provider, "fxtwitter");
+      assert.equal(canonicalArticle.x_content_kind, "x_article");
 
       // Failure on FxTwitter MUST NOT escalate to paid Exa / Firecrawl Cloud / Apify even if keys are set
       const failResp = await handleWebExtract(
