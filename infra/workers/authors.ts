@@ -6958,6 +6958,7 @@ export async function handleAuthorArticlesPage(
     record.bibliography_exhausted !== true &&
     archiveMerge.merged.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
     isFirecrawlConfigured(env) &&
+    !continuationCursorExhausted &&
     canRunContinuationDiscovery(archiveMerge.merged.length)
   ) {
     shouldRunContinuationDiscovery = true;

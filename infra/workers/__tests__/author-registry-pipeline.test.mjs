@@ -33,6 +33,7 @@ import {
   detectImageMagicBytes,
   disambiguateAuthorIdentityWithJev,
   handleAuthorAvatarServe,
+  healAuthorRegistryRecord,
   lookupAuthorRegistry,
   mirrorAuthorAvatarToR2,
   saveAuthorRegistryRecord,
@@ -3326,6 +3327,108 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const alreadyPersisted = await deduplicateAndMergeArticles([legacy, canonical], []);
     assert.equal(alreadyPersisted.merged.length, 1);
     assert.equal(alreadyPersisted.merged[0].url, canonical.url);
+
+    const healed = healAuthorRegistryRecord({
+      schema_version: 2,
+      author_id: "healed-x-author",
+      domain: "x.com",
+      display_name: "X Writer",
+      normalized_name: "x writer",
+      is_personal_site: false,
+      avatar_source_url: null,
+      avatar_r2_key: null,
+      avatar_source: "none",
+      feed_url: null,
+      profile_url: "https://x.com/xwriter",
+      bio: null,
+      same_as: ["https://x.com/xwriter"],
+      articles: [legacy, canonical],
+      article_count: 2,
+      source: "fxtwitter",
+      enrichment_layer: "firecrawl",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    assert.equal(healed.record.articles.length, 1);
+    assert.equal(healed.record.articles[0].url, canonical.url);
+  });
+
+
+  it("does not repeat paid continuation when a watermarked request only drains the archive queue", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Archive Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "publisher.example",
+        display_name: "Archive Writer",
+        normalized_name: "archive writer",
+        is_personal_site: false,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        feed_url: null,
+        profile_url: "https://publisher.example/archive-writer",
+        bio: null,
+        same_as: [],
+        articles: [
+          {
+            title: "Existing article",
+            url: "https://publisher.example/archive-writer/existing",
+            content_kind: "article",
+          },
+        ],
+        article_count: 1,
+        source: "native_rss",
+        enrichment_layer: "native_rss",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: [],
+        next_archive_urls: ["https://publisher.example/archive-writer?page=2"],
+        bibliography_exhausted: false,
+      }
+    );
+
+    let firecrawlSearchCalls = 0;
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/search") firecrawlSearchCalls += 1;
+        return new Response("Not Found", { status: 404 });
+      };
+      const response = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=${encodeURIComponent("v2:1:1")}&limit=1&kind=book`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" },
+        {
+          pageFetcher: async () => ({
+            finalUrl: "https://publisher.example/archive-writer?page=2",
+            articles: [],
+            discoveredNextUrls: [],
+          }),
+        }
+      );
+      assert.equal(response.status, 200);
+      const page = await response.json();
+      assert.equal(firecrawlSearchCalls, 0, "the watermark must suppress repeated paid discovery for the same catalog");
+      assert.equal(page.has_more, false);
+      assert.equal(page.next_cursor, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("handles POST /v1/authors/enrich (async 202) and worker.queue() kind='author_enrich' consumer + Django upsert sync", async () => {

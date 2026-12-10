@@ -648,6 +648,7 @@ export function healAuthorRegistryRecord(
   const healedArticles: RegistryAuthorArticle[] = [];
   const healedCanonicalKeys = new Set<string>();
   const healedXArticleIds = new Set<string>();
+  const healedXSourcePostIds = new Map<string, number>();
   let droppedCount = 0;
   let reclassifiedCount = 0;
 
@@ -687,8 +688,16 @@ export function healAuthorRegistryRecord(
       droppedCount += 1;
       continue;
     }
+    const xSourcePostId = registryArticleXSourcePostId(normalized);
+    const xDuplicateIdx = xSourcePostId ? healedXSourcePostIds.get(xSourcePostId) : undefined;
+    if (xDuplicateIdx !== undefined) {
+      healedArticles[xDuplicateIdx] = mergeRegistryArticlePair(healedArticles[xDuplicateIdx], normalized);
+      droppedCount += 1;
+      continue;
+    }
     if (canonicalKey) healedCanonicalKeys.add(canonicalKey);
     if (normalized.x_article_id) healedXArticleIds.add(normalized.x_article_id);
+    if (xSourcePostId) healedXSourcePostIds.set(xSourcePostId, healedArticles.length);
     healedArticles.push(normalized);
   }
 
