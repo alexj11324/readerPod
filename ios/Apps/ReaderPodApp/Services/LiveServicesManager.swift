@@ -245,6 +245,9 @@ public enum LiveServicesManager {
             PostHogSDK.shared.setup(config)
             isPostHogConfigured = true
             postHogCaptureGate.withLock { $0.configured = true }
+            _ = PostHogSDK.shared.onFeatureFlags { _ in
+                refreshPostHogFeatureFlagCache()
+            }
             refreshPostHogFeatureFlagCache()
         }
     }
@@ -266,7 +269,7 @@ public enum LiveServicesManager {
         postHogDispatchQueue.async {
             var resolved: [String: FeatureFlagValue] = [:]
             for flag in ReaderPodFeatureFlag.allCases {
-                if let value = FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(flag.rawValue)) {
+                if let value = FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(flag.rawValue, sendFeatureFlagEvent: false)) {
                     resolved[flag.rawValue] = value
                 }
             }
@@ -287,7 +290,15 @@ public enum LiveServicesManager {
             provider: provider,
             overrides: featureFlagOverrides
         )
-        return evaluator.isEnabled(flag)
+        let enabled = evaluator.isEnabled(flag)
+        if isPostHogConfigured, cachedPostHogFeatureFlags[flag.rawValue] != nil {
+            postHogDispatchQueue.async {
+                // Preserve PostHog's real usage analytics without synchronously touching its
+                // lower-QoS state from MainActor; the SDK dedupes repeated `$feature_flag_called` events.
+                _ = PostHogSDK.shared.getFeatureFlag(flag.rawValue, sendFeatureFlagEvent: true)
+            }
+        }
+        return enabled
     }
 
     /// Sets or clears a local in-memory override for QA / debug verification.
