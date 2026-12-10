@@ -3919,6 +3919,20 @@ export default {
       request.method === "GET" &&
       (url.pathname === "/v1/discover/feed" || url.pathname.startsWith("/v1/discover/sections/"))
     ) {
+      const refreshParam = (url.searchParams.get("refresh") || "").trim().toLowerCase();
+      const forceCatalogSync =
+        refreshParam === "catalog" ||
+        url.searchParams.get("force_sync") === "1" ||
+        url.searchParams.get("force_sync") === "true";
+      if (forceCatalogSync && !hasValidWorkerSecret(request, env)) {
+        return Response.json(
+          {
+            code: "UNAUTHORIZED",
+            message: "X-Worker-Secret is required for Discover catalog force sync",
+          },
+          { status: 401, headers: { "Cache-Control": "no-store" } }
+        );
+      }
       const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());

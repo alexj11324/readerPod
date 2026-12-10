@@ -785,6 +785,39 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
+
+  it("requires worker authorization for expensive Discover catalog force sync", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const originalFetch = globalThis.fetch;
+    let upstreamCalls = 0;
+    globalThis.fetch = async () => {
+      upstreamCalls += 1;
+      return new Response("<rss />", { status: 200 });
+    };
+    try {
+      const publicResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?force_sync=1"),
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "worker-secret" },
+        { waitUntil() {} }
+      );
+      assert.equal(publicResp.status, 401);
+      assert.equal(upstreamCalls, 0);
+
+      const invalidResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?refresh=catalog", {
+          headers: { "X-Worker-Secret": "wrong" },
+        }),
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "worker-secret" },
+        { waitUntil() {} }
+      );
+      assert.equal(invalidResp.status, 401);
+      assert.equal(upstreamCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("unauthenticated user_id cannot create or read a server-side Discover profile", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
