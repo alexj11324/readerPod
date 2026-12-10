@@ -826,22 +826,34 @@ def _author_bibliography_evidence_url(author: AuthorProfile) -> str:
     return f"urn:readerpod:author:{author.id}:bibliography"
 
 
+def _author_bibliography_source_key(evidence_url: str) -> str:
+    """Stable logical channel key for one shared author/media acquisition entrance.
+
+    `DiscoverySource.feed_url` is unique and non-null, so reusing the real feed URL here would
+    collide with — or silently masquerade as — an existing daily curated source. The real feed,
+    archive, or profile URL is preserved in `ArticleDiscoveryEvidence.evidence_url`; this URN is
+    only a deterministic provenance-channel key shared by coauthors using the same entrance.
+    """
+    digest = hashlib.sha256(evidence_url.encode("utf-8")).hexdigest()[:32]
+    return f"urn:readerpod:author-bibliography:{digest}"
+
+
 def _author_bibliography_discovery_source(author: AuthorProfile) -> DiscoverySource:
     """Register the independent author/media acquisition channel without adding it to daily supply.
 
-    Reusing a real shared feed URL is intentional: multiple authors on the same publication
-    converge on one source row instead of duplicate per-author feed entries. Rows created here
-    are marked `author_bibliography_backfill`; the daily Discover pipeline explicitly excludes
-    that method so author/history retention cannot consume the 420–700 recommendation budget.
+    Multiple authors on the same publication converge on one logical source row instead of
+    duplicate per-author feed entries. Rows created here are marked `author_bibliography_backfill`;
+    the daily Discover pipeline explicitly excludes that method so author/history retention cannot
+    consume the 420–700 recommendation budget.
     """
     evidence_url = _author_bibliography_evidence_url(author)
     domain = normalize_domain(evidence_url) or author.primary_domain or "authors.local"
     source, _ = DiscoverySource.objects.get_or_create(
-        feed_url=evidence_url,
+        feed_url=_author_bibliography_source_key(evidence_url),
         defaults={
             "source_kind": DiscoverySource.SourceKind.RSS,
             "source_category": DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
-            "name": f"Author bibliography: {author.display_name}"[:255],
+            "name": f"Author bibliography: {domain}"[:255],
             "site_domain": domain,
             "display_scope": DiscoverySource.DisplayScope.METADATA_AND_EXCERPT,
             "discovery_method": AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,

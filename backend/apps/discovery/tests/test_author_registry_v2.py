@@ -387,7 +387,7 @@ def test_author_bibliography_preserves_original_curated_source_and_adds_evidence
     curated_source = DiscoverySource.objects.create(
         source_kind=DiscoverySource.SourceKind.CURATED_LIST,
         name="Curated Essay Index",
-        feed_url="https://curated.example/index.xml",
+        feed_url="https://shared.example/feed.xml",
         site_domain="curated.example",
     )
     canonical_url, url_hash = canonicalize_url("https://shared.example/posts/shared-essay")
