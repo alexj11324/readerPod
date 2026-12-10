@@ -247,6 +247,7 @@ export interface JevAuthorDisambiguationResult {
     | "same_as_overlap"
     | "same_domain_name"
     | "name_mismatch"
+    | "strong_identity_conflict"
     | "jev_system_one"
     | "unconfigured_fail_closed"
     | "jev_uncertain_fail_closed";
@@ -936,53 +937,127 @@ function accentInsensitiveAuthorKeyName(name: string): string {
     .trim();
 }
 
-function registryNamesConflict(a: string, b: string): boolean {
-  const normA = normalizeAuthorKeyName(a);
-  const normB = normalizeAuthorKeyName(b);
-  if (!normA || !normB) return false;
-  if (normA === normB || normA.includes(normB) || normB.includes(normA)) return false;
-  const foldedA = accentInsensitiveAuthorKeyName(a);
-  const foldedB = accentInsensitiveAuthorKeyName(b);
-  if (foldedA === foldedB || foldedA.includes(foldedB) || foldedB.includes(foldedA)) return false;
-  const foldedTokens = (value: string) => value.split(/\s+/).filter(Boolean);
-  const unmatchedTokensWhenSubset = (small: string[], large: string[]) => {
-    const remaining = [...large];
-    for (const token of small) {
-      const index = remaining.indexOf(token);
-      if (index < 0) return null;
-      remaining.splice(index, 1);
-    }
-    return remaining;
-  };
-  const tokensA = foldedTokens(foldedA);
-  const tokensB = foldedTokens(foldedB);
-  const extraTokensA = unmatchedTokensWhenSubset(tokensB, tokensA);
-  const extraTokensB = unmatchedTokensWhenSubset(tokensA, tokensB);
-  const optionalSurnameParticles = new Set([
-    "al", "bin", "da", "de", "del", "della", "den", "der", "des", "di", "du", "el", "ibn", "la", "le", "van", "von",
-  ]);
-  const surfaceTokens = (value: string) =>
-    value
-      .normalize("NFC")
-      .trim()
-      .split(/\s+/)
-      .map((token) => token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""));
-  const hasUnaccentedParticle = (rawName: string, particle: string) =>
-    surfaceTokens(rawName).some((token) => token.toLowerCase() === particle);
-  const omittedInitialsOrParticlesOnly = (extraTokens: string[] | null, rawName: string) =>
-    extraTokens !== null &&
-    extraTokens.every(
-      (token) =>
-        token.length === 1 ||
-        (optionalSurnameParticles.has(token) && hasUnaccentedParticle(rawName, token))
-    );
-  if (
-    omittedInitialsOrParticlesOnly(extraTokensA, a) ||
-    omittedInitialsOrParticlesOnly(extraTokensB, b)
-  ) {
-    return false;
+type RegistryNameCompatibility = "equivalent" | "variant" | "conflict";
+
+function registryNameTokens(name: string): string[] {
+  return accentInsensitiveAuthorKeyName(name).split(/\s+/).filter(Boolean);
+}
+
+function tokenMultisetKey(tokens: string[]): string {
+  return [...tokens].sort().join(" ");
+}
+
+function tokenMultisetIsSubset(small: string[], large: string[]): boolean {
+  const remaining = [...large];
+  for (const token of small) {
+    const index = remaining.indexOf(token);
+    if (index < 0) return false;
+    remaining.splice(index, 1);
   }
   return true;
+}
+
+function registryNameCompatibility(a: string, b: string): RegistryNameCompatibility {
+  const normA = normalizeAuthorKeyName(a);
+  const normB = normalizeAuthorKeyName(b);
+  if (!normA || !normB) return "equivalent";
+  const foldedA = accentInsensitiveAuthorKeyName(a);
+  const foldedB = accentInsensitiveAuthorKeyName(b);
+  if (normA === normB || foldedA === foldedB) return "equivalent";
+  const tokensA = registryNameTokens(a);
+  const tokensB = registryNameTokens(b);
+  if (!tokensA.length || !tokensB.length) return "equivalent";
+  if (tokenMultisetKey(tokensA) === tokenMultisetKey(tokensB)) return "equivalent";
+  if (tokenMultisetIsSubset(tokensA, tokensB) || tokenMultisetIsSubset(tokensB, tokensA)) {
+    return "variant";
+  }
+  if (normA.includes(normB) || normB.includes(normA) || foldedA.includes(foldedB) || foldedB.includes(foldedA)) {
+    return "variant";
+  }
+  return "conflict";
+}
+
+function registryNamesConflict(a: string, b: string): boolean {
+  return registryNameCompatibility(a, b) === "conflict";
+}
+
+function canonicalSameAsSet(sameAs: string[] | undefined): Set<string> {
+  return new Set(
+    (sameAs || [])
+      .map((url) => canonicalizeIdentityUrl(url))
+      .filter((url): url is string => Boolean(url))
+  );
+}
+
+function xHandleFromCanonicalIdentityUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname !== "x.com") return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length !== 1) return null;
+    const handle = segments[0].replace(/^@/, "").toLowerCase();
+    return /^[a-z0-9_]{1,15}$/.test(handle) ? handle : null;
+  } catch {
+    return null;
+  }
+}
+
+function wikidataIdFromCanonicalIdentityUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname !== "www.wikidata.org" && parsed.hostname !== "wikidata.org") return null;
+    const match = /^\/wiki\/(Q\d+)$/i.exec(parsed.pathname);
+    return match ? match[1].toUpperCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function strongIdentityValues(urls: ReadonlySet<string>): { wikidata: Set<string>; x: Set<string> } {
+  const wikidata = new Set<string>();
+  const x = new Set<string>();
+  for (const url of urls) {
+    const qid = wikidataIdFromCanonicalIdentityUrl(url);
+    if (qid) wikidata.add(qid);
+    const handle = xHandleFromCanonicalIdentityUrl(url);
+    if (handle) x.add(handle);
+  }
+  return { wikidata, x };
+}
+
+function disjointNonEmptySets(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (!a.size || !b.size) return false;
+  for (const value of a) {
+    if (b.has(value)) return false;
+  }
+  return true;
+}
+
+function strongIdentityConflict(
+  sameAsA: ReadonlySet<string>,
+  sameAsB: ReadonlySet<string>
+): boolean {
+  const a = strongIdentityValues(sameAsA);
+  const b = strongIdentityValues(sameAsB);
+  return disjointNonEmptySets(a.wikidata, b.wikidata) || disjointNonEmptySets(a.x, b.x);
+}
+
+function isStrongPersonalIdentityUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.replace(/\/+$/, "");
+    const segments = path.split("/").filter(Boolean);
+    if (xHandleFromCanonicalIdentityUrl(url) || wikidataIdFromCanonicalIdentityUrl(url)) return true;
+    if ((host === "en.wikipedia.org" || host.endsWith(".wikipedia.org")) && path.startsWith("/wiki/")) return true;
+    if (!segments.length) return true;
+    if (segments[0].startsWith("@") && segments[0].length > 3) return true;
+    const profileMarkers = new Set(["author", "authors", "profile", "profiles", "user", "users", "people", "by", "writer", "writers"]);
+    const last = segments[segments.length - 1];
+    return segments.some((segment) => profileMarkers.has(segment.toLowerCase())) && last.length >= 3;
+  } catch {
+    return false;
+  }
 }
 
 // ============================================================================
@@ -1653,7 +1728,8 @@ export async function disambiguateAuthorIdentityWithJev(
   candidateB: AuthorIdentityCandidate,
   env?: AuthorRegistryEnv
 ): Promise<JevAuthorDisambiguationResult> {
-  if (registryNamesConflict(candidateA.displayName, candidateB.displayName)) {
+  const nameCompatibility = registryNameCompatibility(candidateA.displayName, candidateB.displayName);
+  if (nameCompatibility === "conflict") {
     return {
       decision: "different_person",
       identityConflict: false,
@@ -1662,32 +1738,42 @@ export async function disambiguateAuthorIdentityWithJev(
     };
   }
 
+  const sameAsA = canonicalSameAsSet(candidateA.sameAs);
+  const sameAsB = canonicalSameAsSet(candidateB.sameAs);
+  if (strongIdentityConflict(sameAsA, sameAsB)) {
+    return {
+      decision: "different_person",
+      identityConflict: true,
+      confidence: 1.0,
+      method: "strong_identity_conflict",
+    };
+  }
+
+  let overlappingSameAs: string | null = null;
+  for (const canonB of sameAsB) {
+    if (sameAsA.has(canonB)) {
+      overlappingSameAs = canonB;
+      break;
+    }
+  }
+  if (overlappingSameAs && isStrongPersonalIdentityUrl(overlappingSameAs)) {
+    return {
+      decision: "same_person",
+      identityConflict: false,
+      confidence: 1.0,
+      method: "same_as_overlap",
+    };
+  }
+
   const domA = normalizeRegistryDomain(candidateA.domain);
   const domB = normalizeRegistryDomain(candidateB.domain);
-  if (domA && domB && domA === domB) {
+  if (domA && domB && domA === domB && nameCompatibility === "equivalent") {
     return {
       decision: "same_person",
       identityConflict: false,
       confidence: 1.0,
       method: "same_domain_name",
     };
-  }
-
-  const sameAsA = new Set(
-    (candidateA.sameAs || [])
-      .map((u) => canonicalizeIdentityUrl(u))
-      .filter((u): u is string => Boolean(u))
-  );
-  for (const rawB of candidateB.sameAs || []) {
-    const canonB = canonicalizeIdentityUrl(rawB);
-    if (canonB && sameAsA.has(canonB)) {
-      return {
-        decision: "same_person",
-        identityConflict: false,
-        confidence: 1.0,
-        method: "same_as_overlap",
-      };
-    }
   }
 
   // Different domains, matching name, zero overlapping same_as -> consult Jev or fail closed!

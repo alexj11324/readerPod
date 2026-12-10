@@ -3159,18 +3159,24 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         displayName: "John Smith",
         domain: "editorial.example",
         bio: null,
-        sameAs: ["https://shared-publication.example/authors/shared"],
+        sameAs: [
+          "https://shared-publication.example/authors/shared",
+          "https://www.wikidata.org/wiki/Q111111",
+        ],
       },
       {
         displayName: "John Quincy Smith",
         domain: "wikidata.org",
         bio: "unrelated writer",
-        sameAs: ["https://shared-publication.example/authors/shared"],
+        sameAs: [
+          "https://shared-publication.example/authors/shared",
+          "https://www.wikidata.org/wiki/Q222222",
+        ],
       },
       {}
     );
     assert.equal(result.decision, "different_person");
-    assert.equal(result.method, "name_mismatch");
+    assert.equal(result.method, "strong_identity_conflict");
   });
 
   it("accepts omitted surname particles when shared identity evidence exists", async () => {
@@ -3179,13 +3185,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         displayName: "Ana Silva",
         domain: "editorial.example",
         bio: null,
-        sameAs: ["https://x.com/ana-silva"],
+        sameAs: ["https://x.com/ana_silva"],
       },
       {
         displayName: "ANA DA SILVA",
         domain: "wikidata.org",
         bio: null,
-        sameAs: ["https://x.com/ana-silva"],
+        sameAs: ["https://x.com/ana_silva"],
       },
       {}
     );
@@ -3209,8 +3215,8 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       },
       {}
     );
-    assert.equal(result.decision, "different_person");
-    assert.equal(result.method, "name_mismatch");
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.method, "unconfigured_fail_closed");
   });
 
   it("accepts an omitted middle initial when shared identity evidence exists", async () => {
