@@ -389,6 +389,7 @@ public struct DiscoverEditorialCardView: View {
                     }
                     .padding(.vertical, -12)
                     .padding(.trailing, -4)
+                    .accessibilityIdentifier("discover.card.moreOptions")
                     .accessibilityLabel("More options for \(card.title)")
                 }
                 .padding(.top, 2)
