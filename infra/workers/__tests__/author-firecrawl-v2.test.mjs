@@ -20,6 +20,7 @@ import {
   firecrawlScrapeAuthor,
   firecrawlSearch,
   hasConflictingStructuredAuthorEvidence,
+  hasMixedStructuredAuthorEvidence,
   hasExplicitAuthorAttribution,
   isCleanAuthorWorkItem,
   isFirecrawlConfigured,
@@ -691,6 +692,277 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     );
     assert.equal(verified.accepted.length, 0);
     assert.equal(verified.rejectedCount, 1);
+  });
+
+  it("does not preaccept or destructively reject a false-positive byline contradicted by wrong-author metadata", async () => {
+    const candidate = {
+      title: "This 1300-page anticapitalist history gets a few things wrong",
+      url: "https://reason.com/2025/12/29/this-1300-page-anticapitalist-history-gets-a-few-things-wrong/",
+      summary: null,
+      page_evidence: [
+        "exact_author_name_found: yes",
+        "meta_author: Phillip W. Magness",
+        "byline: Sven Beckert",
+        "meta_description: Capitalism: A Global History, by Sven Beckert, Penguin Press",
+      ].join("\n"),
+    };
+
+    assert.equal(hasConflictingStructuredAuthorEvidence(candidate, "Sven Beckert"), false);
+    assert.equal(hasMixedStructuredAuthorEvidence(candidate, "Sven Beckert"), true);
+    const verified = await verifyCrossWebCandidatesWithJev(
+      {},
+      [candidate],
+      { authorName: "Sven Beckert", primaryDomain: "aeon.co" },
+      { fetchPageEvidence: false }
+    );
+    assert.equal(verified.accepted.length, 0, "weak positive byline evidence must not override explicit wrong-author metadata");
+    assert.equal(verified.rejectedCount, 0, "conflicting positive evidence is uncertain, not destructive negative evidence");
+    assert.equal(verified.unevaluated.length, 1);
+    assert.equal(verified.incomplete, true);
+  });
+
+  it("does not treat photo credits after another writer's byline as article authorship", () => {
+    const parsed = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://news.example/author/sven-beckert",
+      markdown: [
+        "[Markets reassess industrial policy](https://news.example/2025/01/02/markets-reassess-industrial-policy)",
+        "By Phillip W. Magness. Photograph by Sven Beckert",
+        "",
+        "[Coauthored capitalism essay](https://news.example/2025/01/03/coauthored-capitalism-essay)",
+        "By Phillip W. Magness and Sven Beckert",
+      ].join("\n"),
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+    });
+
+    const photoCreditOnly = parsed.articles.find((article) => article.title === "Markets reassess industrial policy");
+    assert.equal(photoCreditOnly?.author_name ?? null, null, "a photo credit after another writer's byline must not become the target author's byline");
+    const coauthored = parsed.articles.find((article) => article.title === "Coauthored capitalism essay");
+    assert.equal(coauthored?.author_name, "Sven Beckert", "a real coauthor in the leading byline must remain valid evidence");
+
+    const partialName = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://news.example/author/john-smith",
+      markdown: [
+        "[Partial-name byline article](https://news.example/2025/01/04/partial-name-byline-article)",
+        "By John Smithson",
+      ].join("\n"),
+      authorName: "John Smith",
+      isPersonalSite: false,
+    });
+    assert.equal(
+      partialName.articles.find((article) => article.title === "Partial-name byline article")?.author_name ?? null,
+      null,
+      "John Smithson must not satisfy John Smith's complete-name byline boundary"
+    );
+
+    const reviewObjectCitation = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://news.example/author/phillip-w-magness",
+      markdown: [
+        "[Book review object citation](https://news.example/2025/01/05/book-review-object-citation)",
+        "By Phillip W. Magness. Capitalism: A Global History, by Sven Beckert",
+      ].join("\n"),
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+    });
+    assert.equal(
+      reviewObjectCitation.articles.find((article) => article.title === "Book review object citation")?.author_name ?? null,
+      null,
+      "a reviewed book citation after the real writer's sentence must not become the target author's byline"
+    );
+
+    const suffixCoauthor = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://news.example/author/jane-doe",
+      markdown: [
+        "[Suffix coauthor article](https://news.example/2025/01/06/suffix-coauthor-article)",
+        "By Robert Smith Jr. and Jane Doe",
+      ].join("\n"),
+      authorName: "Jane Doe",
+      isPersonalSite: false,
+    });
+    assert.equal(
+      suffixCoauthor.articles.find((article) => article.title === "Suffix coauthor article")?.author_name ?? null,
+      "Jane Doe",
+      "a name suffix such as Jr. must not hide a later valid coauthor"
+    );
+  });
+
+  it("recognizes target authors after earlier coauthors in structured metadata", async () => {
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Coauthored capitalism essay",
+          url: "https://news.example/2025/01/03/coauthored-capitalism-essay",
+          summary: null,
+          page_evidence: "meta_author: Phillip W. Magness | Sven Beckert",
+        },
+        "Sven Beckert"
+      ),
+      true,
+      "a target author after the first pipe-separated coauthor is still explicit structured evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Search excerpt photo credit article",
+          url: "https://news.example/2025/01/04/search-excerpt-photo-credit-article",
+          summary: "Byline: Phillip W. Magness. Photograph by Sven Beckert. Capitalism is changing.",
+        },
+        "Sven Beckert"
+      ),
+      false,
+      "a search excerpt beginning with 'Byline:' is not structured page evidence and must not turn a later photo credit into deterministic authorship"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Archive card explicit byline article",
+          url: "https://news.example/2025/01/04/archive-card-explicit-byline-article",
+          summary: "Byline: Sven Beckert",
+        },
+        "Sven Beckert"
+      ),
+      true,
+      "a standalone publisher archive-card byline label remains deterministic authorship evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Archive card photo credit article",
+          url: "https://news.example/2025/01/04/archive-card-photo-credit-article",
+          summary: "Byline: Jane Doe | Photography by John Smith",
+        },
+        "John Smith"
+      ),
+      false,
+      "a photography segment in a byline label is not article authorship evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Written-by archive card article",
+          url: "https://news.example/2025/01/04/written-by-archive-card-article",
+          summary: "Byline: Written by Jane Doe",
+        },
+        "Jane Doe"
+      ),
+      true,
+      "a standalone 'Written by' label remains explicit writer evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Editor-credit archive card article",
+          url: "https://news.example/2025/01/04/editor-credit-archive-card-article",
+          summary: "Byline: Written by Jane Doe and edited by John Smith",
+        },
+        "John Smith"
+      ),
+      false,
+      "an editing role after the writer byline is not article authorship evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Trailing photo-credit archive card article",
+          url: "https://news.example/2025/01/04/trailing-photo-credit-archive-card-article",
+          summary: "Byline: Jane Doe (photo credit)",
+        },
+        "Jane Doe"
+      ),
+      false,
+      "a photo-credit role qualifier after the name is not writer evidence"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Editor-credit writer archive card article",
+          url: "https://news.example/2025/01/04/editor-credit-writer-archive-card-article",
+          summary: "Byline: Written by Jane Doe and edited by John Smith",
+        },
+        "Jane Doe"
+      ),
+      true,
+      "the writer remains valid when a later editor is credited"
+    );
+    assert.equal(
+      hasExplicitAuthorAttribution(
+        {
+          title: "Unicode-equivalent archive card article",
+          url: "https://news.example/2025/01/04/unicode-equivalent-archive-card-article",
+          summary: "Byline: Sinéad O’Neill",
+        },
+        "Sinead O'Neill"
+      ),
+      true,
+      "Unicode normalization and apostrophe variants must not erase equivalent byline evidence"
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({
+            success: true,
+            data: {
+              markdown: "# Coauthored capitalism essay\n\nCapitalism is changing.",
+              rawHtml: [
+                "<html><head>",
+                '<meta name="author" content="Phillip W. Magness">',
+                '<meta name="description" content="A coauthored essay about capitalism.">',
+                '<meta name="author" content="Sven Beckert">',
+                "</head><body>Article</body></html>",
+              ].join(""),
+              metadata: { statusCode: 200 },
+            },
+          });
+        }
+        return new Response("Forbidden", { status: 403 });
+      };
+      const result = await verifyCrossWebCandidatesWithJev(
+        { FIRECRAWL_API_KEY: "fc-evidence-test" },
+        [
+          {
+            title: "Coauthored capitalism essay",
+            url: "https://news.example/2025/01/03/coauthored-capitalism-essay",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+      assert.equal(result.accepted.length, 1, "later coauthor meta tags must remain available even when a description appears after the first author tag");
+      assert.match(result.accepted[0]?.page_evidence || "", /meta_author: Phillip W\. Magness \| Sven Beckert/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("preserves interviews as uncertain when the host interviewer owns the structured byline", async () => {
+    const candidate = {
+      title: "A conversation about capitalism",
+      url: "https://interviews.example/sven-beckert-capitalism",
+      summary: null,
+      page_evidence: [
+        "exact_author_name_found: yes",
+        "meta_author: Interviewer Example",
+        "author_contexts: Interview with Sven Beckert about the history of capitalism",
+      ].join("\n"),
+    };
+
+    assert.equal(hasMixedStructuredAuthorEvidence(candidate, "Sven Beckert"), true);
+    const verified = await verifyCrossWebCandidatesWithJev(
+      {},
+      [candidate],
+      { authorName: "Sven Beckert", primaryDomain: "aeon.co" },
+      { fetchPageEvidence: false }
+    );
+    assert.equal(verified.accepted.length, 0, "guest evidence must not bypass Jev when the host owns the structured byline");
+    assert.equal(verified.rejectedCount, 0, "an interviewee must not be deleted merely because the interviewer is the page author");
+    assert.equal(verified.unevaluated.length, 1);
   });
 
   it("refuses attribution evidence redirects into private or metadata destinations", async () => {
@@ -3105,6 +3377,80 @@ describe("Attribution verification fail-closed hardening", () => {
       assert.equal(capturedPageEvidence, null, "non-explicit evidence from a truncated page must not become a negative verdict");
       assert.equal(result.unevaluated.length, 1, "a byline hidden beyond the byte cap must preserve the row for a later pass");
       assert.equal(result.rejectedCount, 0, "truncated evidence must not erase a valid work");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Firecrawl continuation watermark semantics", () => {
+  function buildTwentyArticleAuthorArchive() {
+    const entries = [];
+    for (let index = 1; index <= 20; index += 1) {
+      entries.push(
+        `[Capitalism essay ${index}](https://news.example/2025/01/${String(index).padStart(2, "0")}/capitalism-essay-${index})`,
+        `Jan ${index}, 2025 — By Sven Beckert`,
+        ""
+      );
+    }
+    return ["# Sven Beckert", "", ...entries].join("\n");
+  }
+
+  it("does not report archive continuation when the initial search reaches 20 before archive mapping", async () => {
+    const originalFetch = globalThis.fetch;
+    const endpoints = [];
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        endpoints.push(url);
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          return Response.json({
+            success: true,
+            data: {
+              markdown: buildTwentyArticleAuthorArchive(),
+              links: [],
+              metadata: { sourceURL: "https://news.example/author/sven-beckert" },
+            },
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          return Response.json({ success: true, data: { web: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const initial = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "news.example",
+          isPersonalSite: false,
+          profileUrl: "https://news.example/author/sven-beckert",
+          forceTrigger: true,
+        },
+        { FIRECRAWL_API_KEY: "fc-watermark-test" }
+      );
+      assert.equal(initial.endpointsUsed.includes("search"), true);
+      assert.equal(initial.archiveContinuationAttempted, false, "archive mapping must stay available to the first bottom-scroll continuation when the initial run already reached 20");
+      assert.equal(endpoints.includes("https://api.firecrawl.dev/v2/map"), false);
+
+      endpoints.length = 0;
+      const continuation = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Sven Beckert",
+          domain: "news.example",
+          isPersonalSite: false,
+          profileUrl: "https://news.example/author/sven-beckert",
+          forceTrigger: true,
+          forceCrossWebSearch: true,
+          existingArticlesCount: 20,
+        },
+        { FIRECRAWL_API_KEY: "fc-watermark-test" }
+      );
+      assert.equal(continuation.archiveContinuationAttempted, true, "explicit bottom-scroll continuation must run the archive-map/pagination stage even after 20");
+      assert.equal(endpoints.includes("https://api.firecrawl.dev/v2/map"), true);
     } finally {
       globalThis.fetch = originalFetch;
     }

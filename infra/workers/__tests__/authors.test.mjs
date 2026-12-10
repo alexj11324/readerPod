@@ -9,9 +9,14 @@ import {
   isXHost,
   layer1DiscoveryRecoveredWorks,
   layer1RecoveredWorksForProfile,
-  parsePublicXArticlesHtml,
+  resolvePersistedAuthorSubscriptionReferences,
 } from "../authors.ts";
 import { discoverAuthorViaLayer1, fetchAndParseFeed } from "../author-rsshub.ts";
+import {
+  AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+  computeDeterministicAuthorId,
+  saveAuthorRegistryRecord,
+} from "../author-registry.ts";
 
 describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("isArticleStrictlyForXAuthor rejects foreign X authors (Thariq, OpenAI Developers) for dominik kundel", () => {
@@ -77,6 +82,18 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
         "Dominik Kundel",
         "dkundel.com"
       ),
+      false
+    );
+    assert.equal(
+      isArticleStrictlyForXAuthor(
+        "https://x.com/dkundel/article/1900000000000000003",
+        "Building Developer Experience at OpenAI",
+        "Dominik Kundel",
+        "dkundel",
+        "Dominik Kundel",
+        "dkundel.com",
+        true
+      ),
       true
     );
 
@@ -131,13 +148,15 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
           );
         }
 
-        if (url === "https://api.fxtwitter.com/dkundel/status/1900000000000000010") {
+        if (url === "https://api.fxtwitter.com/2/status/1900000000000000010") {
           return Response.json({
             code: 200,
-            tweet: {
+            status: {
+              id: "1900000000000000010",
               created_at: "Sun Nov 16 12:00:00 +0000 2026",
               author: { name: "Dominik Kundel", screen_name: "dkundel" },
               article: {
+                id: "1900000000000000098",
                 title: "The Agent SDK Handbook",
                 preview_text: "A long-form guide to agent SDK design.",
               },
@@ -221,7 +240,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(data.identity_conflict, false);
 
       const urls = data.articles.map((a) => a.url);
-      assert.ok(urls.includes("https://x.com/dkundel/status/1900000000000000010"));
+      assert.ok(urls.includes("https://x.com/dkundel/article/1900000000000000010"));
       assert.ok(!urls.includes("https://x.com/dkundel/status/1900000000000000009"));
       assert.ok(!urls.includes("https://x.com/trq212/status/1900000000000000001"));
       assert.ok(!urls.includes("https://x.com/OpenAIDevs/status/1900000000000000002"));
@@ -266,8 +285,10 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
   it("filters RSSHub X user-timeline posts unless FxTwitter proves a long-form article object", async () => {
     const originalFetch = globalThis.fetch;
     try {
+      const fetchedUrls = [];
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
         if (url === "https://rsshub.test/api/radar/rules") {
           return Response.json({});
         }
@@ -292,28 +313,48 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
               <item><title>Join me in Berlin next Thursday</title><link>https://x.com/dkundel/status/1900000000000000101</link><pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate></item>
               <item><title>RT someone else's post</title><link>https://x.com/dkundel/status/1900000000000000102</link><pubDate>Tue, 07 Dec 2026 10:00:00 GMT</pubDate></item>
               <item><title>The Agent SDK Handbook</title><link>https://x.com/dkundel/status/1900000000000000103</link><pubDate>Tue, 06 Dec 2026 10:00:00 GMT</pubDate></item>
+              <item><title>Legacy share input</title><link>https://x.com/i/article/1900000000000000098</link><pubDate>Tue, 04 Dec 2026 10:00:00 GMT</pubDate></item>
+              <item><title>Foreign embedded status</title><link>https://x.com/dkundel/status/1900000000000000104</link><pubDate>Tue, 05 Dec 2026 10:00:00 GMT</pubDate></item>
             </channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
         }
-        if (url === "https://api.fxtwitter.com/dkundel/status/1900000000000000101" ||
-            url === "https://api.fxtwitter.com/dkundel/status/1900000000000000102") {
+        if (url === "https://api.fxtwitter.com/2/status/1900000000000000101" ||
+            url === "https://api.fxtwitter.com/2/status/1900000000000000102") {
           return Response.json({
             code: 200,
-            tweet: {
+            status: {
+              id: "1900000000000000101",
               text: "ordinary timeline post",
               created_at: "Tue Dec 08 10:00:00 +0000 2026",
               author: { name: "Dominik Kundel", screen_name: "dkundel" },
             },
           });
         }
-        if (url === "https://api.fxtwitter.com/dkundel/status/1900000000000000103") {
+        if (url === "https://api.fxtwitter.com/2/status/1900000000000000104") {
           return Response.json({
             code: 200,
-            tweet: {
+            status: {
+              id: "1900000000000000104",
+              created_at: "Tue Dec 05 10:00:00 +0000 2026",
+              author: { name: "Other Writer", screen_name: "otherwriter" },
+              article: {
+                id: "1900000000000000099",
+                title: "Foreign embedded status",
+                preview_text: "The URL handle must not override the embedded author identity.",
+              },
+            },
+          });
+        }
+        if (url === "https://api.fxtwitter.com/2/status/1900000000000000103") {
+          return Response.json({
+            code: 200,
+            status: {
+              id: "1900000000000000103",
               created_at: "Tue Dec 06 10:00:00 +0000 2026",
               author: { name: "Dominik Kundel", screen_name: "dkundel" },
               article: {
+                id: "1900000000000000098",
                 title: "The Agent SDK Handbook",
                 preview_text: "A real long-form X Article.",
               },
@@ -330,45 +371,20 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(resp.status, 200);
       const data = await resp.json();
       const xUrls = data.articles.filter((a) => a.source_domain === "x.com").map((a) => a.url);
-      assert.deepEqual(xUrls, ["https://x.com/dkundel/status/1900000000000000103"]);
+      assert.deepEqual(xUrls, ["https://x.com/dkundel/article/1900000000000000103"]);
       assert.equal(data.articles[0].x_article_verified, true);
     } finally {
       globalThis.fetch = originalFetch;
     }
   });
 
-  it("parsePublicXArticlesHtml extracts X Articles with covers and rejects foreign accounts", () => {
-    const sampleHtml = `
-      <div class="timeline-item author-ryangrowthh" data-username="ryangrowthh">
-        <a class="tweet-link" href="/ryangrowthh/status/2129954818718576973#m"></a>
-        <span class="tweet-date"><a href="/ryangrowthh/status/2129954818718576973#m" title="Dec 7, 2026 · 3:02 PM UTC">Dec 7</a></span>
-        <div class="card large"><a class="card-container" href="/ryangrowthh/article/2129954818718576973">
-          <div class="card-image"><img src="https://pbs.twimg.com/media/HY49e_cbkAAvokj.jpg" /></div>
-          <h2 class="card-title">X Marketing 101: Winning the Timeline</h2>
-          <p class="card-description">The ultimate guide to organic reach.</p>
-        </a></div>
-      </div>
-      <div class="timeline-item author-otheruser" data-username="otheruser">
-        <a class="tweet-link" href="/otheruser/status/2129954818718579999#m"></a>
-        <div class="card large"><a class="card-container" href="/otheruser/article/2129954818718579999">
-          <h2 class="card-title">Unrelated Foreign Article</h2>
-        </a></div>
-      </div>
-    `;
-    const parsed = parsePublicXArticlesHtml(sampleHtml, "ryangrowthh", "Ryan");
-    assert.equal(parsed.articles.length, 1);
-    assert.equal(parsed.articles[0].url, "https://x.com/ryangrowthh/status/2129954818718576973");
-    assert.equal(parsed.articles[0].title, "X Marketing 101: Winning the Timeline");
-    assert.equal(parsed.articles[0].summary, "The ultimate guide to organic reach.");
-    assert.equal(parsed.articles[0].cover_image_url, "https://pbs.twimg.com/media/HY49e_cbkAAvokj.jpg");
-    assert.equal(parsed.articles[0].published_at, "2026-12-07T15:02:00.000Z");
-  });
-
   it("handleAuthorResolve resolves X author articles WITHOUT EXA_API_KEY via public articles tab", async () => {
     const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(url);
         if (url === "https://api.fxtwitter.com/ryangrowthh") {
           return Response.json({
             code: 200,
@@ -381,19 +397,36 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
             },
           });
         }
-        if (url === "https://teapawt.org/ryangrowthh/articles") {
-          return new Response(
-            `<div class="timeline-item author-ryangrowthh" data-username="ryangrowthh">
-              <a class="tweet-link" href="/ryangrowthh/status/2128880064855204219#m"></a>
-              <span class="tweet-date"><a href="/ryangrowthh/status/2128880064855204219#m" title="Dec 4, 2026 · 3:52 PM UTC">Dec 4</a></span>
-              <div class="card large"><a class="card-container" href="/ryangrowthh/article/2128880064855204219">
-                <div class="card-image"><img src="https://pbs.twimg.com/media/HYfjaqAbIAA075_.jpg" /></div>
-                <h2 class="card-title">Practical Guide to Radically Changing Your Life</h2>
-                <p class="card-description">A practical step-by-step guide.</p>
-              </a></div>
-            </div>`,
-            { status: 200, headers: { "Content-Type": "text/html" } }
-          );
+        const articleStatus = {
+          type: "status",
+          id: "2128880064855204219",
+          created_at: "Fri Dec 04 15:52:00 +0000 2026",
+          is_note_tweet: false,
+          author: {
+            screen_name: "ryangrowthh",
+            name: "Ryan",
+            avatar_url: "https://pbs.twimg.com/profile_images/1/ryan_normal.jpg",
+          },
+          article: {
+            id: "2128880064855204220",
+            title: "Practical Guide to Radically Changing Your Life",
+            preview_text: "A practical step-by-step guide.",
+            cover_media: { media_info: { original_img_url: "https://pbs.twimg.com/media/HYfjaqAbIAA075_.jpg" } },
+            content: { blocks: [] },
+          },
+        };
+        const duplicateSeedStatus = { ...articleStatus, id: "2128880064855204221" };
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
+          return Response.json({ code: 200, results: [articleStatus], cursor: { top: "", bottom: "cursor-1" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles?cursor=cursor-1") {
+          return Response.json({ code: 200, results: [duplicateSeedStatus], cursor: { top: "cursor-1", bottom: "" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/status/2128880064855204219") {
+          return Response.json({ code: 200, status: articleStatus });
+        }
+        if (url === "https://api.fxtwitter.com/2/status/2128880064855204221") {
+          return Response.json({ code: 200, status: duplicateSeedStatus });
         }
         return new Response("Not Found", { status: 404 });
       };
@@ -407,8 +440,145 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       assert.equal(data.display_name, "Ryan");
       assert.equal(data.avatar_url, "https://pbs.twimg.com/profile_images/1/ryan_400x400.jpg");
       assert.equal(data.articles.length, 1);
-      assert.equal(data.articles[0].url, "https://x.com/ryangrowthh/status/2128880064855204219");
+      assert.equal(data.articles[0].url, "https://x.com/ryangrowthh/article/2128880064855204219");
+      assert.equal(data.articles[0].x_article_id, "2128880064855204220");
       assert.equal(data.articles[0].cover_image_url, "https://pbs.twimg.com/media/HYfjaqAbIAA075_.jpg");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not erase a valid refreshed feed merely because the stale route was an X timeline", () => {
+    assert.deepEqual(
+      resolvePersistedAuthorSubscriptionReferences(
+        "https://svenbeckert.com/feed.xml",
+        "/twitter/user/Sven_Beckert"
+      ),
+      { feedUrl: "https://svenbeckert.com/feed.xml", rsshubRoute: null }
+    );
+    assert.deepEqual(
+      resolvePersistedAuthorSubscriptionReferences(
+        "https://rsshub.test/twitter/user/Sven_Beckert",
+        null
+      ),
+      { feedUrl: null, rsshubRoute: null }
+    );
+  });
+
+  it("heals a persisted X timeline subscription during re-enrichment", async () => {
+    const store = new Map();
+    const bucket = {
+      store,
+      async get(key) {
+        const value = store.get(key);
+        if (value === undefined) return null;
+        return {
+          async json() { return JSON.parse(value); },
+          async text() { return value; },
+          async arrayBuffer() { return new TextEncoder().encode(value).buffer; },
+        };
+      },
+      async put(key, value) { store.set(key, String(value)); },
+      async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+    };
+    const sameAs = ["https://x.com/ryangrowthh"];
+    const authorId = await computeDeterministicAuthorId({
+      domain: "x.com",
+      authorName: "Ryan",
+      isPersonalSite: true,
+      sameAs,
+      handle: "ryangrowthh",
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "x.com",
+        display_name: "Ryan",
+        normalized_name: "ryan",
+        is_personal_site: true,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        avatar_license: null,
+        avatar_attribution: null,
+        feed_url: "https://rsshub.test/twitter/user/ryangrowthh",
+        profile_url: "https://x.com/ryangrowthh",
+        rsshub_route: "/twitter/user/ryangrowthh",
+        bio: null,
+        same_as: sameAs,
+        articles: [
+          {
+            title: "Legacy verified article shape",
+            url: "https://x.com/ryangrowthh/status/1900000000000000201",
+            published_at: "2026-12-01T10:00:00.000Z",
+            summary: "A legacy row from before article entity ids were persisted.",
+            cover_image_url: null,
+            reading_time_minutes: null,
+            source_domain: "x.com",
+            source_name: "Ryan",
+            content_kind: "x_article",
+            audio_url: null,
+            x_article_verified: true,
+          },
+        ],
+        article_count: 1,
+        source: "rsshub_feed",
+        enrichment_layer: "rsshub",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/ryangrowthh") {
+          return Response.json({
+            code: 200,
+            user: { screen_name: "ryangrowthh", name: "Ryan", description: null, avatar_url: null, website: null },
+          });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
+          return Response.json({ code: 200, results: [], cursor: { top: "", bottom: "" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/status/1900000000000000201") {
+          return Response.json({
+            code: 200,
+            status: {
+              id: "1900000000000000201",
+              created_at: "Mon Dec 01 10:00:00 +0000 2026",
+              author: { name: "Ryan", screen_name: "ryangrowthh" },
+              article: {
+                id: "1900000000000000299",
+                title: "Legacy verified article shape",
+                preview_text: "Rehydrated legacy long-form article.",
+              },
+            },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const response = await handleAuthorResolve(
+        new Request("https://api.readerpod.internal/v1/authors/resolve?domain=x.com&author=Ryan&handle=ryangrowthh&refresh=1"),
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(response.status, 200);
+      const data = await response.json();
+      assert.equal(data.feed_url, null);
+      const persisted = JSON.parse(store.get(`authors/by-id/${authorId}.json`));
+      assert.equal(persisted.feed_url, null);
+      assert.equal(persisted.rsshub_route, null);
+      assert.equal(persisted.article_count, 1);
+      assert.equal(persisted.articles[0].url, "https://x.com/ryangrowthh/article/1900000000000000201");
+      assert.equal(persisted.articles[0].x_article_id, "1900000000000000299");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -850,7 +1020,7 @@ describe("primary bibliography source provenance", () => {
         if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
         if (url === "https://rsshub.test/twitter/user/svenbeckert") {
           return new Response(
-            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>X</title><item><title>Post</title><link>https://x.com/svenbeckert/status/1</link><dc:creator>Sven Beckert</dc:creator></item></channel></rss>`,
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>X</title><item><title>Post</title><link>https://x.com/svenbeckert/article/1</link><dc:creator>Sven Beckert</dc:creator></item></channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
         }
@@ -866,8 +1036,9 @@ describe("primary bibliography source provenance", () => {
         },
         { RSSHUB_BASE_URL: "https://rsshub.test" }
       );
-      assert.equal(result.rsshubRoute, "/twitter/user/svenbeckert");
-      assert.equal(result.rsshubRouteSourceUrl, xUrl);
+      assert.equal(result.rsshubRoute, null);
+      assert.equal(result.rsshubRouteSourceUrl, null);
+      assert.equal(result.articles[0]?.evidence_source_url, xUrl);
       assert.ok(result.articles.length > 0, "the regression requires route items so metadata-only filtering is not the reason for rejection");
       assert.equal(
         didFetchPrimaryBibliographySource({
@@ -1080,14 +1251,44 @@ describe("cross-publication official archive feed discovery", () => {
           authorName: "Sven Beckert",
           archiveUrls: [archiveUrl],
           archiveHtmlByUrl: {
-            [archiveUrl]: `<html><head><link rel="alternate" type="application/rss+xml" href="${authorFeedUrl}"></head><body></body></html>`,
+            [archiveUrl]: `<html><head><link rel="alternate" type="application/rss+xml" href="${authorFeedUrl}"></head><body><article><a href="https://news.example/articles/2025/01/verified-sven-essay"><h3>Verified Sven Essay</h3></a><span>Sven Beckert</span></article></body></html>`,
           },
           maxArchives: 1,
         },
         { RSSHUB_BASE_URL: "https://rsshub.test" }
       );
 
-      assert.equal(result.articles.length, 0, "a redirect to a non-author-scoped final feed must not contaminate the writer bibliography");
+      assert.equal(result.articles.length, 1, "validated archive cards may still be recovered when the declared feed is rejected");
+      assert.equal(result.articles[0]?.url, "https://news.example/articles/2025/01/verified-sven-essay");
+      assert.deepEqual(result.feedUrls, [], "a rejected site-wide feed redirect must not become the author's subscription feed");
+      assert.deepEqual(result.layers, ["native_rss"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not recover other writers or invalid cards from a feedless author archive", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://magazine.example/author/sven-beckert";
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+      const result = await discoverOfficialArchiveFeedArticles(
+        {
+          authorName: "Sven Beckert",
+          archiveUrls: [archiveUrl],
+          archiveHtmlByUrl: {
+            [archiveUrl]: `<html><body>
+              <article><a href="https://magazine.example/articles/other-writer-piece"><h3>Other Writer Piece</h3></a><span>Jane Writer</span></article>
+              <article><a href="https://magazine.example/account/add-podcast"><h3>Add Podcast</h3></a><span>Sven Beckert</span></article>
+            </body></html>`,
+          },
+          maxArchives: 1,
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+
+      assert.equal(result.articles.length, 0);
+      assert.deepEqual(result.archiveUrls, [], "an archive whose candidates all fail validation must remain a recall failure, not recovery evidence");
       assert.deepEqual(result.layers, []);
     } finally {
       globalThis.fetch = originalFetch;
@@ -1312,6 +1513,123 @@ describe("cross-publication official archive feed discovery", () => {
         data.bibliography_exhausted,
         true,
         "successful official author-feed recall must not stay permanently incomplete solely because Firecrawl could not scrape the archive HTML"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("persists an accepted author-branded feed beneath a custom author profile path", async () => {
+    const originalFetch = globalThis.fetch;
+    const articleUrl = "https://brandnew-paper.example/2026/r1";
+    const profileUrl = "https://brandnew-paper.example/team/claire-wu";
+    const feedUrl = "https://brandnew-paper.example/team/claire-wu/rss";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === articleUrl) {
+          return new Response(
+            `<!doctype html><html><head>
+              <script type="application/ld+json">
+                {"@type":"NewsArticle","author":{"@type":"Person","name":"Claire Wu","url":"${profileUrl}"}}
+              </script>
+            </head><body><p>Story body</p></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === profileUrl || url === `${profileUrl}/`) {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Claire Wu</title>
+              <link rel="alternate" type="application/rss+xml" href="/team/claire-wu/rss" />
+            </head><body><h1>Claire Wu</h1></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === feedUrl) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Claire Wu</title>
+              <item><title>Report 1</title><link>https://brandnew-paper.example/2026/r1</link></item>
+              <item><title>Report 2</title><link>https://brandnew-paper.example/2026/r2</link></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        `https://api.readerpod.internal/v1/authors/resolve?author=Claire%20Wu&refresh=1&url=${encodeURIComponent(articleUrl)}`
+      );
+      const resp = await handleAuthorResolve(req, undefined, {});
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.feed_url, feedUrl);
+      assert.equal(data.articles.length, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("still gives RSSHub Radar a blocked author-archive input URL", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://www.nytimes.com/by/sven-beckert";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              www: [
+                {
+                  title: "New York Times author",
+                  source: ["/by/:byline"],
+                  target: "/nytimes/author/:byline",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "https://rsshub.test/nytimes/author/sven-beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>NYT &gt; Sven Beckert</title>
+              <item>
+                <title>The Old Order Is Dead</title>
+                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <dc:creator>Sven Beckert</dc:creator>
+                <pubDate>Tue, 04 Nov 2025 12:00:00 GMT</pubDate>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === archiveUrl) {
+          return new Response("DataDome challenge", { status: 403, headers: { "Content-Type": "text/html" } });
+        }
+        if (url === "https://nytimes.com/" || url === "https://www.nytimes.com/") {
+          return new Response("<html><head><title>The New York Times</title></head><body></body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        `https://api.readerpod.internal/v1/authors/resolve?author=Sven%20Beckert&refresh=1&url=${encodeURIComponent(archiveUrl)}`
+      );
+      const resp = await handleAuthorResolve(req, undefined, {
+        RSSHUB_BASE_URL: "https://rsshub.test",
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.feed_url, "https://rsshub.test/nytimes/author/sven-beckert");
+      assert.equal(
+        data.articles.some((article) => article.url === "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html"),
+        true,
+        "the original author-archive input must reach RSSHub Radar even when direct archive HTML is bot-blocked"
       );
     } finally {
       globalThis.fetch = originalFetch;
