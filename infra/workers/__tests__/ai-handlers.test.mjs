@@ -291,7 +291,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       return makeOpenAICompatibleJsonResponse({
         bullets: [
           "2026 hyperscaler investment funds 70% of new transoceanic fiber capacity.",
-          "Repair ships remain scarce enough to make outages slow and costly.",
+          "1、Repair ships remain scarce enough to make outages slow and costly.",
           "Cable resilience now shapes cloud infrastructure planning.",
           "Operators increasingly treat subsea routes as strategic assets.",
         ],
@@ -316,6 +316,8 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(data.grounding_used, false);
       assert.equal(data.citations.length, 0);
       assert.ok(data.answer_markdown.startsWith("- 2026 hyperscaler investment funds 70%"));
+      assert.ok(data.answer_markdown.includes("\n- Repair ships remain scarce"));
+      assert.equal(data.answer_markdown.includes("1、"), false);
       assert.equal(data.answer_markdown.includes("[["), false);
       assert.ok(seenUrl.includes("/readerpod-ai-gateway/compat/chat/completions"));
       assert.equal(seenBody.model, "google-vertex-ai/google/gemini-3.8-flash");
