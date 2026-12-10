@@ -81,6 +81,15 @@ const catalogItem = {
   published_at: "2026-12-10T01:00:00.000Z",
   discovered_at: "2026-12-10T01:05:00.000Z",
   quality_weight: 0.93,
+  external_bookmarks: 321,
+  jev_assessed: true,
+  jev_intel_version: "article_intel_v2",
+  jev_content_format: "standalone_essay_or_report",
+  jev_standalone_prob: 0.94,
+  jev_timeliness_type: "evergreen_deep",
+  jev_assessed_at: "2026-12-10T01:06:00.000Z",
+  jev_composite_score: 0.86,
+  jev_triage_action: "pass",
   content_kind: "article",
   rights_state: "metadata_only",
   metadata_enrichment_state: "succeeded",
@@ -624,6 +633,13 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(calls[0].body.items[0].canonical_url, catalogItem.canonical_url);
     assert.equal(calls[0].body.items[0].metadata_enrichment_state, "succeeded");
     assert.equal(calls[0].body.items[0].metadata_enriched_at, "2026-12-10T01:10:00.000Z");
+    assert.equal(calls[0].body.items[0].quality_weight, 0.93);
+    assert.equal(calls[0].body.items[0].external_bookmarks, 321);
+    assert.equal(calls[0].body.items[0].jev_intel_version, "article_intel_v2");
+    assert.equal(calls[0].body.items[0].jev_timeliness_type, "evergreen_deep");
+    assert.equal(calls[0].body.items[0].jev_assessed_at, "2026-12-10T01:06:00.000Z");
+    assert.equal(calls[0].body.items[0].jev_composite_score, 0.86);
+    assert.equal(calls[0].body.items[0].jev_triage_action, "pass");
   });
 
   it("retries the queue message when Django sync fails instead of acknowledging data loss", async () => {
