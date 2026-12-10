@@ -6,7 +6,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --import ./workers/__tests__/ts-loader.mjs --test workers/__tests__/*.test.mjs",
-    "deploy": "node -e 'if (process.env.CI !== \"true\") { console.error(\"BLOCKED: Production deploys MUST run via GitHub Actions (.github/workflows/deploy-cloudflare.yml), never directly from a local workstation.\"); process.exit(1); }' && wrangler deploy"
+    "deploy": "node -e 'if (process.env.CI !== \"true\") { console.error(\"BLOCKED: Production deploys MUST run via GitHub Actions (.github/workflows/deploy-cloudflare.yml), never directly from a local workstation.\"); process.exit(1); }' && wrangler deploy",
+    "validate:discover-sources": "node --import ./workers/__tests__/ts-loader.mjs ./scripts/validate-discover-sources.mjs"
   },
   "keywords": [],
   "author": "",

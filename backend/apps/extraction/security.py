@@ -34,6 +34,37 @@ class UnsafeURLError(ValueError):
     """Raised when a URL fails scheme, host, or SSRF validation."""
 
 
+def _remove_dot_segments(path: str) -> str:
+    """RFC 3986 dot-segment removal that preserves significant repeated slashes."""
+    remaining = path
+    output = ""
+    while remaining:
+        if remaining.startswith("../"):
+            remaining = remaining[3:]
+        elif remaining.startswith("./"):
+            remaining = remaining[2:]
+        elif remaining.startswith("/./"):
+            remaining = "/" + remaining[3:]
+        elif remaining == "/.":
+            remaining = "/"
+        elif remaining.startswith("/../"):
+            remaining = "/" + remaining[4:]
+            output = output.rsplit("/", 1)[0]
+        elif remaining == "/..":
+            remaining = "/"
+            output = output.rsplit("/", 1)[0]
+        elif remaining in {".", ".."}:
+            remaining = ""
+        else:
+            if remaining.startswith("/"):
+                first = "/" + remaining[1:].split("/", 1)[0]
+            else:
+                first = remaining.split("/", 1)[0]
+            output += first
+            remaining = remaining[len(first) :]
+    return output or "/"
+
+
 def canonicalize_url(raw_url: str) -> tuple[str, str]:
     """Normalize a URL, strip known tracking parameters, and return (canonical_url, sha256_hash)."""
     parsed = urlsplit(raw_url.strip())
@@ -46,6 +77,9 @@ def canonicalize_url(raw_url: str) -> tuple[str, str]:
     host = parsed.hostname.lower()
     port = f":{parsed.port}" if parsed.port and not ((scheme == "http" and parsed.port == 80) or (scheme == "https" and parsed.port == 443)) else ""
     path = parsed.path or "/"
+    # Match WHATWG/Edge dot-segment normalization without treating a leading "//" in the path
+    # as a hostname or collapsing significant repeated slashes inside the path.
+    path = _remove_dot_segments(path)
     if path != "/" and path.endswith("/"):
         path = path.rstrip("/")
 

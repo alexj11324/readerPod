@@ -52,15 +52,7 @@ interface R2ObjectLike {
   json?: <T = unknown>() => Promise<T>;
 }
 
-interface R2ListResultLike {
-  objects?: Array<{ key: string; uploaded?: Date }>;
-  truncated?: boolean;
-  cursor?: string;
-}
-
-interface R2BucketWithList extends R2Bucket {
-  list?: (options?: { prefix?: string; limit?: number; cursor?: string }) => Promise<R2ListResultLike>;
-}
+type R2BucketWithList = R2Bucket;
 
 export interface InboundEmailMessage {
   readonly from: string;
