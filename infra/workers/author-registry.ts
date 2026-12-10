@@ -327,11 +327,7 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
     const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/^mobile\./, "");
     // Normalize twitter.com -> x.com so identical handles unify cleanly
     const canonicalHost = host === "twitter.com" ? "x.com" : host;
-    let rawPath = parsed.pathname.replace(/\/+$/, "");
-    if (canonicalHost.endsWith(".wikipedia.org") && rawPath.startsWith("/wiki/")) {
-      const title = rawPath.slice("/wiki/".length);
-      if (/^[a-z]/.test(title)) rawPath = `/wiki/${title[0].toUpperCase()}${title.slice(1)}`;
-    }
+    const rawPath = parsed.pathname.replace(/\/+$/, "");
     const path = canonicalHost === "x.com" ? rawPath.toLowerCase() : rawPath;
     const trackingParams = new Set(["fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "source", "spm", "lang", "locale", "hl"]);
     const semanticParams = new URLSearchParams();
@@ -346,6 +342,24 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
     return `https://${canonicalHost}${path}${query ? `?${query}` : ""}`;
   } catch {
     return null;
+  }
+}
+
+function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
+  const canonical = canonicalizeIdentityUrl(rawUrl);
+  if (!canonical) return null;
+  try {
+    const parsed = new URL(canonical);
+    if (parsed.hostname === "en.wikipedia.org" && parsed.pathname.startsWith("/wiki/")) {
+      const title = parsed.pathname.slice("/wiki/".length);
+      if (/^[A-Z]/.test(title)) {
+        parsed.pathname = `/wiki/${title[0].toLowerCase()}${title.slice(1)}`;
+        return parsed.toString().replace(/\/+$/, "");
+      }
+    }
+    return canonical;
+  } catch {
+    return canonical;
   }
 }
 
@@ -832,7 +846,7 @@ export async function deduplicateAndMergeArticles(
     const urlHash = await sha256Hex(canonUrl);
     if (indexByHash.has(urlHash)) continue;
     indexByHash.set(urlHash, merged.length);
-    seenTitleKeys.add(`${norm.content_kind}:${norm.title.toLowerCase()}`);
+    if (norm.x_article_verified !== true) seenTitleKeys.add(`${norm.content_kind}:${norm.title.toLowerCase()}`);
     merged.push(norm);
   }
 
@@ -883,11 +897,11 @@ export async function deduplicateAndMergeArticles(
     }
 
     const titleKey = `${norm.content_kind}:${norm.title.toLowerCase()}`;
-    if (seenTitleKeys.has(titleKey)) continue;
+    if (norm.x_article_verified !== true && seenTitleKeys.has(titleKey)) continue;
     if (merged.length >= cap) break;
 
     indexByHash.set(urlHash, merged.length);
-    seenTitleKeys.add(titleKey);
+    if (norm.x_article_verified !== true) seenTitleKeys.add(titleKey);
     merged.push(norm);
     addedCount += 1;
   }
@@ -1016,7 +1030,7 @@ export async function computeDeterministicAuthorId(
 
   let seed: string;
   if (canonicalSameAs.length > 0) {
-    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${canonicalSameAs[0]}`;
+    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${identityUrlMatchKey(canonicalSameAs[0]) || canonicalSameAs[0]}`;
   } else if (slugName) {
     seed = `${UUID_V5_NAMESPACE_PREFIX}writer:${cleanDomain}::${slugName}`;
   } else if (cleanHandle) {
@@ -1129,7 +1143,7 @@ function registryNamesConflict(a: string, b: string): boolean {
 function canonicalSameAsSet(sameAs: string[] | undefined): Set<string> {
   return new Set(
     (sameAs || [])
-      .map((url) => canonicalizeIdentityUrl(url))
+      .map((url) => identityUrlMatchKey(url))
       .filter((url): url is string => Boolean(url))
   );
 }
@@ -1379,7 +1393,7 @@ export async function lookupAuthorRegistry(
   // 3. Canonical same_as lookup
   if (Array.isArray(input.sameAs) && input.sameAs.length > 0) {
     for (const rawUrl of input.sameAs.slice(0, 6)) {
-      const canon = canonicalizeIdentityUrl(rawUrl);
+      const canon = identityUrlMatchKey(rawUrl);
       if (!canon) continue;
       try {
         const idxKey = await authorRegistrySameAsKey(canon);
@@ -1564,7 +1578,8 @@ export async function saveAuthorRegistryRecord(
     record.domain,
     record.is_personal_site
   );
-  for (const canonUrl of canonicalSameAs.slice(0, 8)) {
+  for (const canonicalUrl of canonicalSameAs.slice(0, 8)) {
+    const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
     const idxKey = await authorRegistrySameAsKey(canonUrl);
     const ptr: SameAsIndexPointer = {
       author_id: record.author_id,

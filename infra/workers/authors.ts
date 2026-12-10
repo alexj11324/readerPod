@@ -4085,10 +4085,12 @@ export function createArticleAppender(
     if (!urlKey || !titleKey) return;
 
     const xArticleIdKey = normalized.x_article_id || null;
-    const existingIdx =
+    let existingIdx =
       (xArticleIdKey ? indexByXArticleId.get(xArticleIdKey) : undefined) ??
-      indexByUrl.get(urlKey) ??
-      indexByTitle.get(titleKey);
+      indexByUrl.get(urlKey);
+    if (existingIdx === undefined && normalized.x_article_verified !== true) {
+      existingIdx = indexByTitle.get(titleKey);
+    }
     if (existingIdx !== undefined) {
       mergeInto(articles[existingIdx], normalized);
       if (xArticleIdKey && !indexByXArticleId.has(xArticleIdKey)) {
@@ -7298,6 +7300,7 @@ export async function handleAuthorArticlesPage(
   const continuationHasMore =
     shouldRunContinuationDiscovery &&
     continuationAddedCount > 0 &&
+    updatedFiltered.length > cachedFiltered.length &&
     updatedRecord.bibliography_exhausted !== true;
   const hasMore =
     updatedFiltered.length > offset + slice.length ||
