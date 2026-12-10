@@ -7871,6 +7871,10 @@ export async function handleAuthorArticlesPage(
     kind !== "podcast" &&
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES;
   const continuationKindAllowed = kind !== "podcast" && kind !== "video";
+  const recordXHandle = [record.profile_url, ...(record.same_as || [])]
+    .map((url) => (url ? extractXHandleFromAnyUrl(url) : null))
+    .find((handle): handle is string => Boolean(handle)) || null;
+  const continuationChannelAvailable = Boolean(recordXHandle) || isFirecrawlConfigured(env);
   const canRunContinuationDiscovery = (catalogCount: number): boolean => {
     const lastCount = record.bibliography_continuation_article_count;
     if (typeof lastCount !== "number" || !Number.isFinite(lastCount)) return true;
@@ -7883,6 +7887,7 @@ export async function handleAuthorArticlesPage(
     cachedFiltered.length < offset + limit &&
     initialLedgers.nextArchiveUrls.length === 0 &&
     continuationKindAllowed &&
+    continuationChannelAvailable &&
     record.bibliography_exhausted !== true &&
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
     !continuationCursorExhausted &&
@@ -7901,6 +7906,7 @@ export async function handleAuthorArticlesPage(
     const shouldProbePastExactCacheFrontier =
       cachedFiltered.length === offset + slice.length &&
       continuationKindAllowed &&
+      continuationChannelAvailable &&
       record.bibliography_exhausted !== true &&
       existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
       !continuationCursorExhausted;
@@ -8000,6 +8006,7 @@ export async function handleAuthorArticlesPage(
     archiveMerge.addedCount === 0 &&
     updatedLedgers.nextArchiveUrls.length === 0 &&
     continuationKindAllowed &&
+    continuationChannelAvailable &&
     record.bibliography_exhausted !== true &&
     archiveMerge.merged.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
     !continuationCursorExhausted &&
@@ -8034,9 +8041,6 @@ export async function handleAuthorArticlesPage(
   let continuationXEnumerationComplete: boolean | null = null;
   const continuationIncomingArticles: ResolvedAuthorArticle[] = [];
   if (shouldRunContinuationDiscovery) {
-    const recordXHandle = [record.profile_url, ...(record.same_as || [])]
-      .map((url) => (url ? extractXHandleFromAnyUrl(url) : null))
-      .find((handle): handle is string => Boolean(handle)) || null;
     const textualCountBeforeContinuation = countEditorialBibliographyWorks(archiveMerge.merged);
     const firecrawlContinuationPromise = isFirecrawlConfigured(env)
       ? enrichAuthorViaFirecrawl(
