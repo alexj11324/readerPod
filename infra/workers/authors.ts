@@ -7501,7 +7501,7 @@ async function enrichMultiAuthorWriter(
     fetchedPageUrls.push(seedNativeFeed.feedUrl);
     archiveSourceFeeds.push({
       layer: "native_rss",
-      sourceUrl: params.seedHomepageUrl || params.seedProfileUrl || null,
+      sourceUrl: seedNativeFeed.feedUrl,
       feedUrl: seedNativeFeed.feedUrl,
       rsshubRoute: null,
     });
