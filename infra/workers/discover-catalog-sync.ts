@@ -164,7 +164,7 @@ function withCatalogRunItemIdentityFingerprint(
   run: Record<string, unknown> | null | undefined,
   itemIdentityFingerprint: string
 ): Record<string, unknown> | null | undefined {
-  if (!run || !itemIdentityFingerprint) return run;
+  if (!run || !itemIdentityFingerprint || catalogRunItemIdentityFingerprint(run)) return run;
   return { ...run, item_identity_fingerprint: itemIdentityFingerprint };
 }
 
@@ -735,12 +735,23 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const itemsFingerprint = await catalogItemsFingerprint(items);
       const snapshotRunDate = (snapshot?.daily_run_date || snapshot?.generated_at || "").slice(0, 10);
       const isFullCatalogSync = !Array.isArray(body.canonical_urls) || body.canonical_urls.length === 0;
-      const replicatedRunBase = effectiveMessage.run && typeof effectiveMessage.run === "object"
+      const runFromMessage = effectiveMessage.run && typeof effectiveMessage.run === "object"
+        ? effectiveMessage.run
+        : null;
+      const replicatedRunBase = runFromMessage
         ? effectiveMessage.run
         : isFullCatalogSync && snapshot?.generated_at && snapshotRunDate === body.run_date
           ? discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, body.run_date))
           : null;
-      const replicatedRun = withCatalogRunItemIdentityFingerprint(replicatedRunBase, await catalogItemIdentityFingerprint(items)) || null;
+      const capturedItems = Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : [];
+      const identityItems = runFromMessage
+        ? capturedItems.length > 0
+          ? capturedItems
+          : null
+        : items;
+      const replicatedRun = identityItems
+        ? withCatalogRunItemIdentityFingerprint(replicatedRunBase, await catalogItemIdentityFingerprint(identityItems)) || null
+        : replicatedRunBase || null;
       if (
         successRecord?.items_fingerprint === itemsFingerprint &&
         isCatalogRunCovered(successRecord, replicatedRun)
