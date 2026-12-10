@@ -2601,6 +2601,43 @@ describe("Attribution verification fail-closed hardening", () => {
     }
   });
 
+  it("accepts JSON-LD bylines when a print URL identifies its canonical article URL", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const candidateUrl = "https://news.example/print/articles/canonical-essay";
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@type": "NewsArticle",
+        headline: "Canonical essay",
+        url: "https://news.example/articles/canonical-essay",
+        author: { "@type": "Person", name: "Sven Beckert" },
+      })}</script></head><body>Print article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Canonical essay",
+            url: candidateUrl,
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 1, "print/amp article variants must not lose the canonical article byline");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not borrow a sibling JSON-LD byline when that sibling identifies a different article", async () => {
     const originalFetch = globalThis.fetch;
     try {

@@ -3630,6 +3630,29 @@ function collectJsonLdArticleEntities(
   }
 }
 
+function canonicalizeArticleVariantIdentityUrl(rawUrl: string): string | null {
+  const canonical = canonicalizeFirecrawlUrl(rawUrl);
+  if (!canonical) return null;
+  try {
+    const parsed = new URL(canonical);
+    for (const key of ["amp", "output", "print", "printable"]) {
+      const value = (parsed.searchParams.get(key) || "").toLowerCase();
+      if (["", "1", "true", "yes"].includes(value)) parsed.searchParams.delete(key);
+    }
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length > 1 && ["print", "amp", "printer-friendly"].includes(segments[0] || "")) {
+      segments.shift();
+    }
+    if (segments.length > 1 && ["print", "amp"].includes(segments[segments.length - 1] || "")) {
+      segments.pop();
+    }
+    parsed.pathname = `/${segments.join("/")}`;
+    return canonicalizeFirecrawlUrl(parsed.toString());
+  } catch {
+    return canonical;
+  }
+}
+
 function extractJsonLdAuthorNames(html: string, pageUrl?: string): string[] {
   const entities: JsonLdArticleEntity[] = [];
   let count = 0;
@@ -3647,10 +3670,10 @@ function extractJsonLdAuthorNames(html: string, pageUrl?: string): string[] {
   }
   if (!entities.length) return [];
 
-  const targetKey = pageUrl ? canonicalizeFirecrawlUrl(pageUrl) : null;
+  const targetKey = pageUrl ? canonicalizeArticleVariantIdentityUrl(pageUrl) : null;
   const matchingEntities = targetKey
     ? entities.filter((entity) =>
-        entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === targetKey)
+        entity.identityUrls.some((identityUrl) => canonicalizeArticleVariantIdentityUrl(identityUrl) === targetKey)
       )
     : [];
   const mergedMatchingAuthors: string[] = [];
@@ -3668,7 +3691,7 @@ function extractJsonLdAuthorNames(html: string, pageUrl?: string): string[] {
   const compatibleBylineEntity = entities.find((entity) => {
     if (entity.authors.length === 0) return false;
     if (!targetKey || entity.identityUrls.length === 0) return true;
-    return entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === targetKey);
+    return entity.identityUrls.some((identityUrl) => canonicalizeArticleVariantIdentityUrl(identityUrl) === targetKey);
   });
   return (compatibleBylineEntity?.authors || []).slice(0, 4);
 }
