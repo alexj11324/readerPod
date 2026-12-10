@@ -3549,40 +3549,76 @@ function jsonLdTypeIsEditorialArticle(typeValue: unknown): boolean {
   });
 }
 
-function collectJsonLdArticleAuthorNames(value: unknown, out: Set<string>, depth = 0): void {
+type JsonLdArticleEntity = {
+  authors: string[];
+  identityUrls: string[];
+};
+
+function collectJsonLdUrlValues(value: unknown, out: Set<string>, baseUrl?: string): void {
+  const items = Array.isArray(value) ? value : [value];
+  for (const item of items.slice(0, 8)) {
+    if (typeof item === "string") {
+      const clean = sanitizeHttpUrl(item, baseUrl);
+      if (clean) out.add(clean);
+    } else if (item && typeof item === "object") {
+      const obj = item as Record<string, unknown>;
+      for (const key of ["url", "@id"]) {
+        if (typeof obj[key] === "string") {
+          const clean = sanitizeHttpUrl(obj[key], baseUrl);
+          if (clean) out.add(clean);
+        }
+      }
+    }
+  }
+}
+
+function collectJsonLdArticleEntities(
+  value: unknown,
+  out: JsonLdArticleEntity[],
+  depth = 0,
+  pageUrl?: string
+): void {
   if (depth > 6 || value === null || value === undefined) return;
   if (Array.isArray(value)) {
-    for (const item of value.slice(0, 20)) collectJsonLdArticleAuthorNames(item, out, depth + 1);
+    for (const item of value.slice(0, 20)) collectJsonLdArticleEntities(item, out, depth + 1, pageUrl);
     return;
   }
   if (typeof value !== "object") return;
   const obj = value as Record<string, unknown>;
 
-  // Only bylines attached to an editorial Article-like entity are evidence. A Book/Person
-  // embedded in the same JSON-LD graph may name the subject of a review, not the article writer.
+  // Only bylines attached to the candidate editorial Article-like entity are evidence. Related
+  // articles in the same graph are not the candidate's byline, even when they are Article nodes.
   if (jsonLdTypeIsEditorialArticle(obj["@type"])) {
+    const authors = new Set<string>();
     for (const key of ["author", "creator"]) {
       const authorValue = obj[key];
       const authorItems = Array.isArray(authorValue) ? authorValue : [authorValue];
       for (const item of authorItems.slice(0, 8)) {
         if (typeof item === "string") {
           const clean = sanitizeText(item, 160);
-          if (clean) out.add(clean);
+          if (clean) authors.add(clean);
         } else if (item && typeof item === "object") {
           const name = sanitizeText((item as Record<string, unknown>).name, 160);
-          if (name) out.add(name);
+          if (name) authors.add(name);
         }
       }
     }
+    const identityUrls = new Set<string>();
+    for (const key of ["url", "@id", "mainEntityOfPage"]) {
+      collectJsonLdUrlValues(obj[key], identityUrls, pageUrl);
+    }
+    out.push({ authors: Array.from(authors).slice(0, 4), identityUrls: Array.from(identityUrls).slice(0, 8) });
   }
 
-  for (const key of ["@graph", "mainEntity", "itemListElement"]) {
-    if (obj[key]) collectJsonLdArticleAuthorNames(obj[key], out, depth + 1);
+  // `itemListElement` commonly carries related/recommended articles on article pages, so it is
+  // deliberately not authorship evidence for the candidate page itself.
+  for (const key of ["@graph", "mainEntity"]) {
+    if (obj[key]) collectJsonLdArticleEntities(obj[key], out, depth + 1, pageUrl);
   }
 }
 
-function extractJsonLdAuthorNames(html: string): string[] {
-  const authors = new Set<string>();
+function extractJsonLdAuthorNames(html: string, pageUrl?: string): string[] {
+  const entities: JsonLdArticleEntity[] = [];
   let count = 0;
   for (const match of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
     count += 1;
@@ -3590,16 +3626,25 @@ function extractJsonLdAuthorNames(html: string): string[] {
     const raw = decodeBasicHtmlEntities((match[1] || "").trim());
     if (!raw || raw.length > 120_000) continue;
     try {
-      collectJsonLdArticleAuthorNames(JSON.parse(raw), authors);
+      collectJsonLdArticleEntities(JSON.parse(raw), entities, 0, pageUrl);
     } catch {
       // Malformed publisher JSON-LD is evidence absence, not a negative verdict.
     }
-    if (authors.size >= 4) break;
+    if (entities.length >= 8) break;
   }
-  return Array.from(authors).slice(0, 4);
+  if (!entities.length) return [];
+
+  const targetKey = pageUrl ? canonicalizeFirecrawlUrl(pageUrl) : null;
+  const selected =
+    (targetKey
+      ? entities.find((entity) =>
+          entity.identityUrls.some((identityUrl) => canonicalizeFirecrawlUrl(identityUrl) === targetKey)
+        )
+      : undefined) || entities[0];
+  return selected.authors.slice(0, 4);
 }
 
-function extractAttributionEvidenceFromHtml(html: string, authorName: string): string {
+function extractAttributionEvidenceFromHtml(html: string, authorName: string, pageUrl?: string): string {
   const limited = html.slice(0, 450_000);
   let pageTitle: string | null = null;
   const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(limited);
@@ -3621,7 +3666,7 @@ function extractAttributionEvidenceFromHtml(html: string, authorName: string): s
     if (metaAuthor && metaDescription) break;
   }
 
-  const jsonLdAuthors = extractJsonLdAuthorNames(limited);
+  const jsonLdAuthors = extractJsonLdAuthorNames(limited, pageUrl);
 
   const contexts: string[] = [];
   const cleanAuthor = authorName.trim();
@@ -3732,7 +3777,7 @@ async function fetchAttributionPageEvidenceDetailed(
       if (contentType && !/html|xml|text\//i.test(contentType)) return unavailable(false);
       const bounded = await readResponseTextBounded(res);
       if (!bounded.text) return unavailable(true);
-      const evidence = extractAttributionEvidenceFromHtml(bounded.text, authorName);
+      const evidence = extractAttributionEvidenceFromHtml(bounded.text, authorName, currentUrl);
       if (!evidence) return unavailable(true);
       // A truncated page can hide the byline. Trust positive explicit evidence found inside
       // the bounded prefix, but otherwise treat the page as unavailable rather than letting
@@ -3758,7 +3803,8 @@ async function fetchAttributionPageEvidenceDetailed(
 
 function extractFirecrawlAttributionEvidence(
   dataObj: Record<string, unknown> | null | undefined,
-  authorName: string
+  authorName: string,
+  pageUrl?: string
 ): string | null {
   if (!dataObj) return null;
   const rawHtml = typeof dataObj.rawHtml === "string"
@@ -3769,7 +3815,7 @@ function extractFirecrawlAttributionEvidence(
         ? dataObj.html
         : null;
   if (rawHtml) {
-    const evidence = extractAttributionEvidenceFromHtml(rawHtml, authorName);
+    const evidence = extractAttributionEvidenceFromHtml(rawHtml, authorName, pageUrl);
     if (evidence) return evidence;
   }
 
@@ -3821,7 +3867,7 @@ async function fetchFirecrawlAttributionPageEvidence(
   const metadata = (dataObj.metadata || {}) as Record<string, unknown>;
   const status = Number(metadata.statusCode ?? metadata.status_code ?? metadata.status);
   if (Number.isFinite(status) && status >= 400) return null;
-  return extractFirecrawlAttributionEvidence(dataObj, authorName);
+  return extractFirecrawlAttributionEvidence(dataObj, authorName, url);
 }
 
 const MAX_ATTRIBUTION_EVIDENCE_FETCHES = 30;

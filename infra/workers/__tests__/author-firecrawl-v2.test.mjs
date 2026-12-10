@@ -2541,6 +2541,54 @@ describe("Attribution verification fail-closed hardening", () => {
     }
   });
 
+  it("does not borrow a byline from a related JSON-LD article", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const candidateUrl = "https://news.example/articles/candidate-essay";
+      const html = `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "NewsArticle",
+            headline: "Related essay",
+            url: "https://news.example/articles/related-essay",
+            author: { "@type": "Person", name: "Sven Beckert" },
+          },
+          {
+            "@type": "NewsArticle",
+            headline: "Candidate essay",
+            url: candidateUrl,
+            author: { "@type": "Person", name: "Other Writer" },
+          },
+        ],
+      })}</script></head><body>Article</body></html>`;
+      globalThis.fetch = async () => new Response(html, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Candidate essay",
+            url: candidateUrl,
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.example" },
+        { unattributedFallback: "reject", fetchPageEvidence: true, preserveUnavailableEvidence: true }
+      );
+
+      assert.equal(result.accepted.length, 0, "a related article's author must not become the candidate byline");
+      assert.equal(result.unevaluated.length, 0, "complete wrong-author evidence may reject the candidate");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("bounds attribution HTML buffering and treats late bylines hidden by truncation as unavailable", async () => {
     const originalFetch = globalThis.fetch;
     let capturedPageEvidence = null;
