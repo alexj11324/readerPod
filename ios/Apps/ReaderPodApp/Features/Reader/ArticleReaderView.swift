@@ -247,8 +247,9 @@ public struct ArticleReaderView: View {
                         && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
                 }
                 let articleRefererURL = ImageRefererPolicy.originReferer(forArticleURLString: currentItem.canonicalURL)
+                let effectiveBodyCompleteness = resolvedBodyCompleteness(for: currentItem, blocks: blocks)
                 let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
-                    accessState: currentItem.accessState, bodyCompleteness: currentItem.bodyCompleteness,
+                    accessState: currentItem.accessState, bodyCompleteness: effectiveBodyCompleteness,
                     importStatus: currentItem.importStatus, proseBlockCount: previewTextBlocks.count,
                     isTranscriptOrMedia: currentItem.isTranscriptItem
                 )
@@ -344,8 +345,7 @@ public struct ArticleReaderView: View {
                                     )
                                 }
 
-                                let isVerifiedOrLegacyFull = currentItem.bodyCompleteness == .full
-                                    || (currentItem.bodyCompleteness == .unknown && currentItem.importStatus == "ready" && previewTextBlocks.count >= 2)
+                                let isVerifiedOrLegacyFull = effectiveBodyCompleteness == .full
                                 let hasSubstantialBody = isVerifiedOrLegacyFull && previewTextBlocks.count >= 5
                                 let showsAccessBanner = !currentItem.isTranscriptItem && !hasSubstantialBody
                                     && (currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull || !isVerifiedOrLegacyFull)
@@ -1111,8 +1111,9 @@ public struct ArticleReaderView: View {
         hasCompletedExtractionCheck = false
         let initialItem = liveItem
         let initialProseCount = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
+        let initialBodyCompleteness = resolvedBodyCompleteness(for: initialItem, blocks: displayBlocks)
         let initialAction = BodyCompletenessPolicy.decideReaderOpenAction(
-            accessState: initialItem.accessState, bodyCompleteness: initialItem.bodyCompleteness,
+            accessState: initialItem.accessState, bodyCompleteness: initialBodyCompleteness,
             importStatus: initialItem.importStatus, proseBlockCount: initialProseCount,
             isTranscriptOrMedia: initialItem.isTranscriptItem
         )
@@ -1181,8 +1182,9 @@ public struct ArticleReaderView: View {
 
     private func updateProgress(for block: ContentBlock) {
         activeLocatorID = block.locatorID
+        let effectiveBodyCompleteness = resolvedBodyCompleteness(for: liveItem, blocks: displayBlocks)
         let canComplete = BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
-            bodyCompleteness: liveItem.bodyCompleteness, accessState: liveItem.accessState, isTranscriptItem: liveItem.isTranscriptItem
+            bodyCompleteness: effectiveBodyCompleteness, accessState: liveItem.accessState, isTranscriptItem: liveItem.isTranscriptItem
         )
         guard liveItem.sourceType != .podcast, liveItem.sourceType != .youtube, canComplete,
               !displayBlocks.isEmpty, !hasPlaceholderOnlyBlocks,
