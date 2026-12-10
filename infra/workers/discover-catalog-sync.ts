@@ -64,6 +64,7 @@ interface DiscoverCatalogSyncProgressRecord {
   items_fingerprint: string;
   completed_canonical_urls: string[];
   run_replicated?: boolean;
+  run_fingerprint?: string;
   updated_at: string;
 }
 
@@ -160,6 +161,22 @@ export async function catalogItemIdentityFingerprint(items: readonly DiscoverCat
     .filter(Boolean)
     .sort();
   return sha256Hex(JSON.stringify(identities));
+}
+
+function stableJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableJsonValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, entry]) => [key, stableJsonValue(entry)])
+    );
+  }
+  return value;
+}
+
+export async function catalogRunFingerprint(run: Record<string, unknown> | null | undefined): Promise<string | null> {
+  return run ? sha256Hex(JSON.stringify(stableJsonValue(run))) : null;
 }
 
 function catalogRunGeneratedAt(run: Record<string, unknown> | null | undefined): string | null {
@@ -602,13 +619,41 @@ async function syncCatalogItemsToPostgres(
     itemsFingerprint?: string;
     completedCanonicalUrls?: readonly string[];
     runReplicated?: boolean;
+    runFingerprint?: string | null;
   } = {}
 ): Promise<number> {
-  if (!backendConfigured(env) || items.length === 0) return 0;
+  if (!backendConfigured(env)) return 0;
   const sourceBySlug = new Map(sources.map((source) => [source.slug, source]));
   const completedCanonicalUrls = [...(options.completedCanonicalUrls || [])];
   let runReplicated = options.runReplicated === true;
   let firstPostedChunk = true;
+  const writeProgress = async () => {
+    if (!options.itemsFingerprint) return;
+    await writeCatalogSyncProgressRecord(env, {
+      kind: "discover_catalog_pg_sync_progress",
+      sync_key: syncKey,
+      items_fingerprint: options.itemsFingerprint,
+      completed_canonical_urls: completedCanonicalUrls,
+      run_replicated: runReplicated || undefined,
+      run_fingerprint: options.runFingerprint || undefined,
+      updated_at: new Date().toISOString(),
+    });
+  };
+
+  if (items.length === 0) {
+    if (run && !runReplicated) {
+      await postBatchToDjango(env, {
+        run_date: runDate,
+        sync_key: `${syncKey}:run`,
+        sources: [],
+        items: [],
+        run,
+      });
+      runReplicated = true;
+      await writeProgress();
+    }
+    return 0;
+  }
 
   let synced = 0;
   const completedBeforeResume = completedCanonicalUrls.length;
@@ -631,16 +676,7 @@ async function syncCatalogItemsToPostgres(
     completedCanonicalUrls.push(...chunk.map((item) => item.canonical_url));
     runReplicated = runReplicated || includeRun;
     firstPostedChunk = false;
-    if (options.itemsFingerprint) {
-      await writeCatalogSyncProgressRecord(env, {
-        kind: "discover_catalog_pg_sync_progress",
-        sync_key: syncKey,
-        items_fingerprint: options.itemsFingerprint,
-        completed_canonical_urls: completedCanonicalUrls,
-        run_replicated: runReplicated || undefined,
-        updated_at: new Date().toISOString(),
-      });
-    }
+    await writeProgress();
     synced += chunk.length;
   }
   return synced;
@@ -807,6 +843,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const replicatedRun = identityItems
         ? withCatalogRunItemIdentityFingerprint(replicatedRunBase, await catalogItemIdentityFingerprint(identityItems)) || null
         : replicatedRunBase || null;
+      const runFingerprint = await catalogRunFingerprint(replicatedRun);
       if (
         successRecord?.items_fingerprint === itemsFingerprint &&
         isCatalogRunCovered(successRecord, replicatedRun)
@@ -833,7 +870,10 @@ export async function handleDiscoverCatalogPgSyncQueue(
         {
           itemsFingerprint,
           completedCanonicalUrls: Array.from(completedUrls),
-          runReplicated: progressApplies && progressRecord?.run_replicated === true,
+          runReplicated: progressApplies
+            && progressRecord?.run_replicated === true
+            && progressRecord?.run_fingerprint === runFingerprint,
+          runFingerprint,
         }
       );
       await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint, replicatedRun);
