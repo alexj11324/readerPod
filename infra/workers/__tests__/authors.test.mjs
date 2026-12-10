@@ -736,6 +736,7 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
 
 describe("cross-publication official archive feed discovery", () => {
   it("uses RSSHub Radar author-archive routes for high-precision editorial profiles", async () => {
+    // Shape follows RSSHub's real `/theatlantic/author/:id` route and API-emitted namespaced target.
     const originalFetch = globalThis.fetch;
     const fetchedUrls = [];
     try {
@@ -744,24 +745,24 @@ describe("cross-publication official archive feed discovery", () => {
         fetchedUrls.push(url);
         if (url === "https://rsshub.test/api/radar/rules") {
           return Response.json({
-            "nytimes.com": {
-              ".": [
+            "theatlantic.com": {
+              www: [
                 {
-                  title: "NYT author",
-                  source: ["/by/:byline"],
-                  target: "/nytimes/author/:byline",
+                  title: "The Atlantic author",
+                  source: ["/author/:id"],
+                  target: "/theatlantic/author/:id",
                 },
               ],
             },
           });
         }
-        if (url === "https://rsshub.test/nytimes/author/sven-beckert") {
+        if (url === "https://rsshub.test/theatlantic/author/sven-beckert") {
           return new Response(
             `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
-              <title>Sven Beckert - The New York Times</title>
+              <title>Sven Beckert - The Atlantic</title>
               <item>
-                <title>The Old Order Is Dead</title>
-                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <title>Empire of Cotton</title>
+                <link>https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/</link>
                 <dc:creator>Sven Beckert</dc:creator>
                 <pubDate>Tue, 04 Nov 2025 12:00:00 GMT</pubDate>
               </item>
@@ -777,17 +778,17 @@ describe("cross-publication official archive feed discovery", () => {
           authorName: "Sven Beckert",
           archiveUrls: [
             "https://catalog-books.example/authors/47124/sven-beckert/",
-            "https://www.nytimes.com/by/sven-beckert",
+            "https://www.theatlantic.com/author/sven-beckert/",
           ],
           maxArchives: 2,
         },
         { RSSHUB_BASE_URL: "https://rsshub.test" }
       );
 
-      assert.deepEqual(result.archiveUrls, ["https://www.nytimes.com/by/sven-beckert"]);
-      assert.deepEqual(result.rsshubRoutes, ["/nytimes/author/sven-beckert"]);
+      assert.deepEqual(result.archiveUrls, ["https://www.theatlantic.com/author/sven-beckert/"]);
+      assert.deepEqual(result.rsshubRoutes, ["/theatlantic/author/sven-beckert"]);
       assert.equal(result.articles.length, 1);
-      assert.equal(result.articles[0]?.url, "https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html");
+      assert.equal(result.articles[0]?.url, "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/");
       assert.ok(
         !fetchedUrls.some((url) => url.includes("catalog-books.example")),
         "bookstore/catalog author directories must not consume official-feed probes"
