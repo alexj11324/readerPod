@@ -513,6 +513,12 @@ def test_author_catalog_backfill_migration_links_preexisting_rows():
         primary_domain="legacy.example",
         feed_url="https://legacy.example/feed.xml",
     ).author
+    curated_source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Legacy Curated Feed",
+        feed_url="https://legacy.example/feed.xml",
+        site_domain="legacy.example",
+    )
     _, legacy_hash = canonicalize_url("https://legacy.example/posts/preexisting")
     row = AuthorArticle.objects.create(
         author=author,
@@ -530,10 +536,13 @@ def test_author_catalog_backfill_migration_links_preexisting_rows():
     assert row.canonical_article is not None
     assert row.catalog_item.rights_state == CatalogItem.RightsState.METADATA_ONLY
     assert row.catalog_item.source is not None
+    assert row.catalog_item.source.id != curated_source.id
+    assert row.catalog_item.source.feed_url.startswith("urn:readerpod:author-bibliography:")
     assert row.catalog_item.source.discovery_method == AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
     assert ArticleDiscoveryEvidence.objects.filter(
         catalog_item=row.catalog_item,
         daily_run_date="author_backfill",
+        evidence_url="https://legacy.example/feed.xml",
     ).exists()
 
 
