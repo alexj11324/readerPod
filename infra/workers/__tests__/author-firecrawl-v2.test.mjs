@@ -605,6 +605,23 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
       assert.equal(gated.usedFirecrawl, false);
       assert.deepEqual(gated.endpointsUsed, []);
       assert.equal(calledUrls.length, 0);
+
+      // 6. Podcast/video URL volume must never satisfy the textual-work target. Even when 20
+      // podcast URLs already exist, an explicit textual count of 0 still triggers cross-web discovery.
+      const podcastOnly = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Jane Doe",
+          domain: "example-daily.org",
+          isPersonalSite: false,
+          existingAvatarUrl: "https://cdn.example-daily.org/jane.jpg",
+          existingArticlesCount: 0,
+          existingArticleUrls: Array.from({ length: 20 }, (_, i) => `https://podcasts.apple.com/episode-${i + 1}`),
+        },
+        env
+      );
+      assert.equal(podcastOnly.usedFirecrawl, true);
+      assert.ok(podcastOnly.endpointsUsed.includes("search"));
+      assert.ok(calledUrls.some((call) => call.url === "https://api.firecrawl.dev/v2/search"));
     } finally {
       globalThis.fetch = originalFetch;
     }

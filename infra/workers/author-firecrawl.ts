@@ -3477,10 +3477,8 @@ export async function enrichAuthorViaFirecrawl(
     return empty;
   }
 
-  const initialExistingCount = Math.max(
-    input.existingArticlesCount ?? 0,
-    input.existingArticleUrls?.length ?? 0
-  );
+  const initialExistingCount =
+    input.existingArticlesCount ?? input.existingArticleUrls?.length ?? 0;
   if (
     !input.forceTrigger &&
     !shouldTriggerFirecrawlFallback({
@@ -3600,10 +3598,8 @@ export async function enrichAuthorViaFirecrawl(
     }
   };
 
-  const existingCount = Math.max(
-    input.existingArticlesCount ?? 0,
-    input.existingArticleUrls?.length ?? 0
-  );
+  const existingCount =
+    input.existingArticlesCount ?? input.existingArticleUrls?.length ?? 0;
 
   // Step 1: If we already have a profile URL (or verified personal site homepage) NOT in fetchedPageUrls,
   // scrape it directly via `/v2/scrape` (`formats: ["markdown", "links"]`, 1 credit, 0 Jev calls!).
