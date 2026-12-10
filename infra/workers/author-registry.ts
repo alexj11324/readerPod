@@ -949,11 +949,6 @@ function registryNamesConflict(a: string, b: string): boolean {
   for (const tok of tokensA) {
     if (tokensB.has(tok)) return false;
   }
-  const foldedTokensA = new Set(foldedA.split(/\s+/).filter((t) => t.length >= 2));
-  const foldedTokensB = new Set(foldedB.split(/\s+/).filter((t) => t.length >= 2));
-  for (const tok of foldedTokensA) {
-    if (foldedTokensB.has(tok)) return false;
-  }
   return true;
 }
 

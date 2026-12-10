@@ -3113,6 +3113,26 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "same_as_overlap");
   });
 
+  it("does not merge different writers who share only one accent-folded name token", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose Rivera",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {
+        displayName: "José Silva",
+        domain: "wikidata.org",
+        bio: "unrelated writer",
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "different_person");
+    assert.equal(result.method, "name_mismatch");
+  });
+
   it("fails closed instead of throwing when the Jev budget ledger cannot be read", async () => {
     let aiCalls = 0;
     const result = await disambiguateAuthorIdentityWithJev(
