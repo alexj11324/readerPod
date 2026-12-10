@@ -307,6 +307,22 @@ describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Determin
       "book"
     );
     assert.equal(classifyFirecrawlContentKind("https://independent-essay.example/2026/11/slug"), "article");
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://example-daily.org/2026/01/08/the-old-order-is-dead",
+        "The Old Order Is Dead. Do Not Resuscitate.",
+        "The author also discusses this argument in a podcast episode released this week."
+      ),
+      "article",
+      "summary-only podcast mentions must not reclassify an ordinary essay"
+    );
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://example-daily.org/interviews/capitalism-conversation",
+        "Episode 42: Capitalism and the Modern State"
+      ),
+      "podcast"
+    );
   });
 
   it("separates publisher books from editorial text and rejects metadata or event notices", () => {

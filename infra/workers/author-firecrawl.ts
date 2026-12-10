@@ -911,7 +911,7 @@ function sanitizeEditorialImageUrl(
 export function classifyFirecrawlContentKind(
   url: string,
   title?: string | null,
-  summary?: string | null,
+  _summary?: string | null,
   audioUrl?: string | null
 ): FirecrawlContentKind {
   const host = extractDomainFromUrl(url) || "";
@@ -960,8 +960,9 @@ export function classifyFirecrawlContentKind(
     return "newsletter";
   }
 
-  const combined = `${title || ""} ${summary || ""}`;
-  if (/\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b/i.test(combined)) {
+  // Episode wording is strong evidence only in the title. Summaries often mention an
+  // adjacent podcast episode while linking an ordinary written essay.
+  if (/\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b/i.test(title || "")) {
     return "podcast";
   }
 

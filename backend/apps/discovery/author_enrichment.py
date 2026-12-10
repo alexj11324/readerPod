@@ -1527,8 +1527,9 @@ def classify_firecrawl_content_kind(
     if _PODCAST_TITLE_SUFFIX_RE.search((title or "").strip()):
         return "podcast"
 
-    combined = f"{title} {summary}"
-    if re.search(r"\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b", combined, re.IGNORECASE):
+    # Episode wording is strong evidence only in the title. Summaries often mention an
+    # adjacent podcast episode while linking an ordinary written essay.
+    if re.search(r"\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b", title or "", re.IGNORECASE):
         return "podcast"
 
     if _is_publisher_book_product_url(url):

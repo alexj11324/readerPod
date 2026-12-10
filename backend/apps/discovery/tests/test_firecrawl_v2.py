@@ -926,6 +926,25 @@ def test_feed_event_recordings_with_audio_attachments_remain_media_works():
     assert json_parsed["articles"][0]["audio_url"] == "https://cdn.writer.example/audio/book-talk-capitalism.m4a"
 
 
+def test_summary_only_podcast_mentions_do_not_reclassify_essays():
+    essay_url = "https://example-daily.org/2026/01/08/the-old-order-is-dead"
+    assert (
+        classify_firecrawl_content_kind(
+            essay_url,
+            title="The Old Order Is Dead. Do Not Resuscitate.",
+            summary="The author also discusses this argument in a podcast episode released this week.",
+        )
+        == "article"
+    )
+    assert (
+        classify_firecrawl_content_kind(
+            "https://example-daily.org/interviews/capitalism-conversation",
+            title="Episode 42: Capitalism and the Modern State",
+        )
+        == "podcast"
+    )
+
+
 def test_classify_firecrawl_content_kind_publisher_audio_and_podcast_titles():
     assert (
         classify_firecrawl_content_kind(
