@@ -838,7 +838,13 @@ export async function deduplicateAndMergeArticles(
         reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
         audio_url: mergedAudioUrl,
         content_kind: mergedKind,
+        evidence_url: prev.evidence_url ?? norm.evidence_url,
+        evidence_source_url: prev.evidence_source_url ?? norm.evidence_source_url,
         x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
+        x_article_id: prev.x_article_id ?? norm.x_article_id,
+        x_source_post_id: prev.x_source_post_id ?? norm.x_source_post_id,
+        x_discovery_endpoint: prev.x_discovery_endpoint ?? norm.x_discovery_endpoint,
+        x_discovery_cursor: prev.x_discovery_cursor ?? norm.x_discovery_cursor,
         author_attribution_precision_version:
           Math.max(prev.author_attribution_precision_version ?? 0, norm.author_attribution_precision_version ?? 0) || undefined,
         author_attribution_evidence_attempted_version:

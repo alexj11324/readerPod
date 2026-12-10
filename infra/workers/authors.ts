@@ -3958,8 +3958,23 @@ export function createArticleAppender(
     if (!existing.audio_url && incoming.audio_url) {
       existing.audio_url = incoming.audio_url;
     }
+    if (!existing.evidence_url && incoming.evidence_url) {
+      existing.evidence_url = incoming.evidence_url;
+    }
+    if (!existing.evidence_source_url && incoming.evidence_source_url) {
+      existing.evidence_source_url = incoming.evidence_source_url;
+    }
     if (!existing.x_article_id && incoming.x_article_id) {
       existing.x_article_id = incoming.x_article_id;
+    }
+    if (!existing.x_source_post_id && incoming.x_source_post_id) {
+      existing.x_source_post_id = incoming.x_source_post_id;
+    }
+    if (!existing.x_discovery_endpoint && incoming.x_discovery_endpoint) {
+      existing.x_discovery_endpoint = incoming.x_discovery_endpoint;
+    }
+    if (!existing.x_discovery_cursor && incoming.x_discovery_cursor) {
+      existing.x_discovery_cursor = incoming.x_discovery_cursor;
     }
     if (incoming.x_article_verified === true) {
       existing.x_article_verified = true;
@@ -7064,7 +7079,6 @@ export async function handleAuthorArticlesPage(
   const slice = updatedFiltered.slice(offset, offset + limit);
   const continuationHasMore =
     shouldRunContinuationDiscovery &&
-    continuationDeepSearchSucceeded &&
     continuationAddedCount > 0 &&
     updatedRecord.bibliography_exhausted !== true;
   const hasMore =
