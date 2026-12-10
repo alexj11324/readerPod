@@ -107,14 +107,17 @@ public enum DesignTokens {
         }
 
         /// Subtle hairline border for Light/Dark grouped cards.
+        /// Uses explicit `.white` / `.black` instead of `.primary` so Light Reader themes
+        /// hosted inside a Dark Mode app never render inverted white-on-light borders.
         public static func hairlineBorder(
             for colorScheme: ColorScheme,
             contrast: ColorSchemeContrast = .standard
         ) -> Color {
+            let ink: Color = colorScheme == .dark ? .white : .black
             if contrast == .increased {
-                return Color.primary.opacity(colorScheme == .dark ? 0.45 : 0.35)
+                return ink.opacity(colorScheme == .dark ? 0.45 : 0.35)
             }
-            return Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08)
+            return ink.opacity(colorScheme == .dark ? 0.14 : 0.10)
         }
 
         /// Primary ink.

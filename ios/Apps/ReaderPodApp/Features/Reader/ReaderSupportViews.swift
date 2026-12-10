@@ -496,43 +496,239 @@ struct EmbeddedTweetCardView: View {
     }
 }
 
-// MARK: - Figma 03G · Paywall & Original-Site Handoff Views
+// MARK: - Paywall & Original-Site Handoff Views (Apple iOS 26 HIG Aligned)
 
-/// `03G.01` — Preview + Soft Fade Handoff:
-/// Renders 1–2 public lead paragraphs fading smoothly into the reader paper background over ~80pt,
-/// followed by a calm grouped Handoff Card with zero error chrome and zero Liquid Glass.
+/// Crisp vector mark for Apple News (diagonal N glyph).
+private struct AppleNewsBrandMark: View {
+    var size: CGFloat = 18
+    var monochromeOnTint: Bool = false
+
+    var body: some View {
+        ZStack {
+            if !monochromeOnTint {
+                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                    .fill(Color(uiColor: .systemPink))
+            }
+            Canvas { context, canvasSize in
+                let w = canvasSize.width
+                let h = canvasSize.height
+                var diag = Path()
+                diag.move(to: CGPoint(x: w * 0.22, y: h * 0.18))
+                diag.addLine(to: CGPoint(x: w * 0.42, y: h * 0.18))
+                diag.addLine(to: CGPoint(x: w * 0.78, y: h * 0.82))
+                diag.addLine(to: CGPoint(x: w * 0.58, y: h * 0.82))
+                diag.closeSubpath()
+                context.fill(diag, with: .color(.white))
+
+                var bottomLeft = Path()
+                bottomLeft.move(to: CGPoint(x: w * 0.22, y: h * 0.44))
+                bottomLeft.addLine(to: CGPoint(x: w * 0.44, y: h * 0.82))
+                bottomLeft.addLine(to: CGPoint(x: w * 0.22, y: h * 0.82))
+                bottomLeft.closeSubpath()
+                context.fill(bottomLeft, with: .color(.white))
+
+                var topRight = Path()
+                topRight.move(to: CGPoint(x: w * 0.56, y: h * 0.18))
+                topRight.addLine(to: CGPoint(x: w * 0.78, y: h * 0.18))
+                topRight.addLine(to: CGPoint(x: w * 0.78, y: h * 0.56))
+                topRight.closeSubpath()
+                context.fill(topRight, with: .color(.white))
+            }
+            .padding(monochromeOnTint ? 0 : size * 0.08)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Pressable high-contrast capsule button style that respects Reduce Motion and Increase Contrast
+/// while avoiding the root `.tint(.primary)` dark-mode white-on-white pitfall.
+private struct PressableCapsuleButtonStyle: ButtonStyle {
+    let backgroundColor: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: 50)
+            .background {
+                ZStack {
+                    backgroundColor
+                    if contrast == .increased {
+                        Color.black.opacity(0.24)
+                    }
+                }
+                .clipShape(Capsule())
+            }
+            .contentShape(Capsule())
+            .opacity(configuration.isPressed ? 0.84 : 1.0)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
+/// Shared single-layer Apple HIG handoff action container used across Reader paywall handoff surfaces.
+/// Uses explicit high-contrast system colors + native bordered capsule secondary button so controls
+/// achieve WCAG contrast across Light, Dark, and Increase Contrast modes with zero nested cards and
+/// zero content-layer Liquid Glass.
+private struct PaywallHandoffActionBlock: View {
+    let item: LibraryItemViewModel
+    let theme: ReaderTheme
+    let onOpenOriginal: () -> Void
+    let onOpenInAppleNews: ((URL) -> Void)?
+
+    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.openURL) private var openURL
+
+    private var effectiveColorScheme: ColorScheme {
+        theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light)
+    }
+
+    private var cleanHost: String {
+        item.effectivePublisherDomain
+    }
+
+    private var publisherName: String {
+        item.effectivePublisherDisplayName
+    }
+
+    /// Strips a leading `"The "` when embedded after `"this "` or `"your "`
+    /// (e.g. `"this Wall Street Journal story"` instead of `"this The Wall Street Journal story"`).
+    private var possessivePublisherName: String {
+        if publisherName.lowercased().hasPrefix("the ") {
+            return String(publisherName.dropFirst(4))
+        }
+        return publisherName
+    }
+
+    private var appleNewsURL: URL? {
+        item.appleNewsURL
+    }
+
+    private var hasDistinctPublisherWebURL: Bool {
+        guard appleNewsURL != nil else { return false }
+        return !cleanHost.isEmpty && !LiveWebArticleExtractor.isAggregatorWrapperHost(cleanHost)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Text(appleNewsURL != nil ? "Continue in Apple News" : "Continue on \(publisherName)")
+                    .font(.headline)
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+
+                Text(
+                    appleNewsURL != nil
+                        ? "Open this \(possessivePublisherName) story in Apple News to read in full."
+                        : "Sign in with your \(possessivePublisherName) subscription in Safari."
+                )
+                .font(.subheadline)
+                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                if let appleNewsURL {
+                    Button {
+                        if let onOpenInAppleNews {
+                            onOpenInAppleNews(appleNewsURL)
+                        } else {
+                            openURL(appleNewsURL)
+                        }
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.sm) {
+                            AppleNewsBrandMark(size: 18, monochromeOnTint: true)
+                            Text("Open in Apple News")
+                                .font(.body.weight(.semibold))
+                        }
+                    }
+                    .buttonStyle(PressableCapsuleButtonStyle(backgroundColor: Color(uiColor: .systemPink)))
+                    .accessibilityIdentifier("reader.paywall.openAppleNews")
+
+                    if hasDistinctPublisherWebURL {
+                        Button {
+                            onOpenOriginal()
+                        } label: {
+                            Label("Open on \(cleanHost)", systemImage: "safari")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                        .buttonBorderShape(.capsule)
+                        .accessibilityIdentifier("reader.paywall.openPublisherWeb")
+                    }
+                } else {
+                    Button {
+                        onOpenOriginal()
+                    } label: {
+                        Label("Open in Safari", systemImage: "safari")
+                            .font(.body.weight(.semibold))
+                    }
+                    .buttonStyle(PressableCapsuleButtonStyle(backgroundColor: Color(uiColor: .systemBlue)))
+                    .accessibilityIdentifier("reader.paywall.openSafari")
+                }
+            }
+            .padding(.top, DesignTokens.Spacing.xs)
+        }
+        .padding(DesignTokens.Spacing.xl)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            theme.secondarySurfaceColor(for: systemColorScheme),
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+                .strokeBorder(
+                    DesignTokens.Colors.hairlineBorder(for: effectiveColorScheme, contrast: contrast),
+                    lineWidth: DesignTokens.Border.hairline
+                )
+        )
+        .environment(\.colorScheme, effectiveColorScheme)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Unified Reader paywall preview + handoff section:
+/// Renders 1–2 authentic public preview paragraphs fading smoothly into the reader paper background,
+/// followed by a calm, Apple iOS 26 HIG–compliant handoff block.
 public struct PaywallPreviewHandoffSection: View {
     public let item: LibraryItemViewModel
     public let previewBlocks: [ContentBlock]
     public let appearance: ReaderAppearanceSettings
     public let theme: ReaderTheme
+    public let displayText: ((ContentBlock) -> String)?
     public let onOpenOriginal: () -> Void
     public let onArchive: () -> Void
     public let onRemoveFromQueue: () -> Void
+    public let onOpenInAppleNews: ((URL) -> Void)?
 
     @Environment(\.colorScheme) private var systemColorScheme
-    @State private var isConfirmingDelete: Bool = false
 
     public init(
         item: LibraryItemViewModel,
         previewBlocks: [ContentBlock],
         appearance: ReaderAppearanceSettings,
         theme: ReaderTheme,
+        displayText: ((ContentBlock) -> String)? = nil,
         onOpenOriginal: @escaping () -> Void,
         onArchive: @escaping () -> Void,
-        onRemoveFromQueue: @escaping () -> Void
+        onRemoveFromQueue: @escaping () -> Void,
+        onOpenInAppleNews: ((URL) -> Void)? = nil
     ) {
         self.item = item
         self.previewBlocks = previewBlocks
         self.appearance = appearance
         self.theme = theme
+        self.displayText = displayText
         self.onOpenOriginal = onOpenOriginal
         self.onArchive = onArchive
         self.onRemoveFromQueue = onRemoveFromQueue
-    }
-
-    private var cleanHost: String {
-        LiveWebArticleExtractor.cleanPublisherHost(for: item.sourceDomain)
+        self.onOpenInAppleNews = onOpenInAppleNews
     }
 
     private var paperBackground: Color {
@@ -543,179 +739,65 @@ public struct PaywallPreviewHandoffSection: View {
         appearance.pairedBodyFont(size: appearance.fontSize)
     }
 
+    private var cleanPreviewParagraphs: [String] {
+        let fromBlocks = previewBlocks
+            .map { (displayText?($0) ?? $0.plainText).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0) }
+        if !fromBlocks.isEmpty {
+            return Array(fromBlocks.prefix(2))
+        }
+        let fallbackExcerpt = ArticleEditorialMetadata.displayExcerpt(for: item)
+        if !fallbackExcerpt.isEmpty {
+            return [fallbackExcerpt]
+        }
+        return []
+    }
+
     public var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            ZStack(alignment: .bottom) {
-                VStack(alignment: .leading, spacing: 16) {
-                    ForEach(Array(previewBlocks.prefix(2))) { block in
-                        Text(block.plainText)
-                            .font(bodyFont)
-                            .lineSpacing(appearance.lineSpacing)
-                            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                            .fixedSize(horizontal: false, vertical: true)
+        let paragraphs = cleanPreviewParagraphs
+        let shouldFadeBottom = paragraphs.count >= 2 || (paragraphs.first?.count ?? 0) >= 220
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xl) {
+            if !paragraphs.isEmpty {
+                ZStack(alignment: .bottom) {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                        ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+                            Text(paragraph)
+                                .font(bodyFont)
+                                .lineSpacing(appearance.lineSpacing)
+                                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, shouldFadeBottom ? DesignTokens.Spacing.sm : 0)
+
+                    if shouldFadeBottom {
+                        LinearGradient(
+                            colors: [
+                                paperBackground.opacity(0),
+                                paperBackground.opacity(0.68),
+                                paperBackground
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 44)
+                        .allowsHitTesting(false)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 12)
-
-                LinearGradient(
-                    colors: [
-                        paperBackground.opacity(0),
-                        paperBackground.opacity(0.82),
-                        paperBackground
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 84)
-                .allowsHitTesting(false)
             }
 
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 8) {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-
-                    Text("Subscriber-Only Article")
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                }
-
-                Text("ReaderPod respects publisher paywalls. Continue on \(cleanHost) to read with your subscription — your Safari login works automatically.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Button {
-                    onOpenOriginal()
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("Continue on \(cleanHost)")
-                            .font(.subheadline.weight(.semibold))
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(Color.primary, in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 2)
-
-                HStack(spacing: 12) {
-                    Spacer(minLength: 0)
-                    Button {
-                        onArchive()
-                    } label: {
-                        Text("Archive")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .frame(minHeight: 44)
-                            .padding(.horizontal, 8)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Text("·")
-                        .font(.footnote)
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
-
-                    Button(role: .destructive) {
-                        isConfirmingDelete = true
-                    } label: {
-                        Text("Delete")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(DesignTokens.Colors.destructive)
-                            .frame(minHeight: 44)
-                            .padding(.horizontal, 8)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, -4)
-            }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                theme.secondarySurfaceColor(for: systemColorScheme),
-                in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+            PaywallHandoffActionBlock(
+                item: item,
+                theme: theme,
+                onOpenOriginal: onOpenOriginal,
+                onOpenInAppleNews: onOpenInAppleNews
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(
-                        Color.primary.opacity(systemColorScheme == .dark ? 0.12 : 0.08),
-                        lineWidth: 0.5
-                    )
-            )
-            .accessibilityElement(children: .contain)
-            .confirmationDialog(
-                "Delete article?",
-                isPresented: $isConfirmingDelete,
-                titleVisibility: .visible
-            ) {
-                Button("Delete Article", role: .destructive) {
-                    onRemoveFromQueue()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This permanently removes the article from your library.")
-            }
         }
     }
 }
 
-/// `03G.02` — Strict Paywall / Zero Preview Direct Handoff:
-/// Centered publisher identity, subtle paywalled capsule tag, centered serif title, metadata,
-/// and calm grouped Safari View handoff card.
-/// Crisp vector mark for Apple News (diagonal N glyph inside a systemPink badge).
-private struct AppleNewsBrandMark: View {
-    var size: CGFloat = 20
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-                .fill(Color(uiColor: .systemPink))
-            Canvas { context, canvasSize in
-                let w = canvasSize.width
-                let h = canvasSize.height
-                // Main diagonal bar of the iconic Apple News "N"
-                var diag = Path()
-                diag.move(to: CGPoint(x: w * 0.22, y: h * 0.18))
-                diag.addLine(to: CGPoint(x: w * 0.42, y: h * 0.18))
-                diag.addLine(to: CGPoint(x: w * 0.78, y: h * 0.82))
-                diag.addLine(to: CGPoint(x: w * 0.58, y: h * 0.82))
-                diag.closeSubpath()
-                context.fill(diag, with: .color(.white))
-
-                // Lower-left stem triangle
-                var bottomLeft = Path()
-                bottomLeft.move(to: CGPoint(x: w * 0.22, y: h * 0.44))
-                bottomLeft.addLine(to: CGPoint(x: w * 0.44, y: h * 0.82))
-                bottomLeft.addLine(to: CGPoint(x: w * 0.22, y: h * 0.82))
-                bottomLeft.closeSubpath()
-                context.fill(bottomLeft, with: .color(.white))
-
-                // Upper-right stem triangle
-                var topRight = Path()
-                topRight.move(to: CGPoint(x: w * 0.56, y: h * 0.18))
-                topRight.addLine(to: CGPoint(x: w * 0.78, y: h * 0.18))
-                topRight.addLine(to: CGPoint(x: w * 0.78, y: h * 0.56))
-                topRight.closeSubpath()
-                context.fill(topRight, with: .color(.white))
-            }
-            .padding(size * 0.08)
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-}
-
+/// Standalone direct paywall handoff view (retained for previews/tests; shares `PaywallHandoffActionBlock`).
 public struct PaywallDirectHandoffView: View {
     public let item: LibraryItemViewModel
     public let theme: ReaderTheme
@@ -724,7 +806,6 @@ public struct PaywallDirectHandoffView: View {
     public let onOpenInAppleNews: ((URL) -> Void)?
 
     @Environment(\.colorScheme) private var systemColorScheme
-    @Environment(\.openURL) private var openURL
 
     public init(
         item: LibraryItemViewModel,
@@ -740,42 +821,15 @@ public struct PaywallDirectHandoffView: View {
         self.onOpenInAppleNews = onOpenInAppleNews
     }
 
-    private var cleanHost: String {
-        LiveWebArticleExtractor.cleanPublisherHost(for: item.sourceDomain)
-    }
-
-    private var publisherName: String {
-        if cleanHost == "apple.news",
-           let author = item.authors.first?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !author.isEmpty {
-            return author
-        }
-        return LiveWebArticleExtractor.publisherDisplayName(for: item.sourceDomain)
-    }
-
-    private var appleNewsURL: URL? {
-        item.appleNewsURL
-    }
-
-    private var hasDistinctPublisherWebURL: Bool {
-        guard appleNewsURL != nil else { return false }
-        return !cleanHost.isEmpty && cleanHost != "apple.news" && !cleanHost.hasSuffix(".apple.news")
-    }
-
     private var heroCoverURL: URL? {
-        guard let url = ArticleEditorialMetadata.heroImageURL(for: item) else { return nil }
-        let lower = url.absoluteString.lowercased()
-        if lower.contains("apple.news/images/") || lower.contains("appicon_v") {
-            return nil
-        }
-        return url
+        ArticleEditorialMetadata.heroImageURL(for: item)
     }
 
     private var metadataLine: String {
         var parts: [String] = []
-        let author = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !author.isEmpty && author.caseInsensitiveCompare(cleanHost) != .orderedSame {
-            parts.append(author)
+        let publisher = item.effectivePublisherDisplayName
+        if !publisher.isEmpty {
+            parts.append(publisher)
         }
         let dateText = (item.publishedAt ?? item.savedAt).formatted(date: .abbreviated, time: .omitted)
         parts.append(dateText)
@@ -783,13 +837,13 @@ public struct PaywallDirectHandoffView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
             Text(item.title)
                 .font(.system(.title2, design: .serif).weight(.bold))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 8)
+                .padding(.top, DesignTokens.Spacing.sm)
 
             if !metadataLine.isEmpty {
                 Text(metadataLine)
@@ -800,234 +854,155 @@ public struct PaywallDirectHandoffView: View {
             if let heroCoverURL {
                 FixedAspectImage(
                     url: heroCoverURL,
-                    aspectRatio: 16.0 / 9.0,
-                    cornerRadius: 14,
+                    aspectRatio: 1.5,
+                    cornerRadius: DesignTokens.Radius.md,
                     placeholder: {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
                             .fill(theme.secondarySurfaceColor(for: systemColorScheme))
                     },
                     failure: {
                         EmptyView()
                     }
                 )
-                .padding(.top, 2)
             }
 
-            VStack(alignment: .leading, spacing: 12) {
-                Text(appleNewsURL != nil ? "Continue in Apple News" : "Read on \(publisherName)")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-
-                Text(
-                    appleNewsURL != nil
-                        ? "Open this \(publisherName) story in the Apple News app."
-                        : "Open in Safari to read with your \(publisherName) subscription."
-                )
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-                if let appleNewsURL {
-                    Button {
-                        if let onOpenInAppleNews {
-                            onOpenInAppleNews(appleNewsURL)
-                        } else {
-                            openURL(appleNewsURL)
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            AppleNewsBrandMark(size: 20)
-                            Text("Open in Apple News")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 50)
-                        .background(Color.primary, in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 4)
-
-                    if hasDistinctPublisherWebURL {
-                        Button {
-                            onOpenOriginal()
-                        } label: {
-                            Text("Open on \(cleanHost)")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 48)
-                                .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                } else {
-                    Button {
-                        onOpenOriginal()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "safari")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Open in Safari")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 50)
-                        .background(Color.primary, in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 4)
-                }
-            }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                theme.secondarySurfaceColor(for: systemColorScheme),
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+            PaywallHandoffActionBlock(
+                item: item,
+                theme: theme,
+                onOpenOriginal: onOpenOriginal,
+                onOpenInAppleNews: onOpenInAppleNews
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(
-                        Color.primary.opacity(systemColorScheme == .dark ? 0.12 : 0.08),
-                        lineWidth: 0.5
-                    )
-            )
-            .padding(.top, 4)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 12)
+        .padding(.vertical, DesignTokens.Spacing.md)
         .accessibilityElement(children: .contain)
     }
 }
 
-/// `03G.03` — Compact Pre-Import / Post-Save Notice Sheet when saving a non-allowlisted paywalled URL.
+/// Optional explicit paywall notice sheet (Apple iOS 26 HIG compliant: opaque readable presentation
+/// background, zero nested cards inside translucent glass, native prominent capsule button).
 public struct PaywallSavedNoticeSheet: View {
     public let item: LibraryItemViewModel
     public let onOpenInSafari: () -> Void
     public let onKeepInQueue: () -> Void
+    public let onOpenInAppleNews: ((URL) -> Void)?
 
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
 
     public init(
         item: LibraryItemViewModel,
         onOpenInSafari: @escaping () -> Void,
-        onKeepInQueue: @escaping () -> Void
+        onKeepInQueue: @escaping () -> Void,
+        onOpenInAppleNews: ((URL) -> Void)? = nil
     ) {
         self.item = item
         self.onOpenInSafari = onOpenInSafari
         self.onKeepInQueue = onKeepInQueue
-    }
-
-    private var cleanHost: String {
-        LiveWebArticleExtractor.cleanPublisherHost(for: item.sourceDomain)
+        self.onOpenInAppleNews = onOpenInAppleNews
     }
 
     private var publisherName: String {
-        LiveWebArticleExtractor.publisherDisplayName(for: item.sourceDomain)
+        item.effectivePublisherDisplayName
+    }
+
+    private var possessivePublisherName: String {
+        if publisherName.lowercased().hasPrefix("the ") {
+            return String(publisherName.dropFirst(4))
+        }
+        return publisherName
+    }
+
+    private var appleNewsURL: URL? {
+        item.appleNewsURL
     }
 
     public var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                HStack(spacing: DesignTokens.Spacing.md) {
                     SourceFaviconView(
-                        domain: item.sourceDomain,
+                        domain: item.effectivePublisherDomain,
                         fallbackTitle: publisherName,
                         size: 44,
-                        cornerRadius: 12
+                        cornerRadius: DesignTokens.Radius.md
                     )
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Saved to Queue")
                             .font(.headline)
                             .foregroundStyle(.primary)
-                        Text("\(publisherName) · Subscriber-Only")
-                            .font(.caption)
+                        Text(publisherName)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                }
 
-                Text("ReaderPod respects publisher paywalls. This article is saved to your Queue so you can open it in Safari with your subscription login.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        HStack(spacing: 6) {
-                            Text(cleanHost)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-
-                            Text("Safari ↗")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), in: Capsule())
-                        }
-                    }
                     Spacer(minLength: 0)
                 }
-                .padding(14)
-                .background(
-                    Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(
-                            Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08),
-                            lineWidth: 0.5
-                        )
-                )
 
-                VStack(spacing: 6) {
-                    Button {
-                        onOpenInSafari()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text("Open in Safari")
-                                .font(.subheadline.weight(.semibold))
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 13, weight: .semibold))
+                Text(item.title)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text(
+                    appleNewsURL != nil
+                        ? "Open this \(possessivePublisherName) story in Apple News to read in full."
+                        : "Sign in with your \(possessivePublisherName) subscription in Safari to read in full."
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                VStack(spacing: DesignTokens.Spacing.sm) {
+                    if let appleNewsURL {
+                        Button {
+                            if let onOpenInAppleNews {
+                                onOpenInAppleNews(appleNewsURL)
+                            } else {
+                                openURL(appleNewsURL)
+                            }
+                        } label: {
+                            HStack(spacing: DesignTokens.Spacing.sm) {
+                                AppleNewsBrandMark(size: 18, monochromeOnTint: true)
+                                Text("Open in Apple News")
+                                    .font(.body.weight(.semibold))
+                            }
                         }
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(Color.primary, in: Capsule())
-                        .contentShape(Capsule())
+                        .buttonStyle(PressableCapsuleButtonStyle(backgroundColor: Color(uiColor: .systemPink)))
+                    } else {
+                        Button {
+                            onOpenInSafari()
+                        } label: {
+                            Label("Open in Safari", systemImage: "safari")
+                                .font(.body.weight(.semibold))
+                        }
+                        .buttonStyle(PressableCapsuleButtonStyle(backgroundColor: Color(uiColor: .systemBlue)))
                     }
-                    .buttonStyle(.plain)
 
                     Button {
                         onKeepInQueue()
                     } label: {
-                        Text("Keep in Queue")
+                        Text("Done")
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                 }
+                .padding(.top, DesignTokens.Spacing.xs)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 22)
-            .padding(.bottom, 16)
+            .padding(.horizontal, DesignTokens.Spacing.xl)
+            .padding(.top, DesignTokens.Spacing.xxl)
+            .padding(.bottom, DesignTokens.Spacing.lg)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .presentationDetents([.medium, .large])
+        .scrollBounceBehavior(.basedOnSize)
+        .presentationDetents([.height(315), .medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationBackground(Color(uiColor: .systemBackground))
     }
 }
 
