@@ -1862,102 +1862,102 @@ export async function runColdStartAuthorSelection(
   const rawCandidates: ColdStartCandidate[] = [];
   const rejectedInputs: ColdStartCandidateRejection[] = [];
 
-  if (backendConfigured(env)) {
-    try {
-      const catalog = await fetchCatalogColdStartCandidates(env, options.catalogLimit ?? 2000, requestCounts);
-      const catalogCandidates = (catalog.candidates || []).map((candidate, index) =>
-        catalogCandidateToColdStart(candidate, index)
-      );
-      inputCounts.existing_catalog = catalogCandidates.length;
-      rawCandidates.push(...catalogCandidates);
-    } catch (err) {
-      inputCounts.existing_catalog = 0;
-      inputErrors.push(`catalog:${err instanceof Error ? err.message : "fetch_failed"}`);
-    }
+  const emptyHarvest = { candidates: [], rejected: [], errors: [] };
+  const catalogTask = backendConfigured(env)
+    ? fetchCatalogColdStartCandidates(env, options.catalogLimit ?? 2000, requestCounts)
+        .then((value) => ({ value, error: null as unknown }))
+        .catch((error: unknown) => ({ value: null, error }))
+    : Promise.resolve({ value: null, error: new Error("missing_django_backend") });
+  const traditionalTask = options.includeTraditionalSitemaps !== false
+    ? fetchTraditionalMediaSitemapCandidates({
+        maxProfilesPerSource: options.traditionalMaxProfilesPerSource,
+        minIntervalMs: options.traditionalMinIntervalMs,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      })
+    : Promise.resolve(emptyHarvest);
+  const xworkmindTask = options.includeXWorkMind !== false
+    ? fetchXWorkMindArticleCandidates({
+        maxEntriesPerSort: options.xworkmindMaxEntriesPerSort,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      })
+    : Promise.resolve(emptyHarvest);
+  const substackTask = options.includeSubstack !== false
+    ? fetchSubstackLeaderboardCandidates({
+        maxCategories: options.substackMaxCategories,
+        maxPagesPerCategory: options.substackMaxPagesPerCategory,
+        minIntervalMs: options.substackMinIntervalMs,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      })
+    : Promise.resolve(emptyHarvest);
+  const kagiTask = options.includeKagiSmallWeb !== false
+    ? fetchKagiSmallWebCandidates({
+        maxEntries: options.kagiMaxEntries,
+        maxAuthors: options.kagiMaxAuthors,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      })
+    : Promise.resolve(emptyHarvest);
+  const mediumTask = options.includeMedium !== false
+    ? fetchMediumTagCandidates({
+        maxTags: options.mediumMaxTags,
+        minIntervalMs: options.mediumMinIntervalMs,
+        fetchImpl: options.fetchImpl,
+        requestCounts,
+        nowIso,
+      })
+    : Promise.resolve(emptyHarvest);
+
+  const [catalogResult, traditional, xworkmind, substack, kagi, medium] = await Promise.all([
+    catalogTask,
+    traditionalTask,
+    xworkmindTask,
+    substackTask,
+    kagiTask,
+    mediumTask,
+  ]);
+
+  if (catalogResult.value) {
+    const catalogCandidates = (catalogResult.value.candidates || []).map((candidate, index) =>
+      catalogCandidateToColdStart(candidate, index)
+    );
+    inputCounts.existing_catalog = catalogCandidates.length;
+    rawCandidates.push(...catalogCandidates);
   } else {
     inputCounts.existing_catalog = 0;
-    inputErrors.push("catalog:missing_django_backend");
+    inputErrors.push(`catalog:${catalogResult.error instanceof Error ? catalogResult.error.message : "fetch_failed"}`);
   }
 
-  if (options.includeTraditionalSitemaps !== false) {
-    const traditional = await fetchTraditionalMediaSitemapCandidates({
-      maxProfilesPerSource: options.traditionalMaxProfilesPerSource,
-      minIntervalMs: options.traditionalMinIntervalMs,
-      fetchImpl: options.fetchImpl,
-      requestCounts,
-      nowIso,
-    });
-    inputCounts.traditional_media_sitemaps = traditional.candidates.length;
-    rawCandidates.push(...traditional.candidates);
-    rejectedInputs.push(...traditional.rejected);
-    inputErrors.push(...traditional.errors.map((error) => `traditional:${error}`));
-  } else {
-    inputCounts.traditional_media_sitemaps = 0;
-  }
+  inputCounts.traditional_media_sitemaps = traditional.candidates.length;
+  rawCandidates.push(...traditional.candidates);
+  rejectedInputs.push(...traditional.rejected);
+  inputErrors.push(...traditional.errors.map((error) => `traditional:${error}`));
 
-  if (options.includeXWorkMind !== false) {
-    const xworkmind = await fetchXWorkMindArticleCandidates({
-      maxEntriesPerSort: options.xworkmindMaxEntriesPerSort,
-      fetchImpl: options.fetchImpl,
-      requestCounts,
-      nowIso,
-    });
-    inputCounts.xworkmind = xworkmind.candidates.length;
-    rawCandidates.push(...xworkmind.candidates);
-    rejectedInputs.push(...xworkmind.rejected);
-    inputErrors.push(...xworkmind.errors.map((error) => `xworkmind:${error}`));
-  } else {
-    inputCounts.xworkmind = 0;
-  }
+  inputCounts.xworkmind = xworkmind.candidates.length;
+  rawCandidates.push(...xworkmind.candidates);
+  rejectedInputs.push(...xworkmind.rejected);
+  inputErrors.push(...xworkmind.errors.map((error) => `xworkmind:${error}`));
 
-  if (options.includeSubstack !== false) {
-    const substack = await fetchSubstackLeaderboardCandidates({
-      maxCategories: options.substackMaxCategories,
-      maxPagesPerCategory: options.substackMaxPagesPerCategory,
-      minIntervalMs: options.substackMinIntervalMs,
-      fetchImpl: options.fetchImpl,
-      requestCounts,
-      nowIso,
-    });
-    inputCounts.substack_leaderboard = substack.candidates.length;
-    rawCandidates.push(...substack.candidates);
-    rejectedInputs.push(...substack.rejected);
-    inputErrors.push(...substack.errors.map((error) => `substack:${error}`));
-  } else {
-    inputCounts.substack_leaderboard = 0;
-  }
+  inputCounts.substack_leaderboard = substack.candidates.length;
+  rawCandidates.push(...substack.candidates);
+  rejectedInputs.push(...substack.rejected);
+  inputErrors.push(...substack.errors.map((error) => `substack:${error}`));
 
-  if (options.includeKagiSmallWeb !== false) {
-    const kagi = await fetchKagiSmallWebCandidates({
-      maxEntries: options.kagiMaxEntries,
-      maxAuthors: options.kagiMaxAuthors,
-      fetchImpl: options.fetchImpl,
-      requestCounts,
-      nowIso,
-    });
-    inputCounts.kagi_small_web = kagi.candidates.length;
-    rawCandidates.push(...kagi.candidates);
-    rejectedInputs.push(...kagi.rejected);
-    inputErrors.push(...kagi.errors.map((error) => `kagi:${error}`));
-  } else {
-    inputCounts.kagi_small_web = 0;
-  }
+  inputCounts.kagi_small_web = kagi.candidates.length;
+  rawCandidates.push(...kagi.candidates);
+  rejectedInputs.push(...kagi.rejected);
+  inputErrors.push(...kagi.errors.map((error) => `kagi:${error}`));
 
-  if (options.includeMedium !== false) {
-    const medium = await fetchMediumTagCandidates({
-      maxTags: options.mediumMaxTags,
-      minIntervalMs: options.mediumMinIntervalMs,
-      fetchImpl: options.fetchImpl,
-      requestCounts,
-      nowIso,
-    });
-    inputCounts.medium_tag_rss = medium.candidates.length;
-    rawCandidates.push(...medium.candidates);
-    rejectedInputs.push(...medium.rejected);
-    inputErrors.push(...medium.errors.map((error) => `medium:${error}`));
-  } else {
-    inputCounts.medium_tag_rss = 0;
-  }
+  inputCounts.medium_tag_rss = medium.candidates.length;
+  rawCandidates.push(...medium.candidates);
+  rejectedInputs.push(...medium.rejected);
+  inputErrors.push(...medium.errors.map((error) => `medium:${error}`));
 
   const maxSelections = Math.max(1, Math.min(AUTHOR_COLD_START_TARGET, options.maxSelections ?? AUTHOR_COLD_START_TARGET));
   const selection = selectColdStartCandidates(rawCandidates, { ...AUTHOR_COLD_START_QUOTAS, ...(options.quotas || {}) }, maxSelections);
