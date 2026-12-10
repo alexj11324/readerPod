@@ -686,9 +686,17 @@ function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
 const INSTITUTIONAL_AWARD_NEWS_TITLE_RE =
   /^(?:(?:[a-z0-9][a-z0-9\s,'"“”&:-]{0,80})\s+)?(?:winner|winners|wins|won|receives?|received|awarded|named|selected|honou?red)\s+(?:of|for|as|with|the)?\s*.{0,120}\b(?:award|prize|honou?r|fellowship|medal)\b|^(?:award|prize|honou?r|fellowship|medal)\s+(?:winner|winners|announcement|recipient|recipients)\b/i;
 
-function isInstitutionalAwardNewsTitle(title: string): boolean {
+function isInstitutionalAwardNewsTitle(title: string, rawUrl: string): boolean {
   const clean = title.trim();
-  return clean.length >= 8 && INSTITUTIONAL_AWARD_NEWS_TITLE_RE.test(clean);
+  if (clean.length < 8 || !INSTITUTIONAL_AWARD_NEWS_TITLE_RE.test(clean)) return false;
+  // First-person essays can legitimately use award language in the title ("How I Won...").
+  if (/\b(?:i|me|my|we|our)\b/i.test(clean)) return false;
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    return /(?:^|\/)(?:news|press|press-releases?|announcements?)(?:\/|$)/i.test(pathname);
+  } catch {
+    return false;
+  }
 }
 
 function isMentionBriefingAboutAuthor(title: string, authorName: string): boolean {
@@ -1623,7 +1631,7 @@ export function isCleanAuthorWorkItem(
   if (isChromeOrBoilerplateTitle(rawTitle, { url: rawUrl, publishedAt: cleanPublishedAt })) {
     return false;
   }
-  if (isInstitutionalAwardNewsTitle(rawTitle)) return false;
+  if (isInstitutionalAwardNewsTitle(rawTitle, rawUrl)) return false;
   if (isCvOrBookstoreTitle(rawTitle, parsed, cleanPublishedAt)) return false;
 
   const authorName = options?.authorName?.trim() || "";

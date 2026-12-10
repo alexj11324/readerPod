@@ -2270,8 +2270,13 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
           url: "https://podcast-network.example/authors/sven-beckert/on-capitalism",
           content_kind: "podcast",
         },
+        {
+          title: "How I Won a Pulitzer Prize",
+          url: "https://magazine.example/essays/how-i-won-a-pulitzer-prize",
+          content_kind: "article",
+        },
       ],
-      article_count: 5,
+      article_count: 6,
       source: "html_avatar_img",
       enrichment_layer: "firecrawl",
       enrichment_status: "completed",
@@ -2284,8 +2289,8 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
     const lookup = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
     assert.equal(lookup.hit, true);
     assert.equal(lookup.didAutoHeal, true);
-    assert.equal(lookup.record?.article_count, 2);
-    assert.equal(lookup.record?.articles.length, 2);
+    assert.equal(lookup.record?.article_count, 3);
+    assert.equal(lookup.record?.articles.length, 3);
     assert.equal(lookup.record?.articles[0].url, "https://www.jstor.org/stable/3659276?seq=1");
     assert.equal(
       lookup.record?.articles.some((article) => article.url === "https://podcast-network.example/authors/sven-beckert/on-capitalism"),
@@ -2301,6 +2306,11 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       lookup.record?.articles.some((article) => article.url.includes("bancroft-award")),
       false,
       "institutional award/news mentions are not author-written bibliography works"
+    );
+    assert.equal(
+      lookup.record?.articles.some((article) => article.url === "https://magazine.example/essays/how-i-won-a-pulitzer-prize"),
+      true,
+      "first-person award essays must not be mistaken for institutional award news"
     );
   });
 
