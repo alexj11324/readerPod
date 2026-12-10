@@ -2676,7 +2676,8 @@ function googleNewsEvidenceHostMatchesArticle(candidate: ResolvedAuthorArticle, 
 async function fetchGoogleNewsRssArticles(
   authorName: string,
   publisherDomain?: string | null,
-  shouldDecodeWrapper?: (title: string) => boolean
+  shouldDecodeWrapper?: (title: string) => boolean,
+  queryModifier?: string | null
 ): Promise<ResolvedAuthorArticle[]> {
   const trimmed = authorName.trim();
   if (!trimmed || trimmed.includes(".") || trimmed.split(/\s+/).length < 2) {
@@ -2686,7 +2687,8 @@ async function fetchGoogleNewsRssArticles(
   const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
   try {
     const cleanPublisherDomain = (publisherDomain || "").trim().toLowerCase().replace(/^www\./, "");
-    const query = cleanPublisherDomain ? `"${trimmed}" site:${cleanPublisherDomain}` : `"${trimmed}"`;
+    const baseQuery = `"${trimmed}"${queryModifier ? ` ${queryModifier}` : ""}`;
+    const query = cleanPublisherDomain ? `${baseQuery} site:${cleanPublisherDomain}` : baseQuery;
     const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`;
     const resp = await fetch(rssUrl, {
       method: "GET",
@@ -2698,11 +2700,11 @@ async function fetchGoogleNewsRssArticles(
       },
     });
     if (!resp.ok) return [];
-    const xml = (await resp.text()).slice(0, 250_000);
-    const parsedFeed = parseCanonicalFeed(xml, rssUrl, { maxEntries: 15 });
+    const xml = (await resp.text()).slice(0, 500_000);
+    const parsedFeed = parseCanonicalFeed(xml, rssUrl, { maxEntries: 60 });
     if (!parsedFeed) return [];
     const items: ResolvedAuthorArticle[] = [];
-    const entries = parsedFeed.entries.slice(0, 15);
+    const entries = parsedFeed.entries.slice(0, 60);
     const decodedTargets = await Promise.all(
       entries.map((entry) => {
         if (!isGoogleNewsArticleUrl(entry.url)) return Promise.resolve({ targetUrl: null });
@@ -6017,6 +6019,8 @@ async function enrichMultiAuthorWriter(
   }
 
 
+  let effectiveLayer1Kind: "rsshub" | "native_rss" | "none" = layer1.layer;
+
   // Google News is a free recall-candidate layer, not an acceptance decision. Exact
   // author-name items can reveal publisher author archives that ordinary CMS probes miss;
   // those archives then enter the normal Layer 1/archive verification pipeline.
@@ -6028,9 +6032,36 @@ async function enrichMultiAuthorWriter(
           return normalizedExactPersonName(sourceStripped) === normalizedExactPersonName(rawAuthor);
         })
       : [];
+    const exactArchiveTitle = (title: string) => {
+      const sourceStripped = title.replace(/\s+-\s+[^-]+$/, "").trim();
+      return normalizedExactPersonName(sourceStripped) === normalizedExactPersonName(rawAuthor);
+    };
+    const broadDomainCounts = new Map<string, number>();
+    for (const candidate of broadGoogleCandidates) {
+      const host = normalizeRegistryDomain(candidate.evidence_source_url || "") || normalizeRegistryDomain(candidate.source_domain || "");
+      if (!host || host === domain || host === "news.google.com") continue;
+      broadDomainCounts.set(host, (broadDomainCounts.get(host) || 0) + 1);
+    }
+    const expansionDomains = Array.from(broadDomainCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([host]) => host);
+    const expandedGoogleCandidates = (
+      await Promise.all(
+        expansionDomains.map((host) =>
+          fetchGoogleNewsRssArticles(rawAuthor, host, exactArchiveTitle).catch(() => [])
+        )
+      )
+    ).flat();
+    const articlesFacetGoogleCandidates = await fetchGoogleNewsRssArticles(
+      rawAuthor,
+      null,
+      undefined,
+      "articles"
+    ).catch(() => []);
     googleNewsCandidates = Array.from(
       new Map(
-        [...targetedGoogleCandidates, ...broadGoogleCandidates].map((candidate) => [
+        [...targetedGoogleCandidates, ...broadGoogleCandidates, ...expandedGoogleCandidates, ...articlesFacetGoogleCandidates].map((candidate) => [
           canonicalArticleMatchKey(candidate.url) || canonicalArticleMatchKey(candidate.evidence_url || candidate.url),
           candidate,
         ] as const)
@@ -6067,6 +6098,92 @@ async function enrichMultiAuthorWriter(
             ? fromGoogleNewsIdentities
             : mergeLayer1AuthorDiscoveryResults(fromGoogleNewsIdentities, layer1);
       }
+    }
+
+    // Direct article candidates remain candidates until the publisher page itself carries
+    // exact structured authorship evidence. This keeps reviews/interviews/about-the-author
+    // noise fail-closed while allowing free verification for accessible publisher HTML.
+    const normalizedGoogleTargetAuthor = normalizedExactPersonName(rawAuthor);
+    const directVerificationCandidates = articlesFacetGoogleCandidates
+      .filter((candidate) =>
+        !isGoogleNewsArticleUrl(candidate.url) &&
+        !isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, rawAuthor)
+      )
+      .slice(0, 12);
+    await Promise.all(
+      directVerificationCandidates.map(async (candidate) => {
+        const page = await fetchHtmlWithTimeout(candidate.url, 2_500).catch(() => null);
+        if (!page) return;
+        const signals = extractSignalsFromHtml(page.html, page.finalUrl, rawAuthor);
+        const exactStructuredAuthor =
+          signals.jsonLdPersonNames.find((name) => normalizedExactPersonName(name) === normalizedGoogleTargetAuthor) ||
+          (signals.jsonLdAuthorName && normalizedExactPersonName(signals.jsonLdAuthorName) === normalizedGoogleTargetAuthor
+            ? signals.jsonLdAuthorName
+            : null) ||
+          (signals.metaAuthorName && normalizedExactPersonName(signals.metaAuthorName) === normalizedGoogleTargetAuthor
+            ? signals.metaAuthorName
+            : null);
+        if (!exactStructuredAuthor) return;
+        appendArticle({
+          title: extractArticleTitleFromHtmlDocument(page.html) || candidate.title,
+          url: page.finalUrl || candidate.url,
+          published_at: candidate.published_at,
+          summary: signals.metaDescription,
+          source_domain: extractArticleOwnDomain(page.finalUrl || candidate.url, domain),
+          source_name: signals.ogSiteName || candidate.source_name,
+          cover_image_url: signals.ogImageUrl,
+          content_kind: "article",
+          author_name: exactStructuredAuthor,
+          evidence_url: page.finalUrl || candidate.url,
+          evidence_source_url: candidate.evidence_url || page.finalUrl || candidate.url,
+          author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        });
+      })
+    );
+  }
+
+  // Independently discovered author archives must be harvested even when neither Firecrawl
+  // nor RSSHub is available. The archive adapter first tries author-scoped feeds/RSSHub and
+  // then falls back to exact per-card author evidence in the archive HTML itself.
+  const independentArchiveUrls = Array.from(sameAs).filter((identityUrl) =>
+    isHighPrecisionEditorialArchiveUrl(identityUrl, rawAuthor)
+  );
+  if (independentArchiveUrls.length > 0) {
+    const independentArchiveFeeds = await discoverOfficialArchiveFeedArticles(
+      {
+        authorName: rawAuthor,
+        archiveUrls: independentArchiveUrls,
+        maxArchives: 6,
+        maxArticlesPerArchive: MIN_SUFFICIENT_ARTICLES,
+      },
+      env
+    );
+    for (const archiveFeedUrl of independentArchiveFeeds.feedUrls) {
+      fetchedPageUrls.push(archiveFeedUrl);
+      if (!feedUrl) feedUrl = archiveFeedUrl;
+    }
+    if (!rsshubRoute && independentArchiveFeeds.rsshubRoutes.length > 0) {
+      rsshubRoute = independentArchiveFeeds.rsshubRoutes[0];
+    }
+    if (effectiveLayer1Kind === "none" && independentArchiveFeeds.layers.length > 0) {
+      effectiveLayer1Kind = independentArchiveFeeds.layers[0];
+    }
+    for (const a of independentArchiveFeeds.articles) {
+      appendArticle({
+        title: a.title,
+        url: a.url,
+        published_at: a.published_at,
+        summary: a.summary,
+        source_domain: extractArticleOwnDomain(a.url, domain),
+        source_name: a.source_name || extractArticleOwnDomain(a.url, domain),
+        cover_image_url: a.cover_image_url,
+        content_kind: a.content_kind,
+        audio_url: a.audio_url ?? null,
+        author_name: a.author_name ?? null,
+        evidence_url: a.evidence_url ?? null,
+        evidence_source_url: a.evidence_source_url ?? null,
+        author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+      });
     }
   }
 
@@ -6140,8 +6257,6 @@ async function enrichMultiAuthorWriter(
       }
     }
   }
-
-  let effectiveLayer1Kind: "rsshub" | "native_rss" | "none" = layer1.layer;
 
   if (layer1.rsshubRoute) {
     rsshubRoute = layer1.rsshubRoute;
