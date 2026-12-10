@@ -101,6 +101,8 @@ export interface Layer1AuthorDiscoveryInput {
   handle?: string | null;
   sameAs?: string[];
   maxArticles?: number;
+  /** Skip RSSHub probing when the caller is only completing native discovery from newly available profile HTML. */
+  skipRssHub?: boolean;
   /** Optional hook fired as soon as page 1 of a native feed identifies a profileUrl, allowing profile HTML fetch in parallel with RSS pagination. */
   onProfileUrlDiscovered?: (profileUrl: string) => void;
 }
@@ -120,6 +122,38 @@ export interface Layer1AuthorDiscoveryResult {
   authorName: string | null;
   articles: Layer1Article[];
   distinctAuthors: string[];
+}
+
+export function mergeLayer1AuthorDiscoveryResults(
+  primary: Layer1AuthorDiscoveryResult,
+  supplemental: Layer1AuthorDiscoveryResult | null,
+  maxArticles = LAYER1_MAX_ARTICLES
+): Layer1AuthorDiscoveryResult {
+  if (!supplemental) return primary;
+  const seenArticleUrls = new Set(
+    primary.articles.map((article) => layer1ArticleDedupKey(article.url)).filter(Boolean)
+  );
+  const mergedArticles = [...primary.articles];
+  for (const article of supplemental.articles) {
+    if (mergedArticles.length >= maxArticles) break;
+    const key = layer1ArticleDedupKey(article.url);
+    if (!key || seenArticleUrls.has(key)) continue;
+    seenArticleUrls.add(key);
+    mergedArticles.push({
+      ...article,
+      evidence_url: article.evidence_url || supplemental.discoveryFeedUrl || supplemental.feedUrl || null,
+      evidence_source_url:
+        article.evidence_source_url || supplemental.discoverySourceUrl || supplemental.rsshubRouteSourceUrl || null,
+    });
+  }
+  return {
+    ...primary,
+    avatarUrl: primary.avatarUrl || supplemental.avatarUrl,
+    bio: primary.bio || supplemental.bio,
+    authorName: primary.authorName || supplemental.authorName,
+    articles: mergedArticles,
+    distinctAuthors: Array.from(new Set([...primary.distinctAuthors, ...supplemental.distinctAuthors])),
+  };
 }
 
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
@@ -997,7 +1031,7 @@ function buildStandardRssHubRouteMatch(input: {
   return buildStandardRssHubRouteMatches(input)[0] ?? null;
 }
 
-function isXTimelineRssHubRoute(route: string | null | undefined): boolean {
+export function isXTimelineRssHubRoute(route: string | null | undefined): boolean {
   return Boolean(route && /^\/twitter\/user\//i.test(route));
 }
 
@@ -1504,35 +1538,11 @@ export async function discoverAuthorViaLayer1(
   }
 
   let fallbackRssHubResult: Layer1AuthorDiscoveryResult | null = null;
-  const mergeRssHubDiscovery = (result: Layer1AuthorDiscoveryResult): Layer1AuthorDiscoveryResult => {
-    if (!fallbackRssHubResult) return result;
-    const seenArticleUrls = new Set(
-      result.articles.map((article) => layer1ArticleDedupKey(article.url)).filter(Boolean)
-    );
-    const mergedArticles = [...result.articles];
-    for (const article of fallbackRssHubResult.articles) {
-      if (mergedArticles.length >= maxArticles) break;
-      const key = layer1ArticleDedupKey(article.url);
-      if (!key || seenArticleUrls.has(key)) continue;
-      seenArticleUrls.add(key);
-      mergedArticles.push({
-        ...article,
-        evidence_url: article.evidence_url || fallbackRssHubResult.discoveryFeedUrl || fallbackRssHubResult.feedUrl || null,
-        evidence_source_url:
-          article.evidence_source_url || fallbackRssHubResult.discoverySourceUrl || fallbackRssHubResult.rsshubRouteSourceUrl || null,
-      });
-    }
-    return {
-      ...result,
-      avatarUrl: result.avatarUrl || fallbackRssHubResult.avatarUrl,
-      bio: result.bio || fallbackRssHubResult.bio,
-      authorName: result.authorName || fallbackRssHubResult.authorName,
-      articles: mergedArticles,
-    };
-  };
+  const mergeRssHubDiscovery = (result: Layer1AuthorDiscoveryResult): Layer1AuthorDiscoveryResult =>
+    mergeLayer1AuthorDiscoveryResults(result, fallbackRssHubResult, maxArticles);
 
   // 1. RSSHub / RSSHub Radar (HTTP RSSHUB_BASE_URL priority, else serverless RSSHUB_CONTAINER)
-  if (transport.kind !== "none") {
+  if (!input.skipRssHub && transport.kind !== "none") {
     let matchedRoute: string | null = null;
     let matchedRouteSourceUrl: string | null = null;
     const callerKeepsWarm = Boolean(env?.RSSHUB_KEEP_WARM);

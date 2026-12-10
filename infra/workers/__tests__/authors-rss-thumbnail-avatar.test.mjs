@@ -905,6 +905,121 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     }
   });
 
+  it("follows a custom profile alternate feed even when a social RSSHub route already succeeded", async () => {
+    const originalFetch = globalThis.fetch;
+    const articleUrl = "https://editorial.example/essays/seed-article";
+    const profileUrl = "https://editorial.example/contributors/alice-chen";
+    const customFeedUrl = "https://editorial.example/contributors/alice-chen/articles.xml";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/alicechen") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item><title>X Longform</title><link>https://x.com/alicechen/status/1900000000000000201</link><dc:creator>Alice Chen</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://api.fxtwitter.com/2/status/1900000000000000201") {
+          return Response.json({
+            code: 200,
+            status: {
+              id: "1900000000000000201",
+              created_at: "Tue Dec 08 10:00:00 +0000 2026",
+              author: { name: "Alice Chen", screen_name: "alicechen" },
+              article: {
+                id: "1900000000000000299",
+                title: "X Longform",
+                preview_text: "A verified long-form X article.",
+              },
+            },
+          });
+        }
+        if (url === articleUrl) {
+          return new Response(
+            `<!doctype html><html><head><script type="application/ld+json">${JSON.stringify({
+              "@context": "https://schema.org",
+              "@type": "Article",
+              headline: "Seed Article",
+              author: {
+                "@type": "Person",
+                name: "Alice Chen",
+                url: profileUrl,
+                sameAs: ["https://x.com/alicechen"],
+              },
+            })}</script></head><body>seed</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === profileUrl) {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Alice Chen | Editorial</title>
+              <link rel="alternate" type="application/rss+xml" href="/contributors/alice-chen/articles.xml">
+            </head><body>Alice Chen writes essays.</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === customFeedUrl) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Alice Chen</title>
+              <item>
+                <title>Native Custom Essay</title>
+                <link>https://editorial.example/essays/native-custom-essay</link>
+                <dc:creator>Alice Chen</dc:creator>
+                <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+                <description>A documented custom-feed essay.</description>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const bucket = createCatalogBucket([
+        {
+          canonical_url: articleUrl,
+          title: "Seed Article",
+          author_name: "Alice Chen",
+          source_domain: "editorial.example",
+          source_name: "Editorial",
+        },
+        {
+          canonical_url: "https://editorial.example/essays/other-writer",
+          title: "Other Writer Story",
+          author_name: "Bob Smith",
+          source_domain: "editorial.example",
+          source_name: "Editorial",
+        },
+      ]);
+      const response = await handleAuthorResolve(
+        new Request(
+          `https://api.readerpod.app/v1/authors/resolve?domain=editorial.example&author=Alice%20Chen&url=${encodeURIComponent(articleUrl)}&refresh=1`
+        ),
+        undefined,
+        { CONTENT_BUCKET: bucket, RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(response.status, 200);
+      const data = await response.json();
+      assert.equal(data.feed_url, customFeedUrl);
+      assert.ok(
+        data.articles.some((article) => article.title === "Native Custom Essay"),
+        "publisher-declared custom profile feed works must be included"
+      );
+      assert.ok(
+        data.articles.some((article) => article.title === "X Longform"),
+        "publisher native feed must be primary while verified supplemental RSSHub works remain merged"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not credit merged cross-platform RSSHub works as publisher archive recovery", () => {
     assert.equal(
       layer1RecoveredWorksForProfile(
@@ -920,6 +1035,26 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
         ["https://editorial.example/author/alice-chen"]
       ),
       false
+    );
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        {
+          layer: "native_rss",
+          articles: [
+            {
+              url: "https://editorial.example/articles/native-work",
+              evidence_source_url: "https://editorial.example/author/alice-chen",
+            },
+            {
+              url: "https://x.com/alicechen/article/1",
+              evidence_source_url: "https://x.com/alicechen",
+            },
+          ],
+        },
+        ["https://editorial.example/author/alice-chen"]
+      ),
+      true,
+      "merged RSSHub works sourced from the exact publisher archive count as publisher recovery"
     );
     assert.equal(
       layer1RecoveredWorksForProfile(

@@ -109,6 +109,8 @@ export interface RegistryAuthorArticle {
    * reposts, and event notices must be purged instead of being treated as bibliography.
    */
   x_article_verified?: boolean;
+  /** Internal X Article entity id (`tweet.article.id`), distinct from the public seed post id. */
+  x_article_id?: string;
   /** Precision-strategy version at which this work's attribution was positively verified. */
   author_attribution_precision_version?: number;
   /** Precision-strategy version whose evidence pass last failed to fetch this work's page. */
@@ -525,6 +527,9 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     audio_url: cleanAudioUrl,
     ...(cleanEvidenceUrl ? { evidence_url: cleanEvidenceUrl } : {}),
     ...(article.x_article_verified === true ? { x_article_verified: true } : {}),
+    ...(typeof article.x_article_id === "string" && /^\d{10,25}$/.test(article.x_article_id)
+      ? { x_article_id: article.x_article_id }
+      : {}),
     ...(typeof article.author_attribution_precision_version === "number"
       ? { author_attribution_precision_version: article.author_attribution_precision_version }
       : {}),
@@ -546,12 +551,7 @@ function isLegacyUnverifiedXRegistryWork(article: RegistryAuthorArticle): boolea
     title: article.title,
     audioUrl: article.audio_url,
   });
-  if (kind !== "x_article" || article.x_article_verified === true) return false;
-  try {
-    return !/\/article\//.test(new URL(article.url).pathname.toLowerCase());
-  } catch {
-    return false;
-  }
+  return kind === "x_article" && (article.x_article_verified !== true || !article.x_article_id);
 }
 
 
@@ -580,8 +580,8 @@ function isXWorkMismatchedToRecordIdentity(
     audioUrl: article.audio_url,
   });
   if (kind !== "x_article") return false;
-  // X bibliography entries must be attributable to this exact author identity. A structural
-  // `/article/` URL proves long-form type, but not authorship unless its embedded handle matches.
+  // X bibliography entries must be attributable to this exact author identity; the URL path
+  // alone is never positive authorship or long-form evidence.
   return !expectedHandle || urlHandle.toLowerCase() !== expectedHandle.toLowerCase();
 }
 
@@ -605,6 +605,7 @@ export function healAuthorRegistryRecord(
 
   const healedArticles: RegistryAuthorArticle[] = [];
   const healedCanonicalKeys = new Set<string>();
+  const healedXArticleIds = new Set<string>();
   let droppedCount = 0;
   let reclassifiedCount = 0;
 
@@ -640,7 +641,12 @@ export function healAuthorRegistryRecord(
       droppedCount += 1;
       continue;
     }
+    if (normalized.x_article_id && healedXArticleIds.has(normalized.x_article_id)) {
+      droppedCount += 1;
+      continue;
+    }
     if (canonicalKey) healedCanonicalKeys.add(canonicalKey);
+    if (normalized.x_article_id) healedXArticleIds.add(normalized.x_article_id);
     healedArticles.push(normalized);
   }
 
