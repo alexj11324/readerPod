@@ -314,17 +314,15 @@ export function handleAIFolioChatLegacySseStream(params: FolioChatGenerationPara
           abortSignal: upstreamAbort.signal,
         })) {
           if (closed) break;
-          if (event.type === "answer") {
-            safeEnqueue(
-              sseLine({
-                type: "delta",
-                delta: event.delta,
-                markdown: event.markdown,
-              })
-            );
-            continue;
-          }
+          if (event.type === "answer") continue;
 
+          safeEnqueue(
+            sseLine({
+              type: "delta",
+              delta: event.output.answerMarkdown,
+              markdown: event.output.answerMarkdown,
+            })
+          );
           safeEnqueue(
             sseLine({
               type: "done",

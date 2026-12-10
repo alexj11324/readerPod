@@ -2108,6 +2108,38 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
+  it("handleLiveCoReaderAsk legacy SSE buffers invalid answers instead of letting old clients render them as successful", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      const qaPayload = JSON.stringify({
+        answerMarkdown: "Clean prefix with rejected citation [1]",
+        citedBlockIds: ["s1"],
+        suggestedFollowUps: ["光缆断裂如何修复？", "卫星网络能否替代？"],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(qaPayload, 5));
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({
+          article_title: "Subsea Cables",
+          question: "核心结论是什么？",
+          blocks: [{ locator_id: "s1", plain_text: "Subsea cables carry 99% of intercontinental traffic." }],
+        }),
+      });
+      const resp = await handleLiveCoReaderAsk(req, { CF_AIG_TOKEN: "test-token" }, false);
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      assert.equal(events.some((event) => event.type === "error"), true);
+      assert.equal(events.some((event) => event.type === "done"), false);
+      assert.equal(events.some((event) => event.type === "delta"), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("handleLiveCoReaderAsk streams SSE delta + done events for Q&A and Summary with R2 caching", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
