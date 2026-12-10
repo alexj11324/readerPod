@@ -4361,8 +4361,10 @@ function didFirecrawlDeepSearchSucceed(fc: {
   endpointsUsed: ReadonlyArray<"search" | "scrape" | "map" | "batch_scrape" | "crawl" | "monitor">;
   errors: string[];
   attributionIncomplete?: boolean;
+  targetedBibliographySearchCompleted?: boolean;
 }): boolean {
   if (fc.attributionIncomplete === true) return false;
+  if (fc.targetedBibliographySearchCompleted === false) return false;
   return fc.endpointsUsed.includes("search") && !fc.errors.some((error) => error.startsWith("search:"));
 }
 

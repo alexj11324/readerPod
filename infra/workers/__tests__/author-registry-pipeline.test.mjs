@@ -1403,7 +1403,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       ],
       article_count: 33,
       bibliography_exhausted: true,
-      bibliography_discovery_version: 2,
+      bibliography_discovery_version: 3,
       bibliography_precision_version: 2,
       source: "firecrawl_scrape",
       enrichment_layer: "firecrawl",
@@ -1419,7 +1419,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const firstResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
-    assert.equal(queue.sent.length, 1, "an exhausted v2 registry inflated by metadata/catalog rows must revalidate once under v3 editorial counting");
+    assert.equal(queue.sent.length, 1, "an exhausted v3 registry written before author-archive recall facets must revalidate once under v4");
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, true);
 
@@ -1433,7 +1433,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const currentResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(currentResp.status, 200);
-    assert.equal(queue.sent.length, 1, "a current-v3 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
+    assert.equal(queue.sent.length, 1, "a current-v4 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
   });
 
   it("precision-outdated completed records revalidate even when textual count already reaches 20", async () => {

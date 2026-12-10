@@ -52,8 +52,9 @@ const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
   "redirectedfrom",
 ]);
 
-// v3 revalidates terminal exhaustion stamped before books/metadata stopped counting as editorial text.
-export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 3 as const;
+// v4 revalidates terminal exhaustion stamped before targeted bibliographic discovery used
+// live-matrix editorial genre facets, selective evidence scraping, and exact per-item byline evidence.
+export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 4 as const;
 // v2 revalidates registries that may have been healed by the fail-open v1 attribution pass.
 export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 2 as const;
 
