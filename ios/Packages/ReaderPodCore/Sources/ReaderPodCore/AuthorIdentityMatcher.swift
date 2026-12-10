@@ -293,6 +293,22 @@ public enum AuthorIdentityMatcher {
             .filter { $0.isLetter || $0.isNumber } ?? ""
         guard domainCore.count >= 3 else { return false }
         let strippedLeadingThe = lowerAuthor.hasPrefix("the ") ? String(lowerAuthor.dropFirst(4)) : lowerAuthor
+        let words = strippedLeadingThe
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        if words.count >= 3 {
+            let acronym = words.compactMap(\.first).map(String.init).joined()
+            if acronym == domainCore {
+                return true
+            }
+            if let lastWord = words.last {
+                let prefixInitials = words.dropLast().compactMap(\.first).map(String.init).joined()
+                if "\(prefixInitials)\(lastWord)" == domainCore {
+                    return true
+                }
+            }
+        }
         let compact = strippedLeadingThe.filter { $0.isLetter || $0.isNumber }
         guard compact.count >= 3 else { return false }
         return compact == domainCore || compact.contains(domainCore) || domainCore.contains(compact)

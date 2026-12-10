@@ -260,13 +260,7 @@ public struct LibraryRowView: View {
     }
 
     private var publisherDisplay: String {
-        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedAuthors.isEmpty {
-            return trimmedAuthors
-        }
-        return item.sourceDomain
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "www.", with: "")
+        item.effectiveBylineDisplay
     }
 
     private var readingTimeLabel: String {
@@ -276,6 +270,10 @@ public struct LibraryRowView: View {
             return "\(remaining) min left"
         }
         return "\(minutes) min"
+    }
+
+    private var showsReadingTime: Bool {
+        item.shouldDisplayReadingTime
     }
 
     public var body: some View {
@@ -301,8 +299,8 @@ public struct LibraryRowView: View {
                         Spacer(minLength: 4)
                         Image(systemName: "lock.fill")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel("Preview only")
+                            .foregroundStyle(.tertiary)
+                            .accessibilityLabel("Subscription article")
                     }
                 }
 
@@ -359,27 +357,14 @@ public struct LibraryRowView: View {
                         .layoutPriority(1)
                         .fixedSize()
 
-                    Text("·")
-                        .accessibilityHidden(true)
+                    if showsReadingTime {
+                        Text("·")
+                            .accessibilityHidden(true)
 
-                    Text(readingTimeLabel)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                        .fixedSize()
-
-                    if item.accessState == .paywallPreview {
-                        Text("Safari ↗")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07),
-                                in: Capsule()
-                            )
+                        Text(readingTimeLabel)
+                            .lineLimit(1)
                             .layoutPriority(1)
                             .fixedSize()
-                            .accessibilityLabel("Opens in Safari")
                     }
                 }
                 .font(.system(size: 13))
@@ -454,7 +439,9 @@ public struct LibraryRowView: View {
             parts.append(publisherDisplay)
         }
         parts.append(formattedDateLabel)
-        parts.append("\(max(1, item.estimatedMinutes)) minutes")
+        if showsReadingTime {
+            parts.append("\(max(1, item.estimatedMinutes)) minutes")
+        }
         if item.isPinned { parts.insert("Pinned", at: 0) }
         if item.isFavorite { parts.append("Favorited") }
         if item.progressRatio >= 0.95 {

@@ -808,11 +808,20 @@ public enum PublisherWordmarkService {
         await resolveWordmarkSet(for: rawDomain)?.preferredWordmark(preferDarkInk: true)
     }
 
+    /// Minimum width-to-height ratio required for a horizontal publication wordmark.
+    /// Square icons (`~1:1`, e.g. app icons or favicons returned as logos) must NOT float alone
+    /// inside the 54pt masthead band without a publication title.
+    public nonisolated static let minimumHorizontalWordmarkAspectRatio: CGFloat = 1.55
+
+    private static func isHorizontalWordmark(_ image: UIImage) -> Bool {
+        guard image.size.width >= 24, image.size.height >= 10 else { return false }
+        return (image.size.width / image.size.height) >= minimumHorizontalWordmarkAspectRatio
+    }
+
     private static func fetchValidWordmarkImage(for url: URL?) async -> UIImage? {
         guard let url,
               let image = await RemoteImageCache.shared.image(for: url),
-              image.size.width >= 24,
-              image.size.height >= 10 else {
+              isHorizontalWordmark(image) else {
             return nil
         }
         return image
@@ -827,7 +836,7 @@ public enum PublisherWordmarkService {
         var lightCanvas: ResolvedWordmark?
         var darkCanvas: ResolvedWordmark?
 
-        if let darkImg = darkVariantImage {
+        if let darkImg = darkVariantImage, isHorizontalWordmark(darkImg) {
             let resolved = ResolvedWordmark(image: darkImg, metrics: measureWordmarkMetrics(darkImg))
             if resolved.metrics.isLegibleOnLightSurface {
                 lightCanvas = resolved
@@ -836,7 +845,7 @@ public enum PublisherWordmarkService {
             }
         }
 
-        if let lightImg = lightVariantImage {
+        if let lightImg = lightVariantImage, isHorizontalWordmark(lightImg) {
             let resolved = ResolvedWordmark(image: lightImg, metrics: measureWordmarkMetrics(lightImg))
             if resolved.metrics.isLegibleOnDarkSurface {
                 darkCanvas = resolved

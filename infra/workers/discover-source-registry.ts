@@ -1,0 +1,251 @@
+import type { DiscoverSourceDef } from "./discover";
+
+export type DiscoverSourceEntranceType =
+  | "article_hot_ranking"
+  | "human_curation"
+  | "publisher_feed"
+  | "publication_discovery"
+  | "plain_rss"
+  | "podcast_chart";
+
+export type DiscoverSourceAccessStatus =
+  | "active_validated_free_public"
+  | "active_legacy_unrevalidated"
+  | "candidate_unverified"
+  | "excluded_paid_or_membership"
+  | "excluded_no_verified_public_entry";
+
+export interface DiscoverSourceAccessAudit {
+  slug: string;
+  entrance_url: string;
+  entrance_type: DiscoverSourceEntranceType;
+  original_publisher_model: "direct_publisher" | "aggregator_links_to_originals" | "mixed";
+  date_window: "current_feed" | "rolling_hot" | "historical_hot" | "evergreen_archive" | "weekly_or_periodic";
+  public_fields: string[];
+  observed_request_cost_usd: number;
+  reuse_condition: string;
+  status: DiscoverSourceAccessStatus;
+  last_verified_at: string | null;
+  failure_reason: string | null;
+}
+
+const VALIDATED_2026_12_10 = new Set([
+  "nytimes-homepage",
+  "bbc-news-top",
+  "npr-top-news",
+  "new-yorker-everything",
+  "the-atlantic-all",
+  "medium-topic-technology",
+  "medium-topic-science",
+  "medium-topic-culture",
+  "mediagazer",
+  "sunday-long-read",
+  "hacker-news-algolia-evergreen",
+  "longreads",
+  "techmeme",
+]);
+
+function entranceTypeFor(source: DiscoverSourceDef): DiscoverSourceEntranceType {
+  if (source.adapter === "apple_podcasts_episodes") return "podcast_chart";
+  if (source.adapter === "hn_api" || source.adapter === "hn_algolia" || source.adapter === "xworkmind_ranking") {
+    return "article_hot_ranking";
+  }
+  if (source.kind === "publisher") return "publisher_feed";
+  if (source.isLinkAggregator || source.kind === "curator") return "human_curation";
+  return "plain_rss";
+}
+
+function publisherModelFor(source: DiscoverSourceDef): DiscoverSourceAccessAudit["original_publisher_model"] {
+  if (source.isLinkAggregator) return "aggregator_links_to_originals";
+  if (source.kind === "curator") return "mixed";
+  return "direct_publisher";
+}
+
+function dateWindowFor(source: DiscoverSourceDef): DiscoverSourceAccessAudit["date_window"] {
+  if (source.slug === "hacker-news-algolia-evergreen") return "historical_hot";
+  if (source.slug.includes("sunday")) return "weekly_or_periodic";
+  if (source.adapter === "hn_api" || source.adapter === "xworkmind_ranking") return "rolling_hot";
+  return "current_feed";
+}
+
+export function buildDiscoverSourceAccessRegistry(
+  sources: readonly DiscoverSourceDef[]
+): DiscoverSourceAccessAudit[] {
+  return sources.map((source) => {
+    const validated = VALIDATED_2026_12_10.has(source.slug);
+    return {
+      slug: source.slug,
+      entrance_url: source.feedUrl,
+      entrance_type: entranceTypeFor(source),
+      original_publisher_model: publisherModelFor(source),
+      date_window: dateWindowFor(source),
+      public_fields: [
+        "canonical_url",
+        "title",
+        "author_or_curator_evidence",
+        "published_at_when_present",
+        "summary_or_excerpt",
+        "cover_metadata_when_present",
+        "discovery_source",
+      ],
+      observed_request_cost_usd: 0,
+      reuse_condition:
+        "Free public RSS/API/curation entrance; store links and necessary metadata only, respect robots/terms/access boundaries, no paywall bypass or paid auto-fallback.",
+      status: validated ? "active_validated_free_public" : "active_legacy_unrevalidated",
+      last_verified_at: validated ? "2026-12-10" : null,
+      failure_reason: validated ? null : "pre-existing active source; requires scheduled revalidation evidence",
+    };
+  });
+}
+
+export const EXCLUDED_OR_UNVERIFIED_DISCOVER_ENTRANCES: readonly DiscoverSourceAccessAudit[] = [
+  {
+    slug: "the-browser-sample",
+    entrance_url: "https://thebrowser.com/sample/",
+    entrance_type: "human_curation",
+    original_publisher_model: "aggregator_links_to_originals",
+    date_window: "evergreen_archive",
+    public_fields: ["sample_article_links"],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Public sample may be used only as a one-time parser fixture; paid daily edition/history are excluded.",
+    status: "excluded_paid_or_membership",
+    last_verified_at: "2026-12-09",
+    failure_reason: "No continuously free article-level public entrance verified.",
+  },
+  {
+    slug: "the-electric-typewriter",
+    entrance_url: "https://tetw.org/",
+    entrance_type: "human_curation",
+    original_publisher_model: "aggregator_links_to_originals",
+    date_window: "evergreen_archive",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Candidate only; must prove sustainable machine-readable free entrance before activation.",
+    status: "candidate_unverified",
+    last_verified_at: "2026-12-10",
+    failure_reason: "Observed entrance returns a browser challenge rather than a reliable public feed/API.",
+  },
+  {
+    slug: "read-something-great",
+    entrance_url: "https://www.readsomethinggreat.com/",
+    entrance_type: "human_curation",
+    original_publisher_model: "aggregator_links_to_originals",
+    date_window: "evergreen_archive",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Candidate only; requires article-level link/date/dedup verification before activation.",
+    status: "candidate_unverified",
+    last_verified_at: null,
+    failure_reason: "No reusable public feed/API verified yet.",
+  },
+  {
+    slug: "scour-public-curation",
+    entrance_url: "https://scour.ing/",
+    entrance_type: "human_curation",
+    original_publisher_model: "mixed",
+    date_window: "current_feed",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Candidate only; private personalized feeds and paid services are excluded.",
+    status: "candidate_unverified",
+    last_verified_at: null,
+    failure_reason: "No free reusable public article-level entrance verified yet.",
+  },
+  {
+    slug: "substack-top-posts",
+    entrance_url: "https://substack.com/globe",
+    entrance_type: "article_hot_ranking",
+    original_publisher_model: "mixed",
+    date_window: "rolling_hot",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Only a verified free public article-level Top Posts entrance may be activated; publication revenue rankings are not article rankings.",
+    status: "candidate_unverified",
+    last_verified_at: null,
+    failure_reason: "No stable free article-level public API/feed verified yet.",
+  },
+  {
+    slug: "mediumapi",
+    entrance_url: "https://mediumapi.com/",
+    entrance_type: "article_hot_ranking",
+    original_publisher_model: "mixed",
+    date_window: "rolling_hot",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Excluded paid data service; no key acquisition or overage-prone free tier as a production dependency.",
+    status: "excluded_paid_or_membership",
+    last_verified_at: "2026-12-10",
+    failure_reason: "Paid/overage-prone API prohibited by Issue #11.",
+  },
+  {
+    slug: "letterstats",
+    entrance_url: "https://letterstats.com/",
+    entrance_type: "article_hot_ranking",
+    original_publisher_model: "mixed",
+    date_window: "rolling_hot",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Excluded paid Substack data service.",
+    status: "excluded_paid_or_membership",
+    last_verified_at: "2026-12-10",
+    failure_reason: "Paid data service prohibited by Issue #11.",
+  },
+  {
+    slug: "longreads-weekly-top-5",
+    entrance_url: "https://longreads.com/",
+    entrance_type: "human_curation",
+    original_publisher_model: "aggregator_links_to_originals",
+    date_window: "weekly_or_periodic",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Membership-only Weekly Top 5 is excluded; only public Picks/Editors' Picks remain active.",
+    status: "excluded_paid_or_membership",
+    last_verified_at: "2026-12-10",
+    failure_reason: "Membership-only entrance prohibited by Issue #11.",
+  },
+  {
+    slug: "xworkmind-paid-api",
+    entrance_url: "https://xworkmind.com/",
+    entrance_type: "article_hot_ranking",
+    original_publisher_model: "aggregator_links_to_originals",
+    date_window: "rolling_hot",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Only the existing free public web ranking may be used; paid REST/MCP/CLI interfaces are excluded.",
+    status: "excluded_paid_or_membership",
+    last_verified_at: "2026-12-10",
+    failure_reason: "Paid API prohibited by Issue #11.",
+  },
+  {
+    slug: "firecrawl-cloud-discovery",
+    entrance_url: "https://api.firecrawl.dev/v2/search",
+    entrance_type: "article_hot_ranking",
+    original_publisher_model: "mixed",
+    date_window: "rolling_hot",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Firecrawl Cloud is not a default Discover supply path; existing extraction fallback rules are governed separately and fail closed by cost gates.",
+    status: "excluded_paid_or_membership",
+    last_verified_at: "2026-12-10",
+    failure_reason: "Default paid content discovery prohibited by Issue #11.",
+  },
+  {
+    slug: "paid-search-apify-exa-alexandria",
+    entrance_url: "https://exa.ai/",
+    entrance_type: "article_hot_ranking",
+    original_publisher_model: "mixed",
+    date_window: "rolling_hot",
+    public_fields: [],
+    observed_request_cost_usd: 0,
+    reuse_condition: "Excluded as default content discovery; no automatic purchase or free-tier overage path.",
+    status: "excluded_paid_or_membership",
+    last_verified_at: "2026-12-10",
+    failure_reason: "Paid discovery/search services prohibited by Issue #11.",
+  },
+] as const;
+
+export function buildCompleteDiscoverSourceAccessRegistry(
+  sources: readonly DiscoverSourceDef[]
+): DiscoverSourceAccessAudit[] {
+  return [...buildDiscoverSourceAccessRegistry(sources), ...EXCLUDED_OR_UNVERIFIED_DISCOVER_ENTRANCES];
+}

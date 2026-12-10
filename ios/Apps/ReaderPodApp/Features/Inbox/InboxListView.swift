@@ -950,13 +950,7 @@ private struct InboxArticleRowView: View {
     }
 
     private var publisherDisplay: String {
-        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedAuthors.isEmpty {
-            return trimmedAuthors
-        }
-        return item.sourceDomain
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "www.", with: "")
+        item.effectiveBylineDisplay
     }
 
     private var readingTimeLabel: String {
@@ -991,8 +985,8 @@ private struct InboxArticleRowView: View {
                         Spacer(minLength: 4)
                         Image(systemName: "lock.fill")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel("Preview only")
+                            .foregroundStyle(.tertiary)
+                            .accessibilityLabel("Subscription article")
                     }
                 }
 
@@ -1045,12 +1039,14 @@ private struct InboxArticleRowView: View {
                         .lineLimit(1)
                         .layoutPriority(1)
                         .fixedSize()
-                    Text("·")
-                        .accessibilityHidden(true)
-                    Text(readingTimeLabel)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                        .fixedSize()
+                    if item.shouldDisplayReadingTime {
+                        Text("·")
+                            .accessibilityHidden(true)
+                        Text(readingTimeLabel)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                            .fixedSize()
+                    }
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)

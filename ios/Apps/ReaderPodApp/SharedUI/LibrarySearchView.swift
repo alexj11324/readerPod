@@ -577,29 +577,28 @@ private struct SearchResultRowView: View {
     }
 
     private var excerptSource: String {
-        if let block = item.blocks.first(where: { $0.plainText.range(of: query, options: .caseInsensitive) != nil }) {
+        let nonBoilerplateBlocks = item.blocks.filter {
+            !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        }
+        if let block = nonBoilerplateBlocks.first(where: { $0.plainText.range(of: query, options: .caseInsensitive) != nil }) {
             return snippetAroundMatch(in: block.plainText, query: query)
         }
         if let segment = item.transcriptSegments.first(where: { $0.text.range(of: query, options: .caseInsensitive) != nil }) {
             return snippetAroundMatch(in: segment.text, query: query)
         }
         for token in queryTokens {
-            if let block = item.blocks.first(where: { $0.plainText.range(of: token, options: .caseInsensitive) != nil }) {
+            if let block = nonBoilerplateBlocks.first(where: { $0.plainText.range(of: token, options: .caseInsensitive) != nil }) {
                 return snippetAroundMatch(in: block.plainText, query: token)
             }
             if let segment = item.transcriptSegments.first(where: { $0.text.range(of: token, options: .caseInsensitive) != nil }) {
                 return snippetAroundMatch(in: segment.text, query: token)
             }
         }
-        if !item.summary.isEmpty { return item.summary }
-        return item.blocks.first(where: { !$0.plainText.isEmpty })?.plainText ?? ""
+        return ArticleEditorialMetadata.displayExcerpt(for: item)
     }
 
     var body: some View {
-        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sourceLabel = trimmedAuthors.isEmpty
-            ? item.sourceDomain.replacingOccurrences(of: "www.", with: "")
-            : trimmedAuthors
+        let sourceLabel = item.effectiveBylineDisplay
         let safeMinutes = max(1, item.estimatedMinutes)
         let isCompleted = item.progressRatio >= 0.95
         let isInProgress = item.progressRatio > 0.05 && item.progressRatio < 0.95
@@ -647,10 +646,12 @@ private struct SearchResultRowView: View {
                     Text(EditorialDateFormatter.calendarDateLabel(for: item.savedAt))
                         .fixedSize()
                         .layoutPriority(1)
-                    Text("·").accessibilityHidden(true)
-                    Text(readingTimeLabel)
-                        .fixedSize()
-                        .layoutPriority(1)
+                    if item.shouldDisplayReadingTime {
+                        Text("·").accessibilityHidden(true)
+                        Text(readingTimeLabel)
+                            .fixedSize()
+                            .layoutPriority(1)
+                    }
                     Text("·").accessibilityHidden(true)
                     Text(locationLabel(for: item.state))
                         .lineLimit(1)
@@ -1029,10 +1030,7 @@ private struct CollectionArticleRowView: View {
 
     var body: some View {
         let imageDescriptor = ArticleEditorialMetadata.rowImageDescriptor(for: item)
-        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sourceLabel = trimmedAuthors.isEmpty
-            ? item.sourceDomain.replacingOccurrences(of: "www.", with: "")
-            : trimmedAuthors
+        let sourceLabel = item.effectiveBylineDisplay
         let excerpt = previewStyle == .summary ? ArticleEditorialMetadata.displayExcerpt(for: item) : ""
 
         HStack(alignment: .top, spacing: 12) {
@@ -1065,10 +1063,12 @@ private struct CollectionArticleRowView: View {
                     Text(EditorialDateFormatter.calendarDateLabel(for: item.savedAt))
                         .fixedSize()
                         .layoutPriority(1)
-                    Text("·").accessibilityHidden(true)
-                    Text(formattedReadingTime)
-                        .fixedSize()
-                        .layoutPriority(1)
+                    if item.shouldDisplayReadingTime {
+                        Text("·").accessibilityHidden(true)
+                        Text(formattedReadingTime)
+                            .fixedSize()
+                            .layoutPriority(1)
+                    }
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)

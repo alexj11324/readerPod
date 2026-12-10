@@ -1104,9 +1104,8 @@ public final class ReaderPodAppStore {
         let isPaywallHandoffHost = LiveWebArticleExtractor.isNonAllowlistedPaywallURL(parsed)
         let nextOrder = (items.map(\.queueOrder).min() ?? 1000.0) - 100.0
         let articleID = UUID().uuidString
-        let cleanHost = LiveWebArticleExtractor.cleanPublisherHost(for: host)
         let placeholderText = isPaywallHandoffHost
-            ? "Subscriber-only article on \(cleanHost). Continue in Safari with your subscription."
+            ? ""
             : "Queued for extraction from \(host). Offline copy will sync automatically."
         let locator = LocatorBuilder.blockLocator(position: 0, plainText: placeholderText)
 
@@ -1850,7 +1849,23 @@ public final class ReaderPodAppStore {
         }
 
         let refreshedItemForCheck = items.first(where: { $0.id == itemID }) ?? item
-        let isReadyPaywallHandoff = refreshedItemForCheck.accessState == .paywallPreview && refreshedItemForCheck.importStatus == "ready"
+        let hasLegacyInterstitialBlocks = refreshedItemForCheck.blocks.contains(where: {
+            LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        })
+        let canonicalHost = URL(string: refreshedItemForCheck.canonicalURL)?.host ?? refreshedItemForCheck.sourceDomain
+        let isUnresolvedAppleNewsWrapper = LiveWebArticleExtractor.isAggregatorWrapperHost(canonicalHost)
+        let isLegacyPaywallNeedingHeal = refreshedItemForCheck.accessState == .paywallPreview
+            && !mediaHealAttemptedItemIDs.contains(itemID)
+            && (
+                hasLegacyInterstitialBlocks
+                    || isUnresolvedAppleNewsWrapper
+                    || LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(refreshedItemForCheck.title)
+                    || (ArticleEditorialMetadata.heroImageURL(for: refreshedItemForCheck) == nil
+                        && LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(refreshedItemForCheck.summary))
+            )
+        let isReadyPaywallHandoff = refreshedItemForCheck.accessState == .paywallPreview
+            && refreshedItemForCheck.importStatus == "ready"
+            && !isLegacyPaywallNeedingHeal
         let needsPodcastTranscript = (refreshedItemForCheck.sourceType == .podcast || refreshedItemForCheck.sourceType == .youtube)
             && refreshedItemForCheck.transcriptSegments.isEmpty
             && !hasSubstantialContent
@@ -1869,7 +1884,7 @@ public final class ReaderPodAppStore {
             && !existingHasCoverOrVideo
             && !mediaHealAttemptedItemIDs.contains(itemID)
             && (hasCachedEditorialArtwork || existingImageCount == 0)
-        let needsExtraction = !isReadyPaywallHandoff && (isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || hasNoiseAvatarBlock || isVideoArticleMissingVideoBlock || (!hasSubstantialContent && (
+        let needsExtraction = !isReadyPaywallHandoff && (isLegacyPaywallNeedingHeal || isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || hasNoiseAvatarBlock || isVideoArticleMissingVideoBlock || (!hasSubstantialContent && (
             refreshedItemForCheck.importStatus == "queued"
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript
@@ -1878,13 +1893,13 @@ public final class ReaderPodAppStore {
                 || totalTextLength < 180
         )))
         if (needsExtraction || needsMediaHeal),
-           let url = URL(string: item.canonicalURL),
-           let scheme = url.scheme?.lowercased(),
+           let targetURL = (isLegacyPaywallNeedingHeal ? (refreshedItemForCheck.appleNewsURL ?? URL(string: item.canonicalURL)) : URL(string: item.canonicalURL)),
+           let scheme = targetURL.scheme?.lowercased(),
            scheme == "http" || scheme == "https" {
-            if needsMediaHeal {
+            if needsMediaHeal || isLegacyPaywallNeedingHeal {
                 mediaHealAttemptedItemIDs.insert(itemID)
             }
-            switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
+            switch await LiveWebArticleExtractor.fetchAndExtractResult(url: targetURL) {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
                 let extractedHasCoverOrVideo = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                 let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
@@ -1918,32 +1933,24 @@ public final class ReaderPodAppStore {
             }
         }
 
-        // If a podcast episode still only has a short iTunes summary, first pull official RSS <podcast:transcript>,
-        // and if the feed has none, automatically generate the transcript via Cloud AI STT (never show an error wall).
+        // If a podcast episode still only has a short iTunes summary, pull only the official RSS
+        // <podcast:transcript>. Automatic save/open/refresh/sync self-healing MUST NEVER invoke Cloud STT;
+        // users can still explicitly request transcription inside Reader/Audio controls.
         if let refreshedPod = items.first(where: { $0.id == itemID }),
            refreshedPod.sourceType == .podcast,
            refreshedPod.transcriptSegments.isEmpty,
            refreshedPod.blocks.count <= 3 || refreshedPod.blocks.reduce(0, { $0 + $1.plainText.count }) < 600 {
-            var usedCloudSTT = false
-            var transcriptBlocks = await LiveWebArticleExtractor.fetchPodcastTranscriptBySearch(
+            let transcriptBlocks = await LiveWebArticleExtractor.fetchPodcastTranscriptBySearch(
                 title: refreshedPod.title,
                 author: refreshedPod.authorsDisplay
             )
-            if transcriptBlocks.isEmpty, let audioURL = URL(string: refreshedPod.canonicalURL) {
-                let token = try? await ClerkAuthTokenProvider().bearerToken()
-                transcriptBlocks = await LiveWebArticleExtractor.transcribeAudioViaCloudSTT(
-                    audioURL: audioURL,
-                    bearerToken: token
-                )
-                usedCloudSTT = !transcriptBlocks.isEmpty
-            }
             if !transcriptBlocks.isEmpty,
                let idx = items.firstIndex(where: { $0.id == itemID }) {
                 var updated = items[idx]
                 updated.blocks = transcriptBlocks
                 let parsedSegments = Self.parseTranscriptSegments(
                     from: transcriptBlocks,
-                    synthesizeIfPlainText: usedCloudSTT
+                    synthesizeIfPlainText: false
                 )
                 if !parsedSegments.isEmpty {
                     updated.transcriptSegments = parsedSegments
@@ -1952,7 +1959,7 @@ public final class ReaderPodAppStore {
                         updated.transcriptMetadata = TranscriptMetadata(
                             audioLanguage: detectedLang,
                             transcriptLanguage: detectedLang,
-                            sourceKind: usedCloudSTT ? .stt : .rssTranscript,
+                            sourceKind: .rssTranscript,
                             isTranslatedTrack: false
                         )
                     }
@@ -2043,8 +2050,20 @@ public final class ReaderPodAppStore {
             return
         }
         var updated = items[idx]
-        if !extracted.title.isEmpty {
-            updated.title = extracted.title
+        let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateTitle = extracted.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateURLForSlugCheck = extracted.canonicalURL ?? URL(string: updated.canonicalURL)
+        let candidateIsSlugFallback = LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(candidateTitle)
+            || (candidateURLForSlugCheck.map {
+                candidateTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
+            } ?? false)
+        let existingTitleIsReal = !existingTitle.isEmpty
+            && !LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(existingTitle)
+            && !(candidateURLForSlugCheck.map {
+                existingTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
+            } ?? false)
+        if !candidateTitle.isEmpty && !(candidateIsSlugFallback && existingTitleIsReal) {
+            updated.title = candidateTitle
         }
         if !extracted.authors.isEmpty {
             updated.authors = extracted.authors
@@ -2054,39 +2073,6 @@ public final class ReaderPodAppStore {
         }
         if let extractedAvatar = extracted.authorAvatarURL?.absoluteString, !extractedAvatar.isEmpty {
             updated.authorAvatarURL = extractedAvatar
-        }
-        let primaryExtractedAuthor = extracted.authors.first?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let existingPersonalSite = AuthorDirectory.profile(forDomain: updated.sourceDomain)
-        let isVerifiedPersonalSite = (existingPersonalSite?.isPersonalSite == true)
-            && (primaryExtractedAuthor == nil
-                || AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: primaryExtractedAuthor!, domain: updated.sourceDomain)
-                || AuthorRegistryCacheStore.isAuthorNameCompatible(requested: primaryExtractedAuthor!, candidate: existingPersonalSite?.displayName ?? ""))
-        if isVerifiedPersonalSite {
-            AuthorDirectory.recordDiscovered(
-                domain: updated.sourceDomain,
-                displayName: primaryExtractedAuthor,
-                avatarURL: extracted.authorAvatarURL?.absoluteString,
-                feedURL: extracted.discoveredFeedURL?.absoluteString,
-                isPersonalSite: true,
-                authorID: extracted.authorID
-            )
-        } else if let authorName = primaryExtractedAuthor, !authorName.isEmpty {
-            let cleanDomain = AuthorDirectory.normalizedDomain(from: updated.sourceDomain)
-            if !cleanDomain.isEmpty {
-                AuthorDirectory.recordWriterProfile(
-                    domain: cleanDomain,
-                    authorName: authorName,
-                    authorID: extracted.authorID,
-                    profile: AuthorEntityProfile(
-                        authorID: extracted.authorID,
-                        domain: cleanDomain,
-                        displayName: authorName,
-                        isPersonalSite: false,
-                        avatarURL: extracted.authorAvatarURL?.absoluteString,
-                        feedURL: extracted.discoveredFeedURL?.absoluteString
-                    )
-                )
-            }
         }
         if let extractedOriginalURL = extracted.originalURL {
             updated.originalURL = extractedOriginalURL.absoluteString
@@ -2103,16 +2089,72 @@ public final class ReaderPodAppStore {
                     : resolvedHost
             }
         }
+        let effectiveRecordDomain = updated.effectivePublisherDomain
+        let primaryExtractedAuthor = extracted.authors.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingPersonalSite = AuthorDirectory.profile(forDomain: effectiveRecordDomain)
+        let isVerifiedPersonalSite = (existingPersonalSite?.isPersonalSite == true)
+            && (primaryExtractedAuthor == nil
+                || AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: primaryExtractedAuthor!, domain: effectiveRecordDomain)
+                || AuthorRegistryCacheStore.isAuthorNameCompatible(requested: primaryExtractedAuthor!, candidate: existingPersonalSite?.displayName ?? ""))
+        if isVerifiedPersonalSite {
+            AuthorDirectory.recordDiscovered(
+                domain: effectiveRecordDomain,
+                displayName: primaryExtractedAuthor,
+                avatarURL: extracted.authorAvatarURL?.absoluteString,
+                feedURL: extracted.discoveredFeedURL?.absoluteString,
+                isPersonalSite: true,
+                authorID: extracted.authorID
+            )
+        } else if let authorName = primaryExtractedAuthor,
+                  !authorName.isEmpty,
+                  !LiveWebArticleExtractor.isAggregatorWrapperHost(effectiveRecordDomain) {
+            let cleanDomain = AuthorDirectory.normalizedDomain(from: effectiveRecordDomain)
+            if !cleanDomain.isEmpty {
+                AuthorDirectory.recordWriterProfile(
+                    domain: cleanDomain,
+                    authorName: authorName,
+                    authorID: extracted.authorID,
+                    profile: AuthorEntityProfile(
+                        authorID: extracted.authorID,
+                        domain: cleanDomain,
+                        displayName: authorName,
+                        isPersonalSite: false,
+                        avatarURL: extracted.authorAvatarURL?.absoluteString,
+                        feedURL: extracted.discoveredFeedURL?.absoluteString
+                    )
+                )
+            }
+        }
         updated = normalizeAuthors(for: updated)
-        if !extracted.summary.isEmpty {
-            updated.summary = extracted.summary
+        let cleanedExtractedSummary = extracted.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedExtractedSummary.isEmpty
+            && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(cleanedExtractedSummary) {
+            updated.summary = cleanedExtractedSummary
+        } else if LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(updated.summary) {
+            updated.summary = ""
         }
         let isPaywallHandoff = extracted.accessState == .paywallPreview
             || extracted.paywallPolicy == "allowlist_handoff"
             || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
         let previousTextCount = updated.blocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
         if isPaywallHandoff {
-            updated.blocks = extracted.blocks
+            let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
+            let existingCleanPreview = updated.blocks.filter {
+                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                    && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+            }
+            var mergedPaywallBlocks = extracted.blocks
+            if !mergedPaywallBlocks.contains(where: { $0.blockType == "cover" }), let existingCover {
+                mergedPaywallBlocks.insert(existingCover, at: 0)
+            }
+            let extractedCleanPreview = mergedPaywallBlocks.filter {
+                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                    && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+            }
+            if extractedCleanPreview.isEmpty && !existingCleanPreview.isEmpty {
+                mergedPaywallBlocks.append(contentsOf: existingCleanPreview)
+            }
+            updated.blocks = mergedPaywallBlocks
             updated.accessState = .paywallPreview
             updated.fallbackReason = extracted.fallbackReason
         } else if extracted.accessState == .fetchFailed {
