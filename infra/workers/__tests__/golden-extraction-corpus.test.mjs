@@ -318,6 +318,41 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     }
   });
 
+  it("does not double-bill Firecrawl when wrapper resolution spent a scrape without finding a publisher URL", async () => {
+    const appleUrl = "https://apple.news/AwrapperWithoutPublisherTarget";
+    const firecrawlUrl = "https://api.firecrawl.dev/v2/scrape";
+    const originalFetch = globalThis.fetch;
+    let firecrawlCalls = 0;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === appleUrl) {
+        return new Response("Temporarily Unavailable", { status: 503 });
+      }
+      if (target === firecrawlUrl) {
+        firecrawlCalls += 1;
+        return Response.json({
+          success: true,
+          data: {
+            markdown: "Wrapper recovery text without publisher metadata.",
+            metadata: { title: "Wrapper Only" },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    try {
+      const response = await handleWebExtract(makeExtractRequest({ url: appleUrl, context: "import" }), {
+        FIRECRAWL_API_KEY: "fc-test-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+      });
+      assert.equal(response.status, 502);
+      assert.equal(firecrawlCalls, 1, "the resolver's paid wrapper scrape must suppress a second Firecrawl Cloud scrape for the same import");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("Fixture 2 (WeChat Official Account): extracts data-src editorial image, strips 作者头像/qrcode/emoji noise, and preserves tight CJK without space tearing", async () => {
     const html = loadFixture("wechat-official-account.html");
     const url = "https://mp.weixin.qq.com/s/test-article-2026";

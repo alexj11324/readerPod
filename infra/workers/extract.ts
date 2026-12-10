@@ -4535,7 +4535,8 @@ export async function handleWebExtract(
     // Stage 1b: Single-fetch direct Markdown (`text/markdown`) or Defuddle/Readability DOM -> Markdown extractor
     let stage1Result: WebExtractResponse | null = null;
     let stage1Error: unknown = null;
-    const alreadyUsedFirecrawlInResolver = Boolean(urlResolution?.firecrawlScrapeData);
+    const alreadyUsedFirecrawlInResolver =
+      Boolean(urlResolution?.firecrawlScrapeData) || (urlResolution?.creditsUsed ?? 0) > 0;
 
     try {
       let html = suppliedHtml;
