@@ -945,18 +945,22 @@ function registryNamesConflict(a: string, b: string): boolean {
   const foldedB = accentInsensitiveAuthorKeyName(b);
   if (foldedA === foldedB || foldedA.includes(foldedB) || foldedB.includes(foldedA)) return false;
   const foldedTokens = (value: string) => value.split(/\s+/).filter(Boolean);
-  const isTokenSubset = (small: string[], large: string[]) => {
+  const unmatchedTokensWhenSubset = (small: string[], large: string[]) => {
     const remaining = [...large];
     for (const token of small) {
       const index = remaining.indexOf(token);
-      if (index < 0) return false;
+      if (index < 0) return null;
       remaining.splice(index, 1);
     }
-    return true;
+    return remaining;
   };
   const tokensA = foldedTokens(foldedA);
   const tokensB = foldedTokens(foldedB);
-  if (isTokenSubset(tokensA, tokensB) || isTokenSubset(tokensB, tokensA)) return false;
+  const extraTokensA = unmatchedTokensWhenSubset(tokensB, tokensA);
+  const extraTokensB = unmatchedTokensWhenSubset(tokensA, tokensB);
+  const omittedInitialsOnly = (extraTokens: string[] | null) =>
+    extraTokens !== null && extraTokens.every((token) => token.length === 1);
+  if (omittedInitialsOnly(extraTokensA) || omittedInitialsOnly(extraTokensB)) return false;
   return true;
 }
 

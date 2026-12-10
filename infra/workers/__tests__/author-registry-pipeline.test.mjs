@@ -3153,6 +3153,26 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "name_mismatch");
   });
 
+  it("does not merge writers when one byline adds a full middle name", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "John Smith",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {
+        displayName: "John Quincy Smith",
+        domain: "wikidata.org",
+        bio: "unrelated writer",
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "different_person");
+    assert.equal(result.method, "name_mismatch");
+  });
+
   it("accepts an omitted middle initial when shared identity evidence exists", async () => {
     const result = await disambiguateAuthorIdentityWithJev(
       {
