@@ -6183,7 +6183,10 @@ export async function fetchIncrementalArchivePage(
       (trimmed.startsWith("{") && trimmed.includes("jsonfeed.org"));
 
     if (looksLikeFeed) {
-      const parsed = parseFeedDocument(rawText, finalUrl, contentType, MAX_PERSISTED_AUTHOR_ARTICLES);
+      const parsed = parseFeedDocument(rawText, finalUrl, contentType, MAX_PERSISTED_AUTHOR_ARTICLES, {
+        authorName: context.authorName,
+        isPersonalSite: context.isPersonalSite,
+      });
       if (parsed) {
         const allowAllAuthors =
           context.isPersonalSite || isAuthorScopedFeedUrl(finalUrl, context.authorName);
@@ -6201,6 +6204,8 @@ export async function fetchIncrementalArchivePage(
             cover_image_url: a.cover_image_url,
             source_domain: extractArticleOwnDomain(a.url, pageDomain),
             source_name: a.source_name || pageDomain,
+            content_kind: a.content_kind,
+            audio_url: a.audio_url ?? null,
           })
         );
         const discoveredNextUrls = extractNextFeedUrlsFromFeedDocument(rawText, finalUrl);
