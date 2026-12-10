@@ -1533,7 +1533,7 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
   };
 }
 
-function extractTargetPersonIdentityLinksFromHtml(
+export function extractTargetPersonIdentityLinksFromHtml(
   html: string,
   baseUrl: string,
   targetName: string
@@ -1548,6 +1548,7 @@ function extractTargetPersonIdentityLinksFromHtml(
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const node = value as Record<string, unknown>;
     if (requirePersonType && !isPersonType(node["@type"])) return;
+    if (isOrganizationType(node["@type"]) && !isPersonType(node["@type"])) return;
     if (typeof node.name !== "string" || normalizeAuthorKeyName(node.name) !== normalizedTarget) return;
 
     if (!authorUrl && typeof node.url === "string") {

@@ -276,6 +276,7 @@ export function normalizeRegistryDomain(raw: string | null | undefined): string 
 
 export function normalizeAuthorKeyName(name: string | null | undefined): string {
   return (name || "")
+    .normalize("NFC")
     .trim()
     .toLowerCase()
     .replace(/^@+/, "")

@@ -4,6 +4,7 @@ import {
   discoverOfficialArchiveFeedArticles,
   didFetchPrimaryBibliographySource,
   extractArticlesFromHtml,
+  extractTargetPersonIdentityLinksFromHtml,
   handleAuthorResolve,
   isArticleStrictlyForXAuthor,
   isXHost,
@@ -928,6 +929,42 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("extracts target identity links only from people and canonical-equivalent bylines", () => {
+    const organizationHtml = `<script type="application/ld+json">${JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "Article",
+      author: {
+        "@type": "Organization",
+        name: "Sven Beckert",
+        url: "https://org.example/sven-beckert",
+        sameAs: ["https://www.svenbeckert.com/", "https://x.com/wrong_sven"],
+      },
+    })}</script>`;
+    assert.deepEqual(
+      extractTargetPersonIdentityLinksFromHtml(organizationHtml, "https://aeon.co/essays/test", "Sven Beckert"),
+      { sameAs: [], authorUrl: null }
+    );
+
+    const decomposedName = "Jose\u0301 A\u0301lvarez";
+    const unicodeHtml = `<script type="application/ld+json">${JSON.stringify({
+      "@context": "https://schema.org",
+      "@type": "Article",
+      author: {
+        "@type": "Person",
+        name: decomposedName,
+        url: "https://editorial.example/authors/jose-alvarez",
+        sameAs: ["https://josealvarez.example/"],
+      },
+    })}</script>`;
+    assert.deepEqual(
+      extractTargetPersonIdentityLinksFromHtml(unicodeHtml, "https://editorial.example/articles/test", "José Álvarez"),
+      {
+        sameAs: ["https://editorial.example/authors/jose-alvarez", "https://josealvarez.example/"],
+        authorUrl: "https://editorial.example/authors/jose-alvarez",
+      }
+    );
   });
 
   it("fails closed and does not persist Wikidata namesake links when Jev rejects identity match", async () => {
