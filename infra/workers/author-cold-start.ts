@@ -625,10 +625,12 @@ export function selectColdStartCandidates(
       rejected.push(rejectCandidate(candidate, "uncategorized_discovery_evidence"));
       continue;
     }
-    if (
-      !hasVerifiedXArticleSeedEvidence(candidate) &&
-      looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain)
-    ) {
+    const hasXArticleEvidence = hasVerifiedXArticleSeedEvidence(candidate);
+    if (hasXArticleEvidence && !looksLikeNaturalPersonName(candidate.author_name)) {
+      rejected.push(rejectCandidate(candidate, "natural_person_evidence_missing"));
+      continue;
+    }
+    if (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain)) {
       rejected.push(rejectCandidate(candidate, "organization_or_publication_not_natural_person"));
       continue;
     }

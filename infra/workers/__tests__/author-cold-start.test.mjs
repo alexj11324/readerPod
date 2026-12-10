@@ -425,28 +425,31 @@ describe("author cold-start selection", () => {
     assert.equal(unresolved.profile_url, null);
   });
 
-  it("admits catalog X long-form accounts as X-category seeds without treating ordinary handles as natural names", () => {
+  it("does not count handle-only or organization X Article accounts as verified natural-person writers", () => {
+    const xCandidate = (seedKey, authorName, handle, priority) => ({
+      seed_key: seedKey,
+      author_name: authorName,
+      primary_domain: "x.com",
+      primary_category: "x_articles",
+      discovery_channel: "existing_catalog_byline",
+      article_url: `https://x.com/${handle}/status/123`,
+      profile_url: `https://x.com/${handle}`,
+      handle,
+      evidence: [{
+        kind: "catalog_article",
+        url: `https://x.com/${handle}/status/123`,
+        canonical_url: `https://x.com/${handle}/status/123`,
+        content_kind: "x_article",
+      }],
+      input_priority: priority,
+    });
     const result = selectColdStartCandidates([
-      {
-        seed_key: "catalog:x.com:writerhandle",
-        author_name: "@writerhandle",
-        primary_domain: "x.com",
-        primary_category: "x_articles",
-        discovery_channel: "existing_catalog_byline",
-        article_url: "https://x.com/writerhandle/status/123",
-        profile_url: "https://x.com/writerhandle",
-        handle: "writerhandle",
-        evidence: [{
-          kind: "catalog_article",
-          url: "https://x.com/writerhandle/status/123",
-          canonical_url: "https://x.com/writerhandle/status/123",
-          content_kind: "x_article",
-        }],
-        input_priority: 1,
-      },
-    ], { traditional_media: 0, substack: 0, medium: 0, independent_blog: 0, x_articles: 1 }, 1);
-    assert.equal(result.selected.length, 1);
-    assert.equal(result.selected[0]?.handle, "writerhandle");
+      xCandidate("catalog:x.com:writerhandle", "@writerhandle", "writerhandle", 1),
+      xCandidate("catalog:x.com:janewriter", "Jane Writer", "janewriter", 2),
+    ], { traditional_media: 0, substack: 0, medium: 0, independent_blog: 0, x_articles: 2 }, 2);
+    assert.deepEqual(result.selected.map((entry) => entry.author_name), ["Jane Writer"]);
+    assert.equal(result.rejected.length, 1);
+    assert.equal(result.rejected[0]?.reason, "natural_person_evidence_missing");
   });
 
   it("rejects brand-shaped publication accounts even when the name is syntactically capitalized", () => {
