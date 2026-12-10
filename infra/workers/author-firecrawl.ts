@@ -415,6 +415,12 @@ const TRACKING_QUERY_PARAMS = new Set<string>([
   "ref",
   "ref_src",
   "ref_url",
+  "sfnsn",
+  "source",
+  "spm",
+  "lang",
+  "locale",
+  "hl",
   "s",
 ]);
 

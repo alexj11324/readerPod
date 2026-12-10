@@ -686,11 +686,26 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     }
   });
 
-  it("preserves an unverifiable direct article as explicit incomplete state", async () => {
+  it("does not treat a JSON-LD article subject as its author", async () => {
     const originalFetch = globalThis.fetch;
+    const inputUrl = "https://publisher.example/articles/profile-of-jane-doe";
     try {
-      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
-      const inputUrl = "https://publisher.example/articles/blocked-direct-input";
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === inputUrl) {
+          return new Response(
+            `<html><head><title>Profile of Jane Doe</title><script type="application/ld+json">${JSON.stringify({
+              "@context": "https://schema.org",
+              "@graph": [
+                { "@type": "NewsArticle", headline: "Profile of Jane Doe" },
+                { "@type": "Person", name: "Jane Doe", description: "Subject of the profile" },
+              ],
+            })}</script></head><body><article>Profile of Jane Doe</article></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
       const response = await handleAuthorResolve(
         new Request(`https://api.readerpod.internal/v1/authors/resolve?domain=publisher.example&author=Jane%20Doe&url=${encodeURIComponent(inputUrl)}&refresh=1`),
         undefined,
@@ -698,7 +713,26 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       );
       assert.equal(response.status, 200);
       const payload = await response.json();
+      assert.equal(payload.articles.some((article) => article.url === inputUrl), false);
       assert.equal(payload.unresolved_direct_article_url, inputUrl);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("preserves an unverifiable direct article as explicit incomplete state", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+      const inputUrl = "https://publisher.example/articles/blocked-direct-input?share_token=private#frag";
+      const response = await handleAuthorResolve(
+        new Request(`https://api.readerpod.internal/v1/authors/resolve?domain=publisher.example&author=Jane%20Doe&url=${encodeURIComponent(inputUrl)}&refresh=1`),
+        undefined,
+        {}
+      );
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      assert.equal(payload.unresolved_direct_article_url, "https://publisher.example/articles/blocked-direct-input");
       assert.ok(payload.articles.every((article) => article.url !== inputUrl));
     } finally {
       globalThis.fetch = originalFetch;
@@ -1761,6 +1795,52 @@ describe("primary bibliography source provenance", () => {
       true,
       "container transport has no public feed URL to ledger, but a successful route result is itself fetch evidence"
     );
+  });
+
+  it("probes generalized /by/<slug> author profiles through RSSHub Radar", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              www: [
+                {
+                  title: "New York Times author",
+                  source: ["/by/:byline"],
+                  target: "/nytimes/author/:byline",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "https://rsshub.test/nytimes/author/sven-beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>NYT &gt; Sven Beckert</title>
+              <item>
+                <title>The Old Order Is Dead</title>
+                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <dc:creator>Sven Beckert</dc:creator>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const result = await discoverAuthorViaLayer1(
+        { domain: "nytimes.com", authorName: "Sven Beckert", isPersonalSite: false },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(result.rsshubRoute, "/nytimes/author/sven-beckert");
+      assert.equal(result.profileUrl, "https://www.nytimes.com/by/sven-beckert");
+      assert.equal(result.articles.length, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("carries Radar source provenance independently of RSSHub transport", async () => {

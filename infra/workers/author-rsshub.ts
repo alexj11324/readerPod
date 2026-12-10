@@ -39,7 +39,7 @@ export interface RssHubEnv {
   RSSHUB_CONTAINER?: RssHubContainerNamespace;
   RSSHUB_KEEP_WARM?: boolean;
   CONTENT_BUCKET?: R2Bucket;
-  /** Explicit compliance gate for Google News recall. news.google.com/robots.txt disallows automated access outside a small set of HTML paths, so production must not enable this unless permission is verified. */
+  /** Kill switch for Google News recall candidates. Candidates still require deterministic/Jev author-attribution verification before entering bibliographies. */
   GOOGLE_NEWS_RECALL_ENABLED?: string;
 }
 
@@ -516,6 +516,18 @@ export function isAuthorScopedFeedUrl(feedUrl: string, authorName?: string | nul
     lower.includes("/@") ||
     (slug.length >= 4 && lower.includes(slug))
   );
+}
+
+function buildStandardAuthorProfileProbeCandidates(
+  domain: string,
+  authorName?: string | null
+): string[] {
+  const cleanDomain = domain.trim().toLowerCase().replace(/^www\./, "").replace(/\/+$/, "");
+  if (!cleanDomain || cleanDomain === "x.com" || cleanDomain === "twitter.com") return [];
+  const slug = buildAuthorSlug(authorName);
+  if (!slug || !slug.includes("-")) return [];
+  const candidates = [`https://www.${cleanDomain}/by/${slug}`, `https://${cleanDomain}/by/${slug}`];
+  return Array.from(new Set(candidates));
 }
 
 /**
@@ -1602,6 +1614,7 @@ async function discoverAuthorViaLayer1FirstHit(
           profileUrl,
           input.articleUrl,
           input.homepageUrl,
+          ...(!input.isPersonalSite ? buildStandardAuthorProfileProbeCandidates(input.domain, input.authorName) : []),
           ...(input.sameAs || []),
         ].filter((u): u is string => Boolean(u));
         const seenRadarRoutes = new Set<string>();
@@ -1664,6 +1677,11 @@ async function discoverAuthorViaLayer1FirstHit(
         const filteredArticles = filterLayer1ArticlesForTargetByline(parsed.articles, input).slice(0, maxArticles);
         if (filteredArticles.length === 0 && !parsed.avatarUrl && !parsed.bio) continue;
         const xTimelineRoute = isXTimelineRssHubRoute(routeMatch.route);
+        const routeProfileUrl =
+          profileUrl ||
+          (routeMatch.sourceUrl && isAuthorScopedFeedUrl(routeMatch.sourceUrl, input.authorName)
+            ? routeMatch.sourceUrl
+            : null);
         rssHubResults.push({
           layer: "rsshub",
           feedUrl: xTimelineRoute ? null : reportedFeedUrl,
@@ -1673,7 +1691,7 @@ async function discoverAuthorViaLayer1FirstHit(
           discoveryRsshubRouteSourceUrl: routeMatch.sourceUrl,
           rsshubRoute: xTimelineRoute ? null : routeMatch.route,
           rsshubRouteSourceUrl: xTimelineRoute ? null : routeMatch.sourceUrl,
-          profileUrl,
+          profileUrl: routeProfileUrl,
           avatarUrl: parsed.avatarUrl,
           bio: parsed.bio,
           authorName: parsed.authorName,

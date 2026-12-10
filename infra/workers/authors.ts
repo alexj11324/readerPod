@@ -241,6 +241,7 @@ interface ExtractedPageSignals {
   jsonLdAuthorUrl: string | null;
   jsonLdSameAs: string[];
   jsonLdPersonNames: string[];
+  jsonLdAuthorNames: string[];
   jsonLdPublisherLogo: string | null;
   jsonLdPublisherName: string | null;
   jsonLdHasOrganizationPublisher: boolean;
@@ -1417,12 +1418,14 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
 
   const sameAsSet = new Set<string>();
   const personNameSet = new Set<string>();
+  const authorNameSet = new Set<string>();
 
-  const recordPersonName = (rawName: string) => {
+  const recordPersonName = (rawName: string, asAuthor = false) => {
     const trimmed = rawName.trim();
     if (!trimmed) return;
     if (!authorName) authorName = trimmed;
     personNameSet.add(trimmed);
+    if (asAuthor) authorNameSet.add(trimmed);
   };
 
   const recordSameAsUrl = (rawUrl: string) => {
@@ -1439,9 +1442,9 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
     }
   };
 
-  const inspectPerson = (node: Record<string, unknown>) => {
+  const inspectPerson = (node: Record<string, unknown>, asAuthor = false) => {
     if (typeof node.name === "string" && node.name.trim()) {
-      recordPersonName(node.name);
+      recordPersonName(node.name, asAuthor);
     }
     if (!authorBio) {
       const desc =
@@ -1520,11 +1523,11 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
       const authors = Array.isArray(obj.author) ? obj.author : [obj.author];
       for (const a of authors) {
         if (typeof a === "string" && a.trim()) {
-          recordPersonName(a);
+          recordPersonName(a, true);
         } else if (a && typeof a === "object") {
           const authorObj = a as Record<string, unknown>;
           if (!isOrganizationType(authorObj["@type"])) {
-            inspectPerson(authorObj);
+            inspectPerson(authorObj, true);
           }
         }
       }
@@ -1533,7 +1536,7 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
     if (obj.creator && typeof obj.creator === "object") {
       const creatorObj = obj.creator as Record<string, unknown>;
       if (!isOrganizationType(creatorObj["@type"])) {
-        inspectPerson(creatorObj);
+        inspectPerson(creatorObj, true);
       }
     }
 
@@ -1562,6 +1565,7 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
     authorUrl,
     sameAs: Array.from(sameAsSet),
     personNames: Array.from(personNameSet),
+    authorNames: Array.from(authorNameSet),
     publisherLogoUrl,
     publisherName,
     hasOrganizationPublisher,
@@ -1848,6 +1852,7 @@ function extractSignalsFromHtml(
     jsonLdAuthorUrl: jsonLd.authorUrl,
     jsonLdSameAs: jsonLd.sameAs,
     jsonLdPersonNames: jsonLd.personNames,
+    jsonLdAuthorNames: jsonLd.authorNames,
     jsonLdPublisherLogo: jsonLd.publisherLogoUrl,
     jsonLdPublisherName: jsonLd.publisherName,
     jsonLdHasOrganizationPublisher: jsonLd.hasOrganizationPublisher,
@@ -1883,6 +1888,7 @@ function emptySignals(): ExtractedPageSignals {
     jsonLdAuthorUrl: null,
     jsonLdSameAs: [],
     jsonLdPersonNames: [],
+    jsonLdAuthorNames: [],
     jsonLdPublisherLogo: null,
     jsonLdPublisherName: null,
     jsonLdHasOrganizationPublisher: false,
@@ -1922,6 +1928,9 @@ function mergeSignals(
     jsonLdSameAs: Array.from(new Set([...primary.jsonLdSameAs, ...secondary.jsonLdSameAs])),
     jsonLdPersonNames: Array.from(
       new Set([...primary.jsonLdPersonNames, ...secondary.jsonLdPersonNames])
+    ),
+    jsonLdAuthorNames: Array.from(
+      new Set([...primary.jsonLdAuthorNames, ...secondary.jsonLdAuthorNames])
     ),
     jsonLdPublisherLogo: primary.jsonLdPublisherLogo ?? secondary.jsonLdPublisherLogo,
     jsonLdPublisherName: primary.jsonLdPublisherName ?? secondary.jsonLdPublisherName,
@@ -2229,6 +2238,47 @@ function normalizedExactPersonName(value: string | null | undefined): string {
 
 function canonicalArticleMatchKey(rawUrl: string): string {
   return (canonicalizeArticleUrlForDedup(rawUrl) || rawUrl).toLowerCase().replace(/\/+$/, "");
+}
+
+function xSourcePostIdFromArticleUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return null;
+    const match = /^\/[^/]+\/(?:status|article)\/(\d{10,25})(?:\/|$)/.exec(parsed.pathname);
+    return match?.[1] || null;
+  } catch {
+    return null;
+  }
+}
+
+function directArticleUrlMatchesPersistedWork(article: ResolvedAuthorArticle, directUrl: string): boolean {
+  const directKey = canonicalArticleMatchKey(directUrl);
+  if (!directKey) return false;
+  const candidateUrls = [article.url, article.evidence_url, article.evidence_source_url]
+    .filter((url): url is string => typeof url === "string" && Boolean(url.trim()));
+  if (candidateUrls.some((url) => canonicalArticleMatchKey(url) === directKey)) return true;
+  const directPostId = xSourcePostIdFromArticleUrl(directUrl);
+  return Boolean(
+    directPostId &&
+      candidateUrls.some((url) => xSourcePostIdFromArticleUrl(url) === directPostId)
+  );
+}
+
+function publicUnresolvedDirectArticleUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    parsed.username = "";
+    parsed.password = "";
+    // Unresolved author state is public. Query strings and fragments may carry private share
+    // tokens, so retain only the public locator needed to explain which input is incomplete.
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 function attachArchiveCardAuthorEvidence(
@@ -2685,10 +2735,7 @@ async function fetchExactStructuredAuthorArticle(
   const normalizedTargetAuthor = normalizedExactPersonName(authorName);
   const signals = extractSignalsFromHtml(page.html, page.finalUrl, authorName);
   const exactStructuredAuthor =
-    signals.jsonLdPersonNames.find((name) => normalizedExactPersonName(name) === normalizedTargetAuthor) ||
-    (signals.jsonLdAuthorName && normalizedExactPersonName(signals.jsonLdAuthorName) === normalizedTargetAuthor
-      ? signals.jsonLdAuthorName
-      : null) ||
+    signals.jsonLdAuthorNames.find((name) => normalizedExactPersonName(name) === normalizedTargetAuthor) ||
     (signals.metaAuthorName && normalizedExactPersonName(signals.metaAuthorName) === normalizedTargetAuthor
       ? signals.metaAuthorName
       : null);
@@ -2709,8 +2756,54 @@ async function fetchExactStructuredAuthorArticle(
   };
 }
 
+async function verifyGoogleNewsRecallCandidates(
+  env: AuthorResolveEnv | undefined,
+  candidates: ResolvedAuthorArticle[],
+  context: {
+    authorName: string;
+    primaryDomain: string;
+    bio?: string | null;
+    knownTitles?: string[];
+  }
+): Promise<{ accepted: ResolvedAuthorArticle[]; incomplete: boolean }> {
+  const verification = await verifyCrossWebCandidatesWithJev(
+    env,
+    candidates.map((candidate) => ({
+      title: candidate.title,
+      url: candidate.url,
+      published_at: candidate.published_at ?? null,
+      summary: candidate.summary ?? null,
+      source_name: candidate.source_name ?? null,
+      source_domain: candidate.source_domain ?? null,
+      cover_image_url: candidate.cover_image_url ?? null,
+      content_kind: candidate.content_kind,
+      audio_url: candidate.audio_url ?? null,
+      author_name: candidate.author_name ?? null,
+    })),
+    context,
+    { unattributedFallback: "reject", fetchPageEvidence: true, firecrawlEvidenceScrapeLimit: 0 }
+  );
+  const candidatesByKey = new Map(
+    candidates.map((candidate) => [canonicalArticleMatchKey(candidate.url), candidate] as const)
+  );
+  return {
+    accepted: verification.accepted.map((accepted) => {
+      const original = candidatesByKey.get(canonicalArticleMatchKey(accepted.url));
+      return {
+        ...accepted,
+        published_at: accepted.published_at || original?.published_at || null,
+        source_name: accepted.source_name || original?.source_name || null,
+        evidence_url: original?.evidence_url || accepted.url,
+        evidence_source_url: original?.evidence_source_url || original?.evidence_url || accepted.url,
+        author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+      };
+    }),
+    incomplete: verification.incomplete,
+  };
+}
+
 function isGoogleNewsRecallEnabled(env?: AuthorResolveEnv | RssHubEnv): boolean {
-  return (env?.GOOGLE_NEWS_RECALL_ENABLED || "").trim().toLowerCase() === "true";
+  return (env?.GOOGLE_NEWS_RECALL_ENABLED || "").trim().toLowerCase() !== "false";
 }
 
 async function fetchGoogleNewsRssArticles(
@@ -5004,9 +5097,8 @@ async function finalizeAndPersistAuthorRecord(
   const unresolvedDirectArticleUrl = (() => {
     const directUrl = (params.directArticleUrl || existingRecord?.unresolved_direct_article_url || "").trim();
     if (!directUrl) return null;
-    const directKey = canonicalArticleMatchKey(directUrl);
-    if (!directKey) return null;
-    return persistedArticles.some((article) => canonicalArticleMatchKey(article.url) === directKey) ? null : directUrl;
+    if (persistedArticles.some((article) => directArticleUrlMatchesPersistedWork(article, directUrl))) return null;
+    return publicUnresolvedDirectArticleUrl(directUrl);
   })();
 
   const mergedLedgers = mergePaginationLedgers({
@@ -5592,10 +5684,17 @@ async function enrichXAuthor(
     }
   }
 
-  // Fallback to Google News RSS only if zero articles found
+  // Google News can supplement recall, but every candidate still needs deterministic/Jev
+  // attribution verification before entering the bibliography.
   if (articles.length === 0 && displayName.split(/\s+/).length >= 2 && isGoogleNewsRecallEnabled(env)) {
     const newsArticles = await fetchGoogleNewsRssArticles(displayName);
-    for (const a of newsArticles) {
+    const verifiedNews = await verifyGoogleNewsRecallCandidates(env, newsArticles.slice(0, 16), {
+      authorName: displayName,
+      primaryDomain: personalDomain || "x.com",
+      bio,
+      knownTitles: articles.slice(0, 5).map((article) => article.title),
+    });
+    for (const a of verifiedNews.accepted) {
       const host = normalizeDomain(null, a.url);
       if (host && isXHost(host)) {
         if (
@@ -5841,6 +5940,13 @@ async function enrichMultiAuthorWriter(
   let publisherAuthorProfileUrl: string | null = null;
   const knownPublisherLogos = new Set<string>();
   const sameAs = new Set<string>();
+  const observedSameAs = new Set<string>();
+  const addSameAsIdentity = (url: string | null | undefined, observed = true) => {
+    const clean = (url || "").trim();
+    if (!clean) return;
+    sameAs.add(clean);
+    if (observed) observedSameAs.add(clean);
+  };
   for (const existingSameAsUrl of params.existingSameAs || []) {
     if (typeof existingSameAsUrl === "string" && existingSameAsUrl.trim()) {
       sameAs.add(existingSameAsUrl.trim());
@@ -5849,7 +5955,7 @@ async function enrichMultiAuthorWriter(
   let wikidataIdentityTrusted = initialWikidataIdentityTrusted;
   const addTrustedWikidataIdentities = () => {
     if (!wikidataIdentity || !wikidataIdentityTrusted) return;
-    for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
+    for (const identityUrl of wikidataIdentity.sameAs) addSameAsIdentity(identityUrl);
   };
   addTrustedWikidataIdentities();
   if (
@@ -5858,7 +5964,7 @@ async function enrichMultiAuthorWriter(
     isAuthorScopedFeedUrl(params.existingProfileUrl, rawAuthor)
   ) {
     publisherAuthorProfileUrl = params.existingProfileUrl;
-    sameAs.add(params.existingProfileUrl);
+    sameAs.add(params.existingProfileUrl); // cached identity seed only; not fresh evidence
   }
   const independentIdentityEvidence = new Set<string>(existingIdentitySameAs);
   if (personalSite) {
@@ -5952,8 +6058,8 @@ async function enrichMultiAuthorWriter(
     ) {
       feedUrl = profSignals.feedUrl;
     }
-    for (const u of profSignals.jsonLdSameAs) sameAs.add(u);
-    for (const u of profSignals.relMeUrls) sameAs.add(u);
+    for (const u of profSignals.jsonLdSameAs) addSameAsIdentity(u);
+    for (const u of profSignals.relMeUrls) addSameAsIdentity(u);
     return profSignals;
   };
 
@@ -5983,10 +6089,7 @@ async function enrichMultiAuthorWriter(
 
     const normalizedTargetAuthor = normalizedExactPersonName(rawAuthor);
     const exactStructuredAuthor =
-      artSignals.jsonLdPersonNames.find((name) => normalizedExactPersonName(name) === normalizedTargetAuthor) ||
-      (artSignals.jsonLdAuthorName && normalizedExactPersonName(artSignals.jsonLdAuthorName) === normalizedTargetAuthor
-        ? artSignals.jsonLdAuthorName
-        : null) ||
+      artSignals.jsonLdAuthorNames.find((name) => normalizedExactPersonName(name) === normalizedTargetAuthor) ||
       (artSignals.metaAuthorName && normalizedExactPersonName(artSignals.metaAuthorName) === normalizedTargetAuthor
         ? artSignals.metaAuthorName
         : null);
@@ -6004,7 +6107,7 @@ async function enrichMultiAuthorWriter(
           content_kind: "article",
           author_name: exactStructuredAuthor,
           evidence_url: articlePage.finalUrl || safeArticleUrl,
-          evidence_source_url: articlePage.finalUrl || safeArticleUrl,
+          evidence_source_url: safeArticleUrl,
           author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
         });
       }
@@ -6016,14 +6119,14 @@ async function enrichMultiAuthorWriter(
       rawAuthor
     );
     if (targetIdentity.authorUrl) {
-      sameAs.add(targetIdentity.authorUrl);
+      addSameAsIdentity(targetIdentity.authorUrl);
       independentIdentityEvidence.add(targetIdentity.authorUrl);
       if (isAuthorScopedFeedUrl(targetIdentity.authorUrl, rawAuthor)) {
         publisherAuthorProfileUrl = targetIdentity.authorUrl;
       }
     }
     for (const u of targetIdentity.sameAs) {
-      sameAs.add(u);
+      addSameAsIdentity(u);
       independentIdentityEvidence.add(u);
     }
   }
@@ -6097,7 +6200,7 @@ async function enrichMultiAuthorWriter(
     if (!publisherAuthorProfileUrl) {
       publisherAuthorProfileUrl = layer1.profileUrl;
     }
-    sameAs.add(layer1.profileUrl);
+    addSameAsIdentity(layer1.profileUrl);
     if (
       !profilePage &&
       normalizeComparableUrl(fetchedProfileUrl) !== normalizeComparableUrl(layer1.profileUrl)
@@ -6155,7 +6258,7 @@ async function enrichMultiAuthorWriter(
       profilePage = probedProfile;
       publisherAuthorProfileUrl = probedProfile.finalUrl;
       fetchedProfileUrl = probedProfile.finalUrl;
-      sameAs.add(probedProfile.finalUrl);
+      addSameAsIdentity(probedProfile.finalUrl);
       fetchedPageUrls.push(probedProfile.finalUrl);
       nextArchiveUrls.push(
         ...extractPaginationLinksFromHtml(probedProfile.html, probedProfile.finalUrl, domain)
@@ -6184,6 +6287,7 @@ async function enrichMultiAuthorWriter(
 
 
   let effectiveLayer1Kind: "rsshub" | "native_rss" | "none" = layer1.layer;
+  let googleNewsAttributionIncomplete = false;
 
   // Google News is a free recall-candidate layer, not an acceptance decision. Exact
   // author-name items can reveal publisher author archives that ordinary CMS probes miss;
@@ -6235,7 +6339,7 @@ async function enrichMultiAuthorWriter(
     for (const candidate of googleNewsCandidates) {
       if (!isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, rawAuthor)) continue;
       if (sameAs.has(candidate.url)) continue;
-      sameAs.add(candidate.url);
+      addSameAsIdentity(candidate.url);
       discoveredArchiveUrls.add(candidate.url);
       if (normalizeRegistryDomain(candidate.url) === domain && !publisherAuthorProfileUrl) {
         publisherAuthorProfileUrl = candidate.url;
@@ -6264,32 +6368,22 @@ async function enrichMultiAuthorWriter(
       }
     }
 
-    // Direct article candidates remain candidates until the publisher page itself carries
-    // exact structured authorship evidence. This keeps reviews/interviews/about-the-author
-    // noise fail-closed while allowing free verification for accessible publisher HTML.
-    const directVerificationCandidates = articlesFacetGoogleCandidates
+    // Direct article candidates remain recall candidates until deterministic evidence or Jev
+    // verifies authorship. Model/API failure is incomplete, never proof of non-authorship.
+    const directVerificationCandidates = googleNewsCandidates
       .filter((candidate) =>
         !isGoogleNewsArticleUrl(candidate.url) &&
         !isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, rawAuthor)
       )
-      .slice(0, 12);
-    await Promise.all(
-      directVerificationCandidates.map(async (candidate) => {
-        const verified = await fetchExactStructuredAuthorArticle(
-          candidate.url,
-          rawAuthor,
-          domain,
-          candidate.evidence_url || candidate.url
-        );
-        if (!verified) return;
-        appendArticle({
-          ...verified,
-          title: verified.title === verified.url ? candidate.title : verified.title,
-          published_at: candidate.published_at,
-          source_name: verified.source_name || candidate.source_name,
-        });
-      })
-    );
+      .slice(0, 16);
+    const googleVerification = await verifyGoogleNewsRecallCandidates(env, directVerificationCandidates, {
+      authorName: rawAuthor,
+      primaryDomain: domain,
+      bio,
+      knownTitles: articles.slice(0, 5).map((article) => article.title),
+    });
+    if (googleVerification.incomplete) googleNewsAttributionIncomplete = true;
+    for (const accepted of googleVerification.accepted) appendArticle(accepted);
   }
 
   // Independently discovered author archives must be harvested even when neither Firecrawl
@@ -6385,7 +6479,7 @@ async function enrichMultiAuthorWriter(
       env
     );
     if (wikidataIdentityTrusted) {
-      for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
+      for (const identityUrl of wikidataIdentity.sameAs) addSameAsIdentity(identityUrl);
       const fromTrustedIdentities = await discoverAuthorViaLayer1(
         {
           domain,
@@ -6516,7 +6610,7 @@ async function enrichMultiAuthorWriter(
     }
     if (!bio && personalSite.bio) bio = personalSite.bio;
     if (!feedUrl && personalSite.feedUrl) feedUrl = personalSite.feedUrl;
-    for (const u of personalSite.sameAs) sameAs.add(u);
+    for (const u of personalSite.sameAs) addSameAsIdentity(u);
     for (const a of personalSite.articles) appendArticle(a);
     fetchedPageUrls.push(...personalSite.fetchedPageUrls);
     nextArchiveUrls.push(...personalSite.nextArchiveUrls);
@@ -6534,7 +6628,7 @@ async function enrichMultiAuthorWriter(
       avatarAttribution = wikiLookup.result.attribution;
     }
     if (!bio && wikiLookup.result.bio) bio = wikiLookup.result.bio;
-    if (wikiLookup.result.pageUrl) sameAs.add(wikiLookup.result.pageUrl);
+    if (wikiLookup.result.pageUrl) addSameAsIdentity(wikiLookup.result.pageUrl);
   }
 
   // 7b. Feed channel description as bio fallback only if profile/personal/Wikipedia had no bio
@@ -6548,6 +6642,10 @@ async function enrichMultiAuthorWriter(
   let deepSearchAttempted = false;
   let deepDiscoveryCompleted = false;
   const layer1ResolvedProfileKeys = new Set<string>();
+  if (layer1.profileUrl && layer1RecoveredWorksForProfile(layer1, [layer1.profileUrl])) {
+    const resolvedProfileKey = canonicalizeArticleUrlForDedup(layer1.profileUrl);
+    if (resolvedProfileKey) layer1ResolvedProfileKeys.add(resolvedProfileKey);
+  }
   if (
     shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: countEditorialBibliographyWorks(articles) }) &&
     isFirecrawlConfigured(env)
@@ -6577,8 +6675,8 @@ async function enrichMultiAuthorWriter(
       if (!publisherAuthorProfileUrl && fc.profileUrl) {
         publisherAuthorProfileUrl = fc.profileUrl;
       }
-      if (fc.profileUrl) sameAs.add(fc.profileUrl);
-      for (const u of fc.sameAs) sameAs.add(u);
+      if (fc.profileUrl) addSameAsIdentity(fc.profileUrl);
+      for (const u of fc.sameAs) addSameAsIdentity(u);
 
       // 8b. Post-Firecrawl Feedback Loop:
       //     When Firecrawl discovers a profileUrl (e.g. non-standard `/contributors/...` or `/staff/...`),
@@ -6765,12 +6863,6 @@ async function enrichMultiAuthorWriter(
     }
   }
 
-  // 9. Last-resort Google News RSS only if zero articles found after Layer 1 + Layer 2
-  if (articles.length === 0 && isGoogleNewsRecallEnabled(env)) {
-    const newsArticles = await fetchGoogleNewsRssArticles(rawAuthor);
-    for (const a of newsArticles.slice(0, 5)) appendArticle(a);
-  }
-
   // 10. Bounded, fail-safe `<head>` `og:image` / `twitter:image` cover thumbnail backfill
   //     for any articles that STILL have `cover_image_url === null`
   const finalArticles = await backfillMissingArticleCovers(articles, {
@@ -6806,16 +6898,17 @@ async function enrichMultiAuthorWriter(
       rsshubRouteSourceUrl,
       sourceFeeds: layer1.sourceFeeds || [],
       bio,
-      sameAs: Array.from(sameAs).slice(0, 20),
+      sameAs: Array.from(observedSameAs).slice(0, 20),
       articles: finalArticles,
       fetchedPageUrls,
       nextArchiveUrls,
       deepDiscoveryCompleted:
         deepDiscoveryCompleted &&
         !nativeProfileAttributionIncomplete &&
+        !googleNewsAttributionIncomplete &&
         Boolean(
           !safeArticleUrl ||
-            articles.some((article) => canonicalArticleMatchKey(article.url) === canonicalArticleMatchKey(safeArticleUrl))
+            articles.some((article) => directArticleUrlMatchesPersistedWork(article, safeArticleUrl))
         ),
       deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
@@ -7153,10 +7246,17 @@ async function enrichPersonalSiteAuthor(
     }
   }
 
-  // Universal Google News RSS fallback ONLY if neither feed nor HTML nor Firecrawl found articles
+  // Universal Google News RSS fallback ONLY if neither feed nor HTML nor Firecrawl found articles;
+  // candidates still require deterministic/Jev attribution verification.
   if (!feedUrl && articles.length === 0 && isGoogleNewsRecallEnabled(env)) {
     const newsArticles = await fetchGoogleNewsRssArticles(displayName);
-    for (const a of newsArticles) appendArticle(a);
+    const verifiedNews = await verifyGoogleNewsRecallCandidates(env, newsArticles.slice(0, 16), {
+      authorName: displayName,
+      primaryDomain: domain,
+      bio,
+      knownTitles: articles.slice(0, 5).map((article) => article.title),
+    });
+    for (const a of verifiedNews.accepted) appendArticle(a);
   }
 
   // Bounded `<head>` `og:image` / `twitter:image` cover thumbnail backfill for text-only feeds
@@ -7785,7 +7885,6 @@ export async function handleAuthorArticlesPage(
     continuationKindAllowed &&
     record.bibliography_exhausted !== true &&
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
-    isFirecrawlConfigured(env) &&
     !continuationCursorExhausted &&
     canRunContinuationDiscovery(existingArticles.length);
 
@@ -7804,7 +7903,6 @@ export async function handleAuthorArticlesPage(
       continuationKindAllowed &&
       record.bibliography_exhausted !== true &&
       existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
-      isFirecrawlConfigured(env) &&
       !continuationCursorExhausted;
     const hasMore = hasMoreInCache || hasUnseenArchives || shouldProbePastExactCacheFrontier;
     const nextCursor = hasMore ? String(offset + slice.length) : null;
@@ -7904,7 +8002,6 @@ export async function handleAuthorArticlesPage(
     continuationKindAllowed &&
     record.bibliography_exhausted !== true &&
     archiveMerge.merged.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
-    isFirecrawlConfigured(env) &&
     !continuationCursorExhausted &&
     canRunContinuationDiscovery(archiveMerge.merged.length)
   ) {
@@ -7941,28 +8038,31 @@ export async function handleAuthorArticlesPage(
       .map((url) => (url ? extractXHandleFromAnyUrl(url) : null))
       .find((handle): handle is string => Boolean(handle)) || null;
     const textualCountBeforeContinuation = countEditorialBibliographyWorks(archiveMerge.merged);
+    const firecrawlContinuationPromise = isFirecrawlConfigured(env)
+      ? enrichAuthorViaFirecrawl(
+          {
+            authorName: record.display_name,
+            domain: record.domain,
+            isPersonalSite: record.is_personal_site,
+            profileUrl: record.profile_url,
+            handle: recordXHandle,
+            bio: record.bio,
+            existingAvatarUrl: record.avatar_source_url,
+            existingArticlesCount: textualCountBeforeContinuation,
+            existingArticleUrls: archiveMerge.merged.map((article) => article.url),
+            fetchedPageUrls: [...initialLedgers.fetchedPageUrls, ...newlyFetchedUrls],
+            forceTrigger: true,
+            forceCrossWebSearch: true,
+            maxArticles: textualCountBeforeContinuation + 12,
+          },
+          env
+        )
+      : Promise.resolve(null);
     const [continuation, xContinuation] = await Promise.all([
-      enrichAuthorViaFirecrawl(
-        {
-          authorName: record.display_name,
-          domain: record.domain,
-          isPersonalSite: record.is_personal_site,
-          profileUrl: record.profile_url,
-          handle: recordXHandle,
-          bio: record.bio,
-          existingAvatarUrl: record.avatar_source_url,
-          existingArticlesCount: textualCountBeforeContinuation,
-          existingArticleUrls: archiveMerge.merged.map((article) => article.url),
-          fetchedPageUrls: [...initialLedgers.fetchedPageUrls, ...newlyFetchedUrls],
-          forceTrigger: true,
-          forceCrossWebSearch: true,
-          maxArticles: textualCountBeforeContinuation + 12,
-        },
-        env
-      ),
+      firecrawlContinuationPromise,
       recordXHandle ? fetchPublicXAuthorArticles(recordXHandle, record.display_name) : Promise.resolve(null),
     ]);
-    continuationDeepSearchSucceeded = didFirecrawlDeepSearchSucceed(continuation);
+    continuationDeepSearchSucceeded = continuation ? didFirecrawlDeepSearchSucceed(continuation) : false;
     if (recordXHandle) {
       continuationXEnumerationComplete =
         xContinuation?.enumerationComplete ?? record.x_articles_enumeration_complete === true;
@@ -7971,9 +8071,9 @@ export async function handleAuthorArticlesPage(
         if (isCleanAuthorWorkItem(article, pageCleanOptions)) continuationIncomingArticles.push(article);
       }
     }
-    newlyFetchedUrls.push(...continuation.fetchedPageUrls);
-    newlyDiscoveredNextUrls.push(...continuation.nextArchiveUrls);
-    const verifiedContinuationArticles = await verifyMixedXWorkItems(continuation.articles, recordXHandle);
+    newlyFetchedUrls.push(...(continuation?.fetchedPageUrls || []));
+    newlyDiscoveredNextUrls.push(...(continuation?.nextArchiveUrls || []));
+    const verifiedContinuationArticles = await verifyMixedXWorkItems(continuation?.articles || [], recordXHandle);
     for (const art of verifiedContinuationArticles) {
       if (!isUnverifiedXWork(art) && isCleanAuthorWorkItem(art, pageCleanOptions)) {
         continuationIncomingArticles.push(art);

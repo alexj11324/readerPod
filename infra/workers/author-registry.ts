@@ -43,6 +43,14 @@ const TRACKING_QUERY_PARAMS = new Set<string>([
   "mc_cid",
   "mc_eid",
   "ref",
+  "ref_src",
+  "ref_url",
+  "sfnsn",
+  "source",
+  "spm",
+  "lang",
+  "locale",
+  "hl",
   "s",
 ]);
 const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([

@@ -3202,6 +3202,101 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     }
   });
 
+  it("continues X articles-only enumeration without requiring paid Firecrawl configuration", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "x.com",
+      authorName: "X Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "x.com",
+        display_name: "X Writer",
+        normalized_name: "x writer",
+        is_personal_site: false,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        feed_url: null,
+        profile_url: "https://x.com/xwriter",
+        bio: null,
+        same_as: ["https://x.com/xwriter"],
+        articles: [
+          {
+            title: "Verified X article",
+            url: "https://x.com/xwriter/article/2128880064855204219",
+            source_domain: "x.com",
+            content_kind: "x_article",
+            x_article_verified: true,
+            x_article_id: "2128880064855204220",
+            x_source_post_id: "2128880064855204219",
+          },
+        ],
+        article_count: 1,
+        source: "fxtwitter",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: [],
+        next_archive_urls: [],
+        bibliography_exhausted: false,
+        x_articles_enumeration_complete: false,
+      }
+    );
+
+    const nextStatus = {
+      type: "status",
+      id: "2128880064855204999",
+      created_at: "Fri Dec 04 15:52:00 +0000 2026",
+      is_note_tweet: false,
+      author: { screen_name: "xwriter", name: "X Writer" },
+      article: {
+        id: "2128880064855204998",
+        title: "Second verified X article",
+        preview_text: "A second long-form article.",
+        content: { blocks: [] },
+      },
+    };
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.fxtwitter.com/2/profile/xwriter/articles") {
+          return Response.json({ code: 200, results: [nextStatus], cursor: { bottom: "" } });
+        }
+        if (url === "https://api.fxtwitter.com/2/status/2128880064855204999") {
+          return Response.json({ code: 200, status: nextStatus });
+        }
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          throw new Error("paid Firecrawl continuation must not run without configuration");
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const resp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=1&limit=1`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp.status, 200);
+      const page = await resp.json();
+      assert.equal(page.articles[0]?.url, "https://x.com/xwriter/article/2128880064855204999");
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persisted.record?.x_articles_enumeration_complete, true);
+      assert.equal(persisted.record?.articles.some((article) => article.url === "https://x.com/xwriter/article/2128880064855204999"), true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("mirrors valid raster portraits to R2 (magic bytes + <=2MB), rejects spoofed/oversized payloads, and serves GET/HEAD /v1/authors/avatar/:key with immutable headers", async () => {
     assert.deepEqual(detectImageMagicBytes(VALID_PNG_BYTES), { ext: "png", contentType: "image/png" });
     assert.deepEqual(detectImageMagicBytes(VALID_JPEG_BYTES), { ext: "jpg", contentType: "image/jpeg" });
