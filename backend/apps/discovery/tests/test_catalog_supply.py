@@ -257,6 +257,7 @@ def test_scott_alexander_migration_sources_share_one_author():
     assert len(authors) == 1
     assert "https://slatestarcodex.com" in authors[0].same_as_urls
     assert "https://astralcodexten.com" in authors[0].same_as_urls
+    assert authors[0].feed_url == "https://www.astralcodexten.com/feed"
 
 
 def test_scott_migration_aliases_attach_to_preexisting_astral_profile_before_slate_seed():

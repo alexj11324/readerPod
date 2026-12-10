@@ -48,6 +48,9 @@ class CuratedSource:
     quality_weight: float = 0.85
     author_name: str = ""
     author_same_as_urls: tuple[str, ...] = ()
+    # Larger values win only inside an explicit trusted migration-alias set; this
+    # never authorizes overwriting an unrelated verified author feed.
+    author_feed_priority: int = 0
 
 
 CURATED_SOURCES: tuple[CuratedSource, ...] = (
@@ -1514,6 +1517,7 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         author_name="Scott Alexander",
         # Official 2021 migration evidence: SSC links forward to Astral Codex Ten.
         author_same_as_urls=("https://slatestarcodex.com/", "https://www.astralcodexten.com/"),
+        author_feed_priority=10,
     ),
     CuratedSource(
         slug="astral-codex-ten",
@@ -1527,6 +1531,7 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         author_name="Scott Alexander",
         # Official 2021 migration evidence: SSC links forward to Astral Codex Ten.
         author_same_as_urls=("https://slatestarcodex.com/", "https://www.astralcodexten.com/"),
+        author_feed_priority=20,
     ),
     CuratedSource(
         slug="wait-but-why",

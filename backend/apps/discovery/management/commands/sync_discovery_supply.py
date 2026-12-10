@@ -254,7 +254,16 @@ def seed_curated_sources(
                 personal_website=f"https://{norm_domain}",
                 same_as_urls=curated.author_same_as_urls,
             )
-            if not author_result.author.feed_url:
+            existing_author_feed = (author_result.author.feed_url or "").strip()
+            migration_hosts = {
+                host for host in (normalize_domain(url) for url in curated.author_same_as_urls) if host
+            }
+            existing_feed_is_migration_alias = normalize_domain(existing_author_feed) in migration_hosts
+            should_replace_migration_feed = (
+                existing_feed_is_migration_alias
+                and curated_author_feed_priority(existing_author_feed) < curated.author_feed_priority
+            )
+            if not existing_author_feed or should_replace_migration_feed:
                 author_result.author.feed_url = curated.feed_url
                 author_result.author.save(update_fields=["feed_url", "updated_at"])
             summary.authors_upserted += 1
@@ -264,6 +273,18 @@ def seed_curated_sources(
         seeded_pairs.append((curated, discovery_source))
 
     return seeded_pairs, summary
+
+
+def curated_feed_url_key(feed_url: str) -> str:
+    return (feed_url or "").strip().rstrip("/").lower()
+
+
+def curated_author_feed_priority(feed_url: str) -> int:
+    target = curated_feed_url_key(feed_url)
+    for source in CURATED_SOURCES:
+        if curated_feed_url_key(source.feed_url) == target:
+            return source.author_feed_priority
+    return 0
 
 
 def find_trusted_curated_migration_author(
