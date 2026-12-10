@@ -951,7 +951,16 @@ function cleanFallbackTitle(urlStr: string): string {
     if (!last || lower === "index" || lower === "default" || lower === "home") {
       return host || "Article";
     }
-    const spaced = last.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+    const tokens = last.split(/[-_]+/).filter(Boolean);
+    if (tokens.length >= 3) {
+      const tail = tokens[tokens.length - 1];
+      const isOpaqueHexId = /^[0-9a-f]{6,16}$/i.test(tail) && /\d/.test(tail);
+      const isLongNumericId = /^\d{6,}$/.test(tail);
+      if (isOpaqueHexId || isLongNumericId) {
+        tokens.pop();
+      }
+    }
+    const spaced = tokens.join(" ").replace(/\s+/g, " ").trim();
     if (!spaced) return host || "Article";
     return spaced.charAt(0).toUpperCase() + spaced.slice(1);
   } catch {
@@ -4091,9 +4100,7 @@ async function buildPaywallHandoffResponse(
     : meta.accessState;
 
   const authors = meta.author ? [meta.author] : [meta.siteName];
-  const summary =
-    finalLeadExcerpt ||
-    `${meta.siteName} requires a publisher subscription. Open in Safari to read the full article.`;
+  const summary = finalLeadExcerpt || "";
 
   capturePostHogEvent(
     env,

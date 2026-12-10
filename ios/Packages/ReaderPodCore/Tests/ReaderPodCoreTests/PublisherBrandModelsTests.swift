@@ -332,6 +332,8 @@ struct PublisherBrandModelsTests {
 
         #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "mp.weixin.qq.com", sourceType: .wechat) == false)
         #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "podcasts.apple.com", sourceType: .podcast) == true)
+        #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "apple.news", sourceType: .web) == true)
+        #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "c.apple.news", sourceType: .web) == true)
         #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "karpathy.github.io", sourceType: .web) == true)
         #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "astralcodexten.substack.com", sourceType: .web) == true)
         #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "aeon.co", sourceType: .web) == false)
