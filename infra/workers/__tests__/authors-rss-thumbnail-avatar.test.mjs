@@ -718,6 +718,44 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     }
   });
 
+  it("preserves accent-distinct names while matching exact coauthors in combined bylines", () => {
+    const accentedRss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Mixed Essays</title>
+      <item>
+        <title>Wrong Accent Essay</title>
+        <link>https://mixed.example/essays/wrong-accent</link>
+        <dc:creator>Lê Ân</dc:creator>
+      </item>
+    </channel></rss>`;
+    const accentedParsed = parseFeedDocument(
+      accentedRss,
+      "https://mixed.example/authors/le-an/rss",
+      "application/rss+xml",
+      30,
+      { authorName: "Lê An", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(accentedParsed, "Lê An"), false);
+
+    const combinedRss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Mixed Essays</title>
+      <item>
+        <title>Coauthored Essay</title>
+        <link>https://mixed.example/essays/coauthored</link>
+        <dc:creator>Alice Chen and Bob Smith</dc:creator>
+      </item>
+    </channel></rss>`;
+    const combinedParsed = parseFeedDocument(
+      combinedRss,
+      "https://mixed.example/authors/alice-chen/rss",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(combinedParsed, "Alice Chen"), true);
+    assert.equal(isFeedAuthoredByTarget(combinedParsed, "Bob Smith"), true);
+    assert.equal(isFeedAuthoredByTarget(combinedParsed, "Alicia Chen"), false);
+  });
+
   it("uses inherited Atom and JSON Feed default authors as ownership evidence", () => {
     const atom = `<?xml version="1.0" encoding="utf-8"?>
       <feed xmlns="http://www.w3.org/2005/Atom">
