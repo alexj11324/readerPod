@@ -12,6 +12,7 @@ import {
   layer1DiscoveryRecoveredWorks,
   layer1RecoveredWorksForProfile,
   mergeAuthorSourceFeedReferences,
+  mergeSameAsWithIdentityRevalidation,
   resolvePersistedAuthorSubscriptionReferences,
   resolveXBioWebsiteIdentity,
 } from "../authors.ts";
@@ -33,6 +34,33 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     assert.equal(homepage.websiteUrl, "https://writer.example");
     assert.equal(homepage.domain, "writer.example");
     assert.equal(homepage.isPersonalHomepage, true);
+  });
+
+  it("supersedes stale weak identity links while preserving strong identity memory", () => {
+    const merged = mergeSameAsWithIdentityRevalidation(
+      [
+        "https://www.wikidata.org/wiki/Q7651945",
+        "https://x.com/Sven_Beckert",
+        "https://svenbeckert.com/",
+      ],
+      [
+        "https://wrong-author.substack.com/",
+        "https://www.theatlantic.com/author/wrong-sven/",
+        "https://en.wikipedia.org/wiki/Sven_Beckert",
+      ]
+    );
+    assert.equal(merged.includes("https://wrong-author.substack.com/"), false);
+    assert.equal(merged.includes("https://www.theatlantic.com/author/wrong-sven/"), false);
+    assert.ok(merged.includes("https://en.wikipedia.org/wiki/Sven_Beckert"));
+    assert.ok(merged.includes("https://www.wikidata.org/wiki/Q7651945"));
+  });
+
+  it("drops a conflicting legacy Wikidata identity when the snapshot trusts another QID", () => {
+    const merged = mergeSameAsWithIdentityRevalidation(
+      ["https://www.wikidata.org/wiki/Q7651945"],
+      ["https://www.wikidata.org/wiki/Q999999"]
+    );
+    assert.equal(merged.includes("https://www.wikidata.org/wiki/Q999999"), false);
   });
 
   it("replaces a retired feed for the same source while preserving multiple active feeds", () => {

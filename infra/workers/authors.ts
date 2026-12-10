@@ -4502,6 +4502,84 @@ export function resolvePersistedAuthorSubscriptionReferences(
   };
 }
 
+function canonicalIdentityComparisonKey(rawUrl: string | null | undefined): string {
+  const canonical = canonicalizeIdentityUrl((rawUrl || "").trim());
+  return (canonical || (rawUrl || "").trim()).toLowerCase().replace(/\/+$/, "");
+}
+
+function wikidataQidFromIdentityUrl(rawUrl: string): string | null {
+  const match = /\/wiki\/(Q\d+)(?:[/?#]|$)/i.exec(rawUrl);
+  return match ? match[1].toUpperCase() : null;
+}
+
+function isHostedMultiAuthorPlatformIdentity(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, "");
+    return host === "substack.com" || host.endsWith(".substack.com") || host === "medium.com" || host.endsWith(".medium.com");
+  } catch {
+    return false;
+  }
+}
+
+function isWeakRevalidatableIdentityUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "wikidata.org" || host.endsWith(".wikipedia.org") || host === "x.com" || host === "twitter.com") {
+      return false;
+    }
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (isHostedMultiAuthorPlatformIdentity(rawUrl)) return true;
+    return segments.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Merge newly observed identity links without immortalizing legacy weak identities.
+ * Strong identifiers remain cumulative because they are stable identity memory; weak
+ * publisher/platform profile links must be re-observed in the latest full graph snapshot.
+ */
+export function mergeSameAsWithIdentityRevalidation(
+  incomingSameAs: ReadonlyArray<string>,
+  existingSameAs: ReadonlyArray<string> = [],
+  maxCount = 25
+): string[] {
+  const incoming = Array.from(
+    new Map(
+      incomingSameAs
+        .map((url) => (url || "").trim())
+        .filter(Boolean)
+        .map((url) => [canonicalIdentityComparisonKey(url), url] as const)
+    ).values()
+  );
+  if (!incoming.length) {
+    return Array.from(new Set(existingSameAs.map((url) => (url || "").trim()).filter(Boolean))).slice(0, maxCount);
+  }
+
+  const incomingKeys = new Set(incoming.map((url) => canonicalIdentityComparisonKey(url)));
+  const incomingWikidataQids = new Set(
+    incoming.map(wikidataQidFromIdentityUrl).filter((qid): qid is string => Boolean(qid))
+  );
+  const merged = [...incoming];
+  const mergedKeys = new Set(incomingKeys);
+
+  for (const rawUrl of existingSameAs) {
+    const url = (rawUrl || "").trim();
+    if (!url) continue;
+    const key = canonicalIdentityComparisonKey(url);
+    if (!key || mergedKeys.has(key)) continue;
+    const existingQid = wikidataQidFromIdentityUrl(url);
+    if (existingQid && incomingWikidataQids.size > 0 && !incomingWikidataQids.has(existingQid)) continue;
+    if (isWeakRevalidatableIdentityUrl(url)) continue;
+    merged.push(url);
+    mergedKeys.add(key);
+    if (merged.length >= maxCount) break;
+  }
+  return merged.slice(0, maxCount);
+}
+
 export function mergeAuthorSourceFeedReferences(
   currentFeeds: ReadonlyArray<AuthorSourceFeedReference> = [],
   existingFeeds: ReadonlyArray<AuthorSourceFeedReference> = [],
@@ -4746,9 +4824,11 @@ async function finalizeAndPersistAuthorRecord(
     incomingNext: params.nextArchiveUrls,
   });
 
-  const mergedSameAs = Array.from(
-    new Set([...(existingRecord?.same_as || []), ...params.sameAs].map((u) => u.trim()).filter(Boolean))
-  ).slice(0, 25);
+  const mergedSameAs = mergeSameAsWithIdentityRevalidation(
+    params.sameAs,
+    existingRecord?.same_as || [],
+    25
+  );
   const existingAvatarSource = (existingRecord?.avatar_source || existingRecord?.source || "")
     .trim()
     .toLowerCase();
@@ -4773,10 +4853,10 @@ async function finalizeAndPersistAuthorRecord(
   const resolvedFeedUrl = subscriptionRefs.feedUrl;
   const resolvedProfileUrl = params.profileUrl ?? existingRecord?.profile_url ?? null;
   const resolvedRsshubRoute = subscriptionRefs.rsshubRoute;
-  const mergedSourceFeeds = mergeAuthorSourceFeedReferences(
-    params.sourceFeeds || [],
-    existingRecord?.source_feeds || []
-  );
+  const mergedSourceFeeds =
+    (params.sourceFeeds || []).length > 0
+      ? mergeAuthorSourceFeedReferences(params.sourceFeeds || [], [])
+      : mergeAuthorSourceFeedReferences(params.sourceFeeds || [], existingRecord?.source_feeds || []);
   const resolvedBio = params.bio ?? existingRecord?.bio ?? null;
 
   // Mirror portrait to R2 (`authors/avatars/<sha256>.<ext>`) with magic-byte, Content-Type & <=2MB validation

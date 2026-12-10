@@ -396,6 +396,29 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     )
     author = resolution.author
 
+    authoritative_same_as: list[str] = []
+    seen_same_as: set[str] = set()
+    for identity_url in payload.same_as:
+        clean_identity_url = (identity_url or "").strip()
+        if clean_identity_url and clean_identity_url not in seen_same_as:
+            seen_same_as.add(clean_identity_url)
+            authoritative_same_as.append(clean_identity_url)
+
+    snapshot_update_fields: list[str] = []
+    if (author.same_as_urls or []) != authoritative_same_as:
+        author.same_as_urls = authoritative_same_as
+        snapshot_update_fields.append("same_as_urls")
+    if (author.feed_url or "") != clean_feed_url:
+        author.feed_url = clean_feed_url
+        snapshot_update_fields.append("feed_url")
+    if (author.personal_website or "") != clean_personal_website:
+        author.personal_website = clean_personal_website
+        snapshot_update_fields.append("personal_website")
+    if snapshot_update_fields:
+        author.save(update_fields=[*snapshot_update_fields, "updated_at"])
+
+    authoritative_identity_ids: set[UUID] = set()
+
     def record_identity_conflict() -> None:
         if not author.identity_conflict:
             author.identity_conflict = True
@@ -405,7 +428,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
         clean_profile_url or clean_profile_slug or clean_rsshub_route or clean_feed_url
     ):
         try:
-            upsert_author_identity(
+            identity_row, _ = upsert_author_identity(
                 author=author,
                 domain=norm_domain,
                 profile_url=clean_profile_url,
@@ -415,6 +438,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 feed_url=clean_feed_url,
                 verified_at=payload.verified_at,
             )
+            authoritative_identity_ids.add(identity_row.id)
         except ValueError:
             record_identity_conflict()
 
@@ -424,7 +448,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
             continue
         identity_platform, identity_slug = _identity_platform_and_slug(clean_identity_url)
         try:
-            upsert_author_identity(
+            identity_row, _ = upsert_author_identity(
                 author=author,
                 domain=clean_identity_url,
                 profile_url=clean_identity_url,
@@ -432,6 +456,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 platform=identity_platform,
                 verified_at=payload.verified_at,
             )
+            authoritative_identity_ids.add(identity_row.id)
         except ValueError:
             record_identity_conflict()
 
@@ -441,7 +466,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
             continue
         source_platform, source_slug = _identity_platform_and_slug(clean_source_url)
         try:
-            upsert_author_identity(
+            identity_row, _ = upsert_author_identity(
                 author=author,
                 domain=clean_source_url,
                 profile_url=clean_source_url,
@@ -451,14 +476,20 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 feed_url=(source_feed.feed_url or "").strip(),
                 verified_at=payload.verified_at,
             )
+            authoritative_identity_ids.add(identity_row.id)
         except ValueError:
             record_identity_conflict()
+
+    # Worker upsert payloads are authoritative full registry snapshots. Identity rows and
+    # bibliography rows absent from the snapshot are stale healed state, not additive hints.
+    author.identities.exclude(id__in=authoritative_identity_ids).delete()
 
     if payload.articles:
         upsert_author_articles(
             author,
             [a.model_dump() for a in payload.articles],
             acquisition_layer=payload.enrichment_layer.strip() or "edge_sync",
+            reconcile_snapshot=True,
         )
 
     response_payload = get_author_registry_payload(author, domain=norm_domain)

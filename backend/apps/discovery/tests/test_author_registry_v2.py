@@ -1486,6 +1486,85 @@ def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client)
     assert author_api_client.get("/authors/resolve?author_id=not-a-uuid").status_code == 400
 
 
+def test_authors_api_worker_snapshot_reconciles_stale_articles_and_identities(author_api_client):
+    author_id = uuid.uuid4()
+    base_payload = {
+        "author_id": str(author_id),
+        "display_name": "Sven Beckert",
+        "domain": "theatlantic.com",
+        "is_personal_site": False,
+        "is_multi_author": True,
+        "profile_url": "https://www.theatlantic.com/author/sven-beckert/",
+        "profile_slug": "sven-beckert",
+        "feed_url": "https://rsshub.test/twitter/user/Sven_Beckert",
+        "same_as": [
+            "https://www.wikidata.org/wiki/Q7651945",
+            "https://x.com/Sven_Beckert",
+            "https://substack.com/@wrong-author",
+        ],
+        "enrichment_layer": "edge_sync",
+        "enrichment_status": "ready",
+        "articles": [
+            {
+                "title": "Wrong Author Noise",
+                "url": "https://reason.example/wrong-author",
+                "acquisition_layer": "edge_sync",
+            },
+            {
+                "title": "Empire of Cotton",
+                "url": "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+                "acquisition_layer": "edge_sync",
+            },
+        ],
+    }
+    dirty = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=base_payload,
+    )
+    assert dirty.status_code == 200
+    assert dirty.json()["article_count"] == 2
+    assert AuthorArticle.objects.filter(author_id=author_id, title="Wrong Author Noise").exists()
+    assert AuthorIdentity.objects.filter(author_id=author_id, profile_url="https://substack.com/@wrong-author").exists()
+    assert AuthorProfile.objects.get(id=author_id).feed_url == "https://rsshub.test/twitter/user/Sven_Beckert"
+
+    cleaned_payload = dict(base_payload)
+    cleaned_payload.update(
+        {
+            "feed_url": "https://www.theatlantic.com/author/sven-beckert/rss.xml",
+            "same_as": [
+                "https://www.wikidata.org/wiki/Q7651945",
+                "https://x.com/Sven_Beckert",
+            ],
+            "articles": [
+                {
+                    "title": "Empire of Cotton",
+                    "url": "https://www.theatlantic.com/business/archive/2014/12/empire-of-cotton/383660/",
+                    "acquisition_layer": "edge_sync",
+                }
+            ],
+        }
+    )
+    cleaned = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=cleaned_payload,
+    )
+    assert cleaned.status_code == 200
+    data = cleaned.json()
+    assert data["article_count"] == 1
+    assert [article["title"] for article in data["articles"]] == ["Empire of Cotton"]
+    assert not AuthorArticle.objects.filter(author_id=author_id, title="Wrong Author Noise").exists()
+    assert not AuthorIdentity.objects.filter(author_id=author_id, profile_url="https://substack.com/@wrong-author").exists()
+
+    author = AuthorProfile.objects.get(id=author_id)
+    assert author.feed_url == "https://www.theatlantic.com/author/sven-beckert/rss.xml"
+    assert author.same_as_urls == [
+        "https://www.wikidata.org/wiki/Q7651945",
+        "https://x.com/Sven_Beckert",
+    ]
+
+
 def test_author_identity_conflict_does_not_block_bibliography_sync(author_api_client):
     owner_id = uuid.uuid4()
     owner = AuthorProfile.objects.create(

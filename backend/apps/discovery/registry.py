@@ -1041,6 +1041,7 @@ def upsert_author_articles(
     *,
     acquisition_layer: str = "rsshub",
     max_articles: int = MAX_PERSISTED_AUTHOR_ARTICLES,
+    reconcile_snapshot: bool = False,
 ) -> list[AuthorArticle]:
     """Deduplicate, SSRF-validate, and persist AuthorArticle rows for an author.
 
@@ -1187,6 +1188,12 @@ def upsert_author_articles(
             ).first()
             if existing is not None:
                 persisted.append(existing)
+
+    if reconcile_snapshot:
+        # Edge/backend enrichment sends an authoritative bibliography snapshot, not a
+        # pagination slice. Rows absent from that snapshot are stale healed noise and must not
+        # survive forever in PostgreSQL. Incremental callers leave reconcile_snapshot=False.
+        AuthorArticle.objects.filter(author=author).exclude(url_hash__in=seen_hashes).delete()
 
     total_count = AuthorArticle.objects.filter(author=author).count()
     if author.article_count != total_count:
