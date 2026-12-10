@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, it } from "node:test";
 
-import worker, { setContainerFetchForTests } from "../index.ts";
+import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 import {
   CURATED_DISCOVER_SOURCES,
   DISCOVER_CADENCE_HOURS,
@@ -37,6 +37,7 @@ import {
   resolveFirecrawlLocalScrapeUrl,
 } from "../extract.ts";
 import { callJevSystemOne, readJevBudgetLedger } from "../jev.ts";
+import { handleDiscoverUserSignalQueue } from "../discover-catalog-sync.ts";
 
 function makeMemoryR2Bucket() {
   const store = new Map();
@@ -628,6 +629,104 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.match(replicatedBody.item_url, /evergreen-ai-classic/);
     } finally {
       setContainerFetchForTests(null);
+    }
+  });
+
+  it("authenticated POST /v1/discover/signals durably queues verified user activity for PostgreSQL replication", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queuedMessages = [];
+    const replicationSeen = [];
+    try {
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-test-token" ? { ok: true, sub: "clerk-user-1" } : { ok: false, reason: "invalid" }
+      );
+      setContainerFetchForTests(async (request) => {
+        replicationSeen.push(new URL(request.url).pathname);
+        return Response.json({ accepted: true }, { status: 202 });
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer clerk-test-token",
+          },
+          body: JSON.stringify({
+            user_id: "spoofed-user-id",
+            item_url: "https://example.com/evergreen-ai-classic?utm_source=readerpod",
+            signal: "save",
+            section: "for_you",
+          }),
+        }),
+        {
+          CONTENT_BUCKET: bucket,
+          DJANGO_BACKEND: {},
+          IMPORT_QUEUE: {
+            async send(message) {
+              queuedMessages.push(message);
+            },
+          },
+        },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 202);
+      assert.equal(queuedMessages.length, 1);
+      assert.equal(queuedMessages[0].kind, "discover_user_signal");
+      assert.equal(queuedMessages[0].api_user_id, "clerk-user-1");
+      assert.equal(queuedMessages[0].signal, "save");
+      assert.match(queuedMessages[0].item_url, /evergreen-ai-classic/);
+      assert.equal(replicationSeen.length, 0, "durable queueing must not duplicate via immediate forwarding");
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("discover user signal queue posts worker-authenticated canonical activity and retries backend failure", async () => {
+    const requests = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url: String(url), init });
+      return Response.json({ accepted: true }, { status: 202 });
+    };
+    const events = [];
+    const message = {
+      body: {
+        kind: "discover_user_signal",
+        queued_at: new Date().toISOString(),
+        api_user_id: "clerk-user-1",
+        item_url: "https://example.com/evergreen-ai-classic",
+        signal: "open",
+        section: "for_you",
+      },
+      ack() {
+        events.push("ack");
+      },
+      retry() {
+        events.push("retry");
+      },
+    };
+    try {
+      await handleDiscoverUserSignalQueue([message], {
+        BACKEND_ORIGIN: "https://django.internal",
+        WORKER_SHARED_SECRET: "worker-secret",
+      });
+      assert.deepEqual(events, ["ack"]);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].url, "https://django.internal/v1/discover/signals");
+      assert.equal(requests[0].init.headers["X-ReaderPod-Api-User-Id"], "clerk-user-1");
+      assert.equal(requests[0].init.headers["X-Worker-Secret"], "worker-secret");
+      assert.equal(JSON.parse(requests[0].init.body).item_url, "https://example.com/evergreen-ai-classic");
+
+      globalThis.fetch = async () => new Response("backend unavailable", { status: 503 });
+      events.length = 0;
+      await handleDiscoverUserSignalQueue([message], {
+        BACKEND_ORIGIN: "https://django.internal",
+        WORKER_SHARED_SECRET: "worker-secret",
+      });
+      assert.deepEqual(events, ["retry"]);
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 

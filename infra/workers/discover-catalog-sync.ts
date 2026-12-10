@@ -21,6 +21,18 @@ export interface DiscoverCatalogPgSyncQueueMessage {
   canonical_urls?: string[];
 }
 
+
+export interface DiscoverUserSignalQueueMessage {
+  kind: "discover_user_signal";
+  queued_at: string;
+  api_user_id: string;
+  item_url: string;
+  signal: "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss";
+  section?: string;
+  topics?: string[];
+  source_domain?: string;
+}
+
 function backendConfigured(env: DiscoverCatalogPgSyncEnv): boolean {
   return Boolean(env.DJANGO_BACKEND || (env.BACKEND_ORIGIN || "").trim());
 }
@@ -36,6 +48,24 @@ export async function enqueueDiscoverCatalogPgSync(
       queued_at: new Date().toISOString(),
       ...message,
     } satisfies DiscoverCatalogPgSyncQueueMessage);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+
+export async function enqueueDiscoverUserSignal(
+  env: DiscoverCatalogPgSyncEnv,
+  message: Omit<DiscoverUserSignalQueueMessage, "kind" | "queued_at">
+): Promise<boolean> {
+  if (!env.IMPORT_QUEUE || !backendConfigured(env)) return false;
+  try {
+    await env.IMPORT_QUEUE.send({
+      kind: "discover_user_signal",
+      queued_at: new Date().toISOString(),
+      ...message,
+    } satisfies DiscoverUserSignalQueueMessage);
     return true;
   } catch {
     return false;
@@ -158,6 +188,84 @@ async function syncCatalogItemsToPostgres(
     synced += chunk.length;
   }
   return synced;
+}
+
+async function postUserSignalToDjango(
+  env: DiscoverCatalogPgSyncEnv,
+  message: DiscoverUserSignalQueueMessage
+): Promise<void> {
+  const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (!workerSecret) throw new Error("missing_worker_secret");
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "X-Worker-Secret": workerSecret,
+    "X-ReaderPod-Api-User-Id": message.api_user_id,
+  };
+  const payload = {
+    item_url: message.item_url,
+    signal: message.signal,
+    section: message.section,
+    topics: message.topics,
+    source_domain: message.source_domain,
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DJANGO_SYNC_TIMEOUT_MS);
+  try {
+    let resp: Response;
+    const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
+    if (backendOrigin) {
+      resp = await fetch(`${backendOrigin}/v1/discover/signals`, {
+        method: "POST",
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify(payload),
+      });
+    } else if (env.DJANGO_BACKEND) {
+      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+      resp = await container.fetch(
+        new Request("https://django.readerpod.internal/v1/discover/signals", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+        })
+      );
+    } else {
+      throw new Error("missing_django_backend");
+    }
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      throw new Error(`django_user_signal_http_${resp.status}:${body.slice(0, 160)}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function handleDiscoverUserSignalQueue(
+  messages: Message<DiscoverUserSignalQueueMessage>[],
+  env: DiscoverCatalogPgSyncEnv
+): Promise<void> {
+  for (const message of messages) {
+    const body = message.body;
+    if (
+      !body ||
+      body.kind !== "discover_user_signal" ||
+      !body.api_user_id ||
+      !body.item_url ||
+      !body.signal
+    ) {
+      message.ack();
+      continue;
+    }
+    try {
+      await postUserSignalToDjango(env, body);
+      message.ack();
+    } catch {
+      message.retry({ delaySeconds: 60 });
+    }
+  }
 }
 
 export async function handleDiscoverCatalogPgSyncQueue(
