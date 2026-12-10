@@ -10,7 +10,7 @@ from ninja.testing import TestClient
 
 from apps.accounts.auth import ClerkBearerAuth
 from apps.discovery.catalog_sync_api import router as catalog_sync_router
-from apps.discovery.models import CatalogItem, DiscoverySource
+from apps.discovery.models import CatalogItem, DiscoverDailyRunLedger, DiscoverySource
 from apps.discovery.service import _active_discover_base_qs
 from apps.library.api import ArticleSummarySchema
 
@@ -74,6 +74,94 @@ def _payload(canonical_url: str, *, cover: str | None = "https://images.example.
             }
         ],
     }
+
+
+def _edge_run_payload(generated_at: str, *, item_count: int = 1, jev_input_tokens: int = 1200) -> dict:
+    return {
+        "generated_at": generated_at,
+        "source_count": 7,
+        "synced_sources": 6,
+        "skipped_inactive_sources": 1,
+        "skipped_inactive_source_slugs": ["inactive-source"],
+        "failed_sources": 1,
+        "failed_source_slugs": ["failed-source"],
+        "item_count": item_count,
+        "daily_candidate_count": 42,
+        "xworkmind_item_count": 2,
+        "podcast_item_count": 3,
+        "jev_route_mode": "cloudflare_ai_binding",
+        "jev_enriched_count": 5,
+        "jev_total_assessed_count": 6,
+        "jev_batch_request_count": 2,
+        "jev_input_tokens": jev_input_tokens,
+        "jev_output_tokens": 180,
+        "jev_estimated_cost_usd": 0.000012,
+        "jev_last_error": None,
+        "zero_background_ai": {
+            "translation_calls": 0,
+            "summary_calls": 0,
+            "tts_calls": 0,
+            "stt_calls": 0,
+            "embedding_calls": 0,
+            "google_ranking_calls": 0,
+            "paid_search_calls": 0,
+            "paid_x_api_calls": 0,
+        },
+    }
+
+
+def test_catalog_sync_replicates_edge_daily_run_ledger_with_stale_replay_protection(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/run-ledger-sync"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    payload["run"] = _edge_run_payload("2026-12-10T05:00:00Z", item_count=11, jev_input_tokens=1200)
+
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert first.status_code == 200, first.content
+
+    ledger = DiscoverDailyRunLedger.objects.get(run_date="2026-12-10")
+    assert ledger.status == "completed"
+    assert ledger.sources_eligible == 7
+    assert ledger.sources_synced == 6
+    assert ledger.sources_skipped_inactive == 1
+    assert ledger.sources_failed == 1
+    assert ledger.raw_candidates == 42
+    assert ledger.items_created == 11
+    assert ledger.jev_calls == 2
+    assert ledger.jev_input_tokens == 1200
+    assert ledger.jev_estimated_cost_usd == pytest.approx(0.000012)
+    assert ledger.translation_calls == 0
+    assert ledger.summary_calls == 0
+    assert ledger.tts_calls == 0
+    assert ledger.stt_calls == 0
+    assert ledger.embedding_calls == 0
+    assert ledger.google_ranking_calls == 0
+    assert ledger.paid_search_calls == 0
+    assert ledger.paid_x_api_calls == 0
+    assert ledger.completed_at == datetime(2026, 12, 10, 5, 0, tzinfo=UTC)
+    assert ledger.per_source_metrics["edge_snapshot"]["failed_source_slugs"] == ["failed-source"]
+    assert ledger.per_source_metrics["edge_snapshot"]["jev_output_tokens"] == 180
+    assert ledger.per_source_metrics["metric_semantics"]["items_created"] == (
+        "edge_snapshot_items_materialized_not_net_new"
+    )
+
+    newer = _payload(url)
+    newer["run"] = _edge_run_payload("2026-12-10T06:00:00Z", item_count=13, jev_input_tokens=1600)
+    newer_response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=newer)
+    assert newer_response.status_code == 200
+    ledger.refresh_from_db()
+    assert ledger.items_created == 13
+    assert ledger.jev_input_tokens == 1600
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 0, tzinfo=UTC)
+
+    stale = _payload(url)
+    stale["run"] = _edge_run_payload("2026-12-10T05:00:00Z", item_count=11, jev_input_tokens=1200)
+    stale_response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=stale)
+    assert stale_response.status_code == 200
+    ledger.refresh_from_db()
+    assert ledger.items_created == 13
+    assert ledger.jev_input_tokens == 1600
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 0, tzinfo=UTC)
 
 
 def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sync_client, monkeypatch):

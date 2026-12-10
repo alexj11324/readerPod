@@ -13,7 +13,7 @@ from pydantic import Field
 
 from apps.discovery.author_api import worker_secret_auth
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
-from apps.discovery.models import CatalogItem, DiscoverySource
+from apps.discovery.models import CatalogItem, DiscoverDailyRunLedger, DiscoverySource
 from apps.discovery.service import _upsert_public_catalog_item
 from apps.discovery.slugs import author_slug
 from apps.library.api import ErrorResponseSchema
@@ -70,11 +70,35 @@ class DiscoverCatalogSyncItemSchema(Schema):
     jev_triage_action: str | None = None
 
 
+class DiscoverCatalogSyncRunSchema(Schema):
+    generated_at: datetime
+    source_count: int = 0
+    synced_sources: int = 0
+    skipped_inactive_sources: int = 0
+    skipped_inactive_source_slugs: list[str] = Field(default_factory=list)
+    failed_sources: int = 0
+    failed_source_slugs: list[str] = Field(default_factory=list)
+    item_count: int = 0
+    daily_candidate_count: int = 0
+    xworkmind_item_count: int = 0
+    podcast_item_count: int = 0
+    jev_route_mode: str | None = None
+    jev_enriched_count: int = 0
+    jev_total_assessed_count: int = 0
+    jev_batch_request_count: int = 0
+    jev_input_tokens: int = 0
+    jev_output_tokens: int = 0
+    jev_estimated_cost_usd: float = 0.0
+    jev_last_error: str | None = None
+    zero_background_ai: dict[str, int] = Field(default_factory=dict)
+
+
 class DiscoverCatalogSyncBatchSchema(Schema):
     run_date: str
     sync_key: str
     sources: list[DiscoverCatalogSyncSourceSchema] = Field(default_factory=list)
     items: list[DiscoverCatalogSyncItemSchema] = Field(default_factory=list)
+    run: DiscoverCatalogSyncRunSchema | None = None
 
 
 class DiscoverCatalogSyncResponseSchema(Schema):
@@ -88,6 +112,96 @@ class DiscoverCatalogSyncResponseSchema(Schema):
 
 def _aware_datetime(value: datetime) -> datetime:
     return timezone.make_aware(value, UTC) if timezone.is_naive(value) else value
+
+
+def _parse_edge_generated_at(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return _aware_datetime(parsed)
+
+
+def _pydantic_json_dict(value: Any) -> dict[str, Any]:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    return value.dict()
+
+
+def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSchema) -> None:
+    """Replicate the Edge-owned daily collection run into the durable PostgreSQL audit ledger.
+
+    Queue delivery is at-least-once and same-day force refreshes are legal, so the newest
+    `generated_at` wins while equal/older replay remains idempotent. Exact Edge-native metrics are
+    preserved in JSON because several legacy numeric columns predate the Edge-owned pipeline.
+    """
+    incoming_generated_at = _aware_datetime(run.generated_at)
+    exact_metrics = _pydantic_json_dict(run)
+    zero_ai = run.zero_background_ai or {}
+    values = {
+        "status": "completed",
+        "sources_eligible": max(0, run.source_count),
+        "sources_synced": max(0, run.synced_sources),
+        "sources_skipped_inactive": max(0, run.skipped_inactive_sources),
+        "sources_not_modified": 0,
+        "sources_failed": max(0, run.failed_sources),
+        "raw_candidates": max(0, run.daily_candidate_count),
+        # For Edge-replicated rows this is the number of catalog entries materialized in that run's
+        # serving snapshot, not necessarily net-new PostgreSQL rows. The exact semantics are recorded
+        # in per_source_metrics rather than silently treating the Edge snapshot as the legacy Django pipeline.
+        "items_created": max(0, run.item_count),
+        "items_deduplicated_exact": 0,
+        "items_deduplicated_semantic": 0,
+        "jev_calls": max(0, run.jev_batch_request_count),
+        "jev_skipped_duplicate": 0,
+        "jev_input_tokens": max(0, run.jev_input_tokens),
+        "jev_estimated_cost_usd": max(0.0, run.jev_estimated_cost_usd),
+        "translation_calls": max(0, int(zero_ai.get("translation_calls", 0))),
+        "summary_calls": max(0, int(zero_ai.get("summary_calls", 0))),
+        "tts_calls": max(0, int(zero_ai.get("tts_calls", 0))),
+        "stt_calls": max(0, int(zero_ai.get("stt_calls", 0))),
+        "embedding_calls": max(0, int(zero_ai.get("embedding_calls", 0))),
+        "google_ranking_calls": max(0, int(zero_ai.get("google_ranking_calls", 0))),
+        "paid_search_calls": max(0, int(zero_ai.get("paid_search_calls", 0))),
+        "paid_x_api_calls": max(0, int(zero_ai.get("paid_x_api_calls", 0))),
+        "per_source_metrics": {
+            "edge_snapshot": exact_metrics,
+            "metric_semantics": {
+                "items_created": "edge_snapshot_items_materialized_not_net_new",
+                "sources_not_modified": "not_reported_by_edge_pipeline",
+                "dedupe_counters": "not_reported_by_edge_pipeline",
+            },
+        },
+        "completed_at": incoming_generated_at,
+    }
+
+    with transaction.atomic():
+        ledger = (
+            DiscoverDailyRunLedger.objects.select_for_update()
+            .filter(run_date=run_date)
+            .first()
+        )
+        if ledger is None:
+            DiscoverDailyRunLedger.objects.create(
+                run_date=run_date,
+                started_at=incoming_generated_at,
+                **values,
+            )
+            return
+
+        metrics = ledger.per_source_metrics or {}
+        stored_generated_at = _parse_edge_generated_at(
+            (metrics.get("edge_snapshot") or {}).get("generated_at")
+        ) or ledger.completed_at
+        if stored_generated_at is not None and incoming_generated_at < stored_generated_at:
+            return
+        for field, value in values.items():
+            setattr(ledger, field, value)
+        if ledger.started_at is None or incoming_generated_at < ledger.started_at:
+            ledger.started_at = incoming_generated_at
+        ledger.save()
 
 
 def _author_name_key(name: str) -> str:
@@ -417,6 +531,9 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         except Exception:
             logger.exception("discover_catalog_sync_item_failed url=%s", item_payload.canonical_url)
             skipped += 1
+
+    if payload.run is not None:
+        _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
 
     return Status(
         200,

@@ -39,6 +39,7 @@ import {
   type DiscoverMetadataEnrichmentState,
 } from "./discover-metadata";
 import {
+  discoverCatalogRunPayload,
   drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
   isDiscoverCatalogPgSyncConfigured,
@@ -54,6 +55,7 @@ import {
   DEFAULT_JEV_BATCH_CONCURRENCY,
   JEV_ARTICLE_INTEL_VERSION,
   classifyDiscoverArticleBatchWithJev,
+  estimateJevCostUsd,
   isJevConfigured,
   readJevBudgetLedger,
   recordJevUsageBatch,
@@ -215,6 +217,9 @@ export interface DiscoverCatalogSnapshot {
   jev_enriched_count?: number;
   jev_total_assessed_count?: number;
   jev_batch_request_count?: number;
+  jev_input_tokens?: number;
+  jev_output_tokens?: number;
+  jev_estimated_cost_usd?: number;
   jev_last_error?: string | null;
   items: DiscoverCatalogArticle[];
 }
@@ -4015,6 +4020,9 @@ export async function refreshDiscoverCatalog(
     const jevRouteMode = resolveJevTransport(env).mode;
     let jevEnrichedCount = 0;
     let jevBatchRequestCount = 0;
+    let jevInputTokens = 0;
+    let jevOutputTokens = 0;
+    let jevEstimatedCostUsd = 0;
     let jevLastError: string | null = null;
     if (isJevConfigured(env) && items.length > 0) {
       const nowMsForPriority = Date.now();
@@ -4066,6 +4074,9 @@ export async function refreshDiscoverCatalog(
 
         jevBatchRequestCount = batchResult.requestCount;
         jevLastError = batchResult.lastError;
+        jevInputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.input_tokens, 0);
+        jevOutputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.output_tokens, 0);
+        jevEstimatedCostUsd = estimateJevCostUsd(jevInputTokens);
         for (let idx = 0; idx < boundedCandidates.length; idx += 1) {
           const item = boundedCandidates[idx];
           const decision = batchResult.decisions[idx];
@@ -4269,6 +4280,9 @@ export async function refreshDiscoverCatalog(
       jev_enriched_count: jevEnrichedCount,
       jev_total_assessed_count: jevTotalAssessedCount,
       jev_batch_request_count: jevBatchRequestCount,
+      jev_input_tokens: jevInputTokens,
+      jev_output_tokens: jevOutputTokens,
+      jev_estimated_cost_usd: jevEstimatedCostUsd,
       jev_last_error: jevLastError,
       items,
     };
@@ -4278,6 +4292,7 @@ export async function refreshDiscoverCatalog(
         const pgSyncMessage = {
           sync_key: `full:${runDateUtc}`,
           run_date: runDateUtc,
+          run: discoverCatalogRunPayload(snapshot),
         };
         // Prepare the durable PostgreSQL outbox before publishing the serving snapshot or daily-run
         // marker. If this write fails, the run must fail visibly instead of silently losing articles
@@ -4311,6 +4326,9 @@ export async function refreshDiscoverCatalog(
               jev_enriched_count: jevEnrichedCount,
               jev_total_assessed_count: jevTotalAssessedCount,
               jev_batch_request_count: jevBatchRequestCount,
+              jev_input_tokens: jevInputTokens,
+              jev_output_tokens: jevOutputTokens,
+              jev_estimated_cost_usd: jevEstimatedCostUsd,
               jev_last_error: jevLastError,
               zero_background_ai: {
                 translation_calls: 0,

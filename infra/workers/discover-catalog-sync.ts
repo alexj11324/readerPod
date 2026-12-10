@@ -22,6 +22,7 @@ export interface DiscoverCatalogPgSyncQueueMessage {
   queued_at: string;
   canonical_urls?: string[];
   items_fingerprint?: string;
+  run?: Record<string, unknown>;
 }
 
 
@@ -336,6 +337,42 @@ function sourcePayload(source: DiscoverSourceDef): Record<string, unknown> {
   };
 }
 
+export function discoverCatalogRunPayload(snapshot: DiscoverCatalogSnapshot): Record<string, unknown> {
+  const failedSources = Array.isArray(snapshot.failed_sources) ? snapshot.failed_sources : [];
+  const skippedInactiveSources = Array.isArray(snapshot.skipped_inactive_sources) ? snapshot.skipped_inactive_sources : [];
+  return {
+    generated_at: snapshot.generated_at,
+    source_count: snapshot.source_count || 0,
+    synced_sources: snapshot.synced_sources || 0,
+    skipped_inactive_sources: skippedInactiveSources.length,
+    skipped_inactive_source_slugs: skippedInactiveSources,
+    failed_sources: failedSources.length,
+    failed_source_slugs: failedSources,
+    item_count: snapshot.item_count || (Array.isArray(snapshot.items) ? snapshot.items.length : 0),
+    daily_candidate_count: snapshot.daily_candidate_count || 0,
+    xworkmind_item_count: snapshot.xworkmind_item_count || 0,
+    podcast_item_count: snapshot.podcast_item_count || 0,
+    jev_route_mode: snapshot.jev_route_mode || null,
+    jev_enriched_count: snapshot.jev_enriched_count || 0,
+    jev_total_assessed_count: snapshot.jev_total_assessed_count || 0,
+    jev_batch_request_count: snapshot.jev_batch_request_count || 0,
+    jev_input_tokens: snapshot.jev_input_tokens || 0,
+    jev_output_tokens: snapshot.jev_output_tokens || 0,
+    jev_estimated_cost_usd: snapshot.jev_estimated_cost_usd || 0,
+    jev_last_error: snapshot.jev_last_error || null,
+    zero_background_ai: {
+      translation_calls: 0,
+      summary_calls: 0,
+      tts_calls: 0,
+      stt_calls: 0,
+      embedding_calls: 0,
+      google_ranking_calls: 0,
+      paid_search_calls: 0,
+      paid_x_api_calls: 0,
+    },
+  };
+}
+
 function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
   return {
     canonical_url: item.canonical_url,
@@ -432,7 +469,8 @@ async function syncCatalogItemsToPostgres(
   items: DiscoverCatalogArticle[],
   sources: readonly DiscoverSourceDef[],
   runDate: string,
-  syncKey: string
+  syncKey: string,
+  run?: Record<string, unknown> | null
 ): Promise<number> {
   if (!backendConfigured(env) || items.length === 0) return 0;
   const sourceBySlug = new Map(sources.map((source) => [source.slug, source]));
@@ -451,6 +489,7 @@ async function syncCatalogItemsToPostgres(
       sync_key: `${syncKey}:chunk:${Math.floor(offset / DJANGO_SYNC_BATCH_SIZE)}`,
       sources: sourcePayloads,
       items: chunk.map(itemPayload),
+      run: offset === 0 && run ? run : undefined,
     });
     synced += chunk.length;
   }
@@ -594,7 +633,13 @@ export async function handleDiscoverCatalogPgSyncQueue(
         message.ack();
         continue;
       }
-      await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key);
+      const snapshotRunDate = (snapshot?.daily_run_date || snapshot?.generated_at || "").slice(0, 10);
+      const replicatedRun = body.run && typeof body.run === "object"
+        ? body.run
+        : snapshot?.generated_at && snapshotRunDate === body.run_date
+          ? discoverCatalogRunPayload(snapshot)
+          : null;
+      await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key, replicatedRun);
       await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint);
       // Cleanup is part of successful completion. If R2 delete fails, the success marker lets a retry
       // finish cleanup without rewriting every PostgreSQL row.
