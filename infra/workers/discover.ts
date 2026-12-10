@@ -5600,7 +5600,8 @@ export async function handleDiscoverRelated(
     {
       status: 200,
       headers: {
-        "Cache-Control": "public, max-age=300",
+        "Cache-Control": request.headers.get("Authorization") ? "private, max-age=60" : "public, max-age=300",
+        Vary: "Authorization",
         "X-Discover-Cache": cacheStatus,
       },
     }

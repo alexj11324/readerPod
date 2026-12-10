@@ -4062,8 +4062,7 @@ export default {
           const payload = normalizeBackendDiscoverSectionPayload(
             (await backendResp.json()) as Record<string, unknown>
           );
-          const cards = Array.isArray(payload.cards) ? payload.cards : [];
-          if (cards.length > 0) {
+          if (Array.isArray(payload.cards)) {
             return Response.json(payload, {
               status: 200,
               headers: {

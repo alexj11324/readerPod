@@ -622,6 +622,18 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(seen[0]?.path, "/v1/discover/related");
       assert.ok(seen[0]?.search.includes("url=https"));
 
+      setContainerFetchForTests(async () => Response.json({ ...backendPayload, cards: [], items: [] }));
+      const emptyResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fexample.com%2Fanchor&limit=6", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(emptyResp.status, 200);
+      const emptyPayload = await emptyResp.json();
+      assert.deepEqual(emptyPayload.cards, [], "an authoritative empty PostgreSQL result must not fall back to undismissed R2 cards");
+
       setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
       const fallbackResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3", {
@@ -631,6 +643,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         { waitUntil() {} }
       );
       assert.equal(fallbackResp.status, 200);
+      assert.equal(fallbackResp.headers.get("Cache-Control"), "private, max-age=60");
+      assert.equal(fallbackResp.headers.get("Vary"), "Authorization");
       const fallbackPayload = await fallbackResp.json();
       assert.equal(fallbackPayload.ranking_engine, "sql_rules_hybrid");
     } finally {
@@ -798,6 +812,14 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const feed = await feedResp.json();
     assert.equal(feed.personalization_state, "cold_start_anonymous");
     assert.ok((feedResp.headers.get("Cache-Control") || "").startsWith("public, max-age=300"));
+
+    const relatedResp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3"),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(relatedResp.status, 200);
+    assert.equal(relatedResp.headers.get("Vary"), "Authorization");
   });
 
   it("undo_not_interested removes Edge dismissal and reverses the matching negative signal weight", () => {
