@@ -2,9 +2,9 @@ import { getContainer } from "@cloudflare/containers";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSourceDef } from "./discover";
 import { sha256Hex } from "./r2-cache";
 
-export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 120_000;
+export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 300_000;
 const DJANGO_SIGNAL_SYNC_TIMEOUT_MS = 6_000;
-const DJANGO_SYNC_BATCH_SIZE = 25;
+const DJANGO_SYNC_BATCH_SIZE = 10;
 
 export interface DiscoverCatalogPgSyncEnv {
   CONTENT_BUCKET?: R2Bucket;
@@ -44,7 +44,12 @@ interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMess
   last_enqueued_at?: string;
 }
 
-const CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS = 10 * 60 * 1000;
+const CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS = 30 * 60 * 1000;
+
+function catalogSyncRetryDelaySeconds(attempts: number | undefined): number {
+  const exponent = Math.max(0, (attempts || 1) - 1);
+  return Math.min(300, 60 * 2 ** exponent);
+}
 
 interface DiscoverCatalogSyncSuccessRecord {
   kind: "discover_catalog_pg_sync_success";
@@ -892,7 +897,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
       await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
       message.ack();
     } catch {
-      message.retry({ delaySeconds: 60 });
+      message.retry({ delaySeconds: catalogSyncRetryDelaySeconds(message.attempts) });
     }
   }
 }

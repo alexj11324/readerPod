@@ -867,6 +867,24 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     }
   });
 
+  it("backs off repeated catalog sync retries instead of hammering a cold backend", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const events = [];
+    const message = {
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:backoff", run_date: "2026-12-10" },
+      attempts: 3,
+      ack() { events.push("ack"); },
+      retry(options) { events.push(`retry:${options.delaySeconds}`); },
+    };
+    await handleDiscoverCatalogPgSyncQueue(
+      [message],
+      { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal" },
+      [source]
+    );
+
+    assert.deepEqual(events, ["retry:240"]);
+  });
+
   it("retries instead of acking when neither snapshot nor outbox contains sync items", async () => {
     const bucket = makeMemoryR2Bucket();
     const events = [];
@@ -885,8 +903,8 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
   });
 
 
-  it("keeps catalog batches aligned with PostgreSQL write latency instead of the legacy six-second timeout", () => {
-    assert.equal(DJANGO_CATALOG_SYNC_TIMEOUT_MS, 120_000);
+  it("keeps catalog batches aligned with PostgreSQL write latency and container cold starts", () => {
+    assert.equal(DJANGO_CATALOG_SYNC_TIMEOUT_MS, 300_000);
   });
 
   it("uses bounded chunks and only the sources needed by each chunk", async () => {
@@ -898,7 +916,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const items = Array.from({ length: 26 }, (_, index) => ({
       ...catalogItem,
       canonical_url: `https://www.bbc.com/news/articles/chunked-${index}`,
-      source_slug: index === 25 ? secondSource.slug : source.slug,
+      source_slug: index >= 20 ? secondSource.slug : source.slug,
     }));
     const bucket = makeMemoryR2Bucket();
     const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:chunked") + ".json";
@@ -931,10 +949,11 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     }
 
     assert.deepEqual(events, ["ack"]);
-    assert.deepEqual(calls.map((call) => call.items.length), [25, 1]);
-    assert.deepEqual(calls.map((call) => call.sources.map((entry) => entry.slug)), [[source.slug], [secondSource.slug]]);
+    assert.deepEqual(calls.map((call) => call.items.length), [10, 10, 6]);
+    assert.deepEqual(calls.map((call) => call.sources.map((entry) => entry.slug)), [[source.slug], [source.slug], [secondSource.slug]]);
     assert.ok(calls[0].run, "the first posted chunk replicates the daily audit run");
     assert.equal(calls[1].run, undefined);
+    assert.equal(calls[2].run, undefined);
     assert.equal(bucket.store.has("discover/pg_sync_progress/full%3Achunked.json"), false);
   });
 
@@ -965,7 +984,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     globalThis.fetch = async (_url, init) => {
       const payload = JSON.parse(init.body);
       calls.push(payload);
-      if (failSecondChunk && payload.items.length === 1) throw new Error("simulated worker timeout");
+      if (failSecondChunk && payload.items.length === 6) throw new Error("simulated worker timeout");
       return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
     };
     try {
@@ -974,7 +993,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       assert.deepEqual(firstEvents, ["retry"]);
       const progressKey = "discover/pg_sync_progress/" + encodeURIComponent(syncKey) + ".json";
       const progress = JSON.parse(bucket.store.get(progressKey));
-      assert.equal(progress.completed_canonical_urls.length, 25);
+      assert.equal(progress.completed_canonical_urls.length, 20);
       assert.equal(progress.run_replicated, true);
       assert.equal(typeof progress.run_fingerprint, "string");
       assert.equal(progress.run_fingerprint.length, 64);
@@ -987,10 +1006,10 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       globalThis.fetch = originalFetch;
     }
 
-    assert.equal(calls.length, 3);
-    assert.deepEqual(calls.map((call) => call.items.length), [25, 1, 1]);
-    assert.equal(calls[2].items[0].canonical_url, items[25].canonical_url);
-    assert.equal(calls[2].run, undefined, "checkpointed run replication must not be duplicated after a retry");
+    assert.equal(calls.length, 4);
+    assert.deepEqual(calls.map((call) => call.items.length), [10, 10, 6, 6]);
+    assert.equal(calls[3].items[0].canonical_url, items[20].canonical_url);
+    assert.equal(calls[3].run, undefined, "checkpointed run replication must not be duplicated after a retry");
     assert.equal(bucket.store.has(outboxKey), false);
   });
 
