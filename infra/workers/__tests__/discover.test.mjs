@@ -8,6 +8,7 @@ import {
   CURATED_DISCOVER_SOURCES,
   DISCOVER_CADENCE_HOURS,
   VALID_DISCOVER_SECTIONS,
+  allocateDiscoverSourceCandidateBudgets,
   applyPublisherDiversityCap,
   applySignalToProfile,
   buildSectionItems,
@@ -163,6 +164,32 @@ function buildSyntheticSnapshot() {
 }
 
 describe("Cloudflare Edge Discover Recommendation API", () => {
+  it("allocates configured raw candidate budgets fairly within the 420-700 daily ceiling", () => {
+    const sources = Array.from({ length: 40 }, (_, index) => ({
+      slug: `source-${index}`,
+      name: `Source ${index}`,
+      domain: `source-${index}.example.com`,
+      feedUrl: `https://source-${index}.example.com/feed`,
+      topics: ["tech"],
+      kind: "publisher",
+      qualityWeight: 0.8,
+      typicalReadMinutes: 8,
+      dailyCandidateBudget: index < 10 ? 35 : 20,
+    }));
+    const allocations = allocateDiscoverSourceCandidateBudgets(sources);
+    const total = Array.from(allocations.values()).reduce((sum, value) => sum + value, 0);
+    assert.equal(total, 700);
+    assert.ok(Math.min(...allocations.values()) >= 1);
+    assert.ok(allocations.get("source-0") >= allocations.get("source-20"));
+
+    const smallSources = sources.slice(0, 10);
+    const smallTotal = Array.from(allocateDiscoverSourceCandidateBudgets(smallSources).values()).reduce(
+      (sum, value) => sum + value,
+      0
+    );
+    assert.equal(smallTotal, 350);
+  });
+
   beforeEach(() => {
     resetDiscoverCacheForTests();
   });

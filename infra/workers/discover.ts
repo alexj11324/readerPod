@@ -200,6 +200,8 @@ export interface DiscoverCatalogSnapshot {
   skipped_inactive_sources?: string[];
   failed_sources: string[];
   item_count: number;
+  daily_candidate_count?: number;
+  daily_candidate_within_target_band?: boolean;
   xworkmind_item_count?: number;
   podcast_item_count?: number;
   jev_route_mode?: JevRouteMode;
@@ -291,6 +293,52 @@ export const DISCOVER_CADENCE_HOURS = 24 as const;
 const CATALOG_TTL_MS = DISCOVER_CADENCE_HOURS * 60 * 60 * 1000; // 24 hours (Issue #11)
 const FEED_FETCH_TIMEOUT_MS = 6_000;
 const MAX_ITEMS_PER_SOURCE = 35;
+
+function resolveDiscoverSourceItemBudget(source: DiscoverSourceDef): number {
+  return Math.max(1, Math.min(MAX_ITEMS_PER_SOURCE, source.dailyCandidateBudget ?? MAX_ITEMS_PER_SOURCE));
+}
+
+/**
+ * Deterministically scale per-source ceilings into the Issue #11 global raw-candidate ceiling.
+ * Largest remainder allocation preserves the configured relative source weights without letting
+ * feed ordering or duplicate collapse decide which publishers get starved.
+ */
+export function allocateDiscoverSourceCandidateBudgets(
+  sources: readonly DiscoverSourceDef[],
+  totalBudget: number = DISCOVER_CONTRACT.dailyCandidateMax
+): Map<string, number> {
+  const requested = sources.map((source) => ({
+    slug: source.slug,
+    requested: resolveDiscoverSourceItemBudget(source),
+  }));
+  const requestedTotal = requested.reduce((sum, entry) => sum + entry.requested, 0);
+  const allocations = new Map<string, number>();
+  if (requestedTotal <= totalBudget || requestedTotal === 0) {
+    for (const entry of requested) allocations.set(entry.slug, entry.requested);
+    return allocations;
+  }
+
+  const remainders: Array<{ slug: string; remainder: number; index: number }> = [];
+  let assigned = 0;
+  requested.forEach((entry, index) => {
+    const exact = (entry.requested * totalBudget) / requestedTotal;
+    const allocated = Math.max(1, Math.floor(exact));
+    allocations.set(entry.slug, allocated);
+    assigned += allocated;
+    remainders.push({ slug: entry.slug, remainder: exact - Math.floor(exact), index });
+  });
+
+  remainders.sort((a, b) => {
+    if (b.remainder !== a.remainder) return b.remainder - a.remainder;
+    return a.index - b.index;
+  });
+  for (const entry of remainders) {
+    if (assigned >= totalBudget) break;
+    allocations.set(entry.slug, (allocations.get(entry.slug) ?? 0) + 1);
+    assigned += 1;
+  }
+  return allocations;
+}
 const MAX_CATALOG_ITEMS = 2_500; // Retain full qualified metadata catalog (never truncate to 20-30)
 const PUBLISHER_DIVERSITY_CAP = 2;
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-v2-daily)";
@@ -1492,7 +1540,7 @@ export function parseApplePodcastsTopEpisodesJson(
   const items: DiscoverCatalogArticle[] = [];
   const seenKeys = new Set<string>();
 
-  for (const ep of results.slice(0, MAX_ITEMS_PER_SOURCE)) {
+  for (const ep of results.slice(0, resolveDiscoverSourceItemBudget(source))) {
     // Strictly episode-level entries only (never confuse Top Shows with Top Episodes)
     if (ep.kind && ep.kind !== "podcast-episodes") continue;
     const title = stripHtmlTags(ep.name || "");
@@ -1700,7 +1748,7 @@ export function parseRssOrAtomFeed(
 ): DiscoverCatalogArticle[] {
   if (!xml || xml.length < 40) return [];
 
-  const sourceItemBudget = Math.max(1, Math.min(MAX_ITEMS_PER_SOURCE, source.dailyCandidateBudget ?? MAX_ITEMS_PER_SOURCE));
+  const sourceItemBudget = resolveDiscoverSourceItemBudget(source);
   const canonical = parseCanonicalFeed(xml, source.feedUrl || `https://${source.domain}/feed`, {
     maxEntries: sourceItemBudget * 2,
   });
@@ -2065,7 +2113,7 @@ async function fetchHackerNewsTopSource(
     }
     const ids = (await resp.json()) as number[];
     if (!Array.isArray(ids) || ids.length === 0) return { source, items: [], ok: false };
-    const topIds = ids.slice(0, source.dailyCandidateBudget ?? 20);
+    const topIds = ids.slice(0, resolveDiscoverSourceItemBudget(source));
     const stories = await Promise.all(
       topIds.map(async (id) => {
         try {
@@ -2110,7 +2158,7 @@ async function fetchHackerNewsAlgoliaSource(
     const payload = (await resp.json()) as { hits?: HnStoryLike[] };
     const hits = Array.isArray(payload.hits) ? payload.hits : [];
     const items = hits
-      .slice(0, source.dailyCandidateBudget ?? 25)
+      .slice(0, resolveDiscoverSourceItemBudget(source))
       .map((hit) => buildHnCatalogItem(hit, source, nowIso))
       .filter((item): item is DiscoverCatalogArticle => Boolean(item));
     return { source, items, ok: items.length > 0 };
@@ -2196,7 +2244,7 @@ async function fetchSingleFeed(
 
     if (source.adapter === "xworkmind_ranking") {
       const html = await resp.text();
-      const items = parseXWorkMindRankingsHtml(html, source, nowIso, 100);
+      const items = parseXWorkMindRankingsHtml(html, source, nowIso, resolveDiscoverSourceItemBudget(source));
       return { source, items, ok: items.length > 0, etag, lastModified };
     }
 
@@ -2256,8 +2304,13 @@ export async function refreshDiscoverCatalog(
       }
     }
 
+    const sourceBudgetAllocations = allocateDiscoverSourceCandidateBudgets(activeSources);
+    const budgetedActiveSources = activeSources.map((source) => ({
+      ...source,
+      dailyCandidateBudget: sourceBudgetAllocations.get(source.slug) ?? resolveDiscoverSourceItemBudget(source),
+    }));
     const settled = await Promise.all(
-      activeSources.map((src) => fetchSingleFeed(src, nowIso, sourceStates[src.slug]))
+      budgetedActiveSources.map((src) => fetchSingleFeed(src, nowIso, sourceStates[src.slug]))
     );
 
     const byUrl = new Map<string, DiscoverCatalogArticle>();
@@ -2381,6 +2434,9 @@ export async function refreshDiscoverCatalog(
         }
       }
     }
+
+    const dailyCandidateCount = settled.reduce((sum, res) => sum + res.items.length, 0);
+    const candidateBudget = assertDiscoverCandidateBudget(dailyCandidateCount);
 
     const sortTimestamp = (item: DiscoverCatalogArticle): number =>
       Date.parse(item.published_at || item.discovered_at || "") || 0;
@@ -2652,6 +2708,8 @@ export async function refreshDiscoverCatalog(
       skipped_inactive_sources: skippedInactiveSources,
       failed_sources: failedSources,
       item_count: items.length,
+      daily_candidate_count: candidateBudget.candidateCount,
+      daily_candidate_within_target_band: candidateBudget.withinTargetBand,
       xworkmind_item_count: xworkmindItemCount,
       podcast_item_count: podcastItemCount,
       jev_route_mode: jevRouteMode,
