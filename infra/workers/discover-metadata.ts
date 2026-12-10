@@ -1,13 +1,12 @@
 import { fetchOriginMetadata, type ExtractEnv } from "./extract";
 import { enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
 import { sha256Hex } from "./r2-cache";
+import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
 import {
   isLowResOrRejectedCoverUrl,
   normalizeCoverImageUrl,
   probeCoverImageDimensions,
-  type DiscoverCatalogArticle,
-  type DiscoverCatalogSnapshot,
-} from "./discover";
+} from "./discover-media";
 
 export const DISCOVER_CATALOG_R2_KEY = "discover/catalog_v1.json";
 const DISCOVER_METADATA_TASK_PREFIX = "discover/metadata-tasks/v1/";
