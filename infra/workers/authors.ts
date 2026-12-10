@@ -3763,6 +3763,7 @@ function didFetchPrimaryBibliographySource(params: {
   domain: string;
   feedUrl: string | null;
   profileUrl: string | null;
+  rsshubRoute?: string | null;
   fetchedPageUrls?: string[];
 }): boolean {
   const recordDomain = normalizeRegistryDomain(params.domain);
@@ -3788,6 +3789,17 @@ function didFetchPrimaryBibliographySource(params: {
     if (!candidate || normalizeRegistryDomain(candidate) !== recordDomain) continue;
     const canonical = normalizeArchivePageUrl(candidate);
     if (canonical && fetched.has(canonical)) return true;
+  }
+  const routePath = (params.rsshubRoute || "").split("?")[0].replace(/\/+$/, "");
+  if (routePath && params.profileUrl && normalizeRegistryDomain(params.profileUrl) === recordDomain) {
+    for (const fetchedUrl of fetched) {
+      try {
+        const fetchedPath = new URL(fetchedUrl).pathname.replace(/\/+$/, "");
+        if (fetchedPath === routePath) return true;
+      } catch {
+        // ignore malformed ledger entries
+      }
+    }
   }
   return false;
 }
@@ -4415,6 +4427,7 @@ async function finalizeAndPersistAuthorRecord(
         domain: params.domain,
         feedUrl: resolvedFeedUrl,
         profileUrl: resolvedProfileUrl,
+        rsshubRoute: resolvedRsshubRoute,
         fetchedPageUrls: mergedLedgers.fetchedPageUrls,
       }),
     source: resolvedAvatarSource,
@@ -4472,8 +4485,10 @@ function didFirecrawlDeepSearchSucceed(fc: {
   errors: string[];
   attributionIncomplete?: boolean;
   targetedBibliographySearchCompleted?: boolean;
+  targetedBibliographyQueriesCompleted?: boolean;
 }): boolean {
   if (fc.attributionIncomplete === true) return false;
+  if (fc.targetedBibliographyQueriesCompleted === false) return false;
   if (fc.targetedBibliographySearchCompleted === false) return false;
   return fc.endpointsUsed.includes("search") && !fc.errors.some((error) => error.startsWith("search:"));
 }
@@ -5364,6 +5379,7 @@ async function enrichMultiAuthorWriter(
   //    (Skipped completely at $0 cost when Layer 1 + profile HTML already succeeded.)
   let usedFirecrawl = false;
   let deepDiscoveryCompleted = false;
+  const layer1ResolvedProfileKeys = new Set<string>();
   if (
     shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: countEditorialBibliographyWorks(articles) }) &&
     isFirecrawlConfigured(env)
@@ -5451,6 +5467,10 @@ async function enrichMultiAuthorWriter(
         }
 
         if (postLayer1 && postLayer1.layer !== "none") {
+          for (const resolvedProfileUrl of [fc.profileUrl, postProfilePage?.finalUrl]) {
+            const resolvedProfileKey = resolvedProfileUrl ? canonicalizeArticleUrlForDedup(resolvedProfileUrl) : null;
+            if (resolvedProfileKey) layer1ResolvedProfileKeys.add(resolvedProfileKey);
+          }
           effectiveLayer1Kind = postLayer1.layer;
           if (postLayer1.rsshubRoute && !rsshubRoute) rsshubRoute = postLayer1.rsshubRoute;
           if (
@@ -5543,12 +5563,23 @@ async function enrichMultiAuthorWriter(
         );
         const unresolvedArchiveFailure = (fc.targetedEditorialArchiveFailures || []).some((archiveUrl) => {
           const key = canonicalizeArticleUrlForDedup(archiveUrl);
-          return !key || !officialArchiveSuccessKeys.has(key);
+          return !key || (!officialArchiveSuccessKeys.has(key) && !layer1ResolvedProfileKeys.has(key));
         });
         if (unresolvedArchiveFailure) {
           // A bot-blocked/unsupported high-precision archive whose official feed also could not be
           // validated is missing recall evidence, never proof that the bibliography is exhausted.
           deepDiscoveryCompleted = false;
+        } else if (
+          fc.targetedBibliographySearchCompleted === false &&
+          fc.targetedBibliographyQueriesCompleted !== false
+        ) {
+          // A bot-blocked archive page is not incomplete recall when an official author feed for
+          // that same archive succeeded. Recompute completion while preserving attribution and
+          // targeted-search transport failure as fail-closed signals.
+          deepDiscoveryCompleted = didFirecrawlDeepSearchSucceed({
+            ...fc,
+            targetedBibliographySearchCompleted: undefined,
+          });
         }
       }
     }

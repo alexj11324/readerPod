@@ -1007,6 +1007,100 @@ describe("cross-publication official archive feed discovery", () => {
     }
   });
 
+  it("does not treat a bot-blocked archive as incomplete when its official author feed succeeds", async () => {
+    const originalFetch = globalThis.fetch;
+    const archiveUrl = "https://www.nytimes.com/by/sven-beckert";
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          if (body?.query === '"Sven Beckert"' || body?.query === '"Sven Beckert" op-ed') {
+            return Response.json({
+              success: true,
+              data: {
+                web: [{ title: "Sven Beckert - The New York Times", url: archiveUrl }],
+                news: [],
+              },
+            });
+          }
+          return Response.json({ success: true, data: { web: [], news: [] } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          if (body?.url === archiveUrl) {
+            return Response.json({
+              success: true,
+              data: {
+                markdown: "# Access denied",
+                links: [],
+                metadata: { sourceURL: body.url, statusCode: 403 },
+              },
+            });
+          }
+          return Response.json({ success: true, data: { markdown: "", links: [], metadata: { sourceURL: body?.url, statusCode: 200 } } });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        if (url === "https://rsshub.test/api/radar/rules") {
+          return Response.json({
+            "nytimes.com": {
+              www: [
+                {
+                  title: "New York Times author",
+                  source: ["/by/:byline"],
+                  target: "/nytimes/author/:byline",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "https://rsshub.test/nytimes/author/sven-beckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>NYT &gt; Sven Beckert</title>
+              <item>
+                <title>The Old Order Is Dead</title>
+                <link>https://www.nytimes.com/2025/11/04/opinion/the-old-order-is-dead.html</link>
+                <dc:creator>Sven Beckert</dc:creator>
+                <pubDate>Tue, 04 Nov 2025 12:00:00 GMT</pubDate>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === archiveUrl || url === "https://www.nytimes.com/by/sven-beckert") {
+          return new Response("DataDome challenge", { status: 403, headers: { "Content-Type": "text/html" } });
+        }
+        if (url === "https://nytimes.com/" || url === "https://www.nytimes.com/") {
+          return new Response("<html><head><title>The New York Times</title></head><body></body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=nytimes.com&author=Sven%20Beckert&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, {
+        FIRECRAWL_API_KEY: "fc-official-feed-resolves-blocked-archive-test",
+        RSSHUB_BASE_URL: "https://rsshub.test",
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.articles.length, 1);
+      assert.equal(
+        data.bibliography_exhausted,
+        true,
+        "successful official author-feed recall must not stay permanently incomplete solely because Firecrawl could not scrape the archive HTML"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("uses RSSHub Radar author-archive routes for high-precision editorial profiles", async () => {
     // Shape follows RSSHub's real `/theatlantic/author/:id` route and API-emitted namespaced target.
     const originalFetch = globalThis.fetch;
