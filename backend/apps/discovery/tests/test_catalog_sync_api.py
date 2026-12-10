@@ -529,6 +529,8 @@ def test_catalog_sync_older_projection_replay_does_not_overwrite_newer_same_day_
     newer = _payload(url)
     newer["projection_version"] = "2026-12-10T05:10:00Z"
     newer["items"][0]["title"] = "Corrected same-day title"
+    newer["items"][0]["quality_weight"] = 0.91
+    newer["items"][0]["external_bookmarks"] = 1000
     first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=newer)
     assert first.status_code == 200, first.content
     item = CatalogItem.objects.get(canonical_url=url)
@@ -538,6 +540,8 @@ def test_catalog_sync_older_projection_replay_does_not_overwrite_newer_same_day_
     older = _payload(url)
     older["projection_version"] = "2026-12-10T05:00:00Z"
     older["items"][0]["title"] = "Outdated pre-refresh title"
+    older["items"][0]["quality_weight"] = 0.01
+    older["items"][0]["external_bookmarks"] = 1
     replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=older)
     assert replay.status_code == 200, replay.content
 
@@ -545,6 +549,59 @@ def test_catalog_sync_older_projection_replay_does_not_overwrite_newer_same_day_
     assert item.title == "Corrected same-day title"
     assert item.ranking_features["edge_projection_version"] == "2026-12-10T05:10:00+00:00"
     assert item.ranking_features["edge_stale_projection_replay_skipped"] is True
+    assert item.ranking_features["source_prior"] == pytest.approx(0.91)
+    assert item.ranking_features["external_bookmarks"] == 1000
+
+
+def test_catalog_sync_newer_completed_metadata_wins_across_older_batch_projection(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/enrichment-race-ordering"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    refresh = _payload(url)
+    refresh["projection_version"] = "2026-12-10T05:10:00Z"
+    refresh["items"][0]["title"] = "Sparse refresh title"
+    refresh["items"][0]["metadata_enrichment_state"] = "queued"
+    refresh["items"][0]["topics"] = ["fresh-feed-topic"]
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=refresh)
+    assert first.status_code == 200, first.content
+
+    completed = _payload(url)
+    completed["projection_version"] = "2026-12-10T05:00:00Z"
+    completed["items"][0]["title"] = "Completed origin metadata title"
+    completed["items"][0]["metadata_enrichment_state"] = "succeeded"
+    completed["items"][0]["metadata_enriched_at"] = "2026-12-10T05:09:30Z"
+    completed["items"][0]["topics"] = ["stale-feed-topic"]
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=completed)
+    assert replay.status_code == 200, replay.content
+
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.title == "Completed origin metadata title"
+    assert item.ranking_features["edge_projection_version"] == "2026-12-10T05:10:00+00:00"
+    assert item.ranking_features["edge_metadata_enriched_at"] == "2026-12-10T05:09:30+00:00"
+    assert item.topics == ["fresh-feed-topic"]
+
+
+def test_catalog_sync_failed_enrichment_attempt_does_not_override_feed_title(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/failed-enrichment-ordering"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    refresh = _payload(url)
+    refresh["projection_version"] = "2026-12-10T05:10:00Z"
+    refresh["items"][0]["title"] = "Corrected feed title"
+    refresh["items"][0]["metadata_enrichment_state"] = "queued"
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=refresh)
+    assert first.status_code == 200, first.content
+
+    failed = _payload(url)
+    failed["projection_version"] = "2026-12-10T05:00:00Z"
+    failed["items"][0]["title"] = "Outdated pre-refresh title"
+    failed["items"][0]["metadata_enrichment_state"] = "retryable_failed"
+    failed["items"][0]["metadata_enriched_at"] = "2026-12-10T05:09:30Z"
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=failed)
+    assert replay.status_code == 200, replay.content
+
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.title == "Corrected feed title"
 
 
 def test_catalog_sync_real_byline_replaces_publisher_placeholder_and_placeholder_replay_is_ignored(catalog_sync_client):
