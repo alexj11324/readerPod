@@ -541,6 +541,23 @@ export function canonicalizeArticleUrlForDedup(rawUrl: string | null | undefined
   }
 }
 
+function stripTrackingQueryParamsFromArticleUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return trimmed;
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      const lowerKey = key.toLowerCase();
+      if (lowerKey.startsWith("utm_") || TRACKING_QUERY_PARAMS.has(lowerKey)) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
 export function normalizeRegistryArticle(article: RegistryAuthorArticle): RegistryAuthorArticle {
   const ownDomain = extractArticleOwnDomain(article.url, article.source_domain);
   const cleanAudioUrl =
@@ -584,7 +601,7 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
 
   return {
     title: article.title.trim(),
-    url: article.url.trim(),
+    url: stripTrackingQueryParamsFromArticleUrl(article.url),
     published_at: article.published_at ?? null,
     summary: cleanSummary,
     cover_image_url: cleanCoverUrl,

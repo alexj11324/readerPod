@@ -37,6 +37,7 @@ import {
   healAuthorRegistryRecord,
   lookupAuthorRegistry,
   mirrorAuthorAvatarToR2,
+  normalizeRegistryArticle,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
 import { countEditorialBibliographyWorks, createArticleAppender, handleAuthorArticlesPage, handleAuthorEnrichQueue, handleAuthorResolve } from "../authors.ts";
@@ -4558,6 +4559,13 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       canonicalizeArticleUrlForDedup("https://publisher.example/article?seq=1"),
       canonicalizeArticleUrlForDedup("https://publisher.example/article?seq=2"),
       "query-addressed endpoints can use seq as the article identifier"
+    );
+    assert.equal(
+      normalizeRegistryArticle({
+        title: "Canonical work",
+        url: "https://aeon.co/essays/real-work?fbclid=abc123&utm_source=facebook",
+      }).url,
+      "https://aeon.co/essays/real-work"
     );
   });
 
