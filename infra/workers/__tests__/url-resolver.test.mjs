@@ -529,4 +529,33 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.equal(shortRes.access_state, "public_full");
     assert.ok(shortRes.blocks.length >= 2);
   });
+
+  it("Direct paywalled WSJ fallback strips opaque trailing slug hash and never injects boilerplate summary text", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response("DataDome Challenge", {
+        status: 401,
+        headers: { "Content-Type": "text/html", "x-datadome": "protected" },
+      });
+    try {
+      const req = new Request("https://api.getreaderpod.app/v1/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: "https://www.wsj.com/tech/ai/openai-anthropic-china-ai-model-competition-7ae7665b",
+          context: "import",
+        }),
+      });
+      const resp = await handleWebExtract(req, {}, { waitUntil() {} });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.access_state, "paywall_direct");
+      assert.equal(data.domain, "wsj.com");
+      assert.equal(data.site_name, "The Wall Street Journal");
+      assert.ok(!/7ae7665b/i.test(data.title), `Unexpected opaque hash in title: ${data.title}`);
+      assert.equal(data.summary, "");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

@@ -192,4 +192,16 @@ struct AuthorIdentityMatcherTests {
         )
         #expect(ownGuardianMatch)
     }
+
+    @Test("Publication display names match acronym and shorthand domains while individual writers stay distinct")
+    func publicationAcronymMatching() {
+        #expect(AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "The Wall Street Journal", domain: "wsj.com"))
+        #expect(AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "Harvard Business Review", domain: "hbr.org"))
+        #expect(AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "The New York Times", domain: "nytimes.com"))
+        #expect(AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "South China Morning Post", domain: "scmp.com"))
+        // Individual journalists must NEVER match the publication domain (including 2-letter domains like ft.com)
+        #expect(!AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "Frank Thomas", domain: "ft.com"))
+        #expect(!AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "Sam Schechner", domain: "wsj.com"))
+        #expect(!AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "Hannah Wohl", domain: "theguardian.com"))
+    }
 }
