@@ -170,7 +170,7 @@ struct DatabaseMigrationAndStressTests {
         let blockMatches = try upgraded.searchOffline(query: "frontier discovery")
         #expect(blockMatches.map(\.id) == ["legacy-item-1"])
 
-        // 6. Verify v2 + v7_highlight_anchor_context tables work post-migration with UTF-16 anchor metadata.
+        // 6. Verify v2 + v6_highlight_anchor_context tables work post-migration with UTF-16 anchor metadata.
         let highlight = HighlightRecord(
             id: "hl-1",
             libraryItemID: "legacy-item-1",

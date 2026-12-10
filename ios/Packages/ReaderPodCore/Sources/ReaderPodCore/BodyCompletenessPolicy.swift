@@ -206,7 +206,7 @@ public enum BodyCompletenessPolicy {
         return bodyCompleteness == .full
     }
 
-    /// Conservative forward-migration helper for legacy GRDB rows persisted before `v6_body_completeness`.
+    /// Conservative forward-migration helper for legacy GRDB rows persisted before `v7_body_completeness`.
     public static func inferLegacyCompleteness(
         accessState: AccessState,
         importStatus: String,

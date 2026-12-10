@@ -707,7 +707,15 @@ public final class ReaderPodDatabase: Sendable {
                 t.column("updatedAt", .datetime).notNull()
             }
         }
-        migrator.registerMigration("v6_body_completeness") { db in
+        migrator.registerMigration("v6_highlight_anchor_context") { db in
+            try db.alter(table: "local_highlights") { t in
+                t.add(column: "prefixContext", .text)
+                t.add(column: "suffixContext", .text)
+                t.add(column: "track", .text).notNull().defaults(to: "original")
+                t.add(column: "presentationStyle", .text).notNull().defaults(to: "highlight")
+            }
+        }
+        migrator.registerMigration("v7_body_completeness") { db in
             try db.alter(table: "local_library_items") { t in
                 t.add(column: "bodyCompleteness", .text).notNull().defaults(to: "unknown")
             }
@@ -722,14 +730,6 @@ public final class ReaderPodDatabase: Sendable {
                     ELSE 'unknown'
                 END
                 """)
-        }
-        migrator.registerMigration("v7_highlight_anchor_context") { db in
-            try db.alter(table: "local_highlights") { t in
-                t.add(column: "prefixContext", .text)
-                t.add(column: "suffixContext", .text)
-                t.add(column: "track", .text).notNull().defaults(to: "original")
-                t.add(column: "presentationStyle", .text).notNull().defaults(to: "highlight")
-            }
         }
         return migrator
     }
