@@ -2306,7 +2306,7 @@ export async function enqueueAuthorEnrichJob(
     bypassDedup?: boolean;
   },
   _ctx?: ExecutionContext
-): Promise<{ enqueued: boolean; reason: string; idempotencyKey?: string }> {
+): Promise<{ enqueued: boolean; reason: string; idempotencyKey?: string; dedupStatus?: "completed" | "failed" | "queued" }> {
   const queue = env?.IMPORT_QUEUE;
   const cleanDomain = normalizeRegistryDomain(job.domain);
   const cleanName = (job.authorName || "").trim();
@@ -2332,7 +2332,11 @@ export async function enqueueAuthorEnrichJob(
           withinCooldown &&
           (!parsed.status || parsed.status === "queued" || !parsed.evidence_key || parsed.evidence_key === evidenceKey)
         ) {
-          return { enqueued: false, reason: "dedup_cooldown" };
+          return {
+            enqueued: false,
+            reason: "dedup_cooldown",
+            dedupStatus: parsed.status === "completed" || parsed.status === "failed" ? parsed.status : "queued",
+          };
         }
       }
     } catch {

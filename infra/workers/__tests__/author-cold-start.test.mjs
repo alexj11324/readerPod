@@ -132,9 +132,9 @@ function sharedPublicationMockFetch(publications) {
               name: publication.name,
               base_url: publication.baseUrl,
               primary_user_id: 42,
-              contributors: [{ user_id: 42, owner: true, name: "Shared Writer", handle: "sharedwriter" }],
+              contributors: [{ user_id: 42, owner: true, name: publication.ownerName || "Shared Writer", handle: publication.ownerHandle || "sharedwriter" }],
             },
-            user: { id: 42, name: "Shared Writer", handle: "sharedwriter" },
+            user: { id: 42, name: publication.ownerName || "Shared Writer", handle: publication.ownerHandle || "sharedwriter" },
           })),
         });
       }
@@ -341,31 +341,41 @@ describe("author cold-start selection", () => {
     };
     const result = await fetchTraditionalMediaSitemapCandidates({
       sources: [source],
-      maxProfilesPerSource: 2,
+      maxProfilesPerSource: 3,
       minIntervalMs: 0,
       nowIso: "2026-12-10T00:00:00.000Z",
       fetchImpl: async (input) => {
         const url = String(input);
         if (url === source.sitemapUrl) {
-          return new Response(`<?xml version="1.0"?><urlset><url><loc>https://traditional.example/contributors/jane-writer</loc><lastmod>2026-12-09T00:00:00Z</lastmod></url><url><loc>https://traditional.example/contributors/subject-person</loc><lastmod>2026-12-08T00:00:00Z</lastmod></url></urlset>`, { status: 200 });
+          return new Response(`<?xml version="1.0"?><urlset><url><loc>https://traditional.example/contributors/jane-writer</loc><lastmod>2026-12-09T00:00:00Z</lastmod></url><url><loc>https://traditional.example/contributors/subject-person</loc><lastmod>2026-12-08T00:00:00Z</lastmod></url><url><loc>https://traditional.example/contributors/archive-writer</loc><lastmod>2026-12-07T00:00:00Z</lastmod></url></urlset>`, { status: 200 });
         }
         if (url === "https://traditional.example/contributors/jane-writer") {
           return new Response(`<html><head><meta property="og:title" content="Jane Writer"><script type="application/ld+json">{"@type":"Person","description":"Jane Writer is a staff writer.","name":"Jane Writer"}</script><title>Jane Writer Latest Articles | Example Review</title></head></html>`, { status: 200 });
         }
         if (url === "https://traditional.example/contributors/subject-person") {
-          return new Response(`<html><head><meta property="og:title" content="Subject Person"><script type="application/ld+json">{"@type":"Person","description":"","name":"Subject Person"}</script><title>Subject Person Latest Articles | Example Review</title></head></html>`, { status: 200 });
+          return new Response(`<html><head><meta property="og:title" content="Subject Person"><script type="application/ld+json">{"@type":"Person","description":"","name":"Subject Person"}</script><title>Subject Person Latest Articles | Example Review</title></head><body><script>window.__PRELOADED_STATE__ = {"transformed":{"recentWork":{"items":[{"contentType":"article","url":"/story/about-subject"}]}}};</script></body></html>`, { status: 200 });
+        }
+        if (url === "https://traditional.example/contributors/archive-writer") {
+          return new Response(`<html><head><meta property="og:title" content="Archive Writer"><script type="application/ld+json">{"@type":"Person","description":"","name":"Archive Writer"}</script><title>Archive Writer Latest Articles | Example Review</title></head><body><script>window.__PRELOADED_STATE__ = {"transformed":{"recentWork":{"items":[{"contentType":"article","url":"/story/archive-piece"}]}}};</script></body></html>`, { status: 200 });
+        }
+        if (url === "https://traditional.example/story/archive-piece") {
+          return new Response(`<html><head><meta name="author" content="Archive Writer"></head></html>`, { status: 200 });
+        }
+        if (url === "https://traditional.example/story/about-subject") {
+          return new Response(`<html><head><meta name="author" content="Other Writer"></head></html>`, { status: 200 });
         }
         return new Response("Not Found", { status: 404 });
       },
     });
     assert.deepEqual(result.errors, []);
-    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates.length, 2);
     const candidate = result.candidates[0];
     assert.equal(candidate.author_name, "Jane Writer");
     assert.equal(candidate.primary_category, "traditional_media");
     assert.equal(candidate.profile_url, "https://traditional.example/contributors/jane-writer");
     assert.equal(candidate.original_rank, 1);
     assert.equal(candidate.evidence[0]?.kind, "author_archive");
+    assert.ok(result.candidates.some((entry) => entry.author_name === "Archive Writer"));
     assert.equal(result.rejected.length, 1);
     assert.equal(result.rejected[0]?.reason, "author_profile_biography_missing");
   });
@@ -478,14 +488,24 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[0]?.evidence[0]?.source_feed_url, "https://kagi.com/smallweb/feed");
   });
 
-  it("extracts auditable natural-person X long-form candidates from XWorkMind rankings", async () => {
+
+  const xworkmindFlight = (entries) => {
     const escapeFlight = (value) => value.replaceAll('"', '\\"');
-    const flight = [
-      '62:["$","li","1234567890123456789",{"data-card":"article"}]',
-      'a1:["$","$L3d",null,{"href":"/en/rankings/articles/overseas/1234567890123456789","prefetch":false,"title":"A Real Long-form Essay","className":"line-clamp"}]',
-      'a2:{"src":"https://pbs.twimg.com/profile_images/example_normal.jpg","name":"Jane Writer","size":"xs","hiRes":false}],["$","$L3d",null,{"href":"/en/u/janewriter","className":"x"}]',
-      'a3:["$","a",null,{"href":"https://x.com/janewriter/status/1234567890123456789","target":"_blank"}]',
-    ].map(escapeFlight).join("\n");
+    return entries.map((entry, index) => [
+      `${index + 62}:["$","li","${entry.postId}",{"data-card":"article"}]`,
+      `a${index}t:["$","$L3d",null,{"href":"/en/rankings/articles/overseas/${entry.postId}","prefetch":false,"title":"${entry.title}","className":"line-clamp"}]`,
+      `a${index}a:{"src":"https://pbs.twimg.com/profile_images/example_normal.jpg","name":"${entry.name}","size":"xs","hiRes":false}],["$","$L3d",null,{"href":"/en/u/${entry.handle}","className":"x"}]`,
+      `a${index}x:["$","a",null,{"href":"https://x.com/${entry.handle}/status/${entry.postId}","target":"_blank"}]`,
+    ].join("\n")).map(escapeFlight).join("\n");
+  };
+
+  it("extracts auditable natural-person X long-form candidates from XWorkMind rankings", async () => {
+    const flight = xworkmindFlight([{
+      postId: "1234567890123456789",
+      handle: "janewriter",
+      name: "Jane Writer",
+      title: "A Real Long-form Essay",
+    }]);
     const entries = parseXWorkMindArticleRankingEntries(flight);
     assert.equal(entries.length, 1);
     assert.deepEqual(entries[0], {
@@ -509,6 +529,41 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[0]?.handle, "janewriter");
     assert.equal(result.candidates[0]?.primary_category, "x_articles");
     assert.equal(result.candidates[0]?.evidence[0]?.kind, "xworkmind_article");
+  });
+
+
+  it("preserves the best-ranked XWorkMind sort as rank provenance", async () => {
+    const target = {
+      postId: "1234567890123456789",
+      handle: "janewriter",
+      name: "Jane Writer",
+      title: "A Real Long-form Essay",
+    };
+    const other = {
+      postId: "2234567890123456789",
+      handle: "otherwriter",
+      name: "Other Writer",
+      title: "Other Essay",
+    };
+    const result = await fetchXWorkMindArticleCandidates({
+      sorts: ["bookmarks", "likes"],
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes("sort=bookmarks")) return new Response(xworkmindFlight([other, target]), { status: 200 });
+        if (url.includes("sort=likes")) return new Response(xworkmindFlight([target]), { status: 200 });
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    const candidate = result.candidates.find((entry) => entry.handle === "janewriter");
+    assert.equal(candidate.original_rank, 1);
+    assert.equal(candidate.topic, "likes");
+    assert.equal(candidate.article_url, target ? `https://x.com/janewriter/status/1234567890123456789` : null);
+    const targetEvidence = candidate.evidence.filter((entry) => entry.canonical_url === candidate.article_url);
+    assert.equal(targetEvidence.length, 1);
+    assert.equal(targetEvidence[0]?.original_rank, 1);
+    assert.equal(targetEvidence[0]?.topic, "likes");
   });
 
   it("does not count handle-only or organization X Article accounts as verified natural-person writers", () => {
@@ -638,6 +693,56 @@ describe("author cold-start selection", () => {
     assert.equal(second.enqueued, true);
     assert.equal(queue.sent.length, 2);
     assert.equal(queue.sent[1]?.feedUrl, "https://writer.example/new-feed.xml");
+  });
+
+
+  it("does not let a finished no-work dedup cooldown consume a cold-start slot", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+    const first = await enqueueAuthorEnrichJob(env, {
+      domain: "finished.example",
+      authorName: "Finished Writer",
+      handle: "finishedwriter",
+      profileUrl: "https://substack.com/@finishedwriter",
+      homepageUrl: "https://finished.example",
+      feedUrl: "https://finished.example/feed",
+      trigger: "cold_start",
+    });
+    assert.equal(first.enqueued, true);
+    const message = {
+      body: queue.sent[0],
+      attempts: 1,
+      ack() { this.acked = true; },
+      retry() { this.retried = true; },
+    };
+    await processAuthorEnrichQueueBatch([message], env, undefined, async () => {});
+    assert.equal(message.acked, true);
+
+    const mock = sharedPublicationMockFetch([
+      { name: "Finished Publication", baseUrl: "https://finished.example", ownerName: "Finished Writer", ownerHandle: "finishedwriter" },
+      { name: "Replacement Publication", baseUrl: "https://replacement.example", ownerName: "Replacement Writer", ownerHandle: "replacementwriter" },
+    ]);
+    const manifest = await runColdStartAuthorSelection(env, {
+      maxSelections: 2,
+      substackMaxCategories: 1,
+      substackMaxPagesPerCategory: 1,
+      substackMinIntervalMs: 0,
+      includeMedium: false,
+      includeTraditionalSitemaps: false,
+      includeXWorkMind: false,
+      includeKagiSmallWeb: false,
+      fetchImpl: mock.fetch,
+      nowIso: "2026-12-10T00:00:00.000Z",
+    });
+    const finished = manifest.entries.find((entry) => entry.author_name === "Finished Writer");
+    const replacement = manifest.entries.find((entry) => entry.author_name === "Replacement Writer");
+    assert.equal(finished.state, "queue_failed");
+    assert.equal(finished.queue_reason, "dedup_cooldown");
+    assert.equal(replacement.state, "queued");
+    assert.equal(manifest.selected_count, 1);
+    assert.equal(queue.sent.length, 2);
+    assert.equal(queue.sent[1]?.authorName, "Replacement Writer");
   });
 
   it("does not spend multiple cold-start slots on publications that resolve to the same registered author", async () => {

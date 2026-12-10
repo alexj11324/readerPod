@@ -859,6 +859,102 @@ async function fetchTextWithThrottle(
   return { status: resp.status, text: await resp.text() };
 }
 
+
+function extractPreloadedContributorArticleUrls(html: string, maxItems = 2): string[] {
+  const marker = "window.__PRELOADED_STATE__ = ";
+  const start = html.indexOf(marker);
+  if (start < 0) return [];
+  const jsonStart = start + marker.length;
+  const end = html.indexOf(";</script>", jsonStart);
+  if (end < 0) return [];
+  try {
+    const parsed = JSON.parse(html.slice(jsonStart, end)) as {
+      transformed?: { recentWork?: { items?: Array<{ contentType?: unknown; url?: unknown }> } };
+    };
+    return (parsed.transformed?.recentWork?.items || [])
+      .filter((item) => item && item.contentType === "article" && typeof item.url === "string")
+      .slice(0, maxItems)
+      .map((item) => item.url as string);
+  } catch {
+    return [];
+  }
+}
+
+function pushJsonLdAuthorNames(value: unknown, names: Set<string>): void {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) pushJsonLdAuthorNames(item, names);
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of ["author", "creator"]) {
+    const field = record[key];
+    if (!field) continue;
+    const items = Array.isArray(field) ? field : [field];
+    for (const item of items) {
+      if (typeof item === "string" && item.trim()) names.add(item.trim());
+      else if (item && typeof item === "object") {
+        const name = (item as Record<string, unknown>).name;
+        if (typeof name === "string" && name.trim()) names.add(name.trim());
+      }
+    }
+  }
+  for (const nested of Object.values(record)) {
+    if (nested && typeof nested === "object") pushJsonLdAuthorNames(nested, names);
+  }
+}
+
+function extractArticleBylineNames(html: string): string[] {
+  const names = new Set<string>();
+  for (const match of html.matchAll(/<meta\s+(?:name|property)=["'](?:author|article:author|parsely-author)["']\s+content=["']([^"']+)["'][^>]*>/gi)) {
+    const value = match[1]?.trim();
+    if (value) names.add(value);
+  }
+  for (const match of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      pushJsonLdAuthorNames(JSON.parse(match[1]), names);
+    } catch {
+      // Ignore malformed publisher metadata.
+    }
+  }
+  return Array.from(names);
+}
+
+async function hasTraditionalArchiveArticleByline(
+  profileHtml: string,
+  profileUrl: string,
+  authorName: string,
+  fetchImpl: FetchLike,
+  throttleState: { nextAt: number; minIntervalMs: number },
+  requestCounts: Record<string, number>
+): Promise<boolean> {
+  const authorKey = normalizeNameKey(authorName);
+  if (!authorKey) return false;
+  const articlePaths = extractPreloadedContributorArticleUrls(profileHtml, 2);
+  for (const articlePath of articlePaths) {
+    let articleUrl: string;
+    try {
+      articleUrl = new URL(articlePath, profileUrl).toString();
+    } catch {
+      continue;
+    }
+    requestCounts.traditional_archive_article = (requestCounts.traditional_archive_article || 0) + 1;
+    try {
+      const article = await fetchTextWithThrottle(
+        articleUrl,
+        fetchImpl,
+        throttleState,
+        "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"
+      );
+      if (article.status !== 200) continue;
+      if (extractArticleBylineNames(article.text).some((name) => normalizeNameKey(name) === authorKey)) return true;
+    } catch {
+      // Try the next archive item; failure remains fail-closed rather than positive evidence.
+    }
+  }
+  return false;
+}
+
 async function fetchTraditionalSitemapSourceCandidates(
   source: TraditionalMediaSitemapSource,
   sourceIndex: number,
@@ -930,14 +1026,24 @@ async function fetchTraditionalSitemapSourceCandidates(
       return;
     }
     if (source.parser !== "wordpress_author_at" && !extractJsonLdPersonDescription(profile.text)) {
-      rejected.push({
-        seed_key: seedKey,
-        author_name: authorName,
-        primary_domain: domain,
-        reason: "author_profile_biography_missing",
-        discovery_channel: "traditional_media_contributor_sitemap",
-      });
-      return;
+      const archiveBylineVerified = await hasTraditionalArchiveArticleByline(
+        profile.text,
+        entry.url,
+        authorName,
+        options.fetchImpl,
+        throttleState,
+        options.requestCounts
+      );
+      if (!archiveBylineVerified) {
+        rejected.push({
+          seed_key: seedKey,
+          author_name: authorName,
+          primary_domain: domain,
+          reason: "author_profile_biography_missing",
+          discovery_channel: "traditional_media_contributor_sitemap",
+        });
+        return;
+      }
     }
     candidates.push({
       seed_key: seedKey,
@@ -1109,11 +1215,22 @@ export async function fetchXWorkMindArticleCandidates(options: {
       };
       const existing = byHandle.get(handleKey);
       if (existing) {
-        if (existing.evidence.length < 5 && !existing.evidence.some((item) => item.canonical_url === evidence.canonical_url)) {
+        const sameArticleEvidence = existing.evidence.find((item) => item.canonical_url === evidence.canonical_url);
+        if (sameArticleEvidence) {
+          if (rank < (sameArticleEvidence.original_rank || Number.MAX_SAFE_INTEGER)) {
+            sameArticleEvidence.original_rank = rank;
+            sameArticleEvidence.topic = sort;
+            sameArticleEvidence.observed_at = observedAt;
+          }
+        } else if (existing.evidence.length < 5) {
           existing.evidence.push(evidence);
         }
         existing.input_priority = Math.min(existing.input_priority, 25_000 + rank);
-        existing.original_rank = Math.min(existing.original_rank || rank, rank);
+        if (rank < (existing.original_rank || Number.MAX_SAFE_INTEGER)) {
+          existing.original_rank = rank;
+          existing.topic = sort;
+          existing.article_url = entry.articleUrl;
+        }
         return;
       }
       byHandle.set(handleKey, {
@@ -1525,6 +1642,14 @@ function coldStartMissingFields(entry: {
   return missing;
 }
 
+function enrichmentJobQueuedOrInProgress(result: {
+  enqueued: boolean;
+  reason: string;
+  dedupStatus?: "completed" | "failed" | "queued";
+}): boolean {
+  return result.enqueued || (result.reason === "dedup_cooldown" && result.dedupStatus !== "completed" && result.dedupStatus !== "failed");
+}
+
 export async function runColdStartAuthorSelection(
   env: AuthorRegistryEnv,
   options: {
@@ -1728,7 +1853,7 @@ export async function runColdStartAuthorSelection(
         trigger: "cold_start",
         forceRefresh: true,
       });
-      const queuedOrInProgress = queued.enqueued || queued.reason === "dedup_cooldown";
+      const queuedOrInProgress = enrichmentJobQueuedOrInProgress(queued);
       if (queued.enqueued) queuedCount += 1;
       else if (!queuedOrInProgress) queueFailed += 1;
       if (queuedOrInProgress) {
@@ -1760,7 +1885,7 @@ export async function runColdStartAuthorSelection(
       trigger: "cold_start",
       forceRefresh: false,
     });
-    const queuedOrInProgress = queued.enqueued || queued.reason === "dedup_cooldown";
+    const queuedOrInProgress = enrichmentJobQueuedOrInProgress(queued);
     if (queued.enqueued) queuedCount += 1;
     else if (!queuedOrInProgress) queueFailed += 1;
     if (queuedOrInProgress) {
