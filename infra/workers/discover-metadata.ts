@@ -455,14 +455,18 @@ async function processOneMetadataTask(
   } else {
     coverResolution = await resolveAndProbeCover(metadata);
     state =
-      coverResolution.failureKind === "none"
-        ? "succeeded"
-        : coverResolution.failureKind === "access_restricted"
-          ? "access_restricted"
-          : coverResolution.failureKind === "transient"
-            ? "retryable_failed"
-            : "no_cover";
-    failureReason = coverResolution.reason;
+      metadata.access_state === "access_restricted"
+        ? "access_restricted"
+        : coverResolution.failureKind === "none"
+          ? "succeeded"
+          : coverResolution.failureKind === "access_restricted"
+            ? "access_restricted"
+            : coverResolution.failureKind === "transient"
+              ? "retryable_failed"
+              : "no_cover";
+    failureReason = metadata.access_state === "access_restricted"
+      ? metadata.failure_reason || coverResolution.reason || "origin_access_restricted"
+      : coverResolution.reason;
   }
   const cover = coverResolution.cover;
 
