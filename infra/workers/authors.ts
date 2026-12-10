@@ -5489,7 +5489,7 @@ async function enrichMultiAuthorWriter(
           if (postLayer1.rsshubRoute && !rsshubRoute) {
             rsshubRoute = postLayer1.rsshubRoute;
             rsshubRouteSourceUrl = layer1DiscoveryRecoveredWorks(postLayer1)
-              ? postLayer1.rsshubRouteSourceUrl || fc.profileUrl || null
+              ? postLayer1.rsshubRouteSourceUrl || null
               : null;
           }
           if (

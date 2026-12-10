@@ -840,6 +840,50 @@ describe("primary bibliography source provenance", () => {
     }
   });
 
+  it("keeps sameAs X route provenance off the primary publisher even when timeline entries exist", async () => {
+    const originalFetch = globalThis.fetch;
+    const xUrl = "https://x.com/svenbeckert";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://rsshub.test/api/radar/rules") return new Response("Not Found", { status: 404 });
+        if (url === "https://rsshub.test/twitter/user/svenbeckert") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>X</title><item><title>Post</title><link>https://x.com/svenbeckert/status/1</link><dc:creator>Sven Beckert</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await discoverAuthorViaLayer1(
+        {
+          domain: "aeon.co",
+          authorName: "Sven Beckert",
+          isPersonalSite: false,
+          profileUrl: "https://aeon.co/users/sven-beckert",
+          sameAs: [xUrl],
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.test" }
+      );
+      assert.equal(result.rsshubRoute, "/twitter/user/svenbeckert");
+      assert.equal(result.rsshubRouteSourceUrl, xUrl);
+      assert.ok(result.articles.length > 0, "the regression requires route items so metadata-only filtering is not the reason for rejection");
+      assert.equal(
+        didFetchPrimaryBibliographySource({
+          domain: "aeon.co",
+          profileUrl: "https://aeon.co/users/sven-beckert",
+          feedUrl: null,
+          rsshubRoute: result.rsshubRoute,
+          rsshubRouteSourceUrl: result.rsshubRouteSourceUrl,
+          fetchedPageUrls: [],
+        }),
+        false
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("rejects secondary-publisher RSSHub route provenance as primary-source evidence", () => {
     assert.equal(
       didFetchPrimaryBibliographySource({
