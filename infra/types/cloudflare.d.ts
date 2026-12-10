@@ -48,10 +48,27 @@ interface R2ObjectBody {
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 
+interface R2Object {
+  key: string;
+}
+
+interface R2Objects {
+  objects: R2Object[];
+  truncated: boolean;
+  cursor?: string;
+}
+
+interface R2ListOptions {
+  prefix?: string;
+  limit?: number;
+  cursor?: string;
+}
+
 interface R2Bucket {
   get(key: string): Promise<R2ObjectBody | null>;
   put(key: string, value: unknown, options?: R2PutOptions): Promise<unknown>;
   delete(keys: string | string[]): Promise<void>;
+  list(options?: R2ListOptions): Promise<R2Objects>;
 }
 
 interface QueueSendOptions {

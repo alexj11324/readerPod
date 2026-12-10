@@ -12,8 +12,9 @@ from uuid import UUID
 
 import feedparser
 import httpx
-from django.db import transaction
+from django.db import DatabaseError, connection, transaction
 from django.db.models import Q, QuerySet
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
@@ -480,9 +481,14 @@ def record_engagement_event(
     except CatalogItem.DoesNotExist:
         return False
 
+    allowed_access_states = {
+        CanonicalArticle.AccessState.PUBLIC_FULL,
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        CanonicalArticle.AccessState.METADATA_ONLY,
+    }
     if (
         item.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC
-        or item.article.access_state != CanonicalArticle.AccessState.PUBLIC_FULL
+        or item.article.access_state not in allowed_access_states
     ):
         return False
 
@@ -510,9 +516,105 @@ def record_engagement_event(
     return not is_anomaly
 
 
+_POSITIVE_URL_SIGNAL_EVENT_TYPES: dict[str, str] = {
+    "open": UserSignal.EventType.VALID_READ,
+    "save": UserSignal.EventType.FAVORITE,
+    "thumbs_up": UserSignal.EventType.FAVORITE,
+}
+_NEGATIVE_URL_SIGNALS = {"thumbs_down", "dismiss"}
+_UNDO_URL_SIGNALS = {"undo_not_interested"}
+
+
+def record_discover_url_signal(
+    *,
+    user: UserProfile,
+    item_url: str,
+    signal: str,
+    dwell_seconds: int | None = None,
+    now: datetime | None = None,
+    occurred_at: datetime | None = None,
+) -> bool:
+    """Record an Edge Discover URL signal against the canonical PostgreSQL catalog item."""
+    normalized_signal = signal.strip().lower()
+    if (
+        normalized_signal not in _POSITIVE_URL_SIGNAL_EVENT_TYPES
+        and normalized_signal not in _NEGATIVE_URL_SIGNALS
+        and normalized_signal not in _UNDO_URL_SIGNALS
+    ):
+        return False
+    try:
+        canonical_url = assert_safe_public_url(item_url, resolve_dns=False)
+        _, url_hash = canonicalize_url(canonical_url)
+    except UnsafeURLError:
+        return False
+
+    item = (
+        CatalogItem.objects.select_related("article")
+        .filter(
+            article__url_hash=url_hash,
+            is_dead_link=False,
+            is_suppressed=False,
+        )
+        .first()
+    )
+    if item is None:
+        return False
+
+    if normalized_signal in _NEGATIVE_URL_SIGNALS:
+        return submit_feedback(
+            user=user,
+            action="not_interested",
+            target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+            target_value=str(item.id),
+            event_at=occurred_at or now,
+        )
+    if normalized_signal in _UNDO_URL_SIGNALS:
+        return submit_feedback(
+            user=user,
+            action="undo_not_interested",
+            target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+            target_value=str(item.id),
+            event_at=occurred_at or now,
+        )
+
+    return record_engagement_event(
+        user=user,
+        catalog_item_id=item.id,
+        event_type=_POSITIVE_URL_SIGNAL_EVENT_TYPES[normalized_signal],
+        dwell_seconds=dwell_seconds,
+        now=now,
+    )
+
+
 def get_or_create_preferences(user: UserProfile) -> UserPreference:
     pref, _ = UserPreference.objects.get_or_create(user=user)
     return pref
+
+
+def get_dismissed_article_urls(user: UserProfile | None) -> list[str]:
+    """Resolve canonical URLs for article-level Discover dismissals stored as catalog/article UUIDs."""
+    if user is None:
+        return []
+    raw_values = list(
+        UserDiscoveryFeedback.objects.filter(
+            user=user,
+            target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+            feedback_kind="not_interested",
+        ).values_list("target_value", flat=True)
+    )
+    uuid_values: list[UUID] = []
+    for raw in raw_values:
+        try:
+            uuid_values.append(UUID(str(raw)))
+        except (TypeError, ValueError):
+            continue
+    if not uuid_values:
+        return []
+    return list(
+        CatalogItem.objects.filter(Q(id__in=uuid_values) | Q(article_id__in=uuid_values)).values_list(
+            "canonical_url", flat=True
+        )
+    )
 
 
 def get_dismissed_counts(user: UserProfile) -> dict[str, int]:
@@ -523,7 +625,7 @@ def get_dismissed_counts(user: UserProfile) -> dict[str, int]:
         UserDiscoveryFeedback.TargetType.SOURCE: "sources",
         UserDiscoveryFeedback.TargetType.TOPIC: "topics",
     }
-    for fb in UserDiscoveryFeedback.objects.filter(user=user):
+    for fb in UserDiscoveryFeedback.objects.filter(user=user, feedback_kind="not_interested"):
         key = mapping.get(fb.target_type)
         if key:
             counts[key] += 1
@@ -556,8 +658,9 @@ def submit_feedback(
     action: str,
     target_type: str,
     target_value: str,
+    event_at: datetime | None = None,
 ) -> bool:
-    """Apply or undo 'Not Interested' feedback idempotently and immediately invalidate snapshots."""
+    """Apply ordered 'Not Interested' feedback idempotently, preserving undo tombstones."""
     clean_value = target_value.strip()
     if target_type in {
         UserDiscoveryFeedback.TargetType.AUTHOR,
@@ -567,24 +670,40 @@ def submit_feedback(
     elif target_type == UserDiscoveryFeedback.TargetType.SOURCE:
         clean_value = clean_value.lower()
 
-    if action == "not_interested":
-        UserDiscoveryFeedback.objects.get_or_create(
+    if action not in {"not_interested", "undo_not_interested"}:
+        raise ValueError(f"Unsupported feedback action: {action}")
+
+    occurred_at = event_at or timezone.now()
+    with transaction.atomic():
+        feedback, created = UserDiscoveryFeedback.objects.get_or_create(
             user=user,
             target_type=target_type,
             target_value=clean_value,
-            defaults={"feedback_kind": "not_interested"},
+            defaults={"feedback_kind": action, "event_at": occurred_at},
         )
-        _invalidate_user_snapshots(user)
-        return True
-    if action == "undo_not_interested":
-        UserDiscoveryFeedback.objects.filter(
-            user=user,
-            target_type=target_type,
-            target_value=clean_value,
-        ).delete()
-        _invalidate_user_snapshots(user)
-        return True
-    raise ValueError(f"Unsupported feedback action: {action}")
+        if not created:
+            # Serialize check-and-update on the canonical row. Without the row lock, two
+            # at-least-once deliveries can both pass the timestamp check against the old row
+            # and then write back in the wrong commit order.
+            feedback = UserDiscoveryFeedback.objects.select_for_update().get(pk=feedback.pk)
+            if feedback.event_at is not None:
+                stale = occurred_at < feedback.event_at
+                if (
+                    occurred_at == feedback.event_at
+                    and action == "not_interested"
+                    and feedback.feedback_kind == "undo_not_interested"
+                ):
+                    # iOS timestamps may only have second precision. A corrective undo wins an
+                    # otherwise ambiguous tie over a dismissal retry rather than re-hiding the card.
+                    stale = True
+                if stale:
+                    return True
+            if feedback.feedback_kind != action or feedback.event_at != occurred_at:
+                feedback.feedback_kind = action
+                feedback.event_at = occurred_at
+                feedback.save(update_fields=["feedback_kind", "event_at", "updated_at"])
+    _invalidate_user_snapshots(user)
+    return True
 
 
 def reset_personalization(user: UserProfile, scope: str) -> UserPreference:
@@ -644,7 +763,7 @@ def _load_suppression_filter(user: UserProfile | None) -> _SuppressionFilter:
     authors: set[str] = set()
     sources: set[str] = set()
     topics: set[str] = set()
-    for fb in UserDiscoveryFeedback.objects.filter(user=user):
+    for fb in UserDiscoveryFeedback.objects.filter(user=user, feedback_kind="not_interested"):
         if fb.target_type == UserDiscoveryFeedback.TargetType.ARTICLE:
             articles.add(fb.target_value)
         elif fb.target_type == UserDiscoveryFeedback.TargetType.AUTHOR:
@@ -883,14 +1002,164 @@ def _get_user_recent_signals(user: UserProfile, pref: UserPreference) -> list[Us
 
 STAGE1_RECALL_LIMIT = 100
 SQL_BOUNDED_RECALL_LIMIT = 150
-_LEXICAL_TOKEN_RE = re.compile(r"[a-z0-9\u4e00-\u9fff]{3,}")
+_LEXICAL_TOKEN_RE = re.compile(r"[a-z0-9\u4e00-\u9fff]{2,}")
 _LEXICAL_STOPWORDS = frozenset(
-    {"the", "and", "for", "that", "with", "from", "this", "into", "about", "what", "how", "why", "are"}
+    {
+        "the", "and", "for", "that", "with", "from", "this", "into", "about", "what",
+        "how", "why", "are", "you", "your", "its", "our", "their", "was", "were",
+        "will", "would", "can", "could", "has", "have", "had", "not", "or", "but",
+        "all", "new",
+    }
 )
 
 
 def _tokenize_text(text: str) -> set[str]:
     return {t for t in _LEXICAL_TOKEN_RE.findall((text or "").lower()) if t not in _LEXICAL_STOPWORDS}
+
+
+@dataclass(frozen=True)
+class BM25RecallHit:
+    """Bounded managed-BM25 lexical recall hit with normalized relevance evidence."""
+
+    item: CatalogItem
+    relative_score: float
+    evidence: str
+
+
+def _ordered_lexical_query_terms(texts: list[str], max_terms: int = 8) -> list[str]:
+    """Build a bounded, TINQL-safe OR term list from internal interest/anchor evidence."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        for token in _LEXICAL_TOKEN_RE.findall((text or "").lower()):
+            if token in _LEXICAL_STOPWORDS or token in seen:
+                continue
+            seen.add(token)
+            terms.append(token)
+            if len(terms) >= max_terms:
+                return terms
+    return terms
+
+
+def _build_tinql_query(terms: list[str]) -> str:
+    """Build a precision-conscious TINQL query from pre-sanitized lowercase terms."""
+    # Explicit ^1.0 boosts preserve dense-but-valid query terms in TIN scoring without changing
+    # their relative weights; unboosted dense terms are elided from tin.score by design.
+    boosted_terms = [f"{term}^1.0" for term in terms]
+    if len(boosted_terms) >= 3:
+        return f"AT LEAST 2 OF [{' '.join(boosted_terms)}]"
+    return " OR ".join(boosted_terms)
+
+
+def _tin_index_rows_ready(rows: list[tuple[str, bool, bool]]) -> bool:
+    states = {name: (valid, ready) for name, valid, ready in rows}
+    return all(
+        states.get(name) == (True, True)
+        for name in ("discovery_catalog_title_tin", "discovery_catalog_summary_tin")
+    )
+
+
+def _tin_indexes_available() -> bool:
+    if connection.vendor != "postgresql":
+        return False
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT cls.relname, idx.indisvalid, idx.indisready "
+                "FROM pg_class cls "
+                "JOIN pg_namespace ns ON ns.oid = cls.relnamespace "
+                "JOIN pg_index idx ON idx.indexrelid = cls.oid "
+                "WHERE ns.nspname = 'public' "
+                "AND cls.relname IN ('discovery_catalog_title_tin', 'discovery_catalog_summary_tin')"
+            )
+            rows = cursor.fetchall()
+    except DatabaseError:
+        return False
+    return _tin_index_rows_ready(rows)
+
+
+def _bm25_candidate_recall(
+    *,
+    base_qs: QuerySet[CatalogItem],
+    query_texts: list[str],
+    exclude_ids: set[UUID],
+    suppression: _SuppressionFilter,
+    limit: int = SQL_BOUNDED_RECALL_LIMIT,
+) -> list[BM25RecallHit]:
+    """Recall qualified historical catalog rows through PlanetScale TIN BM25 (managed inverted index).
+
+    TIN is intentionally unavailable in plain local PostgreSQL/SQLite test databases unless the
+    TIN-compatible Lead extension is installed. In those environments Discover degrades to the
+    indexed SQL recall channels, exactly as it must if the managed index is unavailable.
+    """
+    terms = _ordered_lexical_query_terms(query_texts)
+    if not terms or not _tin_indexes_available():
+        return []
+    tinql = _build_tinql_query(terms)
+    raw_limit = max(1, min(250, limit * 2))
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.id,
+                       tin.score(c.ctid) AS bm25_score,
+                       tin.score(c.ctid) / NULLIF(tin.max_score(c.ctid), 0) AS bm25_relative
+                FROM discovery_catalog_item c
+                JOIN library_canonical_article a ON a.id = c.article_id
+                WHERE ((c.title ==> %s) OR (c.summary ==> %s))
+                  AND c.is_dead_link = FALSE
+                  AND c.is_suppressed = FALSE
+                  AND c.canonical_duplicate_of_id IS NULL
+                  AND c.triage_action IN ('pass', 'downrank', 'uncertain')
+                  AND c.rights_state <> 'withdrawn'
+                  AND a.visibility_zone = 'public'
+                  AND a.access_state IN ('public_full', 'paywall_preview', 'metadata_only')
+                ORDER BY bm25_score DESC, c.id
+                LIMIT %s
+                """,
+                [tinql, tinql, raw_limit],
+            )
+            rows = cursor.fetchall()
+    except DatabaseError as exc:
+        logger.warning(
+            "Discover BM25 recall unavailable; falling back to indexed SQL recall: %s", exc
+        )
+        return []
+
+    ids = [row[0] for row in rows]
+    items_by_id = {item.id: item for item in base_qs.filter(id__in=ids)[:250]}
+    hits: list[BM25RecallHit] = []
+    for item_id, _raw_score, relative_score in rows:
+        item = items_by_id.get(item_id)
+        if item is None or item.id in exclude_ids or suppression.is_suppressed(item):
+            continue
+        hits.append(
+            BM25RecallHit(
+                item=item,
+                relative_score=max(0.0, min(1.0, float(relative_score or 0.0))),
+                evidence="bm25_title_summary",
+            )
+        )
+        if len(hits) >= max(1, min(limit, 150)):
+            break
+    return hits
+
+
+def _merge_recall_items(
+    bounded_pool: list[CatalogItem], bm25_hits: list[BM25RecallHit]
+) -> list[CatalogItem]:
+    """Union bounded SQL and BM25 recall channels without unbounded scans or duplicate candidates."""
+    merged: list[CatalogItem] = []
+    seen: set[UUID] = set()
+    for item in bounded_pool:
+        if item.id not in seen:
+            seen.add(item.id)
+            merged.append(item)
+    for hit in bm25_hits:
+        if hit.item.id not in seen:
+            seen.add(hit.item.id)
+            merged.append(hit.item)
+    return merged
 
 
 def _active_discover_base_qs() -> QuerySet[CatalogItem]:
@@ -930,9 +1199,60 @@ def _sql_bounded_candidate_recall(
         ref_now = now or timezone.now()
         cutoff = ref_now - timedelta(days=max_age_days)
         qs = qs.filter(Q(published_at__gte=cutoff) | Q(published_at__isnull=True, discovered_at__gte=cutoff))
-    bounded_rows = list(qs.order_by("-published_at", "-discovered_at")[: max(1, min(limit, 250))])
+    bounded_rows = list(
+        qs.annotate(_catalog_recency_at=Coalesce("published_at", "discovered_at"))
+        .order_by("-_catalog_recency_at", "-discovered_at")[: max(1, min(limit, 250))]
+    )
     return [item for item in bounded_rows if not suppression.is_suppressed(item)]
 
+
+
+def _json_metadata_candidate_recall(
+    *,
+    base_qs: QuerySet[CatalogItem],
+    topic_slugs: list[str] | None = None,
+    author_slugs: list[str] | None = None,
+    exclude_ids: set[UUID],
+    suppression: _SuppressionFilter,
+    limit: int = SQL_BOUNDED_RECALL_LIMIT,
+) -> list[CatalogItem]:
+    """Bounded PostgreSQL JSONB recall for exact long-term topic/author affinity evidence.
+
+    SQLite and non-PostgreSQL test databases intentionally return an empty channel because Django's
+    JSON `contains` lookup is PostgreSQL-specific there; production uses the GIN indexes added in
+    migration 0010 rather than scanning the catalog in Python.
+    """
+    if connection.vendor != "postgresql":
+        return []
+    condition = Q()
+    has_condition = False
+    for slug in list(dict.fromkeys(topic_slugs or []))[:12]:
+        condition |= Q(topics__contains=[slug])
+        has_condition = True
+    for slug in list(dict.fromkeys(author_slugs or []))[:12]:
+        condition |= Q(authors__contains=[{"slug": slug}])
+        has_condition = True
+    if not has_condition:
+        return []
+    qs = base_qs.filter(condition)
+    if exclude_ids:
+        qs = qs.exclude(id__in=list(exclude_ids))
+    rows = list(
+        qs.annotate(_catalog_recency_at=Coalesce("published_at", "discovered_at"))
+        .order_by("-_catalog_recency_at", "-discovered_at")[: max(1, min(limit, 250))]
+    )
+    return [item for item in rows if not suppression.is_suppressed(item)]
+
+
+def _merge_plain_recall_items(existing: list[CatalogItem], additional: list[CatalogItem]) -> list[CatalogItem]:
+    """Union another bounded recall channel without duplicate candidates."""
+    seen = {item.id for item in existing}
+    merged = list(existing)
+    for item in additional:
+        if item.id not in seen:
+            seen.add(item.id)
+            merged.append(item)
+    return merged
 
 
 def _assemble_section_candidates(
@@ -944,6 +1264,7 @@ def _assemble_section_candidates(
     suppression: _SuppressionFilter,
     now: datetime,
     jev_client: JevDecisionClient | None = None,
+    preferred_topics_override: list[str] | None = None,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
     """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
     base_qs = _active_discover_base_qs()
@@ -1066,14 +1387,17 @@ def _assemble_section_candidates(
                 )
         return candidates, None
 
-    # Personalized sections require authenticated user with personalization_enabled=True
-    if user is None or pref is None or not pref.personalization_enabled:
+    # Personalized history sections require an authenticated user, while explicit query topics
+    # may seed For You for cold-start/anonymous callers just as the Edge serving layer did.
+    personalization_allowed = pref is None or pref.personalization_enabled
+    explicit_topics = set(normalize_topics(preferred_topics_override)) if personalization_allowed else set()
+    if (user is None or pref is None or not pref.personalization_enabled) and not explicit_topics:
         return [], None
 
     read_item_ids = {sig.catalog_item_id for sig in recent_signals}
 
     if section_key == "for_you":
-        preferred_topics = set(normalize_topics(pref.preferred_topics))
+        preferred_topics = explicit_topics or set(normalize_topics(pref.preferred_topics if pref else []))
         if not recent_signals and not preferred_topics:
             return [], None
 
@@ -1090,7 +1414,8 @@ def _assemble_section_candidates(
             for a in normalize_authors(sig.catalog_item.authors):
                 author_affinity[a["slug"]] = author_affinity.get(a["slug"], 0.0) + w
 
-        # Bounded SQL recall across the FULL qualified recent catalog (NOT truncated to Top Picks!)
+        # Multi-channel recall across the qualified long-term catalog: indexed SQL recency plus
+        # managed PlanetScale TIN BM25 lexical evidence. Neither channel is truncated to Top Picks.
         bounded_pool = _sql_bounded_candidate_recall(
             base_qs=base_qs,
             exclude_ids=read_item_ids,
@@ -1098,9 +1423,30 @@ def _assemble_section_candidates(
             limit=SQL_BOUNDED_RECALL_LIMIT,
             now=now,
         )
+        interest_texts = list(preferred_topics)
+        for sig in recent_signals[:5]:
+            interest_texts.extend([sig.catalog_item.title, sig.catalog_item.summary[:400]])
+        bm25_hits = _bm25_candidate_recall(
+            base_qs=base_qs,
+            query_texts=interest_texts,
+            exclude_ids=read_item_ids,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+        )
+        bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
+        recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
+        structured_hits = _json_metadata_candidate_recall(
+            base_qs=base_qs,
+            topic_slugs=sorted(topic_affinity, key=topic_affinity.get, reverse=True),
+            author_slugs=sorted(author_affinity, key=author_affinity.get, reverse=True),
+            exclude_ids=read_item_ids,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+        )
+        recall_pool = _merge_plain_recall_items(recall_pool, structured_hits)
 
         pre_ranked: list[tuple[float, CatalogItem, dict[str, Any]]] = []
-        for item in bounded_pool:
+        for item in recall_pool:
             matched_topics = [
                 slugify_token(str(t))
                 for t in (item.topics or [])
@@ -1111,7 +1457,8 @@ def _assemble_section_candidates(
                 a for a in normalize_authors(item.authors) if a["slug"] in author_affinity
             ]
             author_score = sum(author_affinity[a["slug"]] for a in matched_authors)
-            if topic_score <= 0.0 and author_score <= 0.0:
+            lexical_score = bm25_by_id.get(item.id, 0.0)
+            if topic_score <= 0.0 and author_score <= 0.0 and lexical_score <= 0.0:
                 continue
 
             rf = item.ranking_features or {}
@@ -1124,6 +1471,7 @@ def _assemble_section_candidates(
                 triage_action=item.triage_action,
                 topic_affinity=topic_score,
                 author_affinity=author_score,
+                lexical_relevance=lexical_score,
                 source_prior=float(rf.get("source_prior") or 0.5),
             )
             if matched_authors and author_score >= topic_score:
@@ -1133,10 +1481,17 @@ def _assemble_section_candidates(
                     "is_external_signal": False,
                     "anchor_article_id": None,
                 }
-            else:
+            elif matched_topics:
                 reason = {
                     "reason_type": "topic_match",
                     "label": f"Matches your interest in {matched_topics[0]}",
+                    "is_external_signal": False,
+                    "anchor_article_id": None,
+                }
+            else:
+                reason = {
+                    "reason_type": "lexical_interest_match",
+                    "label": "Matches your long-term reading interests",
                     "is_external_signal": False,
                     "anchor_article_id": None,
                 }
@@ -1192,9 +1547,18 @@ def _assemble_section_candidates(
             limit=SQL_BOUNDED_RECALL_LIMIT,
             now=now,
         )
+        bm25_hits = _bm25_candidate_recall(
+            base_qs=base_qs,
+            query_texts=[anchor.title, anchor.summary[:600]],
+            exclude_ids=exclude_ids,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+        )
+        bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
+        recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
 
         scored_related: list[tuple[float, CatalogItem, dict[str, Any]]] = []
-        for item in bounded_pool:
+        for item in recall_pool:
             rel_row = persisted_related.get(item.id)
             if rel_row is not None and rel_row.validated_duplicate:
                 continue
@@ -1202,12 +1566,14 @@ def _assemble_section_candidates(
             item_tokens = _tokenize_text(f"{item.title} {item.summary}")
             lex_overlap = len(anchor_tokens & item_tokens)
             jev_rel_score = rel_row.related_score if rel_row is not None else 0.0
-            if overlap == 0 and lex_overlap < 2 and jev_rel_score < 0.45:
+            bm25_score = bm25_by_id.get(item.id, 0.0)
+            if overlap == 0 and lex_overlap < 2 and jev_rel_score < 0.45 and bm25_score < 0.25:
                 continue
 
             rf = item.ranking_features or {}
             score = (
                 (jev_rel_score * 3.5)
+                + (bm25_score * 2.4)
                 + (overlap * 1.3)
                 + (min(lex_overlap, 6) * 0.45)
                 + compute_discover_rank_score(
@@ -1257,8 +1623,16 @@ def _assemble_section_candidates(
             limit=SQL_BOUNDED_RECALL_LIMIT,
             now=now,
         )
+        author_hits = _json_metadata_candidate_recall(
+            base_qs=base_qs,
+            author_slugs=list(read_authors.keys()),
+            exclude_ids=read_item_ids,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+        )
+        recall_pool = _merge_plain_recall_items(bounded_pool, author_hits)
         candidates = []
-        for item in bounded_pool:
+        for item in recall_pool:
             matched = [a for a in normalize_authors(item.authors) if a["slug"] in read_authors]
             if matched:
                 candidates.append(
@@ -1300,6 +1674,7 @@ def build_discover_feed(
     now: datetime | None = None,
     jev_client: JevDecisionClient | None = None,
     include_cached_translations: bool = False,
+    query_topics: list[str] | None = None,
 ) -> dict[str, Any]:
     """Assemble the Discover V2 feed using SQL-bounded recall + TypeSafe Jev (ZERO embeddings / Google Ranking / auto-translation)."""
     ts = now or timezone.now()
@@ -1307,6 +1682,8 @@ def build_discover_feed(
     recent_signals = _get_user_recent_signals(user, pref) if (user and pref) else []
     suppression = _load_suppression_filter(user)
     personalization_state = determine_personalization_state(user, pref, recent_signals)
+    if query_topics and personalization_state.startswith("cold_start"):
+        personalization_state = "personalized"
 
     saved_article_ids: set[UUID] = set()
     if user is not None:
@@ -1326,6 +1703,7 @@ def build_discover_feed(
             suppression=suppression,
             now=ts,
             jev_client=jev_client,
+            preferred_topics_override=query_topics,
         )
         capped = _apply_diversity_cap(
             candidates,
@@ -1382,6 +1760,7 @@ def build_discover_feed(
         "personalization_state": personalization_state,
         "generated_at": ts,
         "sections": sections_payload,
+        "dismissed_article_urls": get_dismissed_article_urls(user),
     }
 
     # Persist snapshot for active users / cold-start (invalidated immediately on feedback/preferences/reset)
@@ -1436,6 +1815,7 @@ def get_discover_section_page(
     now: datetime | None = None,
     jev_client: JevDecisionClient | None = None,
     include_cached_translations: bool = False,
+    query_topics: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return a paginated 'See All' list for a single Discover section with diversity cap."""
     if section_key not in SECTION_META:
@@ -1454,6 +1834,7 @@ def get_discover_section_page(
         suppression=suppression,
         now=ts,
         jev_client=jev_client,
+        preferred_topics_override=query_topics,
     )
     capped_candidates = _apply_diversity_cap(
         candidates,
@@ -1500,6 +1881,7 @@ def get_related_catalog_items(
     *,
     anchor_item: CatalogItem | None = None,
     article_id: UUID | None = None,
+    anchor_url: str | None = None,
     user: UserProfile | None = None,
     limit: int = 5,
     preferred_lang: str | None = None,
@@ -1513,6 +1895,13 @@ def get_related_catalog_items(
     anchor = anchor_item
     if anchor is None and article_id is not None:
         anchor = base_qs.filter(article_id=article_id).first()
+    if anchor is None and anchor_url:
+        try:
+            safe_url = assert_safe_public_url(anchor_url, resolve_dns=False)
+            _canonical_url, url_hash = canonicalize_url(safe_url)
+        except (UnsafeURLError, ValueError):
+            return []
+        anchor = base_qs.filter(article__url_hash=url_hash).first()
     if anchor is None:
         return []
     # Never share/expose Zone B/C private anchors via public related lookup
@@ -1543,6 +1932,15 @@ def get_related_catalog_items(
         limit=SQL_BOUNDED_RECALL_LIMIT,
         now=ts,
     )
+    bm25_hits = _bm25_candidate_recall(
+        base_qs=base_qs,
+        query_texts=[anchor.title, anchor.summary],
+        exclude_ids=exclude_ids,
+        suppression=suppression,
+        limit=SQL_BOUNDED_RECALL_LIMIT,
+    )
+    bm25_score_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
+    bounded_pool = _merge_recall_items(bounded_pool, bm25_hits)
 
     anchor_topics = set(normalize_topics(anchor.topics))
     anchor_authors = {a["slug"] for a in normalize_authors(anchor.authors)}
@@ -1559,7 +1957,14 @@ def get_related_catalog_items(
         ]
         lex_overlap = len(anchor_tokens & _tokenize_text(f"{item.title} {item.summary}"))
         jev_rel_score = rel_row.related_score if rel_row is not None else 0.0
-        if not matched_topics and not matched_authors and lex_overlap < 2 and jev_rel_score < 0.45:
+        bm25_score = bm25_score_by_id.get(item.id, 0.0)
+        if (
+            not matched_topics
+            and not matched_authors
+            and lex_overlap < 2
+            and bm25_score < 0.25
+            and jev_rel_score < 0.45
+        ):
             continue
 
         rf = item.ranking_features or {}
@@ -1568,6 +1973,7 @@ def get_related_catalog_items(
             + (len(matched_topics) * 1.3)
             + (len(matched_authors) * 1.6)
             + (min(lex_overlap, 6) * 0.45)
+            + (bm25_score * 1.8)
             + compute_discover_rank_score(
                 published_at=item.published_at,
                 discovered_at=item.discovered_at,

@@ -21,21 +21,167 @@ export interface DiscoverCatalogPgSyncQueueMessage {
   canonical_urls?: string[];
 }
 
+
+function catalogSyncOutboxKey(syncKey: string): string {
+  return `discover/pg_sync_outbox/${encodeURIComponent(syncKey)}.json`;
+}
+
+interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMessage {
+  captured_items?: DiscoverCatalogArticle[];
+}
+
+async function captureCatalogItemsForOutbox(
+  env: DiscoverCatalogPgSyncEnv,
+  canonicalUrls?: string[]
+): Promise<DiscoverCatalogArticle[]> {
+  if (!env.CONTENT_BUCKET) return [];
+  const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
+  if (!object) return [];
+  const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
+  const items = Array.isArray(snapshot.items) ? snapshot.items : [];
+  if (!canonicalUrls || canonicalUrls.length === 0) return items;
+  const wanted = new Set(canonicalUrls);
+  return items.filter((item) => wanted.has(item.canonical_url));
+}
+
+async function readCatalogSyncOutboxRecord(
+  env: DiscoverCatalogPgSyncEnv,
+  syncKey: string
+): Promise<DiscoverCatalogSyncOutboxRecord | null> {
+  if (!env.CONTENT_BUCKET) return null;
+  // Transient R2/read/parse failures must propagate to the queue retry path. Treating them as a
+  // missing record would let the consumer delete the only durable copy of rotated-out articles.
+  const object = await env.CONTENT_BUCKET.get(catalogSyncOutboxKey(syncKey));
+  if (!object) return null;
+  const parsed = (await object.json()) as DiscoverCatalogSyncOutboxRecord;
+  return parsed && parsed.kind === "discover_catalog_pg_sync" ? parsed : null;
+}
+
+export interface DiscoverUserSignalQueueMessage {
+  kind: "discover_user_signal";
+  queued_at: string;
+  api_user_id: string;
+  item_url: string;
+  signal: "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss" | "undo_not_interested";
+  timestamp?: string;
+  section?: string;
+  topics?: string[];
+  source_domain?: string;
+}
+
 function backendConfigured(env: DiscoverCatalogPgSyncEnv): boolean {
   return Boolean(env.DJANGO_BACKEND || (env.BACKEND_ORIGIN || "").trim());
 }
 
+type DiscoverCatalogPgSyncInput = Omit<DiscoverCatalogPgSyncQueueMessage, "kind" | "queued_at">;
+
+function buildCatalogSyncPayload(message: DiscoverCatalogPgSyncInput): DiscoverCatalogPgSyncQueueMessage {
+  return {
+    kind: "discover_catalog_pg_sync",
+    queued_at: new Date().toISOString(),
+    ...message,
+  };
+}
+
+export function isDiscoverCatalogPgSyncConfigured(env: DiscoverCatalogPgSyncEnv): boolean {
+  return Boolean(env.IMPORT_QUEUE && env.CONTENT_BUCKET && backendConfigured(env));
+}
+
+async function writeCatalogSyncOutbox(
+  env: DiscoverCatalogPgSyncEnv,
+  payload: DiscoverCatalogPgSyncQueueMessage,
+  capturedItems?: DiscoverCatalogArticle[]
+): Promise<boolean> {
+  if (!env.CONTENT_BUCKET) return false;
+  const outboxKey = catalogSyncOutboxKey(payload.sync_key);
+  // R2 is the durable outbox for the authoritative PostgreSQL projection. Never send the queue
+  // message unless the point-in-time item projection is durably written first: a worker crash or a
+  // rotated serving snapshot must not leave PostgreSQL without a recoverable copy.
+  try {
+    const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
+      ...payload,
+      captured_items: capturedItems ?? (await captureCatalogItemsForOutbox(env, payload.canonical_urls)),
+    };
+    await env.CONTENT_BUCKET.put(outboxKey, JSON.stringify(outboxRecord));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function prepareDiscoverCatalogPgSyncOutbox(
+  env: DiscoverCatalogPgSyncEnv,
+  message: DiscoverCatalogPgSyncInput,
+  capturedItems?: DiscoverCatalogArticle[]
+): Promise<DiscoverCatalogPgSyncQueueMessage | null> {
+  if (!isDiscoverCatalogPgSyncConfigured(env)) return null;
+  const payload = buildCatalogSyncPayload(message);
+  return (await writeCatalogSyncOutbox(env, payload, capturedItems)) ? payload : null;
+}
+
 export async function enqueueDiscoverCatalogPgSync(
   env: DiscoverCatalogPgSyncEnv,
-  message: Omit<DiscoverCatalogPgSyncQueueMessage, "kind" | "queued_at">
+  message: DiscoverCatalogPgSyncInput,
+  options: { capturedItems?: DiscoverCatalogArticle[]; preparedPayload?: DiscoverCatalogPgSyncQueueMessage } = {}
+): Promise<boolean> {
+  const queue = env.IMPORT_QUEUE;
+  if (!queue || !isDiscoverCatalogPgSyncConfigured(env)) return false;
+  const payload = options.preparedPayload ?? buildCatalogSyncPayload(message);
+  if (!options.preparedPayload && !(await writeCatalogSyncOutbox(env, payload, options.capturedItems))) {
+    return false;
+  }
+  try {
+    await queue.send(payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyncEnv): Promise<number> {
+  if (!env.CONTENT_BUCKET || !env.IMPORT_QUEUE || !backendConfigured(env)) return 0;
+  let drained = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await env.CONTENT_BUCKET.list({
+      prefix: "discover/pg_sync_outbox/",
+      limit: 100,
+      cursor,
+    });
+    for (const object of page.objects) {
+      try {
+        const stored = await env.CONTENT_BUCKET.get(object.key);
+        if (!stored) continue;
+        const payload = (await stored.json()) as DiscoverCatalogPgSyncQueueMessage;
+        if (payload.kind !== "discover_catalog_pg_sync" || !payload.sync_key || !payload.run_date) {
+          await env.CONTENT_BUCKET.delete(object.key).catch(() => undefined);
+          continue;
+        }
+        const queueMessage = { ...payload } as Record<string, unknown>;
+        delete queueMessage.captured_items;
+        await env.IMPORT_QUEUE.send(queueMessage);
+        drained += 1;
+      } catch {
+        // Leave the object in place for the next drain; poison/transport failures must not be acked away.
+      }
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return drained;
+}
+
+
+export async function enqueueDiscoverUserSignal(
+  env: DiscoverCatalogPgSyncEnv,
+  message: Omit<DiscoverUserSignalQueueMessage, "kind" | "queued_at">
 ): Promise<boolean> {
   if (!env.IMPORT_QUEUE || !backendConfigured(env)) return false;
   try {
     await env.IMPORT_QUEUE.send({
-      kind: "discover_catalog_pg_sync",
+      kind: "discover_user_signal",
       queued_at: new Date().toISOString(),
       ...message,
-    } satisfies DiscoverCatalogPgSyncQueueMessage);
+    } satisfies DiscoverUserSignalQueueMessage);
     return true;
   } catch {
     return false;
@@ -77,6 +223,7 @@ function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
     audio_enclosure_url: item.audio_enclosure_url || "",
     duration_seconds: item.duration_seconds ?? null,
     metadata_enrichment_state: item.metadata_enrichment_state || null,
+    metadata_enriched_at: item.metadata_enriched_at || null,
     metadata_failure_reason: item.metadata_failure_reason || null,
   };
 }
@@ -160,6 +307,89 @@ async function syncCatalogItemsToPostgres(
   return synced;
 }
 
+async function postUserSignalToDjango(
+  env: DiscoverCatalogPgSyncEnv,
+  message: DiscoverUserSignalQueueMessage
+): Promise<void> {
+  const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (!workerSecret) throw new Error("missing_worker_secret");
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    "X-Worker-Secret": workerSecret,
+    "X-ReaderPod-Api-User-Id": message.api_user_id,
+  };
+  const payload = {
+    item_url: message.item_url,
+    signal: message.signal,
+    timestamp: message.timestamp || message.queued_at,
+    section: message.section,
+    topics: message.topics,
+    source_domain: message.source_domain,
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DJANGO_SYNC_TIMEOUT_MS);
+  try {
+    let resp: Response;
+    const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
+    if (backendOrigin) {
+      resp = await fetch(`${backendOrigin}/v1/discover/signals`, {
+        method: "POST",
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify(payload),
+      });
+    } else if (env.DJANGO_BACKEND) {
+      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+      resp = await container.fetch(
+        new Request("https://django.readerpod.internal/v1/discover/signals", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+        })
+      );
+    } else {
+      throw new Error("missing_django_backend");
+    }
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      throw new Error(`django_user_signal_http_${resp.status}:${body.slice(0, 160)}`);
+    }
+    const result = (await resp.json().catch(() => null)) as { accepted?: boolean } | null;
+    if (result?.accepted !== true) {
+      throw new Error("django_user_signal_not_accepted");
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function handleDiscoverUserSignalQueue(
+  messages: Message<DiscoverUserSignalQueueMessage>[],
+  env: DiscoverCatalogPgSyncEnv
+): Promise<void> {
+  for (const message of messages) {
+    const body = message.body;
+    if (
+      !body ||
+      body.kind !== "discover_user_signal" ||
+      !body.api_user_id ||
+      !body.item_url ||
+      !body.signal
+    ) {
+      message.ack();
+      continue;
+    }
+    try {
+      await postUserSignalToDjango(env, body);
+      message.ack();
+    } catch {
+      message.retry({ delaySeconds: 60 });
+    }
+  }
+}
+
 export async function handleDiscoverCatalogPgSyncQueue(
   messages: Message<DiscoverCatalogPgSyncQueueMessage>[],
   env: DiscoverCatalogPgSyncEnv,
@@ -172,12 +402,8 @@ export async function handleDiscoverCatalogPgSyncQueue(
   }
 
   const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
-  if (!object) {
-    for (const message of messages) message.ack();
-    return;
-  }
-  const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
-  const catalogItems = Array.isArray(snapshot.items) ? snapshot.items : [];
+  const snapshot = object ? ((await object.json()) as DiscoverCatalogSnapshot) : null;
+  const catalogItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
 
   for (const message of messages) {
     try {
@@ -185,10 +411,30 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const wanted = Array.isArray(body.canonical_urls) && body.canonical_urls.length > 0
         ? new Set(body.canonical_urls)
         : null;
+      const itemsByUrl = new Map<string, DiscoverCatalogArticle>();
+      const outboxRecord = await readCatalogSyncOutboxRecord(env, body.sync_key);
+      // Prefer the freshest serving snapshot for URLs still present there, but retain the captured
+      // point-in-time copy for rotated-out articles. This avoids both stale overwrites and losing
+      // long-term PostgreSQL catalog rows when a feed stops returning an article before replay.
+      for (const item of catalogItems) {
+        itemsByUrl.set(item.canonical_url, item);
+      }
+      for (const item of Array.isArray(outboxRecord?.captured_items) ? outboxRecord.captured_items : []) {
+        if (!itemsByUrl.has(item.canonical_url)) {
+          itemsByUrl.set(item.canonical_url, item);
+        }
+      }
+      const recoverableItems = Array.from(itemsByUrl.values());
       const items = wanted
-        ? catalogItems.filter((item) => wanted.has(item.canonical_url))
-        : catalogItems;
+        ? recoverableItems.filter((item) => wanted.has(item.canonical_url))
+        : recoverableItems;
+      if (items.length === 0) {
+        throw new Error("catalog_sync_items_unavailable");
+      }
       await syncCatalogItemsToPostgres(env, items, sources, body.run_date, body.sync_key);
+      // Cleanup is part of successful completion. If R2 delete fails, retrying the idempotent batch is
+      // safer than leaving a stale outbox record that would be republished indefinitely.
+      await env.CONTENT_BUCKET.delete(catalogSyncOutboxKey(body.sync_key));
       message.ack();
     } catch {
       message.retry({ delaySeconds: 60 });

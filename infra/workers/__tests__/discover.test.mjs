@@ -3,16 +3,19 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, it } from "node:test";
 
-import worker from "../index.ts";
+import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 import {
   CURATED_DISCOVER_SOURCES,
   DISCOVER_CADENCE_HOURS,
   VALID_DISCOVER_SECTIONS,
+  allocateDiscoverSourceCandidateBudgets,
   applyPublisherDiversityCap,
+  applySignalToProfile,
   buildSectionItems,
   canonicalizeUrl,
   classifyNonEssayDiscoverReason,
   extractImageUrl,
+  fetchWithoutCleartextRedirects,
   hasQualifiedDiscoverCover,
   isDailyDiscoverRunDue,
   isLowResOrRejectedCoverUrl,
@@ -26,6 +29,7 @@ import {
   rankRelatedArticles,
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
+  stableArticleId,
 } from "../discover.ts";
 import { buildCompleteDiscoverSourceAccessRegistry } from "../discover-source-registry.ts";
 import {
@@ -36,6 +40,7 @@ import {
   resolveFirecrawlLocalScrapeUrl,
 } from "../extract.ts";
 import { callJevSystemOne, readJevBudgetLedger } from "../jev.ts";
+import { handleDiscoverUserSignalQueue } from "../discover-catalog-sync.ts";
 
 function makeMemoryR2Bucket() {
   const store = new Map();
@@ -160,12 +165,51 @@ function buildSyntheticSnapshot() {
 }
 
 describe("Cloudflare Edge Discover Recommendation API", () => {
+  it("allocates configured raw candidate budgets fairly within the 420-700 daily ceiling", () => {
+    const sources = Array.from({ length: 40 }, (_, index) => ({
+      slug: `source-${index}`,
+      name: `Source ${index}`,
+      domain: `source-${index}.example.com`,
+      feedUrl: `https://source-${index}.example.com/feed`,
+      topics: ["tech"],
+      kind: "publisher",
+      qualityWeight: 0.8,
+      typicalReadMinutes: 8,
+      dailyCandidateBudget: index < 10 ? 35 : 20,
+    }));
+    const allocations = allocateDiscoverSourceCandidateBudgets(sources);
+    const total = Array.from(allocations.values()).reduce((sum, value) => sum + value, 0);
+    assert.equal(total, 700);
+    assert.ok(Math.min(...allocations.values()) >= 1);
+    assert.ok(allocations.get("source-0") >= allocations.get("source-20"));
+
+    const withXWorkMind = [
+      ...sources,
+      {
+        ...sources[0],
+        slug: "xworkmind-overseas",
+        adapter: "xworkmind_ranking",
+        dailyCandidateBudget: 100,
+      },
+    ];
+    const xAllocations = allocateDiscoverSourceCandidateBudgets(withXWorkMind);
+    assert.equal(xAllocations.get("xworkmind-overseas"), 100);
+    assert.equal(Array.from(xAllocations.values()).reduce((sum, value) => sum + value, 0), 700);
+
+    const smallSources = sources.slice(0, 10);
+    const smallTotal = Array.from(allocateDiscoverSourceCandidateBudgets(smallSources).values()).reduce(
+      (sum, value) => sum + value,
+      0
+    );
+    assert.equal(smallTotal, 350);
+  });
+
   beforeEach(() => {
     resetDiscoverCacheForTests();
   });
 
-  it("curates at least 20 flagship sources with unique slugs and valid URLs", () => {
-    assert.ok(CURATED_DISCOVER_SOURCES.length >= 20, `Expected >= 20 sources, got ${CURATED_DISCOVER_SOURCES.length}`);
+  it("curates at least 120 verified free-first sources with unique slugs and valid URLs", () => {
+    assert.ok(CURATED_DISCOVER_SOURCES.length >= 120, `Expected >= 120 sources, got ${CURATED_DISCOVER_SOURCES.length}`);
     const slugs = new Set();
     for (const src of CURATED_DISCOVER_SOURCES) {
       assert.equal(slugs.has(src.slug), false, `Duplicate source slug: ${src.slug}`);
@@ -206,12 +250,58 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       "xworkmind-paid-api",
       "firecrawl-cloud-discovery",
       "paid-search-apify-exa-alexandria",
-      "the-browser-sample",
     ]) {
       assert.equal(bySlug.get(slug)?.status, "excluded_paid_or_membership", `${slug} must remain excluded`);
     }
+    assert.equal(bySlug.get("the-browser")?.status, "active_validated_free_public");
+    assert.ok(
+      registry.filter((entry) => entry.status === "active_validated_free_public").length >= 120,
+      "validated free public source matrix must cover at least 120 active entrances"
+    );
     assert.equal(bySlug.get("the-electric-typewriter")?.status, "candidate_unverified");
     assert.equal(bySlug.get("scour-public-curation")?.status, "candidate_unverified");
+    assert.equal(bySlug.get("dan-luu")?.status, "candidate_unverified");
+    assert.equal(bySlug.get("3-am-magazine")?.status, "candidate_unverified");
+  });
+
+
+  it("blocks HTTPS feed redirects that downgrade through plaintext HTTP", async () => {
+    const originalFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (target) => {
+      const value = String(target);
+      calls.push(value);
+      if (value === "https://publisher.example/feed.xml") {
+        return new Response("", { status: 302, headers: { location: "http://feeds.example/feed.xml" } });
+      }
+      throw new Error("plaintext fetch should never execute");
+    };
+    try {
+      await assert.rejects(fetchWithoutCleartextRedirects("https://publisher.example/feed.xml"), /cleartext_redirect_blocked/);
+      assert.deepEqual(calls, ["https://publisher.example/feed.xml"]);
+
+      calls.length = 0;
+      globalThis.fetch = async (target) => {
+        const value = String(target);
+        calls.push(value);
+        if (value === "https://publisher.example/feed.xml") {
+          return new Response("", { status: 302, headers: { location: "https://feeds.example/feed.xml" } });
+        }
+        return new Response("<rss />", { status: 200 });
+      };
+      const response = await fetchWithoutCleartextRedirects("https://publisher.example/feed.xml");
+      assert.equal(response.status, 200);
+      assert.deepEqual(calls, ["https://publisher.example/feed.xml", "https://feeds.example/feed.xml"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses TLS for every active source entrance", () => {
+    const insecure = CURATED_DISCOVER_SOURCES.filter(
+      (source) => source.isActive !== false && !source.feedUrl.startsWith("https://")
+    ).map((source) => `${source.slug}:${source.feedUrl}`);
+    assert.deepEqual(insecure, []);
   });
 
   it("parseRssOrAtomFeed parses RSS 2.0 & Atom 1.0, strips tracking params, extracts cover images, and deduplicates", () => {
@@ -233,6 +323,14 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(atomItems[0].author_name, "Simon Willison");
     assert.ok(atomItems[0].topics.includes("ai"));
     assert.equal(canonicalizeUrl("https://example.com/a/?utm_source=x&fbclid=1#top"), "https://example.com/a");
+    assert.equal(
+      canonicalizeUrl("HTTPS://Example.COM:443/a/../post/hello/?z=2&id=42&utm_source=x#top"),
+      "https://example.com/post/hello?id=42&z=2"
+    );
+    assert.equal(
+      canonicalizeUrl("https://example.com/post/hello?z=2&empty=&id=42"),
+      "https://example.com/post/hello?id=42&z=2"
+    );
   });
 
   it("applyPublisherDiversityCap enforces max 2 items per source_domain", () => {
@@ -274,6 +372,41 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.ok(bucket.store.has("discover/catalog_v1.json"));
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("fails the daily refresh before publication when the PostgreSQL outbox cannot be written", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const originalPut = bucket.put;
+    bucket.put = async (key, value) => {
+      if (key.startsWith("discover/pg_sync_outbox/")) throw new Error("temporary R2 write failure");
+      return originalPut(key, value);
+    };
+    const queue = { messages: [], async send(body) { this.messages.push({ body }); } };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml" } });
+    try {
+      const source = CURATED_DISCOVER_SOURCES.find((entry) => entry.slug === "quanta-magazine");
+      await assert.rejects(
+        refreshDiscoverCatalog(
+          { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://django.example.internal" },
+          undefined,
+          [source],
+          { dailyRunDate: "2026-12-10", enrichCovers: false }
+        ),
+        /discover_catalog_pg_sync_outbox_write_failed/
+      );
+      assert.equal(bucket.store.has("discover/catalog_v1.json"), false, "failed durable replication setup must not publish a rotatable snapshot");
+      assert.equal(bucket.store.has("discover/daily-run/v1/2026-12-10.json"), false, "failed durable replication setup must not mark the daily run complete");
+      assert.equal(
+        queue.messages.filter((message) => message.body?.kind === "discover_catalog_pg_sync").length,
+        0,
+        "failed durable replication setup must not enqueue PostgreSQL catalog sync"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
     }
   });
 
@@ -341,6 +474,219 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
+  it("authenticated GET /v1/discover/feed merges Django PostgreSQL recall without losing Edge sections", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const backendCanonical = "https://example.com/evergreen-ai-classic";
+    const backendStableId = stableArticleId(backendCanonical);
+    const backendCard = {
+      id: "11111111-1111-4111-8111-111111111111",
+      article_id: "11111111-1111-4111-8111-111111111111",
+      catalog_item_id: "11111111-1111-4111-8111-111111111111",
+      canonical_url: backendCanonical,
+      title: "Evergreen AI Classic",
+      summary: "A historical high-quality article recalled through BM25.",
+      authors: [{ name: "Historical Author", slug: "historical-author" }],
+      source_name: "Example Archive",
+      source_domain: "example.com",
+      detected_language: "en",
+      topics: ["ai"],
+      reading_time_minutes: 24,
+      published_at: "2021-04-12T00:00:00Z",
+      score: 0.91,
+      reason: { reason_type: "lexical_interest_match", label: "Matches AI", is_external_signal: false },
+      is_saved: false,
+    };
+    const djangoFeedPayload = {
+      personalization_state: "personalized",
+      generated_at: "2026-12-10T00:00:00Z",
+      dismissed_article_urls: ["https://quantamagazine.org/articles/ai-models-1"],
+      sections: [
+        {
+          section_key: "for_you",
+          title: "For You",
+          subtitle: "PostgreSQL BM25 recall",
+          layout: "carousel_standard",
+          has_more: false,
+          cards: [backendCard],
+        },
+        {
+          section_key: "because_you_read",
+          title: "Because You Read",
+          subtitle: "Historical recall",
+          layout: "carousel_standard",
+          has_more: false,
+          cards: [
+            {
+              ...backendCard,
+              canonical_url: "https://example.com/related-evergreen-systems",
+              title: "Related Evergreen Systems",
+            },
+          ],
+        },
+      ],
+    };
+    const djangoSectionPayload = {
+      section_key: "for_you",
+      title: "For You",
+      subtitle: "PostgreSQL BM25 recall",
+      total_count: 1,
+      next_cursor: null,
+      cards: [backendCard],
+    };
+    const seen = [];
+    try {
+      setContainerFetchForTests(async (request) => {
+        const path = new URL(request.url).pathname;
+        seen.push({
+          path,
+          authorization: request.headers.get("Authorization"),
+        });
+        return Response.json(path.includes("/sections/") ? djangoSectionPayload : djangoFeedPayload);
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("Cache-Control"), "private, max-age=60");
+      assert.equal(resp.headers.get("Vary"), "Authorization");
+      const merged = await resp.json();
+      assert.equal(merged.personalization_state, "personalized");
+      assert.equal(merged.ranking_engine, "postgres_bm25_sql_hybrid");
+      assert.deepEqual(
+        merged.sections.map((section) => section.section_key),
+        ["top_picks", "for_you", "because_you_read", "deep_reads", "five_min_reads", "rising", "topics"]
+      );
+      const forYou = merged.sections.find((section) => section.section_key === "for_you");
+      assert.equal(forYou.cards[0].canonical_url, backendCanonical);
+      assert.equal(forYou.cards[0].catalog_item_id, backendStableId);
+      assert.equal(forYou.cards[0].article_id, backendStableId);
+      assert.ok(merged.sections.some((section) => section.section_key === "deep_reads"));
+      assert.equal(
+        merged.sections.some((section) =>
+          (section.cards || []).some((card) => card.canonical_url === "https://quantamagazine.org/articles/ai-models-1")
+        ),
+        false,
+        "PostgreSQL article dismissals must filter cards retained from Edge browsing sections"
+      );
+      assert.equal(seen[0]?.path, "/v1/discover/feed");
+      assert.equal(seen[0]?.authorization, "Bearer clerk-test-token");
+
+      const sectionResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/sections/for_you?topics=ai", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(sectionResp.status, 200);
+      const sectionPayload = await sectionResp.json();
+      assert.equal(sectionPayload.cards[0].catalog_item_id, backendStableId);
+      assert.equal(seen[1]?.path, "/v1/discover/sections/for_you");
+
+      setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
+      const fallbackResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(fallbackResp.status, 200);
+      const fallbackPayload = await fallbackResp.json();
+      assert.equal(fallbackPayload.ranking_engine, "sql_rules_hybrid");
+    } finally {
+      setContainerFetchForTests(null);
+    }
+  });
+
+
+  it("authenticated GET /v1/discover/related uses Django PostgreSQL recall with stable client identity", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const backendCanonical = "https://example.com/historical-related-systems";
+    const backendStableId = stableArticleId(backendCanonical);
+    const backendPayload = {
+      anchor_article_id: "11111111-1111-4111-8111-111111111111",
+      ranking_engine: "postgres_bm25_sql_hybrid",
+      cards: [
+        {
+          id: "22222222-2222-4222-8222-222222222222",
+          article_id: "22222222-2222-4222-8222-222222222222",
+          catalog_item_id: "22222222-2222-4222-8222-222222222222",
+          canonical_url: backendCanonical,
+          title: "Historical Related Systems",
+          summary: "A long-term catalog article recalled through PostgreSQL BM25.",
+          authors: [{ name: "Historical Author", slug: "historical-author" }],
+          source_name: "Example Archive",
+          source_domain: "example.com",
+          detected_language: "en",
+          topics: ["systems"],
+          reading_time_minutes: 18,
+          published_at: "2020-04-12T00:00:00Z",
+          score: 0.91,
+          reason: { reason_type: "because_you_read", label: "Because you read CHIP Act", is_external_signal: false },
+          is_saved: false,
+        },
+      ],
+    };
+    const seen = [];
+    try {
+      setContainerFetchForTests(async (request) => {
+        seen.push({ path: new URL(request.url).pathname, search: new URL(request.url).search });
+        return Response.json(backendPayload);
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fexample.com%2Fanchor&title=CHIP%20Act&limit=6", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-Discover-Ranking-Engine"), "postgres_bm25_sql_hybrid");
+      assert.equal(resp.headers.get("Cache-Control"), "private, max-age=60");
+      const payload = await resp.json();
+      assert.equal(payload.cards[0].canonical_url, backendCanonical);
+      assert.equal(payload.cards[0].catalog_item_id, backendStableId);
+      assert.equal(payload.items[0].article_id, backendStableId);
+      assert.equal(seen[0]?.path, "/v1/discover/related");
+      assert.ok(seen[0]?.search.includes("url=https"));
+
+      setContainerFetchForTests(async () => Response.json({ ...backendPayload, cards: [], items: [] }));
+      const emptyResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fexample.com%2Fanchor&limit=6", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(emptyResp.status, 200);
+      const emptyPayload = await emptyResp.json();
+      assert.deepEqual(emptyPayload.cards, [], "an authoritative empty PostgreSQL result must not fall back to undismissed R2 cards");
+
+      setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
+      const fallbackResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3", {
+          headers: { Authorization: "Bearer clerk-test-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(fallbackResp.status, 200);
+      assert.equal(fallbackResp.headers.get("Cache-Control"), "private, max-age=60");
+      assert.equal(fallbackResp.headers.get("Vary"), "Authorization");
+      const fallbackPayload = await fallbackResp.json();
+      assert.equal(fallbackPayload.ranking_engine, "sql_rules_hybrid");
+    } finally {
+      setContainerFetchForTests(null);
+    }
+  });
+
   it("GET /v1/discover/feed returns all 6 sections with diversity cap and GET /v1/discover/sections/:slug paginates", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
@@ -396,68 +742,361 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   it("POST /v1/discover/signals records feedback into R2 and personalizes subsequent feeds", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
-
-    const dismissResp = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/signals", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          user_id: "user_abc",
-          item_url: "https://quantamagazine.org/articles/ai-models-1",
-          signal: "dismiss",
-          section: "top_picks",
+    try {
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-user-abc-token" ? { ok: true, sub: "user_abc" } : { ok: false, reason: "invalid" }
+      );
+      const authHeaders = {
+        "Content-Type": "application/json",
+        Authorization: "Bearer clerk-user-abc-token",
+      };
+      const dismissResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            user_id: "user_abc",
+            item_url: "https://quantamagazine.org/articles/ai-models-1",
+            signal: "dismiss",
+            section: "top_picks",
+          }),
         }),
-      }),
-      { CONTENT_BUCKET: bucket },
-      { waitUntil() {} }
-    );
-    assert.equal(dismissResp.status, 202);
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(dismissResp.status, 202);
 
-    const saveResp = await worker.fetch(
+      const saveResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            user_id: "user_abc",
+            item_url: "https://aeon.co/articles/deep-phil-1",
+            signal: "save",
+            topics: ["philosophy"],
+          }),
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(saveResp.status, 202);
+
+      const feedResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?user_id=spoofed_user", {
+          headers: { Authorization: "Bearer clerk-user-abc-token" },
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      const feed = await feedResp.json();
+      assert.equal(feed.personalization_state, "personalized");
+
+      const allCards = feed.sections.flatMap((s) => s.cards);
+      assert.equal(
+        allCards.some((c) => c.canonical_url === "https://quantamagazine.org/articles/ai-models-1"),
+        false,
+        "Dismissed article should be suppressed"
+      );
+      const savedCard = allCards.find((c) => c.canonical_url === "https://aeon.co/articles/deep-phil-1");
+      assert.ok(savedCard, "Saved article should appear in feed");
+      assert.equal(savedCard.is_saved, true);
+      assert.ok(bucket.store.has("discover/signals/user_abc.json"));
+      assert.equal(bucket.store.has("discover/signals/spoofed_user.json"), false);
+
+      // Invalid signal returns 400
+      const badSig = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ item_url: "https://aeon.co/x", signal: "invalid_type" }),
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(badSig.status, 400);
+    } finally {
+      setClerkJwtVerifierForTests(null);
+    }
+  });
+
+
+
+  it("serves stale R2 snapshots without user-triggered upstream crawls", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const staleSnapshot = {
+      ...buildSyntheticSnapshot(),
+      generated_at: "2020-01-01T00:00:00.000Z",
+    };
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(staleSnapshot));
+    const originalFetch = globalThis.fetch;
+    let upstreamCalls = 0;
+    globalThis.fetch = async () => {
+      upstreamCalls += 1;
+      return new Response("<rss />", { status: 200 });
+    };
+    try {
+      const response = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed"),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("X-Discover-Cache"), "STALE");
+      assert.equal(upstreamCalls, 0, "stale interactive reads must not trigger a background supply crawl");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("requires worker authorization for expensive Discover catalog force sync", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const originalFetch = globalThis.fetch;
+    let upstreamCalls = 0;
+    globalThis.fetch = async () => {
+      upstreamCalls += 1;
+      return new Response("<rss />", { status: 200 });
+    };
+    try {
+      const publicResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?force_sync=1"),
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "worker-secret" },
+        { waitUntil() {} }
+      );
+      assert.equal(publicResp.status, 401);
+      assert.equal(upstreamCalls, 0);
+
+      const invalidResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?refresh=catalog", {
+          headers: { "X-Worker-Secret": "wrong" },
+        }),
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "worker-secret" },
+        { waitUntil() {} }
+      );
+      assert.equal(invalidResp.status, 401);
+      assert.equal(upstreamCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("unauthenticated user_id cannot create or read a server-side Discover profile", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+    const resp = await worker.fetch(
       new Request("https://api.readerpod.app/v1/discover/signals", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          user_id: "user_abc",
+          user_id: "forged_user",
           item_url: "https://aeon.co/articles/deep-phil-1",
           signal: "save",
-          topics: ["philosophy"],
         }),
       }),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
-    assert.equal(saveResp.status, 202);
+    assert.equal(resp.status, 202);
+    assert.equal(bucket.store.has("discover/signals/forged_user.json"), false);
 
     const feedResp = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/feed?user_id=user_abc"),
+      new Request("https://api.readerpod.app/v1/discover/feed?user_id=forged_user"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
     const feed = await feedResp.json();
-    assert.equal(feed.personalization_state, "personalized");
+    assert.equal(feed.personalization_state, "cold_start_anonymous");
+    assert.ok((feedResp.headers.get("Cache-Control") || "").startsWith("public, max-age=300"));
 
-    const allCards = feed.sections.flatMap((s) => s.cards);
-    assert.equal(
-      allCards.some((c) => c.canonical_url === "https://quantamagazine.org/articles/ai-models-1"),
-      false,
-      "Dismissed article should be suppressed"
-    );
-    const savedCard = allCards.find((c) => c.canonical_url === "https://aeon.co/articles/deep-phil-1");
-    assert.ok(savedCard, "Saved article should appear in feed");
-    assert.equal(savedCard.is_saved, true);
-
-    // Invalid signal returns 400
-    const badSig = await worker.fetch(
-      new Request("https://api.readerpod.app/v1/discover/signals", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ item_url: "https://aeon.co/x", signal: "invalid_type" }),
-      }),
+    const relatedResp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/related?url=https%3A%2F%2Fquantamagazine.org%2Farticles%2Fai-models-1&limit=3"),
       { CONTENT_BUCKET: bucket },
       { waitUntil() {} }
     );
-    assert.equal(badSig.status, 400);
+    assert.equal(relatedResp.status, 200);
+    assert.equal(relatedResp.headers.get("Vary"), "Authorization");
+  });
+
+  it("undo_not_interested removes Edge dismissal and reverses the matching negative signal weight", () => {
+    const url = "https://example.com/evergreen-ai-classic";
+    const dismissed = applySignalToProfile(null, "user-1", {
+      item_url: url,
+      signal: "thumbs_down",
+      source_domain: "example.com",
+      topics: ["ai"],
+      recorded_at: "2026-12-10T00:00:00Z",
+    });
+    assert.deepEqual(dismissed.dismissed_urls, [url]);
+    assert.equal(dismissed.topic_weights.ai, -1.4);
+    assert.equal(dismissed.source_weights["example.com"], -0.84);
+
+    const restored = applySignalToProfile(dismissed, "user-1", {
+      item_url: url,
+      signal: "undo_not_interested",
+      source_domain: "example.com",
+      topics: ["ai"],
+      recorded_at: "2026-12-10T00:01:00Z",
+    });
+    assert.deepEqual(restored.dismissed_urls, []);
+    assert.equal(restored.topic_weights.ai, 0);
+    assert.equal(restored.source_weights["example.com"], 0);
+    assert.equal(
+      restored.recent_signals.some((record) => record.signal === "thumbs_down" && record.item_url === url),
+      false
+    );
+  });
+
+  it("authenticated POST /v1/discover/signals replicates canonical URL activity to Django PostgreSQL", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const replicationSeen = [];
+    try {
+      setContainerFetchForTests(async (request) => {
+        replicationSeen.push({
+          path: new URL(request.url).pathname,
+          authorization: request.headers.get("Authorization"),
+          body: await request.text(),
+        });
+        return Response.json({ accepted: true }, { status: 202 });
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer clerk-test-token",
+          },
+          body: JSON.stringify({
+            user_id: "clerk-user-1",
+            item_url: "https://example.com/evergreen-ai-classic?utm_source=readerpod",
+            signal: "open",
+            section: "for_you",
+          }),
+        }),
+        { CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 202);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(replicationSeen.length, 1);
+      assert.equal(replicationSeen[0].path, "/v1/discover/signals");
+      assert.equal(replicationSeen[0].authorization, "Bearer clerk-test-token");
+      const replicatedBody = JSON.parse(replicationSeen[0].body);
+      assert.equal(replicatedBody.signal, "open");
+      assert.match(replicatedBody.item_url, /evergreen-ai-classic/);
+    } finally {
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("authenticated POST /v1/discover/signals durably queues verified user activity for PostgreSQL replication", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queuedMessages = [];
+    const replicationSeen = [];
+    try {
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-test-token" ? { ok: true, sub: "clerk-user-1" } : { ok: false, reason: "invalid" }
+      );
+      setContainerFetchForTests(async (request) => {
+        replicationSeen.push(new URL(request.url).pathname);
+        return Response.json({ accepted: true }, { status: 202 });
+      });
+      const resp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/signals", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer clerk-test-token",
+          },
+          body: JSON.stringify({
+            user_id: "spoofed-user-id",
+            item_url: "https://example.com/evergreen-ai-classic?utm_source=readerpod",
+            signal: "save",
+            section: "for_you",
+          }),
+        }),
+        {
+          CONTENT_BUCKET: bucket,
+          DJANGO_BACKEND: {},
+          IMPORT_QUEUE: {
+            async send(message) {
+              queuedMessages.push(message);
+            },
+          },
+        },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 202);
+      assert.equal(queuedMessages.length, 1);
+      assert.equal(queuedMessages[0].kind, "discover_user_signal");
+      assert.equal(queuedMessages[0].api_user_id, "clerk-user-1");
+      assert.ok(bucket.store.has("discover/signals/clerk-user-1.json"));
+      assert.equal(bucket.store.has("discover/signals/spoofed-user-id.json"), false);
+      assert.equal(queuedMessages[0].signal, "save");
+      assert.match(queuedMessages[0].item_url, /evergreen-ai-classic/);
+      assert.equal(replicationSeen.length, 0, "durable queueing must not duplicate via immediate forwarding");
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    }
+  });
+
+  it("discover user signal queue posts worker-authenticated canonical activity and retries backend failure", async () => {
+    const requests = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url: String(url), init });
+      return Response.json({ accepted: true }, { status: 202 });
+    };
+    const events = [];
+    const message = {
+      body: {
+        kind: "discover_user_signal",
+        queued_at: new Date().toISOString(),
+        api_user_id: "clerk-user-1",
+        item_url: "https://example.com/evergreen-ai-classic",
+        signal: "open",
+        section: "for_you",
+      },
+      ack() {
+        events.push("ack");
+      },
+      retry() {
+        events.push("retry");
+      },
+    };
+    try {
+      await handleDiscoverUserSignalQueue([message], {
+        BACKEND_ORIGIN: "https://django.internal",
+        WORKER_SHARED_SECRET: "worker-secret",
+      });
+      assert.deepEqual(events, ["ack"]);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].url, "https://django.internal/v1/discover/signals");
+      assert.equal(requests[0].init.headers["X-ReaderPod-Api-User-Id"], "clerk-user-1");
+      assert.equal(requests[0].init.headers["X-Worker-Secret"], "worker-secret");
+      const firstBody = JSON.parse(requests[0].init.body);
+      assert.equal(firstBody.item_url, "https://example.com/evergreen-ai-classic");
+      assert.equal(firstBody.timestamp, message.body.queued_at);
+
+      globalThis.fetch = async () => Response.json({ accepted: false }, { status: 202 });
+      events.length = 0;
+      await handleDiscoverUserSignalQueue([message], {
+        BACKEND_ORIGIN: "https://django.internal",
+        WORKER_SHARED_SECRET: "worker-secret",
+      });
+      assert.deepEqual(events, ["retry"], "unsynced catalog items must be retried instead of acked");
+
+      globalThis.fetch = async () => new Response("backend unavailable", { status: 503 });
+      events.length = 0;
+      await handleDiscoverUserSignalQueue([message], {
+        BACKEND_ORIGIN: "https://django.internal",
+        WORKER_SHARED_SECRET: "worker-secret",
+      });
+      assert.deepEqual(events, ["retry"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("GET /v1/discover/related ranks related articles by lexical/topic overlap and excludes the anchor URL", async () => {
