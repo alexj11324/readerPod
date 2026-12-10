@@ -228,6 +228,102 @@ test("handleEntityResolve does not follow model-supplied feed redirects into pri
   }
 });
 
+test("handleEntityResolve rejects non-feed XML even when it contains feed-looking elements", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "https://example.com/") {
+      return new Response("<html><head><title>example.com</title></head><body></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }
+    if (url === "https://example.com/feedback") {
+      return new Response("<?xml version=\"1.0\"?><feedback><item><rss>not a feed root</rss></item></feedback>", {
+        status: 200,
+        headers: { "Content-Type": "application/xml" },
+      });
+    }
+    if (url.includes("/compat/chat/completions")) {
+      return makeOpenAICompatibleJsonResponse({
+        display_name: "Example",
+        is_personal_site: false,
+        feed_url: "https://example.com/feedback",
+      });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  try {
+    const resp = await handleEntityResolve(makeResolveRequest("example.com"), {
+      CF_AIG_TOKEN: "test-token",
+    });
+    assert.equal(resp.status, 200);
+    const payload = await resp.json();
+    assert.equal(payload.feed_url, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("handleEntityResolve caches stable candidate URLs instead of temporary redirect targets", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "https://example.com/") {
+      return new Response("<html><head><title>example.com</title></head><body></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }
+    if (url === "https://example.com/feed") {
+      return new Response("", {
+        status: 302,
+        headers: { Location: "https://cdn.example.com/feed.xml?expires=1" },
+      });
+    }
+    if (url === "https://cdn.example.com/feed.xml?expires=1") {
+      return new Response("<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Example</title></channel></rss>", {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml" },
+      });
+    }
+    if (url === "https://example.com/avatar") {
+      return new Response("", {
+        status: 302,
+        headers: { Location: "https://cdn.example.com/avatar.png?expires=1" },
+      });
+    }
+    if (url === "https://cdn.example.com/avatar.png?expires=1") {
+      return new Response("fake-image", {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      });
+    }
+    if (url.includes("/compat/chat/completions")) {
+      return makeOpenAICompatibleJsonResponse({
+        display_name: "Example",
+        is_personal_site: false,
+        feed_url: "https://example.com/feed",
+        avatar_url: "https://example.com/avatar",
+      });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  try {
+    const resp = await handleEntityResolve(makeResolveRequest("example.com"), {
+      CF_AIG_TOKEN: "test-token",
+    });
+    assert.equal(resp.status, 200);
+    const payload = await resp.json();
+    assert.equal(payload.feed_url, "https://example.com/feed");
+    assert.equal(payload.avatar_url, "https://example.com/avatar");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("handleEntityResolve fails closed on cost kill switch before outbound AI traffic", async () => {
   const originalFetch = globalThis.fetch;
   let gatewayCalls = 0;
