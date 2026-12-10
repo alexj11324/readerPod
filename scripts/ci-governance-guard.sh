@@ -134,6 +134,10 @@ ruby -ryaml -e '
       mps = mergify_doc["merge_protections_settings"]
       unless mps.is_a?(Hash) && mps.key?("auto_merge_conditions")
         errors << ".mergify.yml must define `merge_protections_settings.auto_merge_conditions`"
+      else
+        unless mps["auto_merge_conditions"].to_s.include?("author = devin-ai-integration[bot]")
+          errors << ".mergify.yml `merge_protections_settings.auto_merge_conditions` must include `author = devin-ai-integration[bot]`"
+        end
       end
       unless mergify_doc["merge_protections"].is_a?(Array) && !mergify_doc["merge_protections"].empty?
         errors << ".mergify.yml must define at least one rule in `merge_protections`"
@@ -150,7 +154,15 @@ ruby -ryaml -e '
           if default_q.key?("merge_conditions") && !default_q["merge_conditions"].nil? && !default_q["merge_conditions"].empty?
             errors << ".mergify.yml `default` queue must omit `merge_conditions` (single-step CI) so Mergify Direct Merge stays enabled"
           end
+          default_conds = Array(default_q["queue_conditions"]).map(&:to_s)
+          if default_conds.any? { |c| c.strip == "label = ready-to-merge" }
+            errors << ".mergify.yml `default` queue must not gate `queue_conditions` on `label = ready-to-merge` (keep label gating in `auto_merge_conditions` so `@Mergifyio queue` works directly)"
+          end
         end
+      end
+      cmd_queue_yaml = mergify_doc.dig("commands_restrictions", "queue").to_s
+      unless cmd_queue_yaml.include?("sender = devin-ai-integration[bot]") && cmd_queue_yaml.include?("sender-permission >= write")
+        errors << ".mergify.yml `commands_restrictions.queue` must allow both `sender-permission >= write` and `sender = devin-ai-integration[bot]`"
       end
       mq = mergify_doc["merge_queue"]
       unless mq.is_a?(Hash) && mq["max_parallel_checks"].is_a?(Integer) && mq["max_parallel_checks"] >= 2
