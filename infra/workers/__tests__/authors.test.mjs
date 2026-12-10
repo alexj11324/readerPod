@@ -8,6 +8,7 @@ import {
   isArticleStrictlyForXAuthor,
   isXHost,
   layer1DiscoveryRecoveredWorks,
+  layer1RecoveredWorksForProfile,
   parsePublicXArticlesHtml,
 } from "../authors.ts";
 import { discoverAuthorViaLayer1, fetchAndParseFeed } from "../author-rsshub.ts";
@@ -882,6 +883,26 @@ describe("primary bibliography source provenance", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("does not let an external RSSHub timeline resolve an unrelated editorial archive failure", () => {
+    const layer1 = {
+      layer: "rsshub",
+      articles: [{ url: "https://x.com/svenbeckert/status/1" }],
+      rsshubRouteSourceUrl: "https://x.com/svenbeckert",
+    };
+    assert.equal(
+      layer1RecoveredWorksForProfile(layer1, ["https://www.nytimes.com/by/sven-beckert"]),
+      false
+    );
+    assert.equal(
+      layer1RecoveredWorksForProfile(
+        { ...layer1, rsshubRouteSourceUrl: "https://www.nytimes.com/by/sven-beckert" },
+        ["https://www.nytimes.com/by/sven-beckert"]
+      ),
+      true,
+      "same-archive official-route provenance remains able to resolve a bot-blocked archive"
+    );
   });
 
   it("rejects secondary-publisher RSSHub route provenance as primary-source evidence", () => {

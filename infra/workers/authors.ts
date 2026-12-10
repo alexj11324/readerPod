@@ -3763,6 +3763,24 @@ export function layer1DiscoveryRecoveredWorks(layer1: { layer: "rsshub" | "nativ
   return layer1.layer !== "none" && layer1.articles.length > 0;
 }
 
+export function layer1RecoveredWorksForProfile(
+  layer1: {
+    layer: "rsshub" | "native_rss" | "none";
+    articles: ReadonlyArray<unknown>;
+    rsshubRouteSourceUrl?: string | null;
+  },
+  profileUrls: ReadonlyArray<string | null | undefined>
+): boolean {
+  if (!layer1DiscoveryRecoveredWorks(layer1)) return false;
+  if (layer1.layer !== "rsshub") return true;
+  const sourceKey = layer1.rsshubRouteSourceUrl ? canonicalizeArticleUrlForDedup(layer1.rsshubRouteSourceUrl) : null;
+  if (!sourceKey) return false;
+  return profileUrls.some((profileUrl) => {
+    const profileKey = profileUrl ? canonicalizeArticleUrlForDedup(profileUrl) : null;
+    return Boolean(profileKey && profileKey === sourceKey);
+  });
+}
+
 export function didFetchPrimaryBibliographySource(params: {
   domain: string;
   feedUrl: string | null;
@@ -5479,8 +5497,9 @@ async function enrichMultiAuthorWriter(
         }
 
         if (postLayer1 && postLayer1.layer !== "none") {
-          if (layer1DiscoveryRecoveredWorks(postLayer1)) {
-            for (const resolvedProfileUrl of [fc.profileUrl, postProfilePage?.finalUrl]) {
+          const resolvedProfileUrls = [fc.profileUrl, postProfilePage?.finalUrl];
+          if (layer1RecoveredWorksForProfile(postLayer1, resolvedProfileUrls)) {
+            for (const resolvedProfileUrl of resolvedProfileUrls) {
               const resolvedProfileKey = resolvedProfileUrl ? canonicalizeArticleUrlForDedup(resolvedProfileUrl) : null;
               if (resolvedProfileKey) layer1ResolvedProfileKeys.add(resolvedProfileKey);
             }
