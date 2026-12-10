@@ -2944,12 +2944,14 @@ async function resolveGoogleNewsWrapperWithBudget(
   if (!budget) return resolveGoogleNewsArticleUrlCachedForAuthorRecall(articleUrl, env);
   const existing = budget.inFlightByUrl.get(articleUrl);
   if (existing) return existing;
-  const key = await googleNewsDecodeCacheKey(articleUrl);
-  const cached = await readGoogleNewsDecodeCache(key, env);
-  if (cached) return cached;
-  if (budget.remaining <= 0) return { targetUrl: null, reason: "google_news_decode_budget_exhausted" };
-  budget.remaining -= 1;
-  const pending = resolveAndCacheGoogleNewsArticleUrl(articleUrl, key, env).catch(() => ({
+  const pending = (async (): Promise<GoogleNewsDecodeResult> => {
+    const key = await googleNewsDecodeCacheKey(articleUrl);
+    const cached = await readGoogleNewsDecodeCache(key, env);
+    if (cached) return cached;
+    if (budget.remaining <= 0) return { targetUrl: null, reason: "google_news_decode_budget_exhausted" };
+    budget.remaining -= 1;
+    return resolveAndCacheGoogleNewsArticleUrl(articleUrl, key, env);
+  })().catch(() => ({
     targetUrl: null,
     reason: "google_news_decode_error",
     cacheHit: false,
