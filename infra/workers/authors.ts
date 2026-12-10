@@ -1987,11 +1987,13 @@ async function probeStandardCmsAuthorProfilePage(
   const candidates = [
     `https://${cleanDomain}/authors/${slug}/`,
     `https://${cleanDomain}/author/${slug}/`,
+    `https://${cleanDomain}/users/${slug}/`,
   ];
   if (cleanDomain.split(".").length <= 3) {
     candidates.push(
       `https://www.${cleanDomain}/authors/${slug}/`,
-      `https://www.${cleanDomain}/author/${slug}/`
+      `https://www.${cleanDomain}/author/${slug}/`,
+      `https://www.${cleanDomain}/users/${slug}/`
     );
   }
 
@@ -5399,8 +5401,8 @@ async function enrichMultiAuthorWriter(
     : safeArticleUrl
       ? fetchHtmlWithTimeout(safeArticleUrl)
       : Promise.resolve(null);
-  const wikidataIdentityTrustedPromise = Promise.all([wikidataIdentityPromise, articlePagePromise, personalSitePromise]).then(([identity, articleEvidencePage, personalSite]) => {
-    const evidenceSameAs = [...existingIdentitySameAs, ...(personalSite?.sameAs || [])];
+  const wikidataIdentityTrustedPromise = Promise.all([wikidataIdentityPromise, articlePagePromise]).then(([identity, articleEvidencePage]) => {
+    const evidenceSameAs = [...existingIdentitySameAs];
     if (articleEvidencePage) {
       const targetIdentity = extractTargetPersonIdentityLinksFromHtml(
         articleEvidencePage.html,
@@ -5434,7 +5436,7 @@ async function enrichMultiAuthorWriter(
       )
     : Promise.resolve(null);
 
-  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity, wikidataIdentityTrusted] =
+  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity, initialWikidataIdentityTrusted] =
     await Promise.all([
       articlePagePromise,
       resolveWikipediaPortrait([rawAuthor]),
@@ -5462,6 +5464,7 @@ async function enrichMultiAuthorWriter(
       sameAs.add(existingSameAsUrl.trim());
     }
   }
+  let wikidataIdentityTrusted = initialWikidataIdentityTrusted;
   if (wikidataIdentity && wikidataIdentityTrusted) {
     for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
   }
@@ -5473,6 +5476,7 @@ async function enrichMultiAuthorWriter(
     publisherAuthorProfileUrl = params.existingProfileUrl;
     sameAs.add(params.existingProfileUrl);
   }
+  const independentIdentityEvidence = new Set<string>(existingIdentitySameAs);
   const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
     authorName: rawAuthor,
     isPersonalSite: false,
@@ -5582,11 +5586,15 @@ async function enrichMultiAuthorWriter(
     );
     if (targetIdentity.authorUrl) {
       sameAs.add(targetIdentity.authorUrl);
+      independentIdentityEvidence.add(targetIdentity.authorUrl);
       if (isAuthorScopedFeedUrl(targetIdentity.authorUrl, rawAuthor)) {
         publisherAuthorProfileUrl = targetIdentity.authorUrl;
       }
     }
-    for (const u of targetIdentity.sameAs) sameAs.add(u);
+    for (const u of targetIdentity.sameAs) {
+      sameAs.add(u);
+      independentIdentityEvidence.add(u);
+    }
   }
 
   // 2. Layer 1 Discovery + Publisher Author Profile HTML Extraction (parallel where possible)
@@ -5706,7 +5714,7 @@ async function enrichMultiAuthorWriter(
   // 2c. If neither Layer 1 RSS nor article HTML found a profile page yet, probe standard CMS
   //     author HTML profile pages (`/authors/<slug>/`, `/author/<slug>/`) with bounded 2.5s timeout
   //     BEFORE falling through to slow paid Firecrawl!
-  if (!profilePage && !publisherAuthorProfileUrl && layer1.layer === "none") {
+  if (!profilePage && !publisherAuthorProfileUrl) {
     const probedProfile = await probeStandardCmsAuthorProfilePage(
       domain,
       rawAuthor,
@@ -5735,7 +5743,72 @@ async function enrichMultiAuthorWriter(
         env
       );
       if (fromProbedProfile.layer !== "none") {
-        layer1 = fromProbedProfile;
+        layer1 =
+          layer1.layer === "none"
+            ? fromProbedProfile
+            : mergeLayer1AuthorDiscoveryResults(fromProbedProfile, layer1);
+      }
+    }
+  }
+
+
+  if (!wikidataIdentityTrusted && profilePage && wikidataIdentity) {
+    const publisherTargetIdentity = extractTargetPersonIdentityLinksFromHtml(
+      profilePage.html,
+      profilePage.finalUrl,
+      rawAuthor
+    );
+    if (publisherTargetIdentity.authorUrl) independentIdentityEvidence.add(publisherTargetIdentity.authorUrl);
+    for (const url of publisherTargetIdentity.sameAs) independentIdentityEvidence.add(url);
+    wikidataIdentityTrusted = await isWikidataIdentityTrustedForAuthor(
+      wikidataIdentity,
+      {
+        authorName: rawAuthor,
+        domain,
+        existingSameAs: Array.from(independentIdentityEvidence),
+      },
+      env
+    );
+    if (wikidataIdentityTrusted) {
+      const preexistingIdentityKeys = new Set(Array.from(sameAs).map((url) => normalizeComparableUrl(url)));
+      let hasNewHarvestableIdentity = false;
+      for (const identityUrl of wikidataIdentity.sameAs) {
+        try {
+          const host = new URL(identityUrl).hostname.toLowerCase().replace(/^www\./, "");
+          if (
+            host !== "wikidata.org" &&
+            !host.endsWith(".wikipedia.org") &&
+            !preexistingIdentityKeys.has(normalizeComparableUrl(identityUrl))
+          ) {
+            hasNewHarvestableIdentity = true;
+          }
+        } catch {
+          // Invalid identity URLs are ignored by the harvester below.
+        }
+        sameAs.add(identityUrl);
+      }
+      if (!hasNewHarvestableIdentity) {
+        // The publisher profile already supplied every platform identity; harvesting again
+        // would only duplicate the same RSSHub/native requests.
+      } else {
+      const fromTrustedIdentities = await discoverAuthorViaLayer1(
+        {
+          domain,
+          authorName: rawAuthor,
+          isPersonalSite: false,
+          articleUrl: articlePage?.finalUrl || safeArticleUrl,
+          articleHtml: articlePage?.html || null,
+          profileUrl: profilePage.finalUrl,
+          sameAs: Array.from(sameAs),
+        },
+        env
+      );
+      if (fromTrustedIdentities.layer !== "none") {
+        layer1 =
+          layer1.layer === "none"
+            ? fromTrustedIdentities
+            : mergeLayer1AuthorDiscoveryResults(fromTrustedIdentities, layer1);
+      }
       }
     }
   }
