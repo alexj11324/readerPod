@@ -147,6 +147,7 @@ export interface ColdStartSelectionResult {
   rejected: ColdStartCandidateRejection[];
   quota_counts: Record<string, number>;
   initial_quota_counts: Record<string, number>;
+  eligible_supply_counts: Record<string, number>;
   quota_targets: Record<string, number>;
   redistributed_count: number;
 }
@@ -188,6 +189,8 @@ export interface ColdStartManifest {
   cross_platform_candidate_count: number;
   category_counts: Record<string, number>;
   quota_counts: Record<string, number>;
+  initial_quota_counts: Record<string, number>;
+  eligible_supply_counts: Record<string, number>;
   quota_gaps: Record<string, number>;
   redistributed_count: number;
   input_counts: Record<string, number>;
@@ -655,6 +658,9 @@ export function selectColdStartCandidates(
     list.push(candidate);
     byCategory.set(candidate.primary_category, list);
   }
+  const eligibleSupplyCounts = Object.fromEntries(
+    CATEGORY_ORDER.map((category) => [category, (byCategory.get(category) || []).length])
+  );
   for (const category of CATEGORY_ORDER) {
     const target = Math.max(0, quotas[category] ?? 0);
     for (const candidate of (byCategory.get(category) || []).slice(0, target)) {
@@ -684,6 +690,7 @@ export function selectColdStartCandidates(
     rejected,
     quota_counts: quotaCounts,
     initial_quota_counts: initialQuotaCounts,
+    eligible_supply_counts: eligibleSupplyCounts,
     quota_targets: Object.fromEntries(CATEGORY_ORDER.map((category) => [category, quotas[category] ?? 0])),
     redistributed_count: redistributed,
   };
@@ -1932,7 +1939,7 @@ export async function runColdStartAuthorSelection(
   const quotaGaps = Object.fromEntries(
     CATEGORY_ORDER.map((category) => [
       category,
-      Math.max(0, (selection.quota_targets[category] || 0) - (categoryCounts[category] || 0)),
+      Math.max(0, (selection.quota_targets[category] || 0) - (selection.initial_quota_counts[category] || 0)),
     ])
   );
   const runHash = await sha256Hex(`${nowIso}:${selection.selected.map((candidate) => candidate.seed_key).join(",")}`);
@@ -1957,6 +1964,8 @@ export async function runColdStartAuthorSelection(
     cross_platform_candidate_count: crossPlatformCandidateCount,
     category_counts: categoryCounts,
     quota_counts: categoryCounts,
+    initial_quota_counts: selection.initial_quota_counts,
+    eligible_supply_counts: selection.eligible_supply_counts,
     quota_gaps: quotaGaps,
     redistributed_count: selection.redistributed_count,
     input_counts: inputCounts,

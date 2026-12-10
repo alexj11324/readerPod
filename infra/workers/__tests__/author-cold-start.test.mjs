@@ -268,6 +268,8 @@ describe("author cold-start selection", () => {
     assert.deepEqual(result.selected.map((entry) => entry.author_name), ["Ada Writer", "Sub Writer", "Zed Writer"]);
     assert.equal(result.quota_counts.traditional_media, 2);
     assert.equal(result.initial_quota_counts.traditional_media, 1);
+    assert.equal(result.eligible_supply_counts.traditional_media, 2);
+    assert.equal(result.eligible_supply_counts.substack, 1);
     assert.equal(result.redistributed_count, 1);
     assert.ok(result.rejected.some((entry) => entry.reason === "organization_or_publication_not_natural_person"));
   });
