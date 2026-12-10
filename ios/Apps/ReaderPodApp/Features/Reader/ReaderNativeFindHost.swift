@@ -403,7 +403,8 @@ struct ReaderNativeFindHost: UIViewRepresentable {
 
         if context.coordinator.lastPresentToken != presentRequestToken {
             context.coordinator.lastPresentToken = presentRequestToken
-            if uiView.window != nil {
+            Task { @MainActor [weak uiView, weak interaction] in
+                guard let uiView, let interaction, uiView.window != nil else { return }
                 _ = uiView.becomeFirstResponder()
                 interaction.presentFindNavigator(showingReplace: false)
             }
@@ -411,7 +412,8 @@ struct ReaderNativeFindHost: UIViewRepresentable {
 
         if context.coordinator.lastDismissToken != dismissRequestToken {
             context.coordinator.lastDismissToken = dismissRequestToken
-            if interaction.isFindNavigatorVisible {
+            Task { @MainActor [weak uiView, weak interaction] in
+                guard uiView != nil, let interaction, interaction.isFindNavigatorVisible else { return }
                 interaction.dismissFindNavigator()
             }
         }
@@ -459,7 +461,8 @@ enum ReaderNativeAcceptanceSeed {
     static let itemID = "item-acceptance-native-reader-47"
     static let articleID = "art-acceptance-native-reader-47"
 
-    static func prepareItem(in store: ReaderPodAppStore) -> LibraryItemViewModel {
+    /// Pure, side-effect-free fixture builder safe to call inside SwiftUI `body`.
+    static func makeSeedItem() -> LibraryItemViewModel {
         let p1 = "A river flows steadily past every reader; every river carries ideas worth keeping; watch the river move without trying to store the ocean."
         let p2 = "Return to the river tomorrow and drink from the river with fresh curiosity."
         let p3 = "把待读清单当作一条河流，你只需掬起打动你的那一瓢水，不必喝光整条河流。"
@@ -468,7 +471,7 @@ enum ReaderNativeAcceptanceSeed {
         let blk2 = ContentBlock(locatorID: "blk_v1_0002_47000002", position: 1, blockType: "paragraph", plainText: p2)
         let blk3 = ContentBlock(locatorID: "blk_v1_0003_47000003", position: 2, blockType: "paragraph", plainText: p3)
 
-        let item = LibraryItemViewModel(
+        return LibraryItemViewModel(
             id: itemID,
             articleID: articleID,
             sourceType: .web,
@@ -495,11 +498,20 @@ enum ReaderNativeAcceptanceSeed {
             transcriptMetadata: nil,
             transcriptSegments: []
         )
+    }
 
+    @discardableResult
+    static func prepareItem(in store: ReaderPodAppStore) -> LibraryItemViewModel {
+        let item = makeSeedItem()
         if !store.items.contains(where: { $0.id == itemID }) {
             store.items.insert(item, at: 0)
         }
+        guard store.annotations(for: itemID).count < 4 else {
+            return store.items.first(where: { $0.id == itemID }) ?? item
+        }
 
+        let blk1 = item.blocks[0]
+        let blk2 = item.blocks[1]
         // Seed 4-color highlights + explicit underline + note on distinct exact UTF-16 offsets.
         let seeds: [(ContentBlock, Int, Int, HighlightColor, HighlightPresentationStyle, String)] = [
             (blk1, 2, 5, .yellow, .highlight, ""),

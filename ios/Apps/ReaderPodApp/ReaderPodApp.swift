@@ -959,8 +959,13 @@ private struct AdaptiveRootView: View {
                 .id(screen)
             }
         case "reader_native_highlights":
+            let nativeSeedItem = store.items.first(where: { $0.id == ReaderNativeAcceptanceSeed.itemID })
+                ?? ReaderNativeAcceptanceSeed.makeSeedItem()
             NavigationStack {
-                ArticleReaderView(item: ReaderNativeAcceptanceSeed.prepareItem(in: store), store: store, initialLanguageMode: .original)
+                ArticleReaderView(item: nativeSeedItem, store: store, initialLanguageMode: .original)
+                    .onAppear {
+                        ReaderNativeAcceptanceSeed.prepareItem(in: store)
+                    }
             }
             .id(screen)
         case "reader_audio":
