@@ -3344,25 +3344,28 @@ export function hasExplicitAuthorAttribution(
   const normalizedEvidence = normalizeAuthorEvidenceText(evidenceText);
   if (!normalizedEvidence) return false;
 
-  // A bare namesake mention or quotation is not authorship evidence. Require byline,
-  // guest/interview/conversation phrasing, or structured page metadata.
+  // Structured/page-level evidence is deterministic when it names the target author.
+  // Bare search snippets such as "Capitalism: A Global History, by Sven Beckert"
+  // often describe the reviewed book rather than the page byline, so they are not enough.
   if (
-    normalizedEvidence.includes(`by ${normalizedName}`) ||
-    normalizedEvidence.includes(`written by ${normalizedName}`) ||
-    normalizedEvidence.includes(`featuring ${normalizedName}`) ||
-    normalizedEvidence.includes(`interview with ${normalizedName}`) ||
-    normalizedEvidence.includes(`podcast with ${normalizedName}`) ||
-    normalizedEvidence.includes(`conversation with ${normalizedName}`) ||
     normalizedEvidence.includes(`meta author ${normalizedName}`) ||
     normalizedEvidence.includes(`meta author: ${normalizedName}`) ||
     normalizedEvidence.includes(`jsonld author ${normalizedName}`) ||
-    normalizedEvidence.includes(`jsonld author: ${normalizedName}`)
+    normalizedEvidence.includes(`jsonld author: ${normalizedName}`) ||
+    normalizedEvidence.includes(`byline ${normalizedName}`) ||
+    normalizedEvidence.includes(`byline: ${normalizedName}`) ||
+    normalizedEvidence.includes(`featuring ${normalizedName}`) ||
+    normalizedEvidence.includes(`interview with ${normalizedName}`) ||
+    normalizedEvidence.includes(`podcast with ${normalizedName}`) ||
+    normalizedEvidence.includes(`conversation with ${normalizedName}`)
   ) {
     return true;
   }
 
   const rawEvidence = evidenceText.toLowerCase();
   const escapedName = escapeRegExpText(cleanAuthor.toLowerCase());
+  const lineStartByline = new RegExp(`^\\s*(?:by|written by)\\s+${escapedName}\\b`, "i");
+  if (evidenceText.split(/\r?\n/).some((line) => lineStartByline.test(line))) return true;
   const roleBeforeName = new RegExp(`\\b(?:interview with|featuring|podcast with|conversation with)\\b[^.\\n]{0,60}\\b${escapedName}\\b`, "i");
   const episodeContextBeforeName = new RegExp(`\\b(?:podcast|episode|interview|conversation|guest)\\b[^.\\n]{0,80}\\bwith\\b[^.\\n]{0,60}\\b${escapedName}\\b`, "i");
   const guestBeforeName = new RegExp(`\\bguest\\b[^.\\n]{0,30}\\b${escapedName}\\b`, "i");
@@ -3383,6 +3386,34 @@ export function hasExplicitAuthorAttribution(
     // ignore malformed candidate URL
   }
   return false;
+}
+
+function normalizedTextContainsCompleteName(value: string, authorName: string): boolean {
+  const normalizedName = normalizeAuthorEvidenceText(authorName);
+  const normalizedValue = normalizeAuthorEvidenceText(value);
+  if (!normalizedName || !normalizedValue) return false;
+  return ` ${normalizedValue} `.includes(` ${normalizedName} `);
+}
+
+/**
+ * Fail closed when a fetched page exposes a structured author/byline that does not
+ * contain the target author. Search snippets often describe the reviewed book or
+ * interview subject; explicit page metadata is stronger evidence and must win.
+ */
+export function hasConflictingStructuredAuthorEvidence(
+  article: Pick<FirecrawlAuthorArticle, "page_evidence">,
+  authorName: string
+): boolean {
+  const cleanAuthor = authorName.trim();
+  const evidence = article.page_evidence || "";
+  if (!cleanAuthor || !evidence) return false;
+  const structuredValues: string[] = [];
+  for (const line of evidence.split(/\r?\n/)) {
+    const match = /^(?:meta_author|jsonld_author|byline):\s*(.+)$/i.exec(line.trim());
+    if (match?.[1]?.trim()) structuredValues.push(match[1].trim());
+  }
+  if (structuredValues.length === 0) return false;
+  return !structuredValues.some((value) => normalizedTextContainsCompleteName(value, cleanAuthor));
 }
 
 function isBibliographyIndexPathname(pathname: string): boolean {
@@ -4026,6 +4057,7 @@ export async function verifyCrossWebCandidatesWithJev(
   let preRejectedCount = 0;
   for (const candidate of inputCandidates) {
     if (
+      hasConflictingStructuredAuthorEvidence(candidate, context.authorName) ||
       isMentionBriefingAboutAuthor(candidate.title, context.authorName) ||
       isBookReviewAboutAuthor(candidate.title, context.authorName)
     ) {
@@ -4056,7 +4088,9 @@ export async function verifyCrossWebCandidatesWithJev(
 
   const candidates: FirecrawlAuthorArticle[] = [];
   for (const candidate of enrichedCandidates) {
-    if (hasExplicitAuthorAttribution(candidate, context.authorName)) {
+    if (hasConflictingStructuredAuthorEvidence(candidate, context.authorName)) {
+      preRejectedCount += 1;
+    } else if (hasExplicitAuthorAttribution(candidate, context.authorName)) {
       preAccepted.push(candidate);
     } else {
       candidates.push(candidate);
@@ -4067,7 +4101,10 @@ export async function verifyCrossWebCandidatesWithJev(
     const kept: FirecrawlAuthorArticle[] = [];
     let rejected = 0;
     for (const c of items) {
-      if (isMentionBriefingAboutAuthor(c.title, context.authorName)) {
+      if (
+        hasConflictingStructuredAuthorEvidence(c, context.authorName) ||
+        isMentionBriefingAboutAuthor(c.title, context.authorName)
+      ) {
         rejected += 1;
         continue;
       }
@@ -4076,6 +4113,10 @@ export async function verifyCrossWebCandidatesWithJev(
         !hasExplicitAuthorAttribution(c, context.authorName)
       ) {
         rejected += 1;
+        continue;
+      }
+      if (options?.unattributedFallback !== "keep" && !hasExplicitAuthorAttribution(c, context.authorName)) {
+        unevaluated.push(c);
         continue;
       }
       kept.push(c);
@@ -4885,10 +4926,10 @@ export async function enrichAuthorViaFirecrawl(
     // no high-precision archive/direct editorial hit at all; they are not a fixed 10-credit path.
     const targetedRuns: Array<Awaited<ReturnType<typeof runTargetedBibliographicSearch>>> = [];
     if (needsTargetedBibliography()) {
-      targetedRuns.push(await runTargetedBibliographicSearch(`"${cleanAuthor}" op-ed`, 5));
+      targetedRuns.push(await runTargetedBibliographicSearch(`"${cleanAuthor}" op-ed`, MAX_FIRECRAWL_SEARCH_LIMIT));
     }
     if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2) {
-      targetedRuns.push(await runTargetedBibliographicSearch(`"${cleanAuthor}" guest columnist`, 5));
+      targetedRuns.push(await runTargetedBibliographicSearch(`"${cleanAuthor}" guest columnist`, MAX_FIRECRAWL_SEARCH_LIMIT));
     }
     const defaultFacetsUseful = targetedRuns.some(
       (run) => run.archiveHitCount > 0 || run.directEditorialHitCount > 0
@@ -4896,13 +4937,13 @@ export async function enrichAuthorViaFirecrawl(
     const defaultFacetsTransportFailed = targetedRuns.length > 0 && targetedRuns.every((run) => run.ok !== true);
     const shouldRunFallbackFacets = defaultFacetsTransportFailed || !defaultFacetsUseful;
     if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2 && shouldRunFallbackFacets) {
-      await runTargetedBibliographicSearch(`"${cleanAuthor}" guest essay`, 5);
+      await runTargetedBibliographicSearch(`"${cleanAuthor}" guest essay`, MAX_FIRECRAWL_SEARCH_LIMIT);
     }
     if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2 && shouldRunFallbackFacets) {
-      await runTargetedBibliographicSearch(`"${cleanAuthor}" longform`, 5);
+      await runTargetedBibliographicSearch(`"${cleanAuthor}" longform`, MAX_FIRECRAWL_SEARCH_LIMIT);
     }
     if (needsTargetedBibliography() && targetedEditorialArchiveSuccessKeys.size < 2 && shouldRunFallbackFacets) {
-      await runTargetedBibliographicSearch(`"${cleanAuthor}" newspaper`, 5);
+      await runTargetedBibliographicSearch(`"${cleanAuthor}" newspaper`, MAX_FIRECRAWL_SEARCH_LIMIT);
     }
 
     for (const archiveKey of targetedEditorialArchiveKeys) {
