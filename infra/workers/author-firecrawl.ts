@@ -4748,7 +4748,10 @@ export async function enrichAuthorViaFirecrawl(
     // still unmet, run bounded targeted bibliographic query facets shaped the way humans search
     // for an author's works. These surface author archive pages and exact-byline essays that the
     // broad entity query misses, without hardcoding any publisher domains.
-    const runTargetedBibliographicSearch = async (query: string, limit: number = MAX_FIRECRAWL_SEARCH_LIMIT): Promise<number> => {
+    const runTargetedBibliographicSearch = async (
+      query: string,
+      limit: number = MAX_FIRECRAWL_SEARCH_LIMIT
+    ): Promise<{ ok: boolean; hitCount: number; archiveHitCount: number; directEditorialHitCount: number }> => {
       const bibliographicRes = await firecrawlSearch(env, {
         query,
         // Keep all slots in the long-tail web index instead of splitting with recency-biased
@@ -4763,14 +4766,33 @@ export async function enrichAuthorViaFirecrawl(
           errors.push(`search:${bibliographicRes.error}`);
         }
       }
+      let archiveHitCount = 0;
+      let directEditorialHitCount = 0;
       for (const result of bibliographicRes.results) {
         const normalizedProfile = normalizeProfileCandidateUrl(result.url);
-        if (!isProfilePageCandidate(normalizedProfile.profileUrl, cleanAuthor, result.title)) continue;
+        if (!isProfilePageCandidate(normalizedProfile.profileUrl, cleanAuthor, result.title)) {
+          const contentKind = classifyFirecrawlContentKind(result.url, result.title, result.description);
+          if (
+            isCleanAuthorWorkItem(
+              {
+                title: result.title,
+                url: result.url,
+                summary: result.description,
+                content_kind: contentKind,
+              },
+              { authorName: cleanAuthor, isPersonalSite: input.isPersonalSite }
+            )
+          ) {
+            directEditorialHitCount += 1;
+          }
+          continue;
+        }
         const canonProfile = canonicalizeFirecrawlUrl(normalizedProfile.profileUrl);
         if (canonProfile) {
           targetedBibliographyProfileKeys.add(canonProfile);
           if (isHighPrecisionEditorialArchiveUrl(normalizedProfile.profileUrl, cleanAuthor)) {
             targetedEditorialArchiveKeys.add(canonProfile);
+            archiveHitCount += 1;
           }
         }
       }
@@ -4781,7 +4803,12 @@ export async function enrichAuthorViaFirecrawl(
       await scrapeDiscoveredProfiles(
         MAX_DISCOVERED_PROFILE_SCRAPES + MAX_TARGETED_BIBLIOGRAPHY_EXTRA_PROFILE_SCRAPES
       );
-      return bibliographicRes.results.length;
+      return {
+        ok: bibliographicRes.ok,
+        hitCount: bibliographicRes.results.length,
+        archiveHitCount,
+        directEditorialHitCount,
+      };
     };
 
     const countExplicitlyAttributedTextualSearchHits = () => {

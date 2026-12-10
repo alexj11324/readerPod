@@ -1440,11 +1440,8 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         [
           '"Sven Beckert" op-ed',
           '"Sven Beckert" guest columnist',
-          '"Sven Beckert" guest essay',
-          '"Sven Beckert" longform',
-          '"Sven Beckert" newspaper',
         ],
-        "when targeted archive scrapes fail, the bounded fallback genre facets must still run"
+        "once the complementary default facets surface an editorial hit, redundant fallback facets must not burn credits"
       );
       assert.equal(res.targetedBibliographySearchCompleted, false);
       assert.deepEqual(res.targetedEditorialArchiveFailures, ["https://www.nytimes.com/by/sven-beckert"]);
