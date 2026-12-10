@@ -6094,7 +6094,7 @@ export async function handleAuthorArticlesPage(
     kind !== "podcast" &&
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES;
   const continuationKindAllowed = kind !== "podcast" && kind !== "video";
-  const shouldRunContinuationDiscovery =
+  let shouldRunContinuationDiscovery =
     cachedFiltered.length < offset + limit &&
     initialLedgers.nextArchiveUrls.length === 0 &&
     continuationKindAllowed &&
@@ -6167,16 +6167,58 @@ export async function handleAuthorArticlesPage(
 
   const newlyFetchedUrls: string[] = [];
   const newlyDiscoveredNextUrls: string[] = [];
-  const incomingArticles: ResolvedAuthorArticle[] = [];
+  const incomingArchiveArticles: ResolvedAuthorArticle[] = [];
   const pageCleanOptions = {
     authorName: record.display_name,
     isPersonalSite: record.is_personal_site,
   };
+  for (const res of fetchResults) {
+    newlyFetchedUrls.push(res.pageUrl);
+    if (res.finalUrl && res.finalUrl !== res.pageUrl) {
+      newlyFetchedUrls.push(res.finalUrl);
+    }
+    newlyDiscoveredNextUrls.push(...res.discoveredNextUrls);
+    for (const art of res.articles) {
+      if (isCleanAuthorWorkItem(art, pageCleanOptions)) {
+        incomingArchiveArticles.push(art);
+      }
+    }
+  }
+
+  // Merge archive-page results first. If the final archive batch is empty or contains only
+  // duplicates, immediately fall through to cross-web continuation in the same bottom-scroll
+  // request instead of returning an empty terminal page that the client cannot advance past.
+  const archiveMerge = await deduplicateAndMergeArticles(
+    existingArticles,
+    incomingArchiveArticles,
+    MAX_PERSISTED_AUTHOR_ARTICLES
+  );
+  let updatedLedgers = mergePaginationLedgers({
+    existingFetched: initialLedgers.fetchedPageUrls,
+    incomingFetched: newlyFetchedUrls,
+    existingNext: remainingQueue,
+    incomingNext: newlyDiscoveredNextUrls,
+  });
+  if (
+    !shouldRunContinuationDiscovery &&
+    needsMoreFromArchives &&
+    archiveMerge.addedCount === 0 &&
+    updatedLedgers.nextArchiveUrls.length === 0 &&
+    continuationKindAllowed &&
+    record.bibliography_exhausted !== true &&
+    archiveMerge.merged.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
+    isFirecrawlConfigured(env)
+  ) {
+    shouldRunContinuationDiscovery = true;
+  }
+
   let continuationDeepSearchSucceeded = false;
+  const continuationIncomingArticles: ResolvedAuthorArticle[] = [];
   if (shouldRunContinuationDiscovery) {
     const recordXHandle = [record.profile_url, ...(record.same_as || [])]
       .map((url) => (url ? extractXHandleFromAnyUrl(url) : null))
       .find((handle): handle is string => Boolean(handle)) || null;
+    const textualCountBeforeContinuation = countEditorialBibliographyWorks(archiveMerge.merged);
     const continuation = await enrichAuthorViaFirecrawl(
       {
         authorName: record.display_name,
@@ -6186,12 +6228,12 @@ export async function handleAuthorArticlesPage(
         handle: recordXHandle,
         bio: record.bio,
         existingAvatarUrl: record.avatar_source_url,
-        existingArticlesCount: countEditorialBibliographyWorks(existingArticles),
-        existingArticleUrls: existingArticles.map((article) => article.url),
-        fetchedPageUrls: initialLedgers.fetchedPageUrls,
+        existingArticlesCount: textualCountBeforeContinuation,
+        existingArticleUrls: archiveMerge.merged.map((article) => article.url),
+        fetchedPageUrls: [...initialLedgers.fetchedPageUrls, ...newlyFetchedUrls],
         forceTrigger: true,
         forceCrossWebSearch: true,
-        maxArticles: countEditorialBibliographyWorks(existingArticles) + 12,
+        maxArticles: textualCountBeforeContinuation + 12,
       },
       env
     );
@@ -6201,34 +6243,25 @@ export async function handleAuthorArticlesPage(
     const verifiedContinuationArticles = await verifyMixedXWorkItems(continuation.articles, recordXHandle);
     for (const art of verifiedContinuationArticles) {
       if (!isUnverifiedXWork(art) && isCleanAuthorWorkItem(art, pageCleanOptions)) {
-        incomingArticles.push(art);
-      }
-    }
-  }
-  for (const res of fetchResults) {
-    newlyFetchedUrls.push(res.pageUrl);
-    if (res.finalUrl && res.finalUrl !== res.pageUrl) {
-      newlyFetchedUrls.push(res.finalUrl);
-    }
-    newlyDiscoveredNextUrls.push(...res.discoveredNextUrls);
-    for (const art of res.articles) {
-      if (isCleanAuthorWorkItem(art, pageCleanOptions)) {
-        incomingArticles.push(art);
+        continuationIncomingArticles.push(art);
       }
     }
   }
 
-  const { merged: mergedArticles, addedCount } = await deduplicateAndMergeArticles(
-    existingArticles,
-    incomingArticles,
-    MAX_PERSISTED_AUTHOR_ARTICLES
-  );
-  const updatedLedgers = mergePaginationLedgers({
+  updatedLedgers = mergePaginationLedgers({
     existingFetched: initialLedgers.fetchedPageUrls,
     incomingFetched: newlyFetchedUrls,
     existingNext: remainingQueue,
     incomingNext: newlyDiscoveredNextUrls,
   });
+  const continuationMerge = await deduplicateAndMergeArticles(
+    archiveMerge.merged,
+    continuationIncomingArticles,
+    MAX_PERSISTED_AUTHOR_ARTICLES
+  );
+  const mergedArticles = continuationMerge.merged;
+  const continuationAddedCount = continuationMerge.addedCount;
+  const addedCount = archiveMerge.addedCount + continuationAddedCount;
 
   const nowIso = new Date().toISOString();
   const updatedRecord: AuthorRegistryRecord = {
@@ -6239,7 +6272,7 @@ export async function handleAuthorArticlesPage(
     next_archive_urls: updatedLedgers.nextArchiveUrls,
     bibliography_exhausted:
       updatedLedgers.nextArchiveUrls.length === 0 &&
-      ((shouldRunContinuationDiscovery && continuationDeepSearchSucceeded && addedCount === 0) ||
+      ((shouldRunContinuationDiscovery && continuationDeepSearchSucceeded && continuationAddedCount === 0) ||
         (countEditorialBibliographyWorks(mergedArticles) < MIN_SUFFICIENT_ARTICLES &&
           ((record.enrichment_layer || "").includes("firecrawl") || continuationDeepSearchSucceeded))) &&
       mergedArticles.some((article) => {
@@ -6266,7 +6299,7 @@ export async function handleAuthorArticlesPage(
   const continuationHasMore =
     shouldRunContinuationDiscovery &&
     continuationDeepSearchSucceeded &&
-    addedCount > 0 &&
+    continuationAddedCount > 0 &&
     updatedRecord.bibliography_exhausted !== true;
   const hasMore =
     updatedFiltered.length > offset + slice.length ||

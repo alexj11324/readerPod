@@ -1562,13 +1562,14 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         cached_at: nowIso,
         updated_at: nowIso,
         fetched_page_urls: ["https://writer-cache.example/authors/ada-lovelace"],
-        next_archive_urls: [],
+        next_archive_urls: ["https://writer-cache.example/authors/ada-lovelace/page/2"],
         bibliography_exhausted: false,
       }
     );
 
     const originalFetch = globalThis.fetch;
     let searchCalls = 0;
+    let archiveFetchCalls = 0;
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input.url;
@@ -1603,13 +1604,31 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       };
 
       const env = { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" };
+      const duplicateOnlyArchiveFetcher = async (pageUrl) => {
+        archiveFetchCalls += 1;
+        return {
+          pageUrl,
+          finalUrl: pageUrl,
+          discoveredNextUrls: [],
+          articles: [
+            {
+              title: "Ada bibliography work 1",
+              url: "https://writer-cache.example/ada-work-1",
+              source_domain: "writer-cache.example",
+              content_kind: "article",
+            },
+          ],
+        };
+      };
       const firstResp = await handleAuthorArticlesPage(
         new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20`),
         authorId,
         createWaitUntilCtx(),
-        env
+        env,
+        { pageFetcher: duplicateOnlyArchiveFetcher }
       );
       assert.equal(firstResp.status, 200);
+      assert.equal(archiveFetchCalls, 1);
       const first = await firstResp.json();
       assert.deepEqual(first.articles.map((a) => a.url), ["https://writer-cache.example/ada-work-21"]);
       assert.equal(first.fetched_new_count, 1);
@@ -1624,9 +1643,11 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=21&limit=20`),
         authorId,
         createWaitUntilCtx(),
-        env
+        env,
+        { pageFetcher: duplicateOnlyArchiveFetcher }
       );
       assert.equal(secondResp.status, 200);
+      assert.equal(archiveFetchCalls, 1, "Consumed archive ledgers must never be re-fetched on the following cursor");
       const second = await secondResp.json();
       assert.equal(second.articles.length, 0);
       assert.equal(second.has_more, false);
