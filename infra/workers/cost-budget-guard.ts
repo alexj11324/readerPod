@@ -436,7 +436,7 @@ export const EDGE_SKU_REGISTRY: Readonly<Record<string, EdgeSkuPricingSpec>> = {
   "firecrawl:cloud": {
     skuId: "firecrawl:cloud",
     provider: "firecrawl",
-    modelId: "firecrawl-v1-scrape",
+    modelId: "firecrawl-v2-scrape",
     capability: "extraction",
     billingTier: "credit_covered",
     billingUnit: "credit",
