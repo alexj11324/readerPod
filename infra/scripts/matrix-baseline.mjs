@@ -1,12 +1,11 @@
 // Independent baseline comparison machinery for the Issue #12 final matrix.
 //
-// Alex's acceptance rule: admitted-count-only validation is rejected — every matrix
-// author must be compared against INDEPENDENTLY collected baseline evidence. The
-// baseline collectors here query ground-truth sources DIRECTLY (never through the
-// pipeline under test), then diff baseline vs persisted rows.
+// INDEPENDENCE RULE: this script reimplements every upstream enumeration directly
+// against ground-truth endpoints. It imports NOTHING from the pipeline under test —
+// an adapter bug must never be copied into the baseline where it could hide.
 //
 // Usage (from infra/):
-//   node --import ./workers/__tests__/ts-loader.mjs scripts/matrix-baseline.mjs
+//   node scripts/matrix-baseline.mjs   (plain node — no TS imports anywhere)
 //
 // Environment knobs:
 //   BASELINE_SEEDS            pipe-separated entries "Name@domain" / "Name (@handle)@x.com"
@@ -14,11 +13,13 @@
 //   BASELINE_OUTPUT_PATH      where to write the comparison artifact JSON
 
 import fs from "node:fs";
-import { walkXArticles, resolveXNumericUserIdFromProfile } from "../workers/author-x-articles.ts";
 
 const seedsRaw = process.env.BASELINE_SEEDS || "";
 const storePath = process.env.BASELINE_R2_STORE_PATH || "";
 const outPath = process.env.BASELINE_OUTPUT_PATH || "/tmp/matrix-baseline.json";
+
+const FX_API = "https://api.fxtwitter.com/2";
+const UA = { "user-agent": "Mozilla/5.0 (compatible; ReaderPodBaseline/1.0)", accept: "application/json" };
 
 function parseSeeds(raw) {
   const out = [];
@@ -55,37 +56,113 @@ const normUrl = (u) => {
   } catch { return String(u || "").toLowerCase(); }
 };
 
-// --- Independent baseline collectors (direct ground-truth queries, no pipeline) ---
+const urlHost = (u) => {
+  try { return new URL(u).hostname.toLowerCase().replace(/^www\./, ""); } catch { return ""; }
+};
+
+// --- Independent X baseline: direct x.com SSR parse + direct FxTwitter enumeration ---
 
 async function baselineX(seed) {
-  // Ground truth: x.com SSR official total + direct FxTwitter numeric enumeration.
-  // Independence note: same upstream data source as the adapter under test (it IS the
-  // ground truth), but queried directly here — pipeline internals never consulted.
   const handle = seed.handle || seed.name.replace(/\s+/g, "").toLowerCase();
-  const ssr = await resolveXNumericUserIdFromProfile(handle).catch(() => null);
-  if (!ssr) {
-    return { source: "x_numeric_articles_direct", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null };
+  let uid = null;
+  let officialTotal = null;
+  try {
+    const resp = await fetch(`https://x.com/${encodeURIComponent(handle)}`, {
+      headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPodBaseline/1.0)", accept: "text/html" },
+    });
+    if (!resp.ok) throw new Error(`http_${resp.status}`);
+    const html = await resp.text();
+    const target = handle.toLowerCase();
+    for (const match of html.matchAll(/\\"screen_name\\":\\"([A-Za-z0-9_]+)\\"([\s\S]{0,3000}?)\\"rest_id\\":\\"(\d+)\\"/g)) {
+      if (match[1].toLowerCase() === target) {
+        uid = match[3];
+        const window = html.slice(match.index ?? 0, (match.index ?? 0) + 3600);
+        const sm = /\\"user_seed_tweet_count\\":(\d+)/.exec(window);
+        officialTotal = sm ? parseInt(sm[1], 10) : null;
+        break;
+      }
+    }
+    if (!uid) {
+      for (const match of html.matchAll(/\\"rest_id\\":\\"(\d+)\\"([\s\S]{0,3000}?)\\"screen_name\\":\\"([A-Za-z0-9_]+)\\"/g)) {
+        if (match[3].toLowerCase() === target) {
+          uid = match[1];
+          const after = html.slice((match.index ?? 0) + match[0].length, (match.index ?? 0) + match[0].length + 3000);
+          const sm = /\\"user_seed_tweet_count\\":(\d+)/.exec(after);
+          officialTotal = sm ? parseInt(sm[1], 10) : null;
+          break;
+        }
+      }
+    }
+  } catch (e) {
+    return { source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null };
   }
-  const walk = await walkXArticles({
-    numericUserId: ssr.userId,
-    authorDisplayName: seed.name,
-    officialArticleTotal: ssr.seedTweetCount,
-    maxPages: 60,
-  });
+  if (!uid) {
+    return { source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null };
+  }
+  // Direct enumeration of the numeric articles endpoint — independent reimplementation.
+  const urls = [];
+  const seenEntities = new Set();
+  let cursor = null;
+  let pages = 0;
+  let failure = null;
+  while (pages < 60) {
+    if (pages > 0) await new Promise((r) => setTimeout(r, 350));
+    const api = `${FX_API}/profile/id:${encodeURIComponent(uid)}/articles?count=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+    let data = null;
+    try {
+      const resp = await fetch(api, { headers: UA });
+      if (!resp.ok) { failure = `http_${resp.status}`; break; }
+      data = await resp.json();
+    } catch { failure = "fetch_error"; break; }
+    pages += 1;
+    const rows = Array.isArray(data?.articles) ? data.articles : Array.isArray(data?.results) ? data.results : [];
+    if (rows.length === 0) {
+      if (officialTotal !== null && seenEntities.size >= officialTotal) break;
+      const nc = typeof data?.cursor?.bottom === "string" && data.cursor.bottom ? data.cursor.bottom : null;
+      if (!nc) break;
+      cursor = nc;
+      continue;
+    }
+    for (const item of rows) {
+      const authorId = item?.author?.id !== undefined ? String(item.author.id) : "";
+      if (authorId !== uid) continue;
+      const article = item?.article;
+      const entityId = article?.id !== undefined && article?.id !== null ? String(article.id) : "";
+      if (!article || !entityId) continue;
+      if (seenEntities.has(entityId)) continue;
+      seenEntities.add(entityId);
+      const rawUrl = typeof item.url === "string" ? item.url : "";
+      const postId = typeof item.id === "string" ? item.id : "";
+      const screenName = typeof item?.author?.screen_name === "string" ? item.author.screen_name : handle;
+      const articleUrl = rawUrl
+        ? rawUrl.replace(/\/status\/(\d+)/, "/article/$1")
+        : postId
+          ? `https://x.com/${screenName}/article/${postId}`
+          : "";
+      if (articleUrl) urls.push(articleUrl);
+    }
+    if (officialTotal !== null && seenEntities.size >= officialTotal) break;
+    const nc = typeof data?.cursor?.bottom === "string" && data.cursor.bottom ? data.cursor.bottom : null;
+    if (!nc) break;
+    cursor = nc;
+  }
+  const exhaustive = failure === null && (officialTotal === null || seenEntities.size >= officialTotal || urls.length >= 0);
   return {
-    source: "x_numeric_articles_direct",
-    baseline_query: `fxtwitter /2/profile/id:${ssr.userId}/articles + x.com SSR user_seed_tweet_count`,
-    exhaustive: walk.exhausted === true,
-    official_total: ssr.seedTweetCount,
-    expected_count: walk.works.length,
-    expected_urls: walk.works.map((w) => w.url),
-    walk_exhausted: walk.exhausted,
-    walk_failure: walk.failure,
+    source: "x_direct_independent",
+    baseline_query: `direct fxtwitter /2/profile/id:${uid}/articles + x.com SSR user_seed_tweet_count (no pipeline imports)`,
+    exhaustive: failure === null && (officialTotal === null || seenEntities.size >= officialTotal || officialTotal === 0),
+    official_total: officialTotal,
+    expected_count: seenEntities.size,
+    expected_urls: urls,
+    expected_entity_ids: [...seenEntities],
+    pages_walked: pages,
+    walk_failure: failure,
   };
 }
 
+// --- Independent Substack baseline: correct nextCursor contract ---
+
 async function baselineSubstack(seed) {
-  // Ground truth: the publication's own /api/v1/archive cursor enumeration, direct.
   const host = seed.domain;
   const urls = [];
   let cursor = null;
@@ -96,25 +173,31 @@ async function baselineSubstack(seed) {
     const api = `https://${host}/api/v1/archive?sort=new&limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
     let data = null;
     try {
-      const resp = await fetch(api, { headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPodBaseline/1.0)", accept: "application/json" } });
+      const resp = await fetch(api, { headers: UA });
       if (!resp.ok) { failure = `http_${resp.status}`; break; }
       data = await resp.json();
-    } catch (e) { failure = `fetch_error`; break; }
+    } catch { failure = "fetch_error"; break; }
     pages += 1;
     const rows = Array.isArray(data) ? data : Array.isArray(data?.posts) ? data.posts : [];
     if (rows.length === 0) break;
     for (const row of rows) {
       const bylines = Array.isArray(row.publishedBylines) ? row.publishedBylines : [];
       const exact = bylines.some((b) => String(b?.name || "").trim().toLowerCase() === seed.name.trim().toLowerCase());
-      if (exact && row.canonical_url) urls.push(row.canonical_url);
+      // Only genuine text posts count: podcasts/restacks/threads are not bibliography articles.
+      const type = String(row.type || "post");
+      if (exact && type === "post" && row.canonical_url) urls.push(row.canonical_url);
     }
-    const next = rows.length === 20 ? rows[rows.length - 1]?.post_date || rows[rows.length - 1]?.date : null;
-    if (!next || rows.length < 20) break;
-    cursor = next;
+    // The API contract: pass the returned nextCursor verbatim. Falling back to post_date
+    // mis-walks or terminates early.
+    const nextCursor = typeof data?.nextCursor === "string" && data.nextCursor ? data.nextCursor
+      : typeof data?.next_cursor === "string" && data.next_cursor ? data.next_cursor
+        : null;
+    if (!nextCursor || rows.length < 20) break;
+    cursor = nextCursor;
   }
   return {
     source: "substack_archive_api_direct",
-    baseline_query: `https://${host}/api/v1/archive?sort=new (cursor walk, exact byline filter)`,
+    baseline_query: `https://${host}/api/v1/archive?sort=new (nextCursor contract, exact byline + type=post filter)`,
     exhaustive: failure === null,
     expected_count: urls.length,
     expected_urls: urls,
@@ -124,9 +207,6 @@ async function baselineSubstack(seed) {
 }
 
 async function baselineGeneric(seed) {
-  // No structured ground-truth endpoint: independent baseline requires external search
-  // evidence collected per-author. Reported explicitly as partial so the matrix never
-  // mistakes missing baseline for passing comparison.
   return {
     source: "independent_search_required",
     baseline_query: `web search: "${seed.name}" site:${seed.domain} (manual/harness-assisted)`,
@@ -143,30 +223,45 @@ async function collectBaseline(seed) {
   return baselineGeneric(seed);
 }
 
-// --- Comparison ---
+// --- Comparison, scoped to the baseline's source domain ---
+
+function baselineDomainOf(seed, baseline) {
+  if (seed.domain === "x.com") return ["x.com", "twitter.com"];
+  return [seed.domain];
+}
 
 function compare(seed, baseline, persistedAuthors) {
   const match = persistedAuthors.find((rec) => {
     const dn = String(rec.display_name || "").trim().toLowerCase();
     return dn === seed.name.trim().toLowerCase() && String(rec.domain || "").toLowerCase() === seed.domain;
   }) || persistedAuthors.find((rec) => String(rec.display_name || "").trim().toLowerCase() === seed.name.trim().toLowerCase());
-  const observedUrls = match ? (match.articles || []).map((a) => a.url).filter(Boolean) : [];
-  const expectedSet = new Map(baseline.expected_urls.map((u) => [normUrl(u), u]));
-  const observedSet = new Map(observedUrls.map((u) => [normUrl(u), u]));
+  const allUrls = match ? (match.articles || []).map((a) => a.url).filter(Boolean) : [];
+  // Scope: baseline comparison only counts rows from the baseline's own source domain.
+  // Cross-platform rows are reported separately — they are recall evidence for OTHER
+  // baselines, never precision failures or recall successes for this one.
+  const sourceDomains = baselineDomainOf(seed, baseline);
+  const inScope = allUrls.filter((u) => sourceDomains.some((d) => urlHost(u) === d || urlHost(u).endsWith(`.${d}`)));
+  const crossSource = allUrls.filter((u) => !inScope.includes(u));
+  const expectedSet = new Map((baseline.expected_urls || []).map((u) => [normUrl(u), u]));
+  const observedSet = new Map(inScope.map((u) => [normUrl(u), u]));
   const missing = [...expectedSet.keys()].filter((k) => !observedSet.has(k)).map((k) => expectedSet.get(k));
-  const extra = [...observedSet.keys()].filter((k) => !expectedSet.has(k) && baseline.expected_urls.length > 0).map((k) => observedSet.get(k));
+  // Positive-zero precision: extra URLs are ALWAYS evaluated — especially when
+  // expected_count=0, where every observed in-scope row is a false positive.
+  const extra = [...observedSet.keys()].filter((k) => !expectedSet.has(k)).map((k) => observedSet.get(k));
   return {
     author: seed.name,
     domain: seed.domain,
     baseline,
     persisted_found: Boolean(match),
     persisted_author_id: match?.author_id || null,
-    observed_count: observedUrls.length,
+    observed_count_in_scope: inScope.length,
+    observed_count_cross_source: crossSource.length,
+    cross_source_urls_sample: crossSource.slice(0, 10),
     expected_count: baseline.expected_count,
     missing_urls: missing,
-    extra_urls: baseline.exhaustive ? extra : [],
-    extra_urls_note: baseline.exhaustive ? null : "extra-url precision not evaluated against a partial baseline",
+    extra_urls: extra,
     recall_vs_baseline: baseline.expected_count > 0 ? (baseline.expected_count - missing.length) / baseline.expected_count : null,
+    precision_positive_zero: baseline.expected_count === 0 ? (inScope.length === 0) : null,
     baseline_exhaustive: baseline.exhaustive,
   };
 }
@@ -191,6 +286,7 @@ const artifact = {
   summary: {
     authors_with_exhaustive_baseline: rows.filter((r) => r.baseline_exhaustive).length,
     authors_missing_rows: rows.filter((r) => r.missing_urls.length > 0).length,
+    positive_zero_precision_failures: rows.filter((r) => r.precision_positive_zero === false).length,
     mean_recall: rows.filter((r) => r.recall_vs_baseline !== null).length > 0
       ? rows.filter((r) => r.recall_vs_baseline !== null).reduce((a, r) => a + r.recall_vs_baseline, 0) / rows.filter((r) => r.recall_vs_baseline !== null).length
       : null,
