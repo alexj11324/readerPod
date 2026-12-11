@@ -598,6 +598,26 @@ async function main() {
   // Cost sidecar emission is independent of manifest/report existence: regression mode has no
   // cold-start manifest (report null) but the harness really measured the run — regression
   // overlay is exactly where row-level enrichment timing is needed.
+  // Artifact provenance: exact runtime SHA + config — matrix artifacts must state precisely
+  // what code and knobs produced them.
+  const { execSync } = await import("node:child_process");
+  const gitHead = (() => { try { return execSync("git rev-parse HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
+  const gitBranch = (() => { try { return execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
+  summary.provenance = {
+    git_head_sha: gitHead,
+    git_branch: gitBranch,
+    matrix_started_at: new Date(startedAt).toISOString(),
+    matrix_ended_at: new Date().toISOString(),
+    harness_config: {
+      worker_count: workerCount,
+      compression_disabled: delayScale === 1,
+      revalidate_delay_scale: delayScale,
+      trigger,
+      warm_start: Boolean(storePath),
+      store_path_used: storePath || null,
+      names_mode: Boolean(namesSpec),
+    },
+  };
   summary.time_compression = delayScale < 1
     ? { compressed: true, revalidate_delay_scale: delayScale, note: "compressed-time validation — retry wave timing shortened, NOT full-fidelity 1800s" }
     : { compressed: false };

@@ -1028,6 +1028,7 @@ function compare(seed, baseline, persistedAuthors) {
   };
 }
 
+const matrixStartedAt = new Date().toISOString();
 const seeds = parseSeeds(seedsRaw);
 // X mechanism controls: exact-account recall proofs (official-total closure) and negative
 // controls. These rows are mechanism evidence, NEVER natural-person sample slots.
@@ -1256,8 +1257,19 @@ const googleAgg = rows.reduce((acc, r) => ({
   invoked_rows: acc.invoked_rows + (r.google_news_invoked === true ? 1 : 0),
   uninvoked_rows: acc.uninvoked_rows + (r.google_news_invoked === true ? 0 : 1),
 }), { candidates: 0, decode_failures: 0, decode_not_attempted: 0, invoked_rows: 0, uninvoked_rows: 0 });
+const { execSync: provExec } = await import("node:child_process");
+const { createHash: provHash } = await import("node:crypto");
 const artifact = {
   generated_at: cutoff,
+  provenance: {
+    git_head_sha: (() => { try { return provExec("git rev-parse HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })(),
+    git_branch: (() => { try { return provExec("git rev-parse --abbrev-ref HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })(),
+    matrix_started_at: matrixStartedAt,
+    matrix_ended_at: new Date().toISOString(),
+    seed_inventory_sha256: provHash("sha256").update(seedsRaw, "utf8").digest("hex"),
+    seed_input: process.env.BASELINE_SEEDS_FILE || "env:BASELINE_SEEDS",
+    store_path: storePath || null,
+  },
   seed_count: seeds.length,
   distinct_person_count: persons.length,
   rows,
