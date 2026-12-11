@@ -1269,6 +1269,7 @@ for (const row of rows) {
     persisted_found: row.persisted_found,
     persisted_author_id: row.persisted_author_id,
     matching_author_ids: row.matching_author_ids,
+    match_verified: row.match_verified,
   });
   if (!person.distinct_platforms.includes(row.domain)) person.distinct_platforms.push(row.domain);
   if (row.recall_vs_baseline !== null) {
@@ -1299,9 +1300,9 @@ for (const person of personMap.values()) {
   // or a genuinely single-row person. A one-platform hit on a multi-platform person is
   // insufficient evidence, never a merge claim.
   const matchedDomains = new Set(
-    person.rows.filter((prow) => prow.match_verified === true && prow.persisted_author_id).map((prow) => prow.domain)
+    person.platform_rows.filter((prow) => prow.match_verified === true && prow.persisted_author_id).map((prow) => prow.domain)
   );
-  const personRowCount = person.rows.length;
+  const personRowCount = person.platform_rows.length;
   person.matched_platform_count = matchedDomains.size;
   person.canonical_consolidation_status =
     allIds.size === 0 ? "insufficient_evidence"
