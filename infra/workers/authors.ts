@@ -5993,7 +5993,11 @@ export function createArticleAppender(
     if (!isCleanAuthorWorkItem(article, cleanOptions)) return;
     const normalized = normalizeRegistryArticle(article);
     const urlKey = canonicalizeArticleUrlForDedup(normalized.url);
-    const titleKey = `${normalized.content_kind}:${normalized.title.trim().toLowerCase()}`;
+    // article/newsletter classification differs across harvest paths for the same post
+    // (HTML index vs archive API), so kind must not partition the duplicate key — podcasts
+    // and videos still partition because a podcast episode and its essay are distinct works.
+    const kindPartition = normalized.content_kind === "podcast" || normalized.content_kind === "video" ? normalized.content_kind : "text";
+    const titleKey = `${kindPartition}:${normalized.title.trim().toLowerCase()}`;
     if (!urlKey || !titleKey) return;
 
     const xArticleIdKey = normalized.x_article_id || null;
