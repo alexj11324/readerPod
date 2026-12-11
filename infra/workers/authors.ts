@@ -3206,11 +3206,18 @@ function substackPostsToArticles(
     const targetBylineHandle = targetBylineObj
       ? String((targetBylineObj as { handle?: string }).handle || "").trim().toLowerCase() || null
       : null;
+    // Numeric platform user id is the immutable person key (handles can change) — prefer it
+    // for publisher-edge identity resolution, handle is fallback/corroborating evidence.
+    const rawBylineId = targetBylineObj ? (targetBylineObj as { id?: number | string }).id : null;
+    const targetBylineUserId = rawBylineId !== null && rawBylineId !== undefined && String(rawBylineId).trim()
+      ? String(rawBylineId).trim()
+      : null;
     articles.push({
       url: canonical,
       title: (post.title || "").trim() || canonical,
       author_name: primaryByline || (options?.authorName || "").trim() || null,
       ...(targetBylineHandle ? { substack_byline_handle: targetBylineHandle } : {}),
+      ...(targetBylineUserId ? { substack_user_id: targetBylineUserId } : {}),
       byline_authors: bylineAuthors.length > 0 ? bylineAuthors : undefined,
       published_at: typeof post.post_date === "string" ? post.post_date : null,
       summary: typeof post.description === "string" ? post.description.trim().slice(0, 500) : null,

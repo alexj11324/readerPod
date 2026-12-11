@@ -129,6 +129,8 @@ export interface RegistryAuthorArticle {
   author_name?: string | null;
   /** First-party Substack byline handle — namesake-safe platform-person key. */
   substack_byline_handle?: string | null;
+  /** Immutable Substack platform user id — strongest namesake-safe person key. */
+  substack_user_id?: string | null;
   /** Precision-strategy version whose evidence pass last failed to fetch this work's page. */
   author_attribution_evidence_attempted_version?: number;
 }
@@ -731,6 +733,11 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     ...(typeof article.substack_byline_handle === "string" && article.substack_byline_handle.trim()
       ? { substack_byline_handle: article.substack_byline_handle.trim().toLowerCase() }
       : {}),
+    ...(typeof article.substack_user_id === "string" && article.substack_user_id.trim()
+      ? { substack_user_id: article.substack_user_id.trim() }
+      : typeof article.substack_user_id === "number"
+        ? { substack_user_id: String(article.substack_user_id) }
+        : {}),
     ...(typeof article.author_attribution_precision_version === "number"
       ? { author_attribution_precision_version: article.author_attribution_precision_version }
       : {}),
@@ -2166,11 +2173,16 @@ export async function saveAuthorRegistryRecord(
     // Substack byline handle, bind it into the pointer so merge decisions can demand it —
     // exact-name domain keys alone are namesake-unsafe.
     const personKey = (() => {
+      // Numeric immutable id wins over mutable handle.
+      for (const a of finalRecord.articles || []) {
+        const uid = (a as { substack_user_id?: string | number }).substack_user_id;
+        if (uid !== undefined && uid !== null && String(uid).trim()) return `uid:${String(uid).trim()}`;
+      }
       for (const a of finalRecord.articles || []) {
         const h = typeof (a as { substack_byline_handle?: string }).substack_byline_handle === "string"
           ? (a as { substack_byline_handle?: string }).substack_byline_handle!.trim().toLowerCase()
           : "";
-        if (h) return h;
+        if (h) return `handle:${h}`;
       }
       return null;
     })();
