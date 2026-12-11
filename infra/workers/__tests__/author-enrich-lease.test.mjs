@@ -48,7 +48,6 @@ function createWaitUntilCtx() {
   return {
     promises,
     waitUntil(p) { promises.push(Promise.resolve(p)); },
-    passThroughOnException() {},
   };
 }
 
