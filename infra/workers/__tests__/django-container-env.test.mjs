@@ -105,6 +105,13 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     );
   });
 
+  it("deploy-cloudflare.yml stages DJANGO_SECRET_KEY without deploying an ungated Worker version", () => {
+    const workflowPath = path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml");
+    const workflow = fs.readFileSync(workflowPath, "utf8");
+    assert.match(workflow, /wrangler versions secret put DJANGO_SECRET_KEY/);
+    assert.doesNotMatch(workflow, /wrangler secret put DJANGO_SECRET_KEY/);
+  });
+
   it("deploy-cloudflare.yml retries /v1/health/deep across container cold start and fails closed", () => {
     const workflowPath = path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml");
     const workflow = fs.readFileSync(workflowPath, "utf8");
