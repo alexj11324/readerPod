@@ -2811,7 +2811,26 @@ async function fetchWordPressApiAuthorMap(
   authorIds: ReadonlyArray<number>
 ): Promise<Map<number, WordPressApiUser>> {
   const users = new Map<number, WordPressApiUser>();
-  for (const authorId of authorIds.slice(0, 25)) {
+  const ids = authorIds.slice(0, 25);
+  // Batch resolution first: one include query is far less timeout/429-prone on slow origins
+  // than a serial per-id probe loop, and WordPress core supports it natively.
+  try {
+    const batchUrl = new URL("/wp-json/wp/v2/users", origin);
+    batchUrl.searchParams.set("include", ids.join(","));
+    batchUrl.searchParams.set("per_page", "100");
+    batchUrl.searchParams.set("_fields", "id,name,slug,link");
+    const batch = await fetchJsonWithTimeout(batchUrl.toString(), WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
+    if (batch && Array.isArray(batch.json)) {
+      for (const user of batch.json as WordPressApiUser[]) {
+        const id = Number(user?.id);
+        if (Number.isInteger(id) && id > 0) users.set(id, user);
+      }
+    }
+  } catch {
+    // Fall through to per-id probing below.
+  }
+  for (const authorId of ids) {
+    if (users.has(authorId)) continue;
     try {
       const url = new URL(`/wp-json/wp/v2/users/${authorId}`, origin);
       url.searchParams.set("_fields", "id,name,slug,link");
