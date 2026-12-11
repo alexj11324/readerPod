@@ -407,8 +407,14 @@ async function main() {
       by_status_class: fetchStats.by_status_class,
       transport_elapsed_ms_total: fetchStats.elapsed_ms_total,
       per_seed_enrich_ms: Object.fromEntries(perSeedEnrichMs),
-      jev_configured: Boolean(process.env.TYPESAFE_API_KEY && process.env.JEV_BASE_URL),
-      firecrawl_configured: Boolean(process.env.FIRECRAWL_API_KEY),
+      // Same semantics as isJevConfigured: direct mode needs only TYPESAFE_API_KEY
+      // (JEV_BASE_URL has a default); env.AI binding is another valid mode (absent locally).
+      jev_configured: Boolean((process.env.TYPESAFE_API_KEY || "").trim()),
+      // EFFECTIVE pipeline truth: harness seed messages always carry disablePaidFallback:true,
+      // so Firecrawl is effectively OFF for matrix runs even when a key exists. Report both
+      // key presence and effective use — never let a stripped key look like an active provider.
+      firecrawl_key_present: Boolean((process.env.FIRECRAWL_API_KEY || "").trim()),
+      firecrawl_configured: false,
     };
   }
   const elapsed = Math.round((Date.now() - startedAt) / 1000);

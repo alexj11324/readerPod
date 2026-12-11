@@ -1013,6 +1013,29 @@ if (seeds.length === 0) {
   process.exit(2);
 }
 const persisted = loadPersistedAuthors(storePath);
+// Google News ledger counts per author: decode failures are ledger-visible truth.
+const googleNewsLedgers = (() => {
+  const out = new Map();
+  try {
+    if (storePath && fs.existsSync(storePath)) {
+      const raw = JSON.parse(fs.readFileSync(storePath, "utf8"));
+      for (const [key, entry] of Object.entries(raw.objects || {})) {
+        if (!key.startsWith("authors/google-news-candidates/v1/")) continue;
+        try {
+          const ledger = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+          const name = (ledger.author_name || ledger.authorName || "").toLowerCase().trim();
+          if (!name) continue;
+          const entries = Array.isArray(ledger.entries) ? ledger.entries : [];
+          const decodeFails = entries.filter((e) => e.decode_state === "failed" || e.decode_failure === true).length;
+          out.set(name, { candidates: entries.length, decode_failures: decodeFails });
+        } catch { /* skip malformed ledger */ }
+      }
+    }
+  } catch { /* absent store = honest null */ }
+  return out;
+})();
+const normPerson = (n) => String(n || "").toLowerCase().replace(/\s+/g, " ").trim();
+const googleNewsCountsFor = (name) => googleNewsLedgers.get(normPerson(name)) || null;
 // Harness cost-instrumentation sidecar: written by coldstart-validation next to the R2 dump.
 const costInstr = (() => {
   try {
@@ -1044,7 +1067,9 @@ for (const seed of seeds) {
     // Cost/latency acceptance contract: explicit zeros for measured-but-unused, explicit null
     // + incomplete flag for unmeasured — "free" and "unmeasured" must never look identical.
     row.baseline_walk_elapsed_ms = baseline.walk_telemetry?.elapsed_ms ?? null;
-    row.total_row_elapsed_ms = baseline.walk_telemetry?.elapsed_ms ?? null; // baseline-only phase so far
+    // total = baseline walk + measured enrichment. Discovery is a batch-level phase, honestly
+    // not row-allocatable — it stays out rather than being faked into row totals.
+    row.total_row_elapsed_ms = (baseline.walk_telemetry?.elapsed_ms ?? 0) + (costInstr?.per_seed_enrich_ms?.[`${seed.domain}::${(seed.handle || seed.name || "").toLowerCase()}`] ?? 0) || null;
     row.discovery_elapsed_ms = null;   // worker-side discovery timing: not yet persisted on records
     // Worker-side enrichment wall-clock: real measured values from the instrumented harness
     // summary sidecar when present — zeros/nulls are configuration truth, never unmeasured.
@@ -1065,8 +1090,9 @@ for (const seed of seeds) {
     row.jev_output_tokens = null;
     row.jev_cost_usd_estimated = null;
     row.http_requests_by_host = instrumented ? costInstr.http_requests_by_host : null;
-    row.google_news_candidate_count = null;
-    row.google_news_decode_failures = null;
+    const gn = googleNewsCountsFor(seed.name);
+    row.google_news_candidate_count = gn ? gn.candidates : null;
+    row.google_news_decode_failures = gn ? gn.decode_failures : null;
     row.error_counts_by_class = {
       http_429: /429/.test(wf || "") ? 1 : 0,
       http_5xx: /http_5\d\d/.test(wf || "") ? 1 : 0,

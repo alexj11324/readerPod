@@ -6900,6 +6900,19 @@ function isNonBibliographicCandidateHost(host: string): boolean {
   return NON_BIBLIOGRAPHIC_HOST_PATTERN.test(String(host || "").toLowerCase());
 }
 
+
+// Publisher-aware incomplete-cause classification: identical facts must classify identically
+// regardless of which surface discovered them. NYT is the canonical case: an official Article
+// Search API exists but no key/adapter is configured — HTML 401/403 is credential_missing,
+// never a source-side bot limit.
+function classifyCorroborationIncompleteCause(publisherDomain: string, failureStatus: number): string {
+  if (failureStatus === 403 || failureStatus === 401) {
+    return /^(?:www\.)?nytimes\.com$/i.test(publisherDomain || "") ? "credential_missing" : "bot_blocked";
+  }
+  if (failureStatus === 404 || failureStatus === 410) return "archive_absent_or_adapter_unimplemented";
+  return "transient_retry_pending";
+}
+
 async function runCrossPlatformEmployerDiscovery(options: {
   bio: string | null;
   displayName: string;
@@ -6992,18 +7005,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
           verified_at: new Date().toISOString(),
           ...(!corroborationUrl && corroborationClassification.failureStatus
             ? {
-                incomplete_cause:
-                  (corroborationClassification.failureStatus === 403 || corroborationClassification.failureStatus === 401)
-                    ? (/^(?:www\.)?nytimes\.com$/i.test(candidate.domain || "")
-                        // NYT: an official Article Search API exists but no key/adapter is
-                        // configured anywhere in the system — HTML 401/403 is therefore
-                        // credential_missing, NEVER a source-side bot limit. When an NYT
-                        // adapter lands this classification must become key-aware.
-                        ? "credential_missing"
-                        : "bot_blocked")
-                    : corroborationClassification.failureStatus === 404 || corroborationClassification.failureStatus === 410
-                      ? "archive_absent_or_adapter_unimplemented"
-                      : "transient_retry_pending",
+                incomplete_cause: classifyCorroborationIncompleteCause(candidate.domain || "", corroborationClassification.failureStatus),
                 corroboration_failure_status: corroborationClassification.failureStatus,
               }
             : {}),
@@ -7125,12 +7127,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
               verified_at: new Date().toISOString(),
               ...(!corroborationUrl && classification.failureStatus
                 ? {
-                    incomplete_cause:
-                      classification.failureStatus === 403 || classification.failureStatus === 401
-                        ? "bot_blocked"
-                        : classification.failureStatus === 404 || classification.failureStatus === 410
-                          ? "archive_absent_or_adapter_unimplemented"
-                          : "transient_retry_pending",
+                    incomplete_cause: classifyCorroborationIncompleteCause(candidate.domain || "", classification.failureStatus),
                     corroboration_failure_status: classification.failureStatus,
                   }
                 : {}),
@@ -7343,12 +7340,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
           ...(negativeVerified && !corroborated ? { disposition: "negative_verified" } : {}),
           ...(!corroborated && !negativeVerified && failureStatus
             ? {
-                incomplete_cause:
-                  failureStatus === 403 || failureStatus === 401
-                    ? "bot_blocked"
-                    : failureStatus === 404 || failureStatus === 410
-                      ? "archive_absent_or_adapter_unimplemented"
-                      : "transient_retry_pending",
+                incomplete_cause: classifyCorroborationIncompleteCause(host || "", failureStatus),
                 corroboration_failure_status: failureStatus > 0 ? failureStatus : undefined,
               }
             : {}),
