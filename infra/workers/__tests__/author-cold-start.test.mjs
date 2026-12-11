@@ -1400,6 +1400,20 @@ describe("author cold-start selection", () => {
     assert.equal(new Set(variants.map((candidate) => candidate.seed_key)).size, 3);
   });
 
+  it("keeps newsletter platform categories ahead of traditional host inference", () => {
+    const candidate = catalogCandidateToColdStart({
+      seed_key: "catalog:thediff.co:byrne-hobart",
+      author_name: "Byrne Hobart",
+      author_slug: "byrne-hobart",
+      primary_domain: "thediff.co",
+      categories: ["substack", "traditional_media"],
+      distinct_article_count: 1,
+      independent_source_count: 1,
+      evidence: [{ canonical_url: "https://thediff.co/p/example", title: "Example" }],
+    }, 1);
+    assert.equal(candidate.primary_category, "substack");
+  });
+
   it("extracts independent blog authors and byline evidence from Kagi Small Web", async () => {
     const atom = `<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
