@@ -1098,6 +1098,9 @@ for (const seed of seeds) {
     row.jev_cost_usd_estimated = null;
     row.http_requests_by_host = instrumented ? costInstr.http_requests_by_host : null;
     const gn = googleNewsCountsFor(seed.name);
+    // invoked truth: a persisted ledger (even empty) proves the recall layer ran — zero results
+    // is a measured true negative, NEVER conflated with not-invoked null.
+    row.google_news_invoked = gn !== null;
     row.google_news_candidate_count = gn ? gn.candidates : null;
     row.google_news_decode_failures = gn ? gn.decode_failures : null;
     row.error_counts_by_class = {
@@ -1116,7 +1119,7 @@ for (const seed of seeds) {
       && row.enrich_elapsed_ms !== null
       && row.discovery_elapsed_ms !== null
       && row.jev_input_tokens !== null
-      && row.google_news_candidate_count !== null);
+      && row.google_news_invoked === true);
     rows.push({ ...row, crawl_cutoff: cutoff, baseline_crawl_cutoff: baseline.crawl_cutoff ?? null, matrix_generated_at: cutoff, baseline_provenance_incomplete: baseline.provenance_incomplete === true });
   }
 }
