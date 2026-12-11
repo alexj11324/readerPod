@@ -95,6 +95,10 @@ export interface RegistryAuthorArticle {
   source_domain?: string | null;
   source_name?: string | null;
   content_kind?: AuthorContentKind;
+  /** Provenance invariant: true only when content_kind came from structured first-party
+   * archive evidence (deep-archive adapter rows). Authoritative kinds are never overridden
+   * by generic title/URL inference and win merge precedence over weakly inferred kinds. */
+  kind_authoritative?: boolean;
   audio_url?: string | null;
   /** First-party per-item byline names exactly as the source feed/API records them. This is
    * the strongest authorship evidence the pipeline ever holds and must never be stripped:

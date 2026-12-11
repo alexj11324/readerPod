@@ -173,6 +173,8 @@ export interface ResolvedAuthorArticle {
   source_domain?: string | null;
   source_name?: string | null;
   content_kind?: AuthorContentKind;
+  /** Structured first-party archive provenance — see RegistryAuthorArticle.kind_authoritative. */
+  kind_authoritative?: boolean;
   audio_url?: string | null;
   author_name?: string | null;
   byline_authors?: string[];
@@ -7294,7 +7296,8 @@ async function runCrossPlatformEmployerDiscovery(options: {
                       url: work.url,
                       published_at: work.published_at,
                       byline_authors: work.authors,
-                      content_kind: "article",
+                      content_kind: deepWalkContentKind((work as { typename?: string }).typename || ""),
+                      kind_authoritative: true,
                       source_domain: host,
                       evidence_source_url: sameAsContributor,
                     });
