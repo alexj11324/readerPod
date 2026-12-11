@@ -6805,6 +6805,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
   // restarts truncated X enumerations from page 0 on every revalidation wave and the
   // ledger never drains.
   xResumeCursors?: ReadonlyMap<string, string>;
+  xPriorCountedIds?: ReadonlySet<string>;
   // Domain-keyed deep-archive resume cursors recovered from the prior continuation
   // ledger: cross-platform employer deepwalks resume at their exact truncation cursor
   // instead of restarting at page 0 (same acceptance shape as the substack checkpoint).
@@ -7366,6 +7367,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
           officialArticleTotal: resolved.seedTweetCount,
           auditRows: xAuditRows,
           startCursor: options.xResumeCursors?.get(String(resolved.userId)) ?? null,
+          priorCountedIds: options.xPriorCountedIds,
         });
         if (walk.exhausted || walk.lastCursor) {
           const consumedToken = options.xTokenByUid?.get(String(resolved.userId));
@@ -7399,13 +7401,15 @@ async function runCrossPlatformEmployerDiscovery(options: {
           claim_text: `x-articles uid:${resolved.userId} official_total:${resolved.seedTweetCount ?? "unknown"} path:${resolutionPath}`,
           corroborated: true,
           recall_work_count: crossXAdmittedCount,
-          recall_exhausted: walk.exhausted && crossXHydrationDropped === 0,
+          recall_exhausted: walk.exhausted && crossXHydrationDropped === 0 && resolved.seedTweetCount !== null,
           recall_cursor: walk.lastCursor,
           recall_failure: crossXHydrationDropped > 0
             ? "hydration_incomplete"
-            : walk.failure === null
-              ? "none"
-              : walk.failure,
+            : resolved.seedTweetCount === null && walk.exhausted
+              ? "official_total_unavailable"
+              : walk.failure === null
+                ? "none"
+                : walk.failure,
           recall_official_total: resolved.seedTweetCount,
           // High-cardinality truncation must never masquerade as complete: when the
           // walk hits the page cap with a live cursor, the continuation state rides
@@ -8135,6 +8139,7 @@ async function enrichXAuthor(
     existingAuthorId?: string | null;
     consumedLedgerTokens?: Set<string>;
     xTokenByUid?: ReadonlyMap<string, string>;
+    xPriorCountedIds?: ReadonlySet<string>;
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
@@ -8287,7 +8292,41 @@ async function enrichXAuthor(
     // and enumerates the numeric-id articles endpoint with exact row-level verification.
     try {
       const { resolveXNumericUserIdFromProfile, walkXArticles } = await import("./author-x-articles");
-      const xIdentity = await resolveXNumericUserIdFromProfile(handle);
+      // Layered identity resolution: the numeric uid is available from the FxTwitter user
+      // payload (already fetched for bio/website), so a flaky x.com SSR profile fetch can
+      // never vanish the entire enumeration. The SSR layer now only contributes the
+      // official user_seed_tweet_count; its failure degrades to official_total_unavailable
+      // (explicit incomplete), never silent absence.
+      const ssrIdentity = await resolveXNumericUserIdFromProfile(handle);
+      const resolvedUid = fxUser?.numericUserId || ssrIdentity?.userId || null;
+      const officialSeedCount = ssrIdentity?.seedTweetCount ?? null;
+      const xIdentity = resolvedUid
+        ? { userId: resolvedUid, screenName: ssrIdentity?.screenName || fxUser?.screenName || handle, seedTweetCount: officialSeedCount }
+        : null;
+      xUidResolutionOutcome = resolvedUid
+        ? ssrIdentity
+          ? "ok_layered"
+          : "ok_fxtwitter_uid_official_total_unavailable"
+        : "x_uid_resolution_failed";
+      if (!xIdentity) {
+        // uid resolution failure must be explicit record state: an open edge with the
+        // failure cause keeps the X bibliographic source honestly incomplete and
+        // revalidation-eligible, never silently absent.
+        xClosureEdges.push({
+          kind: "cross_platform_employer",
+          publication: "X",
+          publisher_domain: "x.com",
+          claim_text: `https://x.com/${handle}`,
+          claim_source: "x_numeric_articles_enumeration",
+          corroboration_url: `https://x.com/${handle}`,
+          corroborated: true,
+          tense: "current",
+          verified_at: new Date().toISOString(),
+          recall_work_count: 0,
+          recall_exhausted: false,
+          recall_failure: "x_uid_resolution_failed",
+        });
+      }
       if (xIdentity) {
         // Checkpoint consumption: a persisted x-articles continuation cursor means the
         // prior wave truncated mid-enumeration — resume AT that cursor instead of
@@ -8320,6 +8359,7 @@ async function enrichXAuthor(
         } catch {
           xResumeCursor = null;
         }
+        for (const id of params.xPriorCountedIds ?? []) xPriorCountedIds.add(id);
         const xWalk = await walkXArticles({
           numericUserId: xIdentity.userId,
           authorDisplayName: displayName,
@@ -9133,6 +9173,7 @@ async function enrichMultiAuthorWriter(
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
     deepwalkResumeCursors?: ReadonlyMap<string, string>;
+    xPriorCountedIds?: ReadonlySet<string>;
     xTokenByUid?: ReadonlyMap<string, string>;
     deepwalkTokenByDomain?: ReadonlyMap<string, string>;
     consumedLedgerTokens?: Set<string>;
@@ -10359,6 +10400,7 @@ async function enrichMultiAuthorWriter(
     homepageFinalUrl: null,
     sameAs: Array.from(observedSameAs),
     xResumeCursors: params.xResumeCursors,
+    xPriorCountedIds: params.xPriorCountedIds,
     deepwalkResumeCursors: params.deepwalkResumeCursors,
     appendArticle: (article) => {
       // finalArticles is already materialized by this point in the multi-author path;
@@ -10519,6 +10561,7 @@ async function enrichPersonalSiteAuthor(
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
     deepwalkResumeCursors?: ReadonlyMap<string, string>;
+    xPriorCountedIds?: ReadonlySet<string>;
     xTokenByUid?: ReadonlyMap<string, string>;
     deepwalkTokenByDomain?: ReadonlyMap<string, string>;
     consumedLedgerTokens?: Set<string>;
@@ -11023,6 +11066,7 @@ async function enrichPersonalSiteAuthor(
     fetchedPageUrls,
     nextArchiveUrls,
     xResumeCursors: params.xResumeCursors,
+    xPriorCountedIds: params.xPriorCountedIds,
     deepwalkResumeCursors: params.deepwalkResumeCursors,
     xTokenByUid: params.xTokenByUid,
     deepwalkTokenByDomain: params.deepwalkTokenByDomain,
@@ -11246,6 +11290,15 @@ export async function enrichAuthorAndPersist(
   // replacement-cursor result, the exact original token string must leave the ledger —
   // otherwise mergePaginationLedgers unions it back in forever and the ledger never drains.
   const consumedLedgerTokens = new Set<string>();
+  // Resumed X walks only see the tail beyond their checkpoint: count-correctness proof
+  // needs the union of already-persisted verified article entity ids + newly walked keys.
+  const existingXPriorCountedIds = new Set<string>();
+  for (const row of Array.isArray(resumeLedgerRecord?.articles) ? resumeLedgerRecord.articles : []) {
+    const entityId = (row as { x_article_id?: string }).x_article_id;
+    if ((row as { x_article_verified?: boolean }).x_article_verified === true && typeof entityId === "string" && entityId) {
+      existingXPriorCountedIds.add(entityId);
+    }
+  }
 
   if (isXHost(domain)) {
     return enrichXAuthor(
@@ -11256,6 +11309,7 @@ export async function enrichAuthorAndPersist(
         existingAuthorId: params.existingAuthorId,
         consumedLedgerTokens,
         xTokenByUid: existingXTokenByUid,
+        xPriorCountedIds: existingXPriorCountedIds,
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
@@ -11301,6 +11355,7 @@ export async function enrichAuthorAndPersist(
         xTokenByUid: existingXTokenByUid,
         deepwalkTokenByDomain: existingDeepwalkTokenByDomain,
         consumedLedgerTokens,
+        xPriorCountedIds: existingXPriorCountedIds,
       },
       env,
       ctx,
@@ -11353,6 +11408,7 @@ export async function enrichAuthorAndPersist(
         xTokenByUid: existingXTokenByUid,
         deepwalkTokenByDomain: existingDeepwalkTokenByDomain,
         consumedLedgerTokens,
+        xPriorCountedIds: existingXPriorCountedIds,
       },
       env,
       ctx,
@@ -11441,6 +11497,7 @@ export async function enrichAuthorAndPersist(
         xTokenByUid: existingXTokenByUid,
         deepwalkTokenByDomain: existingDeepwalkTokenByDomain,
         consumedLedgerTokens,
+        xPriorCountedIds: existingXPriorCountedIds,
       },
       env,
       ctx,
