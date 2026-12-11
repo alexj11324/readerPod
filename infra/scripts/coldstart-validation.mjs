@@ -142,6 +142,40 @@ function createFileBackedR2Bucket(store) {
   };
 }
 
+// --- Cost/latency instrumentation ---------------------------------------------------------
+// Harness-level global fetch wrap: the worker-side cold-start/enrichment chain is the system
+// under test — zeros in matrix cost rows must mean the instrumented chain really made zero
+// provider calls, never that the overlay script didn't make them.
+const fetchStats = {
+  active: true,
+  requests_total: 0,
+  by_host: {},
+  by_status_class: { "2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, error: 0 },
+  elapsed_ms_total: 0,
+};
+const perSeedEnrichMs = new Map(); // seedKey -> elapsed wall-clock ms (last attempt)
+let activeSeedKey = null; // attribution scope for per-seed fetch time (single-threaded await chain)
+const _origFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const started = Date.now();
+  const host = (() => { try { return new URL(typeof input === "string" ? input : input.url).host; } catch { return "unknown"; } })();
+  try {
+    const resp = await _origFetch(input, init);
+    const cls = `${Math.floor(resp.status / 100)}xx`;
+    fetchStats.requests_total += 1;
+    fetchStats.by_host[host] = (fetchStats.by_host[host] || 0) + 1;
+    fetchStats.by_status_class[cls] = (fetchStats.by_status_class[cls] || 0) + 1;
+    fetchStats.elapsed_ms_total += Date.now() - started;
+    return resp;
+  } catch (err) {
+    fetchStats.requests_total += 1;
+    fetchStats.by_host[host] = (fetchStats.by_host[host] || 0) + 1;
+    fetchStats.by_status_class.error = (fetchStats.by_status_class.error || 0) + 1;
+    fetchStats.elapsed_ms_total += Date.now() - started;
+    throw err;
+  }
+};
+
 function createMessage(body, attempts = 1) {
   return {
     body,
@@ -217,7 +251,10 @@ async function main() {
         if (msg._retry) queue.push({ body, attempts: attempts + 1 });
       } else if (body.kind === "author_enrich") {
         const msg = createMessage(body, attempts);
+        const seedKey = `${body.domain || ""}::${(body.handle || body.authorName || "").toLowerCase()}`;
+        const enrichStarted = Date.now();
         await handleAuthorEnrichQueue([msg], env, undefined);
+        perSeedEnrichMs.set(seedKey, (perSeedEnrichMs.get(seedKey) || 0) + (Date.now() - enrichStarted));
         if (msg._retry) {
           queue.push({ body, attempts: attempts + 1 });
           retried += 1;
@@ -361,7 +398,19 @@ async function main() {
   console.log(`reconciliation sweep: ${JSON.stringify(sweepMetrics)}`);
 
   const report = await buildColdStartAdmissionReport(env);
-  if (report && typeof report === "object") report.reconciliation_sweep = sweepMetrics;
+  if (report && typeof report === "object") {
+    report.reconciliation_sweep = sweepMetrics;
+    report.cost_instrumentation = {
+      active: fetchStats.active,
+      requests_total: fetchStats.requests_total,
+      http_requests_by_host: fetchStats.by_host,
+      by_status_class: fetchStats.by_status_class,
+      transport_elapsed_ms_total: fetchStats.elapsed_ms_total,
+      per_seed_enrich_ms: Object.fromEntries(perSeedEnrichMs),
+      jev_configured: Boolean(process.env.TYPESAFE_API_KEY && process.env.JEV_BASE_URL),
+      firecrawl_configured: Boolean(process.env.FIRECRAWL_API_KEY),
+    };
+  }
   const elapsed = Math.round((Date.now() - startedAt) / 1000);
   let rows = report?.rows || [];
   // Scope rows to the selected (state=queued) manifest entries only. The run manifest
