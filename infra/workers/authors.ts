@@ -9124,26 +9124,21 @@ async function enrichPersonalSiteAuthor(
   // Supplement the current site's HTML article index when that site itself did not yield a full
   // first page. Cross-platform migration feeds must not crowd out the original archive: twenty
   // posts on a migrated newsletter do not prove that the prior site archive was covered.
-  const normalizedCurrentDomain = normalizeRegistryDomain(domain);
-  const currentDomainEditorialCount = countEditorialBibliographyWorks(
-    articles.filter((article) => normalizeRegistryDomain(article.source_domain || extractArticleOwnDomain(article.url, domain)) === normalizedCurrentDomain)
-  );
   const htmlArchiveEvidenceUrls = new Set<string>();
-  if (currentDomainEditorialCount < MIN_SUFFICIENT_ARTICLES) {
-    const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
-      canonicalOrigin,
-      homepagePage,
-      signals.indexPageUrls,
-      domain,
-      displayName !== domain ? displayName : null
-    );
-    fetchedPageUrls.push(...htmlIndex.fetchedUrls);
-    nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
-    for (const a of htmlIndex.articles) {
-      const evidenceUrl = a.evidence_source_url || a.evidence_url || null;
-      if (evidenceUrl) htmlArchiveEvidenceUrls.add(evidenceUrl);
-      appendArticle(a);
-    }
+  const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
+    canonicalOrigin,
+    homepagePage,
+    signals.indexPageUrls,
+    domain,
+    displayName !== domain ? displayName : null,
+    { isPersonalSite: true, authorName: displayName }
+  );
+  fetchedPageUrls.push(...htmlIndex.fetchedUrls);
+  nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+  for (const a of htmlIndex.articles) {
+    const evidenceUrl = a.evidence_source_url || a.evidence_url || null;
+    if (evidenceUrl) htmlArchiveEvidenceUrls.add(evidenceUrl);
+    appendArticle(a);
   }
 
   for (const verifiedSeedArticle of await verifySeedXArticleUrls(params.seedArticleUrls)) {
