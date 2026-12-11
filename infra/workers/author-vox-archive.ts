@@ -1,0 +1,174 @@
+// Vox (Chorus/WordPress) author deep-archive adapter (Tier-1 official-total exhaustion).
+//
+// Vox author archive pages server-render the posts connection into
+// __NEXT_DATA__.props.pageProps.hydration.responses[].data.node.posts with
+// pageInfo { hasNextPage, totalPages } and nodes carrying title/permalink/
+// publishedAt/authors/resourceType. The public wp-json REST is credential-gated
+// (401), but the SSR pages at /authors/{slug}/archives/{n} are fully public —
+// walking them to totalPages with the official total aligned is positive
+// exhaustion evidence, not a sliding window.
+
+export interface VoxArchiveWork {
+  title: string;
+  url: string;
+  published_at: string | null;
+  authors: string[];
+  typename: string;
+}
+
+export interface VoxArchiveResult {
+  works: VoxArchiveWork[];
+  exhausted: boolean;
+  totalPages: number | null;
+  pagesWalked: number;
+  lastPage: number;
+  failure: "none" | "transient" | "definitive";
+}
+
+const VOX_FETCH_TIMEOUT_MS = 15000;
+const VOX_MAX_PAGES_PER_WALK = 200;
+
+interface FetchLike {
+  (input: string, init?: Record<string, unknown>): Promise<{
+    ok: boolean;
+    status: number;
+    text(): Promise<string>;
+  }>;
+}
+
+async function voxFetch(
+  url: string,
+  fetchImpl: FetchLike
+): Promise<{ ok: boolean; status: number; text(): Promise<string> }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), VOX_FETCH_TIMEOUT_MS);
+  try {
+    return await fetchImpl(url, {
+      headers: { "user-agent": "ReaderPod/1.0 (+https://readerpod.app)", accept: "text/html" },
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractPostsConnection(html: string): {
+  nodes: Array<Record<string, unknown>>;
+  hasNextPage: boolean;
+  totalPages: number | null;
+} {
+  const empty = { nodes: [], hasNextPage: false, totalPages: null };
+  const match = /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
+  if (!match) return empty;
+  try {
+    const nextData = JSON.parse(match[1]);
+    const responses = nextData?.props?.pageProps?.hydration?.responses;
+    if (!Array.isArray(responses)) return empty;
+    for (const resp of responses) {
+      const posts = resp?.data?.node?.posts;
+      if (posts && Array.isArray(posts.nodes)) {
+        const pageInfo = posts.pageInfo ?? {};
+        return {
+          nodes: posts.nodes as Array<Record<string, unknown>>,
+          hasNextPage: pageInfo.hasNextPage === true,
+          totalPages: typeof pageInfo.totalPages === "number" ? pageInfo.totalPages : null,
+        };
+      }
+    }
+  } catch {
+    // fall through
+  }
+  return empty;
+}
+
+function exactNameMatch(authors: string[], target: string): boolean {
+  const norm = target.trim().toLowerCase().replace(/\s+/g, " ");
+  return authors.some((a) => a.trim().toLowerCase().replace(/\s+/g, " ") === norm);
+}
+
+export async function walkVoxAuthorArchive(options: {
+  authorSlug: string;
+  authorDisplayName: string;
+  startPage?: number;
+  fetchImpl?: FetchLike;
+  maxPages?: number;
+}): Promise<VoxArchiveResult> {
+  const fetchImpl: FetchLike =
+    options.fetchImpl ??
+    ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const maxPages = options.maxPages ?? VOX_MAX_PAGES_PER_WALK;
+  const result: VoxArchiveResult = {
+    works: [],
+    exhausted: false,
+    totalPages: null,
+    pagesWalked: 0,
+    lastPage: (options.startPage ?? 1) - 1,
+    failure: "none",
+  };
+  const seenUrls = new Set<string>();
+  let page = options.startPage ?? 1;
+  let hasNextPage = true;
+
+  while (hasNextPage && result.pagesWalked < maxPages) {
+    const url =
+      page === 1
+        ? `https://www.vox.com/authors/${options.authorSlug}`
+        : `https://www.vox.com/authors/${options.authorSlug}/archives/${page}`;
+    let resp;
+    try {
+      resp = await voxFetch(url, fetchImpl);
+    } catch {
+      result.failure = "transient";
+      return result;
+    }
+    if (resp.status === 404 || resp.status === 410) {
+      // Walking past the final page is positive evidence of exhaustion.
+      result.exhausted = true;
+      return result;
+    }
+    if (!resp.ok) {
+      result.failure = resp.status === 403 || resp.status === 401 ? "definitive" : "transient";
+      return result;
+    }
+    const conn = extractPostsConnection(await resp.text());
+    if (conn.nodes.length === 0 && result.pagesWalked === 0) {
+      result.failure = "definitive";
+      return result;
+    }
+    if (conn.totalPages !== null) result.totalPages = conn.totalPages;
+
+    result.pagesWalked += 1;
+    result.lastPage = page;
+    for (const node of conn.nodes) {
+      const title = typeof node.title === "string" ? node.title.trim() : "";
+      const permalink = typeof node.permalink === "string" ? node.permalink.trim() : "";
+      if (!title || !permalink || seenUrls.has(permalink)) continue;
+      const authorsRaw = Array.isArray(node.authors) ? node.authors : [];
+      const authors = authorsRaw
+        .map((a) => (a && typeof a === "object" ? String((a as Record<string, unknown>).name ?? "").trim() : ""))
+        .filter(Boolean);
+      if (!exactNameMatch(authors, options.authorDisplayName)) continue;
+      seenUrls.add(permalink);
+      result.works.push({
+        title,
+        url: permalink,
+        published_at: typeof node.publishedAt === "string" ? node.publishedAt : null,
+        authors,
+        typename: typeof node.__typename === "string" ? node.__typename : "unknown",
+      });
+    }
+
+    hasNextPage = conn.hasNextPage && conn.nodes.length > 0;
+    if (!hasNextPage) {
+      result.exhausted = true;
+      return result;
+    }
+    // Official-total short-circuit: reaching totalPages is positive exhaustion.
+    if (result.totalPages !== null && page >= result.totalPages) {
+      result.exhausted = true;
+      return result;
+    }
+    page += 1;
+  }
+  return result;
+}
