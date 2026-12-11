@@ -28,7 +28,7 @@ export const AUTHOR_ENRICH_DEDUP_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const AUTHOR_ENRICH_MAX_ATTEMPTS = 3;
 export const DEFAULT_AUTHOR_PAGE_SIZE = 20;
 export const MAX_AUTHOR_PAGE_SIZE = 50;
-export const MAX_PERSISTED_AUTHOR_ARTICLES = 200;
+export const MAX_PERSISTED_AUTHOR_ARTICLES = 500;
 export const MAX_FETCHED_PAGE_URLS = 500;
 export const MAX_NEXT_ARCHIVE_URLS = 100;
 
