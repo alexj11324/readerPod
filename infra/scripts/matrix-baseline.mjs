@@ -524,6 +524,11 @@ async function baselineAtlantic(seed) {
   const collectEdges = (edges) => {
     for (const edge of edges || []) {
       const node = edge?.node || {};
+      // Text bibliography scope only: VideoArticle rows are non-text surface and must be
+      // excluded exactly like substack podcast/restack/thread rows (independent evidence:
+      // 8/4305 Derek rows are VideoArticle).
+      const typename = String(node.__typename ?? "");
+      if (typename && typename !== "BlogArticle" && typename !== "MagazineArticle") continue;
       const authors = Array.isArray(node.authors) ? node.authors : [];
       if (!authors.some((a) => normNameKey(a?.displayName) === target)) continue;
       const url = typeof node.url === "string" ? node.url : null;

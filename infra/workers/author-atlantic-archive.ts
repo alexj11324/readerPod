@@ -203,17 +203,19 @@ export async function walkAtlanticAuthorArchive(options: {
       const initial = extractInitialRiver(html);
       for (const edge of initial.edges) {
         const work = normalizeWork(edge.node ?? {});
-        const counted = !!work && !seenUrls.has(work.url) && exactAuthorMatch(work.authors, options.authorDisplayName);
+        const typename = String((edge.node as Record<string, unknown>)?.__typename ?? "unknown");
+        const isTextKind = typename === "BlogArticle" || typename === "MagazineArticle" || typename === "unknown";
+        const counted = !!work && isTextKind && !seenUrls.has(work.url) && exactAuthorMatch(work.authors, options.authorDisplayName);
         options.auditEdges?.push({
           cursor: edge.cursor ?? null,
           page_index: 0,
           url: work?.url ?? "",
           title: work?.title ?? "",
           date: work?.published_at ?? null,
-          typename: String((edge.node as Record<string, unknown>)?.__typename ?? "unknown"),
+          typename,
           authors: work?.authors ?? [],
           counted,
-          count_reason: !work ? "unparsable_node" : seenUrls.has(work.url) ? "duplicate_url" : !exactAuthorMatch(work.authors, options.authorDisplayName) ? "author_mismatch" : "counted",
+          count_reason: !work ? "unparsable_node" : !isTextKind ? "excluded_non_text_video" : seenUrls.has(work.url) ? "duplicate_url" : !exactAuthorMatch(work.authors, options.authorDisplayName) ? "author_mismatch" : "counted",
         });
         if (counted && work) {
           seenUrls.add(work.url);
@@ -294,17 +296,19 @@ export async function walkAtlanticAuthorArchive(options: {
       result.pagesWalked += 1;
       for (const edge of edges) {
         const work = normalizeWork(edge.node ?? {});
-        const counted = !!work && !seenUrls.has(work.url) && exactAuthorMatch(work.authors, options.authorDisplayName);
+        const typename = String((edge.node as Record<string, unknown>)?.__typename ?? "unknown");
+        const isTextKind = typename === "BlogArticle" || typename === "MagazineArticle" || typename === "unknown";
+        const counted = !!work && isTextKind && !seenUrls.has(work.url) && exactAuthorMatch(work.authors, options.authorDisplayName);
         options.auditEdges?.push({
           cursor: edge.cursor ?? null,
           page_index: result.pagesWalked,
           url: work?.url ?? "",
           title: work?.title ?? "",
           date: work?.published_at ?? null,
-          typename: String((edge.node as Record<string, unknown>)?.__typename ?? "unknown"),
+          typename,
           authors: work?.authors ?? [],
           counted,
-          count_reason: !work ? "unparsable_node" : seenUrls.has(work.url) ? "duplicate_url" : !exactAuthorMatch(work.authors, options.authorDisplayName) ? "author_mismatch" : "counted",
+          count_reason: !work ? "unparsable_node" : !isTextKind ? "excluded_non_text_video" : seenUrls.has(work.url) ? "duplicate_url" : !exactAuthorMatch(work.authors, options.authorDisplayName) ? "author_mismatch" : "counted",
         });
         if (counted && work) {
           seenUrls.add(work.url);
