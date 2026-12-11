@@ -7239,7 +7239,11 @@ async function runCrossPlatformEmployerDiscovery(options: {
             content_kind: "x_article",
             source_domain: "x.com",
             evidence_source_url: xEvidenceUrls[0] || `https://x.com/${resolved.screenName}`,
-          });
+            // Entity provenance persists for audit/dedupe: one article entity may
+            // surface through multiple source posts.
+            ...(work.x_article_id ? { x_article_id: work.x_article_id } : {}),
+            ...(work.x_source_post_id ? { x_source_post_id: work.x_source_post_id } : {}),
+          } as ResolvedAuthorArticle);
         }
         crossPlatformEvidence.push({
           ...xEdgeBase,

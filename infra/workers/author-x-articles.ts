@@ -17,6 +17,8 @@ export interface XArticleWork {
   published_at: string | null;
   typename: string;
   authors: string[];
+  x_article_id?: string;
+  x_source_post_id?: string;
 }
 
 const FX_API = "https://api.fxtwitter.com/2";
@@ -126,7 +128,9 @@ export async function walkXArticles(options: {
         ? (articleObj.title as string)
         : "";
       const createdAt = typeof item.created_at === "string" ? (item.created_at as string) : null;
-      const dedupeKey = articleUrl || postId;
+      // Dedupe key is the article entity id: one article entity can surface through
+      // multiple source posts, and post-id dedupe alone would double-count it.
+      const dedupeKey = articleEntityId || articleUrl || postId;
       let counted = false;
       let reason = "counted";
       if (!exactAuthor) reason = "excluded_author_mismatch";
@@ -142,6 +146,8 @@ export async function walkXArticles(options: {
           published_at: createdAt,
           typename: "x_article",
           authors: [options.authorDisplayName],
+          x_article_id: articleEntityId,
+          x_source_post_id: postId,
         });
       }
       options.auditRows?.push({
