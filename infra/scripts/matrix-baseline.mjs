@@ -977,6 +977,26 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   // rows may simply be uncollected truth — they are reported as unverifiable observations,
   // never as precision failures.
   const extra = [...observedSet.keys()].filter((k) => !expectedSet.has(k)).map((k) => observedSet.get(k));
+  // Cutoff-aware extra semantics: pinned baselines are time-sensitive. Rows published after
+  // the baseline crawl cutoff are legitimate new articles, not precision failures; undated
+  // rows are precision-evidence incomplete; only pre-cutoff extras are proven false positives.
+  const cutoffMs = baseline.crawl_cutoff ? Date.parse(baseline.crawl_cutoff) : NaN;
+  const pubByUrl = new Map();
+  for (const rec of candidatePool) {
+    for (const a of rec.articles || []) {
+      const nk = normUrl(a.url || "");
+      if (nk && !pubByUrl.has(nk)) pubByUrl.set(nk, a.published_at || null);
+    }
+  }
+  const classifyExtra = (u) => {
+    const pub = pubByUrl.get(normUrl(u));
+    const ms = pub ? Date.parse(pub) : NaN;
+    if (!Number.isFinite(ms)) return "temporal_unknown";
+    if (Number.isFinite(cutoffMs) && ms > cutoffMs) return "post_cutoff_unscored";
+    return "proven_false_positive";
+  };
+  const extraClassified = { post_cutoff_unscored: [], proven_false_positive: [], temporal_unknown: [] };
+  for (const u of extra) extraClassified[classifyExtra(u)].push(u);
   const extrasAreProvenFalsePositives = baseline.exhaustive === true;
   return {
     author: seed.name,
@@ -1035,6 +1055,15 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
     recall_vs_baseline: matchVerified && baseline.expected_count > 0 ? (baseline.expected_count - missing.length) / baseline.expected_count : null,
     precision_positive_zero: baseline.exhaustive === true && baseline.expected_count === 0 ? (inScope.length === 0) : null,
     extras_proven_false_positives: extrasAreProvenFalsePositives,
+    extra_temporal_split: {
+      post_cutoff_unscored: extraClassified.post_cutoff_unscored,
+      post_cutoff_unscored_count: extraClassified.post_cutoff_unscored.length,
+      proven_false_positive: extraClassified.proven_false_positive,
+      proven_false_positive_count: baseline.exhaustive === true ? extraClassified.proven_false_positive.length : null,
+      temporal_unknown: extraClassified.temporal_unknown,
+      temporal_unknown_count: extraClassified.temporal_unknown.length,
+      precision_evidence_incomplete: extraClassified.temporal_unknown.length > 0,
+    },
     observed_not_in_partial_baseline: baseline.exhaustive === true ? [] : extra,
     baseline_exhaustive: baseline.exhaustive,
   };
