@@ -13,6 +13,7 @@ import {
   fetchFlipboardCandidates,
   fetchHackerBlogPostsCandidates,
   fetchLongreadsCandidates,
+  fetchMediumEditorialCandidates,
   fetchMediumTagCandidates,
   fetchSubstackLeaderboardCandidates,
   fetchSubstackReadsCandidates,
@@ -541,6 +542,36 @@ describe("author cold-start selection", () => {
   });
 
 
+  it("extracts natural-person bylines from official Medium editorial topic sections", async () => {
+    const html = `<!doctype html><html><body>
+      <a href="https://medium.com/@janewriter?source=topic_portal---popular_stories---technology---0-85--------------------x-----------------">Jane Writer</a>
+      <a href="https://medium.com/@janewriter/popular-essay-abcdef123456?source=topic_portal---popular_stories---technology---0-85--------------------x-----------------"><h2>Popular Essay</h2><span>Dec 2</span></a>
+      <a href="https://medium.com/some-publication?source=topic_portal---selected_stories---technology---0-107--------------------x-----------------">Some Publication</a>
+      <a href="https://kian-brooks.medium.com/?source=topic_portal---selected_stories---technology---0-107--------------------x-----------------">Kian Brooks</a>
+      <a href="https://medium.com/some-publication/selected-essay-abcdef123457?source=topic_portal---selected_stories---technology---0-107--------------------x-----------------"><h2>Selected Essay</h2><span>Nov 26</span></a>
+    </body></html>`;
+    const result = await fetchMediumEditorialCandidates({
+      tags: ["technology"],
+      maxTags: 1,
+      minIntervalMs: 0,
+      fetchImpl: async () => new Response(html, { status: 200, headers: { "Content-Type": "text/html" } }),
+      nowIso: "2026-12-10T00:00:00.000Z",
+    });
+
+    assert.equal(result.errors.length, 0);
+    assert.equal(result.candidates.length, 2);
+    const popular = result.candidates.find((candidate) => candidate.author_name === "Jane Writer");
+    assert.equal(popular.handle, "janewriter");
+    assert.equal(popular.article_url, "https://medium.com/@janewriter/popular-essay-abcdef123456");
+    assert.equal(popular.evidence[0].title, "Popular Essay");
+    assert.equal(popular.evidence[0].source_name, "Medium Popular This Week");
+    const selected = result.candidates.find((candidate) => candidate.author_name === "Kian Brooks");
+    assert.equal(selected.handle, "kian-brooks");
+    assert.equal(selected.article_url, "https://medium.com/some-publication/selected-essay-abcdef123457");
+    assert.equal(selected.evidence[0].source_name, "Selected by Medium");
+  });
+
+
   it("keeps the current byline when a stronger-ranked historical Medium label is stale", () => {
     const candidate = (name, priority, observedAt, articleUrl) => ({
       seed_key: `medium:janewriter:${name.toLowerCase().replaceAll(" ", "-")}`,
@@ -791,6 +822,7 @@ describe("author cold-start selection", () => {
       includeAlDaily: false,
       includeKagiSmallWeb: false,
       includeMedium: true,
+      includeMediumEditorial: false,
       mediumMaxTags: 1,
       mediumMinIntervalMs: 0,
       fetchImpl: async () => new Response("rate limited", { status: 429 }),
@@ -922,7 +954,11 @@ describe("author cold-start selection", () => {
       "coverage_gap"
     );
     assert.equal(
-      persisted.channel_coverage.find((coverage) => coverage.channel === "selected_by_medium_popular_this_week_staff_picks")?.status,
+      persisted.channel_coverage.find((coverage) => coverage.channel === "medium_editorial_curation")?.status,
+      "active"
+    );
+    assert.equal(
+      persisted.channel_coverage.find((coverage) => coverage.channel === "medium_staff_picks_list")?.status,
       "coverage_gap"
     );
   });
@@ -2202,6 +2238,52 @@ describe("author cold-start selection", () => {
         author_name: "Peiyue Wu",
         primary_domain: "wired.com",
         evidence: [{ canonical_url: "https://www.wired.com/story/example", source_category: "traditional_media" }],
+      },
+    ]);
+    assert.equal(reclassified.primary_category, "traditional_media");
+  });
+
+  it("uses the authoritative source directory before catalog provenance when classifying quota categories", () => {
+    const [reclassified] = reclassifyColdStartCandidateCategories([
+      {
+        seed_key: "flipboard:vox.com:allie volpe",
+        author_name: "Allie Volpe",
+        primary_domain: "vox.com",
+        primary_category: "independent_blog",
+        discovery_channel: "flipboard_editorial_picks",
+        article_url: "https://www.vox.com/example",
+        evidence: [],
+        input_priority: 1,
+      },
+    ], [
+      {
+        seed_key: "catalog:vox.com:allie volpe",
+        author_name: "Allie Volpe",
+        primary_domain: "vox.com",
+        evidence: [{ canonical_url: "https://www.vox.com/example", source_category: "independent_blog" }],
+      },
+    ], { "vox.com": "traditional_media" });
+    assert.equal(reclassified.primary_category, "traditional_media");
+  });
+
+  it("does not downgrade explicit traditional editorial recall using author-bibliography provenance", () => {
+    const [reclassified] = reclassifyColdStartCandidateCategories([
+      {
+        seed_key: "flipboard:vox.com:allie volpe",
+        author_name: "Allie Volpe",
+        primary_domain: "vox.com",
+        primary_category: "traditional_media",
+        discovery_channel: "flipboard_editorial_picks",
+        article_url: "https://www.vox.com/example",
+        evidence: [],
+        input_priority: 1,
+      },
+    ], [
+      {
+        seed_key: "catalog:vox.com:allie volpe",
+        author_name: "Allie Volpe",
+        primary_domain: "vox.com",
+        evidence: [{ canonical_url: "https://www.vox.com/example", source_category: "independent_blog" }],
       },
     ]);
     assert.equal(reclassified.primary_category, "traditional_media");

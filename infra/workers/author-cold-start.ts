@@ -1,4 +1,5 @@
 import { getContainer } from "@cloudflare/containers";
+import { parseHTML } from "linkedom/worker";
 
 import {
   computeCompositeAuthorId,
@@ -66,6 +67,8 @@ export interface ColdStartRunOptions {
   includeSubstackReads?: boolean;
   substackReadsMaxEntries?: number;
   includeMedium?: boolean;
+  includeMediumEditorial?: boolean;
+  mediumEditorialMaxTags?: number;
   includeTraditionalSitemaps?: boolean;
   traditionalMaxProfilesPerSource?: number;
   traditionalMinIntervalMs?: number;
@@ -193,6 +196,7 @@ interface CatalogCandidatesResponse {
   candidate_count: number;
   category_counts?: Record<string, number>;
   candidates?: CatalogCandidate[];
+  source_category_by_domain?: Record<string, string>;
 }
 
 export interface ColdStartEvidence {
@@ -347,14 +351,15 @@ function buildColdStartChannelCoverage(
     },
     active("substack", "substack_bestsellers_and_rising", "substack_leaderboard", "Official Substack leaderboard paid/trending natural-person owner evidence"),
     active("substack", "substack_reads_official_curation", "substack_reads", "Official Substack Post/Reads curation with original article verification"),
+    active("medium", "medium_editorial_curation", "medium_editorial_curation", "Selected by Medium and Popular This Week sections on official Medium topic pages"),
     active("medium", "medium_tag_rss", "medium_tag_rss", "Medium public tag RSS recall; this is top/tag recall, not proof of official editorial selection", "active_recall_only"),
     {
       category: "medium",
-      channel: "selected_by_medium_popular_this_week_staff_picks",
+      channel: "medium_staff_picks_list",
       status: "coverage_gap",
       candidate_count: 0,
-      detail: "No free machine-readable official Medium curation endpoint verified; Medium HTML/API probes return 403 and public tag/user RSS must not be mislabeled as official curation.",
-      evidence_url: "https://medium.com/",
+      detail: "The Staff Picks catalog/list page currently rejects automated reads; Selected by Medium and Popular This Week remain active official topic-page channels.",
+      evidence_url: "https://medium.com/@MediumStaff/list/staff-picks-c7bc6e1ee00f",
     },
     active("independent_blog", "hacker_blog_posts_personal_ranking", "hacker_blog_posts", "Hacker Blog Posts personal-blog ranking"),
     active("independent_blog", "kagi_small_web_feed", "kagi_small_web", "Kagi Small Web Atom feed"),
@@ -584,7 +589,8 @@ function platformCategoryForDomain(domain: string): ColdStartCategory | null {
 
 export function reclassifyColdStartCandidateCategories(
   candidates: ColdStartCandidate[],
-  catalogCandidates: CatalogCandidate[] = []
+  catalogCandidates: CatalogCandidate[] = [],
+  sourceCategoryByDomain: Record<string, string> = {}
 ): ColdStartCandidate[] {
   const catalogCategoryByHost = new Map<string, Map<string, number>>();
   for (const catalogCandidate of catalogCandidates) {
@@ -606,10 +612,24 @@ export function reclassifyColdStartCandidateCategories(
   return candidates.map((candidate) => {
     const platform = platformCategoryForDomain(candidate.primary_domain);
     if (platform) return { ...candidate, primary_category: platform };
-    const counts = catalogCategoryByHost.get(normalizeHost(candidate.primary_domain));
+    const host = normalizeHost(candidate.primary_domain);
+    const directoryCategory = sourceCategoryByDomain[host];
+    if (
+      directoryCategory &&
+      ["traditional_media", "substack", "medium", "independent_blog", "x_articles"].includes(directoryCategory) &&
+      directoryCategory !== candidate.primary_category
+    ) {
+      return { ...candidate, primary_category: directoryCategory as ColdStartCategory };
+    }
+    const counts = catalogCategoryByHost.get(host);
     if (!counts) return candidate;
     const category = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
-    return category && category !== candidate.primary_category
+    // Catalog provenance can upgrade weakly-classified curated/blog recall (for example a
+    // Longreads recommendation that is actually a WIRED staff article), but it must not
+    // downgrade an already explicit editorial classification. Author-bibliography provenance
+    // is evidence of ingestion, not proof that a traditional publisher is an independent blog.
+    const canUpgradeFromWeakRecall = candidate.primary_category === "independent_blog" || candidate.primary_category === "uncategorized";
+    return category && category !== candidate.primary_category && canUpgradeFromWeakRecall
       ? { ...candidate, primary_category: category as ColdStartCategory }
       : candidate;
   });
@@ -2919,7 +2939,8 @@ async function fetchMediumRssText(
     baseIntervalMs?: number;
     serverDirectedCooldown?: boolean;
     deadlineAtMs?: number;
-  }
+  },
+  requestCountKey = "medium_rss"
 ): Promise<string> {
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -2940,7 +2961,7 @@ async function fetchMediumRssText(
     }
     const remainingBudgetMs = throttleState.deadlineAtMs ? throttleState.deadlineAtMs - Date.now() : 15_000;
     if (remainingBudgetMs <= 0) throw new Error("medium_time_budget_exhausted");
-    requestCounts.medium_rss = (requestCounts.medium_rss || 0) + 1;
+    requestCounts[requestCountKey] = (requestCounts[requestCountKey] || 0) + 1;
     const resp = await fetchImpl(feedUrl, {
       headers: {
         Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
@@ -3116,6 +3137,177 @@ export async function fetchMediumTagCandidates(options: {
     }
   }
   return { candidates: Array.from(byHandle.values()), rejected, errors };
+}
+
+type MediumEditorialAnchorState = {
+  authorName: string;
+  profileUrl: string;
+  handle: string;
+};
+
+function mediumProfileIdentityFromUrl(rawUrl: string): { profileUrl: string; handle: string } | null {
+  try {
+    const url = new URL(rawUrl);
+    const host = url.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "medium.com") {
+      const match = /^\/@([^/]+)\/?$/i.exec(url.pathname);
+      if (!match?.[1]) return null;
+      const handle = decodeURIComponent(match[1]).trim();
+      return handle ? { profileUrl: `https://medium.com/@${encodeURIComponent(handle)}`, handle } : null;
+    }
+    if (host.endsWith(".medium.com") && (url.pathname === "/" || url.pathname === "")) {
+      const handle = host.slice(0, -".medium.com".length).trim();
+      return handle ? { profileUrl: `https://${host}/`, handle } : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isMediumEditorialArticleUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    const host = url.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "medium.com" && !host.endsWith(".medium.com")) return false;
+    const finalSegment = url.pathname.split("/").filter(Boolean).pop() || "";
+    return /-[0-9a-f]{10,}$/i.test(finalSegment);
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchMediumEditorialCandidates(options: {
+  tags?: readonly string[];
+  maxTags?: number;
+  minIntervalMs?: number;
+  maxDurationMs?: number;
+  fetchImpl?: FetchLike;
+  requestCounts?: Record<string, number>;
+  nowIso?: string;
+} = {}): Promise<{ candidates: ColdStartCandidate[]; rejected: ColdStartCandidateRejection[]; errors: string[] }> {
+  const fetchImpl = options.fetchImpl || fetch;
+  const requestCounts = options.requestCounts || {};
+  const observedAt = options.nowIso || new Date().toISOString();
+  const tagQueue = (options.tags || MEDIUM_COLD_START_TAGS).slice(0, Math.max(1, Math.min(40, options.maxTags ?? 15)));
+  const baseIntervalMs = Math.max(0, options.minIntervalMs ?? 5_000);
+  const throttleState = {
+    nextAt: 0,
+    minIntervalMs: baseIntervalMs,
+    baseIntervalMs,
+    serverDirectedCooldown: false,
+    deadlineAtMs: Date.now() + Math.max(1000, options.maxDurationMs ?? 180_000),
+  };
+  const candidatesByHandle = new Map<string, ColdStartCandidate>();
+  const rejected: ColdStartCandidateRejection[] = [];
+  const errors: string[] = [];
+  let inputPriority = 10_000;
+
+  for (const tag of tagQueue) {
+    const pageUrl = `https://api.medium.com/tag/${encodeURIComponent(tag)}`;
+    let html = "";
+    try {
+      html = await fetchMediumRssText(pageUrl, fetchImpl, requestCounts, throttleState, "medium_topic_html");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "fetch_failed";
+      errors.push(`${tag}:${message}`);
+      if (message === "medium_time_budget_exhausted") break;
+      continue;
+    }
+
+    const { document } = parseHTML(html);
+    const states = new Map<string, MediumEditorialAnchorState>();
+    let rank = 0;
+    for (const anchor of Array.from(document.querySelectorAll("a[href]"))) {
+      const rawHref = anchor.getAttribute("href") || "";
+      let absolute: URL;
+      try {
+        absolute = new URL(rawHref, pageUrl);
+      } catch {
+        continue;
+      }
+      const sourceMatch = /topic_portal---(popular_stories|selected_stories)---/i.exec(absolute.searchParams.get("source") || "");
+      if (!sourceMatch) continue;
+      const section = sourceMatch[1].toLowerCase() === "popular_stories" ? "popular_this_week" : "selected_by_medium";
+      const identity = mediumProfileIdentityFromUrl(absolute.toString());
+      if (identity) {
+        const text = (anchor.textContent || "").replace(/\s+/g, " ").trim();
+        const previous = states.get(section);
+        if (!previous || text) {
+          states.set(section, {
+            authorName: text || previous?.authorName || "",
+            profileUrl: identity.profileUrl,
+            handle: identity.handle,
+          });
+        }
+        continue;
+      }
+      if (!isMediumEditorialArticleUrl(absolute.toString())) continue;
+      const author = states.get(section);
+      const articleUrl = canonicalMediumArticleUrl(absolute.toString());
+      const title = ((anchor.querySelector("h2")?.textContent || anchor.textContent || "")).replace(/\s+/g, " ").trim();
+      rank += 1;
+      if (!author?.authorName || !author.handle) {
+        rejected.push({
+          seed_key: `medium-editorial:${tag}:${rank}`,
+          author_name: title || articleUrl,
+          primary_domain: "medium.com",
+          reason: "missing_editorial_author_identity",
+          discovery_channel: "medium_editorial_curation",
+        });
+        continue;
+      }
+      const seedKey = `medium-editorial:${author.handle.toLowerCase()}`;
+      const candidate: ColdStartCandidate = {
+        seed_key: seedKey,
+        author_name: author.authorName,
+        primary_domain: "medium.com",
+        primary_category: "medium",
+        discovery_channel: "medium_editorial_curation",
+        article_url: articleUrl,
+        profile_url: author.profileUrl,
+        feed_url: `https://medium.com/feed/@${encodeURIComponent(author.handle)}`,
+        handle: author.handle,
+        original_rank: rank,
+        topic: tag,
+        observed_at: observedAt,
+        evidence: [
+          {
+            kind: "catalog_article",
+            url: articleUrl,
+            canonical_url: articleUrl,
+            title,
+            source_name: section === "popular_this_week" ? "Medium Popular This Week" : "Selected by Medium",
+            source_category: "medium",
+            original_rank: rank,
+            topic: tag,
+            observed_at: observedAt,
+            source_feed_url: pageUrl,
+          },
+          {
+            kind: "author_feed",
+            url: `https://medium.com/feed/@${encodeURIComponent(author.handle)}`,
+            title: author.authorName,
+          },
+        ],
+        input_priority: inputPriority,
+      };
+      inputPriority += 1;
+      const existing = candidatesByHandle.get(author.handle.toLowerCase());
+      if (!existing) {
+        candidatesByHandle.set(author.handle.toLowerCase(), candidate);
+      } else {
+        existing.evidence.push(...candidate.evidence);
+        if ((candidate.original_rank || 999) < (existing.original_rank || 999)) {
+          existing.original_rank = candidate.original_rank;
+          existing.topic = candidate.topic;
+          existing.article_url = candidate.article_url;
+        }
+      }
+    }
+  }
+
+  return { candidates: Array.from(candidatesByHandle.values()), rejected, errors };
 }
 
 export async function fetchSubstackReadsCandidates(options: {
@@ -3711,15 +3903,29 @@ export async function runColdStartAuthorSelection(
       }))
     : Promise.resolve(emptyHarvest);
   const mediumTask = options.includeMedium !== false
-    ? timedHarvest("medium_tag_rss", fetchMediumTagCandidates({
-        maxTags: options.mediumMaxTags,
-        minIntervalMs: options.mediumMinIntervalMs,
-        maxDurationMs: options.mediumMaxDurationMs,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
+    ? (async () => {
+        // Medium topic HTML and tag RSS are the same rate-limited origin, so harvest them
+        // sequentially inside one logical source task rather than racing two origin throttlers.
+        const editorial = options.includeMediumEditorial !== false
+          ? await timedHarvest("medium_editorial_curation", fetchMediumEditorialCandidates({
+              maxTags: options.mediumEditorialMaxTags,
+              minIntervalMs: options.mediumMinIntervalMs,
+              fetchImpl: options.fetchImpl,
+              requestCounts,
+              nowIso,
+            }))
+          : emptyHarvest;
+        const tagRss = await timedHarvest("medium_tag_rss", fetchMediumTagCandidates({
+          maxTags: options.mediumMaxTags,
+          minIntervalMs: options.mediumMinIntervalMs,
+          maxDurationMs: options.mediumMaxDurationMs,
+          fetchImpl: options.fetchImpl,
+          requestCounts,
+          nowIso,
+        }));
+        return { editorial, tagRss };
+      })()
+    : Promise.resolve({ editorial: emptyHarvest, tagRss: emptyHarvest });
 
   const [catalogResult, traditional, flipboard, bluesky, xworkmind, substack, substackReads, hackerBlogPosts, blogroll, longreads, alDaily, kagi, medium] = await Promise.all([
     catalogTask,
@@ -3736,7 +3942,7 @@ export async function runColdStartAuthorSelection(
     kagiTask,
     mediumTask,
   ]);
-  for (const name of ["existing_catalog", "traditional_media_sitemaps", "flipboard", "bluesky_starter_packs", "xworkmind", "substack_leaderboard", "substack_reads", "hacker_blog_posts", "blogroll", "longreads", "al_daily", "kagi_small_web", "medium_tag_rss"]) {
+  for (const name of ["existing_catalog", "traditional_media_sitemaps", "flipboard", "bluesky_starter_packs", "xworkmind", "substack_leaderboard", "substack_reads", "hacker_blog_posts", "blogroll", "longreads", "al_daily", "kagi_small_web", "medium_editorial_curation", "medium_tag_rss"]) {
     sourceDurationMs[name] = sourceDurationMs[name] || 0;
   }
 
@@ -3832,15 +4038,26 @@ export async function runColdStartAuthorSelection(
   rejectedInputs.push(...kagi.rejected);
   inputErrors.push(...kagi.errors.map((error) => `kagi:${error}`));
 
-  const mediumRecall = await recallSource("medium_tag_rss", medium.candidates, options.includeMedium);
+  const mediumEditorialRecall = await recallSource(
+    "medium_editorial_curation",
+    medium.editorial.candidates,
+    options.includeMedium !== false && options.includeMediumEditorial !== false
+  );
+  inputCounts.medium_editorial_curation = mediumEditorialRecall.candidates.length;
+  ledgerCandidateCounts["medium_editorial_curation"] = mediumEditorialRecall.ledger_reuse_count;
+  rawCandidates.push(...mediumEditorialRecall.candidates);
+  rejectedInputs.push(...medium.editorial.rejected);
+  inputErrors.push(...medium.editorial.errors.map((error) => `medium_editorial:${error}`));
+
+  const mediumRecall = await recallSource("medium_tag_rss", medium.tagRss.candidates, options.includeMedium);
   inputCounts.medium_tag_rss = mediumRecall.candidates.length;
   ledgerCandidateCounts["medium_tag_rss"] = mediumRecall.ledger_reuse_count;
   rawCandidates.push(...mediumRecall.candidates);
-  rejectedInputs.push(...medium.rejected);
-  inputErrors.push(...medium.errors.map((error) => `medium:${error}`));
+  rejectedInputs.push(...medium.tagRss.rejected);
+  inputErrors.push(...medium.tagRss.errors.map((error) => `medium:${error}`));
 
   const maxSelections = Math.max(1, Math.min(AUTHOR_COLD_START_TARGET, options.maxSelections ?? AUTHOR_COLD_START_TARGET));
-  const classifiedCandidates = reclassifyColdStartCandidateCategories(rawCandidates, catalogResult.value?.candidates || []);
+  const classifiedCandidates = reclassifyColdStartCandidateCategories(rawCandidates, catalogResult.value?.candidates || [], catalogResult.value?.source_category_by_domain || {});
   const selection = selectColdStartCandidates(dedupeColdStartCandidatesByStrongIdentity(classifiedCandidates), { ...AUTHOR_COLD_START_QUOTAS, ...(options.quotas || {}) }, maxSelections);
   const entries: ColdStartManifestEntry[] = [];
   const dedupedAuthorIds = new Set<string>();
@@ -4144,6 +4361,7 @@ function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL)
     includeSubstackReads: flag(body.include_substack_reads, "include_substack_reads"),
     substackReadsMaxEntries: numeric(body.substack_reads_max_entries ?? url.searchParams.get("substack_reads_max_entries")),
     includeMedium: flag(body.include_medium, "include_medium"),
+    includeMediumEditorial: flag(body.include_medium_editorial, "include_medium_editorial"),
     includeTraditionalSitemaps: flag(body.include_traditional_sitemaps, "include_traditional_sitemaps"),
     traditionalMaxProfilesPerSource: numeric(
       body.traditional_max_profiles_per_source ?? url.searchParams.get("traditional_max_profiles_per_source")
@@ -4168,6 +4386,7 @@ function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL)
     kagiMaxEntries: numeric(body.kagi_max_entries ?? url.searchParams.get("kagi_max_entries")),
     kagiMaxAuthors: numeric(body.kagi_max_authors ?? url.searchParams.get("kagi_max_authors")),
     mediumMaxTags: numeric(body.medium_max_tags ?? url.searchParams.get("medium_max_tags")),
+    mediumEditorialMaxTags: numeric(body.medium_editorial_max_tags ?? url.searchParams.get("medium_editorial_max_tags")),
     mediumMinIntervalMs: numeric(body.medium_min_interval_ms ?? url.searchParams.get("medium_min_interval_ms")),
     mediumMaxDurationMs: numeric(body.medium_max_duration_ms ?? url.searchParams.get("medium_max_duration_ms")),
     quotas,
