@@ -180,17 +180,23 @@ export async function walkVoxAuthorArchive(options: {
       const parsed = !!title && !!permalink;
       const dupe = parsed && seenUrls.has(permalink);
       const match = exactNameMatch(authors, options.authorDisplayName);
-      const counted = parsed && !dupe && match;
+      // Evidence-based text scope (same contract as the independent baseline): the real
+      // discriminator is resourceType — "post" rows are text articles; video/gallery/audio
+      // resource types are non-text surface and must never enter the authoritative text
+      // bibliography. __typename is always PostResourceType and carries no kind signal.
+      const resourceType = typeof node.resourceType === "string" ? node.resourceType.toLowerCase() : "unknown";
+      const isText = resourceType === "post";
+      const counted = parsed && !dupe && match && isText;
       options.auditRows?.push({
         page,
         url: permalink,
         title,
         date: typeof node.publishedAt === "string" ? node.publishedAt : null,
         typename: typeof node.__typename === "string" ? node.__typename : "unknown",
-        resource_type: typeof node.resourceType === "string" ? node.resourceType : "unknown",
+        resource_type: resourceType,
         authors,
         counted,
-        count_reason: !parsed ? "unparsable_node" : dupe ? "duplicate_url" : !match ? "author_mismatch" : "counted",
+        count_reason: !parsed ? "unparsable_node" : dupe ? "duplicate_url" : !match ? "author_mismatch" : !isText ? "excluded_non_text_resource_type" : "counted",
       });
       if (!counted) continue;
       seenUrls.add(permalink);

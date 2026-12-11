@@ -425,6 +425,8 @@ async function baselineNewYorker(seed) {
   const urls = [];
   const nyTypeCounts = {};
   let nyExcluded = 0;
+  let nyScanned = 0;
+  let chainEnded = false;
   const seen = new Set();
   let failure = null;
   let total = null;
@@ -449,6 +451,7 @@ async function baselineNewYorker(seed) {
     const rw = data?.transformed?.recentWork || {};
     if (total === null && typeof rw.total === "number") total = rw.total;
     for (const item of rw.items || []) {
+      nyScanned += 1;
       const ctype = String(item?.contentType ?? "unknown").toLowerCase();
       nyTypeCounts[ctype] = (nyTypeCounts[ctype] || 0) + 1;
       if (ctype !== "article") { nyExcluded += 1; continue; }
@@ -463,18 +466,22 @@ async function baselineNewYorker(seed) {
     const np = rw.nextPage;
     const npRaw = typeof np === "string" && np ? np : (np && typeof np.url === "string" ? np.url : null);
     const npResolved = npRaw ? (npRaw.startsWith("http") ? npRaw : `https://www.newyorker.com${npRaw}`) : null;
-    if (npResolved === nextUrl) break; // chain not advancing — never loop forever
+    if (!npResolved) { chainEnded = true; break; } // pagination chain positively ended
+    if (npResolved === nextUrl) { chainEnded = true; break; } // chain positively terminates
     nextUrl = npResolved;
   }
-  // Items on a /contributors/{slug} archive are exact-author by construction (no byline
-  // field needed); exhaustion = collected >= the archive's own declared total.
-  const exhaustive = failure === null && total !== null && urls.length >= total;
+  // Exhaustion semantics: the pagination CHAIN must positively end or the scan must cover
+  // the archive's declared ALL-content total. expected_count is the filtered TEXT subset —
+  // total is all-content, so text-count >= total is the wrong invariant whenever any
+  // non-text row exists. Reconciliation: scanned ≈ text + excluded_non_text.
+  const exhaustive = failure === null && total !== null && (chainEnded || nyScanned >= total);
   return {
     source: "independent_newyorker_preloaded_state",
     baseline_query: `https://www.newyorker.com/contributors/${slug}[+nextPage chain]`,
     crawl_cutoff: new Date().toISOString(),
     exhaustive,
-    baseline_partial_reason: exhaustive ? null : (failure ? `walk incomplete: ${failure}` : `collected ${urls.length}/${total ?? "?"} — chain not exhausted`),
+    baseline_partial_reason: exhaustive ? null : (failure ? `walk incomplete: ${failure}` : `scanned ${nyScanned}/${total ?? "?"} — chain not positively ended`),
+    scanned_rows: nyScanned,
     expected_count: exhaustive ? urls.length : (urls.length > 0 ? urls.length : null),
     expected_urls: urls,
     walk_failure: failure,
