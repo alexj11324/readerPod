@@ -6993,8 +6993,14 @@ async function runCrossPlatformEmployerDiscovery(options: {
           ...(!corroborationUrl && corroborationClassification.failureStatus
             ? {
                 incomplete_cause:
-                  corroborationClassification.failureStatus === 403 || corroborationClassification.failureStatus === 401
-                    ? "bot_blocked"
+                  (corroborationClassification.failureStatus === 403 || corroborationClassification.failureStatus === 401)
+                    ? (/^(?:www\.)?nytimes\.com$/i.test(candidate.domain || "")
+                        // NYT: an official Article Search API exists but no key/adapter is
+                        // configured anywhere in the system — HTML 401/403 is therefore
+                        // credential_missing, NEVER a source-side bot limit. When an NYT
+                        // adapter lands this classification must become key-aware.
+                        ? "credential_missing"
+                        : "bot_blocked")
                     : corroborationClassification.failureStatus === 404 || corroborationClassification.failureStatus === 410
                       ? "archive_absent_or_adapter_unimplemented"
                       : "transient_retry_pending",
