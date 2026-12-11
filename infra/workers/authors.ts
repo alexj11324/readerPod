@@ -6035,7 +6035,9 @@ async function finalizeAndPersistAuthorRecord(
   };
   const verificationXHandle =
     params.requestedHandle ||
-    params.sameAs.map((url) => extractXHandleFromAnyUrl(url)).find((handle): handle is string => Boolean(handle)) ||
+    [...params.sameAs, ...existingSameAsInputs]
+      .map((url) => extractXHandleFromAnyUrl(url))
+      .find((handle): handle is string => Boolean(handle)) ||
     null;
   const verifiedIncomingArticles = await verifyMixedXWorkItems(params.articles, verificationXHandle);
   const cleanIncomingArticles = verifiedIncomingArticles
