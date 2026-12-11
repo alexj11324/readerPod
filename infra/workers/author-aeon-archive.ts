@@ -56,6 +56,7 @@ export async function walkAeonAuthorArchive(options: {
     Array.from(html.matchAll(/href="(\/essays\/[^"?#]+)"/g)).map((m) => m[1])
   ));
   const works: AeonWork[] = [];
+  let unverifiedRows = 0;
   for (const path of essayPaths) {
     const url = `https://aeon.co${path}`;
     // Row-level exact verification: the essay page carries exact author metadata.
@@ -94,6 +95,8 @@ export async function walkAeonAuthorArchive(options: {
       // essay fetch failure keeps the row unverified — excluded from exact recall
     }
     const counted = exactAuthor;
+    const rowUnverified = authors.length === 0 && !exactAuthor;
+    if (rowUnverified) unverifiedRows += 1;
     options.auditRows?.push({
       url, title, date: publishedAt, authors, counted,
       count_reason: counted ? "counted" : authors.length > 0 ? "author_mismatch" : "unverified_fetch_failed",
@@ -107,6 +110,12 @@ export async function walkAeonAuthorArchive(options: {
         authors,
       });
     }
+  }
+  // Positive exhaustion requires every archive-listed essay to be row-level verified
+  // (exact author or definitively non-target). Any unverified row means recall is
+  // incomplete/retryable — never masquerade "missed but unchecked" as complete.
+  if (unverifiedRows > 0) {
+    return { works, exhausted: false, failure: `unverified_rows:${unverifiedRows}` };
   }
   return { works, exhausted: true, failure: null };
 }

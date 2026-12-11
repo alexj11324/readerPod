@@ -60,7 +60,7 @@ export type FirecrawlEndpointName =
 
 export type FirecrawlTransportMode = "cf_ai_gateway_byok" | "direct" | "unconfigured";
 
-export type FirecrawlContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video";
+export type FirecrawlContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video" | "discussion" | "qanda" | "excluded_non_article";
 
 export interface FirecrawlResolvedTransport {
   mode: FirecrawlTransportMode;

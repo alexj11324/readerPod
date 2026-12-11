@@ -84,7 +84,12 @@ export async function walkNewYorkerContributorArchive(options: {
         clearTimeout(timer);
         // 404/410 past the end is positive exhaustion evidence; other statuses are transient.
         if (status === 404 || status === 410) {
-          return { works, exhausted: true, lastPage, failure: null, officialTotal };
+          // Positive exhaustion only after at least one valid page; a first-page
+          // 404/410 is an absent or wrong contributor archive, never empty-proof.
+          if (works.length > 0 || lastPage > 0) {
+            return { works, exhausted: true, lastPage, failure: null, officialTotal };
+          }
+          return { works, exhausted: false, lastPage, failure: "archive_absent", officialTotal };
         }
         return { works, exhausted: false, lastPage, failure: `http_${status}`, officialTotal };
       }
@@ -130,7 +135,7 @@ export async function walkNewYorkerContributorArchive(options: {
       const reconciled = officialTotal === null || seen.size === officialTotal;
       return {
         works,
-        exhausted: true,
+        exhausted: reconciled,
         lastPage,
         failure: reconciled ? null : `total_mismatch:${seen.size}vs${officialTotal}`,
         officialTotal,

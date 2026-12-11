@@ -48,7 +48,6 @@ export async function walkXArticles(options: {
   let cursor: string | null = null;
   let pages = 0;
   let consecutiveEmpty = 0;
-  let seenNonempty = false;
   const nextCursorOf = (data: Record<string, unknown>): string | null => {
     const cursorObj = (data as { cursor?: unknown }).cursor as Record<string, unknown> | undefined;
     return typeof cursorObj?.bottom === "string" && cursorObj.bottom ? cursorObj.bottom : null;
@@ -100,8 +99,6 @@ export async function walkXArticles(options: {
       if (!cursor) break;
       continue;
     }
-    consecutiveEmpty = 0;
-    seenNonempty = true;
     for (const item of articles as Array<Record<string, unknown>>) {
       const postId = typeof item.id === "string" ? item.id : typeof item.post_id === "string" ? (item.post_id as string) : "";
       const authorObj = (item.author as Record<string, unknown> | undefined) ?? {};

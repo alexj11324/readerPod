@@ -183,7 +183,11 @@ export interface CrossPlatformEvidenceEdge {
   recall_work_count?: number;
   recall_exhausted?: boolean;
   recall_cursor?: string | null;
-  recall_failure?: "none" | "transient" | "definitive";
+  recall_failure?: "none" | "transient" | "definitive" | string;
+  /** Official total from the platform (e.g. X user_seed_tweet_count) when known. */
+  recall_official_total?: number | null;
+  /** Retryable continuation state when the walk truncated instead of exhausting. */
+  recall_incomplete_continuation?: string;
   /** Why corroboration/recall did not close: bot_blocked | archive_absent_or_adapter_unimplemented |
    *  transient_retry_pending. Persisted for honest incomplete accounting. */
   incomplete_cause?: string;

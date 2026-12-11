@@ -3271,7 +3271,7 @@ async function discoverSubstackArchiveApiArticles(
     // can never be claimed from a partial walk.
     if (cursor) {
       const continuationUrl = substackArchiveEndpoint(canonicalOrigin, cursor);
-      incompleteArchiveUrls.push(continuationUrl);
+      if (continuationUrl) incompleteArchiveUrls.push(continuationUrl);
       walkStopReason = "max_pages_cap";
     } else {
       walkStopReason = "terminal_nextcursor_null";
@@ -6707,6 +6707,17 @@ export function mergeAuthorSourceFeedReferences(
   return merged;
 }
 
+function deepWalkContentKind(typename: string): AuthorContentKind {
+  const t = (typename || "").toLowerCase();
+  if (/video/.test(t)) return "video";
+  if (/podcast|audio/.test(t)) return "podcast";
+  // Non-editorial discourse kinds keep their provenance instead of inflating editorial counts.
+  if (/discussion/.test(t)) return "discussion";
+  if (/qanda|q&a/.test(t)) return "qanda";
+  if (/restack|thread/.test(t)) return "excluded_non_article";
+  return "article" as const;
+}
+
 async function runCrossPlatformEmployerDiscovery(options: {
   bio: string | null;
   displayName: string;
@@ -6824,7 +6835,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   url: work.url,
                   published_at: work.published_at,
                   byline_authors: work.authors,
-                  content_kind: /video/i.test((work as { typename?: string }).typename || "") ? "video" : /podcast|audio/i.test((work as { typename?: string }).typename || "") ? "podcast" : "article",
+                  content_kind: deepWalkContentKind((work as { typename?: string }).typename || ""),
                   source_domain: candidate.domain,
                   evidence_source_url: corroborationUrl,
                 });
@@ -6926,7 +6937,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
                       url: work.url,
                       published_at: work.published_at,
                       byline_authors: work.authors,
-                      content_kind: /video/i.test((work as { typename?: string }).typename || "") ? "video" : /podcast|audio/i.test((work as { typename?: string }).typename || "") ? "podcast" : "article",
+                      content_kind: deepWalkContentKind((work as { typename?: string }).typename || ""),
                       source_domain: candidate.domain,
                       evidence_source_url: corroborationUrl,
                     });

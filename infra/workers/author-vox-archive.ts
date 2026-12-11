@@ -22,7 +22,7 @@ export interface VoxArchiveResult {
   totalPages: number | null;
   pagesWalked: number;
   lastPage: number;
-  failure: "none" | "transient" | "definitive";
+  failure: "none" | "transient" | "definitive" | "bot_blocked" | "archive_absent" | "first_page_empty_unproven" | string;
 }
 
 const VOX_FETCH_TIMEOUT_MS = 15000;
@@ -136,17 +136,30 @@ export async function walkVoxAuthorArchive(options: {
       return result;
     }
     if (resp.status === 404 || resp.status === 410) {
-      // Walking past the final page is positive evidence of exhaustion.
+      if (result.pagesWalked === 0) {
+        // A first-page 404/410 means the author archive is absent or the slug is wrong —
+        // an adapter-candidate failure, never positive proof of an empty archive.
+        result.failure = "archive_absent";
+        return result;
+      }
+      // Walking past the final page after at least one valid page is positive
+      // exhaustion evidence.
       result.exhausted = true;
       return result;
     }
     if (!resp.ok) {
-      result.failure = resp.status === 403 || resp.status === 401 ? "definitive" : "transient";
+      result.failure = resp.status === 403 || resp.status === 401 ? "bot_blocked" : "transient";
       return result;
     }
     const conn = extractPostsConnection(await resp.text());
     if (conn.nodes.length === 0 && result.pagesWalked === 0) {
-      result.failure = "definitive";
+      // Zero rows on page one with no positive pageInfo proof of an empty archive is
+      // markup drift / anti-bot / parse failure — retryable incomplete, never definitive.
+      if (conn.totalPages === 0) {
+        result.exhausted = true;
+        return result;
+      }
+      result.failure = "first_page_empty_unproven";
       return result;
     }
     if (conn.totalPages !== null) result.totalPages = conn.totalPages;

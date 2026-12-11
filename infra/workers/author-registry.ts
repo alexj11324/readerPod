@@ -54,7 +54,7 @@ export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 6 as const;
 // structured wrong-author evidence, and v2 revalidated the fail-open v1 attribution pass.
 export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 4 as const;
 
-export type AuthorContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video";
+export type AuthorContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video" | "discussion" | "qanda" | "excluded_non_article";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
 export const CANONICAL_CONTENT_KIND_ORDER: readonly AuthorContentKind[] = [
   "article",

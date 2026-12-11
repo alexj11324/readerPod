@@ -27,7 +27,7 @@ export interface AtlanticArchiveResult {
   /** Last successful cursor (base64 datetime|articleId) for resumable continuation. */
   lastCursor: string | null;
   pagesWalked: number;
-  failure: "none" | "transient" | "definitive";
+  failure: "none" | "transient" | "definitive" | string;
 }
 
 const ATLANTIC_GRAPHQL_QUERY = `query AuthorLatestPage($slug: String!, $after: String) {
@@ -335,7 +335,7 @@ export interface PublisherDeepArchiveResult {
   works: PublisherDeepArchiveWork[];
   exhausted: boolean;
   lastCursor: string | null;
-  failure: "none" | "transient" | "definitive";
+  failure: "none" | "transient" | "definitive" | string;
   adapter: string;
 }
 
