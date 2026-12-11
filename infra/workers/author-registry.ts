@@ -1837,6 +1837,97 @@ export async function lookupAuthorRegistryBatch(
  *   - Optionally writes an alias pointer at `authors/by-id/<fallbackCompositeId>.json` if `same_as`
  *     unified the writer under a different canonical UUID.
  */
+/**
+ * Full-record reconciliation merge: unions works, identity links, evidence edges, source
+ * feeds, pagination ledgers; scalar closure truth is monotonic (never regresses). Shared by
+ * the pre-save reconciliation and the post-write read-back pass — both MUST apply identical
+ * semantics or concurrent-race merges lose evidence the sequential path keeps.
+ */
+function mergeAuthorRecordsForReconciliation(
+  winnerRecord: AuthorRegistryRecord,
+  loserRecord: AuthorRegistryRecord
+): AuthorRegistryRecord {
+  const seenUrls = new Set((winnerRecord.articles || []).map((a) => (a.url || "").toLowerCase()));
+  const mergedArticles = [...(winnerRecord.articles || [])];
+  for (const article of loserRecord.articles || []) {
+    const key = (article.url || "").toLowerCase();
+    if (key && !seenUrls.has(key)) {
+      seenUrls.add(key);
+      mergedArticles.push(article);
+    }
+  }
+  const mergedSameAs = Array.from(new Set([...(winnerRecord.same_as || []), ...(loserRecord.same_as || [])])).slice(0, 20);
+  const feedKey = (f: { feedUrl?: string | null; sourceUrl?: string | null; feed_url?: string | null; source_url?: string | null }) =>
+    (f.feedUrl || f.sourceUrl || f.feed_url || f.source_url || "").toLowerCase();
+  const seenFeeds = new Set((winnerRecord.source_feeds || []).map(feedKey));
+  const mergedFeeds = [...(winnerRecord.source_feeds || [])];
+  for (const feed of loserRecord.source_feeds || []) {
+    const key = feedKey(feed);
+    if (key && !seenFeeds.has(key)) {
+      seenFeeds.add(key);
+      mergedFeeds.push(feed);
+    }
+  }
+  const slicedArticles = mergedArticles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES);
+  const edgeKey = (e: { publisher_domain?: string; claim_source?: string }) =>
+    `${(e.publisher_domain || "").toLowerCase()}::${(e.claim_source || "").toLowerCase()}`;
+  const seenEdges = new Set((winnerRecord.cross_platform_evidence || []).map(edgeKey));
+  const mergedEvidence = [...(winnerRecord.cross_platform_evidence || [])];
+  for (const edge of loserRecord.cross_platform_evidence || []) {
+    const key = edgeKey(edge);
+    if (!seenEdges.has(key)) {
+      seenEdges.add(key);
+      mergedEvidence.push(edge);
+    }
+  }
+  const unionStrings = (a?: string[] | null, b?: string[] | null, cap = 400) =>
+    Array.from(new Set([...(a || []), ...(b || [])])).slice(0, cap);
+  const pickRicher = <T>(a: T | null | undefined, b: T | null | undefined): T | null =>
+    (a !== null && a !== undefined && a !== "") ? a : (b !== null && b !== undefined && b !== "") ? b : null;
+  const orFlag = (a?: boolean | null, b?: boolean | null) => a === true || b === true ? true : (a ?? b ?? undefined);
+  const statusRank = (v?: string | null) =>
+    v === "exhausted" || v === "complete" || v === "completed" || v === "verified" ? 3 : v === "partial" ? 2 : v ? 1 : 0;
+  const betterStatus = (a?: string | null, b?: string | null) =>
+    statusRank(a) >= statusRank(b) ? a : b;
+  const revA = typeof winnerRecord.works_reconcile_revision === "number" ? winnerRecord.works_reconcile_revision : 0;
+  const revB = typeof loserRecord.works_reconcile_revision === "number" ? loserRecord.works_reconcile_revision : 0;
+  return {
+    ...winnerRecord,
+    ...loserRecord,
+    author_id: winnerRecord.author_id,
+    bibliography_exhausted: orFlag(winnerRecord.bibliography_exhausted, loserRecord.bibliography_exhausted),
+    x_articles_enumeration_complete: orFlag(
+      (winnerRecord as { x_articles_enumeration_complete?: boolean }).x_articles_enumeration_complete,
+      (loserRecord as { x_articles_enumeration_complete?: boolean }).x_articles_enumeration_complete
+    ),
+    enrichment_status: (betterStatus(winnerRecord.enrichment_status, loserRecord.enrichment_status) || loserRecord.enrichment_status || winnerRecord.enrichment_status) as typeof loserRecord.enrichment_status,
+    identity_conflict: orFlag(winnerRecord.identity_conflict, loserRecord.identity_conflict) ?? false,
+    works_reconcile_revision: Math.max(revA, revB),
+    avatar_attribution: pickRicher(loserRecord.avatar_attribution, winnerRecord.avatar_attribution),
+    avatar_license: pickRicher(loserRecord.avatar_license, winnerRecord.avatar_license),
+    avatar_source: pickRicher(loserRecord.avatar_source, winnerRecord.avatar_source) || winnerRecord.avatar_source || loserRecord.avatar_source,
+    rsshub_route: pickRicher(loserRecord.rsshub_route, winnerRecord.rsshub_route),
+    enrichment_layer: (winnerRecord.enrichment_layer || loserRecord.enrichment_layer) as typeof loserRecord.enrichment_layer,
+    domain: winnerRecord.domain,
+    normalized_name: winnerRecord.normalized_name || loserRecord.normalized_name,
+    display_name: winnerRecord.display_name || loserRecord.display_name,
+    articles: slicedArticles,
+    article_count: slicedArticles.length,
+    same_as: mergedSameAs,
+    source_feeds: mergedFeeds,
+    cross_platform_evidence: mergedEvidence,
+    fetched_page_urls: unionStrings(winnerRecord.fetched_page_urls, loserRecord.fetched_page_urls),
+    next_archive_urls: unionStrings(winnerRecord.next_archive_urls, loserRecord.next_archive_urls, 64),
+    bio: pickRicher(loserRecord.bio, winnerRecord.bio),
+    avatar_source_url: pickRicher(loserRecord.avatar_source_url, winnerRecord.avatar_source_url),
+    avatar_r2_key: pickRicher(loserRecord.avatar_r2_key, winnerRecord.avatar_r2_key),
+    feed_url: pickRicher(loserRecord.feed_url, winnerRecord.feed_url),
+    profile_url: pickRicher(loserRecord.profile_url, winnerRecord.profile_url),
+    exhaustion_evidence: pickRicher(loserRecord.exhaustion_evidence, winnerRecord.exhaustion_evidence) ?? undefined,
+    is_personal_site: loserRecord.is_personal_site === true || winnerRecord.is_personal_site === true,
+  };
+}
+
 export async function saveAuthorRegistryRecord(
   env: AuthorRegistryEnv | undefined,
   record: AuthorRegistryRecord,
@@ -1966,98 +2057,8 @@ export async function saveAuthorRegistryRecord(
       const winnerParsed = (await winnerObj.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
       if (!winnerParsed || typeof winnerParsed.alias_of === "string") return false;
       if (typeof winnerParsed.author_id !== "string") return false;
-      // Union-merge: winner keeps its stable id/domain; incoming works + identity links merge in.
       const winnerRecord = winnerParsed as AuthorRegistryRecord;
-      const seenUrls = new Set((winnerRecord.articles || []).map((a) => (a.url || "").toLowerCase()));
-      const mergedArticles = [...(winnerRecord.articles || [])];
-      for (const article of normalizedRecord.articles || []) {
-        const key = (article.url || "").toLowerCase();
-        if (key && !seenUrls.has(key)) {
-          seenUrls.add(key);
-          mergedArticles.push(article);
-        }
-      }
-      const mergedSameAs = Array.from(new Set([...(winnerRecord.same_as || []), ...(normalizedRecord.same_as || [])])).slice(0, 20);
-      // Verified publisher source feeds accumulate across refreshes: union by feed identity
-      // so a later Atlantic-only refresh never drops the NYT verified source.
-      const feedKey = (f: { feedUrl?: string | null; sourceUrl?: string | null; feed_url?: string | null; source_url?: string | null }) =>
-        (f.feedUrl || f.sourceUrl || f.feed_url || f.source_url || "").toLowerCase();
-      const seenFeeds = new Set((winnerRecord.source_feeds || []).map(feedKey));
-      const mergedFeeds = [...(winnerRecord.source_feeds || [])];
-      for (const feed of normalizedRecord.source_feeds || []) {
-        const key = feedKey(feed);
-        if (key && !seenFeeds.has(key)) {
-          seenFeeds.add(key);
-          mergedFeeds.push(feed);
-        }
-      }
-      // Full-record merge invariant: union ALL accumulating evidence, not just works —
-      // cross-platform evidence edges, continuation/pagination ledgers, X completion flags,
-      // discovery telemetry, bio/avatar/exhaustion state. Dropping the winner's closure
-      // evidence would silently reopen finished walks.
-      const slicedArticles = mergedArticles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES);
-      const edgeKey = (e: { publisher_domain?: string; claim_source?: string }) =>
-        `${(e.publisher_domain || "").toLowerCase()}::${(e.claim_source || "").toLowerCase()}`;
-      const seenEdges = new Set((winnerRecord.cross_platform_evidence || []).map(edgeKey));
-      const mergedEvidence = [...(winnerRecord.cross_platform_evidence || [])];
-      for (const edge of normalizedRecord.cross_platform_evidence || []) {
-        const key = edgeKey(edge);
-        if (!seenEdges.has(key)) {
-          seenEdges.add(key);
-          mergedEvidence.push(edge);
-        }
-      }
-      const unionStrings = (a?: string[] | null, b?: string[] | null, cap = 400) =>
-        Array.from(new Set([...(a || []), ...(b || [])])).slice(0, cap);
-      const pickRicher = <T>(a: T | null | undefined, b: T | null | undefined): T | null =>
-        (a !== null && a !== undefined && a !== "") ? a : (b !== null && b !== undefined && b !== "") ? b : null;
-      // Scalar field merge invariants — terminal truth is monotonic:
-      //  * boolean closure flags OR-merge (once complete, always complete)
-      //  * enrichment status: terminal states rank higher than partial states
-      //  * telemetry/discovery objects: prefer the side with more evidence keys
-      //  * reconciliation revision/hash: the HIGHER revision wins (never regress)
-      const orFlag = (a?: boolean | null, b?: boolean | null) => a === true || b === true ? true : (a ?? b ?? undefined);
-      const statusRank = (v?: string | null) =>
-        v === "exhausted" || v === "complete" || v === "completed" || v === "verified" ? 3 : v === "partial" ? 2 : v ? 1 : 0;
-      const betterStatus = (a?: string | null, b?: string | null) =>
-        statusRank(a) >= statusRank(b) ? a : b;
-      const revA = typeof winnerRecord.works_reconcile_revision === "number" ? winnerRecord.works_reconcile_revision : 0;
-      const revB = typeof normalizedRecord.works_reconcile_revision === "number" ? normalizedRecord.works_reconcile_revision : 0;
-      reconciledRecord = {
-        ...winnerRecord,
-        ...normalizedRecord,
-        author_id: winnerRecord.author_id,
-        bibliography_exhausted: orFlag(winnerRecord.bibliography_exhausted, normalizedRecord.bibliography_exhausted),
-        x_articles_enumeration_complete: orFlag(
-          (winnerRecord as { x_articles_enumeration_complete?: boolean }).x_articles_enumeration_complete,
-          (normalizedRecord as { x_articles_enumeration_complete?: boolean }).x_articles_enumeration_complete
-        ),
-        enrichment_status: (betterStatus(winnerRecord.enrichment_status, normalizedRecord.enrichment_status) || normalizedRecord.enrichment_status || winnerRecord.enrichment_status) as typeof normalizedRecord.enrichment_status,
-        identity_conflict: orFlag(winnerRecord.identity_conflict, normalizedRecord.identity_conflict) ?? false,
-        works_reconcile_revision: Math.max(revA, revB),
-        avatar_attribution: pickRicher(normalizedRecord.avatar_attribution, winnerRecord.avatar_attribution),
-        avatar_license: pickRicher(normalizedRecord.avatar_license, winnerRecord.avatar_license),
-        avatar_source: pickRicher(normalizedRecord.avatar_source, winnerRecord.avatar_source) || winnerRecord.avatar_source || normalizedRecord.avatar_source,
-        rsshub_route: pickRicher(normalizedRecord.rsshub_route, winnerRecord.rsshub_route),
-        enrichment_layer: (winnerRecord.enrichment_layer || normalizedRecord.enrichment_layer) as typeof normalizedRecord.enrichment_layer,
-        domain: winnerRecord.domain,
-        normalized_name: winnerRecord.normalized_name || normalizedRecord.normalized_name,
-        display_name: winnerRecord.display_name || normalizedRecord.display_name,
-        articles: slicedArticles,
-        article_count: slicedArticles.length,
-        same_as: mergedSameAs,
-        source_feeds: mergedFeeds,
-        cross_platform_evidence: mergedEvidence,
-        fetched_page_urls: unionStrings(winnerRecord.fetched_page_urls, normalizedRecord.fetched_page_urls),
-        next_archive_urls: unionStrings(winnerRecord.next_archive_urls, normalizedRecord.next_archive_urls, 64),
-        bio: pickRicher(normalizedRecord.bio, winnerRecord.bio),
-        avatar_source_url: pickRicher(normalizedRecord.avatar_source_url, winnerRecord.avatar_source_url),
-        avatar_r2_key: pickRicher(normalizedRecord.avatar_r2_key, winnerRecord.avatar_r2_key),
-        feed_url: pickRicher(normalizedRecord.feed_url, winnerRecord.feed_url),
-        profile_url: pickRicher(normalizedRecord.profile_url, winnerRecord.profile_url),
-        exhaustion_evidence: pickRicher(normalizedRecord.exhaustion_evidence, winnerRecord.exhaustion_evidence) ?? undefined,
-        is_personal_site: normalizedRecord.is_personal_site === true || winnerRecord.is_personal_site === true,
-      };
+      reconciledRecord = mergeAuthorRecordsForReconciliation(winnerRecord, normalizedRecord);
       if (!loserAliasIds.includes(normalizedRecord.author_id.toLowerCase())) {
         loserAliasIds.push(normalizedRecord.author_id.toLowerCase());
       }
@@ -2172,18 +2173,26 @@ export async function saveAuthorRegistryRecord(
 
   await scheduleR2Write(options.ctx, Promise.all(writes));
 
-  // Post-write read-back reconciliation (the real concurrent-race closure): the strong
-  // anchor keys are enumerable, so no R2 scan is needed. After this generation's writes are
-  // durable, read back each strong-anchor reverse pointer. If any pointer now names ANOTHER
-  // live canonical author (the concurrent sibling won the last-writer-wins index write),
-  // this generation is the loser: merge its works/evidence into the winner generation and
-  // tombstone our own id immediately, so no duplicate public author survives.
+  // Post-write read-back reconciliation (the real concurrent-race closure). Anchor keys are
+  // enumerable — strong social anchors AND the publisher-edge key for this record's own
+  // domain+name — so no R2 scan is needed. If any pointer now names ANOTHER live canonical
+  // author, this generation is the loser: full-record merge into the winner, tombstone our
+  // by-id, and rewrite our composite keys to the winner generation so public composite
+  // lookups never expose duplicate live authors.
   try {
+    const checkKeys: string[] = [];
     const strongUrls = filterCanonicalSameAsUrls(finalRecord.same_as, finalRecord.domain, finalRecord.is_personal_site)
       .filter((url) => /^https?:\/\/(?:www\.)?(?:bsky\.app\/profile\/|x\.com\/[A-Za-z0-9_]{1,15}\/?$|twitter\.com\/[A-Za-z0-9_]{1,15}\/?$|github\.com\/[A-Za-z0-9-]+\/?$)/i.test(url.replace(/\/+$/, "")));
     for (const canonicalUrl of strongUrls.slice(0, 8)) {
       const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
-      const idxKey = await authorRegistrySameAsKey(canonUrl);
+      checkKeys.push(await authorRegistrySameAsKey(canonUrl));
+    }
+    const rbEdgeDomain = normalizeRegistryDomain(finalRecord.domain || "");
+    const rbEdgeSlug = normalizeAuthorKeySlug(finalRecord.display_name || finalRecord.normalized_name || "");
+    if (rbEdgeDomain && rbEdgeSlug) {
+      checkKeys.push(`authors/by-publisher-edge/${rbEdgeDomain}/${rbEdgeSlug}.json`);
+    }
+    for (const idxKey of checkKeys) {
       const ptrObj = await bucket.get(idxKey);
       if (!ptrObj) continue;
       const ptr = (await ptrObj.json()) as { author_id?: string };
@@ -2192,35 +2201,25 @@ export async function saveAuthorRegistryRecord(
       const otherObj = await bucket.get(authorRegistryByIdKey(otherId));
       if (!otherObj) continue;
       const other = (await otherObj.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
-      // The other generation is the winner only if it is a live full record — never an alias.
       if (!other || typeof other.alias_of === "string" || typeof other.author_id !== "string") continue;
-      // We are the loser: union our articles into the winner and tombstone our id.
+      // We are the loser: FULL-record merge (same invariant as the pre-check path), then
+      // tombstone our by-id and rewrite every composite binding we wrote this save.
       const winnerRecord = other as AuthorRegistryRecord;
-      const seenUrls = new Set((winnerRecord.articles || []).map((a) => (a.url || "").toLowerCase()));
-      const mergedArticles = [...(winnerRecord.articles || [])];
-      for (const article of finalRecord.articles || []) {
-        const key = (article.url || "").toLowerCase();
-        if (key && !seenUrls.has(key)) {
-          seenUrls.add(key);
-          mergedArticles.push(article);
-        }
-      }
-      const mergedWinner: AuthorRegistryRecord = {
-        ...winnerRecord,
-        articles: mergedArticles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES),
-        article_count: Math.min(mergedArticles.length, MAX_PERSISTED_AUTHOR_ARTICLES),
-        same_as: Array.from(new Set([...(winnerRecord.same_as || []), ...(finalRecord.same_as || [])])).slice(0, 20),
+      const mergedWinner = {
+        ...mergeAuthorRecordsForReconciliation(winnerRecord, finalRecord),
         updated_at: finalRecord.updated_at,
       };
       const winnerSerialized = JSON.stringify(mergedWinner);
+      const tombstone = JSON.stringify({ alias_of: mergedWinner.author_id, updated_at: finalRecord.updated_at } satisfies AuthorIdAliasPointer);
       const convergeWrites: Array<Promise<unknown>> = [
         bucket.put(authorRegistryByIdKey(mergedWinner.author_id), winnerSerialized, jsonMeta),
-        bucket.put(
-          authorRegistryByIdKey(finalRecord.author_id),
-          JSON.stringify({ alias_of: mergedWinner.author_id, updated_at: finalRecord.updated_at } satisfies AuthorIdAliasPointer),
-          jsonMeta
-        ),
+        bucket.put(authorRegistryByIdKey(finalRecord.author_id), tombstone, jsonMeta),
       ];
+      // Rewrite composite bindings written earlier in this save so they carry the winner
+      // generation, never divergent full loser copies.
+      for (const compositeKey of writtenCompositeKeys) {
+        convergeWrites.push(bucket.put(compositeKey, winnerSerialized, jsonMeta));
+      }
       await Promise.all(convergeWrites);
       break;
     }
