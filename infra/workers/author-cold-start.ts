@@ -1000,6 +1000,16 @@ function mergeStronglyLinkedColdStartCandidate(target: ColdStartCandidate, sourc
   target.input_priority = Math.min(target.input_priority, source.input_priority);
 }
 
+export function coldStartCandidateSeedArticleUrls(candidate: ColdStartCandidate): string[] {
+  const primary = (candidate.article_url || "").trim().toLowerCase();
+  return Array.from(new Set(
+    (candidate.evidence || [])
+      .filter((item) => item.kind === "xworkmind_article" && item.content_kind === "x_article")
+      .map((item) => String(item.canonical_url || item.url || "").trim())
+      .filter((url) => /^https?:\/\//i.test(url) && url.toLowerCase() !== primary)
+  )).slice(0, 5);
+}
+
 export function selectColdStartCandidates(
   candidates: ColdStartCandidate[],
   quotas: Record<string, number> = { ...AUTHOR_COLD_START_QUOTAS },
@@ -3677,6 +3687,48 @@ export async function runColdStartAuthorSelection(
       .map((item) => String(item.url || "").trim())
       .filter((url) => Boolean(url) && url !== candidate.feed_url)
   )).slice(0, 5);
+  const normalizedColdStartArticleKey = (url: string | null | undefined): string => {
+    if (!url) return "";
+    try {
+      const parsed = new URL(url);
+      parsed.hash = "";
+      parsed.hostname = parsed.hostname.toLowerCase().replace(/^www\./, "");
+      const xArticleMatch = /^\/[A-Za-z0-9_]{1,15}\/(?:status|article)\/(\d{10,25})/i.exec(parsed.pathname);
+      if ((parsed.hostname === "x.com" || parsed.hostname === "twitter.com") && xArticleMatch) {
+        return `xarticle:${xArticleMatch[1]}`;
+      }
+      return parsed.toString().replace(/\/+$/, "").toLowerCase();
+    } catch {
+      return String(url || "").trim().replace(/\/+$/, "").toLowerCase();
+    }
+  };
+  const candidateHasUnrepresentedSeedEvidence = (
+    candidate: ColdStartCandidate,
+    record: {
+      feed_url?: string | null;
+      source_feeds?: Array<{ sourceUrl?: string | null; feedUrl?: string | null; rsshubRoute?: string | null }> | null;
+      articles?: Array<{ url?: string | null }>;
+    }
+  ): boolean => {
+    const existingFeedKeys = new Set([
+      normalizedColdStartArticleKey(record.feed_url),
+      ...(record.source_feeds || []).flatMap((sourceFeed) => [
+        normalizedColdStartArticleKey(sourceFeed?.sourceUrl),
+        normalizedColdStartArticleKey(sourceFeed?.feedUrl),
+        normalizedColdStartArticleKey(sourceFeed?.rsshubRoute),
+      ]),
+    ].filter(Boolean));
+    const candidateFeedKeys = [candidate.feed_url, ...candidateSeedFeedUrls(candidate)]
+      .map(normalizedColdStartArticleKey)
+      .filter(Boolean);
+    if (candidateFeedKeys.some((key) => !existingFeedKeys.has(key))) return true;
+
+    const existingArticleKeys = new Set((record.articles || []).map((article) => normalizedColdStartArticleKey(article?.url)).filter(Boolean));
+    return coldStartCandidateSeedArticleUrls(candidate)
+      .map(normalizedColdStartArticleKey)
+      .filter(Boolean)
+      .some((key) => !existingArticleKeys.has(key));
+  };
   const seenRegistryAuthorIds = new Set<string>();
   let effectiveSelections = 0;
   const categoryCounts: Record<string, number> = {};
@@ -3716,7 +3768,12 @@ export async function runColdStartAuthorSelection(
       const hasVerifiedWorkSource = Boolean(
         (Array.isArray(record.source_feeds) && record.source_feeds.length > 0) || record.feed_url
       );
-      if (hasValidWorks && hasVerifiedWorkSource && record.enrichment_status !== "failed") {
+      if (
+        hasValidWorks &&
+        hasVerifiedWorkSource &&
+        record.enrichment_status !== "failed" &&
+        !candidateHasUnrepresentedSeedEvidence(candidate, record)
+      ) {
         effectiveSelections += 1;
         categoryCounts[candidate.primary_category] = (categoryCounts[candidate.primary_category] || 0) + 1;
         admittedExisting += 1;
@@ -3740,6 +3797,7 @@ export async function runColdStartAuthorSelection(
         homepageUrl: candidate.homepage_url || null,
         feedUrl: candidate.feed_url || null,
         seedFeedUrls: candidateSeedFeedUrls(candidate),
+        seedArticleUrls: coldStartCandidateSeedArticleUrls(candidate),
         trigger: "cold_start",
         forceRefresh: true,
       });
@@ -3773,6 +3831,7 @@ export async function runColdStartAuthorSelection(
       homepageUrl: candidate.homepage_url || null,
       feedUrl: candidate.feed_url || null,
       seedFeedUrls: candidateSeedFeedUrls(candidate),
+      seedArticleUrls: coldStartCandidateSeedArticleUrls(candidate),
       trigger: "cold_start",
       forceRefresh: false,
     });

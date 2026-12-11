@@ -4,6 +4,7 @@ import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
   catalogCandidateToColdStart,
   catalogCandidateToColdStartVariants,
+  coldStartCandidateSeedArticleUrls,
   splitCatalogBylineAuthorNames,
   fetchAlDailyCandidates,
   fetchBlueskyStarterPackCandidates,
@@ -576,6 +577,63 @@ describe("author cold-start selection", () => {
     assert.equal(result.selected[0]?.author_name, "Jane Writer");
     assert.equal(result.selected[0]?.evidence.length, 2);
     assert.equal(result.rejected.find((entry) => entry.primary_domain === "medium.com")?.reason, "duplicate_cross_platform_identity");
+  });
+
+  it("carries merged X Article seeds into the enrichment job contract", async () => {
+    const xArticleUrl = "https://x.com/janewriter/article/1234567890123456789";
+    const xCandidate = {
+      seed_key: "xworkmind:janewriter",
+      author_name: "Jane Writer",
+      primary_domain: "x.com",
+      primary_category: "x_articles",
+      discovery_channel: "xworkmind_article_rankings",
+      article_url: xArticleUrl,
+      profile_url: "https://x.com/janewriter",
+      handle: "janewriter",
+      evidence: [{ kind: "xworkmind_article", url: xArticleUrl, canonical_url: xArticleUrl, content_kind: "x_article" }],
+      input_priority: 1,
+    };
+    const mediumCandidate = {
+      seed_key: "medium:janewriter:jane writer",
+      author_name: "Jane Writer",
+      primary_domain: "medium.com",
+      primary_category: "medium",
+      discovery_channel: "medium_tag_rss",
+      article_url: "https://medium.com/@janewriter/essay-abcdef123456",
+      profile_url: "https://medium.com/@janewriter",
+      feed_url: "https://medium.com/feed/@janewriter",
+      handle: "janewriter",
+      evidence: [{ kind: "author_feed", url: "https://medium.com/feed/@janewriter" }],
+      input_priority: 2,
+    };
+    const result = selectColdStartCandidates(
+      [xCandidate, mediumCandidate],
+      { traditional_media: 0, substack: 0, medium: 1, independent_blog: 0, x_articles: 1 },
+      1
+    );
+    assert.equal(result.selected.length, 1);
+    assert.deepEqual(coldStartCandidateSeedArticleUrls(result.selected[0]), []);
+
+    const reverseResult = selectColdStartCandidates(
+      [{ ...mediumCandidate, input_priority: 1 }, { ...xCandidate, input_priority: 2 }],
+      { traditional_media: 0, substack: 0, medium: 1, independent_blog: 0, x_articles: 1 },
+      1
+    );
+    assert.equal(reverseResult.selected.length, 1);
+    assert.equal(reverseResult.selected[0]?.primary_domain, "medium.com");
+    const seedArticleUrls = coldStartCandidateSeedArticleUrls(reverseResult.selected[0]);
+    assert.deepEqual(seedArticleUrls, [xArticleUrl]);
+
+    const queue = createMemoryQueue();
+    await enqueueAuthorEnrichJob({ IMPORT_QUEUE: queue }, {
+      domain: "medium.com",
+      authorName: "Jane Writer",
+      articleUrl: mediumCandidate.article_url,
+      handle: "janewriter",
+      seedArticleUrls: [xArticleUrl],
+      trigger: "cold_start",
+    });
+    assert.deepEqual(queue.sent[0]?.seedArticleUrls, [xArticleUrl]);
   });
 
   it("merges historical source recall candidates when a time-varying origin is rate limited", async () => {
@@ -1910,6 +1968,44 @@ describe("author cold-start selection", () => {
     const entry = manifest.entries.find((row) => row.author_name === "Shared Writer");
     assert.equal(entry.state, "queued");
     assert.equal(queue.sent.length, 1);
+  });
+
+  it("requeues an admitted-shape existing author when a merged seed carries a new verified feed", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const existingAuthorId = await saveColdStartRegistryRecord(bucket, {
+      articles: [{
+        title: "A real essay",
+        url: "https://existing.example/p/a-real-essay",
+        published_at: "2026-12-01T00:00:00.000Z",
+        content_kind: "article",
+      }],
+      article_count: 1,
+      enrichment_status: "completed",
+      feed_url: "https://existing.example/feed",
+      source_feeds: [{ layer: "native_rss", sourceUrl: "https://existing.example/feed", feedUrl: "https://existing.example/feed", rsshubRoute: null }],
+    });
+    const mock = sharedPublicationMockFetch([{ name: "One Publication", baseUrl: "https://one.substack.com" }]);
+    const manifest = await runColdStartAuthorSelection(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      {
+        maxSelections: 10,
+        substackMaxCategories: 1,
+        substackMaxPagesPerCategory: 1,
+        substackMinIntervalMs: 0,
+        includeMedium: false,
+        includeTraditionalSitemaps: false,
+        includeXWorkMind: false,
+        includeKagiSmallWeb: false,
+        fetchImpl: mock.fetch,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      }
+    );
+    const entry = manifest.entries.find((row) => row.author_name === "Shared Writer");
+    assert.equal(entry.state, "queued");
+    assert.equal(entry.canonical_author_id, existingAuthorId);
+    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent[0]?.feedUrl, "https://one.substack.com/feed");
   });
 
   it("queues new evidence for an incomplete existing registry author instead of skipping it", async () => {
