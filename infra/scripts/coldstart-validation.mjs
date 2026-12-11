@@ -314,6 +314,7 @@ async function main() {
   const uniqueSeedKeys = new Set();
   const workers = Array.from({ length: workerCount }, () => pumpLoop());
 
+  let overlayManifestSha = null;
   if (namesSpec) {
     // Fixed-sample overlay regression mode: same newline/person-prefix parser contract as
     // matrix-baseline.mjs. personId is measurement metadata only — never enrichment identity
@@ -325,7 +326,6 @@ async function main() {
     // Fail closed: a missing/unreadable manifest must never silently degrade to root-homepage
     // seeding — that invalidates the fixed-overlay methodology.
     let overlayManifest = {};
-    let overlayManifestSha = null;
     if (overlayManifestPath) {
       if (!fs.existsSync(overlayManifestPath)) {
         console.error(`FATAL: COLD_START_OVERLAY_MANIFEST not found: ${overlayManifestPath}`);
@@ -347,7 +347,7 @@ async function main() {
       let entry = entryRaw;
       // Strip explicit person id prefix — measurement metadata, never enrichment evidence.
       const pm = /^person:[a-z0-9-]+\s*\|\s*(.+)$/i.exec(entry);
-      if (pm) entry = pm[2];
+      if (pm) entry = pm[1];
       // Split on the LAST @ so handle-bearing seeds like "Balaji Srinivasan (@balajis)@x.com" parse.
       const at = entry.lastIndexOf("@");
       const authorName = at > 0 ? entry.slice(0, at).trim() : "";
