@@ -247,7 +247,9 @@ async function main() {
     try {
       if (body.kind === "author_cold_start") {
         const msg = createMessage(body, attempts);
+        const discoveryStarted = Date.now();
         await processAuthorColdStartQueueMessage(msg, env);
+        fetchStats.discovery_elapsed_ms = (fetchStats.discovery_elapsed_ms || 0) + (Date.now() - discoveryStarted);
         if (msg._retry) queue.push({ body, attempts: attempts + 1 });
       } else if (body.kind === "author_enrich") {
         const msg = createMessage(body, attempts);
@@ -409,6 +411,7 @@ async function main() {
       per_seed_enrich_ms: Object.fromEntries(perSeedEnrichMs),
       // Same semantics as isJevConfigured: direct mode needs only TYPESAFE_API_KEY
       // (JEV_BASE_URL has a default); env.AI binding is another valid mode (absent locally).
+      discovery_elapsed_ms: fetchStats.discovery_elapsed_ms ?? null,
       jev_configured: Boolean((process.env.TYPESAFE_API_KEY || "").trim()),
       // EFFECTIVE pipeline truth: harness seed messages always carry disablePaidFallback:true,
       // so Firecrawl is effectively OFF for matrix runs even when a key exists. Report both

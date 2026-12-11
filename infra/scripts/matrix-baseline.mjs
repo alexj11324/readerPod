@@ -1007,17 +1007,6 @@ function compare(seed, baseline, persistedAuthors) {
   };
 }
 
-// Jev budget-ledger batch truth: fresh matrix store → final monthly ledger IS the batch cost.
-const jevBudgetLedger = (() => {
-  try {
-    const month = new Date().toISOString().slice(0, 7);
-    const key = `discover/jev-budget/v1/${month}.json`;
-    const entry = googleNewsStoreObjects[key];
-    if (!entry) return null;
-    return JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
-  } catch { return null; }
-})();
-
 const seeds = parseSeeds(seedsRaw);
 if (seeds.length === 0) {
   console.error("FATAL: BASELINE_SEEDS empty or unparseable");
@@ -1039,6 +1028,19 @@ const googleNewsStoreObjects = (() => {
   } catch { /* absent store = honest null */ }
   return {};
 })();
+// Jev budget-ledger batch truth: fresh matrix store → final monthly ledger IS the batch cost.
+// Placed strictly after googleNewsStoreObjects initialization — no TDZ hazard, no
+// catch-swallowed reference bugs.
+const jevBudgetLedger = (() => {
+  const month = new Date().toISOString().slice(0, 7);
+  const key = `discover/jev-budget/v1/${month}.json`;
+  const entry = googleNewsStoreObjects[key];
+  if (!entry) return null;
+  try {
+    return JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+  } catch { return null; }
+})();
+
 const googleNewsCountsFor = (name) => {
   const key = `authors/google-news-candidates/v1/${sha256HexLocal(normalizeAuthorKeyNameLocal(name))}.json`;
   const entry = googleNewsStoreObjects[key];
@@ -1241,7 +1243,10 @@ const artifact = {
       requests: costInstr?.active === true
         ? Object.entries(costInstr.http_requests_by_host || {}).filter(([h]) => /firecrawl/i.test(h)).reduce((a, [, n]) => a + n, 0)
         : null,
-      zero_meaning: costInstr?.firecrawl_configured === false ? "policy_stripped_truth" : costInstr?.firecrawl_configured === true ? "configured" : (costInstr == null ? "unmeasured_regression_mode" : "unconfigured_truth"),
+      zero_meaning: costInstr == null ? "unmeasured_regression_mode"
+        : costInstr.firecrawl_key_present !== true ? "unconfigured_truth"
+        : costInstr.firecrawl_configured === false ? "policy_stripped_truth"
+        : "configured",
     },
     jev: {
       configured: costInstr?.jev_configured ?? null,
@@ -1251,6 +1256,9 @@ const artifact = {
       estimated_cost_usd: jevBudgetLedger ? jevBudgetLedger.estimated_cost_usd : 0,
       zero_meaning: costInstr?.jev_configured === false ? "unconfigured_truth" : costInstr?.jev_configured === true ? "configured" : "unmeasured_regression_mode",
       source: jevBudgetLedger ? "persisted_budget_ledger" : "no_ledger_no_calls",
+      cost_basis: process.env.MATRIX_WARM_STORE === "1"
+        ? "warm_store_cumulative_not_batch_scoped"
+        : "fresh_run_total",
     },
     google_news: googleAgg,
   },
