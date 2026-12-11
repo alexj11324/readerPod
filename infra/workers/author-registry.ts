@@ -1980,6 +1980,13 @@ function mergeAuthorRecordsForReconciliation(
       // resurrect — but a loser token for an adapter the winner never started is genuine
       // merged continuation state and survives.
       const adapterKey = (u: string) => {
+        // deepwalk://<adapter>/<domain>?cursor — the adapter segment alone is cross-domain
+        // unsafe; include the first path segment (domain scope).
+        const dw = /^(deepwalk):\/\/([^/?]+)\/([^/?]+)/i.exec(u);
+        if (dw) return `deepwalk://${dw[2].toLowerCase()}/${dw[3].toLowerCase()}`;
+        // x-articles://id:<uid>/articles — scope per uid.
+        const xa = /^(x-articles):\/\/id:([^/?]+)/i.exec(u);
+        if (xa) return `x-articles://id:${xa[2].toLowerCase()}`;
         const m = /^([a-z0-9-]+):\/\/([^/?]+)/i.exec(u);
         if (m) return `${m[1].toLowerCase()}://${m[2].toLowerCase()}`;
         try { return new URL(u).host.toLowerCase(); } catch { return u.slice(0, 40).toLowerCase(); }
@@ -2106,15 +2113,13 @@ export async function saveAuthorRegistryRecord(
     if (edgeDomain && edgeSlug) {
       const edgeKey = `authors/by-publisher-edge/${edgeDomain}/${edgeSlug}.json`;
       const edgeObj = await bucket.get(edgeKey);
-      if (edgeObj) {
-        const edgePtr = (await edgeObj.json()) as { author_id?: string; persons?: Record<string, { author_id?: string }> };
-        // Namesake enforcement: derive the incoming record's platform person key. When BOTH
-        // sides carry person keys, only an exact key match may merge — a mismatch is a
-        // namesake collision and must never merge nor overwrite. Unkeyed legacy bindings
-        // remain mergeable on exact-name+corroboration (the real Constance path).
+      const edgePtr = edgeObj ? ((await edgeObj.json()) as { author_id?: string }) : null;
+      {
+        // Namesake enforcement: keyed-only bindings must resolve WITHOUT the bare object —
+        // the keyed writer writes only sibling keys, so gating on the bare object makes
+        // keyed bindings invisible (hard fail).
         const incomingPersonKey = derivePlatformPersonKey(normalizedRecord);
         let edgeWinnerId = "";
-        // Per-person key layout: exact keyed pointer lives at a sibling key; check it first.
         if (incomingPersonKey) {
           const encodedIncoming = incomingPersonKey.replace(/[^a-z0-9:-]/gi, "_").slice(0, 80);
           const keyedObj = await bucket.get(`${edgeKey.replace(/\.json$/, "")}__pk_${encodedIncoming}.json`);
@@ -2129,7 +2134,7 @@ export async function saveAuthorRegistryRecord(
             if ((keyedList?.objects || []).length > 0) {
               edgeWinnerId = ""; // conflicting keyed entries exist: exact-name merge forbidden
             } else {
-              edgeWinnerId = typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
+              edgeWinnerId = edgePtr && typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
             }
           }
         } else {
@@ -2139,7 +2144,7 @@ export async function saveAuthorRegistryRecord(
           if ((keyedList?.objects || []).length > 0) {
             edgeWinnerId = "";
           } else {
-            edgeWinnerId = typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
+            edgeWinnerId = edgePtr && typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
           }
         }
         if (edgeWinnerId && edgeWinnerId !== normalizedRecord.author_id.toLowerCase()) {
@@ -2199,9 +2204,16 @@ export async function saveAuthorRegistryRecord(
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
   }
-  let reconcileRevision = typeof record.works_reconcile_revision === "number" ? record.works_reconcile_revision : 0;
+  // Revision comparison must run against the FINAL (winner) id: after reconciliation the
+  // incoming record's id is tombstoned — comparing it would compare the wrong catalog and
+  // let the winner's higher revision regress. Monotonic carry: max(persisted final revision,
+  // winner revision, loser revision), then +1 only on real destructive disappearance.
+  let reconcileRevision = typeof finalRecord.works_reconcile_revision === "number" ? finalRecord.works_reconcile_revision : 0;
+  if (typeof record.works_reconcile_revision === "number" && record.works_reconcile_revision > reconcileRevision) {
+    reconcileRevision = record.works_reconcile_revision;
+  }
   try {
-    const existingObject = await bucket.get(authorRegistryByIdKey(record.author_id));
+    const existingObject = await bucket.get(authorRegistryByIdKey(finalRecord.author_id));
     if (existingObject) {
       const existing = (await existingObject.json()) as AuthorRegistryRecord;
       const existingKeys = new Set((existing.articles || []).map(canonicalWorkKey));
@@ -2355,13 +2367,13 @@ export async function saveAuthorRegistryRecord(
     }
     const rbPersonKey = derivePlatformPersonKey(finalRecord);
     for (const idxKey of checkKeys) {
-      const ptrObj = await bucket.get(idxKey);
-      if (!ptrObj) continue;
-      const ptr = (await ptrObj.json()) as { author_id?: string; persons?: Record<string, { author_id?: string }> };
-      // Same namesake enforcement as the pre-check: keyed person slots win on exact match;
-      // mismatched keyed entries never merge.
-      let otherId = "";
       const isEdgeKey = idxKey.includes("by-publisher-edge/");
+      const ptrObj = await bucket.get(idxKey);
+      // Edge keys: keyed-only bindings must be visible WITHOUT the bare object — the keyed
+      // writer never writes the bare key, so `if (!ptrObj) continue` made them invisible.
+      if (!ptrObj && !isEdgeKey) continue;
+      const ptr = ptrObj ? ((await ptrObj.json()) as { author_id?: string }) : {};
+      let otherId = "";
       if (isEdgeKey && rbPersonKey) {
         const encodedRb = rbPersonKey.replace(/[^a-z0-9:-]/gi, "_").slice(0, 80);
         const keyedObj2 = await bucket.get(`${idxKey.replace(/\.json$/, "")}__pk_${encodedRb}.json`);
