@@ -243,7 +243,7 @@ export async function resolveXNumericUserId(
 export async function resolveXNumericUserIdFromProfile(
   screenName: string,
   fetchImpl?: FetchLike
-): Promise<{ userId: string; screenName: string; seedTweetCount: number | null } | null> {
+): Promise<{ userId: string; screenName: string; seedTweetCount: number | null; bioWebsiteUrl: string | null } | null> {
   const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -265,6 +265,13 @@ export async function resolveXNumericUserIdFromProfile(
       const m = /\\"user_seed_tweet_count\\":(\d+)/.exec(windowText);
       return m ? parseInt(m[1], 10) : null;
     };
+    // Bio website fallback: the same User object embeds entities.url.urls[].expanded_url
+    // — the profile bio link — so identity discovery survives FxTwitter user-payload failure.
+    const bioUrlOf = (windowText: string): string | null => {
+      const m = /\\"expanded_url\\":\\"(https?:\\?\/\\?\/[^"\\]+)\\?\"/.exec(windowText);
+      if (!m) return null;
+      return m[1].replace(/\\\//g, "/");
+    };
     // The profile owner's User object embeds screen_name first, then rest_id (~+330
     // chars) and user_seed_tweet_count (~+2700 chars) inside the same object. The
     // forward window is bounded so it can never cross into the next embedded user.
@@ -273,14 +280,14 @@ export async function resolveXNumericUserIdFromProfile(
         // user_seed_tweet_count follows rest_id within the same object (~+2700 chars
         // from screen_name); scan forward from the object start across the full object.
         const objectWindow = html.slice(match.index ?? 0, (match.index ?? 0) + 3600);
-        return { userId: match[3], screenName: match[1], seedTweetCount: seedOf(objectWindow) };
+        return { userId: match[3], screenName: match[1], seedTweetCount: seedOf(objectWindow), bioWebsiteUrl: bioUrlOf(objectWindow) };
       }
     }
     for (const match of html.matchAll(/\\"rest_id\\":\\"(\d+)\\"([\s\S]{0,3000}?)\\"screen_name\\":\\"([A-Za-z0-9_]+)\\"/g)) {
       if (match[3].toLowerCase() === target) {
         // seed count precedes rest_id in this ordering; rescan a wider trailing window
         const after = html.slice(html.indexOf(match[0]) + match[0].length, html.indexOf(match[0]) + match[0].length + 3000);
-        return { userId: match[1], screenName: match[3], seedTweetCount: seedOf(after) };
+        return { userId: match[1], screenName: match[3], seedTweetCount: seedOf(after), bioWebsiteUrl: bioUrlOf(after) };
       }
     }
     return null;

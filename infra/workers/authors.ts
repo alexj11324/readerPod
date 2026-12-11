@@ -8229,6 +8229,7 @@ async function enrichXAuthor(
   let xArticleEnumerationComplete = false;
   const xClosureEdges: Array<Record<string, unknown>> = [];
   let xUidResolutionOutcome = "not_attempted";
+  let ssrIdentityRef: { userId: string; screenName: string; seedTweetCount: number | null; bioWebsiteUrl: string | null } | null = null;
   const podcastPromise =
     !looksLikePublicationName(displayName, "x.com")
       ? fetchFreePodcastEpisodesForAuthor(displayName)
@@ -8314,7 +8315,18 @@ async function enrichXAuthor(
       // never vanish the entire enumeration. The SSR layer now only contributes the
       // official user_seed_tweet_count; its failure degrades to official_total_unavailable
       // (explicit incomplete), never silent absence.
-      const ssrIdentity = await resolveXNumericUserIdFromProfile(handle);
+      ssrIdentityRef = await resolveXNumericUserIdFromProfile(handle);
+      const ssrIdentity = ssrIdentityRef;
+      // SSR bio-link fallback: when the FxTwitter user payload failed, the x.com SSR User
+      // object (already fetched for uid/official total) still carries the bio website.
+      if (!xWebsite.websiteUrl && ssrIdentity?.bioWebsiteUrl) {
+        const ssrBio = resolveXBioWebsiteIdentity(ssrIdentity.bioWebsiteUrl);
+        if (ssrBio.websiteUrl) {
+          xWebsite.websiteUrl = ssrBio.websiteUrl;
+          xWebsite.domain = xWebsite.domain || ssrBio.domain;
+          if (!personalDomain && ssrBio.isPersonalHomepage) personalDomain = ssrBio.domain;
+        }
+      }
       const resolvedUid = fxUser?.numericUserId || ssrIdentity?.userId || null;
       const officialSeedCount = ssrIdentity?.seedTweetCount ?? null;
       const xIdentity = resolvedUid
@@ -8459,6 +8471,32 @@ async function enrichXAuthor(
       }
     } catch {
       // numeric enumeration failure fails closed — enumeration stays incomplete
+    }
+
+    // Discovery completeness is a closure input, not just telemetry: X-source exhaustion
+    // proves only the X bibliographic source. When profile/bio discovery failed AND no
+    // other positive identity evidence exists, the possibility of an undiscovered personal
+    // site/publisher source stays OPEN — the record must not silently complete.
+    const discoveryOpen =
+      !personalDomain &&
+      !xWebsite.websiteUrl &&
+      fxUser === null &&
+      !ssrIdentityRef?.bioWebsiteUrl;
+    if (discoveryOpen) {
+      xClosureEdges.push({
+        kind: "cross_platform_employer",
+        publication: "personal_site_discovery",
+        publisher_domain: "x.com",
+        claim_text: `https://x.com/${handle}`,
+        claim_source: "x_profile_identity_discovery",
+        corroboration_url: `https://x.com/${handle}`,
+        corroborated: true,
+        tense: "current",
+        verified_at: new Date().toISOString(),
+        recall_work_count: 0,
+        recall_exhausted: false,
+        recall_failure: "profile_discovery_failed",
+      });
     }
 
     // RSSHub `/twitter/user` is a social timeline (RSSHub classifies it as
@@ -12085,6 +12123,7 @@ export async function handleAuthorArticlesPage(
   const newlyDiscoveredNextUrls: string[] = [];
   const incomingArchiveArticles: ResolvedAuthorArticle[] = [];
   let xInlineIncomplete = false;
+  let xInlinePositiveClosure = false;
   if (xInlineTokens.length > 0) {
     try {
       const { resolveXNumericUserIdFromProfile, walkXArticles } = await import("./author-x-articles");
@@ -12136,6 +12175,10 @@ export async function handleAuthorArticlesPage(
           }
           if (walk.exhausted || (!walk.failure && !walk.lastCursor)) {
             // Terminal proof: drain — nothing remains beyond this checkpoint.
+            // Positive exhaustion (union count reached official total) is record-level
+            // closure state: the bottom-scroll must terminate instead of forcing an
+            // extra cross-web probe for a source already proven complete.
+            if (walk.exhausted && inlineOfficialTotal !== null) xInlinePositiveClosure = true;
             continue;
           }
           if (!walk.exhausted && walk.lastCursor && walk.lastCursor !== t.cursor) {
@@ -12153,6 +12196,36 @@ export async function handleAuthorArticlesPage(
     } catch {
       for (const t of xInlineTokens) remainingQueue.push(t.token);
       xInlineIncomplete = true;
+    }
+  }
+
+  // deepwalk/ledger-overflow tokens cannot be consumed inline (they need the full enrich
+  // pipeline's adapter machinery) — but they MUST make progress: schedule a real author
+  // revalidation, which resumes them through enrichAuthorAndPersist's deepwalk checkpoints.
+  // The dedup TTL inside the enrich queue prevents bottom-scroll pagination from
+  // re-burning the same job on every request.
+  const deepwalkTokensOpen = initialLedgers.nextArchiveUrls.some((entry) =>
+    typeof entry === "string" && /^(?:deepwalk|ledger-overflow):\/\//i.test(entry)
+  );
+  if (deepwalkTokensOpen && env?.CONTENT_BUCKET) {
+    try {
+      const enqueuePromise = enqueueAuthorEnrichJob(
+        env,
+        {
+          authorId: record.author_id,
+          domain: record.domain,
+          authorName: record.display_name,
+          handle: recordXHandle,
+          trigger: "incomplete_revalidate",
+        } as never
+      );
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(enqueuePromise);
+      } else {
+        await enqueuePromise;
+      }
+    } catch {
+      // scheduling failure is non-fatal: the v2 retry cursor still surfaces incomplete state
     }
   }
 
@@ -12444,6 +12517,7 @@ export async function handleAuthorArticlesPage(
         });
         return kind === "article" || kind === "newsletter" || kind === "x_article";
       }),
+    ...(xInlinePositiveClosure ? { x_articles_enumeration_complete: true } : {}),
     updated_at: nowIso,
   };
 
@@ -12478,7 +12552,12 @@ export async function handleAuthorArticlesPage(
       updatedRecord.bibliography_exhausted !== true) ||
     (xInlineIncomplete && updatedRecord.bibliography_exhausted !== true) ||
     emptySliceTokensOpen;
+  const xTerminalClosure =
+    xInlinePositiveClosure &&
+    updatedLedgers.nextArchiveUrls.length === 0 &&
+    updatedFiltered.length <= offset + slice.length;
   const exactFrontierAfterFetch =
+    !xTerminalClosure &&
     slice.length > 0 &&
     updatedFiltered.length === offset + slice.length &&
     continuationKindAllowed &&
@@ -12488,12 +12567,13 @@ export async function handleAuthorArticlesPage(
     !continuationCursorExhausted &&
     canRunContinuationDiscovery(mergedArticles.length);
   const hasMore =
-    updatedFiltered.length > offset + slice.length ||
-    continuationHasMore ||
-    continuationRetryable ||
-    exactFrontierAfterFetch ||
-    (updatedLedgers.nextArchiveUrls.length > 0 &&
-      mergedArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES);
+    !xTerminalClosure &&
+    (updatedFiltered.length > offset + slice.length ||
+      continuationHasMore ||
+      continuationRetryable ||
+      exactFrontierAfterFetch ||
+      (updatedLedgers.nextArchiveUrls.length > 0 &&
+        mergedArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES));
   const advancedFilteredCursor = String(offset + slice.length);
   const nextCursor = hasMore
     ? continuationRetryable && slice.length === 0 && updatedFiltered.length <= offset
