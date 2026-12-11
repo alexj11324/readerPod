@@ -985,6 +985,21 @@ function hasStrongColdStartIdentityOverlap(a: ColdStartCandidate, b: ColdStartCa
   return false;
 }
 
+function mergeStronglyLinkedColdStartCandidate(target: ColdStartCandidate, source: ColdStartCandidate): void {
+  const evidenceKeys = new Set((target.evidence || []).map((item) => `${item.kind}:${item.canonical_url || item.url || ""}`));
+  for (const item of source.evidence || []) {
+    const key = `${item.kind}:${item.canonical_url || item.url || ""}`;
+    if (evidenceKeys.has(key)) continue;
+    evidenceKeys.add(key);
+    target.evidence.push(item);
+  }
+  for (const field of ["article_url", "profile_url", "homepage_url", "feed_url", "handle", "topic"] as const) {
+    if (!target[field] && source[field]) target[field] = source[field];
+  }
+  if (!target.observed_at || (source.observed_at && source.observed_at > target.observed_at)) target.observed_at = source.observed_at;
+  target.input_priority = Math.min(target.input_priority, source.input_priority);
+}
+
 export function selectColdStartCandidates(
   candidates: ColdStartCandidate[],
   quotas: Record<string, number> = { ...AUTHOR_COLD_START_QUOTAS },
@@ -1028,7 +1043,13 @@ export function selectColdStartCandidates(
     const exactNameKey = normalizeNameKey(candidate.author_name);
     if (exactNameKey) {
       const priorSameName = seenNames.get(exactNameKey) || [];
-      if (priorSameName.length > 0 && !priorSameName.some((prior) => hasStrongColdStartIdentityOverlap(prior, candidate))) {
+      if (priorSameName.length > 0) {
+        const stronglyLinkedPrior = priorSameName.find((prior) => hasStrongColdStartIdentityOverlap(prior, candidate));
+        if (stronglyLinkedPrior) {
+          mergeStronglyLinkedColdStartCandidate(stronglyLinkedPrior, candidate);
+          rejected.push(rejectCandidate(candidate, "duplicate_cross_platform_identity"));
+          continue;
+        }
         // Equal normalized names are weak identity evidence only. Do not let ambiguous cross-domain
         // copies consume two first-wave slots or silently merge possible namesakes; author-controlled
         // migration links/strong sameAs evidence can still unify them during enrichment.
@@ -3813,7 +3834,9 @@ export async function runColdStartAuthorSelection(
     rejected_count: selection.rejected.length + rejectedInputs.length,
     deduplicated_registered_author_count: dedupedAuthorIds.size,
     deduplicated_seed_author_count: deduplicatedSeedAuthorIds.size,
-    deduplicated_candidate_count: selection.rejected.concat(rejectedInputs).filter((entry) => entry.reason === "duplicate_seed_identity").length,
+    deduplicated_candidate_count: selection.rejected.concat(rejectedInputs).filter((entry) =>
+      entry.reason === "duplicate_seed_identity" || entry.reason === "duplicate_cross_platform_identity"
+    ).length,
     verification_pending_count: verificationPendingCount,
     cross_platform_candidate_count: crossPlatformCandidateCount,
     category_counts: categoryCounts,

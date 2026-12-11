@@ -550,6 +550,34 @@ describe("author cold-start selection", () => {
     assert.equal(result.rejected[0]?.reason, "unresolved_exact_name_duplicate");
   });
 
+  it("deduplicates strongly linked exact-name cross-platform candidates into one seed", () => {
+    const candidate = (category, rank, domain, profileUrl, feedUrl, name = "Jane Writer") => ({
+      seed_key: `${category}:${domain}:${name.toLowerCase().replaceAll(" ", "-")}`,
+      author_name: name,
+      primary_domain: domain,
+      primary_category: category,
+      discovery_channel: "test",
+      handle: "janewriter",
+      profile_url: profileUrl,
+      feed_url: feedUrl,
+      evidence: [{ kind: "author_feed", url: feedUrl }],
+      input_priority: rank,
+    });
+    const result = selectColdStartCandidates(
+      [
+        candidate("substack", 1, "janewriter.substack.com", "https://janewriter.substack.com", "https://janewriter.substack.com/feed"),
+        candidate("medium", 2, "medium.com", "https://medium.com/@janewriter", "https://medium.com/feed/@janewriter"),
+        candidate("independent_blog", 3, "ada.example", "https://ada.example", "https://ada.example/feed", "Ada Writer"),
+      ],
+      { traditional_media: 0, substack: 1, medium: 1, independent_blog: 1, x_articles: 0 },
+      2
+    );
+    assert.equal(result.selected.length, 2);
+    assert.equal(result.selected[0]?.author_name, "Jane Writer");
+    assert.equal(result.selected[0]?.evidence.length, 2);
+    assert.equal(result.rejected.find((entry) => entry.primary_domain === "medium.com")?.reason, "duplicate_cross_platform_identity");
+  });
+
   it("merges historical source recall candidates when a time-varying origin is rate limited", async () => {
     const bucket = createMemoryR2();
     const queue = createMemoryQueue();
@@ -1710,7 +1738,7 @@ describe("author cold-start selection", () => {
       }
     );
     const nonRejected = manifest.entries.filter((entry) => entry.state !== "rejected");
-    const duplicates = manifest.entries.filter((entry) => entry.rejection_reason === "duplicate_registered_author");
+    const duplicates = manifest.entries.filter((entry) => entry.rejection_reason === "duplicate_cross_platform_identity");
     assert.equal(nonRejected.length, 1, "the second publication must not consume another effective author slot");
     assert.equal(nonRejected[0]?.canonical_author_id, authorId);
     assert.equal(duplicates.length, 1);
