@@ -5139,7 +5139,7 @@ async function fetchFxTwitterStatusArticle(
   }
 }
 
-async function verifyXArticleCandidates(
+export async function verifyXArticleCandidates(
   candidates: ReadonlyArray<ResolvedAuthorArticle>,
   expectedHandle: string | null,
   maxCandidates = 12

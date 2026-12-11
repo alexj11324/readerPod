@@ -1038,7 +1038,10 @@ const seeds = parseSeeds(seedsRaw);
 // X mechanism controls: exact-account recall proofs (official-total closure) and negative
 // controls. These rows are mechanism evidence, NEVER natural-person sample slots.
 const X_CONTROL_HANDLES = new Set(["x", "github", "balajis", "sven_beckert"]);
-const isMechanismControl = (seed) => seed.domain === "x.com" && X_CONTROL_HANDLES.has((seed.handle || "").toLowerCase());
+// Discriminator: natural-person overlay rows carry explicit person:<id> measurement metadata;
+// mechanism-control rows are bare handles. Handle-only matching would wrongly exclude the
+// legitimate balajis natural-person overlay row from person aggregation.
+const isMechanismControl = (seed) => seed.domain === "x.com" && X_CONTROL_HANDLES.has((seed.handle || "").toLowerCase()) && !seed.personId;
 if (seeds.length === 0) {
   console.error("FATAL: BASELINE_SEEDS empty or unparseable");
   process.exit(2);
