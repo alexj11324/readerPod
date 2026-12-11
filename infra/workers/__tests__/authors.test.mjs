@@ -3429,6 +3429,124 @@ describe("primary bibliography source provenance", () => {
     }
   });
 
+  it("re-harvests saved newsletter source memory during ordinary X refreshes", async () => {
+    const originalFetch = globalThis.fetch;
+    const authorId = "cccccccc-dddd-4eee-8fff-aaaaaaaaaaaa";
+    try {
+      const store = new Map();
+      const bucket = {
+        async get(key) {
+          const value = store.get(key);
+          if (value === undefined) return null;
+          return {
+            async json() { return JSON.parse(value); },
+            async text() { return value; },
+            async arrayBuffer() { return new TextEncoder().encode(value).buffer; },
+          };
+        },
+        async put(key, value) { store.set(key, String(value)); },
+        async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+      };
+      const nowIso = new Date().toISOString();
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        {
+          schema_version: 2,
+          author_id: authorId,
+          domain: "x.com",
+          display_name: "Jane Writer",
+          normalized_name: "jane writer",
+          is_personal_site: true,
+          avatar_source_url: null,
+          avatar_r2_key: null,
+          avatar_source: "none",
+          avatar_license: null,
+          avatar_attribution: null,
+          feed_url: null,
+          profile_url: "https://x.com/janewriter",
+          rsshub_route: null,
+          source_feeds: [
+            {
+              layer: "native_rss",
+              sourceUrl: "https://medium.com/feed/@janewriter",
+              feedUrl: "https://medium.com/feed/@janewriter",
+              rsshubRoute: null,
+              rsshubRouteSourceUrl: null,
+            },
+          ],
+          bio: null,
+          same_as: ["https://x.com/janewriter"],
+          articles: [
+            {
+              title: "Old Medium essay",
+              url: "https://medium.com/@janewriter/old-medium-essay",
+              published_at: "2024-12-01T00:00:00.000Z",
+              summary: null,
+              cover_image_url: null,
+              reading_time_minutes: null,
+              source_domain: "medium.com",
+              source_name: "Jane Writer on Medium",
+              content_kind: "article",
+              audio_url: null,
+              evidence_url: "https://medium.com/feed/@janewriter",
+              evidence_source_url: "https://medium.com/feed/@janewriter",
+            },
+          ],
+          article_count: 1,
+          source: "fxtwitter_profile",
+          enrichment_layer: "native_rss",
+          enrichment_status: "partial",
+          identity_conflict: false,
+          bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+          cached_at: nowIso,
+          updated_at: nowIso,
+        }
+      );
+
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/janewriter") {
+          return Response.json({
+            code: 200,
+            user: { screen_name: "janewriter", name: "Jane Writer", description: "Writer", avatar_url: "https://pbs.twimg.com/avatar.jpg" },
+          });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/janewriter/articles") {
+          return Response.json({ code: 200, results: [], cursor: { bottom: "" } });
+        }
+        if (url === "https://medium.com/feed/@janewriter") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Jane Writer on Medium</title><item><title>New Medium essay</title><link>https://medium.com/@janewriter/new-medium-essay</link><dc:creator>Jane Writer</dc:creator><pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item><item><title>Old Medium essay</title><link>https://medium.com/@janewriter/old-medium-essay</link><dc:creator>Jane Writer</dc:creator><pubDate>Sun, 01 Dec 2024 00:00:00 GMT</pubDate></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const payload = await enrichAuthorAndPersist(
+        {
+          domain: "x.com",
+          authorName: "Jane Writer",
+          handle: "janewriter",
+          existingAuthorId: authorId,
+        },
+        { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" },
+        {}
+      );
+      assert.ok(
+        payload.articles.some((article) => article.url === "https://medium.com/@janewriter/new-medium-essay"),
+        "an ordinary X refresh must re-harvest verified newsletter source memory instead of only merging already persisted rows"
+      );
+      const persisted = JSON.parse(store.get(`authors/by-id/${payload.author_id}.json`));
+      assert.ok(
+        (persisted.source_feeds || []).some((source) => source.feedUrl === "https://medium.com/feed/@janewriter"),
+        "the refreshed newsletter source must remain durable source memory"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("resolves numeric Substack identities to their custom publication feed", async () => {
     const originalFetch = globalThis.fetch;
     try {

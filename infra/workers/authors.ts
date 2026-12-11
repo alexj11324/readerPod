@@ -6572,10 +6572,26 @@ async function enrichXAuthor(
 
   // Cross-platform cold-start evidence can merge a verified Medium/Substack/blog feed
   // into an X-first author. The feed still has to prove exact target authorship itself;
-  // the curation link is only recall evidence, never truth.
+  // the curation link is only recall evidence, never truth. Saved source memory must also
+  // be re-harvested on ordinary refreshes: queue jobs intentionally carry only the stable
+  // author identity, not a snapshot of every previously verified newsletter feed.
+  let rememberedNativeFeedUrls: string[] = [];
+  if (env?.CONTENT_BUCKET && (params.existingAuthorId || handle)) {
+    const existingXRegistry = await lookupAuthorRegistry(env, {
+      authorId: params.existingAuthorId || undefined,
+      sameAs: handle ? [`https://x.com/${handle}`] : [],
+    });
+    rememberedNativeFeedUrls = [
+      existingXRegistry.record?.feed_url || "",
+      ...(existingXRegistry.record?.source_feeds || []).map((sourceFeed) => sourceFeed.feedUrl || ""),
+    ]
+      .map((url) => String(url || "").trim())
+      .filter((url) => Boolean(url) && !isXTimelineFeedUrl(url));
+  }
   const seedNativeFeedUrls = Array.from(new Set([
     params.seedFeedUrl || "",
     ...(params.seedFeedUrls || []),
+    ...rememberedNativeFeedUrls,
   ].map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5);
   const seedNativeFeeds = await fetchVerifiedSeedNativeFeeds(seedNativeFeedUrls, displayName, false, feedUrl);
   for (const seedNativeFeed of seedNativeFeeds) {
