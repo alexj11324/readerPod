@@ -75,11 +75,34 @@ function createFileBackedR2Bucket(store) {
       return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     },
   });
+  let etagCounter = 0;
+  const nextEtag = () => `etag-${Date.now().toString(36)}-${(etagCounter += 1)}`;
   return {
     async put(key, value, options = {}) {
+      // Real R2 conditional-write semantics: create-if-absent and etag CAS must actually
+      // fail here, or concurrency claims validated against this harness prove nothing.
+      const existing = store.get(key);
+      const onlyIf = options.onlyIf || null;
+      if (onlyIf) {
+        const conditions = Array.isArray(onlyIf) ? onlyIf : [onlyIf];
+        for (const cond of conditions) {
+          if (!cond || typeof cond !== "object") continue;
+          if (typeof cond.etagMatches === "string") {
+            if (!existing || existing.etag !== cond.etagMatches) return null;
+          }
+          if (cond.etagDoesNotMatch === "*" || (typeof cond.ifNoneMatch === "string" && cond.ifNoneMatch === "*")) {
+            if (existing) return null;
+          }
+        }
+      }
+      // Headers form: new Headers({"if-none-match":"*"}) — Workers accepts Headers instances.
+      if (onlyIf instanceof Object && typeof onlyIf.get === "function") {
+        if (onlyIf.get("if-none-match") === "*" && existing) return null;
+      }
       store.set(key, {
         value: await encode(value),
         uploaded: new Date().toISOString(),
+        etag: nextEtag(),
         httpMetadata: options.httpMetadata || {},
         customMetadata: options.customMetadata || {},
       });
