@@ -52,7 +52,7 @@ export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 6 as const;
 // v4 revalidates rows admitted before mixed weak-positive/wrong-metadata evidence stopped
 // counting as deterministic acceptance or destructive rejection; v3 covered fail-closed
 // structured wrong-author evidence, and v2 revalidated the fail-open v1 attribution pass.
-export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 4 as const;
+export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 5 as const;
 
 export type AuthorContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video" | "discussion" | "qanda" | "excluded_non_article";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
@@ -2018,7 +2018,7 @@ export async function saveAuthorRegistryRecord(
       //  * reconciliation revision/hash: the HIGHER revision wins (never regress)
       const orFlag = (a?: boolean | null, b?: boolean | null) => a === true || b === true ? true : (a ?? b ?? undefined);
       const statusRank = (v?: string | null) =>
-        v === "exhausted" || v === "complete" || v === "verified" ? 3 : v === "partial" ? 2 : v ? 1 : 0;
+        v === "exhausted" || v === "complete" || v === "completed" || v === "verified" ? 3 : v === "partial" ? 2 : v ? 1 : 0;
       const betterStatus = (a?: string | null, b?: string | null) =>
         statusRank(a) >= statusRank(b) ? a : b;
       const revA = typeof winnerRecord.works_reconcile_revision === "number" ? winnerRecord.works_reconcile_revision : 0;

@@ -224,11 +224,38 @@ async function baselineSubstack(seed) {
     if (pages > 0) await new Promise((r) => setTimeout(r, 800));
     const api = `https://${host}/api/v1/archive?sort=new&limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
     let data = null;
-    try {
-      const resp = await fetch(api, { headers: UA });
-      if (!resp.ok) { failure = `http_${resp.status}`; break; }
-      data = await resp.json();
-    } catch { failure = "fetch_error"; break; }
+    // Production-grade throttling: honor Retry-After on 429, bounded exponential backoff on
+    // 429/5xx/transient errors. High-volume archives (1600+ posts) hit real rate limits —
+    // a single-shot failure here silently falsifies the baseline.
+    let attempt = 0;
+    const MAX_ATTEMPTS = 5;
+    while (attempt < MAX_ATTEMPTS && data === null && !failure) {
+      try {
+        const resp = await fetch(api, { headers: UA });
+        if (resp.ok) {
+          data = await resp.json();
+          break;
+        }
+        if ((resp.status === 429 || resp.status >= 500) && attempt < MAX_ATTEMPTS - 1) {
+          const retryAfter = Number(resp.headers.get("retry-after") || 0);
+          const waitMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 60000) : Math.min(2000 * 2 ** attempt, 30000);
+          await new Promise((r) => setTimeout(r, waitMs));
+          attempt += 1;
+          continue;
+        }
+        failure = `http_${resp.status}`;
+        break;
+      } catch {
+        if (attempt < MAX_ATTEMPTS - 1) {
+          await new Promise((r) => setTimeout(r, Math.min(2000 * 2 ** attempt, 30000)));
+          attempt += 1;
+          continue;
+        }
+        failure = "fetch_error";
+        break;
+      }
+    }
+    if (failure) break;
     pages += 1;
     const rows = Array.isArray(data) ? data : Array.isArray(data?.posts) ? data.posts : [];
     if (rows.length === 0) { chainComplete = true; break; }
