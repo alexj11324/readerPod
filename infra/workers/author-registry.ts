@@ -2056,9 +2056,9 @@ function derivePlatformPersonKey(record: Partial<AuthorRegistryRecord>): string 
     const h = typeof a?.substack_byline_handle === "string" ? (a.substack_byline_handle as string).trim().toLowerCase() : "";
     if (h) handles.add(h);
   }
-  if (uids.size === 1) return `uid:${[...uids][0]}`;
+  if (uids.size === 1) return `substack:uid:${[...uids][0]}`;
   if (uids.size > 1) return null;
-  if (handles.size === 1) return `handle:${[...handles][0]}`;
+  if (handles.size === 1) return `substack:handle:${[...handles][0]}`;
   return null;
 }
 
@@ -3482,10 +3482,18 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
   //    authors/by-publisher-edge/<domain>/<slug>__pk_<encoded>__aid_<aid>.json
   const groups = new Map<string, Array<{ key: string; authorId: string }>>();
   for (const key of bindingKeys) {
-    const m = /^authors\/by-publisher-edge\/.+__pk_.+__aid_([a-z0-9_\-]+)\.json$/i.exec(key);
+    const m = /^authors\/by-publisher-edge\/.+__pk_(.+)__aid_([a-z0-9_\-]+)\.json$/i.exec(key);
     if (!m) continue;
-    const groupKey = key.replace(/__aid_[a-z0-9_\-]+\.json$/i, "");
-    const aid = m[1].replace(/_/g, "-").toLowerCase();
+    // Cross-platform closure: keyed immutable platform identity (e.g. substack:uid:4202) is
+    // itself the strong same-person evidence — group by the platform-person key GLOBALLY,
+    // not by edge domain/slug. The same person seeds across vox.com and their own substack
+    // must converge; requiring same-domain would defeat exactly that race. Legacy bare
+    // `uid:`/`handle:` keys normalize into the substack namespace for compatibility.
+    let personKey = m[1];
+    if (/^uid:/i.test(personKey)) personKey = `substack:${personKey}`;
+    else if (/^handle:/i.test(personKey)) personKey = `substack:${personKey}`;
+    const groupKey = personKey.toLowerCase();
+    const aid = m[2].replace(/_/g, "-").toLowerCase();
     const list = groups.get(groupKey) || [];
     list.push({ key, authorId: aid });
     groups.set(groupKey, list);
@@ -3575,10 +3583,43 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
             writes.push(bucket.put(b.key, JSON.stringify({ author_id: mergedWinner.author_id, updated_at: mergedWinner.updated_at }), jsonMeta));
           }
         }
-        // Loser's primary composite key carries the winner generation.
-        const loserComposite = authorRegistryByCompositeKey(loser.domain, loser.normalized_name || loser.display_name);
-        writes.push(bucket.put(loserComposite, winnerSerialized, jsonMeta));
+        // Loser composite keys must ALL carry the winner generation — public by-key lookup
+        // is exactly what matrix measurement reads, and any surviving loser generation would
+        // expose duplicate-live identity even though by-id is tombstoned.
+        const loserName = loser.normalized_name || loser.display_name;
+        const compositeKeys = new Set<string>([authorRegistryByCompositeKey(loser.domain, loserName)]);
+        for (const ev of loser.cross_platform_evidence || []) {
+          const dom = typeof ev?.publisher_domain === "string" ? ev.publisher_domain : "";
+          if (dom) compositeKeys.add(authorRegistryByCompositeKey(dom, loserName));
+        }
+        for (const ck of compositeKeys) writes.push(bucket.put(ck, winnerSerialized, jsonMeta));
       }
+      // Bounded by-key sweep: inference cannot cover caller-supplied alias composite keys,
+      // so scan the by-key namespace (bounded) and rewrite any object that concretely embeds
+      // a loser author id as its own generation.
+      try {
+        const loserIdSet = new Set(loserIds);
+        let bkCursor: string | undefined;
+        let scanned = 0;
+        const scanCap = 2000;
+        for (;;) {
+          const page = await bucket.list({ prefix: "authors/by-key/", cursor: bkCursor, limit: 1000 });
+          let any = false;
+          for (const obj of page?.objects || []) {
+            if (scanned >= scanCap) break;
+            scanned += 1;
+            any = true;
+            const objBody = await bucket.get(obj.key);
+            if (!objBody) continue;
+            const parsed = (await objBody.json()) as { author_id?: string };
+            if (typeof parsed.author_id === "string" && loserIdSet.has(parsed.author_id.toLowerCase())) {
+              writes.push(bucket.put(obj.key, winnerSerialized, jsonMeta));
+            }
+          }
+          if (!page?.truncated || !page.cursor || !any || scanned >= scanCap) break;
+          bkCursor = page.cursor;
+        }
+      } catch { /* scan failure must not fail the merge — inference writes already cover the common case */ }
       await Promise.all(writes);
       metrics.merged_groups += 1;
     } catch {

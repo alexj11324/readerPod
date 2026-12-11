@@ -124,12 +124,19 @@ function createFileBackedR2Bucket(store) {
     },
     async list(options = {}) {
       const prefix = options.prefix || "";
-      const keys = [...store.keys()].filter((key) => key.startsWith(prefix)).sort();
-      const limited = keys.slice(0, options.limit || 1000);
+      // Honest key-based cursor pagination: production R2 paginates, and any consumer that
+      // follows cursors (the reconciliation sweep included) must see ALL pages in the harness
+      // — otherwise >1000-key matrices silently measure only the first page.
+      const allKeys = [...store.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const limit = options.limit || 1000;
+      const startIdx = options.cursor ? allKeys.findIndex((k) => k > options.cursor) : 0;
+      const start = startIdx === -1 ? allKeys.length : startIdx;
+      const limited = allKeys.slice(start, start + limit);
+      const hasMore = start + limit < allKeys.length;
       return {
         objects: limited.map((key) => makeObject(key, store.get(key))),
-        truncated: keys.length > limited.length,
-        cursor: "",
+        truncated: hasMore,
+        cursor: hasMore && limited.length > 0 ? limited[limited.length - 1] : "",
       };
     },
   };
