@@ -883,7 +883,7 @@ function baselineDomainOf(seed, baseline) {
   return [seed.domain];
 }
 
-function compare(seed, baseline, persistedAuthors) {
+function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   const seedName = seed.name.trim().toLowerCase();
   // Identity-masking fix: collect ALL non-alias candidate records (exact domain+name first,
   // then same-name cross-domain). Composite-alias copies are deduped by canonical author_id;
@@ -893,11 +893,18 @@ function compare(seed, baseline, persistedAuthors) {
   // 1. exact composite key (x.com::balajis) — strongest seed-level binding;
   // 2. strong person-level anchor (x.com/<handle>, bsky profile) in same_as/cross-platform evidence;
   // 3. display-name fallback — weakest, still surfaces divergent live ids.
-  const seedHandle = (seed.handle || seed.personId || "").toLowerCase();
-  // Explicit person id outranks display name for identity verification: same-name same-host
-  // seeds with divergent person ids must resolve divergently or not at all.
-  const seedKeyExact = `${seed.domain}::${seedHandle || seedName.replace(/\s+/g, "-")}`;
-  const compositeMatches = fullRecords.filter((rec) => {
+  // personId is matrix measurement metadata ONLY — it must never create or match production
+  // identity evidence. Production composite surface is actual handle when present, otherwise
+  // normalized display-name slug. Explicit person id outranks display name only for
+  // comparator-mechanics probes (synthetic keys, labeled comparator-only).
+  const seedHandle = (seed.handle || "").toLowerCase();
+  const seedSlug = seedName.replace(/\s+/g, "-");
+  const seedKeyExact = `${seed.domain}::${seedHandle || seedSlug}`;
+  // Namesake collision guard: when multiple seeds in the same run resolve to the same
+  // production key (same display-name slug on the same host, no distinguishing handle), the
+  // name-derived composite is diagnostic-only — neither seed may inherit the catalog through
+  // slug collision. Strong keyed platform anchors (x.com/<handle>) remain verifying evidence.
+  const compositeMatches = keyCollisionCount > 1 ? [] : fullRecords.filter((rec) => {
     const ck = String(rec.__composite_key || "").toLowerCase();
     if (ck === seedKeyExact) return true;
     if (seedHandle && ck === `${seed.domain}::${seedHandle}`) return true;
@@ -1106,11 +1113,17 @@ const costInstr = (() => {
 })();
 const cutoff = new Date().toISOString();
 const rows = [];
+const keyOfSeed = (s) => `${s.domain}::${(s.handle || "").toLowerCase() || s.name.trim().toLowerCase().replace(/\s+/g, "-")}`;
+const keyCollisionCounts = new Map();
+for (const s of seeds) {
+  const k = keyOfSeed(s);
+  keyCollisionCounts.set(k, (keyCollisionCounts.get(k) || 0) + 1);
+}
 for (const seed of seeds) {
   process.stderr.write(`baseline: ${seed.name}@${seed.domain}\n`);
   const baseline = await collectBaseline(seed);
   {
-    const row = compare(seed, baseline, persisted);
+    const row = compare(seed, baseline, persisted, keyCollisionCounts.get(keyOfSeed(seed)) || 1);
     // Failure taxonomy + wall-clock per author row: diagnosable rather than numeric silence.
     const wf = baseline.walk_failure || null;
     row.failure_class = wf === null ? "none"
