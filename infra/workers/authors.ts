@@ -7086,6 +7086,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
       // Bibliography entry requires publisher-page exact metadata corroboration.
       const publisherCandidates = extractPublisherLinkCandidates(links).slice(0, 8);
       for (const pub of publisherCandidates) {
+        let negativeVerified = false;
         let corroborated = false;
         let failureStatus: number | null = null;
         try {
@@ -7104,6 +7105,13 @@ async function runCrossPlatformEmployerDiscovery(options: {
             const matches = (value: string | undefined | null) =>
               !!value && value.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTarget;
             corroborated = matches(metaAuthor) || matches(jsonLdName);
+            // Negative verification: the page positively names a DIFFERENT author in its
+            // structured metadata. That is a closed determination ("verified not the
+            // target"), not an open verification failure — it must not block completion.
+            const namedAuthor = metaAuthor || jsonLdName || null;
+            if (!corroborated && namedAuthor && namedAuthor.trim().length > 1) {
+              negativeVerified = true;
+            }
           }
         } catch {
           failureStatus = -1;
@@ -7132,7 +7140,8 @@ async function runCrossPlatformEmployerDiscovery(options: {
           corroborated,
           tense: "unknown",
           verified_at: new Date().toISOString(),
-          ...(!corroborated && failureStatus
+          ...(negativeVerified && !corroborated ? { disposition: "negative_verified" } : {}),
+          ...(!corroborated && !negativeVerified && failureStatus
             ? {
                 incomplete_cause:
                   failureStatus === 403 || failureStatus === 401
@@ -7774,6 +7783,7 @@ async function finalizeAndPersistAuthorRecord(
         if (!edge || typeof edge !== "object") return false;
         const cause = typeof edge.incomplete_cause === "string" ? edge.incomplete_cause : "";
         if (cause === "structurally_unsupported") return false;
+        if ((edge as { disposition?: string }).disposition === "negative_verified") return false;
         if (edge.corroborated === false) return true;
         if (cause) return true;
         if (edge.recall_exhausted === false) return true;
