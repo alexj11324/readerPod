@@ -146,11 +146,12 @@ async function baselineX(seed) {
     if (!nc) break;
     cursor = nc;
   }
-  const exhaustive = failure === null && (officialTotal === null || seenEntities.size >= officialTotal || urls.length >= 0);
   return {
     source: "x_direct_independent",
     baseline_query: `direct fxtwitter /2/profile/id:${uid}/articles + x.com SSR user_seed_tweet_count (no pipeline imports)`,
-    exhaustive: failure === null && (officialTotal === null || seenEntities.size >= officialTotal || officialTotal === 0),
+    // Missing SSR official total can NEVER prove exhaustion: rotating cursors make
+    // cursor-end alone worthless as count-correctness evidence.
+    exhaustive: failure === null && officialTotal !== null && seenEntities.size >= officialTotal,
     official_total: officialTotal,
     expected_count: seenEntities.size,
     expected_urls: urls,
@@ -183,9 +184,12 @@ async function baselineSubstack(seed) {
     for (const row of rows) {
       const bylines = Array.isArray(row.publishedBylines) ? row.publishedBylines : [];
       const exact = bylines.some((b) => String(b?.name || "").trim().toLowerCase() === seed.name.trim().toLowerCase());
-      // Only genuine text posts count: podcasts/restacks/threads are not bibliography articles.
-      const type = String(row.type || "post");
-      if (exact && type === "post" && row.canonical_url) urls.push(row.canonical_url);
+      // Text bibliography types per the observed API contract: Public Notice text rows are
+      // type "newsletter", classic posts type "post". Podcast/thread/restack rows are never
+      // text articles — exclude by type, never by absence of the field.
+      const type = String(row.type || "post").toLowerCase();
+      const isTextWork = type !== "podcast" && type !== "thread" && type !== "restack" && type !== "video";
+      if (exact && isTextWork && row.canonical_url) urls.push(row.canonical_url);
     }
     // The API contract: pass the returned nextCursor verbatim. Falling back to post_date
     // mis-walks or terminates early.
@@ -207,14 +211,70 @@ async function baselineSubstack(seed) {
 }
 
 async function baselineGeneric(seed) {
+  // Automated independent web-search baseline per Alex's rule ("use web search to check how
+  // many articles the author really has"). Direct Bing HTML search, independent of any
+  // pipeline search channel. Search baselines are inherently partial (engines cap recall),
+  // so exhaustive is ALWAYS false — the comparison measures overlap/missing-in-search,
+  // never claims total recall. Externally supplied baselines (BASELINE_EXTERNAL_PATH) win.
+  const external = loadExternalBaseline(seed);
+  if (external) return external;
+  const query = `"${seed.name}" site:${seed.domain}`;
+  const urls = [];
+  const seen = new Set();
+  let failure = null;
+  try {
+    for (const first of [1, 11, 21, 31]) {
+      if (first > 1) await new Promise((r) => setTimeout(r, 700));
+      const resp = await fetch(`https://www.bing.com/search?q=${encodeURIComponent(query)}&count=10&first=${first}`, {
+        headers: { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36", accept: "text/html" },
+      });
+      if (!resp.ok) { failure = `http_${resp.status}`; break; }
+      const html = await resp.text();
+      let found = 0;
+      for (const m of html.matchAll(/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>/g)) {
+        const u = m[1];
+        try {
+          const host = new URL(u).hostname.toLowerCase().replace(/^www\./, "");
+          if (host !== seed.domain && !host.endsWith(`.${seed.domain}`)) continue;
+          if (/bing\.com|microsoft\.com|go\.microsoft/.test(host)) continue;
+          const key = normUrl(u);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          urls.push(u);
+          found += 1;
+        } catch { /* skip */ }
+      }
+      if (found === 0) break;
+    }
+  } catch { failure = failure || "fetch_error"; }
   return {
-    source: "independent_search_required",
-    baseline_query: `web search: "${seed.name}" site:${seed.domain} (manual/harness-assisted)`,
+    source: "independent_web_search_bing",
+    baseline_query: query,
     exhaustive: false,
-    expected_count: null,
-    expected_urls: [],
-    note: "no structured ground-truth endpoint for this domain; baseline must be supplied externally",
+    baseline_partial_reason: "search-engine recall ceiling — overlap comparison only, never total recall",
+    expected_count: urls.length > 0 ? urls.length : null,
+    expected_urls: urls,
+    walk_failure: failure,
   };
+}
+
+function loadExternalBaseline(seed) {
+  // Defined external input path: BASELINE_EXTERNAL_PATH JSON artifact populated per matrix
+  // run, keyed "Name@domain" -> { expected_urls, exhaustive, source, baseline_query }.
+  const path = process.env.BASELINE_EXTERNAL_PATH || "";
+  if (!path || !fs.existsSync(path)) return null;
+  try {
+    const all = JSON.parse(fs.readFileSync(path, "utf8"));
+    const entry = all[`${seed.name}@${seed.domain}`];
+    if (!entry || !Array.isArray(entry.expected_urls)) return null;
+    return {
+      source: entry.source || "external_supplied",
+      baseline_query: entry.baseline_query || "external",
+      exhaustive: entry.exhaustive === true,
+      expected_count: entry.expected_urls.length,
+      expected_urls: entry.expected_urls,
+    };
+  } catch { return null; }
 }
 
 async function collectBaseline(seed) {
