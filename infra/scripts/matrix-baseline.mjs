@@ -92,6 +92,8 @@ const urlHost = (u) => {
 // --- Independent X baseline: direct x.com SSR parse + direct FxTwitter enumeration ---
 
 async function baselineX(seed) {
+  const xWalkStarted = Date.now();
+  let xPagesRequested = 0;
   const handle = seed.handle || seed.name.replace(/\s+/g, "").toLowerCase();
   let uid = null;
   let officialTotal = null;
@@ -136,6 +138,7 @@ async function baselineX(seed) {
   let failure = null;
   while (pages < 60) {
     if (pages > 0) await new Promise((r) => setTimeout(r, 350));
+    xPagesRequested += 1;
     const api = `${FX_API}/profile/id:${encodeURIComponent(uid)}/articles?count=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
     let data = null;
     let attempt = 0;
@@ -211,6 +214,17 @@ async function baselineX(seed) {
     expected_entity_ids: [...seenEntities],
     pages_walked: pages,
     walk_failure: failure,
+    walk_telemetry: {
+      pages_requested: xPagesRequested,
+      pages_succeeded: pages,
+      terminal_page: pages,
+      stop_reason: failure || (cursor === null && pages > 0 ? "chain_positive_end" : (pages >= 60 ? "page_cap_reached" : "unknown")),
+      last_cursor: cursor,
+      page_size: 20,
+      elapsed_ms: Date.now() - xWalkStarted,
+      max_pages_constant: 60,
+      request_url_pattern: "https://api.fxtwitter.com/2/profile/id:<uid>/articles?count=20&cursor=<cursor>",
+    },
   };
 }
 
