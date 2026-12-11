@@ -3057,6 +3057,102 @@ describe("primary bibliography source provenance", () => {
     }
   });
 
+  it("merges a Medium cold-start seed into an existing X author through verified article identity", async () => {
+    const originalFetch = globalThis.fetch;
+    const existingAuthorId = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+    try {
+      const store = new Map();
+      const bucket = {
+        async get(key) {
+          const value = store.get(key);
+          if (value === undefined) return null;
+          return {
+            async json() { return JSON.parse(value); },
+            async text() { return value; },
+            async arrayBuffer() { return new TextEncoder().encode(value).buffer; },
+          };
+        },
+        async put(key, value) { store.set(key, String(value)); },
+        async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+      };
+      const nowIso = new Date().toISOString();
+      await saveAuthorRegistryRecord(
+        { CONTENT_BUCKET: bucket },
+        {
+          schema_version: 2,
+          author_id: existingAuthorId,
+          domain: "x.com",
+          display_name: "Jane Writer",
+          normalized_name: "jane writer",
+          is_personal_site: true,
+          avatar_source_url: null,
+          avatar_r2_key: null,
+          avatar_source: "none",
+          avatar_license: null,
+          avatar_attribution: null,
+          feed_url: null,
+          profile_url: "https://x.com/janewriter",
+          rsshub_route: null,
+          source_feeds: [],
+          bio: null,
+          same_as: ["https://x.com/janewriter"],
+          articles: [],
+          article_count: 0,
+          source: "fxtwitter_profile",
+          enrichment_layer: "native_signals",
+          enrichment_status: "partial",
+          identity_conflict: false,
+          bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+          cached_at: nowIso,
+          updated_at: nowIso,
+        }
+      );
+
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://medium.com/feed/@janewriter") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Jane Writer on Medium</title><item><title>Medium essay</title><link>https://medium.com/@janewriter/medium-essay</link><dc:creator>Jane Writer</dc:creator><pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://api.fxtwitter.com/2/status/123456789012345") {
+          return Response.json({
+            code: 200,
+            status: {
+              id: "123456789012345",
+              created_timestamp: 1735689600,
+              author: { screen_name: "janewriter", name: "Jane Writer" },
+              article: { id: "987654321098765", title: "Seed X essay", preview_text: "Long-form seed" },
+            },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const payload = await enrichAuthorAndPersist(
+        {
+          domain: "medium.com",
+          authorName: "Jane Writer",
+          feedUrl: "https://medium.com/feed/@janewriter",
+          seedArticleUrls: ["https://x.com/janewriter/status/123456789012345"],
+        },
+        { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" },
+        {}
+      );
+      assert.equal(
+        payload.author_id,
+        existingAuthorId,
+        "a verified X Article seed must canonicalize the Medium refresh into the already registered X author instead of splitting records"
+      );
+      const persisted = JSON.parse(store.get(`authors/by-id/${existingAuthorId}.json`));
+      assert.ok(persisted.articles.some((article) => article.url === "https://medium.com/@janewriter/medium-essay"));
+      assert.ok(persisted.articles.some((article) => article.url === "https://x.com/janewriter/article/123456789012345"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("keeps verified X works when stale publisher refresh relies on saved X identity memory", async () => {
     const originalFetch = globalThis.fetch;
     const authorId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";

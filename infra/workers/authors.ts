@@ -5914,9 +5914,18 @@ async function finalizeAndPersistAuthorRecord(
   const trustedExistingAuthorId = suppliedExistingAuthorIdTrusted ? suppliedExistingAuthorId : "";
   let canonicalAuthorId = trustedExistingAuthorId;
 
-  if (env?.CONTENT_BUCKET && params.sameAs.length > 0) {
+  const verifiedInputXIdentityUrls = Array.from(new Set(
+    params.articles
+      .filter((article) => hasVerifiedXArticleEvidence(article))
+      .map((article) => extractXHandleFromAnyUrl(article.url))
+      .filter((handle): handle is string => Boolean(handle))
+      .map((handle) => `https://x.com/${handle}`)
+  ));
+  const identityLookupSameAs = Array.from(new Set([...params.sameAs, ...verifiedInputXIdentityUrls]));
+
+  if (env?.CONTENT_BUCKET && identityLookupSameAs.length > 0) {
     const sameAsHit = await lookupAuthorRegistry(env, {
-      sameAs: params.sameAs,
+      sameAs: identityLookupSameAs,
       authorName: params.displayName,
     });
     if (sameAsHit.hit && sameAsHit.record) {
@@ -5926,7 +5935,7 @@ async function finalizeAndPersistAuthorRecord(
           domain: params.domain,
           isPersonalSite: params.isPersonalSite,
           bio: params.bio,
-          sameAs: params.sameAs,
+          sameAs: identityLookupSameAs,
           sampleTitles: params.articles.slice(0, 5).map((a) => a.title),
         },
         {
@@ -5952,7 +5961,7 @@ async function finalizeAndPersistAuthorRecord(
       domain: params.domain,
       authorName: params.displayName || params.requestedAuthor,
       isPersonalSite: params.isPersonalSite,
-      sameAs: params.sameAs,
+      sameAs: identityLookupSameAs,
       handle: params.requestedHandle,
     });
   }
