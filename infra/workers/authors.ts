@@ -5897,6 +5897,11 @@ function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): b
   // to 20+ by false positives and still require one bounded attribution-verification pass.
   if (needsAuthorBibliographyPrecisionHeal(record)) return true;
   if (record.unresolved_direct_article_url) return true;
+  // Unfinished continuation is independent of any count target: a non-empty next-archive
+  // ledger means positive exhaustion was never proven, so the record must revalidate
+  // (retry wave re-requests the cursor) no matter how many works are already persisted.
+  // Cost throttling still applies via retry_after/negative caching downstream.
+  if (Array.isArray(record.next_archive_urls) && record.next_archive_urls.length > 0) return true;
   const editorialWorkCount = countEditorialBibliographyWorks(record.articles);
   const missingPortrait = !record.avatar_r2_key && !record.avatar_source_url;
   const needsBackfill = editorialWorkCount < MIN_SUFFICIENT_ARTICLES || missingPortrait;
