@@ -7731,7 +7731,10 @@ async function finalizeAndPersistAuthorRecord(
     if ((edge as { disposition?: string }).disposition === "negative_verified") return false;
     if (edge.corroborated === false) return true;
     if (cause) return true;
-    if (edge.recall_exhausted === false) return true;
+    // An corroborated bibliographic source whose recall was never positively exhausted
+    // is an ACTIVE open source — absence of evidence is not evidence of exhaustion.
+    // Only positive exhaustion (including zero-work positive-empty) closes it.
+    if (edge.recall_exhausted !== true) return true;
     return false;
   });
   // Positive closure evidence is strictly per-source structured state: archive-walk
@@ -7739,14 +7742,28 @@ async function finalizeAndPersistAuthorRecord(
   // terminal proof. deepDiscoveryCompleted (Firecrawl/cross-web search success) is
   // discovery-progress only — it can never prove bibliographic exhaustion, since a
   // sliding latest-N feed plus a successful search would otherwise masquerade as complete.
-  const closurePositiveEvidence =
-    closureEdges.some((edge) => edge && edge.recall_exhausted === true) ||
-    mergedLedgers.fetchedPageUrls.some((url) =>
-      /\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive/.test(url)
-    ) ||
-    mergedLedgers.fetchedPageUrls.some((url) =>
-      /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
-    );
+  // Per-source closure model: positive evidence is scoped to the PRIMARY bibliographic
+  // source (the author's own feed/archive host) and can never leak across platforms. An
+  // exhausted X edge does not prove a personal blog's sliding RSS is exhaustive — each
+  // active source closes on its own evidence or stays open.
+  // Primary-source positive evidence:
+  //  - the machine-readable archive API / pagination of the primary publication was
+  //    walked to terminal (cursor/page evidence in the fetched ledger), or
+  //  - the primary-domain edge itself exhausted (X numeric enumeration on x.com seeds,
+  //    primary publisher deep-archive walk with recall_exhausted), or
+  //  - positive-zero: an exhausted edge on the primary domain with zero works.
+  const primaryDomainEvidence = closureEdges.some((edge) => {
+    if (!edge || edge.recall_exhausted !== true) return false;
+    const edgeDomain = String(edge.publisher_domain || "").toLowerCase();
+    const primary = String(params.domain || "").toLowerCase();
+    return edgeDomain === primary || edgeDomain.endsWith(`.${primary}`) || primary.endsWith(`.${edgeDomain}`);
+  });
+  const walkedPrimaryArchiveApi = mergedLedgers.fetchedPageUrls.some((url) =>
+    /\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive/.test(url)
+  ) || mergedLedgers.fetchedPageUrls.some((url) =>
+    /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
+  );
+  const closurePositiveEvidence = primaryDomainEvidence || walkedPrimaryArchiveApi;
   const positiveBibliographicClosure =
     closureLedgerDrained && !closureHasOpenEdge && closurePositiveEvidence;
 
