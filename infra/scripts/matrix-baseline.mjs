@@ -386,7 +386,7 @@ async function baselineNewYorker(seed) {
   // exposed in window.__PRELOADED_STATE__.transformed.recentWork.
   let nextUrl = `https://www.newyorker.com/contributors/${slug}`;
   while (nextUrl && pageCount < MAX_PAGES) {
-    if (pageCount > 0) await new Promise((r) => setTimeout(r, 800));
+    if (pageCount > 0) await new Promise((r) => setTimeout(r, 400));
     pageCount += 1;
     let html;
     try {
@@ -401,17 +401,22 @@ async function baselineNewYorker(seed) {
     const rw = data?.transformed?.recentWork || {};
     if (total === null && typeof rw.total === "number") total = rw.total;
     for (const item of rw.items || []) {
-      const permalink = typeof item?.url === "string" ? item.url : typeof item?.permalink === "string" ? item.permalink : null;
-      if (!permalink) continue;
+      const raw = typeof item?.url === "string" ? item.url : typeof item?.permalink === "string" ? item.permalink : null;
+      if (!raw) continue;
+      const permalink = raw.startsWith("http") ? raw : `https://www.newyorker.com${raw}`;
       const key = normUrl(permalink);
       if (seen.has(key)) continue;
       seen.add(key);
       urls.push(permalink);
     }
     const np = rw.nextPage;
-    nextUrl = typeof np === "string" && np ? np : (np && typeof np.url === "string" ? np.url : null);
-    if (nextUrl && nextUrl === rw.__lastUrl) break;
+    const npRaw = typeof np === "string" && np ? np : (np && typeof np.url === "string" ? np.url : null);
+    const npResolved = npRaw ? (npRaw.startsWith("http") ? npRaw : `https://www.newyorker.com${npRaw}`) : null;
+    if (npResolved === nextUrl) break; // chain not advancing — never loop forever
+    nextUrl = npResolved;
   }
+  // Items on a /contributors/{slug} archive are exact-author by construction (no byline
+  // field needed); exhaustion = collected >= the archive's own declared total.
   const exhaustive = failure === null && total !== null && urls.length >= total;
   return {
     source: "independent_newyorker_preloaded_state",
