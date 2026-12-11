@@ -1816,7 +1816,11 @@ export async function saveAuthorRegistryRecord(
   }
 
   // 4. Bare personal-site key ONLY when explicitly verified as personal site (NEVER for multi-author!)
-  if (record.is_personal_site === true) {
+  // Multi-tenant UGC hosts (x.com etc.) must never own a bare site key even if the
+  // enrichment path flags personal-site semantics: any two authors on the host would
+  // overwrite each other's identity through it.
+  const bareSiteKeySuppressed = /(?:^|\.)x\.com$|(?:^|\.)twitter\.com$/i.test(record.domain);
+  if (record.is_personal_site === true && !bareSiteKeySuppressed) {
     const siteKey = authorRegistryPersonalSiteKey(record.domain);
     if (!writtenCompositeKeys.has(siteKey)) {
       writes.push(bucket.put(siteKey, serialized, jsonMeta));
