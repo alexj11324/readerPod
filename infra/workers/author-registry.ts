@@ -2458,6 +2458,25 @@ export async function saveAuthorRegistryRecord(
         ...mergeAuthorRecordsForReconciliation(winnerRecord, finalRecord),
         updated_at: finalRecord.updated_at,
       };
+      // Final-catalog invariants must hold in the convergence path exactly as in the main
+      // path: recompute works_snapshot_hash over the merged catalog and carry the destructive
+      // revision forward (monotonic max, incremented if any canonical work disappears).
+      {
+        const fp = mergedWinner.articles.map(canonicalWorkKey).sort().join("\n");
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fp));
+        mergedWinner.works_snapshot_hash = Array.from(new Uint8Array(digest).slice(0, 16))
+          .map((byte) => byte.toString(16).padStart(2, "0"))
+          .join("");
+        const priorKeys = new Set((winnerRecord.articles || []).map(canonicalWorkKey));
+        const finalKeys = new Set(mergedWinner.articles.map(canonicalWorkKey));
+        let destructive = false;
+        for (const key of priorKeys) if (!finalKeys.has(key)) { destructive = true; break; }
+        const baseRev = Math.max(
+          typeof winnerRecord.works_reconcile_revision === "number" ? winnerRecord.works_reconcile_revision : 0,
+          typeof finalRecord.works_reconcile_revision === "number" ? finalRecord.works_reconcile_revision : 0
+        );
+        mergedWinner.works_reconcile_revision = destructive ? baseRev + 1 : baseRev;
+      }
       const winnerSerialized = JSON.stringify(mergedWinner);
       const tombstone = JSON.stringify({ alias_of: mergedWinner.author_id, updated_at: finalRecord.updated_at } satisfies AuthorIdAliasPointer);
       const convergeWrites: Array<Promise<unknown>> = [
