@@ -2726,25 +2726,8 @@ export function extractArticlesFromHtml(
     .replace(/<menu\b[^>]*>[\s\S]*?<\/menu>/gi, " ");
   const mainArticles = extractArticlesFromHtmlChunk(withoutChrome, pageUrl, domain, sourceName, options);
   attachArchiveCardAuthorEvidence(html, pageUrl, mainArticles, options?.authorName);
-  // Attribution invariant enforced at the extraction boundary itself — every shallow HTML
-  // ingestion call site is covered systematically, not just one. On multi-author surfaces
-  // (isPersonalSite=false) a row is admissible ONLY when exact author evidence exists:
-  // exact author_name or exact byline match. Author archive pages carry sitewide and
-  // recommendation links; without this, related-story rows persist as wrong-author works
-  // (real Vox contamination: Kenny Torrella/Eric Levitz rows on Constance Grady's archive).
-  const enforceExactAttribution = (articles: ResolvedAuthorArticle[]): ResolvedAuthorArticle[] => {
-    if (options?.isPersonalSite !== false) return articles;
-    const target = normalizedExactPersonName(options?.authorName);
-    if (!target) return [];
-    return articles.filter((article) => {
-      if (normalizedExactPersonName(article.author_name) === target) return true;
-      const bylines = Array.isArray(article.byline_authors) ? article.byline_authors : [];
-      return bylines.some((name) => normalizedExactPersonName(name) === target);
-    });
-  };
-  const admittedMain = enforceExactAttribution(mainArticles);
-  if (admittedMain.length >= 3) return admittedMain;
-  if (options?.isPersonalSite === false) return admittedMain;
+  if (mainArticles.length >= 3) return mainArticles;
+  if (options?.isPersonalSite === false) return mainArticles;
   const fallbackArticles = extractArticlesFromHtmlChunk(html, pageUrl, domain, sourceName, options);
   attachArchiveCardAuthorEvidence(html, pageUrl, fallbackArticles, options?.authorName);
   return fallbackArticles;
@@ -5630,6 +5613,21 @@ export async function discoverPersonalWebsiteForWriter(
   const page = await fetchHtmlWithTimeout(homepageUrl.toString(), FAST_PROFILE_PROBE_TIMEOUT_MS);
   if (!page || !page.html) return null;
   if (DOMAIN_PARKING_RE.test(page.html.slice(0, 16_000))) return null;
+
+  // Positive ownership gate (defense-in-depth): an author-archive/profile URL path shape
+  // (/authors/<slug>, /profile/<slug>, /contributors/<slug>, /by/<slug> …) is structural
+  // proof of a multi-author publisher surface — such a URL must never be probed as a
+  // personal homepage no matter what the caller passes or the title contains. Real
+  // contamination vector: warm revalidation passing a Vox author archive as seedHomepageUrl
+  // caused sitewide recommendation rows to persist as wrong-author works.
+  try {
+    const probePath = new URL(page.finalUrl).pathname.toLowerCase();
+    if (/\/(?:authors?|contributors?|writers?|people|profiles?|by|staff|team|columnists?)\/[a-z0-9-]+/.test(probePath)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
 
   const signals = extractSignalsFromHtml(page.html, page.finalUrl, authorName);
   const titleCheck =
@@ -11908,10 +11906,29 @@ export async function fetchIncrementalArchivePage(
     // evidence (author_name / byline_authors exact match); sitewide/recommendation links on
     // author archive pages otherwise enter as wrong-author works (real Vox regression).
     const exactTarget = context.isPersonalSite ? null : normalizedExactPersonName(context.authorName);
+    // Structure-aware attribution (author-archive main column): when the page URL itself is
+    // the author's archive (/authors/<slug>, /profile/<slug>, … matching their name), the
+    // main content stream is their bibliography by construction — per-card bylines are
+    // legitimately omitted there. Rail/recommendation surface is excluded upstream by card
+    // hygiene; what remains is authored-by-construction. Off-archive surfaces still require
+    // exact card evidence.
+    const pageIsOwnAuthorArchive = (() => {
+      if (!exactTarget) return false;
+      try {
+        const path = new URL(finalUrl).pathname.toLowerCase();
+        const m = /\/(?:authors?|contributors?|writers?|people|profiles?|by|staff|team|columnists?)\/([a-z0-9-]+)/.exec(path);
+        if (!m) return false;
+        const slugName = m[1].replace(/-/g, " ").replace(/\s+/g, "");
+        return slugName === exactTarget.replace(/\s+/g, "");
+      } catch {
+        return false;
+      }
+    })();
     const cleanHtmlArticles = rawHtmlArticles
       .filter((art) => isCleanAuthorWorkItem(art, cleanOptions))
       .filter((art) => {
         if (!exactTarget) return true;
+        if (pageIsOwnAuthorArchive) return true;
         if (normalizedExactPersonName(art.author_name) === exactTarget) return true;
         const bylines = Array.isArray(art.byline_authors) ? art.byline_authors : [];
         return bylines.some((name) => normalizedExactPersonName(name) === exactTarget);

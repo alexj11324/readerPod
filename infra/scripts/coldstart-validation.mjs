@@ -275,7 +275,10 @@ async function main() {
             domain: rec.domain,
             authorName: rec.display_name,
             authorId: rec.author_id || null,
-            homepageUrl: rec.profile_url || `https://${rec.domain}/`,
+            // Production-shaped queue semantics: homepageUrl is the site ROOT or candidate
+            // homepage, NEVER rec.profile_url — a publisher author-archive URL must never be
+            // probed as a personal homepage (real wrong-author contamination vector).
+            homepageUrl: `https://${rec.domain}/`,
             feedUrl: rec.feed_url || null,
             trigger: "incomplete_revalidate",
             disablePaidFallback: true,
