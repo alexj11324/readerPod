@@ -2715,7 +2715,8 @@ export function extractArticlesFromHtml(
 
 async function fetchJsonWithTimeout(
   targetUrl: string,
-  timeoutMs: number = PAGE_FETCH_TIMEOUT_MS
+  timeoutMs: number = PAGE_FETCH_TIMEOUT_MS,
+  statusOut?: { status?: number }
 ): Promise<{ json: unknown; finalUrl: string; headers: Headers } | null> {
   try {
     let currentUrl = targetUrl;
@@ -2751,10 +2752,12 @@ async function fetchJsonWithTimeout(
         continue;
       }
       if (!resp.ok) {
+        if (statusOut) statusOut.status = resp.status;
         noteOriginHttpResult(currentUrl, resp.status, resp.headers.get("retry-after"));
         await resp.body?.cancel().catch(() => {});
         return null;
       }
+      if (statusOut) statusOut.status = resp.status;
       noteOriginHttpResult(currentUrl, resp.status);
       const contentType = (resp.headers.get("content-type") || "").toLowerCase();
       if (contentType && !contentType.includes("json")) {
@@ -3043,6 +3046,15 @@ function ghostApiPostsToArticles(
   return articles;
 }
 
+
+// A definitive negative answer (404/410) proves the platform archive endpoint does not
+// exist on this site and must NOT be ledgered as incomplete recall. Only transient or
+// environmental failures (429/5xx/timeout/network/403 egress blocks) belong in the
+// continuation ledger, because they say nothing about the archive's existence.
+function isDefinitiveArchiveProbeNegative(status: number | undefined): boolean {
+  return status === 404 || status === 410;
+}
+
 interface SubstackArchivePost {
   canonical_url?: string;
   title?: string;
@@ -3118,6 +3130,7 @@ function substackPostsToArticles(
       published_at: typeof post.post_date === "string" ? post.post_date : null,
       summary: typeof post.description === "string" ? post.description.trim().slice(0, 500) : null,
       cover_image_url: typeof post.cover_image === "string" ? post.cover_image : null,
+      content_kind: post.type === "podcast" ? "podcast" : "newsletter",
       source_domain: domain,
       source_name: sourceName,
       evidence_url: post.evidencePageUrl || evidencePageUrl,
@@ -3139,13 +3152,18 @@ async function discoverSubstackArchiveApiArticles(
   }
   const firstUrl = substackArchiveEndpoint(canonicalOrigin, null);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
-  const first = await fetchJsonWithTimeout(firstUrl, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
+  const ssStatus: { status?: number } = {};
+  const first = await fetchJsonWithTimeout(firstUrl, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS, ssStatus);
   const firstJson = first?.json as { posts?: unknown; nextCursor?: unknown } | null;
   if (!first || !firstJson || !Array.isArray(firstJson.posts)) {
     // A failed first probe is not proof of a small archive: fail closed into the
     // incomplete ledger so continuation waves can retry instead of freezing at the
     // feed first-page cap.
-    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [firstUrl] };
+    return {
+      articles: [],
+      fetchedUrls: [],
+      incompleteArchiveUrls: isDefinitiveArchiveProbeNegative(ssStatus.status) ? [] : [firstUrl],
+    };
   }
 
   const pages: Array<{ json: { posts?: unknown; nextCursor?: unknown }; finalUrl: string }> = [
@@ -3197,10 +3215,15 @@ async function discoverGhostApiArticles(
   if (!apiKey) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
   const firstUrl = ghostApiPostsEndpoint(canonicalOrigin, apiKey, 1);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
-  const first = await fetchJsonWithTimeout(firstUrl, GHOST_ARCHIVE_PAGE_TIMEOUT_MS);
+  const ghostStatus: { status?: number } = {};
+  const first = await fetchJsonWithTimeout(firstUrl, GHOST_ARCHIVE_PAGE_TIMEOUT_MS, ghostStatus);
   const firstJson = first?.json as { posts?: unknown; meta?: { pagination?: { pages?: unknown } } } | null;
   if (!first || !firstJson || !Array.isArray(firstJson.posts)) {
-    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+    return {
+      articles: [],
+      fetchedUrls: [],
+      incompleteArchiveUrls: isDefinitiveArchiveProbeNegative(ghostStatus.status) ? [] : [firstUrl],
+    };
   }
 
   const totalPages = Number(firstJson.meta?.pagination?.pages || 1);
@@ -3245,8 +3268,15 @@ async function discoverWordPressApiArticles(
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[] }> {
   const firstUrl = wordPressPostsEndpoint(canonicalOrigin, 1);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
-  const first = await fetchJsonWithTimeout(firstUrl, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
-  if (!first || !Array.isArray(first.json)) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: firstUrl ? [firstUrl] : [] };
+  const wpStatus: { status?: number } = {};
+  const first = await fetchJsonWithTimeout(firstUrl, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS, wpStatus);
+  if (!first || !Array.isArray(first.json)) {
+    return {
+      articles: [],
+      fetchedUrls: [],
+      incompleteArchiveUrls: !isDefinitiveArchiveProbeNegative(wpStatus.status) && firstUrl ? [firstUrl] : [],
+    };
+  }
 
   const totalPagesHeader = Number(first.headers.get("x-wp-totalpages") || "1");
   const maxPages = Math.max(1, Math.min(Math.ceil(MAX_PERSISTED_AUTHOR_ARTICLES / 100), Number.isFinite(totalPagesHeader) ? totalPagesHeader : 1));
