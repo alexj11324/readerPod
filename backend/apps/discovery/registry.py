@@ -36,7 +36,7 @@ from apps.extraction.security import (
     canonicalize_url,
     detect_source_type,
 )
-from apps.library.models import CanonicalArticle
+from apps.library.models import CanonicalArticle, LibraryItem
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
@@ -1199,13 +1199,20 @@ def _heal_stale_author_bibliography_catalog_items(author: AuthorProfile, catalog
         if not evidence_rows:
             externally_corroborated = True
         article = item.article
+        if externally_corroborated:
+            # Independently sourced entries keep their byline and row: the stale-snapshot
+            # prune must not strip attribution from evidence it does not own.
+            continue
         attribution_empty = _remove_author_attribution(item, article, author.display_name)
-        if externally_corroborated or not attribution_empty:
+        if not attribution_empty:
             continue
         article_id = article.pk
         item.delete()
         if not CatalogItem.objects.filter(article_id=article_id).exists():
-            CanonicalArticle.objects.filter(pk=article_id).delete()
+            # Never delete an article a reader has saved: LibraryItem cascades on article
+            # deletion, which would silently destroy library saves.
+            if not LibraryItem.objects.filter(article_id=article_id).exists():
+                CanonicalArticle.objects.filter(pk=article_id).delete()
 
 
 def _author_name_matches(entries: Iterable[Any], display_name: str) -> bool:

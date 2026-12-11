@@ -131,6 +131,24 @@ export function extractPublisherLinkCandidates(
       continue;
     }
     if (!host || host.includes("bsky.app") || host.includes("substack.com")) continue;
+    // Fail closed on non-public destinations: links come from untrusted social posts and
+    // enrichment fetches them server-side, so only canonical public http(s) web hosts pass.
+    let scheme = "";
+    try {
+      scheme = new URL(link.uri).protocol;
+    } catch {
+      continue;
+    }
+    if (scheme !== "https:" && scheme !== "http:") continue;
+    if (
+      host === "localhost" ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      host.endsWith(".lan") ||
+      /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+      host.includes(":") ||
+      host.startsWith("[")
+    ) continue;
     const articleLike = /\/(?:\d{4}|culture|opinion|news|article|story|the-lede|magazine|books|arts|contributors?\/[^/]+\/.)/.test(link.uri)
       || /\/20\d{2}\//.test(link.uri);
     if (!articleLike) continue;
