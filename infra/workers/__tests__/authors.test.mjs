@@ -5102,3 +5102,26 @@ describe("fail-closed feed probe", () => {
     assert.equal(result.reason, "verified_personal_site");
   });
 });
+
+
+describe("registry article normalization preserves first-party bylines", () => {
+  it("keeps explicit byline_authors through normalization", async () => {
+    const { normalizeRegistryArticle } = await import("../author-registry.ts");
+    const normalized = normalizeRegistryArticle({
+      title: "Post",
+      url: "https://thediff.co/archive/post/",
+      byline_authors: ["Byrne Hobart"],
+      evidence_url: "https://thediff.co/ghost/api/content/posts/",
+    });
+    assert.deepEqual(normalized.byline_authors, ["Byrne Hobart"]);
+  });
+
+  it("omits byline_authors when absent rather than fabricating ownership evidence", async () => {
+    const { normalizeRegistryArticle } = await import("../author-registry.ts");
+    const normalized = normalizeRegistryArticle({
+      title: "Post",
+      url: "https://example.com/post/",
+    });
+    assert.equal(normalized.byline_authors, undefined);
+  });
+});
