@@ -923,7 +923,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     }
   });
 
-  it("fetchFreePodcastEpisodesForAuthor queries free iTunes API with strict exact-author matching and zero API key", async () => {
+  it("fetchFreePodcastEpisodesForAuthor keeps host ownership evidence and rejects guest-only podcast matches", async () => {
     const originalFetch = globalThis.fetch;
     let calledUrl = "";
     try {
@@ -934,8 +934,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
           results: [
             {
               trackName: "Moneyland and Kleptocracy with Oliver Bullough",
-              collectionName: "Longform Podcast",
-              artistName: "Longform",
+              collectionName: "The Oliver Bullough Show",
+              artistName: "Oliver Bullough",
               shortDescription: "Journalist Oliver Bullough joins the show.",
               releaseDate: "2026-10-12T10:00:00Z",
               trackViewUrl: "https://podcasts.apple.com/us/podcast/longform/id100?i=5001",
@@ -978,15 +978,13 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
           "https://itunes.apple.com/search?media=podcast&entity=podcastEpisode&term=Oliver%20Bullough&limit=10"
         )
       );
-      assert.equal(episodes.length, 2, "Must strictly keep only exact full-name author matches");
+      assert.equal(episodes.length, 1, "Guest mentions in episode titles/descriptions are not author-work evidence");
       assert.equal(episodes[0].content_kind, "podcast");
       assert.equal(episodes[0].audio_url, "https://media.longform.example/ep-5001.mp3");
       assert.equal(episodes[0].cover_image_url, "https://is1-ssl.mzstatic.com/image/thumb/longform600.jpg");
       assert.equal(episodes[0].reading_time_minutes, 52);
       assert.equal(episodes[0].source_domain, "podcasts.apple.com");
-      assert.equal(episodes[0].source_name, "Longform Podcast");
-      assert.equal(episodes[1].content_kind, "podcast");
-      assert.equal(episodes[1].audio_url, "https://media.fcw.example/ep-5002.mp3");
+      assert.equal(episodes[0].source_name, "The Oliver Bullough Show");
 
       // Single-word name skips network call cleanly
       calledUrl = "";

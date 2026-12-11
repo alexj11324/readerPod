@@ -2508,9 +2508,9 @@ function cleanPodcastDescription(raw: string | null | undefined): string | null 
 }
 
 /**
- * Queries Apple's free, keyless iTunes Podcast Search API for episodes featuring or hosted by
- * `authorName`. Enforces strict exact full-name phrase matching in episode title, show name,
- * artist name, or episode description to prevent unrelated hits.
+ * Queries Apple's free, keyless iTunes Podcast Search API for episodes hosted by
+ * `authorName`. Enforces exact full-name matching in show or artist metadata; episode
+ * descriptions and guest mentions are not enough to attribute a work.
  */
 export async function fetchFreePodcastEpisodesForAuthor(
   authorName: string,
@@ -2556,12 +2556,12 @@ export async function fetchFreePodcastEpisodesForAuthor(
       const title = (item.trackName || "").trim();
       if (!title) continue;
 
+      // Episode titles and descriptions usually mean the person was interviewed or mentioned,
+      // not that they authored/produced the episode. Only show/channel ownership metadata is
+      // positive host evidence; guest-only text is fail-closed rather than bibliography evidence.
       const matchesAuthor =
-        containsExactAuthorNameMatch(title, normalizedTarget) ||
         containsExactAuthorNameMatch(item.collectionName || "", normalizedTarget) ||
-        containsExactAuthorNameMatch(item.artistName || "", normalizedTarget) ||
-        containsExactAuthorNameMatch(item.shortDescription || "", normalizedTarget) ||
-        containsExactAuthorNameMatch(item.description || "", normalizedTarget);
+        containsExactAuthorNameMatch(item.artistName || "", normalizedTarget);
       if (!matchesAuthor) continue;
 
       const rawPageUrl = (
