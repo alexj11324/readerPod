@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, test } from "node:test";
 import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
   catalogCandidateToColdStart,
@@ -28,6 +28,7 @@ import {
   runColdStartAuthorSelection,
   sourceDirectoryEntryToColdStartCandidate,
   selectColdStartCandidates,
+  claimColdStartRun,
 } from "../author-cold-start.ts";
 import {
   authorRegistryByCompositeKey,
@@ -41,18 +42,27 @@ import {
 
 function createMemoryR2() {
   const store = new Map();
+  let etagCounter = 0;
   return {
     store,
     async get(key) {
       const entry = store.get(key);
       if (!entry) return null;
       return {
+        etag: entry.etag,
         async json() { return JSON.parse(entry.value); },
         async text() { return entry.value; },
       };
     },
-    async put(key, value) {
-      store.set(key, { value: String(value) });
+    async put(key, value, options) {
+      const existing = store.get(key);
+      const onlyIf = options?.onlyIf;
+      if (onlyIf?.etagMatches && existing?.etag !== onlyIf.etagMatches) return null;
+      if (onlyIf instanceof Headers && onlyIf.get("if-none-match") === "*" && existing) return null;
+      etagCounter += 1;
+      const entry = { value: String(value), etag: `etag-${etagCounter}` };
+      store.set(key, entry);
+      return { etag: entry.etag };
     },
     async delete(keys) {
       for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
@@ -2475,4 +2485,89 @@ it("rejects publication-shaped curated source-directory names", () => {
   assert.equal(candidate, null);
 });
 
+});
+
+// ---------------------------------------------------------------------------
+// Duplicate-delivery claim-once regression (Alex review): same runId delivered
+// concurrently must be claimed exactly once; retry after partial downstream
+// must be able to reclaim a failed/stale receipt and finish.
+// ---------------------------------------------------------------------------
+
+test("claimColdStartRun: concurrent same-runId deliveries are claimed exactly once", async () => {
+  const bucket = createMemoryR2();
+  const results = await Promise.all([
+    claimColdStartRun(bucket, "run-concurrent", "2026-12-11T00:00:00Z"),
+    claimColdStartRun(bucket, "run-concurrent", "2026-12-11T00:00:00Z"),
+    claimColdStartRun(bucket, "run-concurrent", "2026-12-11T00:00:00Z"),
+  ]);
+  const claimed = results.filter((r) => r === "claimed").length;
+  assert.equal(claimed, 1, `exactly one claimant must win, got ${claimed}`);
+  const losers = results.filter((r) => r === "owned_by_other").length;
+  assert.equal(losers, 2);
+});
+
+test("claimColdStartRun: fresh running receipt blocks duplicate; failed receipt is reclaimable", async () => {
+  const bucket = createMemoryR2();
+  const first = await claimColdStartRun(bucket, "run-states", "2026-12-11T00:00:00Z");
+  assert.equal(first, "claimed");
+  // A second delivery while the first is actively running must not double-process.
+  const dup = await claimColdStartRun(bucket, "run-states", "2026-12-11T00:00:00Z");
+  assert.equal(dup, "owned_by_other");
+
+  // Simulate the first attempt crashing after partial downstream dispatch: receipt
+  // transitions to failed, and the queue retry must be able to reclaim and finish.
+  const key = "authors/cold-start/v1/runs/run-states.status.json";
+  const obj = await bucket.get(key);
+  const status = await obj.json();
+  status.state = "failed";
+  await bucket.put(key, JSON.stringify(status));
+  const retry = await claimColdStartRun(bucket, "run-states", "2026-12-11T00:00:00Z");
+  assert.equal(retry, "claimed", "failed receipt must be reclaimable by retry");
+
+  // Completed runs are never reprocessed.
+  const obj2 = await bucket.get(key);
+  const done = await obj2.json();
+  done.state = "completed";
+  await bucket.put(key, JSON.stringify(done));
+  const afterDone = await claimColdStartRun(bucket, "run-states", "2026-12-11T00:00:00Z");
+  assert.equal(afterDone, "already_completed");
+});
+
+test("claimColdStartRun: stale running receipt beyond TTL is reclaimable via CAS", async () => {
+  const bucket = createMemoryR2();
+  const key = "authors/cold-start/v1/runs/run-stale.status.json";
+  const staleStarted = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  await bucket.put(key, JSON.stringify({
+    schema_version: 1,
+    run_id: "run-stale",
+    state: "running",
+    requested_at: staleStarted,
+    started_at: staleStarted,
+  }));
+  const reclaim = await claimColdStartRun(bucket, "run-stale", "2026-12-11T01:00:00Z");
+  assert.equal(reclaim, "claimed", "stale running receipt must be reclaimable");
+  const obj = await bucket.get(key);
+  const status = await obj.json();
+  assert.equal(status.state, "running");
+});
+
+test("enqueueAuthorEnrichJob: retry after partial downstream does not duplicate sends", async () => {
+  // Partial-dispatch retry regression: a cold-start run that dispatched some downstream
+  // enrich jobs then crashed is retried; stable downstream idempotency + dedup cooldown
+  // must absorb the redispatch so authors are not double-processed.
+  const bucket = createMemoryR2();
+  const queue = createMemoryQueue();
+  const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+  const job = {
+    domain: "example.com",
+    authorName: "Dana Reyes",
+    trigger: "cold_start",
+  };
+  const first = await enqueueAuthorEnrichJob(env, job);
+  assert.equal(first.enqueued, true);
+  const redispatch = await enqueueAuthorEnrichJob(env, job);
+  assert.equal(redispatch.enqueued, false, "redispatch within cooldown must be absorbed");
+  assert.equal(redispatch.reason, "dedup_cooldown");
+  assert.equal(queue.sent.length, 1, "exactly one downstream message may be sent");
+  assert.ok(queue.sent[0].idempotencyKey.startsWith("author-enrich:example.com:"));
 });

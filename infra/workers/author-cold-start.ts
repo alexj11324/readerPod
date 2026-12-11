@@ -132,6 +132,76 @@ async function writeColdStartRunStatus(bucket: R2Bucket | undefined, status: Col
   });
 }
 
+/**
+ * Maximum wall-clock a cold-start run may execute before its `running` receipt is
+ * considered abandoned and reclaimable. Generous versus the bounded selection budget.
+ */
+const COLD_START_CLAIM_TTL_MS = 45 * 60 * 1000;
+
+function coldStartClaimWriteOptions(priorObject: R2ObjectBody | null): R2PutOptions {
+  const etag = priorObject?.etag || priorObject?.httpEtag?.replace(/^W\//, "");
+  return {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+    // Same task-claim primitive as discover-metadata/jev: If-None-Match:* create-if-absent,
+    // etagMatches CAS for reclaiming a stale/failed receipt. Test doubles without ETags fall
+    // back to an unconditional write; production R2 always exposes an ETag.
+    onlyIf: etag ? { etagMatches: etag } : priorObject ? undefined : new Headers({ "if-none-match": "*" }),
+  };
+}
+
+export type ColdStartClaimOutcome = "claimed" | "already_completed" | "owned_by_other" | "no_bucket";
+
+/**
+ * Atomically claim exclusive execution of one runId. The R2 receipt is NOT treated as a
+ * distributed lock by inspection alone: the claim is a conditional write, so exactly one
+ * concurrent delivery can win create-if-absent or stale-receipt CAS. Reclaim is allowed
+ * only when the prior receipt is `failed` or its `running` state is older than the claim
+ * TTL — a fresh `running` receipt means another delivery actively owns the run.
+ */
+export async function claimColdStartRun(
+  bucket: R2Bucket | undefined,
+  runId: string,
+  requestedAt: string
+): Promise<ColdStartClaimOutcome> {
+  if (!bucket) return "no_bucket";
+  let priorObject: R2ObjectBody | null = null;
+  let prior: ColdStartRunStatus | null = null;
+  try {
+    priorObject = await bucket.get(coldStartRunStatusKey(runId));
+    prior = priorObject ? ((await priorObject.json()) as ColdStartRunStatus) : null;
+  } catch {
+    // A malformed or unavailable status object must not prevent the queued run from executing.
+    priorObject = null;
+    prior = null;
+  }
+  if (prior?.state === "completed") return "already_completed";
+  if (prior?.state === "running") {
+    const started = Date.parse(prior.started_at || prior.requested_at || "");
+    const fresh = Number.isFinite(started) && Date.now() - started < COLD_START_CLAIM_TTL_MS;
+    if (fresh) return "owned_by_other";
+  }
+  // `queued` is the dispatcher's own pre-dispatch receipt (not a competing processor's
+  // claim) and `failed` means the prior attempt terminated: both are CAS-claimable below.
+  const claimed: ColdStartRunStatus = {
+    schema_version: 1,
+    run_id: runId,
+    state: "running",
+    requested_at: requestedAt,
+    started_at: new Date().toISOString(),
+  };
+  try {
+    const result = await bucket.put(
+      coldStartRunStatusKey(runId),
+      JSON.stringify(claimed),
+      coldStartClaimWriteOptions(priorObject)
+    );
+    if (result === null) return "owned_by_other"; // conditional write lost the race
+  } catch {
+    return "owned_by_other";
+  }
+  return "claimed";
+}
+
 
 interface SubstackPerson {
   id?: unknown;
@@ -4586,26 +4656,13 @@ export async function processAuthorColdStartQueueMessage(
     return;
   }
   const bucket = env.CONTENT_BUCKET;
-  if (bucket) {
-    try {
-      const existingObject = await bucket.get(coldStartRunStatusKey(body.runId));
-      const existing = existingObject ? await existingObject.json() as ColdStartRunStatus : null;
-      if (existing?.state === "completed") {
-        message.ack();
-        return;
-      }
-    } catch {
-      // A malformed or unavailable status object must not prevent the queued run from executing.
-    }
+  const claim = await claimColdStartRun(bucket, body.runId, body.requestedAt || new Date().toISOString());
+  if (claim === "already_completed" || claim === "owned_by_other") {
+    // Duplicate delivery claimed once: the winner processes; losers ack without dispatching.
+    message.ack();
+    return;
   }
   const startedAt = new Date().toISOString();
-  await writeColdStartRunStatus(bucket, {
-    schema_version: 1,
-    run_id: body.runId,
-    state: "running",
-    requested_at: body.requestedAt || startedAt,
-    started_at: startedAt,
-  });
   try {
     const manifest = await runColdStartAuthorSelection(env, {
       ...(body.options || {}),
