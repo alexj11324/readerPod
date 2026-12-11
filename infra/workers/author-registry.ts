@@ -1990,10 +1990,35 @@ export async function saveAuthorRegistryRecord(
         Array.from(new Set([...(a || []), ...(b || [])])).slice(0, cap);
       const pickRicher = <T>(a: T | null | undefined, b: T | null | undefined): T | null =>
         (a !== null && a !== undefined && a !== "") ? a : (b !== null && b !== undefined && b !== "") ? b : null;
+      // Scalar field merge invariants — terminal truth is monotonic:
+      //  * boolean closure flags OR-merge (once complete, always complete)
+      //  * enrichment status: terminal states rank higher than partial states
+      //  * telemetry/discovery objects: prefer the side with more evidence keys
+      //  * reconciliation revision/hash: the HIGHER revision wins (never regress)
+      const orFlag = (a?: boolean | null, b?: boolean | null) => a === true || b === true ? true : (a ?? b ?? undefined);
+      const statusRank = (v?: string | null) =>
+        v === "exhausted" || v === "complete" || v === "verified" ? 3 : v === "partial" ? 2 : v ? 1 : 0;
+      const betterStatus = (a?: string | null, b?: string | null) =>
+        statusRank(a) >= statusRank(b) ? a : b;
+      const revA = typeof winnerRecord.works_reconcile_revision === "number" ? winnerRecord.works_reconcile_revision : 0;
+      const revB = typeof normalizedRecord.works_reconcile_revision === "number" ? normalizedRecord.works_reconcile_revision : 0;
       reconciledRecord = {
         ...winnerRecord,
         ...normalizedRecord,
         author_id: winnerRecord.author_id,
+        bibliography_exhausted: orFlag(winnerRecord.bibliography_exhausted, normalizedRecord.bibliography_exhausted),
+        x_articles_enumeration_complete: orFlag(
+          (winnerRecord as { x_articles_enumeration_complete?: boolean }).x_articles_enumeration_complete,
+          (normalizedRecord as { x_articles_enumeration_complete?: boolean }).x_articles_enumeration_complete
+        ),
+        enrichment_status: (betterStatus(winnerRecord.enrichment_status, normalizedRecord.enrichment_status) || normalizedRecord.enrichment_status || winnerRecord.enrichment_status) as typeof normalizedRecord.enrichment_status,
+        identity_conflict: orFlag(winnerRecord.identity_conflict, normalizedRecord.identity_conflict) ?? false,
+        works_reconcile_revision: Math.max(revA, revB),
+        avatar_attribution: pickRicher(normalizedRecord.avatar_attribution, winnerRecord.avatar_attribution),
+        avatar_license: pickRicher(normalizedRecord.avatar_license, winnerRecord.avatar_license),
+        avatar_source: pickRicher(normalizedRecord.avatar_source, winnerRecord.avatar_source) || winnerRecord.avatar_source || normalizedRecord.avatar_source,
+        rsshub_route: pickRicher(normalizedRecord.rsshub_route, winnerRecord.rsshub_route),
+        enrichment_layer: (winnerRecord.enrichment_layer || normalizedRecord.enrichment_layer) as typeof normalizedRecord.enrichment_layer,
         domain: winnerRecord.domain,
         normalized_name: winnerRecord.normalized_name || normalizedRecord.normalized_name,
         display_name: winnerRecord.display_name || normalizedRecord.display_name,
@@ -2092,30 +2117,61 @@ export async function saveAuthorRegistryRecord(
 
   await scheduleR2Write(options.ctx, Promise.all(writes));
 
-  // Post-write convergence pass (closes the concurrent-first-save race the pre-check cannot):
-  // once the winner generation is durable, rewrite every loser-side binding we can enumerate.
-  // Best-effort and idempotent — a failure here never invalidates the canonical write, and
-  // the next save of either generation converges again.
-  const reconciledLoserIds = loserAliasIds.filter((id) => id !== finalRecord.author_id.toLowerCase());
-  if (reconciledLoserIds.length > 0) {
-    try {
-      const convergenceWrites: Array<Promise<unknown>> = [];
-      for (let i = 0; i < reconciledLoserIds.length; i++) {
-        // (a) loser id itself is already tombstoned above; (b) scan is impossible in R2 without
-        // listing, so we converge the enumerable bindings: loser composite keys for the loser
-        // record's own domain+name now carry the winner generation (never divergent copies).
-        convergenceWrites.push(
-          bucket.put(
-            authorRegistryByCompositeKey(record.domain, record.normalized_name || record.display_name),
-            serialized,
-            jsonMeta
-          )
-        );
+  // Post-write read-back reconciliation (the real concurrent-race closure): the strong
+  // anchor keys are enumerable, so no R2 scan is needed. After this generation's writes are
+  // durable, read back each strong-anchor reverse pointer. If any pointer now names ANOTHER
+  // live canonical author (the concurrent sibling won the last-writer-wins index write),
+  // this generation is the loser: merge its works/evidence into the winner generation and
+  // tombstone our own id immediately, so no duplicate public author survives.
+  try {
+    const strongUrls = filterCanonicalSameAsUrls(finalRecord.same_as, finalRecord.domain, finalRecord.is_personal_site)
+      .filter((url) => /^https?:\/\/(?:www\.)?(?:bsky\.app\/profile\/|x\.com\/[A-Za-z0-9_]{1,15}\/?$|twitter\.com\/[A-Za-z0-9_]{1,15}\/?$|github\.com\/[A-Za-z0-9-]+\/?$)/i.test(url.replace(/\/+$/, "")));
+    for (const canonicalUrl of strongUrls.slice(0, 8)) {
+      const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
+      const idxKey = await authorRegistrySameAsKey(canonUrl);
+      const ptrObj = await bucket.get(idxKey);
+      if (!ptrObj) continue;
+      const ptr = (await ptrObj.json()) as { author_id?: string };
+      const otherId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "";
+      if (!otherId || otherId === finalRecord.author_id.toLowerCase()) continue;
+      const otherObj = await bucket.get(authorRegistryByIdKey(otherId));
+      if (!otherObj) continue;
+      const other = (await otherObj.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
+      // The other generation is the winner only if it is a live full record — never an alias.
+      if (!other || typeof other.alias_of === "string" || typeof other.author_id !== "string") continue;
+      // We are the loser: union our articles into the winner and tombstone our id.
+      const winnerRecord = other as AuthorRegistryRecord;
+      const seenUrls = new Set((winnerRecord.articles || []).map((a) => (a.url || "").toLowerCase()));
+      const mergedArticles = [...(winnerRecord.articles || [])];
+      for (const article of finalRecord.articles || []) {
+        const key = (article.url || "").toLowerCase();
+        if (key && !seenUrls.has(key)) {
+          seenUrls.add(key);
+          mergedArticles.push(article);
+        }
       }
-      await Promise.all(convergenceWrites);
-    } catch {
-      // convergence failure is non-fatal — next save reconverges
+      const mergedWinner: AuthorRegistryRecord = {
+        ...winnerRecord,
+        articles: mergedArticles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES),
+        article_count: Math.min(mergedArticles.length, MAX_PERSISTED_AUTHOR_ARTICLES),
+        same_as: Array.from(new Set([...(winnerRecord.same_as || []), ...(finalRecord.same_as || [])])).slice(0, 20),
+        updated_at: finalRecord.updated_at,
+      };
+      const winnerSerialized = JSON.stringify(mergedWinner);
+      const convergeWrites: Array<Promise<unknown>> = [
+        bucket.put(authorRegistryByIdKey(mergedWinner.author_id), winnerSerialized, jsonMeta),
+        bucket.put(
+          authorRegistryByIdKey(finalRecord.author_id),
+          JSON.stringify({ alias_of: mergedWinner.author_id, updated_at: finalRecord.updated_at } satisfies AuthorIdAliasPointer),
+          jsonMeta
+        ),
+      ];
+      await Promise.all(convergeWrites);
+      break;
     }
+  } catch {
+    // Read-back reconciliation failure is non-fatal — the next save of either generation
+    // re-runs both the pre-check and this read-back, so convergence is eventual but guaranteed.
   }
 }
 
