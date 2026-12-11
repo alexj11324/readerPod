@@ -384,11 +384,10 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         name="The Roots of Progress",
         domain="rootsofprogress.org",
         feed_url="https://rootsofprogress.org/feed.xml",
-        kind="author",
+        kind="publisher",
         topics=("science", "economics", "philosophy"),
         paywall_tier="open",
         quality_weight=0.93,
-        author_name="Jason Crawford",
     ),
     CuratedSource(
         slug="experimental-history",

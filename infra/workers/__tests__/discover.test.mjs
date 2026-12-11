@@ -235,6 +235,12 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     ]) {
       assert.ok(slugs.has(slug), `Missing Issue 12 regression source ${slug}`);
     }
+
+    const bySlug = new Map(CURATED_DISCOVER_SOURCES.map((source) => [source.slug, source]));
+    assert.equal(bySlug.get("rootsofprogress")?.kind, "publisher");
+    assert.equal(bySlug.get("rootsofprogress")?.defaultAuthor, undefined);
+    assert.equal(bySlug.get("lesswrong")?.kind, "publisher");
+    assert.equal(bySlug.get("after-babel")?.kind, "newsletter");
   });
 
   it("registers every active free entrance and explicitly excludes paid/unverified discovery paths", () => {

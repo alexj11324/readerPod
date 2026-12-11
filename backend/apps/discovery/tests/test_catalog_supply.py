@@ -172,6 +172,20 @@ def test_required_issue_11_flagship_sources_present():
     assert missing == [], f"Missing required flagship sources: {missing}"
 
 
+def test_multi_author_regression_sources_are_not_single_person_seeds():
+    roots = CURATED_SOURCES_BY_SLUG["rootsofprogress"]
+    assert roots.kind == "publisher"
+    assert not roots.author_name
+
+    after_babel = CURATED_SOURCES_BY_SLUG["after-babel"]
+    assert after_babel.kind == "newsletter"
+    assert not after_babel.author_name
+
+    lesswrong = CURATED_SOURCES_BY_SLUG["lesswrong"]
+    assert lesswrong.kind == "publisher"
+    assert not lesswrong.author_name
+
+
 def test_curated_paywall_tiers_match_extraction_policy():
     for src in CURATED_SOURCES:
         decision = evaluate_extraction_policy(src.domain)

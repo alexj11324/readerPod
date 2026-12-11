@@ -109,9 +109,9 @@ public enum AuthorDirectory {
             ),
             AuthorEntityProfile(
                 domain: "rootsofprogress.org",
-                displayName: "Jason Crawford",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/jasoncrawford",
+                displayName: "The Roots of Progress",
+                isPersonalSite: false,
+                avatarURL: nil,
                 feedURL: "https://rootsofprogress.org/feed.xml"
             ),
             AuthorEntityProfile(
