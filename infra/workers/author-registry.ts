@@ -696,6 +696,7 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
       authoritative: (article as { kind_authoritative?: boolean }).kind_authoritative === true,
     }),
     audio_url: cleanAudioUrl,
+    ...((article as { kind_authoritative?: boolean }).kind_authoritative === true ? { kind_authoritative: true } : {}),
     ...(Array.isArray(article.byline_authors) && article.byline_authors.length > 0
       ? { byline_authors: article.byline_authors.map((name) => String(name).trim()).filter(Boolean).slice(0, 10) }
       : {}),
@@ -980,26 +981,45 @@ function registryArticleXSourcePostId(article: RegistryAuthorArticle): string | 
   return article.x_source_post_id || xSourcePostIdFromRegistryUrl(article.url);
 }
 
-function mergeRegistryArticlePair(
+export function mergeRegistryArticlePair(
   prev: RegistryAuthorArticle,
   norm: RegistryAuthorArticle
 ): RegistryAuthorArticle {
   const mergedAudioUrl = prev.audio_url ?? norm.audio_url;
   const hasAudioEvidence = typeof mergedAudioUrl === "string" && /^https?:\/\//.test(mergedAudioUrl);
-  const eitherArticle = prev.content_kind === "article" || norm.content_kind === "article";
-  const rawMergedKind =
-    eitherArticle && !hasAudioEvidence
-      ? // Inference-only podcast/book (title/URL-shape heuristics without audio evidence)
-        // never outranks an explicit article classification from either merge side.
-        "article"
-      : prev.content_kind === "article" && norm.content_kind && norm.content_kind !== "article"
+  // Provenance-aware precedence (never kind-string-aware):
+  //   1. real audio evidence is the strongest podcast signal and always wins;
+  //   2. exactly one authoritative (structured first-party archive) side beats weak inference;
+  //   3. authoritative article beats inference-only podcast/book with no audio evidence;
+  //   4. weak/generic article never beats authoritative structured podcast.
+  const prevAuthoritative = (prev as { kind_authoritative?: boolean }).kind_authoritative === true;
+  const normAuthoritative = (norm as { kind_authoritative?: boolean }).kind_authoritative === true;
+  let rawMergedKind: string;
+  let mergedAuthoritative = prevAuthoritative || normAuthoritative;
+  if (hasAudioEvidence) {
+    rawMergedKind = "podcast";
+  } else if (prevAuthoritative && !normAuthoritative) {
+    rawMergedKind = prev.content_kind || "article";
+  } else if (normAuthoritative && !prevAuthoritative) {
+    rawMergedKind = norm.content_kind || "article";
+  } else if (prevAuthoritative && normAuthoritative) {
+    // Both sides structured: disagreement is impossible for the same canonical row in
+    // practice; keep the more specific non-article kind when exactly one side has one.
+    rawMergedKind =
+      prev.content_kind && prev.content_kind !== "article" ? prev.content_kind
+      : norm.content_kind && norm.content_kind !== "article" ? norm.content_kind
+      : prev.content_kind || norm.content_kind || "article";
+  } else {
+    rawMergedKind =
+      prev.content_kind === "article" && norm.content_kind && norm.content_kind !== "article"
         ? norm.content_kind
-        : prev.content_kind;
+        : prev.content_kind || "article";
+  }
   const mergedKind = normalizeAuthorContentKind(rawMergedKind, {
     url: prev.url,
     title: prev.title,
     audioUrl: mergedAudioUrl,
-    authoritative: eitherArticle && !hasAudioEvidence,
+    authoritative: mergedAuthoritative,
   });
   const preferIncomingUrl =
     norm.x_article_verified === true &&
@@ -1098,6 +1118,7 @@ function mergeRegistryArticlePair(
         prev.author_attribution_evidence_attempted_version ?? 0,
         norm.author_attribution_evidence_attempted_version ?? 0
       ) || undefined,
+    ...(mergedAuthoritative ? { kind_authoritative: true } : {}),
   };
 }
 

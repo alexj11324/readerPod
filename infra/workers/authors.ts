@@ -10499,6 +10499,7 @@ async function enrichMultiAuthorWriter(
             published_at: work.published_at,
             byline_authors: work.authors,
             content_kind: deepWalkContentKind((work as { typename?: string }).typename || ""),
+            kind_authoritative: true,
             source_domain: domain,
             evidence_source_url: publisherAuthorProfileUrl,
           });
