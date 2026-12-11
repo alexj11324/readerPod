@@ -7105,12 +7105,19 @@ async function runCrossPlatformEmployerDiscovery(options: {
             const matches = (value: string | undefined | null) =>
               !!value && value.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTarget;
             corroborated = matches(metaAuthor) || matches(jsonLdName);
-            // Negative verification: the page positively names a DIFFERENT author in its
-            // structured metadata. That is a closed determination ("verified not the
-            // target"), not an open verification failure — it must not block completion.
-            const namedAuthor = metaAuthor || jsonLdName || null;
-            if (!corroborated && namedAuthor && namedAuthor.trim().length > 1) {
-              negativeVerified = true;
+            // Negative verification requires a COMPLETE structured author list: a single
+            // meta/byline name is often just the first author of a compressed display
+            // byline, so mismatch there can only stay open. Only a JSON-LD author array
+            // (or publisher archive row-level bylines) that provably enumerates all
+            // authors — with the target absent — is a closed negative determination.
+            if (!corroborated) {
+              const authorArrayMatch = /"author"\s*:\s*\[([^\]]+)\]/s.exec(html);
+              if (authorArrayMatch) {
+                const names = [...authorArrayMatch[1].matchAll(/"name"\s*:\s*"([^"]+)"/g)].map((m) => m[1]);
+                if (names.length > 0 && !names.some((n) => n.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTarget)) {
+                  negativeVerified = true;
+                }
+              }
             }
           }
         } catch {
