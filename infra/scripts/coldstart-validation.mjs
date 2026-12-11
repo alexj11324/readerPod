@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 // Local cold-start validation driver for Issue #12.
 //
 // Runs the REAL cold-start selection + enrichment pipeline end-to-end against live
@@ -321,9 +322,24 @@ async function main() {
     // only, publisher rows real archive surfaces, no invented feeds. Bare-name rediscovery is
     // not what fixed overlay validates.
     const overlayManifestPath = process.env.COLD_START_OVERLAY_MANIFEST || "";
-    const overlayManifest = overlayManifestPath && fs.existsSync(overlayManifestPath)
-      ? JSON.parse(fs.readFileSync(overlayManifestPath, "utf8"))
-      : {};
+    // Fail closed: a missing/unreadable manifest must never silently degrade to root-homepage
+    // seeding — that invalidates the fixed-overlay methodology.
+    let overlayManifest = {};
+    let overlayManifestSha = null;
+    if (overlayManifestPath) {
+      if (!fs.existsSync(overlayManifestPath)) {
+        console.error(`FATAL: COLD_START_OVERLAY_MANIFEST not found: ${overlayManifestPath}`);
+        process.exit(2);
+      }
+      try {
+        const rawManifest = fs.readFileSync(overlayManifestPath, "utf8");
+        overlayManifest = JSON.parse(rawManifest);
+        overlayManifestSha = createHash("sha256").update(rawManifest, "utf8").digest("hex");
+      } catch (err) {
+        console.error(`FATAL: COLD_START_OVERLAY_MANIFEST malformed JSON: ${err instanceof Error ? err.message : err}`);
+        process.exit(2);
+      }
+    }
     const entries = namesSpec.includes("\n")
       ? namesSpec.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))
       : [namesSpec.trim()].filter(Boolean);
@@ -345,7 +361,11 @@ async function main() {
       const seedKey = `${domain}::${(handle || authorName).toLowerCase().replace(/\s+/g, "-")}`;
       inputSeedCount += 1;
       uniqueSeedKeys.add(seedKey);
-      const shaped = overlayManifest[seedKey] || overlayManifest[`${domain}::*`] || {};
+      const shaped = overlayManifestPath ? overlayManifest[seedKey] : (overlayManifest[seedKey] || {});
+      if (overlayManifestPath && !(seedKey in overlayManifest)) {
+        console.error(`FATAL: overlay manifest missing exact entry for seed key ${seedKey} — no silent fallback allowed`);
+        process.exit(2);
+      }
       queue.push({
         body: {
           kind: "author_enrich",
@@ -634,8 +654,12 @@ async function main() {
       warm_start: Boolean(storePath),
       store_path_used: storePath || null,
       names_mode: Boolean(namesSpec),
+      overlay_manifest_path: process.env.COLD_START_OVERLAY_MANIFEST || null,
     },
   };
+  if (typeof overlayManifestSha === "string" && overlayManifestSha) {
+    summary.provenance.harness_config.overlay_manifest_sha256 = overlayManifestSha;
+  }
   summary.time_compression = delayScale < 1
     ? { compressed: true, revalidate_delay_scale: delayScale, note: "compressed-time validation — retry wave timing shortened, NOT full-fidelity 1800s" }
     : { compressed: false };

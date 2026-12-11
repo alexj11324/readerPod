@@ -1303,6 +1303,10 @@ for (const person of personMap.values()) {
   const diagnosticIdSet = new Set();
   for (const prow of person.platform_rows) {
     for (const id of prow.verified_author_ids || []) verifiedIdSet.add(String(id).toLowerCase());
+  }
+  // Diagnostics computed only after the verified set is complete: an id diagnostic in one row
+  // but verified in another must not remain incorrectly diagnostic.
+  for (const prow of person.platform_rows) {
     for (const id of prow.matching_author_ids || []) {
       const lid = String(id).toLowerCase();
       if (!verifiedIdSet.has(lid)) diagnosticIdSet.add(lid);
