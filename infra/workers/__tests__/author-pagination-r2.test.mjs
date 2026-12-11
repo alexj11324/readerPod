@@ -692,6 +692,101 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     ]);
   });
 
+
+
+  it("requeues transient archive page failures instead of marking them fetched", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "retry-archive.example",
+      authorName: "Nora Shah",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 2,
+        author_id: authorId,
+        domain: "retry-archive.example",
+        display_name: "Nora Shah",
+        normalized_name: "nora shah",
+        is_personal_site: false,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        avatar_license: null,
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://retry-archive.example/author/nora",
+        rsshub_route: null,
+        bio: "Reporter.",
+        same_as: [],
+        articles: [makeSampleArticle(1, {
+          title: "First reported essay",
+          url: "https://retry-archive.example/2026/first-essay",
+          source_name: "Retry Archive",
+        })],
+        article_count: 1,
+        fetched_page_urls: ["https://retry-archive.example/author/nora"],
+        next_archive_urls: ["https://retry-archive.example/author/nora?page=2"],
+        source: "none",
+        enrichment_layer: "native_signals",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    let shouldFail = true;
+    const calls = [];
+    const pageFetcher = async (pageUrl) => {
+      calls.push(pageUrl);
+      if (shouldFail) {
+        return { pageUrl, finalUrl: pageUrl, articles: [], discoveredNextUrls: [], method: "failed" };
+      }
+      return {
+        pageUrl,
+        finalUrl: pageUrl,
+        articles: [{
+          title: "Recovered second page essay",
+          url: "https://retry-archive.example/2026/recovered-second-page-essay",
+          published_at: "2026-10-05T00:00:00Z",
+          source_domain: "retry-archive.example",
+          source_name: "Retry Archive",
+          content_kind: "article",
+          audio_url: null,
+        }],
+        discoveredNextUrls: [],
+        method: "html",
+      };
+    };
+    const makeRequest = () => new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=1&limit=20&kind=all`);
+
+    const firstResp = await handleAuthorArticlesPage(makeRequest(), authorId, undefined, { CONTENT_BUCKET: bucket }, { pageFetcher });
+    assert.equal(firstResp.status, 200);
+    const firstPayload = await firstResp.json();
+    assert.equal(firstPayload.fetched_new_count, 0);
+    assert.equal(firstPayload.has_more, true);
+    let stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+    assert.deepEqual(stored.record?.next_archive_urls, ["https://retry-archive.example/author/nora?page=2"]);
+    assert.equal(stored.record?.fetched_page_urls?.includes("https://retry-archive.example/author/nora?page=2"), false);
+
+    shouldFail = false;
+    const secondResp = await handleAuthorArticlesPage(makeRequest(), authorId, undefined, { CONTENT_BUCKET: bucket }, { pageFetcher });
+    assert.equal(secondResp.status, 200);
+    const secondPayload = await secondResp.json();
+    assert.equal(secondPayload.fetched_new_count, 1);
+    assert.equal(secondPayload.articles[0]?.url, "https://retry-archive.example/2026/recovered-second-page-essay");
+    assert.deepEqual(calls, [
+      "https://retry-archive.example/author/nora?page=2",
+      "https://retry-archive.example/author/nora?page=2",
+    ]);
+    stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+    assert.equal(stored.record?.fetched_page_urls?.includes("https://retry-archive.example/author/nora?page=2"), true);
+  });
+
   it("extracts rel='next' and ?page=N pagination links automatically during handleAuthorResolve", async () => {
     const html = `<!doctype html><html><head>
       <link rel="next" href="/profile/claire-wu?page=2" />
@@ -1016,7 +1111,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       "https://example.org/author/ada?page=4",
     ]);
 
-    // 2. 200-article cap + URL hash dedup + in-place metadata enrichment
+    // 2. Bounded article cap + URL hash dedup + in-place metadata enrichment
     const existing = [
       makeSampleArticle(1, { cover_image_url: null, summary: null }),
     ];
@@ -1026,7 +1121,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
         cover_image_url: "https://cdn.outlet-a.example/enriched-1.jpg",
         summary: "Enriched summary.",
       }),
-      ...Array.from({ length: 220 }, (_, i) => makeSampleArticle(i + 2)),
+      ...Array.from({ length: MAX_PERSISTED_AUTHOR_ARTICLES + 20 }, (_, i) => makeSampleArticle(i + 2)),
     ];
     const { merged, addedCount } = await deduplicateAndMergeArticles(existing, incoming);
     assert.equal(merged.length, MAX_PERSISTED_AUTHOR_ARTICLES);

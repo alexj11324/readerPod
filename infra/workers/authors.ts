@@ -9810,9 +9810,13 @@ export async function handleAuthorArticlesPage(
     isPersonalSite: record.is_personal_site,
   };
   for (const res of fetchResults) {
-    newlyFetchedUrls.push(res.pageUrl);
-    if (res.finalUrl && res.finalUrl !== res.pageUrl) {
-      newlyFetchedUrls.push(res.finalUrl);
+    if (res.method !== "failed") {
+      newlyFetchedUrls.push(res.pageUrl);
+      if (res.finalUrl && res.finalUrl !== res.pageUrl) {
+        newlyFetchedUrls.push(res.finalUrl);
+      }
+    } else if (/^https?:\/\//i.test(res.pageUrl)) {
+      newlyDiscoveredNextUrls.push(res.pageUrl);
     }
     newlyDiscoveredNextUrls.push(...res.discoveredNextUrls);
     for (const art of res.articles) {
