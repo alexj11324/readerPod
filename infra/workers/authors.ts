@@ -6542,12 +6542,25 @@ function registryBookProductUrlHasAuthorSlug(article: RegistryAuthorArticle, aut
 
 function registryArticleHasExplicitAttribution(article: RegistryAuthorArticle, authorName: string): boolean {
   if (registryBookProductUrlHasAuthorSlug(article, authorName)) return true;
+  // First-party exact bylines are the strongest documented authorship evidence — a row whose
+  // byline_authors contains the target (including coauthored rows) IS explicitly attributed
+  // and must not re-enter expensive Jev/page-evidence verification during healing.
+  const target = normalizedExactPersonName(authorName);
+  const bylines = Array.isArray((article as { byline_authors?: string[] }).byline_authors)
+    ? ((article as { byline_authors?: string[] }).byline_authors as string[])
+    : [];
+  if (target && bylines.some((name) => normalizedExactPersonName(String(name)) === target)) return true;
+  // Exact author_name preserved from card evidence counts when it matches exactly —
+  // the provenance-stripping fix makes this field trustworthy from the extraction boundary.
+  const cardName = typeof (article as { author_name?: string | null }).author_name === "string"
+    ? normalizedExactPersonName((article as { author_name?: string | null }).author_name as string)
+    : "";
   return hasExplicitAuthorAttribution(
     {
       title: article.title,
       url: article.url,
       summary: article.summary ?? null,
-      author_name: null,
+      author_name: cardName || null,
       page_evidence: null,
     },
     authorName
@@ -8534,6 +8547,7 @@ async function enrichXAuthor(
                 ? "official_total_unavailable"
                 : (xWalk.failure || "transient"),
           recall_official_total: xIdentity.seedTweetCount ?? undefined,
+          x_user_id: xIdentity.userId,
         });
       }
     } catch {
