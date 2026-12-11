@@ -8047,6 +8047,7 @@ async function enrichXAuthor(
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
   let xArticleEnumerationComplete = false;
+  const xClosureEdges: Array<Record<string, unknown>> = [];
   const podcastPromise =
     !looksLikePublicationName(displayName, "x.com")
       ? fetchFreePodcastEpisodesForAuthor(displayName)
@@ -8179,6 +8180,25 @@ async function enrichXAuthor(
         if (!xWalk.exhausted && xWalk.lastCursor) {
           nextArchiveUrls.push(`x-articles://id:${xIdentity.userId}/articles?cursor=${encodeURIComponent(xWalk.lastCursor)}`);
         }
+        // Structured closure state: the numeric enumeration IS a bibliographic source with
+        // its own exhaustion semantics (Tier-1 official total). Without this edge the
+        // completion invariant can never prove closure for X-first authors — including the
+        // official-total-zero positive control.
+        xClosureEdges.push({
+          kind: "cross_platform_employer",
+          publication: "X",
+          publisher_domain: "x.com",
+          claim_text: `https://x.com/${xIdentity.screenName}`,
+          claim_source: "x_numeric_articles_enumeration",
+          corroboration_url: `https://x.com/${xIdentity.screenName}`,
+          corroborated: true,
+          tense: "current",
+          verified_at: new Date().toISOString(),
+          recall_work_count: xWalk.works.length,
+          recall_exhausted: xWalk.exhausted,
+          recall_failure: xWalk.exhausted ? "none" : (xWalk.failure || "transient"),
+          recall_official_total: xIdentity.seedTweetCount ?? undefined,
+        });
       }
     } catch {
       // numeric enumeration failure fails closed — enumeration stays incomplete
@@ -8587,6 +8607,7 @@ async function enrichXAuthor(
       deepDiscoveryCompleted,
       deepDiscoveryAttempted: deepSearchAttempted,
       xArticleEnumerationComplete: handle ? xArticleEnumerationComplete : undefined,
+      crossPlatformEvidence: xClosureEdges as never,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false, nextArchiveUrls.length > 0),
       identityConflict: false,
@@ -10195,7 +10216,11 @@ async function enrichMultiAuthorWriter(
           claim_text: publisherAuthorProfileUrl,
           claim_source: "primary_publisher_adapter",
           corroboration_url: publisherAuthorProfileUrl,
-          corroborated: primaryWalk.works.length > 0,
+          // Corroboration is source-identity proof, not recall volume: the walk only runs
+          // against an already-verified author-scoped archive URL. An exhausted zero-work
+          // source is closed-positive, not open — recall count/exhaustion carry the
+          // bibliographic truth as separate fields.
+          corroborated: true,
           tense: "current",
           verified_at: new Date().toISOString(),
           recall_work_count: primaryWalk.works.length,
