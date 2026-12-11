@@ -1472,6 +1472,25 @@ describe("author cold-start selection", () => {
     assert.equal(candidate.primary_category, "substack");
   });
 
+  it("uses per-article source categories instead of traditional host-count inference", () => {
+    const candidate = catalogCandidateToColdStart({
+      seed_key: "catalog:rootsofprogress.org:jason-crawford",
+      author_name: "Jason Crawford",
+      author_slug: "jason-crawford",
+      primary_domain: "rootsofprogress.org",
+      categories: ["traditional_media", "independent_blog"],
+      distinct_article_count: 1,
+      independent_source_count: 1,
+      evidence: [{
+        canonical_url: "https://rootsofprogress.org/example",
+        title: "Example",
+        source_feed_url: "https://rootsofprogress.org/feed.xml",
+        source_category: "independent_blog",
+      }],
+    }, 1);
+    assert.equal(candidate.primary_category, "independent_blog");
+  });
+
   it("extracts independent blog authors and byline evidence from Kagi Small Web", async () => {
     const atom = `<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">

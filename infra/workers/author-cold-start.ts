@@ -538,7 +538,11 @@ function platformCategoryForDomain(domain: string): ColdStartCategory | null {
 function catalogPrimaryCategory(candidate: CatalogCandidate): ColdStartCategory | "uncategorized" {
   const platform = platformCategoryForDomain(candidate.primary_domain);
   if (platform) return platform;
-  for (const category of ["x_articles", "substack", "medium", "traditional_media", "independent_blog"] as const) {
+  const categoryOrder = ["x_articles", "substack", "medium", "traditional_media", "independent_blog"] as const;
+  for (const category of categoryOrder) {
+    if ((candidate.evidence || []).some((item) => item.source_category === category)) return category;
+  }
+  for (const category of categoryOrder) {
     if ((candidate.categories || []).includes(category)) return category;
   }
   return "uncategorized";
