@@ -3252,18 +3252,35 @@ async function discoverSubstackArchiveApiArticles(
     pages.push({ json: pageJson, finalUrl: page.finalUrl });
     cursor = typeof pageJson.nextCursor === "string" && pageJson.nextCursor ? pageJson.nextCursor : null;
     if (!Array.isArray(pageJson.posts) || (pageJson.posts as unknown[]).length === 0) {
-      walkStopReason = "empty_page";
+      // An empty results page is only positive exhaustion when the cursor is genuinely
+      // null (terminal_nextcursor_null semantics). An empty page carrying a live cursor
+      // is an anomaly the walk cannot prove terminal — it becomes retryable continuation.
+      if (cursor) {
+        incompleteArchiveUrls.push(url);
+        walkStopReason = "empty_page_with_live_cursor";
+      } else {
+        walkStopReason = "terminal_nextcursor_null";
+      }
       break;
     }
     if (!cursor) walkStopReason = "terminal_nextcursor_null";
   }
   if (walkStopReason === "unknown") {
-    walkStopReason = cursor ? "max_pages_cap" : "terminal_nextcursor_null";
+    // Hitting the page cap with a live cursor is truncation, never exhaustion: the
+    // continuation URL must enter the retryable incomplete ledger so completed status
+    // can never be claimed from a partial walk.
+    if (cursor) {
+      const continuationUrl = substackArchiveEndpoint(canonicalOrigin, cursor);
+      incompleteArchiveUrls.push(continuationUrl);
+      walkStopReason = "max_pages_cap";
+    } else {
+      walkStopReason = "terminal_nextcursor_null";
+    }
   }
   const walkTelemetry = {
     pages_requested: walkPagesRequested,
     pages_succeeded: pages.length,
-    terminal: walkStopReason === "terminal_nextcursor_null" || walkStopReason === "empty_page",
+    terminal: walkStopReason === "terminal_nextcursor_null",
     stop_reason: walkStopReason,
     last_cursor: cursor,
     elapsed_ms: Date.now() - walkStartedMs,
