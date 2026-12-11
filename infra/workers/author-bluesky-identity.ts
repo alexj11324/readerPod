@@ -114,3 +114,33 @@ export function extractSubstackCandidates(links: BlueskyExternalLink[]): Array<{
   }
   return Array.from(out.values());
 }
+const FIRST_PERSON_CLAIM = /\bmy\s+(?:first\s+)?(?:piece|story|article|essay|column|review|feature|report|post)\b|\bi\s+wrote\b|\bmy\s+latest\b|\bnew\s+(?:piece|story|essay)\s+(?:by\s+me|from\s+me)/i;
+
+/** Publisher article links shared in author-controlled posts carrying a first-person
+ * authorship claim. These are candidates ONLY — bibliography entry requires publisher-page
+ * exact metadata corroboration downstream. */
+export function extractPublisherLinkCandidates(
+  links: BlueskyExternalLink[]
+): Array<{ url: string; evidence: BlueskyExternalLink; firstPersonClaim: boolean }> {
+  const out = new Map<string, { url: string; evidence: BlueskyExternalLink; firstPersonClaim: boolean }>();
+  for (const link of links) {
+    let host = "";
+    try {
+      host = new URL(link.uri).hostname.replace(/^www\./, "");
+    } catch {
+      continue;
+    }
+    if (!host || host.includes("bsky.app") || host.includes("substack.com")) continue;
+    const articleLike = /\/(?:\d{4}|culture|opinion|news|article|story|the-lede|magazine|books|arts|contributors?\/[^/]+\/.)/.test(link.uri)
+      || /\/20\d{2}\//.test(link.uri);
+    if (!articleLike) continue;
+    const firstPersonClaim = FIRST_PERSON_CLAIM.test(link.text || "");
+    const key = link.uri.split("?")[0];
+    const existing = out.get(key);
+    if (!existing || (firstPersonClaim && !existing.firstPersonClaim)) {
+      out.set(key, { url: key, evidence: link, firstPersonClaim });
+    }
+  }
+  return Array.from(out.values());
+}
+

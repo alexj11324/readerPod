@@ -6780,7 +6780,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
   if (slug.length >= 5) bskyHandles.add(`${slug}.bsky.social`);
   for (const handle of bskyHandles) {
     try {
-      const { fetchBlueskyProfile, fetchBlueskyAuthorExternalLinks, extractSubstackCandidates } = await import("./author-bluesky-identity");
+      const { fetchBlueskyProfile, fetchBlueskyAuthorExternalLinks, extractSubstackCandidates, extractPublisherLinkCandidates } = await import("./author-bluesky-identity");
       const profile = await fetchBlueskyProfile(handle);
       if (!profile) continue;
       const nameMatches = (profile.displayName || "").trim().toLowerCase().replace(/\s+/g, " ")
@@ -6922,6 +6922,73 @@ async function runCrossPlatformEmployerDiscovery(options: {
           } catch {
             // fail closed — seeding still queued for later waves
           }
+        }
+      }
+      // First-person publisher-link candidates: author-controlled posts linking
+      // publisher articles (NYT/New Yorker/...) are cross-platform work candidates.
+      // Bibliography entry requires publisher-page exact metadata corroboration.
+      const publisherCandidates = extractPublisherLinkCandidates(links).slice(0, 8);
+      for (const pub of publisherCandidates) {
+        let corroborated = false;
+        let failureStatus: number | null = null;
+        try {
+          const resp = await fetch(pub.url, {
+            headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
+          });
+          failureStatus = resp.ok ? null : resp.status;
+          if (resp.ok) {
+            const html = await resp.text();
+            const normalizedTarget = displayName.trim().toLowerCase().replace(/\s+/g, " ");
+            const metaAuthor = /<meta[^>]+name=["']author["'][^>]+content=["']([^"']+)["']/i.exec(html)?.[1]
+              ?? /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']author["']/i.exec(html)?.[1]
+              ?? /<meta[^>]+property=["']article:author["'][^>]+content=["']([^"']+)["']/i.exec(html)?.[1];
+            const jsonLdName = /"author"\s*:\s*(?:\[[^\]]*?)?\{[^}]*?"@type"\s*:\s*"Person"[^}]*?"name"\s*:\s*"([^"]+)"/s.exec(html)?.[1]
+              ?? /"author"\s*:\s*\{[^}]*?"name"\s*:\s*"([^"]+)"/s.exec(html)?.[1];
+            const matches = (value: string | undefined | null) =>
+              !!value && value.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTarget;
+            corroborated = matches(metaAuthor) || matches(jsonLdName);
+          }
+        } catch {
+          failureStatus = -1;
+        }
+        let host = "";
+        try {
+          host = new URL(pub.url).hostname.replace(/^www\./, "");
+        } catch {
+          continue;
+        }
+        crossPlatformEvidence.push({
+          kind: "social_post_link",
+          publication: host,
+          publisher_domain: host,
+          claim_text: pub.url,
+          claim_source: pub.evidence.postUrl,
+          corroboration_url: corroborated ? pub.url : null,
+          corroborated,
+          tense: "unknown",
+          verified_at: new Date().toISOString(),
+          ...(!corroborated && failureStatus
+            ? {
+                incomplete_cause:
+                  failureStatus === 403 || failureStatus === 401
+                    ? "bot_blocked"
+                    : failureStatus === 404 || failureStatus === 410
+                      ? "archive_absent_or_adapter_unimplemented"
+                      : "transient_retry_pending",
+                corroboration_failure_status: failureStatus > 0 ? failureStatus : undefined,
+              }
+            : {}),
+        });
+        if (corroborated) {
+          appendArticle({
+            title: pub.url,
+            url: pub.url,
+            published_at: pub.evidence.createdAt,
+            byline_authors: [displayName],
+            content_kind: "article",
+            source_domain: host,
+            evidence_source_url: pub.evidence.postUrl,
+          });
         }
       }
     } catch {
