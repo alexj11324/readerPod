@@ -4948,7 +4948,10 @@ export function extractDistinctAuthorsFromFeedXml(xml: string, domain: string): 
   return Array.from(authors);
 }
 
-async function probeRssFeedAuthorCardinality(feedUrl: string, domain: string): Promise<string[]> {
+async function probeRssFeedAuthorCardinality(
+  feedUrl: string,
+  domain: string
+): Promise<{ probeOk: boolean; authors: string[] }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
   try {
@@ -4963,12 +4966,12 @@ async function probeRssFeedAuthorCardinality(feedUrl: string, domain: string): P
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      return [];
+      return { probeOk: false, authors: [] };
     }
     const text = (await resp.text()).slice(0, 120_000);
-    return extractDistinctAuthorsFromFeedXml(text, domain);
+    return { probeOk: true, authors: extractDistinctAuthorsFromFeedXml(text, domain) };
   } catch {
-    return [];
+    return { probeOk: false, authors: [] };
   } finally {
     clearTimeout(timer);
   }
@@ -4979,6 +4982,7 @@ export interface MultiAuthorClassificationInput {
   rawAuthor: string;
   catalogDistinctAuthors: string[];
   rssDistinctAuthors: string[];
+  rssProbeFailed?: boolean;
   homepageSignals: ExtractedPageSignals | null;
   articleSignals: ExtractedPageSignals | null;
 }
@@ -4991,6 +4995,7 @@ export function classifySiteAsMultiAuthor(
     rawAuthor,
     catalogDistinctAuthors,
     rssDistinctAuthors,
+    rssProbeFailed,
     homepageSignals,
     articleSignals,
   } = input;
@@ -5089,6 +5094,16 @@ export function classifySiteAsMultiAuthor(
     namesConflict(rawAuthor, rssDistinctAuthors[0]);
   if (soleRssAuthorConflicts) {
     return { isMultiAuthor: true, reason: "sole_rss_author_conflicts_with_requested_writer" };
+  }
+
+  // Fail closed on probe failure: the feed exists but could not be fetched, so the only
+  // evidence that could contradict poisoned or misconfigured structured authorship data is
+  // unavailable. Treating that as absence of conflict would silently re-enable the
+  // self-confirming wrong-owner loop under exactly the flaky-network conditions where probes
+  // time out. Route through the exact-byline multi-author path instead; the site is not
+  // proven multi-author, but owner attribution is unproven and therefore forbidden.
+  if (rssProbeFailed) {
+    return { isMultiAuthor: true, reason: "rss_probe_failed_owner_unverifiable" };
   }
 
   return { isMultiAuthor: false, reason: "verified_personal_site" };
@@ -8508,15 +8523,19 @@ async function enrichMultiAuthorWriter(
   // bylines are independent evidence. When they consistently name exactly one other writer,
   // the site is not the target author's personal site and owner attribution must never apply.
   let personalSiteFeedConflicts = false;
+  let personalSiteFeedUnverifiable = false;
   if (personalSite?.feedUrl) {
-    const personalSiteFeedAuthors = await probeRssFeedAuthorCardinality(
+    const personalSiteFeedProbe = await probeRssFeedAuthorCardinality(
       personalSite.feedUrl,
       normalizeRegistryDomain(personalSite.feedUrl) || domain
     );
     personalSiteFeedConflicts =
-      personalSiteFeedAuthors.length === 1 && namesConflict(rawAuthor, personalSiteFeedAuthors[0]);
+      personalSiteFeedProbe.authors.length === 1 && namesConflict(rawAuthor, personalSiteFeedProbe.authors[0]);
+    // Fail closed: when the only first-party evidence that could disprove a poisoned
+    // ownership claim cannot be fetched, owner attribution is unproven and must not apply.
+    personalSiteFeedUnverifiable = !personalSiteFeedProbe.probeOk;
   }
-  if (personalSite && canUseProbedPersonalSite && !personalSiteFeedConflicts) {
+  if (personalSite && canUseProbedPersonalSite && !personalSiteFeedConflicts && !personalSiteFeedUnverifiable) {
     if (!avatarUrl && personalSite.avatarUrl) {
       avatarUrl = personalSite.avatarUrl;
       source = personalSite.avatarSource;
@@ -9612,8 +9631,11 @@ export async function enrichAuthorAndPersist(
   // developer rather than the writer), and the feed's per-item bylines are the only
   // independent first-party evidence that can contradict them. One cheap probe prevents a
   // self-confirming wrong-owner attribution loop.
+  let rssProbeFailed = false;
   if (candidateFeedForCardinality) {
-    rssDistinctAuthors = await probeRssFeedAuthorCardinality(candidateFeedForCardinality, domain);
+    const probe = await probeRssFeedAuthorCardinality(candidateFeedForCardinality, domain);
+    rssDistinctAuthors = probe.authors;
+    rssProbeFailed = !probe.probeOk;
   }
 
   const classification = classifySiteAsMultiAuthor({
@@ -9621,6 +9643,7 @@ export async function enrichAuthorAndPersist(
     rawAuthor,
     catalogDistinctAuthors: catalogStats.matchingAuthors,
     rssDistinctAuthors,
+    rssProbeFailed,
     homepageSignals,
     articleSignals,
   });

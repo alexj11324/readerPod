@@ -5051,3 +5051,54 @@ describe("wrong-owner attribution vetoes", () => {
     assert.equal(result.isMultiAuthor, false);
   });
 });
+
+
+describe("fail-closed feed probe", () => {
+  it("routes to exact-byline path when the feed probe fails and ownership is unverifiable", () => {
+    const result = classifySiteAsMultiAuthor({
+      domain: "example.blog",
+      rawAuthor: "David Darnes",
+      catalogDistinctAuthors: [],
+      rssDistinctAuthors: [],
+      rssProbeFailed: true,
+      homepageSignals: {
+        jsonLdAuthorName: "David Darnes",
+        ogSiteName: "Example Blog",
+        displayName: "David Darnes",
+        jsonLdPersonNames: [],
+        jsonLdHasOrganizationPublisher: false,
+      },
+      articleSignals: null,
+    });
+    assert.equal(result.isMultiAuthor, true);
+    assert.equal(result.reason, "rss_probe_failed_owner_unverifiable");
+  });
+
+  it("fails closed even when nothing else is suspicious, because the contradictory evidence is unavailable", () => {
+    const result = classifySiteAsMultiAuthor({
+      domain: "example.blog",
+      rawAuthor: "Dynomight",
+      catalogDistinctAuthors: [],
+      rssDistinctAuthors: [],
+      rssProbeFailed: true,
+      homepageSignals: null,
+      articleSignals: null,
+    });
+    assert.equal(result.isMultiAuthor, true);
+    assert.equal(result.reason, "rss_probe_failed_owner_unverifiable");
+  });
+
+  it("still verifies a genuine single-writer site when the probe succeeds and bylines match", () => {
+    const result = classifySiteAsMultiAuthor({
+      domain: "dynomight.net",
+      rawAuthor: "Dynomight",
+      catalogDistinctAuthors: [],
+      rssDistinctAuthors: ["dynomight"],
+      rssProbeFailed: false,
+      homepageSignals: null,
+      articleSignals: null,
+    });
+    assert.equal(result.isMultiAuthor, false);
+    assert.equal(result.reason, "verified_personal_site");
+  });
+});
