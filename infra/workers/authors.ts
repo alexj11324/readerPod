@@ -9902,6 +9902,18 @@ async function enrichPersonalSiteAuthor(
           tense: candidate.claim.tense,
           verified_at: new Date().toISOString(),
         });
+        if (corroborationUrl) {
+          // Recall seeding: corroborated publisher archive surfaces become native_rss
+          // source feeds so the harvest pipeline picks up cross-platform works. These
+          // publisher feeds are typically sliding windows — ledger semantics correctly
+          // record partial/window-capped rather than completed.
+          seedSourceFeeds.push({
+            layer: "native_rss",
+            sourceUrl: corroborationUrl,
+            feedUrl: null,
+            rsshubRoute: null,
+          });
+        }
       } catch {
         // Corroboration failure fails closed: no edge, no guess.
       }
