@@ -21,6 +21,7 @@ from apps.discovery.management.commands.sync_discovery_supply import (
     sync_discovery_supply,
 )
 from apps.discovery.models import (
+    AuthorIdentity,
     AuthorProfile,
     CatalogItem,
     DiscoverySource,
@@ -186,6 +187,32 @@ def test_multi_author_regression_sources_are_not_single_person_seeds():
     assert lesswrong.kind == "publisher"
     assert not lesswrong.author_name
     assert lesswrong.source_category == "independent_blog"
+
+
+def test_reseeding_multi_author_publication_detaches_legacy_default_feed():
+    roots = CURATED_SOURCES_BY_SLUG["rootsofprogress"]
+    author = AuthorProfile.objects.create(
+        display_name="Jason Crawford",
+        normalized_name=normalize_author_name("Jason Crawford"),
+        primary_domain="rootsofprogress.org",
+        feed_url=roots.feed_url,
+    )
+    identity = AuthorIdentity.objects.create(
+        author=author,
+        domain="rootsofprogress.org",
+        platform="web",
+        profile_url="https://rootsofprogress.org/",
+        feed_url=roots.feed_url,
+    )
+
+    seed_curated_sources([roots])
+
+    author.refresh_from_db()
+    identity.refresh_from_db()
+    source = DiscoverySource.objects.get(feed_url=roots.feed_url)
+    assert author.feed_url == ""
+    assert identity.feed_url == ""
+    assert source.source_category == DiscoverySource.SourceCategory.INDEPENDENT_BLOG
 
 
 def test_curated_paywall_tiers_match_extraction_policy():

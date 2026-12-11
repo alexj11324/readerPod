@@ -21,7 +21,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.discovery.catalog_seed import CURATED_SOURCES, CuratedSource
-from apps.discovery.models import AuthorProfile, CatalogItem, DiscoverySource
+from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.registry import (
     normalize_author_name,
     normalize_domain,
@@ -392,6 +392,19 @@ def seed_curated_sources(
             summary.authors_upserted += 1
             if author_result.created:
                 summary.authors_created += 1
+        else:
+            # A publication-level feed is not a personal subscription feed merely because a
+            # legacy seed once attributed the whole site to one writer. Detach that exact
+            # transport while preserving the writer identity itself and any other feeds.
+            publication_feed_key = curated_feed_url_key(curated.feed_url)
+            for author in AuthorProfile.objects.filter(primary_domain=norm_domain):
+                if curated_feed_url_key(author.feed_url) == publication_feed_key:
+                    author.feed_url = ""
+                    author.save(update_fields=["feed_url", "updated_at"])
+            for identity in AuthorIdentity.objects.filter(domain=norm_domain):
+                if curated_feed_url_key(identity.feed_url) == publication_feed_key:
+                    identity.feed_url = ""
+                    identity.save(update_fields=["feed_url", "updated_at"])
 
         seeded_pairs.append((curated, discovery_source))
 

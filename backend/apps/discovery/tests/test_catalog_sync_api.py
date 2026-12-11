@@ -9,8 +9,10 @@ from ninja import NinjaAPI
 from ninja.testing import TestClient
 
 from apps.accounts.auth import ClerkBearerAuth
+from apps.discovery.catalog_seed import CURATED_SOURCES_BY_SLUG
 from apps.discovery.catalog_sync_api import router as catalog_sync_router
-from apps.discovery.models import AuthorProfile, CatalogItem, DiscoverySource
+from apps.discovery.management.commands.sync_discovery_supply import seed_curated_sources
+from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.service import _active_discover_base_qs
 from apps.library.api import ArticleSummarySchema
 
@@ -196,6 +198,36 @@ def test_catalog_source_directory_does_not_invent_publisher_default_bylines(cata
     row = next(row for row in response.json()["sources"] if row["feed_url"] == source.feed_url)
     assert row["default_author"] is None
     assert row["kind"] == "publisher"
+
+
+def test_catalog_source_directory_reseeded_publication_does_not_restore_legacy_default_byline(catalog_sync_client):
+    roots = CURATED_SOURCES_BY_SLUG["rootsofprogress"]
+    author = AuthorProfile.objects.create(
+        display_name="Jason Crawford",
+        normalized_name="jason crawford",
+        primary_domain="rootsofprogress.org",
+        feed_url=roots.feed_url,
+    )
+    AuthorIdentity.objects.create(
+        author=author,
+        domain="rootsofprogress.org",
+        platform="web",
+        profile_url="https://rootsofprogress.org/",
+        feed_url=roots.feed_url,
+    )
+
+    seed_curated_sources([roots])
+
+    response = catalog_sync_client.get(
+        "/discover/catalog/source-directory",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+
+    assert response.status_code == 200
+    row = next(row for row in response.json()["sources"] if row["feed_url"] == roots.feed_url)
+    assert row["default_author"] is None
+    assert row["kind"] == "publisher"
+    assert row["source_category"] == "independent_blog"
 
 
 def test_catalog_source_directory_preserves_hn_algolia_adapter_and_hides_urn_feeds(catalog_sync_client):
