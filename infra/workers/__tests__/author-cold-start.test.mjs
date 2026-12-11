@@ -511,6 +511,13 @@ describe("author cold-start selection", () => {
           ...candidate("Heather Cocks and Jessica Morgan", "substack", 5, "joint.substack.com"),
           author_name: "Heather Cocks and Jessica Morgan",
         },
+        candidate("The Week UK", "traditional_media", 6, "theweek.com"),
+        candidate("OpenGrants Network", "medium", 7, "medium.com"),
+        candidate("Edu Reviews", "medium", 8, "medium.com"),
+        {
+          ...candidate("The DSR Network", "substack", 9, "dsrnetwork.substack.com"),
+          evidence: [{ kind: "substack_leaderboard", title: "The DSR Network", url: "https://substack.com/leaderboard/us-politics" }],
+        },
       ],
       { traditional_media: 1, substack: 1, medium: 0, independent_blog: 1, x_articles: 0 },
       3
@@ -521,7 +528,11 @@ describe("author cold-start selection", () => {
     assert.equal(result.eligible_supply_counts.traditional_media, 2);
     assert.equal(result.eligible_supply_counts.substack, 1);
     assert.equal(result.redistributed_count, 1);
-    assert.ok(result.rejected.some((entry) => entry.reason === "organization_or_publication_not_natural_person"));
+    const organizationRejections = result.rejected.filter((entry) => entry.reason === "organization_or_publication_not_natural_person");
+    assert.ok(organizationRejections.length >= 5);
+    for (const name of ["The Week UK", "OpenGrants Network", "Edu Reviews", "The DSR Network"]) {
+      assert.ok(organizationRejections.some((entry) => entry.author_name === name), `${name} must not fill a natural-person cold-start slot`);
+    }
   });
 
 

@@ -393,6 +393,7 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "bbc news",
   ];
   if (orgMarkers.some((marker) => clean.includes(marker))) return true;
+  if (/^the\s+/.test(clean)) return true;
   const organizationTokens = new Set([
     "agency",
     "assets",
@@ -412,14 +413,19 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "funded",
     "games",
     "institute",
+    "journal",
     "letter",
     "lab",
     "labs",
     "media",
     "model",
+    "network",
     "news",
+    "post",
     "press",
     "repair",
+    "review",
+    "reviews",
     "research",
     "service",
     "services",
@@ -428,6 +434,7 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "studio",
     "team",
     "tech",
+    "times",
     "trader",
     "trading",
     "ventures",
@@ -1043,7 +1050,9 @@ export function selectColdStartCandidates(
       continue;
     }
     if (
-      (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain) || hasPublicationStyledEvidenceName(candidate)) &&
+      (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain) ||
+        hasPublicationStyledEvidenceName(candidate) ||
+        isPublicationEchoName(candidate.author_name, candidate.evidence)) &&
       !hasVerifiedPersonalPseudonymEvidence(candidate)
     ) {
       rejected.push(rejectCandidate(candidate, "organization_or_publication_not_natural_person"));
