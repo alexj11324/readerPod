@@ -2929,7 +2929,7 @@ function parseRetryAfterMs(headerValue: string | null): number {
   return 0;
 }
 
-async function fetchMediumRssText(
+async function fetchMediumOriginText(
   feedUrl: string,
   fetchImpl: FetchLike,
   requestCounts: Record<string, number>,
@@ -2940,7 +2940,8 @@ async function fetchMediumRssText(
     serverDirectedCooldown?: boolean;
     deadlineAtMs?: number;
   },
-  requestCountKey = "medium_rss"
+  requestCountKey = "medium_rss",
+  accept = "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1"
 ): Promise<string> {
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -2964,7 +2965,7 @@ async function fetchMediumRssText(
     requestCounts[requestCountKey] = (requestCounts[requestCountKey] || 0) + 1;
     const resp = await fetchImpl(feedUrl, {
       headers: {
-        Accept: "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1",
+        Accept: accept,
         "User-Agent": "ReaderPod/1.0 author-cold-start-audit",
       },
       signal: AbortSignal.timeout(Math.min(15_000, remainingBudgetMs)),
@@ -3044,7 +3045,7 @@ export async function fetchMediumTagCandidates(options: {
     const feedUrl = `https://medium.com/feed/tag/${encodeURIComponent(tag)}`;
     let xml = "";
     try {
-      xml = await fetchMediumRssText(feedUrl, fetchImpl, requestCounts, throttleState);
+      xml = await fetchMediumOriginText(feedUrl, fetchImpl, requestCounts, throttleState);
     } catch (err) {
       const message = err instanceof Error ? err.message : "fetch_failed";
       errors.push(`${tag}:${message}`);
@@ -3207,7 +3208,7 @@ export async function fetchMediumEditorialCandidates(options: {
     const pageUrl = `https://api.medium.com/tag/${encodeURIComponent(tag)}`;
     let html = "";
     try {
-      html = await fetchMediumRssText(pageUrl, fetchImpl, requestCounts, throttleState, "medium_topic_html");
+      html = await fetchMediumOriginText(pageUrl, fetchImpl, requestCounts, throttleState, "medium_topic_html", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1");
     } catch (err) {
       const message = err instanceof Error ? err.message : "fetch_failed";
       errors.push(`${tag}:${message}`);
