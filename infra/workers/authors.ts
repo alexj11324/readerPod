@@ -2391,8 +2391,25 @@ function attachArchiveCardAuthorEvidence(
   const anchors = Array.from(document.querySelectorAll("a[href]"));
   if (anchors.length === 0) return;
 
+  // Bounded-ancestor card resolution: modern publishers use hashed utility classes
+  // (Vox `_110vy5ii`) that no keyword matcher can know. The card is the nearest ancestor
+  // that contains the anchor plus meaningful sibling text but is not the whole document —
+  // walk at most 6 levels and prefer semantic containers when present.
+  const nearestCard = (anchor: Element): Element | null => {
+    const semantic = anchor.closest("article,li,[class*=post],[class*=entry],[class*=card],[class*=story],[class*=article]");
+    if (semantic) return semantic;
+    let node: Element | null = anchor.parentElement;
+    for (let depth = 0; node && depth < 6; depth += 1) {
+      const text = (node.textContent || "").trim();
+      // A card-level container has substance beyond the bare link title but is far smaller
+      // than the page body; stop before section/page-level containers.
+      if (text.length >= 40 && text.length <= 4000) return node;
+      node = node.parentElement;
+    }
+    return null;
+  };
   const bylineEvidenceFor = (anchor: Element): boolean => {
-    const card = anchor.closest("article,li,[class*=post],[class*=entry],[class*=card],[class*=story],[class*=article]");
+    const card = nearestCard(anchor);
     if (!card) return false;
     const cardAnchors = Array.from(card.querySelectorAll("a[href]"));
     const hasAuthorLink = cardAnchors.some((candidate) => {
@@ -2718,7 +2735,23 @@ export function extractArticlesFromHtml(
   sourceName: string | null,
   options?: { isPersonalSite?: boolean; authorName?: string | null }
 ): ResolvedAuthorArticle[] {
-  const withoutChrome = html
+  // DOM-level non-author-surface exclusion BEFORE any extraction: rail/recirculation/
+  // recommendation containers (incl. nested-div rails like Vox `duet--layout--rail`) are
+  // sitewide surface even on author archive pages. Regex stripping cannot balance nested
+  // divs, so this uses the real DOM. Wrong-author contamination probe: rows 513836/513910/
+  // 514003/513613 all live in rail modules on Constance Grady's archive.
+  let domCleaned = html;
+  try {
+    const { document: railDoc } = parseHTML(html);
+    const railSelector = "[class*=rail],[class*=related],[class*=recommend],[class*=recirc],[class*=trending],[class*=most-popular],[class*=most_read],[class*=most-read],[class*=more-from],[class*=elsewhere],[id*=related],[id*=rail]";
+    for (const el of Array.from(railDoc.querySelectorAll(railSelector))) {
+      el.remove();
+    }
+    domCleaned = railDoc.documentElement.outerHTML;
+  } catch {
+    // DOM failure must never block extraction — fall back to the raw html.
+  }
+  const withoutChrome = domCleaned
     .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, " ")
     .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, " ")
     .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, " ")
