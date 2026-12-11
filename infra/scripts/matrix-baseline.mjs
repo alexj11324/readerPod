@@ -732,6 +732,17 @@ async function baselineAeon(seed) {
 
 async function baselineAtlantic(seed) {
   const atlWalkStarted = Date.now();
+  const atlFailTelemetry = (requested, succeeded, stopReason, cursor = null) => ({
+    pages_requested: requested,
+    pages_succeeded: succeeded,
+    terminal_page: succeeded,
+    stop_reason: stopReason,
+    last_cursor: cursor,
+    page_size: 40,
+    elapsed_ms: Date.now() - atlWalkStarted,
+    max_pages_constant: 150,
+    request_url_pattern: "theatlantic.com author SSR + GraphQL cursor chain first:40",
+  });
   const slug = authorSlugOf(seed.name);
   const target = normNameKey(seed.name);
   const urls = [];
@@ -743,13 +754,13 @@ async function baselineAtlantic(seed) {
     const resp = await fetch(`https://www.theatlantic.com/author/${slug}/`, {
       headers: { "user-agent": "Frontend/1.0 (The Atlantic)", accept: "text/html" },
     });
-    if (!resp.ok) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: `ssr http_${resp.status}`, expected_count: null, expected_urls: [], walk_failure: `http_${resp.status}` };
+    if (!resp.ok) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: `ssr http_${resp.status}`, expected_count: null, expected_urls: [], walk_failure: `http_${resp.status}`, walk_telemetry: atlFailTelemetry(1, 0, "transport_failure") };
     html = await resp.text();
-  } catch { return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "ssr fetch_error", expected_count: null, expected_urls: [], walk_failure: "fetch_error" }; }
+  } catch { return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "ssr fetch_error", expected_count: null, expected_urls: [], walk_failure: "fetch_error", walk_telemetry: atlFailTelemetry(1, 0, "transport_failure") }; }
   const keyMatch = /GRAPHQL_API_KEY\\?":\\?"([^"\\]+)"/.exec(html) || /GRAPHQL_API_KEY[^a-zA-Z0-9]+([A-Za-z0-9_-]{8,})/.exec(html);
   const apiKey = keyMatch ? keyMatch[1] : null;
   if (!apiKey) {
-    return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "graphql api key not found in SSR", expected_count: null, expected_urls: [], walk_failure: "api_key_missing" };
+    return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "graphql api key not found in SSR", expected_count: null, expected_urls: [], walk_failure: "api_key_missing", walk_telemetry: atlFailTelemetry(1, 1, "parse") };
   }
   const collectEdges = (edges) => {
     for (const edge of edges || []) {
@@ -773,7 +784,7 @@ async function baselineAtlantic(seed) {
   let endCursor = null;
   let hasNext = false;
   const nm = /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
-  if (!nm) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "next_data missing", expected_count: null, expected_urls: [], walk_failure: "next_data_missing" };
+  if (!nm) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "next_data missing", expected_count: null, expected_urls: [], walk_failure: "next_data_missing", walk_telemetry: atlFailTelemetry(1, 1, "parse") };
   try {
     const nd = JSON.parse(nm[1]);
     const urqlState = nd?.props?.pageProps?.urqlState || {};

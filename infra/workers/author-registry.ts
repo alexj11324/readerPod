@@ -19,7 +19,7 @@ import { getContainer } from "@cloudflare/containers";
 import { classifyFirecrawlContentKind, isCleanAuthorWorkItem } from "./author-firecrawl";
 import { sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
 import { callJevSystemOne, isJevConfigured, type JevEnv } from "./jev";
-import { scheduleR2Write, sha256Hex } from "./r2-cache";
+import {  sha256Hex } from "./r2-cache";
 
 export const AUTHOR_REGISTRY_FRESH_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const AUTHOR_AVATAR_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -2044,14 +2044,21 @@ function mergeAuthorRecordsForReconciliation(
 
 /** Namesake-safe platform-person key derivation: immutable substack uid preferred, handle fallback. */
 function derivePlatformPersonKey(record: Partial<AuthorRegistryRecord>): string | null {
+  // Cross-row conflict rule (identity-critical): if articles carry MULTIPLE distinct uids —
+  // contamination, multi-account, or a prior bad merge — first-wins would arbitrarily bind the
+  // record to one platform person. Conflicting evidence must produce NO key: an unkeyed record
+  // is merge-restricted but never wrongly bound. Same for handles when no uid exists.
+  const uids = new Set<string>();
+  const handles = new Set<string>();
   for (const a of (record.articles || []) as unknown as Array<Record<string, unknown>>) {
     const uid = a?.substack_user_id;
-    if (uid !== undefined && uid !== null && String(uid).trim()) return `uid:${String(uid).trim()}`;
-  }
-  for (const a of (record.articles || []) as unknown as Array<Record<string, unknown>>) {
+    if (uid !== undefined && uid !== null && String(uid).trim()) uids.add(String(uid).trim());
     const h = typeof a?.substack_byline_handle === "string" ? (a.substack_byline_handle as string).trim().toLowerCase() : "";
-    if (h) return `handle:${h}`;
+    if (h) handles.add(h);
   }
+  if (uids.size === 1) return `uid:${[...uids][0]}`;
+  if (uids.size > 1) return null;
+  if (handles.size === 1) return `handle:${[...handles][0]}`;
   return null;
 }
 
@@ -2373,7 +2380,11 @@ export async function saveAuthorRegistryRecord(
     writes.push(bucket.put(idxKey, JSON.stringify(ptr), jsonMeta));
   }
 
-  await scheduleR2Write(options.ctx, Promise.all(writes));
+  // Identity-critical write ordering: with a real Workers ctx defers via
+  // ctx.waitUntil and resolves immediately — the post-write scan would race our own pointer
+  // writes and the lockstep closure would be a local-harness artifact. Await the batch for
+  // real so the scan below has genuine post-write visibility in production semantics.
+  await Promise.all(writes);
   // Lockstep-race closure: yield one event-loop turn before scanning. Truly concurrent saves
   // (Promise.all) interleave at await boundaries — the yield window lets the sibling writer's
   // write phase complete, so the post-write scan observes its keyed/anchor pointers. Without
