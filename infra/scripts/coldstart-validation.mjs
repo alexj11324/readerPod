@@ -572,6 +572,7 @@ async function main() {
     rows,
   };
   summary.substack_walk_telemetry = Object.fromEntries(substackWalkTelemetryByDomain.entries());
+  summary.cost_instrumentation = report?.cost_instrumentation || null;
   fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2));
   if (outR2Path) dumpStore(warmStore, outR2Path);
   console.log(`done in ${elapsed}s: admitted=${admitted} incomplete=${incomplete} missing=${missing} total=${rows.length}`);

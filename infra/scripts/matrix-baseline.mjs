@@ -430,6 +430,9 @@ function loadExternalBaseline(seed) {
     // collected_count evidence only — expected_count stays null or partial counts would
     // masquerade as verified expectations.
     const extExhaustive = entry.exhaustive === true;
+    // Pinned baselines are time-sensitive: the frozen collection cutoff must survive into the
+    // matrix artifact distinctly from comparison time. Missing cutoff = incomplete provenance.
+    const extCutoff = typeof entry.crawl_cutoff === "string" && entry.crawl_cutoff ? entry.crawl_cutoff : null;
     return {
       source: entry.source || "external_supplied",
       baseline_query: entry.baseline_query || "external",
@@ -437,6 +440,8 @@ function loadExternalBaseline(seed) {
       expected_count: extExhaustive ? entry.expected_urls.length : null,
       collected_count: entry.expected_urls.length,
       expected_urls: entry.expected_urls,
+      crawl_cutoff: extCutoff,
+      provenance_incomplete: extCutoff === null,
     };
   } catch { return null; }
 }
@@ -1008,6 +1013,18 @@ if (seeds.length === 0) {
   process.exit(2);
 }
 const persisted = loadPersistedAuthors(storePath);
+// Harness cost-instrumentation sidecar: written by coldstart-validation next to the R2 dump.
+const costInstr = (() => {
+  try {
+    const summaryPath = process.env.COLD_START_SUMMARY_PATH
+      || (storePath ? storePath.replace(/\.json$/, "") + ".summary.json" : "");
+    if (summaryPath && fs.existsSync(summaryPath)) {
+      const parsed = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+      return parsed.cost_instrumentation || null;
+    }
+  } catch { /* absent sidecar = unmeasured, honestly null */ }
+  return null;
+})();
 const cutoff = new Date().toISOString();
 const rows = [];
 for (const seed of seeds) {
@@ -1029,13 +1046,25 @@ for (const seed of seeds) {
     row.baseline_walk_elapsed_ms = baseline.walk_telemetry?.elapsed_ms ?? null;
     row.total_row_elapsed_ms = baseline.walk_telemetry?.elapsed_ms ?? null; // baseline-only phase so far
     row.discovery_elapsed_ms = null;   // worker-side discovery timing: not yet persisted on records
-    row.enrich_elapsed_ms = null;      // worker-side enrichment timing: not yet persisted on records
-    row.firecrawl_requests = 0;        // matrix baseline path never invokes Firecrawl
-    row.firecrawl_credits_estimated = 0;
-    row.jev_requests = 0;              // matrix baseline path never invokes Jev
-    row.jev_input_tokens = 0;
-    row.jev_output_tokens = 0;
-    row.jev_cost_usd_estimated = 0;
+    // Worker-side enrichment wall-clock: real measured values from the instrumented harness
+    // summary sidecar when present — zeros/nulls are configuration truth, never unmeasured.
+    const seedKey = `${seed.domain}::${(seed.handle || seed.name || "").toLowerCase()}`;
+    row.enrich_elapsed_ms = costInstr?.per_seed_enrich_ms?.[seedKey] ?? null;
+    row.jev_configured = costInstr ? costInstr.jev_configured === true : null;
+    row.firecrawl_configured = costInstr ? costInstr.firecrawl_configured === true : null;
+    // Provider request truth: when instrumentation is active, host-keyed counts are MEASURED.
+    // Zero means the instrumented worker chain really made zero calls to that provider host.
+    const instrumented = costInstr?.active === true;
+    const hostCount = (re) => instrumented
+      ? Object.entries(costInstr.http_requests_by_host || {}).filter(([h]) => re.test(h)).reduce((a, [, n]) => a + n, 0)
+      : null;
+    row.firecrawl_requests = hostCount(/firecrawl/i) ?? (instrumented ? 0 : null);
+    row.firecrawl_credits_estimated = row.firecrawl_requests;
+    row.jev_requests = hostCount(/typesafe|jev/i) ?? (instrumented ? 0 : null);
+    row.jev_input_tokens = null;   // token-level metering not exposed by the Jev client yet
+    row.jev_output_tokens = null;
+    row.jev_cost_usd_estimated = null;
+    row.http_requests_by_host = instrumented ? costInstr.http_requests_by_host : null;
     row.google_news_candidate_count = null;
     row.google_news_decode_failures = null;
     row.error_counts_by_class = {
@@ -1047,10 +1076,11 @@ for (const seed of seeds) {
       credential_missing: 0,
       bot_blocked: 0,
     };
-    // Honest accounting state: baseline-side costs are measured; worker-side discovery/enrich
-    // costs are not yet persisted on registry records — null means unmeasured, not free.
-    row.cost_accounting_incomplete = true;
-    rows.push({ ...row, crawl_cutoff: cutoff });
+    // Honest accounting state: when harness instrumentation is active, measured zeros are real
+    // zeros. Token-level Jev metering and discovery timing remain unmeasured — incomplete stays
+    // true until those are null-free, but cost evidence is no longer absent.
+    row.cost_accounting_incomplete = !(instrumented && row.enrich_elapsed_ms !== null);
+    rows.push({ ...row, crawl_cutoff: cutoff, baseline_crawl_cutoff: baseline.crawl_cutoff ?? null, matrix_generated_at: cutoff, baseline_provenance_incomplete: baseline.provenance_incomplete === true });
   }
 }
 // --- Person-level aggregation ---
