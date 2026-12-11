@@ -3534,7 +3534,17 @@ export async function fetchBlueskyStarterPackCandidates(options: {
   for (const starterPack of selectedPacks) {
     if (byHandle.size >= maxEntries) break;
     const listUri = String(starterPack.record?.list || "");
-    const publisherDomain = normalizeHost(String(starterPack.creator?.handle || ""));
+    const creatorDomain = normalizeHost(String(starterPack.creator?.handle || ""));
+    // A journalist's personal handle domain (for example mikehixenbaugh.com curating the NBC
+    // pack) is never publisher evidence for other members. Only an organization-run creator
+    // account (nbcnews.com curating its own newsroom pack) may lend its domain, and a member's
+    // own custom handle domain always outranks either inference.
+    const creatorDisplayName = String(starterPack.creator?.displayName || "").trim();
+    const creatorIsOrganization = Boolean(creatorDisplayName) && (
+      !looksLikeNaturalPersonName(creatorDisplayName)
+      || looksLikeOrganizationOrPublicationName(creatorDisplayName, creatorDomain)
+    );
+    const publisherDomain = creatorIsOrganization ? creatorDomain : "";
     const packName = String(starterPack.record?.name || "Bluesky Starter Pack");
     let packCount = 0;
     let cursor = "";
@@ -3567,10 +3577,11 @@ export async function fetchBlueskyStarterPackCandidates(options: {
           if (byHandle.has(handle)) continue;
           packCount += 1;
           const rank = byHandle.size + 1;
+          const memberDomain = handle.endsWith(".bsky.social") ? "" : normalizeHost(handle);
           byHandle.set(handle, {
             seed_key: seedKey,
             author_name: displayName,
-            primary_domain: publisherDomain,
+            primary_domain: memberDomain || publisherDomain,
             primary_category: "traditional_media",
             discovery_channel: "bluesky_starter_packs",
             profile_url: `https://bsky.app/profile/${encodeURIComponent(handle)}`,

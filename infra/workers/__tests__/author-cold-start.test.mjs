@@ -1327,7 +1327,64 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[0]?.author_name, "Jane Reporter");
     assert.equal(result.candidates[0]?.primary_category, "traditional_media");
     assert.equal(result.candidates[0]?.profile_url, "https://bsky.app/profile/janereporter.example");
+    assert.equal(result.candidates[0]?.primary_domain, "janereporter.example");
     assert.equal(result.rejected.length, 1);
+  });
+
+  it("never lends a personal pack creator domain to other journalists", async () => {
+    const search = {
+      starterPacks: [{
+        uri: "at://did:plc:person/app.bsky.graph.starterpack/pack",
+        record: { name: "NBC News journalists", description: "NBC reporters", list: "at://did:plc:person/app.bsky.graph.list/list" },
+        creator: { handle: "mikehixenbaugh.com", displayName: "Mike Hixenbaugh", verification: { verifiedStatus: "valid" } },
+      }],
+    };
+    const list = {
+      items: [
+        { subject: { handle: "smmimms.bsky.social", displayName: "Sarah Mimms" } },
+        { subject: { handle: "mikehixenbaugh.com", displayName: "Mike Hixenbaugh" } },
+      ],
+    };
+    const result = await fetchBlueskyStarterPackCandidates({
+      maxEntries: 10,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("searchStarterPacks")) return Response.json(search);
+        if (url.includes("getList")) return Response.json(list);
+        return new Response("missing", { status: 404 });
+      },
+    });
+    const sarah = result.candidates.find((candidate) => candidate.author_name === "Sarah Mimms");
+    const mike = result.candidates.find((candidate) => candidate.author_name === "Mike Hixenbaugh");
+    assert.equal(sarah?.primary_domain, "");
+    assert.equal(mike?.primary_domain, "mikehixenbaugh.com");
+  });
+
+  it("lends an organization-run newsroom pack domain to members without custom handles", async () => {
+    const search = {
+      starterPacks: [{
+        uri: "at://did:plc:org/app.bsky.graph.starterpack/pack",
+        record: { name: "NBC News Family", description: "NBC newsroom journalists", list: "at://did:plc:org/app.bsky.graph.list/list" },
+        creator: { handle: "nbcnews.com", displayName: "NBC News", verification: { verifiedStatus: "valid" } },
+      }],
+    };
+    const list = {
+      items: [{ subject: { handle: "smmimms.bsky.social", displayName: "Sarah Mimms" } }],
+    };
+    const result = await fetchBlueskyStarterPackCandidates({
+      maxEntries: 10,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("searchStarterPacks")) return Response.json(search);
+        if (url.includes("getList")) return Response.json(list);
+        return new Response("missing", { status: 404 });
+      },
+    });
+    assert.equal(result.candidates[0]?.primary_domain, "nbcnews.com");
   });
 
   it("extracts natural-person independent blogs from the curated Blogroll directory", async () => {
