@@ -569,7 +569,7 @@ async function baselineVox(seed) {
       last_cursor: pagesWalked > 0 ? `page:${pagesWalked}` : null,
       page_size: 10,
       elapsed_ms: Date.now() - voxWalkStarted,
-      max_pages_constant: VOX_MAX_PAGES ?? null,
+      max_pages_constant: MAX_PAGES,
       request_url_pattern: `https://www.vox.com/authors/${slug}/archives/<N>`,
     },
   };
@@ -1013,29 +1013,34 @@ if (seeds.length === 0) {
   process.exit(2);
 }
 const persisted = loadPersistedAuthors(storePath);
-// Google News ledger counts per author: decode failures are ledger-visible truth.
-const googleNewsLedgers = (() => {
-  const out = new Map();
+// Google News ledger counts per author. Real ledger shape: {schema_version, updated_at,
+// candidates:[{decode_reason, target_url, verification_state, ...}]} keyed by
+// sha256(normalizeAuthorKeyName(name).toLowerCase()) — the matrix HAS the seed names, so it
+// computes the same hash and looks the key up directly; no reverse mapping needed.
+import { createHash } from "node:crypto";
+const normalizeAuthorKeyNameLocal = (n) => String(n || "").trim().toLowerCase().replace(/^@+/, "").replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
+const sha256HexLocal = (v) => createHash("sha256").update(v, "utf8").digest("hex");
+const googleNewsStoreObjects = (() => {
   try {
     if (storePath && fs.existsSync(storePath)) {
-      const raw = JSON.parse(fs.readFileSync(storePath, "utf8"));
-      for (const [key, entry] of Object.entries(raw.objects || {})) {
-        if (!key.startsWith("authors/google-news-candidates/v1/")) continue;
-        try {
-          const ledger = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
-          const name = (ledger.author_name || ledger.authorName || "").toLowerCase().trim();
-          if (!name) continue;
-          const entries = Array.isArray(ledger.entries) ? ledger.entries : [];
-          const decodeFails = entries.filter((e) => e.decode_state === "failed" || e.decode_failure === true).length;
-          out.set(name, { candidates: entries.length, decode_failures: decodeFails });
-        } catch { /* skip malformed ledger */ }
-      }
+      return JSON.parse(fs.readFileSync(storePath, "utf8")).objects || {};
     }
   } catch { /* absent store = honest null */ }
-  return out;
+  return {};
 })();
-const normPerson = (n) => String(n || "").toLowerCase().replace(/\s+/g, " ").trim();
-const googleNewsCountsFor = (name) => googleNewsLedgers.get(normPerson(name)) || null;
+const googleNewsCountsFor = (name) => {
+  const key = `authors/google-news-candidates/v1/${sha256HexLocal(normalizeAuthorKeyNameLocal(name))}.json`;
+  const entry = googleNewsStoreObjects[key];
+  if (!entry) return null;
+  try {
+    const ledger = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+    const candidates = Array.isArray(ledger.candidates) ? ledger.candidates : [];
+    const decodeFails = candidates.filter((c) =>
+      c && c.target_url == null && typeof c.decode_reason === "string" && c.decode_reason !== "google_news_decode_not_requested"
+    ).length;
+    return { candidates: candidates.length, decode_failures: decodeFails };
+  } catch { return null; }
+};
 // Harness cost-instrumentation sidecar: written by coldstart-validation next to the R2 dump.
 const costInstr = (() => {
   try {
@@ -1069,7 +1074,9 @@ for (const seed of seeds) {
     row.baseline_walk_elapsed_ms = baseline.walk_telemetry?.elapsed_ms ?? null;
     // total = baseline walk + measured enrichment. Discovery is a batch-level phase, honestly
     // not row-allocatable — it stays out rather than being faked into row totals.
-    row.total_row_elapsed_ms = (baseline.walk_telemetry?.elapsed_ms ?? 0) + (costInstr?.per_seed_enrich_ms?.[`${seed.domain}::${(seed.handle || seed.name || "").toLowerCase()}`] ?? 0) || null;
+    const baseMs = baseline.walk_telemetry?.elapsed_ms;
+    const enrichMs = costInstr?.per_seed_enrich_ms?.[`${seed.domain}::${(seed.handle || seed.name || "").toLowerCase()}`];
+    row.total_row_elapsed_ms = (baseMs != null && enrichMs != null) ? baseMs + enrichMs : null;
     row.discovery_elapsed_ms = null;   // worker-side discovery timing: not yet persisted on records
     // Worker-side enrichment wall-clock: real measured values from the instrumented harness
     // summary sidecar when present — zeros/nulls are configuration truth, never unmeasured.
@@ -1105,7 +1112,11 @@ for (const seed of seeds) {
     // Honest accounting state: when harness instrumentation is active, measured zeros are real
     // zeros. Token-level Jev metering and discovery timing remain unmeasured — incomplete stays
     // true until those are null-free, but cost evidence is no longer absent.
-    row.cost_accounting_incomplete = !(instrumented && row.enrich_elapsed_ms !== null);
+    row.cost_accounting_incomplete = !(instrumented
+      && row.enrich_elapsed_ms !== null
+      && row.discovery_elapsed_ms !== null
+      && row.jev_input_tokens !== null
+      && row.google_news_candidate_count !== null);
     rows.push({ ...row, crawl_cutoff: cutoff, baseline_crawl_cutoff: baseline.crawl_cutoff ?? null, matrix_generated_at: cutoff, baseline_provenance_incomplete: baseline.provenance_incomplete === true });
   }
 }
