@@ -867,7 +867,13 @@ ${framedRows}
       );
       assert.equal(second.status, 200);
       const secondPayload = await second.json();
-      const persisted = JSON.parse(store.get(`authors/by-id/${secondPayload.author_id}.json`));
+      // Cross-id reconciliation may tombstone a fragmented duplicate id into an alias
+      // pointer — correct clients (and this harness) follow the pointer to the stable
+      // canonical record before reading accumulated state.
+      let persisted = JSON.parse(store.get(`authors/by-id/${secondPayload.author_id}.json`));
+      if (persisted && typeof persisted.alias_of === "string") {
+        persisted = JSON.parse(store.get(`authors/by-id/${persisted.alias_of}.json`));
+      }
       const sourceKeys = (persisted.source_feeds || []).map((source) => source.sourceUrl);
       assert.ok(sourceKeys.includes(nytArchive), "the NYT verified source must survive a later Atlantic-only refresh");
       assert.ok(sourceKeys.includes(atlanticArchive), "the Atlantic source discovered in the first refresh must remain available");

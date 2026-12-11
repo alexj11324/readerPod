@@ -1849,6 +1849,21 @@ export async function saveAuthorRegistryRecord(
   const bucket = env?.CONTENT_BUCKET;
   if (!bucket) return;
 
+  // Verified social identity anchors embedded in cross-platform evidence claim sources are
+  // person-level identity evidence: index them into same_as so canonical resolution and
+  // cross-id reconciliation can actually hit. Restricted to strong identity URL shapes —
+  // never bare publisher links, or namesakes would merge on weak evidence.
+  const STRONG_ANCHOR = /^https?:\/\/(?:www\.)?(?:bsky\.app\/profile\/[A-Za-z0-9.-]+|x\.com\/[A-Za-z0-9_]{1,15}\/?$|twitter\.com\/[A-Za-z0-9_]{1,15}\/?$)/i;
+  const evidenceAnchors = (record.cross_platform_evidence || [])
+    .map((edge) => String(edge?.claim_source || "").split(/[?#]/)[0].replace(/\/+$/, ""))
+    .filter((url) => STRONG_ANCHOR.test(url) || /^https?:\/\/(?:www\.)?bsky\.app\/profile\//i.test(url));
+  if (evidenceAnchors.length > 0) {
+    record = {
+      ...record,
+      same_as: Array.from(new Set([...(record.same_as || []), ...evidenceAnchors])).slice(0, 20),
+    };
+  }
+
   const { record: healedRecord } = healAuthorRegistryRecord(record);
   const { fetchedPageUrls, nextArchiveUrls } = mergePaginationLedgers({
     existingFetched: healedRecord.fetched_page_urls,
