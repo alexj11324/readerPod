@@ -79,8 +79,11 @@ function createFileBackedR2Bucket(store) {
   const nextEtag = () => `etag-${Date.now().toString(36)}-${(etagCounter += 1)}`;
   return {
     async put(key, value, options = {}) {
-      // Real R2 conditional-write semantics: create-if-absent and etag CAS must actually
-      // fail here, or concurrency claims validated against this harness prove nothing.
+      // Real R2 conditional-write semantics, ATOMIC emulation: encode FIRST, then the
+      // condition check + store.set run synchronously in one continuation — no await
+      // between read-check and write, or two concurrent writers both pass CAS before
+      // either writes and the harness false-passes exactly the race it must prove.
+      const encoded = await encode(value);
       const existing = store.get(key);
       const onlyIf = options.onlyIf || null;
       if (onlyIf) {
@@ -100,7 +103,7 @@ function createFileBackedR2Bucket(store) {
         if (onlyIf.get("if-none-match") === "*" && existing) return null;
       }
       store.set(key, {
-        value: await encode(value),
+        value: encoded,
         uploaded: new Date().toISOString(),
         etag: nextEtag(),
         httpMetadata: options.httpMetadata || {},
