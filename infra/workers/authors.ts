@@ -2545,6 +2545,10 @@ export function extractPaginationLinksFromHtml(
 ): string[] {
   if (!html || !baseUrl) return [];
   const normalizedBase = normalizeArchivePageUrl(baseUrl);
+  const basePaginationMatch = normalizedBase?.match(/^(https?:\/\/[^/]+)(\/.+)\/(?:page|p|archive)\/\d+$/i);
+  const normalizedBaseArchiveRoot = basePaginationMatch
+    ? normalizeArchivePageUrl(`${basePaginationMatch[1]}${basePaginationMatch[2]}`)
+    : null;
   const cleanDomain = domain.trim().toLowerCase().replace(/^www\./, "");
   let basePathPrefix = "";
   try {
@@ -2573,6 +2577,21 @@ export function extractPaginationLinksFromHtml(
     }
     seen.add(canon);
     found.push(canon);
+
+    const pathPaginationMatch = canon.match(/^(https?:\/\/[^/]+)(\/.+)\/(?:page|p|archive)\/\d+$/i);
+    if (pathPaginationMatch) {
+      const archiveRoot = normalizeArchivePageUrl(`${pathPaginationMatch[1]}${pathPaginationMatch[2]}`);
+      if (
+        archiveRoot &&
+        archiveRoot !== normalizedBase &&
+        archiveRoot !== normalizedBaseArchiveRoot &&
+        archiveRoot !== canon &&
+        !seen.has(archiveRoot)
+      ) {
+        seen.add(archiveRoot);
+        found.push(archiveRoot);
+      }
+    }
   };
 
   // 1. <link rel="next" href="...">

@@ -1162,7 +1162,7 @@ ${framedRows}
     const originalFetch = globalThis.fetch;
     const archiveUrl = "https://theweek.com/author/irenie-forshaw-the-week-uk";
     const padding = `<div aria-hidden="true">${"x".repeat(700_000)}</div>`;
-    const html = `<!doctype html><html><body>${padding}<li class="listing__item"><section><a href="https://theweek.com/health/deep-archive-work">Deep archive work</a><span>Irenie Forshaw, The Week UK</span><time datetime="2026-12-02T10:22:19Z">2 December 26</time></section></li><a rel="next" href="/author/irenie-forshaw-the-week-uk/page/2">Next</a></body></html>`;
+    const html = `<!doctype html><html><body>${padding}<li class="listing__item"><section><a href="https://theweek.com/health/deep-archive-work">Deep archive work</a><span>Irenie Forshaw, The Week UK</span><time datetime="2026-12-02T10:22:19Z">2 December 26</time></section></li><a rel="next" href="/author/irenie-forshaw-the-week-uk/page/2">Next</a><a href="/uk/author/irenie-forshaw-the-week-uk/page/2">2</a></body></html>`;
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -1179,7 +1179,11 @@ ${framedRows}
       });
       assert.equal(result.articles[0]?.url, "https://theweek.com/health/deep-archive-work");
       assert.equal(result.articles[0]?.author_name, "Irenie Forshaw");
-      assert.deepEqual(result.nextArchiveUrls, ["https://theweek.com/author/irenie-forshaw-the-week-uk/page/2"]);
+      assert.deepEqual(result.nextArchiveUrls, [
+      "https://theweek.com/author/irenie-forshaw-the-week-uk/page/2",
+      "https://theweek.com/uk/author/irenie-forshaw-the-week-uk/page/2",
+      "https://theweek.com/uk/author/irenie-forshaw-the-week-uk",
+    ]);
     } finally {
       globalThis.fetch = originalFetch;
     }
