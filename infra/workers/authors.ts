@@ -7736,7 +7736,11 @@ async function finalizeAndPersistAuthorRecord(
       // (WP REST, Ghost content, Substack cursor) was actually walked, or deep discovery
       // completed. A sliding-window feed without pagination can never prove exhaustion no
       // matter how many items it happens to contain, so completed downgrades to partial.
-      if (params.enrichmentStatus !== "completed") return params.enrichmentStatus;
+      // Positive exhaustion outranks the shallow-count heuristic: a 0/1/2-work author
+      // whose active sources are all positively exhausted (or negative-verified) IS
+      // completed — the count threshold only triggers further discovery, it can never
+      // override positive evidence of exhaustion (X zero-control, single-essay authors).
+      const inputStatus = params.enrichmentStatus;
       // Paginated archive feeds walked beyond page one count as positive evidence too:
       // the walk either reached its definitive end or the remaining pages would sit in the
       // recall ledger, which already forces partial on its own.
@@ -7771,7 +7775,7 @@ async function finalizeAndPersistAuthorRecord(
         ledgerDrained &&
         !hasOpenCrossPlatformEdge &&
         (walkedCursorApi || walkedPagination || params.deepDiscoveryCompleted === true);
-      if (!positiveExhaustion) return "partial";
+      if (!positiveExhaustion) return inputStatus === "completed" ? "partial" : inputStatus;
       return "completed";
     })(),
     ...((() => {
