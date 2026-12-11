@@ -7274,7 +7274,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
             evidence_source_url: xEvidenceUrls[0] || `https://x.com/${resolved.screenName}`,
             // Entity provenance persists for audit/dedupe: one article entity may
             // surface through multiple source posts.
-            ...(work.x_article_id ? { x_article_id: work.x_article_id } : {}),
+            ...(work.x_article_id ? { x_article_id: work.x_article_id, x_article_verified: true } : {}),
             ...(work.x_source_post_id ? { x_source_post_id: work.x_source_post_id } : {}),
           } as ResolvedAuthorArticle);
         }
@@ -8090,7 +8090,7 @@ async function enrichXAuthor(
             cover_image_url: null,
             audio_url: null,
             author_name: displayName,
-            ...(work.x_article_id ? { x_article_id: work.x_article_id } : {}),
+            ...(work.x_article_id ? { x_article_id: work.x_article_id, x_article_verified: true } : {}),
             ...(work.x_source_post_id ? { x_source_post_id: work.x_source_post_id } : {}),
           } as ResolvedAuthorArticle);
         }
