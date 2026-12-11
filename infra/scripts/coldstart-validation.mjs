@@ -343,6 +343,7 @@ async function main() {
       }
     }
   }
+  let aliasBindings = [];
   if ((namesSpec || trigger === "incomplete_revalidate") && rows.length === 0) {
     // Regression mode and warm retry waves have no cold-start manifest; report directly
     // from registry records — otherwise revalidated rows are invisible in acceptance evidence.
@@ -350,8 +351,31 @@ async function main() {
     // record — dedupe by author_id or the matrix double-counts one author as several.
     rows = [];
     const seenAuthorIds = new Set();
+    aliasBindings = [];
+    const seedKeyMatches = (compositeKey) => {
+      // Input seeds are domain::slug shaped; a composite key is in-scope when its
+      // domain::name-slug OR domain::handle matches a queued seed key.
+      const bare = compositeKey.replace("authors/by-key/", "").replace(/\.json$/, "");
+      for (const seedKey of uniqueSeedKeys) {
+        const [seedDomain, seedSlug] = seedKey.split("::");
+        if (!bare.startsWith(`${seedDomain}::`)) continue;
+        const keySlug = bare.split("::")[1] || "";
+        if (keySlug === seedSlug) return true;
+        // name-slug derivation: seed slug was derived from the display name or handle —
+        // match either exact or dash-normalized forms.
+        if (keySlug.replace(/-/g, "") === seedSlug.replace(/-/g, "")) return true;
+      }
+      return false;
+    };
     for (const [key, entry] of warmStore) {
       if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
+      if (!seedKeyMatches(key)) {
+        // Out-of-scope composite aliases are evidence of correct identity expansion, not
+        // input rows — expose them as diagnostics so consolidation is auditable without
+        // inflating seed accounting.
+        aliasBindings.push(key.replace("authors/by-key/", "").replace(/\.json$/, ""));
+        continue;
+      }
       try {
         const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
         // Dedupe key scoped by platform: same canonical person across DIFFERENT domains is
@@ -437,6 +461,7 @@ async function main() {
     retried,
     failed,
     input_seed_count: inputSeedCount || rows.length,
+  alias_bindings: aliasBindings,
     unique_seed_keys: uniqueSeedKeys.size || rows.length,
     queue_messages_processed: processed,
     cold_start_messages: coldStartMessages,

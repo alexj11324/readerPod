@@ -294,6 +294,15 @@ async function baselineSubstack(seed) {
     expected_urls: urls,
     pages_walked: pages,
     walk_failure: failure,
+    walk_telemetry: {
+      pages_requested: pages,
+      pages_succeeded: pages,
+      terminal_page: pages,
+      stop_reason: chainComplete ? "chain_complete" : (failure || "unknown"),
+      last_cursor: cursor,
+      page_size: 20,
+      request_url_pattern: `https://${host}/api/v1/archive?sort=new&limit=20&cursor=<cursor>`,
+    },
   };
 }
 
@@ -474,6 +483,15 @@ async function baselineVox(seed) {
     walk_failure: failure,
     type_counts: voxTypeCounts,
     excluded_non_text_count: voxExcluded,
+    walk_telemetry: {
+      pages_requested: pagesWalked,
+      pages_succeeded: pagesWalked,
+      terminal_page: totalPages,
+      stop_reason: failure || (pagesWalked >= (totalPages || Infinity) ? "total_pages_reached" : "chain_open"),
+      last_cursor: pagesWalked > 0 ? `page:${pagesWalked}` : null,
+      page_size: 10,
+      request_url_pattern: `https://www.vox.com/authors/${slug}/archives/<N>`,
+    },
   };
 }
 
