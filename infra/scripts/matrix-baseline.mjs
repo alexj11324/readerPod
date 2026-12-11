@@ -289,7 +289,201 @@ async function collectBaseline(seed) {
       if (Array.isArray(data) || Array.isArray(data?.posts)) return baselineSubstack(seed);
     }
   } catch { /* not a substack — fall through */ }
+  if (seed.domain === "vox.com" || seed.domain.endsWith(".vox.com")) return baselineVox(seed);
+  if (seed.domain === "newyorker.com" || seed.domain.endsWith(".newyorker.com")) return baselineNewYorker(seed);
+  if (seed.domain === "aeon.co" || seed.domain.endsWith(".aeon.co")) return baselineAeon(seed);
   return baselineGeneric(seed);
+}
+
+
+// --- Independent Vox baseline: SSR __NEXT_DATA__ author archive pagination ---
+// Contract validated 2026-12-11: /authors/{slug} hydration responses[].data.node.posts
+// carries 10 nodes/page + pageInfo.totalPages. Nodes are byline-bearing: exact-author
+// filtering on authors[].name is the baseline truth, independent of pipeline logic.
+
+const BROWSER_UA = { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36", accept: "text/html" };
+
+function authorSlugOf(name) {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+const normNameKey = (n) => String(n || "").toLowerCase().replace(/\s+/g, " ").trim();
+
+async function baselineVox(seed) {
+  const slug = authorSlugOf(seed.name);
+  const target = normNameKey(seed.name);
+  const urls = [];
+  const seen = new Set();
+  let failure = null;
+  let totalPages = null;
+  let pagesWalked = 0;
+  const MAX_PAGES = 250;
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    if (page > 1) await new Promise((r) => setTimeout(r, 800));
+    const pageUrl = page === 1
+      ? `https://www.vox.com/authors/${slug}`
+      : `https://www.vox.com/authors/${slug}?page=${page}`;
+    let html;
+    try {
+      const resp = await fetch(pageUrl, { headers: BROWSER_UA });
+      if (!resp.ok) { failure = `http_${resp.status}`; break; }
+      html = await resp.text();
+    } catch { failure = "fetch_error"; break; }
+    const m = /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
+    if (!m) { failure = "next_data_missing"; break; }
+    let data;
+    try { data = JSON.parse(m[1]); } catch { failure = "next_data_malformed"; break; }
+    const responses = data?.props?.pageProps?.hydration?.responses || [];
+    let posts = null;
+    for (const r of responses) {
+      const node = r?.data?.node;
+      if (node?.posts?.nodes) { posts = node.posts; break; }
+    }
+    if (!posts) { failure = "posts_missing"; break; }
+    if (totalPages === null) totalPages = posts.pageInfo?.totalPages ?? null;
+    pagesWalked += 1;
+    for (const node of posts.nodes) {
+      const authors = Array.isArray(node?.authors) ? node.authors : [];
+      const exact = authors.some((a) => normNameKey(a?.name) === target);
+      if (!exact) continue;
+      const permalink = typeof node?.permalink === "string" ? node.permalink : null;
+      if (!permalink) continue;
+      const key = normUrl(permalink);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      urls.push(permalink);
+    }
+    if (posts.pageInfo?.hasNextPage !== true) break;
+    if (totalPages !== null && page >= totalPages) break;
+  }
+  const exhaustive = failure === null && totalPages !== null && pagesWalked >= totalPages;
+  return {
+    source: "independent_vox_ssr_author_archive",
+    baseline_query: `https://www.vox.com/authors/${slug}[?page=N]`,
+    crawl_cutoff: new Date().toISOString(),
+    exhaustive,
+    baseline_partial_reason: exhaustive ? null : (failure ? `walk incomplete: ${failure}` : "totalPages not fully walked"),
+    expected_count: exhaustive ? urls.length : (urls.length > 0 ? urls.length : null),
+    expected_urls: urls,
+    walk_failure: failure,
+  };
+}
+
+// --- Independent New Yorker baseline: __PRELOADED_STATE__ recentWork pagination ---
+
+async function baselineNewYorker(seed) {
+  const slug = authorSlugOf(seed.name);
+  const urls = [];
+  const seen = new Set();
+  let failure = null;
+  let total = null;
+  let pageCount = 0;
+  const MAX_PAGES = 120;
+  // First page is the contributor SSR; subsequent pages use the nextPage URL pattern
+  // exposed in window.__PRELOADED_STATE__.transformed.recentWork.
+  let nextUrl = `https://www.newyorker.com/contributors/${slug}`;
+  while (nextUrl && pageCount < MAX_PAGES) {
+    if (pageCount > 0) await new Promise((r) => setTimeout(r, 800));
+    pageCount += 1;
+    let html;
+    try {
+      const resp = await fetch(nextUrl, { headers: BROWSER_UA });
+      if (!resp.ok) { failure = `http_${resp.status}`; break; }
+      html = await resp.text();
+    } catch { failure = "fetch_error"; break; }
+    const m = /window\.__PRELOADED_STATE__\s*=\s*(\{[\s\S]*?\});\s*<\/script>/.exec(html);
+    if (!m) { failure = "preloaded_state_missing"; break; }
+    let data;
+    try { data = JSON.parse(m[1]); } catch { failure = "preloaded_state_malformed"; break; }
+    const rw = data?.transformed?.recentWork || {};
+    if (total === null && typeof rw.total === "number") total = rw.total;
+    for (const item of rw.items || []) {
+      const permalink = typeof item?.url === "string" ? item.url : typeof item?.permalink === "string" ? item.permalink : null;
+      if (!permalink) continue;
+      const key = normUrl(permalink);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      urls.push(permalink);
+    }
+    const np = rw.nextPage;
+    nextUrl = typeof np === "string" && np ? np : (np && typeof np.url === "string" ? np.url : null);
+    if (nextUrl && nextUrl === rw.__lastUrl) break;
+  }
+  const exhaustive = failure === null && total !== null && urls.length >= total;
+  return {
+    source: "independent_newyorker_preloaded_state",
+    baseline_query: `https://www.newyorker.com/contributors/${slug}[+nextPage chain]`,
+    crawl_cutoff: new Date().toISOString(),
+    exhaustive,
+    baseline_partial_reason: exhaustive ? null : (failure ? `walk incomplete: ${failure}` : `collected ${urls.length}/${total ?? "?"} — chain not exhausted`),
+    expected_count: exhaustive ? urls.length : (urls.length > 0 ? urls.length : null),
+    expected_urls: urls,
+    walk_failure: failure,
+  };
+}
+
+// --- Independent Aeon baseline: official GraphQL authoredArticles cursor chain ---
+// Reimplemented directly (no pipeline import) per the independence rule.
+
+async function baselineAeon(seed) {
+  const slug = authorSlugOf(seed.name);
+  const urls = [];
+  const seen = new Set();
+  let failure = null;
+  let afterCursor = null;
+  let pages = 0;
+  const MAX_PAGES = 100;
+  let chainComplete = false;
+  const QUERY = `query getAeonUserAuthoredArticles($slug: String!, $afterCursor: String) {
+  author(slug: $slug) {
+    authoredArticles: articles(site: aeon, first: 12, after: $afterCursor) {
+      nodes { slug title type publishedAt }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}`;
+  while (pages < MAX_PAGES) {
+    pages += 1;
+    if (pages > 1) await new Promise((r) => setTimeout(r, 500));
+    let payload;
+    try {
+      const resp = await fetch("https://api.aeonmedia.co/graphql", {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": UA["user-agent"] },
+        body: JSON.stringify({ query: QUERY, variables: { slug, afterCursor } }),
+      });
+      if (!resp.ok) { failure = `http_${resp.status}`; break; }
+      payload = JSON.parse(await resp.text());
+    } catch { failure = "fetch_error"; break; }
+    const author = payload?.data?.author;
+    if (author === null) { failure = "author_not_found"; break; }
+    const authored = author?.authoredArticles;
+    if (!authored || !Array.isArray(authored.nodes)) { failure = "malformed_graphql_response"; break; }
+    for (const node of authored.nodes) {
+      const type = String(node?.type ?? "");
+      if (type !== "essay" && type !== "idea") continue;
+      const nslug = String(node?.slug ?? "");
+      if (!nslug || seen.has(nslug)) continue;
+      seen.add(nslug);
+      urls.push(`https://aeon.co/${type === "idea" ? "ideas" : "essays"}/${nslug}`);
+    }
+    const pi = authored.pageInfo || {};
+    if (pi.hasNextPage !== true) { chainComplete = true; break; }
+    const end = typeof pi.endCursor === "string" && pi.endCursor ? pi.endCursor : null;
+    if (!end || end === afterCursor) { failure = "cursor_not_advancing"; break; }
+    afterCursor = end;
+  }
+  const exhaustive = failure === null && chainComplete;
+  return {
+    source: "independent_aeon_graphql_authored",
+    baseline_query: "api.aeonmedia.co/graphql authoredArticles cursor chain",
+    crawl_cutoff: new Date().toISOString(),
+    exhaustive,
+    baseline_partial_reason: exhaustive ? null : `walk incomplete: ${failure || "budget exhausted"}`,
+    expected_count: exhaustive ? urls.length : (urls.length > 0 ? urls.length : null),
+    expected_urls: urls,
+    walk_failure: failure,
+  };
 }
 
 // --- Comparison, scoped to the baseline's source domain ---
