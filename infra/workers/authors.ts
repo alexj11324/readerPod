@@ -7969,6 +7969,22 @@ async function finalizeAndPersistAuthorRecord(
         authorName: params.requestedHandle,
       });
     }
+    // Canonical cross-seed identity: corroborated cross-platform edges are deterministic
+    // proof this natural person publishes on those domains. Writing alias composite keys
+    // for each corroborated edge domain makes a later independent seed on any of those
+    // surfaces resolve to THIS canonical record at lookup time instead of minting a
+    // duplicate author_id for the same person.
+    const normalizedCanonicalName = (params.displayName || params.requestedAuthor || "").trim();
+    if (normalizedCanonicalName && Array.isArray(params.crossPlatformEvidence)) {
+      const seedDomainLower = (params.requestedDomain || params.domain || "").toLowerCase();
+      for (const edge of params.crossPlatformEvidence) {
+        if (!edge || edge.corroborated !== true) continue;
+        const edgeDomain = String(edge.publisher_domain || "").toLowerCase();
+        if (!edgeDomain || edgeDomain === seedDomainLower) continue;
+        if ((edge as { disposition?: string }).disposition === "excluded_non_bibliographic") continue;
+        extraCompositeKeys.push({ domain: edgeDomain, authorName: normalizedCanonicalName });
+      }
+    }
     await saveAuthorRegistryRecord(env, record, {
       ctx,
       extraCompositeKeys,
