@@ -407,6 +407,8 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "crypto",
     "daily",
     "digital",
+    "editor",
+    "editors",
     "funded",
     "games",
     "institute",
@@ -421,6 +423,7 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "research",
     "service",
     "services",
+    "staff",
     "stories",
     "studio",
     "team",
@@ -446,6 +449,16 @@ function looksLikePersonalPseudonym(name: string, domain: string): boolean {
   const compactDomain = domainCore.replace(/[^a-z0-9]/gi, "").toLowerCase();
   const compactName = lower.replace(/[^\p{L}\p{N}]+/gu, "");
   return compactName.length >= 3 && compactDomain.length >= 3 && (compactDomain === compactName || compactDomain.includes(compactName) || compactName.includes(compactDomain));
+}
+
+function hasPublicationStyledEvidenceName(candidate: ColdStartCandidate): boolean {
+  const nameKey = normalizeNameKey(candidate.author_name);
+  if (!nameKey) return false;
+  return (candidate.evidence || []).some((item) => {
+    const sourceName = normalizeNameKey(item.source_name || "");
+    if (!sourceName.includes(nameKey)) return false;
+    return /\b(?:newsletter|magazine|publication|staff|editors?|newsroom|team)\b/.test(sourceName);
+  });
 }
 
 function hasVerifiedPersonalPseudonymEvidence(candidate: ColdStartCandidate): boolean {
@@ -948,7 +961,7 @@ export function selectColdStartCandidates(
       continue;
     }
     if (
-      looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain) &&
+      (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain) || hasPublicationStyledEvidenceName(candidate)) &&
       !hasVerifiedPersonalPseudonymEvidence(candidate)
     ) {
       rejected.push(rejectCandidate(candidate, "organization_or_publication_not_natural_person"));

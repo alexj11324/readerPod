@@ -1451,12 +1451,23 @@ describe("author cold-start selection", () => {
       input_priority: 1,
     });
     const result = selectColdStartCandidates(
-      [candidate("Khasm Labs"), candidate("Fathom News"), candidate("Nextora Studio"), candidate("Jane Writer")],
+      [
+        candidate("Khasm Labs"),
+        candidate("Fathom News"),
+        candidate("Nextora Studio"),
+        {
+          ...candidate("ByteByteGo"),
+          author_name: "ByteByteGo",
+          primary_domain: "blog.bytebytego.com",
+          evidence: [{ kind: "catalog_article", url: "https://blog.bytebytego.com/p/example", source_name: "ByteByteGo Newsletter" }],
+        },
+        candidate("Jane Writer"),
+      ],
       { traditional_media: 0, substack: 0, medium: 4, independent_blog: 0, x_articles: 0 },
       4
     );
     assert.deepEqual(result.selected.map((entry) => entry.author_name), ["Jane Writer"]);
-    assert.equal(result.rejected.length, 3);
+    assert.equal(result.rejected.length, 4);
   });
 
 
