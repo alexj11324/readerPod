@@ -98,6 +98,18 @@ export async function fetchBlueskyAuthorExternalLinks(
         links.push({ uri: match[0], postUrl, createdAt, text });
       }
     }
+    // Richtext facet links: authors frequently link inline text ("my first story for
+    // the New Yorker") without any embed — the URI lives in record.facets[].features[].
+    const facets = Array.isArray(record?.facets) ? (record.facets as Array<Record<string, unknown>>) : [];
+    for (const facet of facets) {
+      const features = Array.isArray(facet.features) ? (facet.features as Array<Record<string, unknown>>) : [];
+      for (const feature of features) {
+        const facetUri = typeof feature.uri === "string" ? feature.uri : null;
+        if (facetUri && /^https?:\/\//i.test(facetUri)) {
+          links.push({ uri: facetUri, postUrl, createdAt, text });
+        }
+      }
+    }
   }
   return links;
 }
