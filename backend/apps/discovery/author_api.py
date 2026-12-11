@@ -30,6 +30,7 @@ from apps.discovery.registry import (
     build_unmatched_author_payload,
     get_author_articles_page,
     get_author_registry_payload,
+    merge_identity_overlap_duplicates,
     normalize_domain,
     parse_uuid,
     resolve_or_upsert_author,
@@ -708,6 +709,11 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
         snapshot_update_fields.append("personal_website")
     if snapshot_update_fields:
         author.save(update_fields=[*snapshot_update_fields, "updated_at"])
+
+    # The authoritative same_as snapshot is now in place: any stale same-name profile whose
+    # first-party identity URLs overlap it is the same person under an older representation
+    # and must be merged away rather than survive as a duplicate in the unified directory.
+    merge_identity_overlap_duplicates(author)
 
     authoritative_identity_ids: set[UUID] = set()
 

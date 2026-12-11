@@ -22,6 +22,7 @@ from apps.discovery.models import (
     AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDiscoveryEvidence,
     AuthorArticle,
+    AuthorEnrichmentJob,
     AuthorIdentity,
     AuthorProfile,
     CatalogItem,
@@ -530,6 +531,118 @@ def _find_by_author_identity(
             return identity.author
 
     return None
+
+
+def _identity_overlap_with_winner(candidate: AuthorProfile, winner_same_as: set[str]) -> bool:
+    """True when the candidate carries first-party identity URLs the winner claims as its own.
+
+    A bare same-name match is never enough: namesakes must stay separate. Only exact
+    identity-URL evidence counts — same_as intersection, the candidate's profile/personal
+    URL appearing in the winner's same_as, or the candidate's feed base URL (first-party
+    byline evidence) appearing there.
+    """
+    candidate_same_as = {
+        normalize_identity_url(u) for u in (candidate.same_as_urls or []) if u
+    }
+    if winner_same_as & candidate_same_as:
+        return True
+    candidate_urls: list[str] = []
+    personal = normalize_identity_url(candidate.personal_website)
+    if personal:
+        candidate_urls.append(personal)
+    feed = (candidate.feed_url or "").strip()
+    if feed:
+        normalized_feed = normalize_identity_url(feed)
+        if normalized_feed:
+            candidate_urls.append(normalized_feed)
+        base = re.sub(r"/(feed|rss|atom|feed\.xml|rss\.xml|index\.xml)/?$", "", normalized_feed)
+        if base and base != normalized_feed:
+            base_host = normalize_domain(base)
+            # A whole-site feed base is only person-scoped identity evidence when the host
+            # is not a multi-author publication; otherwise two namesakes on that publication
+            # could be merged merely because one claims the site in same_as.
+            if not base_host or not is_domain_multi_author(base_host):
+                candidate_urls.append(base)
+    if any(url in winner_same_as for url in candidate_urls):
+        return True
+    # A stale per-domain seed row often carries no identity URLs at all (empty same_as, no
+    # personal website). The winner claiming that exact domain as a sameAs identity is strong
+    # evidence — but only when the domain is single-author in practice: if differently-named
+    # profiles also live on it, the domain is a publication and the claim is not personal
+    # identity evidence.
+    candidate_domain = (candidate.primary_domain or "").strip().lower()
+    if candidate_domain:
+        for winner_url in winner_same_as:
+            if normalize_domain(winner_url) != candidate_domain:
+                continue
+            other_names = (
+                AuthorProfile.objects.filter(primary_domain=candidate_domain)
+                .exclude(normalized_name=candidate.normalized_name)
+                .exclude(id=candidate.id)
+                .exists()
+            )
+            if not other_names:
+                return True
+    return False
+
+
+@transaction.atomic
+def merge_identity_overlap_duplicates(winner: AuthorProfile) -> list[UUID]:
+    """Merge stale duplicate same-name profiles into the authoritative winner.
+
+    The Edge registry treats overlapping sameAs identity as the same person and keeps a
+    single canonical record. PostgreSQL rows synced before that identity evidence existed
+    (empty same_as placeholders, per-domain seeds) never matched again and lingered as
+    duplicates. When an authoritative upsert now proves the overlap, the loser rows must be
+    merged away: works/identities reassigned, then the row deleted — new truth replaces the
+    old representation instead of both surviving.
+    """
+    if not winner.pk:
+        return []
+    winner_same_as = {
+        normalize_identity_url(u) for u in (winner.same_as_urls or []) if u
+    }
+    if not winner_same_as:
+        return []
+    merged_ids: list[UUID] = []
+    duplicates = (
+        AuthorProfile.objects.filter(normalized_name=winner.normalized_name)
+        .exclude(id=winner.id)
+        .order_by("created_at")
+    )
+    for candidate in duplicates:
+        if not _identity_overlap_with_winner(candidate, winner_same_as):
+            continue
+        for identity in AuthorIdentity.objects.filter(author=candidate):
+            clash = (
+                AuthorIdentity.objects.filter(
+                    author=winner,
+                    domain=identity.domain,
+                    profile_url_hash=identity.profile_url_hash,
+                ).exists()
+                if identity.profile_url_hash
+                else False
+            )
+            if clash:
+                identity.delete()
+            else:
+                identity.author = winner
+                identity.save(update_fields=["author", "updated_at"])
+        for article in AuthorArticle.objects.filter(author=candidate):
+            if AuthorArticle.objects.filter(author=winner, url_hash=article.url_hash).exists():
+                article.delete()
+            else:
+                article.author = winner
+                article.save(update_fields=["author"])
+        AuthorEnrichmentJob.objects.filter(author=candidate).update(author=winner)
+        merged_ids.append(candidate.id)
+        candidate.delete()
+    if merged_ids:
+        total_count = AuthorArticle.objects.filter(author=winner).count()
+        if winner.article_count != total_count:
+            winner.article_count = total_count
+            winner.save(update_fields=["article_count", "updated_at"])
+    return merged_ids
 
 
 def lookup_author_profile(

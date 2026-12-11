@@ -2393,3 +2393,87 @@ def test_author_upsert_accepts_edge_worker_nullable_fields(author_api_client):
     assert data["article_count"] == 1
     assert data["articles"][0]["source_domain"] == "nullsafe.example"
     assert data["articles"][0]["content_kind"] == "article"
+
+
+@pytest.mark.django_db
+def test_merge_identity_overlap_duplicates_merges_feed_base_evidence():
+    from apps.discovery.registry import merge_identity_overlap_duplicates
+
+    stale = AuthorProfile.objects.create(
+        display_name="Gwern Branwen",
+        normalized_name="gwern branwen",
+        primary_domain="gwern.substack.com",
+        feed_url="https://gwern.substack.com/feed",
+        same_as_urls=[],
+        article_count=17,
+    )
+    AuthorArticle.objects.create(
+        author=stale,
+        canonical_url="https://gwern.substack.com/p/example",
+        url_hash="stalehash1",
+        source_domain="gwern.substack.com",
+        title="Cross-post",
+    )
+    winner = AuthorProfile.objects.create(
+        display_name="Gwern Branwen",
+        normalized_name="gwern branwen",
+        primary_domain="gwern.net",
+        same_as_urls=["https://gwern.net/index", "https://gwern.substack.com/"],
+        article_count=105,
+    )
+    merged = merge_identity_overlap_duplicates(winner)
+    assert merged == [stale.id]
+    assert not AuthorProfile.objects.filter(id=stale.id).exists()
+    assert AuthorArticle.objects.filter(author=winner, url_hash="stalehash1").exists()
+    winner.refresh_from_db()
+    assert winner.article_count == 1
+
+
+@pytest.mark.django_db
+def test_merge_identity_overlap_duplicates_never_merges_namesakes():
+    from apps.discovery.registry import merge_identity_overlap_duplicates
+
+    namesake = AuthorProfile.objects.create(
+        display_name="John Smith",
+        normalized_name="john smith",
+        primary_domain="johnsmith.example.com",
+        feed_url="https://johnsmith.example.com/feed",
+        same_as_urls=["https://johnsmith.example.com/"],
+    )
+    winner = AuthorProfile.objects.create(
+        display_name="John Smith",
+        normalized_name="john smith",
+        primary_domain="smith-writer.substack.com",
+        same_as_urls=["https://smith-writer.substack.com/", "https://x.com/johnsmithwriter"],
+    )
+    merged = merge_identity_overlap_duplicates(winner)
+    assert merged == []
+    assert AuthorProfile.objects.filter(id=namesake.id).exists()
+
+
+@pytest.mark.django_db
+def test_merge_identity_overlap_duplicates_dedupes_shared_articles():
+    from apps.discovery.registry import merge_identity_overlap_duplicates
+
+    stale = AuthorProfile.objects.create(
+        display_name="Gwern Branwen",
+        normalized_name="gwern branwen",
+        primary_domain="gwern.substack.com",
+        personal_website="https://gwern.substack.com/",
+        same_as_urls=[],
+    )
+    AuthorArticle.objects.create(
+        author=stale, canonical_url="https://gwern.net/dup", url_hash="duphash", title="Dup", source_domain="gwern.net"
+    )
+    winner = AuthorProfile.objects.create(
+        display_name="Gwern Branwen",
+        normalized_name="gwern branwen",
+        primary_domain="gwern.net",
+        same_as_urls=["https://gwern.substack.com/"],
+    )
+    AuthorArticle.objects.create(
+        author=winner, canonical_url="https://gwern.net/dup", url_hash="duphash", title="Dup", source_domain="gwern.net"
+    )
+    merged = merge_identity_overlap_duplicates(winner)
+    assert merged == [stale.id]
+    assert AuthorArticle.objects.filter(url_hash="duphash").count() == 1
