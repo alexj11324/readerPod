@@ -918,6 +918,7 @@ export function computeAuthorArticleFacets(
       url: raw.url,
       title: raw.title,
       audioUrl: raw.audio_url,
+      authoritative: raw.kind_authoritative === true,
     });
     kindSet.add(kind);
     const domain = extractArticleOwnDomain(raw.url, raw.source_domain);

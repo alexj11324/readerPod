@@ -44,7 +44,7 @@ function parseSeeds(raw) {
     let rest = entry;
     if (/^person:[a-z0-9-]+\s*\|\s*/i.test(entry)) {
       const pm = /^(person:[a-z0-9-]+)\s*\|\s*(.+)$/i.exec(entry);
-      personId = pm[1].toLowerCase();
+      personId = pm[1].toLowerCase().replace(/^person:/, "");
       rest = pm[2];
     }
     const at = rest.lastIndexOf("@");
@@ -888,7 +888,9 @@ function compare(seed, baseline, persistedAuthors) {
   // 1. exact composite key (x.com::balajis) — strongest seed-level binding;
   // 2. strong person-level anchor (x.com/<handle>, bsky profile) in same_as/cross-platform evidence;
   // 3. display-name fallback — weakest, still surfaces divergent live ids.
-  const seedHandle = (seed.handle || "").toLowerCase();
+  const seedHandle = (seed.handle || seed.personId || "").toLowerCase();
+  // Explicit person id outranks display name for identity verification: same-name same-host
+  // seeds with divergent person ids must resolve divergently or not at all.
   const seedKeyExact = `${seed.domain}::${seedHandle || seedName.replace(/\s+/g, "-")}`;
   const compositeMatches = fullRecords.filter((rec) => {
     const ck = String(rec.__composite_key || "").toLowerCase();
@@ -916,11 +918,25 @@ function compare(seed, baseline, persistedAuthors) {
   // Union, never either/or: an exact-domain match must not hide divergent live same-name
   // records on other domains — those are precisely the duplicate-identity failures the
   // matrix exists to catch. Composite aliases dedupe by canonical id; divergent live ids survive.
-  const candidatePool = [...new Map(
-    [...compositeMatches, ...anchorMatches, ...exactDomainMatches, ...sameNameMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
+  // Verified-match scoring (Alex review): weak display-name/domain evidence is DIAGNOSTIC ONLY.
+  // Scoring requires a verified person-scoped match — exact composite key or strong person
+  // anchor. Two same-name same-host people must NEVER inherit each other's catalog: when the
+  // verified pool contains divergent live ids the row is ambiguous and excluded from verified
+  // totals; when no verified match exists the row is unverified, never silently scored.
+  const verifiedPool = [...new Map(
+    [...compositeMatches, ...anchorMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
   ).values()];
+  const diagnosticPool = [...new Map(
+    [...exactDomainMatches, ...sameNameMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
+  ).values()];
+  const candidatePool = [...new Map(
+    [...verifiedPool, ...diagnosticPool].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
+  ).values()];
+  const verifiedIds = [...new Set(verifiedPool.map((rec) => String(rec.author_id || "").toLowerCase()).filter(Boolean))];
   const matchingIds = [...new Set(candidatePool.map((rec) => String(rec.author_id || "").toLowerCase()).filter(Boolean))];
-  const match = candidatePool[0] || null;
+  const matchVerified = verifiedIds.length === 1;
+  const matchAmbiguous = verifiedIds.length > 1;
+  const match = matchVerified ? verifiedPool.find((rec) => String(rec.author_id || "").toLowerCase() === verifiedIds[0]) || null : null;
   const TEXT_KINDS = new Set(["article", "newsletter", "x_article", "discussion", "qanda", undefined]);
   const allUrls = match
     ? (match.articles || [])
@@ -957,6 +973,11 @@ function compare(seed, baseline, persistedAuthors) {
     baseline,
     persisted_found: Boolean(match),
     persisted_author_id: match?.author_id || null,
+    // Verification semantics: unverified/ambiguous rows are excluded from verified totals —
+    // weak name evidence remains visible only as diagnostics.
+    match_verified: matchVerified,
+    match_ambiguous: matchAmbiguous,
+    diagnostic_candidate_ids: [...new Set(diagnosticPool.map((rec) => String(rec.author_id || "").toLowerCase()).filter(Boolean))],
     matching_author_ids: matchingIds,
     x_article_proofs: seed.domain === "x.com" && match
       ? (match.articles || [])
@@ -999,7 +1020,7 @@ function compare(seed, baseline, persistedAuthors) {
     expected_count: baseline.expected_count,
     missing_urls: missing,
     extra_urls: extra,
-    recall_vs_baseline: baseline.expected_count > 0 ? (baseline.expected_count - missing.length) / baseline.expected_count : null,
+    recall_vs_baseline: matchVerified && baseline.expected_count > 0 ? (baseline.expected_count - missing.length) / baseline.expected_count : null,
     precision_positive_zero: baseline.exhaustive === true && baseline.expected_count === 0 ? (inScope.length === 0) : null,
     extras_proven_false_positives: extrasAreProvenFalsePositives,
     observed_not_in_partial_baseline: baseline.exhaustive === true ? [] : extra,
@@ -1160,6 +1181,9 @@ function personKeyOf(name, explicitId) {
 }
 const personMap = new Map();
 for (const row of rows) {
+  // Mechanism controls (@X/@github org/brand accounts) are NEVER natural-person sample
+  // slots — excluded from person aggregation entirely, retained only in mechanism_controls.
+  if (row.mechanism_control === true) continue;
   const key = personKeyOf(row.author, row.person_id);
   if (!personMap.has(key)) {
     personMap.set(key, {
@@ -1238,6 +1262,13 @@ const artifact = {
   distinct_person_count: persons.length,
   rows,
   persons,
+  ordinary_post_negative_controls: {
+    // Ordinary posts/replies/reposts encountered-but-not-admitted evidence. Rows do not yet
+    // carry per-post rejection ledgers — the section is explicitly INCOMPLETE rather than
+    // omitted, per acceptance honesty.
+    status: "incomplete",
+    reason: "row-level ordinary-post rejection evidence not yet persisted on x rows; negative control proof requires encountered-and-not-admitted counts",
+  },
   mechanism_controls: rows.filter((r) => r.mechanism_control === true).map((r) => ({
     handle: r.handle || r.author,
     expected_count: r.expected_count,

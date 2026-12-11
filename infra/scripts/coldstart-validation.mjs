@@ -581,7 +581,21 @@ async function main() {
     rows,
   };
   summary.substack_walk_telemetry = Object.fromEntries(substackWalkTelemetryByDomain.entries());
-  summary.cost_instrumentation = report?.cost_instrumentation || null;
+  // Cost sidecar emission is independent of manifest/report existence: regression mode has no
+  // cold-start manifest (report null) but the harness really measured the run — regression
+  // overlay is exactly where row-level enrichment timing is needed.
+  summary.cost_instrumentation = {
+    active: fetchStats.active,
+    requests_total: fetchStats.requests_total,
+    http_requests_by_host: fetchStats.by_host,
+    by_status_class: fetchStats.by_status_class,
+    transport_elapsed_ms_total: fetchStats.elapsed_ms_total,
+    per_seed_enrich_ms: Object.fromEntries(perSeedEnrichMs),
+    discovery_elapsed_ms: fetchStats.discovery_elapsed_ms ?? null,
+    jev_configured: Boolean((process.env.TYPESAFE_API_KEY || "").trim()),
+    firecrawl_key_present: Boolean((process.env.FIRECRAWL_API_KEY || "").trim()),
+    firecrawl_configured: false,
+  };
   fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2));
   if (outR2Path) dumpStore(warmStore, outR2Path);
   console.log(`done in ${elapsed}s: admitted=${admitted} incomplete=${incomplete} missing=${missing} total=${rows.length}`);

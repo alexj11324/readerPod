@@ -5958,6 +5958,7 @@ export function countEditorialBibliographyWorks(
         audio_url?: string | null;
         x_article_verified?: boolean;
         x_article_id?: string;
+        kind_authoritative?: boolean;
         published_at?: string | null;
         summary?: string | null;
       }>
@@ -5973,6 +5974,7 @@ export function countEditorialBibliographyWorks(
       url: article.url,
       title: article.title,
       audioUrl: article.audio_url,
+      authoritative: article.kind_authoritative === true,
     });
     if (kind === "article" || kind === "newsletter") return true;
     // X timeline volume is not bibliography evidence. Only a positive long-form proof —
