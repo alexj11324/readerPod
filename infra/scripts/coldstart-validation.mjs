@@ -257,11 +257,18 @@ async function main() {
     // re-enqueue the incomplete ones for revalidation — the queue consumer's own
     // freshness/terminal checks decide per-record whether work is needed.
     let enqueued = 0;
+    const enqueuedAuthorIds = new Set();
     for (const [key, entry] of warmStore) {
       if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
       try {
         const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
         if (!rec.domain || !rec.display_name) continue;
+        // Alias composite keys replicate the same canonical record across every
+        // corroborated edge domain: enqueueing per key would revalidate the same natural
+        // person concurrently once per alias. Dedupe by canonical author_id — first key wins.
+        const canonicalId = rec.author_id || rec.alias_of || key;
+        if (enqueuedAuthorIds.has(canonicalId)) continue;
+        enqueuedAuthorIds.add(canonicalId);
         queue.push({
           body: {
             kind: "author_enrich",
@@ -352,11 +359,29 @@ async function main() {
           author_name: rec.display_name || rec.normalized_name || "",
           primary_domain: rec.domain || "",
           primary_category: "regression",
-          admission_state: articles.length > 0 ? "admitted" : "incomplete",
+          admission_state: articles.length > 0 || rec.enrichment_status === "completed" ? "admitted" : "incomplete",
           enrichment_status: rec.enrichment_status || "unknown",
           editorial_work_count: editorial.length,
           total_work_count: articles.length,
           incomplete_archive_urls: rec.next_archive_urls || rec.incomplete_archive_urls || [],
+          closure_reason: (() => {
+            const openEdges = (rec.cross_platform_evidence || []).filter((e) => {
+              if (!e || typeof e !== "object") return false;
+              if (e.incomplete_cause === "structurally_unsupported") return false;
+              if (e.disposition === "negative_verified" || e.disposition === "excluded_non_bibliographic") return false;
+              if (e.corroborated === false) return true;
+              if (e.incomplete_cause) return true;
+              return e.recall_exhausted !== true;
+            });
+            if (rec.enrichment_status === "completed") return "positive_closure";
+            const reasons = [];
+            if ((rec.next_archive_urls || []).length > 0) reasons.push("continuation_ledger_open");
+            for (const e of openEdges) {
+              reasons.push(`open_edge:${e.publisher_domain}:${e.incomplete_cause || e.recall_failure || "unexhausted"}`);
+            }
+            if (reasons.length === 0) reasons.push("insufficient_positive_evidence");
+            return reasons.join("; ");
+          })(),
           next_archive_count: (rec.next_archive_urls || []).length,
           next_archive_urls: rec.next_archive_urls || [],
           continuation_states: (rec.cross_platform_evidence || [])
