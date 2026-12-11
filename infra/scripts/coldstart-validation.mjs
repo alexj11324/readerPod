@@ -314,29 +314,47 @@ async function main() {
   const workers = Array.from({ length: workerCount }, () => pumpLoop());
 
   if (namesSpec) {
-    // Single-author regression mode: bypass selection, enrich named authors directly.
-    for (const entry of namesSpec.split("|").filter(Boolean)) {
+    // Fixed-sample overlay regression mode: same newline/person-prefix parser contract as
+    // matrix-baseline.mjs. personId is measurement metadata only — never enrichment identity
+    // evidence. Production-shaped seed payloads come from the overlay manifest
+    // (COLD_START_OVERLAY_MANIFEST JSON keyed domain::slug-or-handle); X rows carry profile_url
+    // only, publisher rows real archive surfaces, no invented feeds. Bare-name rediscovery is
+    // not what fixed overlay validates.
+    const overlayManifestPath = process.env.COLD_START_OVERLAY_MANIFEST || "";
+    const overlayManifest = overlayManifestPath && fs.existsSync(overlayManifestPath)
+      ? JSON.parse(fs.readFileSync(overlayManifestPath, "utf8"))
+      : {};
+    const entries = namesSpec.includes("\n")
+      ? namesSpec.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))
+      : [namesSpec.trim()].filter(Boolean);
+    for (const entryRaw of entries) {
+      let entry = entryRaw;
+      // Strip explicit person id prefix — measurement metadata, never enrichment evidence.
+      const pm = /^person:[a-z0-9-]+\s*\|\s*(.+)$/i.exec(entry);
+      if (pm) entry = pm[2];
       // Split on the LAST @ so handle-bearing seeds like "Balaji Srinivasan (@balajis)@x.com" parse.
       const at = entry.lastIndexOf("@");
       const authorName = at > 0 ? entry.slice(0, at).trim() : "";
       const domain = at > 0 ? entry.slice(at + 1).trim() : "";
       if (!authorName || !domain) {
-        // Invalid seed entries must never silently skip: a dropped entry produces
-        // total=0 artifacts that look like pipeline failure but are input-format bugs.
-        console.error(`FATAL: invalid COLD_START_VALIDATION_NAMES entry ${JSON.stringify(entry)} — expected "Name@domain" or "Name (@handle)@x.com"`);
+        console.error(`FATAL: invalid overlay seed entry ${JSON.stringify(entryRaw)} — expected "person:<id> | Name@domain" or "Name@domain"`);
         process.exit(2);
       }
       const handleMatch = authorName.match(/\((@?[A-Za-z0-9_]{1,15})\)\s*$/);
+      const handle = handleMatch ? handleMatch[1].replace(/^@/, "") : undefined;
+      const seedKey = `${domain}::${(handle || authorName).toLowerCase().replace(/\s+/g, "-")}`;
       inputSeedCount += 1;
-      uniqueSeedKeys.add(`${domain}::${(handleMatch ? handleMatch[1].replace(/^@/, "") : authorName).toLowerCase().replace(/\s+/g, "-")}`);
+      uniqueSeedKeys.add(seedKey);
+      const shaped = overlayManifest[seedKey] || overlayManifest[`${domain}::*`] || {};
       queue.push({
         body: {
           kind: "author_enrich",
           domain,
-          authorName,
-          handle: handleMatch ? handleMatch[1].replace(/^@/, "") : undefined,
-          homepageUrl: `https://${domain}/`,
-          feedUrl: `https://${domain}/feed`,
+          authorName: authorName.replace(/\s*\((@?[A-Za-z0-9_]{1,15})\)\s*$/, ""),
+          handle,
+          profileUrl: shaped.profileUrl || (domain === "x.com" && handle ? `https://x.com/${handle}` : undefined),
+          homepageUrl: shaped.homepageUrl === null ? undefined : (shaped.homepageUrl || (domain === "x.com" ? undefined : `https://${domain}/`)),
+          feedUrl: shaped.feedUrl || undefined,
           trigger,
           disablePaidFallback: true,
         },
