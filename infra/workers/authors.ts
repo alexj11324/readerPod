@@ -9950,6 +9950,56 @@ async function enrichMultiAuthorWriter(
     nextArchiveUrls,
   });
 
+  // Primary-publisher capability dispatch: the cross-platform loop intentionally skips
+  // the seed domain, so publisher adapters never run for an author's OWN primary
+  // publisher without this hook. When the seed domain has a capability adapter and a
+  // verified author-archive URL exists, walk it with row-level exact verification and
+  // merge works with full metadata/provenance.
+  if (publisherAuthorProfileUrl && typeof domain === "string" && domain) {
+    try {
+      const primaryWalk = await walkPublisherDeepArchive({
+        publisherDomain: domain,
+        archiveUrl: publisherAuthorProfileUrl,
+        authorDisplayName: rawAuthor,
+      });
+      if (primaryWalk) {
+        for (const work of primaryWalk.works) {
+          const normalized = normalizeRegistryArticle({
+            title: work.title,
+            url: work.url,
+            published_at: work.published_at,
+            byline_authors: work.authors,
+            content_kind: deepWalkContentKind((work as { typename?: string }).typename || ""),
+            source_domain: domain,
+            evidence_source_url: publisherAuthorProfileUrl,
+          });
+          const key = canonicalizeArticleUrlForDedup(normalized.url) || normalized.url;
+          const existingIdx = finalArticles.findIndex((existing) => (canonicalizeArticleUrlForDedup(existing.url) || existing.url) === key);
+          if (key && existingIdx === -1) {
+            finalArticles.push(normalized);
+          } else if (key && existingIdx >= 0) {
+            // Row-level adapter metadata wins over generic card extraction: exact-verified
+            // JSON-LD date/title/bylines replace the shallower feed/archive row.
+            const prior = finalArticles[existingIdx];
+            finalArticles[existingIdx] = {
+              ...prior,
+              published_at: normalized.published_at || prior.published_at,
+              title: normalized.title || prior.title,
+              byline_authors: (normalized.byline_authors?.length ?? 0) > 0 ? normalized.byline_authors : prior.byline_authors,
+            };
+          }
+        }
+        if (!primaryWalk.exhausted && primaryWalk.lastCursor) {
+          nextArchiveUrls.push(`deepwalk://${primaryWalk.adapter}/${domain}?cursor=${encodeURIComponent(primaryWalk.lastCursor)}`);
+        } else if (!primaryWalk.exhausted && primaryWalk.works.length > 0) {
+          nextArchiveUrls.push(`deepwalk://${primaryWalk.adapter}/${domain}?resume=unknown`);
+        }
+      }
+    } catch {
+      // primary walk failure fails closed — generic recall remains partial evidence
+    }
+  }
+
   return finalizeAndPersistAuthorRecord(
     {
       requestedDomain: domain,

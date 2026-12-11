@@ -1078,7 +1078,11 @@ public final class AuthorRegistryCacheStore: Sendable {
             // legacy append behavior; identical revisions merge as before.
             let revisionChanged: Bool = {
                 guard let incomingRevision = page.worksReconcileRevision else { return false }
-                guard let existingRevision = existing?.worksReconcileRevision else { return false }
+                // Legacy caches carry no revision at all — exactly the population that needs
+                // wrong-author destructive healing. A first server revision against a nil
+                // legacy cache IS a revision change: reset and rebuild rather than append
+                // onto possibly poisoned works.
+                guard let existingRevision = existing?.worksReconcileRevision else { return true }
                 return incomingRevision != existingRevision
             }()
             let baseArticles = revisionChanged ? [] : (existing?.articles ?? [])
