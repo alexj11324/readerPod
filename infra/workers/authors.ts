@@ -7011,7 +7011,15 @@ async function runCrossPlatformEmployerDiscovery(options: {
       const links = await fetchBlueskyAuthorExternalLinks(handle);
       for (const candidate of extractSubstackCandidates(links).slice(0, 3)) {
         const originMatch = /^(https?:\/\/[a-z0-9-]+\.substack\.com)/i.exec(candidate.url);
-        const substackOrigin = originMatch ? originMatch[1] : null;
+        // Apex share links (substack.com/@handle/…) canonicalize to the writer subdomain —
+        // the handle IS the subdomain identity, and leaving them on bare substack.com both
+        // breaks feed corroboration and creates permanent duplicate open edges.
+        const apexShare = /^(https?:\/\/)?(?:www\.)?substack\.com\/@([a-z0-9-]+)/i.exec(candidate.url);
+        const substackOrigin = originMatch
+          ? originMatch[1]
+          : apexShare
+            ? `https://${apexShare[2].toLowerCase()}.substack.com`
+            : null;
         // Exact-name corroboration: the linked Substack must actually belong to this
         // author (feed channel title/author exact match) — a shared link alone is never
         // proof of ownership.
