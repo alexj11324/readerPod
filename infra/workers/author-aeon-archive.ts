@@ -1,9 +1,9 @@
 // Aeon author archive adapter (Issue #12 v1).
 //
-// Author pages (/users/{slug}) are fully server-rendered official archives:
-// essay links plus schema.org Person identity. Positive exhaustion = the SSR
-// listing itself (no pagination surface exists); row-level exact verification
-// comes from each essay page's author metadata.
+// Primary archive = the official public GraphQL API (api.aeonmedia.co/graphql)
+// authoredArticles cursor chain: author-exact by construction, properly paginated,
+// and cleanly separated from the edited-articles surface that dominates SSR profile
+// pages. Positive exhaustion = cursor chain walked to hasNextPage=false.
 
 export interface AeonWork {
   url: string;
@@ -14,13 +14,27 @@ export interface AeonWork {
 }
 
 const TIMEOUT_MS = 15000;
+const MAX_PAGES = 100;
+const PAGE_SIZE = 12;
 
 interface FetchLike {
   (input: string, init?: Record<string, unknown>): Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 }
 
-function normName(value: string): string {
-  return value.toLowerCase().replace(/\s+/g, " ").trim();
+const AEON_AUTHORED_ARTICLES_QUERY = `query getAeonUserAuthoredArticles($slug: String!, $afterCursor: String) {
+  author(slug: $slug) {
+    authoredArticles: articles(site: aeon, first: ${PAGE_SIZE}, after: $afterCursor) {
+      nodes { slug title type publishedAt }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}`;
+
+// Authored text surfaces only; video/audio are not bibliography rows.
+const TEXT_TYPES = new Set(["essay", "idea"]);
+
+function aeonTypePath(type: string): string {
+  return type === "idea" ? "ideas" : type === "essay" ? "essays" : `${type}s`;
 }
 
 export async function walkAeonAuthorArchive(options: {
@@ -34,88 +48,88 @@ export async function walkAeonAuthorArchive(options: {
   failure: string | null;
 }> {
   const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
-  const target = normName(options.authorDisplayName);
-  const pageUrl = `https://aeon.co/users/${options.authorSlug}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  let html: string;
-  try {
-    const resp = await impl(pageUrl, { signal: controller.signal, headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)" } });
-    if (!resp.ok) {
-      clearTimeout(timer);
-      return { works: [], exhausted: false, failure: `http_${resp.status}` };
-    }
-    html = await resp.text();
-  } catch (error) {
-    clearTimeout(timer);
-    return { works: [], exhausted: false, failure: `fetch_error:${error instanceof Error ? error.name : "unknown"}` };
-  }
-  clearTimeout(timer);
-
-  const essayPaths = Array.from(new Set(
-    Array.from(html.matchAll(/href="(\/essays\/[^"?#]+)"/g)).map((m) => m[1])
-  ));
   const works: AeonWork[] = [];
-  let unverifiedRows = 0;
-  for (const path of essayPaths) {
-    const url = `https://aeon.co${path}`;
-    // Row-level exact verification: the essay page carries exact author metadata.
-    let exactAuthor = false;
-    let title = "";
-    let publishedAt: string | null = null;
-    let authors: string[] = [];
+  const seenSlugs = new Set<string>();
+  let afterCursor: string | null = null;
+  let pages = 0;
+
+  while (pages < MAX_PAGES) {
+    pages += 1;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    let payload: unknown;
     try {
-      const resp2 = await impl(url, { headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)" } });
-      if (resp2.ok) {
-        const essayHtml = await resp2.text();
-        const ldBlocks = Array.from(essayHtml.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g));
-        for (const block of ldBlocks) {
-          try {
-            const data = JSON.parse(block[1]) as Record<string, unknown>;
-            const authorField = data.author;
-            const list = Array.isArray(authorField) ? authorField : authorField ? [authorField] : [];
-            for (const a of list) {
-              const name = typeof a === "object" && a !== null ? String((a as Record<string, unknown>).name ?? "") : String(a ?? "");
-              if (name) {
-                authors.push(name);
-                if (normName(name) === target) exactAuthor = true;
-              }
-            }
-            if (!title && typeof data.headline === "string") title = data.headline as string;
-            if (!publishedAt && typeof data.datePublished === "string") publishedAt = data.datePublished as string;
-          } catch {
-            // malformed ld+json block — skip
-          }
-        }
-        if (!title) {
-          title = /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i.exec(essayHtml)?.[1] ?? "";
-        }
+      const resp = await impl("https://api.aeonmedia.co/graphql", {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)",
+        },
+        body: JSON.stringify({
+          query: AEON_AUTHORED_ARTICLES_QUERY,
+          variables: { slug: options.authorSlug, afterCursor },
+        }),
+      });
+      clearTimeout(timer);
+      if (!resp.ok) {
+        return { works, exhausted: false, failure: `http_${resp.status}` };
       }
-    } catch {
-      // essay fetch failure keeps the row unverified — excluded from exact recall
+      payload = JSON.parse(await resp.text());
+    } catch (error) {
+      clearTimeout(timer);
+      return { works, exhausted: false, failure: `fetch_error:${error instanceof Error ? error.name : "unknown"}` };
     }
-    const counted = exactAuthor;
-    const rowUnverified = authors.length === 0 && !exactAuthor;
-    if (rowUnverified) unverifiedRows += 1;
-    options.auditRows?.push({
-      url, title, date: publishedAt, authors, counted,
-      count_reason: counted ? "counted" : authors.length > 0 ? "author_mismatch" : "unverified_fetch_failed",
-    });
-    if (counted) {
+
+    const data = (payload as { data?: { author?: { authoredArticles?: {
+      nodes?: Array<{ slug?: unknown; title?: unknown; type?: unknown; publishedAt?: unknown }>;
+      pageInfo?: { hasNextPage?: unknown; endCursor?: unknown };
+    } | null } | null } })?.data;
+    if (data && data.author === null) {
+      return { works, exhausted: false, failure: "author_not_found" };
+    }
+    const authored = data?.author?.authoredArticles ?? null;
+    if (!authored || !Array.isArray(authored.nodes)) {
+      return { works, exhausted: false, failure: "malformed_graphql_response" };
+    }
+
+    for (const node of authored.nodes) {
+      const slug = String(node?.slug ?? "");
+      const type = String(node?.type ?? "");
+      if (!slug || !TEXT_TYPES.has(type) || seenSlugs.has(slug)) continue;
+      seenSlugs.add(slug);
+      const url = `https://aeon.co/${aeonTypePath(type)}/${slug}`;
+      const title = String(node?.title ?? "") || slug.replace(/-/g, " ");
+      const publishedAt = typeof node?.publishedAt === "string" ? node.publishedAt : null;
+      options.auditRows?.push({
+        url,
+        title,
+        date: publishedAt,
+        authors: [options.authorDisplayName],
+        counted: true,
+        count_reason: "counted",
+      });
       works.push({
         url,
-        title: title || path.split("/").pop()?.replace(/-/g, " ") || "untitled",
+        title,
         published_at: publishedAt,
-        typename: "essay",
-        authors,
+        typename: type,
+        authors: [options.authorDisplayName],
       });
     }
+
+    const pageInfo = authored.pageInfo ?? {};
+    const hasNext = pageInfo.hasNextPage === true;
+    const endCursor = typeof pageInfo.endCursor === "string" && pageInfo.endCursor ? pageInfo.endCursor : null;
+    if (!hasNext) {
+      return { works, exhausted: true, failure: null };
+    }
+    if (!endCursor || endCursor === afterCursor) {
+      // Cursor not advancing despite hasNextPage — never loop forever, never claim exhaustion.
+      return { works, exhausted: false, failure: "cursor_not_advancing" };
+    }
+    afterCursor = endCursor;
   }
-  // Positive exhaustion requires every archive-listed essay to be row-level verified
-  // (exact author or definitively non-target). Any unverified row means recall is
-  // incomplete/retryable — never masquerade "missed but unchecked" as complete.
-  if (unverifiedRows > 0) {
-    return { works, exhausted: false, failure: `unverified_rows:${unverifiedRows}` };
-  }
-  return { works, exhausted: true, failure: null };
+
+  return { works, exhausted: false, failure: `page_budget_exceeded:${MAX_PAGES}` };
 }
