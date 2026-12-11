@@ -7148,22 +7148,20 @@ async function harvestVerifiedNotableWorkSite(
 
   const fetchedUrls = [homepagePage.finalUrl, layer1.feedUrl];
   const nextArchiveUrls: string[] = [];
-  if (countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
-    const homepageSignals = extractSignalsFromHtml(homepagePage.html, homepagePage.finalUrl, input.authorName);
-    const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
-      canonicalOrigin,
-      homepagePage,
-      homepageSignals.indexPageUrls,
-      siteHost,
-      input.authorName,
-      { isPersonalSite: !hasConflictingFeedAuthor, authorName: input.authorName }
-    );
-    fetchedUrls.push(...htmlIndex.fetchedUrls);
-    nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
-    for (const article of htmlIndex.articles) {
-      if (hasConflictingFeedAuthor && !articleHasExactTargetEvidence(article)) continue;
-      appendUnique(normalizeRegistryArticle(article));
-    }
+  const homepageSignals = extractSignalsFromHtml(homepagePage.html, homepagePage.finalUrl, input.authorName);
+  const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
+    canonicalOrigin,
+    homepagePage,
+    homepageSignals.indexPageUrls,
+    siteHost,
+    input.authorName,
+    { isPersonalSite: !hasConflictingFeedAuthor, authorName: input.authorName }
+  );
+  fetchedUrls.push(...htmlIndex.fetchedUrls);
+  nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+  for (const article of htmlIndex.articles) {
+    if (hasConflictingFeedAuthor && !articleHasExactTargetEvidence(article)) continue;
+    appendUnique(normalizeRegistryArticle(article));
   }
 
   const sourceFeeds = layer1.sourceFeeds && layer1.sourceFeeds.length > 0
