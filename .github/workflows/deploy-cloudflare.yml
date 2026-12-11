@@ -239,8 +239,8 @@ jobs:
             echo "::error::Missing repository secret DJANGO_SECRET_KEY. Refusing production deploy because Django would otherwise fall back to the public development key."
             exit 1
           fi
-          printf '%s' "${DJANGO_SECRET_KEY}" | npx wrangler secret put DJANGO_SECRET_KEY >/dev/null
-          echo "PASS: DJANGO_SECRET_KEY is configured as a Cloudflare Worker secret (value not printed)."
+          printf '%s' "${DJANGO_SECRET_KEY}" | npx wrangler versions secret put DJANGO_SECRET_KEY >/dev/null
+          echo "PASS: DJANGO_SECRET_KEY is staged as a Cloudflare Worker version secret without deploying a pre-gate version (value not printed)."
 
       - name: Verify required Worker secrets before production deploy
         working-directory: infra
