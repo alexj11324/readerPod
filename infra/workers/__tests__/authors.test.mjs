@@ -1253,6 +1253,52 @@ ${framedRows}
     assert.equal(articles[0]?.title, "Example Work Title");
   });
 
+  it("resumes incomplete WordPress REST pages through incremental archive continuation", async () => {
+    const originalFetch = globalThis.fetch;
+    const pageUrl = "https://example.com/wp-json/wp/v2/posts?per_page=100&page=2&_fields=id%2Cdate_gmt%2Clink%2Ctitle%2Cexcerpt%2Cauthor";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === pageUrl) {
+          return new Response(JSON.stringify([
+            {
+              id: 201,
+              date_gmt: "2020-01-02 00:00:00",
+              link: "https://example.com/2020/01/deep-work",
+              title: { rendered: "Deep Work" },
+              excerpt: { rendered: "Archive continuation" },
+              author: 1,
+            },
+          ]), {
+            status: 200,
+            headers: { "content-type": "application/json", "x-wp-totalpages": "3" },
+          });
+        }
+        if (url.startsWith("https://example.com/wp-json/wp/v2/users/1")) {
+          return new Response(JSON.stringify({ id: 1, name: "Target Author", slug: "target" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await fetchIncrementalArchivePage(pageUrl, {
+        authorId: "author-test",
+        authorName: "Target Author",
+        domain: "example.com",
+        isPersonalSite: true,
+      });
+      assert.equal(result.method, "wordpress_api");
+      assert.equal(result.articles[0]?.url, "https://example.com/2020/01/deep-work");
+      assert.equal(result.articles[0]?.author_name, "Target Author");
+      assert.deepEqual(result.discoveredNextUrls, [
+        "https://example.com/wp-json/wp/v2/posts?per_page=100&page=3&_fields=id%2Cdate_gmt%2Clink%2Ctitle%2Cexcerpt%2Cauthor",
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("harvests bounded WordPress REST archive pages with exact author filtering", async () => {
     const originalFetch = globalThis.fetch;
     const post = (id, author, slug, title) => ({

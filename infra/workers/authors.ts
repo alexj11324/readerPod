@@ -231,7 +231,7 @@ export interface IncrementalArchiveFetchResult {
   finalUrl: string;
   articles: ResolvedAuthorArticle[];
   discoveredNextUrls: string[];
-  method: "feed" | "html" | "firecrawl" | "custom_hook" | "failed";
+  method: "feed" | "html" | "firecrawl" | "wordpress_api" | "custom_hook" | "failed";
 }
 
 export type IncrementalArchivePageFetcher = (
@@ -2827,43 +2827,15 @@ async function fetchWordPressApiAuthorMap(
   return users;
 }
 
-async function discoverWordPressApiArticles(
+function wordPressApiPostsToArticles(
+  posts: WordPressApiPost[],
+  usersById: ReadonlyMap<number, WordPressApiUser>,
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean; authorName?: string | null }
-): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[] }> {
-  const firstUrl = wordPressPostsEndpoint(canonicalOrigin, 1);
-  if (!firstUrl) return { articles: [], fetchedUrls: [] };
-  const first = await fetchJsonWithTimeout(firstUrl, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
-  if (!first || !Array.isArray(first.json)) return { articles: [], fetchedUrls: [] };
-
-  const totalPagesHeader = Number(first.headers.get("x-wp-totalpages") || "1");
-  const maxPages = Math.max(1, Math.min(Math.ceil(MAX_PERSISTED_AUTHOR_ARTICLES / 100), Number.isFinite(totalPagesHeader) ? totalPagesHeader : 1));
-  const pages: Array<{ json: unknown; finalUrl: string; headers: Headers }> = [first];
-  for (let pageNumber = 2; pageNumber <= maxPages; pageNumber += 1) {
-    const url = wordPressPostsEndpoint(canonicalOrigin, pageNumber);
-    if (!url) continue;
-    const page = await fetchJsonWithTimeout(url, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
-    if (!page) break;
-    pages.push(page);
-  }
-
-  const posts: WordPressApiPost[] = [];
-  const fetchedUrls: string[] = [];
-  for (const page of pages) {
-    if (!Array.isArray(page.json)) continue;
-    fetchedUrls.push(page.finalUrl);
-    posts.push(...(page.json as WordPressApiPost[]).map((post) => ({ ...post, evidencePageUrl: page.finalUrl })));
-  }
-  if (posts.length === 0) return { articles: [], fetchedUrls };
-
-  const authorIds = Array.from(new Set(
-    posts
-      .map((post) => Number(post.author))
-      .filter((id) => Number.isInteger(id) && id > 0)
-  ));
-  const usersById = await fetchWordPressApiAuthorMap(canonicalOrigin, authorIds);
+  options: { isPersonalSite?: boolean; authorName?: string | null } | undefined,
+  defaultEvidenceUrl: string
+): ResolvedAuthorArticle[] {
   const targetName = normalizedExactPersonName(options?.authorName);
   const allowOwnerAttribution = options?.isPersonalSite === true && Boolean(targetName);
   const canonicalHost = normalizeRegistryDomain(domain);
@@ -2913,12 +2885,65 @@ async function discoverWordPressApiArticles(
       source_name: sourceName || canonicalHost,
       author_name: attributedName,
       byline_authors: attributedName ? [attributedName] : [],
-      evidence_url: post.evidencePageUrl || first.finalUrl,
+      evidence_url: post.evidencePageUrl || defaultEvidenceUrl,
       evidence_source_url: canonicalOrigin,
     });
   }
+  return articles;
+}
 
-  return { articles, fetchedUrls };
+async function discoverWordPressApiArticles(
+  canonicalOrigin: string,
+  domain: string,
+  sourceName: string | null,
+  options?: { isPersonalSite?: boolean; authorName?: string | null }
+): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[] }> {
+  const firstUrl = wordPressPostsEndpoint(canonicalOrigin, 1);
+  if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  const first = await fetchJsonWithTimeout(firstUrl, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
+  if (!first || !Array.isArray(first.json)) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: firstUrl ? [firstUrl] : [] };
+
+  const totalPagesHeader = Number(first.headers.get("x-wp-totalpages") || "1");
+  const maxPages = Math.max(1, Math.min(Math.ceil(MAX_PERSISTED_AUTHOR_ARTICLES / 100), Number.isFinite(totalPagesHeader) ? totalPagesHeader : 1));
+  const pages: Array<{ json: unknown; finalUrl: string; headers: Headers }> = [first];
+  const incompleteArchiveUrls: string[] = [];
+  for (let pageNumber = 2; pageNumber <= maxPages; pageNumber += 1) {
+    const url = wordPressPostsEndpoint(canonicalOrigin, pageNumber);
+    if (!url) continue;
+    const page = await fetchJsonWithTimeout(url, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
+    if (!page) {
+      incompleteArchiveUrls.push(url);
+      break;
+    }
+    pages.push(page);
+  }
+
+  const posts: WordPressApiPost[] = [];
+  const fetchedUrls: string[] = [];
+  for (const page of pages) {
+    if (!Array.isArray(page.json)) continue;
+    fetchedUrls.push(page.finalUrl);
+    posts.push(...(page.json as WordPressApiPost[]).map((post) => ({ ...post, evidencePageUrl: page.finalUrl })));
+  }
+  if (posts.length === 0) return { articles: [], fetchedUrls, incompleteArchiveUrls };
+
+  const authorIds = Array.from(new Set(
+    posts
+      .map((post) => Number(post.author))
+      .filter((id) => Number.isInteger(id) && id > 0)
+  ));
+  const usersById = await fetchWordPressApiAuthorMap(canonicalOrigin, authorIds);
+  const articles = wordPressApiPostsToArticles(
+    posts,
+    usersById,
+    canonicalOrigin,
+    domain,
+    sourceName,
+    options,
+    first.finalUrl
+  );
+
+  return { articles, fetchedUrls, incompleteArchiveUrls };
 }
 
 export async function discoverHtmlIndexArticlesWithPagination(
@@ -2988,6 +3013,7 @@ export async function discoverHtmlIndexArticlesWithPagination(
 
   const wordPressIndex = await discoverWordPressApiArticles(canonicalOrigin, domain, sourceName, options);
   fetchedUrls.push(...wordPressIndex.fetchedUrls);
+  nextArchiveUrls.push(...wordPressIndex.incompleteArchiveUrls);
   appendUniqueExtracted(wordPressIndex.articles, canonicalOrigin);
 
   if (countRelevantEditorialWorks() < MIN_SUFFICIENT_ARTICLES) {
@@ -9629,6 +9655,63 @@ export async function fetchIncrementalArchivePage(
       articles: [],
       discoveredNextUrls: [],
       method: "failed",
+    };
+  }
+
+  if (/\/wp-json\/wp\/v2\/posts(?:\?|$)/.test(cleanUrl)) {
+    const result = await fetchJsonWithTimeout(cleanUrl, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
+    if (!result || !Array.isArray(result.json)) {
+      return {
+        pageUrl: cleanUrl,
+        finalUrl: cleanUrl,
+        articles: [],
+        discoveredNextUrls: [],
+        method: "failed",
+      };
+    }
+    let canonicalOrigin = "";
+    let pageNumber = 1;
+    try {
+      const parsedApiUrl = new URL(result.finalUrl || cleanUrl);
+      canonicalOrigin = parsedApiUrl.origin;
+      pageNumber = Math.max(1, Number(parsedApiUrl.searchParams.get("page") || "1") || 1);
+    } catch {
+      return {
+        pageUrl: cleanUrl,
+        finalUrl: result.finalUrl || cleanUrl,
+        articles: [],
+        discoveredNextUrls: [],
+        method: "failed",
+      };
+    }
+    const posts = (result.json as WordPressApiPost[]).map((post) => ({ ...post, evidencePageUrl: result.finalUrl || cleanUrl }));
+    const authorIds = Array.from(new Set(
+      posts
+        .map((post) => Number(post.author))
+        .filter((id) => Number.isInteger(id) && id > 0)
+    ));
+    const usersById = await fetchWordPressApiAuthorMap(canonicalOrigin, authorIds);
+    const articles = wordPressApiPostsToArticles(
+      posts,
+      usersById,
+      canonicalOrigin,
+      context.domain,
+      context.authorName,
+      { isPersonalSite: context.isPersonalSite, authorName: context.authorName },
+      result.finalUrl || cleanUrl
+    );
+    const totalPagesHeader = Number(result.headers.get("x-wp-totalpages") || String(pageNumber));
+    const discoveredNextUrls: string[] = [];
+    if (posts.length > 0 && Number.isFinite(totalPagesHeader) && pageNumber < totalPagesHeader) {
+      const nextUrl = wordPressPostsEndpoint(canonicalOrigin, pageNumber + 1);
+      if (nextUrl) discoveredNextUrls.push(nextUrl);
+    }
+    return {
+      pageUrl: cleanUrl,
+      finalUrl: result.finalUrl || cleanUrl,
+      articles,
+      discoveredNextUrls,
+      method: "wordpress_api",
     };
   }
 
