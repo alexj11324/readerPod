@@ -408,7 +408,7 @@ const PROFILE_URL_SEGMENT_RE =
 const NON_ARTICLE_DIRECTORY_PATH_RE =
   /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|account|myaccount|privacy|terms|legal|cookies|help|helpdesk|support|order-support|careers|jobs|advertise|press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|checkout|orders|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|catalog|membership|accessibility|events?|faculty|departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|research-areas?|people|staff|sitemap|faqs?|register|landing-pages?|undergraduate-studies|graduate-studies|code-of-ethics|leadership|our-leadership|honors-program|honours-program|prospective-majors|change-of-major|change-major|change-major-procedures|academic-programs|degree-programs)(?:\/|$)/i;
 const ACCOUNT_OR_SUBSCRIPTION_UTILITY_PATH_RE =
-  /(?:^|\/)(?:account|myaccount|subscriptions?|subscribe|signin|sign-in|signup|sign-up|login|logout|order-support)(?:\/|$)|(?:opt-out|unsubscribe)(?:\.html?)?$/i;
+  /(?:^|\/)(?:account|myaccount|subscriptions?|subscribe|signin|sign-in|signup|sign-up|login|logout|order-support|opt-out|unsubscribe)(?:\/|\.(?:html?)?$|$)|[\/-](?:opt-out|unsubscribe)\.html?$/i;
 const SUBSCRIPTION_CONFIRMATION_TITLE_RE =
   /^(?:you['’]re all set|subscription confirmed|confirm(?:ed)? your subscription|thanks for subscribing)[.!\s]*$/i;
 const DATE_ARCHIVE_INDEX_PATH_RE = /^\/\d{4}(?:\/\d{2}){0,2}$/i;
