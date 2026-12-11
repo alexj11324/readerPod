@@ -170,9 +170,13 @@ export async function walkXArticles(options: {
     }
     const nextCursor = nextCursorOf(data);
     if (!nextCursor) {
-      // Cursor genuinely null: traversal ended. Positive exhaustion only when the
-      // official total is unknown-free (null total means we cannot prove completeness
-      // against an authoritative count, but a null cursor IS positive traversal proof).
+      // Cursor genuinely null is traversal-end evidence, NOT count correctness proof.
+      // When the official total exists and the exact-author unique count falls short,
+      // enumeration lost rows (endpoint drift/identity error) — that is incomplete,
+      // never exhausted. Only a matching count (or unknown total) may close positively.
+      if (totalAfter !== null && works.length < totalAfter) {
+        return { works, exhausted: false, lastCursor: null, failure: "total_mismatch_cursor_end", pagesWalked: pages };
+      }
       return { works, exhausted: true, lastCursor: null, failure: null, pagesWalked: pages };
     }
     cursor = nextCursor;
