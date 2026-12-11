@@ -2713,6 +2713,208 @@ export function extractArticlesFromHtml(
   return fallbackArticles;
 }
 
+async function fetchJsonWithTimeout(
+  targetUrl: string,
+  timeoutMs: number = PAGE_FETCH_TIMEOUT_MS
+): Promise<{ json: unknown; finalUrl: string; headers: Headers } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let currentUrl = targetUrl;
+    for (let hop = 0; hop < 4; hop += 1) {
+      const validated = validateSafePublicHttpUrl(currentUrl);
+      if (!validated.ok) return null;
+      currentUrl = validated.url.toString();
+      if (isOriginThrottleOpen(currentUrl)) return null;
+      const resp = await withOriginConcurrency(currentUrl, () => fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": USER_AGENT,
+          Accept: "application/json;q=0.9,*/*;q=0.1",
+        },
+      }));
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get("location");
+        await resp.body?.cancel().catch(() => {});
+        if (!location) return null;
+        const redirected = validateSafePublicHttpUrl(location, currentUrl);
+        if (!redirected.ok) return null;
+        currentUrl = redirected.url.toString();
+        continue;
+      }
+      if (!resp.ok) {
+        noteOriginHttpResult(currentUrl, resp.status, resp.headers.get("retry-after"));
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      }
+      noteOriginHttpResult(currentUrl, resp.status);
+      const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+      if (contentType && !contentType.includes("json")) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      }
+      return { json: await resp.json(), finalUrl: currentUrl, headers: resp.headers };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type WordPressApiPost = {
+  evidencePageUrl?: string;
+  id?: unknown;
+  date_gmt?: unknown;
+  link?: unknown;
+  title?: { rendered?: unknown } | string;
+  excerpt?: { rendered?: unknown } | string;
+  author?: unknown;
+};
+
+type WordPressApiUser = {
+  id?: unknown;
+  name?: unknown;
+  slug?: unknown;
+  link?: unknown;
+};
+
+function wordPressRenderedText(value: { rendered?: unknown } | string | undefined): string {
+  if (!value) return "";
+  const raw = typeof value === "string" ? value : typeof value.rendered === "string" ? value.rendered : "";
+  return stripTagsAndClean(raw);
+}
+
+function wordPressPostsEndpoint(origin: string, page: number): string | null {
+  try {
+    const url = new URL("/wp-json/wp/v2/posts", origin);
+    url.searchParams.set("per_page", "100");
+    url.searchParams.set("page", String(page));
+    url.searchParams.set("_fields", "id,date_gmt,link,title,excerpt,author");
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWordPressApiAuthorMap(
+  origin: string,
+  authorIds: ReadonlyArray<number>
+): Promise<Map<number, WordPressApiUser>> {
+  const users = new Map<number, WordPressApiUser>();
+  for (const authorId of authorIds.slice(0, 25)) {
+    try {
+      const url = new URL(`/wp-json/wp/v2/users/${authorId}`, origin);
+      url.searchParams.set("_fields", "id,name,slug,link");
+      const result = await fetchJsonWithTimeout(url.toString(), FAST_PROFILE_PROBE_TIMEOUT_MS);
+      const user = result?.json;
+      if (user && typeof user === "object" && !Array.isArray(user)) {
+        users.set(authorId, user as WordPressApiUser);
+      }
+    } catch {
+      // A hidden or rate-limited users endpoint means missing evidence, not a negative authorship proof.
+    }
+  }
+  return users;
+}
+
+async function discoverWordPressApiArticles(
+  canonicalOrigin: string,
+  domain: string,
+  sourceName: string | null,
+  options?: { isPersonalSite?: boolean; authorName?: string | null }
+): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[] }> {
+  const firstUrl = wordPressPostsEndpoint(canonicalOrigin, 1);
+  if (!firstUrl) return { articles: [], fetchedUrls: [] };
+  const first = await fetchJsonWithTimeout(firstUrl);
+  if (!first || !Array.isArray(first.json)) return { articles: [], fetchedUrls: [] };
+
+  const totalPagesHeader = Number(first.headers.get("x-wp-totalpages") || "1");
+  const maxPages = Math.max(1, Math.min(Math.ceil(MAX_PERSISTED_AUTHOR_ARTICLES / 100), Number.isFinite(totalPagesHeader) ? totalPagesHeader : 1));
+  const pages: Array<{ json: unknown; finalUrl: string; headers: Headers }> = [first];
+  for (let pageNumber = 2; pageNumber <= maxPages; pageNumber += 1) {
+    const url = wordPressPostsEndpoint(canonicalOrigin, pageNumber);
+    if (!url) continue;
+    const page = await fetchJsonWithTimeout(url, 12_000);
+    if (!page) break;
+    pages.push(page);
+  }
+
+  const posts: WordPressApiPost[] = [];
+  const fetchedUrls: string[] = [];
+  for (const page of pages) {
+    if (!Array.isArray(page.json)) continue;
+    fetchedUrls.push(page.finalUrl);
+    posts.push(...(page.json as WordPressApiPost[]).map((post) => ({ ...post, evidencePageUrl: page.finalUrl })));
+  }
+  if (posts.length === 0) return { articles: [], fetchedUrls };
+
+  const authorIds = Array.from(new Set(
+    posts
+      .map((post) => Number(post.author))
+      .filter((id) => Number.isInteger(id) && id > 0)
+  ));
+  const usersById = await fetchWordPressApiAuthorMap(canonicalOrigin, authorIds);
+  const targetName = normalizedExactPersonName(options?.authorName);
+  const allowOwnerAttribution = options?.isPersonalSite === true && Boolean(targetName);
+  const canonicalHost = normalizeRegistryDomain(domain);
+  const articles: ResolvedAuthorArticle[] = [];
+  const seen = new Set<string>();
+
+  for (const post of posts) {
+    const rawLink = typeof post.link === "string" ? post.link.trim() : "";
+    if (!rawLink) continue;
+    const canonical = canonicalizeArticleUrlForDedup(rawLink);
+    if (!canonical || seen.has(canonical.toLowerCase())) continue;
+    try {
+      const postHost = normalizeRegistryDomain(new URL(canonical).hostname);
+      if (postHost !== canonicalHost && !postHost.endsWith(`.${canonicalHost}`)) continue;
+    } catch {
+      continue;
+    }
+
+    const authorId = Number(post.author);
+    const explicitName = Number.isInteger(authorId) && authorId > 0
+      ? String(usersById.get(authorId)?.name || "").trim()
+      : "";
+    const normalizedExplicitName = normalizedExactPersonName(explicitName);
+    let attributedName: string | null = null;
+    if (explicitName) {
+      if (!targetName || normalizedExplicitName !== targetName) continue;
+      attributedName = explicitName;
+    } else if (allowOwnerAttribution) {
+      attributedName = (options?.authorName || "").trim() || null;
+    } else {
+      continue;
+    }
+
+    const title = wordPressRenderedText(post.title);
+    if (!title) continue;
+    seen.add(canonical.toLowerCase());
+    const publishedAt = typeof post.date_gmt === "string" && post.date_gmt.trim()
+      ? `${post.date_gmt.trim()}Z`
+      : null;
+    const summary = wordPressRenderedText(post.excerpt).slice(0, 500) || null;
+    articles.push({
+      title,
+      url: canonical,
+      published_at: publishedAt,
+      summary,
+      source_domain: canonicalHost,
+      source_name: sourceName || canonicalHost,
+      author_name: attributedName,
+      byline_authors: attributedName ? [attributedName] : [],
+      evidence_url: post.evidencePageUrl || first.finalUrl,
+      evidence_source_url: canonicalOrigin,
+    });
+  }
+
+  return { articles, fetchedUrls };
+}
+
 export async function discoverHtmlIndexArticlesWithPagination(
   canonicalOrigin: string,
   homepagePage: { html: string; finalUrl: string } | null,
@@ -2744,7 +2946,6 @@ export async function discoverHtmlIndexArticlesWithPagination(
   }
 
   const targetUrls = candidateUrls.slice(0, 6);
-  const pages = await Promise.all(targetUrls.map((url) => fetchHtmlWithTimeout(url, PAGE_FETCH_TIMEOUT_MS, MAX_AUTHOR_ARCHIVE_HTML_CHARS)));
 
   const fetchedUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
@@ -2779,13 +2980,20 @@ export async function discoverHtmlIndexArticlesWithPagination(
     );
   };
 
-  for (let i = 0; i < pages.length; i += 1) {
-    const page = pages[i];
-    if (!page) continue;
-    fetchedUrls.push(targetUrls[i], page.finalUrl);
-    nextArchiveUrls.push(...extractPaginationLinksFromHtml(page.html, page.finalUrl, domain));
-    appendUniqueExtracted(extractArticlesFromHtml(page.html, page.finalUrl, domain, sourceName, options), page.finalUrl);
-    if (countRelevantEditorialWorks() >= MIN_SUFFICIENT_ARTICLES) break;
+  const wordPressIndex = await discoverWordPressApiArticles(canonicalOrigin, domain, sourceName, options);
+  fetchedUrls.push(...wordPressIndex.fetchedUrls);
+  appendUniqueExtracted(wordPressIndex.articles, canonicalOrigin);
+
+  if (countRelevantEditorialWorks() < MIN_SUFFICIENT_ARTICLES) {
+    const pages = await Promise.all(targetUrls.map((url) => fetchHtmlWithTimeout(url, PAGE_FETCH_TIMEOUT_MS, MAX_AUTHOR_ARCHIVE_HTML_CHARS)));
+    for (let i = 0; i < pages.length; i += 1) {
+      const page = pages[i];
+      if (!page) continue;
+      fetchedUrls.push(targetUrls[i], page.finalUrl);
+      nextArchiveUrls.push(...extractPaginationLinksFromHtml(page.html, page.finalUrl, domain));
+      appendUniqueExtracted(extractArticlesFromHtml(page.html, page.finalUrl, domain, sourceName, options), page.finalUrl);
+      if (countRelevantEditorialWorks() >= MIN_SUFFICIENT_ARTICLES) break;
+    }
   }
 
   if (homepagePage) {
@@ -4910,24 +5118,22 @@ export async function discoverPersonalWebsiteForWriter(
     );
   }
 
-  if (countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES && signals.indexPageUrls.length > 0) {
-    const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
-      `https://${candidateDomain}`,
-      page,
-      signals.indexPageUrls,
-      candidateDomain,
-      authorName,
-      { isPersonalSite: true }
-    );
-    fetchedPageUrls.push(...htmlIndex.fetchedUrls);
-    nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
-    const seen = new Set(articles.map((a) => canonicalizeArticleUrlForDedup(a.url) || a.url));
-    for (const a of htmlIndex.articles) {
-      const k = canonicalizeArticleUrlForDedup(a.url) || a.url;
-      if (!seen.has(k)) {
-        seen.add(k);
-        articles.push(normalizeRegistryArticle(a));
-      }
+  const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
+    `https://${candidateDomain}`,
+    page,
+    signals.indexPageUrls,
+    candidateDomain,
+    authorName,
+    { isPersonalSite: true, authorName }
+  );
+  fetchedPageUrls.push(...htmlIndex.fetchedUrls);
+  nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+  const seen = new Set(articles.map((a) => canonicalizeArticleUrlForDedup(a.url) || a.url));
+  for (const a of htmlIndex.articles) {
+    const k = canonicalizeArticleUrlForDedup(a.url) || a.url;
+    if (!seen.has(k)) {
+      seen.add(k);
+      articles.push(normalizeRegistryArticle(a));
     }
   }
 
@@ -6814,24 +7020,17 @@ async function enrichXAuthor(
         });
       }
 
-      const personalSiteEditorialCount = countEditorialBibliographyWorks(
-        articles.filter((article) =>
-          normalizeRegistryDomain(article.source_domain || extractArticleOwnDomain(article.url, personalDomain)) === normalizeRegistryDomain(personalDomain)
-        )
+      const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
+        siteOrigin,
+        homepagePage,
+        siteSignals.indexPageUrls,
+        personalDomain,
+        displayName,
+        { isPersonalSite: true, authorName: displayName }
       );
-      if (personalSiteEditorialCount < MIN_SUFFICIENT_ARTICLES) {
-        const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
-          siteOrigin,
-          homepagePage,
-          siteSignals.indexPageUrls,
-          personalDomain,
-          displayName,
-          { isPersonalSite: true }
-        );
-        fetchedPageUrls.push(...htmlIndex.fetchedUrls);
-        nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
-        for (const a of htmlIndex.articles) appendArticle(a);
-      }
+      fetchedPageUrls.push(...htmlIndex.fetchedUrls);
+      nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+      for (const a of htmlIndex.articles) appendArticle(a);
     }
   }
 

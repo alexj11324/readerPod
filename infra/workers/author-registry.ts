@@ -28,12 +28,12 @@ export const AUTHOR_ENRICH_DEDUP_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const AUTHOR_ENRICH_MAX_ATTEMPTS = 3;
 export const DEFAULT_AUTHOR_PAGE_SIZE = 20;
 export const MAX_AUTHOR_PAGE_SIZE = 50;
-export const MAX_PERSISTED_AUTHOR_ARTICLES = 500;
+export const MAX_PERSISTED_AUTHOR_ARTICLES = 5000;
 export const MAX_FETCHED_PAGE_URLS = 500;
 export const MAX_NEXT_ARCHIVE_URLS = 100;
 
 const AVATAR_FETCH_TIMEOUT_MS = 3_500;
-const DJANGO_SYNC_TIMEOUT_MS = 4_500;
+const DJANGO_SYNC_TIMEOUT_MS = 30_000;
 const ITUNES_PODCAST_SEARCH_TIMEOUT_MS = 3_500;
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 const VALID_AVATAR_KEY_RE = /^[a-f0-9]{64}\.(?:jpg|png|webp|gif|avif)$/;

@@ -1217,6 +1217,87 @@ ${framedRows}
   });
 
 
+  it("harvests bounded WordPress REST archive pages with exact author filtering", async () => {
+    const originalFetch = globalThis.fetch;
+    const post = (id, author, slug, title) => ({
+      id,
+      author,
+      date_gmt: "2024-01-01T12:00:00",
+      link: `https://example.com/${slug}`,
+      title: { rendered: title },
+      excerpt: { rendered: `<p>${title} summary</p>` },
+    });
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/wp-json/wp/v2/posts")) {
+          const page = new URL(url).searchParams.get("page") || "1";
+          const rows = page === "1"
+            ? [post(1, 1, "target-one", "Target first article"), post(2, 2, "guest-one", "Guest first article")]
+            : [post(3, 1, "target-two", "Target second article")];
+          return new Response(JSON.stringify(rows), {
+            status: 200,
+            headers: { "content-type": "application/json", "x-wp-totalpages": "2" },
+          });
+        }
+        if (url.includes("/wp-json/wp/v2/users/1")) {
+          return new Response(JSON.stringify({ id: 1, name: "Target Author" }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url.includes("/wp-json/wp/v2/users/2")) {
+          return new Response(JSON.stringify({ id: 2, name: "Guest Writer" }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await discoverHtmlIndexArticlesWithPagination(
+        "https://example.com",
+        null,
+        [],
+        "example.com",
+        "Example",
+        { isPersonalSite: false, authorName: "Target Author" }
+      );
+      assert.deepEqual(
+        result.articles.map((article) => article.url).sort(),
+        ["https://example.com/target-one", "https://example.com/target-two"].sort()
+      );
+      assert.ok(result.articles.every((article) => article.author_name === "Target Author"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses verified owner attribution for unsigned WordPress posts only on personal sites", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/wp-json/wp/v2/posts")) {
+          return new Response(JSON.stringify([{
+            id: 1,
+            author: 7,
+            date_gmt: "2024-01-01T12:00:00",
+            link: "https://example.com/owner-work",
+            title: { rendered: "Owner work" },
+            excerpt: { rendered: "" },
+          }]), { status: 200, headers: { "content-type": "application/json", "x-wp-totalpages": "1" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await discoverHtmlIndexArticlesWithPagination(
+        "https://example.com",
+        null,
+        [],
+        "example.com",
+        "Example",
+        { isPersonalSite: true, authorName: "Target Author" }
+      );
+      assert.equal(result.articles[0]?.url, "https://example.com/owner-work");
+      assert.equal(result.articles[0]?.author_name, "Target Author");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not let unrelated archive cards satisfy the mixed-author pagination threshold", async () => {
     const originalFetch = globalThis.fetch;
     const firstPageCards = Array.from({ length: 20 }, (_, index) =>
