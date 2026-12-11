@@ -7345,6 +7345,8 @@ async function runCrossPlatformEmployerDiscovery(options: {
           if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
         }
         for (const work of walk.works) {
+          const workTime = work.published_at ? Date.parse(work.published_at) : 0;
+          if (!Number.isFinite(workTime) || workTime < 315532800000) continue;
           appendArticle({
             title: work.title,
             url: work.url,
@@ -8273,6 +8275,12 @@ async function enrichXAuthor(
           startCursor: xResumeCursor,
         });
         for (const work of xWalk.works) {
+          // Metadata integrity invariant: an X Article row with a missing/epoch date is
+          // false metadata, never a permissible approximation. FxTwitter rows carry
+          // created_at; a walk row lacking a valid date is a hydration failure and the
+          // row must not persist as-if-dated.
+          const workTime = work.published_at ? Date.parse(work.published_at) : 0;
+          if (!Number.isFinite(workTime) || workTime < 315532800000) continue;
           appendArticle({
             title: work.title,
             url: work.url,
@@ -11162,6 +11170,8 @@ export async function enrichAuthorAndPersist(
         rawHandle,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
+        consumedLedgerTokens,
+        xTokenByUid: existingXTokenByUid,
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],

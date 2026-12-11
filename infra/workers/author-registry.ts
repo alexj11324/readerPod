@@ -995,11 +995,23 @@ function mergeRegistryArticlePair(
   const prevTitleUrlShaped = /^https?:\/\//i.test((prev.title || "").trim());
   const normTitleUrlShaped = /^https?:\/\//i.test((norm.title || "").trim());
   const mergedTitle = prevTitleUrlShaped && !normTitleUrlShaped ? norm.title : prev.title;
+  // Date integrity: an epoch/missing date is hydration failure, never metadata. When one
+  // side carries a real timestamp, it outranks the placeholder regardless of merge order —
+  // otherwise a hydration race can persist 1970 over the correct FxTwitter created_at.
+  const dateMs = (v: unknown): number => {
+    if (typeof v !== "string" || !v) return 0;
+    const t = Date.parse(v);
+    return Number.isFinite(t) ? t : 0;
+  };
+  const prevDateMs = dateMs(prev.published_at);
+  const normDateMs = dateMs(norm.published_at);
+  const mergedPublishedAt =
+    prevDateMs >= 315532800000 ? prev.published_at : normDateMs >= 315532800000 ? norm.published_at : prev.published_at ?? norm.published_at;
   return {
     ...prev,
     title: mergedTitle,
     url: preferIncomingUrl ? norm.url : prev.url,
-    published_at: prev.published_at ?? norm.published_at,
+    published_at: mergedPublishedAt,
     summary: prev.summary ?? norm.summary,
     cover_image_url: prev.cover_image_url ?? norm.cover_image_url,
     reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
