@@ -280,6 +280,15 @@ function loadExternalBaseline(seed) {
 async function collectBaseline(seed) {
   if (seed.domain === "x.com") return baselineX(seed);
   if (seed.domain.endsWith(".substack.com") || seed.domain === "substack.com") return baselineSubstack(seed);
+  // Substack custom domains (e.g. publicnotice.co) don't carry the platform host: probe
+  // the archive API contract directly before falling back to search baselines.
+  try {
+    const probe = await fetch(`https://${seed.domain}/api/v1/archive?sort=new&limit=1`, { headers: UA });
+    if (probe.ok) {
+      const data = await probe.json();
+      if (Array.isArray(data) || Array.isArray(data?.posts)) return baselineSubstack(seed);
+    }
+  } catch { /* not a substack — fall through */ }
   return baselineGeneric(seed);
 }
 
@@ -295,11 +304,24 @@ function compare(seed, baseline, persistedAuthors) {
     const dn = String(rec.display_name || "").trim().toLowerCase();
     return dn === seed.name.trim().toLowerCase() && String(rec.domain || "").toLowerCase() === seed.domain;
   }) || persistedAuthors.find((rec) => String(rec.display_name || "").trim().toLowerCase() === seed.name.trim().toLowerCase());
-  const allUrls = match ? (match.articles || []).map((a) => a.url).filter(Boolean) : [];
+  const TEXT_KINDS = new Set(["article", "newsletter", "x_article", "discussion", "qanda", undefined]);
+  const allUrls = match
+    ? (match.articles || [])
+        .filter((a) => a.url && TEXT_KINDS.has(a.content_kind))
+        .map((a) => a.url)
+    : [];
   // Scope: baseline comparison only counts rows from the baseline's own source domain.
   // Cross-platform rows are reported separately — they are recall evidence for OTHER
   // baselines, never precision failures or recall successes for this one.
   const sourceDomains = baselineDomainOf(seed, baseline);
+  // Canonical-host awareness: the archive API host (aaronrupar.substack.com) and the
+  // canonical URL host (www.publicnotice.co) differ on custom-domain publications. Hosts
+  // evidenced by the baseline's own canonical URLs are in-scope identity; unrelated
+  // cross-platform domains stay out.
+  for (const u of baseline.expected_urls || []) {
+    const h = urlHost(u);
+    if (h && !sourceDomains.includes(h)) sourceDomains.push(h);
+  }
   const inScope = allUrls.filter((u) => sourceDomains.some((d) => urlHost(u) === d || urlHost(u).endsWith(`.${d}`)));
   const crossSource = allUrls.filter((u) => !inScope.includes(u));
   const expectedSet = new Map((baseline.expected_urls || []).map((u) => [normUrl(u), u]));
