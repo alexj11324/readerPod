@@ -7344,9 +7344,15 @@ async function runCrossPlatformEmployerDiscovery(options: {
           const consumedToken = options.xTokenByUid?.get(String(resolved.userId));
           if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
         }
+        let crossXHydrationDropped = 0;
+        let crossXAdmittedCount = 0;
         for (const work of walk.works) {
           const workTime = work.published_at ? Date.parse(work.published_at) : 0;
-          if (!Number.isFinite(workTime) || workTime < 315532800000) continue;
+          if (!Number.isFinite(workTime) || workTime < 315532800000) {
+            crossXHydrationDropped += 1;
+            continue;
+          }
+          crossXAdmittedCount += 1;
           appendArticle({
             title: work.title,
             url: work.url,
@@ -7365,10 +7371,14 @@ async function runCrossPlatformEmployerDiscovery(options: {
           ...xEdgeBase,
           claim_text: `x-articles uid:${resolved.userId} official_total:${resolved.seedTweetCount ?? "unknown"} path:${resolutionPath}`,
           corroborated: true,
-          recall_work_count: walk.works.length,
-          recall_exhausted: walk.exhausted,
+          recall_work_count: crossXAdmittedCount,
+          recall_exhausted: walk.exhausted && crossXHydrationDropped === 0,
           recall_cursor: walk.lastCursor,
-          recall_failure: walk.failure === null ? "none" : walk.failure,
+          recall_failure: crossXHydrationDropped > 0
+            ? "hydration_incomplete"
+            : walk.failure === null
+              ? "none"
+              : walk.failure,
           recall_official_total: resolved.seedTweetCount,
           // High-cardinality truncation must never masquerade as complete: when the
           // walk hits the page cap with a live cursor, the continuation state rides
@@ -8274,13 +8284,19 @@ async function enrichXAuthor(
           officialArticleTotal: xIdentity.seedTweetCount,
           startCursor: xResumeCursor,
         });
+        let xHydrationDropped = 0;
+        let xAdmittedCount = 0;
         for (const work of xWalk.works) {
           // Metadata integrity invariant: an X Article row with a missing/epoch date is
           // false metadata, never a permissible approximation. FxTwitter rows carry
           // created_at; a walk row lacking a valid date is a hydration failure and the
           // row must not persist as-if-dated.
           const workTime = work.published_at ? Date.parse(work.published_at) : 0;
-          if (!Number.isFinite(workTime) || workTime < 315532800000) continue;
+          if (!Number.isFinite(workTime) || workTime < 315532800000) {
+            xHydrationDropped += 1;
+            continue;
+          }
+          xAdmittedCount += 1;
           appendArticle({
             title: work.title,
             url: work.url,
@@ -8301,7 +8317,12 @@ async function enrichXAuthor(
         if (xResumeTokenExact && (xWalk.exhausted || xWalk.lastCursor) && params.consumedLedgerTokens instanceof Set) {
           params.consumedLedgerTokens.add(xResumeTokenExact);
         }
-        if (xIdentity.seedTweetCount !== null && xWalk.exhausted) {
+        // Closure counts only rows actually admitted/persisted: a hydration failure that
+        // dropped walk rows means recall is unproven even when traversal reached its end.
+        // official-total closure can never be claimed on rows that failed to persist.
+        const xHydrationIncomplete = xHydrationDropped > 0;
+        const xEffectiveExhausted = xWalk.exhausted && !xHydrationIncomplete;
+        if (xIdentity.seedTweetCount !== null && xEffectiveExhausted) {
           xArticleEnumerationComplete = true;
         }
         if (!xWalk.exhausted && xWalk.lastCursor) {
@@ -8321,9 +8342,13 @@ async function enrichXAuthor(
           corroborated: true,
           tense: "current",
           verified_at: new Date().toISOString(),
-          recall_work_count: xWalk.works.length,
-          recall_exhausted: xWalk.exhausted,
-          recall_failure: xWalk.exhausted ? "none" : (xWalk.failure || "transient"),
+          recall_work_count: xAdmittedCount,
+          recall_exhausted: xEffectiveExhausted,
+          recall_failure: xHydrationIncomplete
+            ? "hydration_incomplete"
+            : xEffectiveExhausted
+              ? "none"
+              : (xWalk.failure || "transient"),
           recall_official_total: xIdentity.seedTweetCount ?? undefined,
         });
       }

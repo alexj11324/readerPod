@@ -1005,8 +1005,15 @@ function mergeRegistryArticlePair(
   };
   const prevDateMs = dateMs(prev.published_at);
   const normDateMs = dateMs(norm.published_at);
+  // When NEITHER side carries a valid date, the epoch placeholder must not survive as
+  // if it were metadata: clear it so the row is visibly hydration-incomplete and eligible
+  // for date revalidation instead of presenting 1970 as truth.
   const mergedPublishedAt =
-    prevDateMs >= 315532800000 ? prev.published_at : normDateMs >= 315532800000 ? norm.published_at : prev.published_at ?? norm.published_at;
+    prevDateMs >= 315532800000
+      ? prev.published_at
+      : normDateMs >= 315532800000
+        ? norm.published_at
+        : null;
   return {
     ...prev,
     title: mergedTitle,
