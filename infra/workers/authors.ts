@@ -6013,7 +6013,16 @@ export function createArticleAppender(
         const existing = articles[titleIndex];
         const existingSummary = (existing.summary || "").trim().toLowerCase();
         const incomingSummary = (normalized.summary || "").trim().toLowerCase();
-        if (existingSummary && incomingSummary && existingSummary === incomingSummary) {
+        // Feed/archive sources truncate summaries at different lengths, so strict equality
+        // misses real duplicates. Shared-prefix fingerprint: one summary must be a prefix
+        // of the other (or equal) with enough substance to exclude empty/one-word collisions.
+        const summariesMatch =
+          existingSummary &&
+          incomingSummary &&
+          (existingSummary === incomingSummary ||
+            (existingSummary.length >= 40 && incomingSummary.startsWith(existingSummary)) ||
+            (incomingSummary.length >= 40 && existingSummary.startsWith(incomingSummary)));
+        if (summariesMatch) {
           existingIdx = titleIndex;
         }
       }
