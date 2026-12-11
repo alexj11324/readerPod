@@ -7114,6 +7114,14 @@ async function runCrossPlatformEmployerDiscovery(options: {
         } catch {
           continue;
         }
+        // Substack share/short links on the apex host (substack.com/@handle/p-…) redirect
+        // to the writer's subdomain — canonicalize before edge creation so the edge lands
+        // on the same publisher host as the verified feed instead of a permanent open
+        // duplicate on bare substack.com.
+        if ((host === "substack.com") && pub.url) {
+          const shareMatch = /substack\.com\/@([a-z0-9-]+)/i.exec(pub.url);
+          if (shareMatch) host = `${shareMatch[1].toLowerCase()}.substack.com`;
+        }
         crossPlatformEvidence.push({
           kind: "social_post_link",
           publication: host,
