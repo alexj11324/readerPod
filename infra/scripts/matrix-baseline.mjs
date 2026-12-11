@@ -126,7 +126,8 @@ async function baselineX(seed) {
     }
   } catch (e) {
     return {
-      source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null,
+      crawl_cutoff: new Date().toISOString(),
+    source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null,
       walk_telemetry: {
         pages_requested: 0,
         pages_succeeded: 0,
@@ -142,7 +143,8 @@ async function baselineX(seed) {
   }
   if (!uid) {
     return {
-      source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null,
+      crawl_cutoff: new Date().toISOString(),
+    source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null,
       walk_telemetry: {
         pages_requested: 0,
         pages_succeeded: 0,
@@ -229,6 +231,7 @@ async function baselineX(seed) {
     cursor = nc;
   }
   return {
+    crawl_cutoff: new Date().toISOString(),
     source: "x_direct_independent",
     baseline_query: `direct fxtwitter /2/profile/id:${uid}/articles + x.com SSR user_seed_tweet_count (no pipeline imports)`,
     // Missing SSR official total can NEVER prove exhaustion: rotating cursors make
@@ -332,6 +335,7 @@ async function baselineSubstack(seed) {
   // exhaustion — it is a retryable partial baseline.
   if (!chainComplete && !failure) failure = "page_budget_exhausted";
   return {
+    crawl_cutoff: new Date().toISOString(),
     source: "substack_archive_api_direct",
     baseline_query: `https://${host}/api/v1/archive?sort=new (nextCursor contract, exact byline + type=post filter)`,
     exhaustive: failure === null && chainComplete,
