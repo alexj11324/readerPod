@@ -8679,16 +8679,9 @@ async function enrichPersonalSiteAuthor(
 
   const identityLookupName = rawAuthor || displayName;
   const wikidataIdentity = identityLookupName && identityLookupName !== domain
-    ? await lookupWikidataAuthorIdentity(identityLookupName, { domain })
+    ? await lookupWikidataAuthorIdentity(identityLookupName, { domain, allowWorkDomainDisambiguation: true })
     : null;
-  const notableWorkUrls = (wikidataIdentity?.notableWorkWebsites || []).filter((url) => {
-    try {
-      return normalizeRegistryDomain(new URL(url).hostname) !== normalizeRegistryDomain(domain);
-    } catch {
-      return false;
-    }
-  });
-  if (
+  const currentSiteCorroboratesNotableWorkIdentity = Boolean(
     wikidataIdentity &&
     !wikidataIdentity.ambiguous &&
     (wikidataIdentity.notableWorkWebsites || []).some((url) => {
@@ -8698,7 +8691,17 @@ async function enrichPersonalSiteAuthor(
         return false;
       }
     })
-  ) {
+  );
+  const notableWorkUrls = currentSiteCorroboratesNotableWorkIdentity
+    ? (wikidataIdentity?.notableWorkWebsites || []).filter((url) => {
+        try {
+          return normalizeRegistryDomain(new URL(url).hostname) !== normalizeRegistryDomain(domain);
+        } catch {
+          return false;
+        }
+      })
+    : [];
+  if (currentSiteCorroboratesNotableWorkIdentity && wikidataIdentity) {
     // The current publication itself is a Wikidata-attributed notable work, so its structured
     // authorship edge is strong cross-platform identity evidence rather than a guessed homepage.
     for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
