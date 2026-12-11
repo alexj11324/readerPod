@@ -18,7 +18,7 @@ from apps.library.storage import TenantIsolationError, assert_can_read_article, 
 
 
 def test_canonicalize_url_strips_tracking_params():
-    u1, h1 = canonicalize_url("https://Example.COM/post/hello/?utm_source=x&fbclid=123&id=42")
+    u1, h1 = canonicalize_url("https://Example.COM/post/hello/?utm_source=x&fbclid=123&lrh=abc&refid=share&id=42")
     u2, h2 = canonicalize_url("https://example.com/post/hello?id=42")
     assert u1 == "https://example.com/post/hello?id=42"
     assert u1 == u2

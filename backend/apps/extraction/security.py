@@ -20,6 +20,8 @@ from apps.extraction.policy import (
 TRACKING_PARAMS = {
     "fbclid",
     "gclid",
+    "lrh",
+    "refid",
     "mc_cid",
     "mc_eid",
     "ref",
