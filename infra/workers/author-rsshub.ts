@@ -210,6 +210,7 @@ export const COMMON_PERSONAL_FEED_PATHS: readonly string[] = [
   "/rss",
   "/rss.xml",
   "/atom.xml",
+  "/feed.atom",
   "/index.xml",
   "/feed.xml",
   "/blog/feed",
