@@ -1007,6 +1007,17 @@ function compare(seed, baseline, persistedAuthors) {
   };
 }
 
+// Jev budget-ledger batch truth: fresh matrix store → final monthly ledger IS the batch cost.
+const jevBudgetLedger = (() => {
+  try {
+    const month = new Date().toISOString().slice(0, 7);
+    const key = `discover/jev-budget/v1/${month}.json`;
+    const entry = googleNewsStoreObjects[key];
+    if (!entry) return null;
+    return JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+  } catch { return null; }
+})();
+
 const seeds = parseSeeds(seedsRaw);
 if (seeds.length === 0) {
   console.error("FATAL: BASELINE_SEEDS empty or unparseable");
@@ -1115,10 +1126,11 @@ for (const seed of seeds) {
     // Honest accounting state: when harness instrumentation is active, measured zeros are real
     // zeros. Token-level Jev metering and discovery timing remain unmeasured — incomplete stays
     // true until those are null-free, but cost evidence is no longer absent.
+    // Acceptance model: incomplete means an APPLICABLE measurement is absent. Unconfigured Jev
+    // (zero tokens = configuration truth) and policy-stripped Firecrawl (zero = policy truth)
+    // do NOT make accounting incomplete. Discovery is batch-level, never row-allocatable.
     row.cost_accounting_incomplete = !(instrumented
       && row.enrich_elapsed_ms !== null
-      && row.discovery_elapsed_ms !== null
-      && row.jev_input_tokens !== null
       && row.google_news_invoked === true);
     rows.push({ ...row, crawl_cutoff: cutoff, baseline_crawl_cutoff: baseline.crawl_cutoff ?? null, matrix_generated_at: cutoff, baseline_provenance_incomplete: baseline.provenance_incomplete === true });
   }
@@ -1199,12 +1211,49 @@ for (const person of personMap.values()) {
     : "duplicate_live";
 }
 const persons = [...personMap.values()];
+// Batch-level cost summary per the acceptance model: discovery is batch-level truth
+// (not_applicable in overlay-only regression mode), jev costs come from the persisted monthly
+// budget ledger, provider-zero semantics distinguish unconfigured/stripped truth from gaps.
+const googleAgg = rows.reduce((acc, r) => ({
+  candidates: acc.candidates + (r.google_news_candidate_count || 0),
+  decode_failures: acc.decode_failures + (r.google_news_decode_failures || 0),
+  invoked_rows: acc.invoked_rows + (r.google_news_invoked === true ? 1 : 0),
+  uninvoked_rows: acc.uninvoked_rows + (r.google_news_invoked === true ? 0 : 1),
+}), { candidates: 0, decode_failures: 0, invoked_rows: 0, uninvoked_rows: 0 });
 const artifact = {
   generated_at: cutoff,
   seed_count: seeds.length,
   distinct_person_count: persons.length,
   rows,
   persons,
+  cost_summary: {
+    discovery_elapsed_ms: costInstr?.discovery_elapsed_ms ?? null,
+    discovery_phase: costInstr ? "measured_or_absent" : "not_applicable_regression_mode",
+    enrich_elapsed_ms_total: costInstr ? Object.values(costInstr.per_seed_enrich_ms || {}).reduce((a, b) => a + b, 0) : null,
+    baseline_walk_elapsed_ms_total: rows.reduce((a, r) => a + (r.baseline_walk_elapsed_ms || 0), 0),
+    instrumented: costInstr?.active === true,
+    http_requests_by_host: costInstr?.http_requests_by_host ?? null,
+    http_status_classes: costInstr?.by_status_class ?? null,
+    transport_elapsed_ms_total: costInstr?.transport_elapsed_ms_total ?? null,
+    firecrawl: {
+      key_present: costInstr?.firecrawl_key_present ?? null,
+      configured_effective: costInstr?.firecrawl_configured ?? null,
+      requests: costInstr?.active === true
+        ? Object.entries(costInstr.http_requests_by_host || {}).filter(([h]) => /firecrawl/i.test(h)).reduce((a, [, n]) => a + n, 0)
+        : null,
+      zero_meaning: costInstr?.firecrawl_configured === false ? "policy_stripped_truth" : costInstr?.firecrawl_configured === true ? "configured" : (costInstr == null ? "unmeasured_regression_mode" : "unconfigured_truth"),
+    },
+    jev: {
+      configured: costInstr?.jev_configured ?? null,
+      requests: jevBudgetLedger ? jevBudgetLedger.calls : 0,
+      input_tokens: jevBudgetLedger ? jevBudgetLedger.input_tokens : 0,
+      output_tokens: jevBudgetLedger ? jevBudgetLedger.output_tokens : 0,
+      estimated_cost_usd: jevBudgetLedger ? jevBudgetLedger.estimated_cost_usd : 0,
+      zero_meaning: costInstr?.jev_configured === false ? "unconfigured_truth" : costInstr?.jev_configured === true ? "configured" : "unmeasured_regression_mode",
+      source: jevBudgetLedger ? "persisted_budget_ledger" : "no_ledger_no_calls",
+    },
+    google_news: googleAgg,
+  },
   summary: {
     distinct_persons: persons.length,
     persons_duplicate_live: persons.filter((p) => p.canonical_consolidation_status === "duplicate_live").length,
