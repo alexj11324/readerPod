@@ -3569,7 +3569,11 @@ export async function runColdStartAuthorSelection(
 
   if (catalogResult.value) {
     const catalogCandidates = (catalogResult.value.candidates || []).flatMap((candidate, index) =>
-      catalogCandidateToColdStartVariants(candidate, index)
+      // Existing catalog bylines are useful fallback recall, but they are not the approved
+      // editorial/curation discovery channels from the cold-start source matrix. Keep them
+      // behind Bluesky/Flipboard/official sitemap/Substack/blog curation evidence so a large
+      // dirty catalog cannot crowd out auditable first-party channels.
+      catalogCandidateToColdStartVariants(candidate, 45_000 + index)
     );
     inputCounts.existing_catalog = catalogCandidates.length;
     rawCandidates.push(...catalogCandidates);
