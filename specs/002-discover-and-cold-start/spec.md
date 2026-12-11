@@ -193,3 +193,13 @@ As a reader with evolving interests, I want lightweight, explainable personaliza
 - On-demand full-text translation (`003-cross-language-reading`), TTS (`004`), STT (`#7`), and Folio (`005`) are triggered ONLY by explicit user requests inside the Reader and NEVER by Discover background jobs, save, open, refresh, or sync.
 - TypeSafe Jev (`typesafe-sdk`, `POST https://api.typesafe.ai/v1/systemone`, `jev-1.14.0`) is the sole default paid API for Discover semantic decisions (`$5/mo` initial shared budget cap); when unconfigured, rate-limited, or over budget, Discover degrades cleanly to deterministic SQL rules and persisted `DiscoverRecommendationSnapshot` without any paid fallback.
 - `pgvector` HNSW, Vertex/Gemini Embeddings, Google Ranking API, Exa Search, Firecrawl Cloud, Apify, TwitterAPI.io, and X Paid API are explicitly excluded from Discover V2 P0 defaults (`ADR-0011`).
+
+## Addendum: Deep-Archive Recall Contract (2026-12-11, Issue #12 §1B validation finding)
+
+**Finding**: Feed-first-page harvesting leaves Ghost/publication deep archives unrecalled — measured live: thediff.co public sitemap lists 1,777 posts while the pipeline captured only ~21 (the feed's first page). WordPress archives are covered via WP REST recall; Ghost and other CMSs are not. This is the "only the first page gets captured" defect class Issue #12 forbids.
+
+**Contract**:
+1. **Sitemap-driven recall ledger**: For any verified author source domain, the harvester MUST attempt the standard public sitemap chain (`/sitemap.xml` → sitemap index → `sitemap-posts.xml` or per-type equivalents) and persist the discovered post-URL set into the author's bounded recall ledger (first_seen/last_seen), so time-varying feeds never erase previously observed candidates.
+2. **Exact-byline verification before admission**: Sitemap URLs are recall candidates, never proof of authorship. On multi-author or unverified sites each candidate MUST be admitted only after per-article byline verification (JSON-LD/structured byline or Jev when evidence is ambiguous) — unattributed candidates remain `incomplete`, never owner-attributed.
+3. **Bounded incremental cost**: Deep recall MUST be amortized through the existing continuation/pagination ledger (`next_archive_urls` semantics): initial harvest targets the first page batch (~20), subsequent continuation batches advance the ledger; a single enrichment pass MUST NOT fan out unbounded per-article fetches.
+4. **Verification oracle**: acceptance uses the public sitemap count (or platform equivalent) as the independent baseline denominator, with per-URL comparison — matching the Scott/Tim/Cory/Austin/Irenie baseline method already applied to WordPress sites.
