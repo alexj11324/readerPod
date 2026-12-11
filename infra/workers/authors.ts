@@ -7494,6 +7494,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
                 ? "none"
                 : walk.failure,
           recall_official_total: resolved.seedTweetCount,
+          x_user_id: resolved.userId,
           // High-cardinality truncation must never masquerade as complete: when the
           // walk hits the page cap with a live cursor, the continuation state rides
           // the evidence edge and the global incomplete ledger.

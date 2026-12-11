@@ -888,7 +888,9 @@ function compare(seed, baseline, persistedAuthors) {
     x_scope_identity: seed.domain === "x.com" && match
       ? {
           handle: seed.handle || null,
-          resolved_uid: match.x_user_id || match.x_user_uid || null,
+          resolved_uid: (match.cross_platform_evidence || []).find((e) =>
+            String(e?.publisher_domain || '').toLowerCase() === 'x.com' && e?.x_user_id
+          )?.x_user_id || match.x_user_id || null,
         }
       : undefined,
     x_enumeration_matches_seed_count: seed.domain === "x.com" && match
