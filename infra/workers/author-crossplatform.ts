@@ -205,8 +205,10 @@ export async function corroboratePublisherArchive(
   const probes = [
     `https://www.${candidate.domain}/authors/${slug}`,
     `https://www.${candidate.domain}/author/${slug}`,
+    `https://www.${candidate.domain}/by/${slug}`,
     `https://${candidate.domain}/authors/${slug}`,
     `https://${candidate.domain}/author/${slug}`,
+    `https://${candidate.domain}/by/${slug}`,
     `https://www.${candidate.domain}/contributors/${slug}`,
   ];
   const normalizedTarget = authorName.trim().toLowerCase().replace(/\s+/g, " ");
