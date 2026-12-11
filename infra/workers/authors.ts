@@ -5797,6 +5797,12 @@ export function mergeAuthorSourceFeedReferences(
     const identityKey = identityKeyFor(sourceFeed);
     if (!existingTransportByIdentity.has(identityKey)) existingTransportByIdentity.set(identityKey, sourceFeed);
   }
+  const currentTransportIdentities = new Set<string>();
+  for (const raw of currentFeeds) {
+    const sourceFeed = normalized(raw);
+    if (!sourceFeed || (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute)) continue;
+    currentTransportIdentities.add(identityKeyFor(sourceFeed));
+  }
 
   const merged: AuthorSourceFeedReference[] = [];
   const seenExactKeys = new Set<string>();
@@ -5805,7 +5811,11 @@ export function mergeAuthorSourceFeedReferences(
     const sourceFeed = normalized(raw);
     if (!sourceFeed) continue;
     const identityKey = identityKeyFor(sourceFeed);
-    if (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute && existingTransportByIdentity.has(identityKey)) {
+    if (
+      !sourceFeed.feedUrl &&
+      !sourceFeed.rsshubRoute &&
+      (existingTransportByIdentity.has(identityKey) || currentTransportIdentities.has(identityKey))
+    ) {
       continue;
     }
     const exactKey = exactKeyFor(sourceFeed);
@@ -8335,12 +8345,21 @@ async function enrichMultiAuthorWriter(
   ) {
     // A probed publisher archive is verified source memory only after at least one exact
     // attributed work survives final bibliography filtering. Card extraction alone is recall.
-    archiveSourceFeeds.push({
-      layer: "native_rss",
-      sourceUrl: profilePage.finalUrl,
-      feedUrl: null,
-      rsshubRoute: null,
+    const profileArchiveKey = canonicalizeArticleUrlForDedup(profilePage.finalUrl) || profilePage.finalUrl;
+    const hasVerifiedTransportForArchive = [...archiveSourceFeeds, ...(layer1.sourceFeeds || [])].some((sourceFeed) => {
+      if (!sourceFeed.feedUrl && !sourceFeed.rsshubRoute) return false;
+      const sourceKey = canonicalizeArticleUrlForDedup(sourceFeed.sourceUrl || "") || sourceFeed.sourceUrl || "";
+      const routeSourceKey = canonicalizeArticleUrlForDedup(sourceFeed.rsshubRouteSourceUrl || "") || sourceFeed.rsshubRouteSourceUrl || "";
+      return sourceKey === profileArchiveKey || routeSourceKey === profileArchiveKey;
     });
+    if (!hasVerifiedTransportForArchive) {
+      archiveSourceFeeds.push({
+        layer: "native_rss",
+        sourceUrl: profilePage.finalUrl,
+        feedUrl: null,
+        rsshubRoute: null,
+      });
+    }
   }
 
   const finalSource: AuthorAvatarSource = avatarUrl ? source : "multi_author_publication";

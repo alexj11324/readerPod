@@ -248,6 +248,27 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     assert.equal(merged[0]?.rsshubRoute, "/publisher/author/jane-doe");
   });
 
+  it("drops a transportless duplicate when the same current archive already has a verified feed", () => {
+    const merged = mergeAuthorSourceFeedReferences([
+      {
+        layer: "native_rss",
+        sourceUrl: "https://publisher.example/author/jane-doe",
+        feedUrl: "https://publisher.example/author/jane-doe/rss.xml",
+        rsshubRoute: null,
+        rsshubRouteSourceUrl: null,
+      },
+      {
+        layer: "native_rss",
+        sourceUrl: "https://publisher.example/author/jane-doe",
+        feedUrl: null,
+        rsshubRoute: null,
+        rsshubRouteSourceUrl: null,
+      },
+    ]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0]?.feedUrl, "https://publisher.example/author/jane-doe/rss.xml");
+  });
+
   it("caches positive and transient-negative Google News decode results in R2", async () => {
     const originalFetch = globalThis.fetch;
     const store = new Map();
