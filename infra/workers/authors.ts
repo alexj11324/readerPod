@@ -2398,12 +2398,17 @@ function attachArchiveCardAuthorEvidence(
   const nearestCard = (anchor: Element): Element | null => {
     const semantic = anchor.closest("article,li,[class*=post],[class*=entry],[class*=card],[class*=story],[class*=article]");
     if (semantic) return semantic;
+    // Walk bounded ancestors and return the nearest container that actually CONTAINS the
+    // normalized target name — the byline sits in a sibling subtree of the title link, so
+    // stopping at the first substance container (title alone satisfies length) misses it.
+    // A bare-substance fallback is useless for exact evidence because it cannot contain
+    // the target by construction.
+    const target = normalizedExactPersonName(authorName);
     let node: Element | null = anchor.parentElement;
     for (let depth = 0; node && depth < 6; depth += 1) {
       const text = (node.textContent || "").trim();
-      // A card-level container has substance beyond the bare link title but is far smaller
-      // than the page body; stop before section/page-level containers.
-      if (text.length >= 40 && text.length <= 4000) return node;
+      if (text.length > 4000) return null; // walked past the card into page-level containers
+      if (target && normalizedExactPersonName(text).includes(target) && text.length >= 40) return node;
       node = node.parentElement;
     }
     return null;
