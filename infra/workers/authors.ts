@@ -3951,6 +3951,7 @@ function resolveFxTwitterArticleStatus(
     reading_time_minutes: null,
     source_domain: "x.com",
     source_name: status.author?.name?.trim() || displayName || `@${authorHandle}`,
+    evidence_source_url: `https://x.com/${authorHandle}`,
     content_kind: "x_article",
     audio_url: null,
     x_article_verified: true,

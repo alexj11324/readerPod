@@ -1236,6 +1236,7 @@ ${framedRows}
       async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
     };
     try {
+      let returnArticleEnumeration = true;
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         fetchedUrls.push(url);
@@ -1271,6 +1272,7 @@ ${framedRows}
         };
         const duplicateSeedStatus = { ...articleStatus, id: "2128880064855204221" };
         if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles") {
+          if (!returnArticleEnumeration) return Response.json({ code: 200, results: [], cursor: { top: "", bottom: "" } });
           return Response.json({ code: 200, results: [articleStatus], cursor: { top: "", bottom: "cursor-1" } });
         }
         if (url === "https://api.fxtwitter.com/2/profile/ryangrowthh/articles?cursor=cursor-1") {
@@ -1313,6 +1315,22 @@ ${framedRows}
         "verified X Articles should leave archive-only source memory without making the social timeline subscribable"
       );
       assert.ok(!persisted.source_feeds.some((source) => /twitter\/user/.test(source.rsshubRoute || source.feedUrl || "")));
+      assert.equal(persisted.articles[0]?.evidence_source_url, "https://x.com/ryangrowthh");
+
+      returnArticleEnumeration = false;
+      const refreshResp = await handleAuthorResolve(req, undefined, { CONTENT_BUCKET: bucket });
+      assert.equal(refreshResp.status, 200);
+      const refreshed = [...store.values()]
+        .map((value) => {
+          try { return JSON.parse(value); } catch { return null; }
+        })
+        .find((record) => record?.display_name === "Ryan" && Array.isArray(record?.articles));
+      assert.ok(
+        refreshed?.source_feeds?.some((source) =>
+          source.sourceUrl === "https://x.com/ryangrowthh" && source.feedUrl === null && source.rsshubRoute === null
+        ),
+        "an empty later X enumeration must not erase source memory for still-verified X Articles"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }
