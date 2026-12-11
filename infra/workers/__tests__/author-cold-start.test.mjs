@@ -26,6 +26,7 @@ import {
   processAuthorColdStartQueueMessage,
   reclassifyColdStartCandidateCategories,
   runColdStartAuthorSelection,
+  sourceDirectoryEntryToColdStartCandidate,
   selectColdStartCandidates,
 } from "../author-cold-start.ts";
 import {
@@ -2305,5 +2306,40 @@ describe("author cold-start selection", () => {
     ]);
     assert.equal(reclassified.primary_category, "traditional_media");
   });
+
+
+it("turns active curated author source-directory entries into cold-start candidates", () => {
+  const candidate = sourceDirectoryEntryToColdStartCandidate({
+    slug: "wait-but-why",
+    name: "Wait But Why",
+    domain: "waitbutwhy.com",
+    feed_url: "https://waitbutwhy.com/feed",
+    source_category: "independent_blog",
+    default_author: "Tim Urban",
+    kind: "author",
+    is_active: true,
+    is_withdrawn: false,
+  }, 8000);
+  assert.equal(candidate?.author_name, "Tim Urban");
+  assert.equal(candidate?.primary_domain, "waitbutwhy.com");
+  assert.equal(candidate?.primary_category, "independent_blog");
+  assert.equal(candidate?.feed_url, "https://waitbutwhy.com/feed");
+  assert.equal(candidate?.discovery_channel, "curated_source_directory");
+});
+
+it("rejects publication-shaped curated source-directory names", () => {
+  const candidate = sourceDirectoryEntryToColdStartCandidate({
+    slug: "example-media",
+    name: "Example Media",
+    domain: "example.com",
+    feed_url: "https://example.com/feed",
+    source_category: "traditional_media",
+    default_author: "Example Media Team",
+    kind: "author",
+    is_active: true,
+    is_withdrawn: false,
+  }, 8000);
+  assert.equal(candidate, null);
+});
 
 });

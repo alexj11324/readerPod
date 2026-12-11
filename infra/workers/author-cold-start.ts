@@ -8,6 +8,10 @@ import {
   type AuthorRegistryEnv,
 } from "./author-registry";
 import { countEditorialBibliographyWorks, namesConflict } from "./authors";
+import {
+  fetchDiscoverCatalogSourceDirectory,
+  type DiscoverCatalogSourceDirectoryEntry,
+} from "./discover-catalog-sync";
 import { parseCanonicalFeed, resolveFeedUrl } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
 import { validateSafePublicHttpUrl } from "./url-safety";
@@ -768,6 +772,44 @@ export function catalogCandidateToColdStartVariants(candidate: CatalogCandidate,
     author_name: name,
     input_priority: inputPriority + index * 0.01,
   }));
+}
+
+export function sourceDirectoryEntryToColdStartCandidate(
+  entry: DiscoverCatalogSourceDirectoryEntry,
+  inputPriority: number
+): ColdStartCandidate | null {
+  const authorName = (entry.default_author || "").trim().replace(/\s+/g, " ");
+  const domain = normalizeHost(entry.domain || "");
+  const feedUrl = (entry.feed_url || "").trim();
+  if (!authorName || !domain || !/^https?:\/\//i.test(feedUrl)) return null;
+  if (entry.is_active === false || entry.is_withdrawn === true) return null;
+  if (entry.kind !== "author" && entry.kind !== "newsletter") return null;
+  if (looksLikeOrganizationOrPublicationName(authorName, domain)) return null;
+  const rawCategory = (entry.source_category || "").trim();
+  const primaryCategory = (CATEGORY_ORDER as readonly string[]).includes(rawCategory)
+    ? rawCategory as ColdStartCategory
+    : "uncategorized";
+  const homepageUrl = `https://${domain}/`;
+  return {
+    seed_key: `source-directory:${domain}:${normalizeNameKey(authorName)}`,
+    author_name: authorName,
+    primary_domain: domain,
+    primary_category: primaryCategory,
+    discovery_channel: "curated_source_directory",
+    article_url: null,
+    profile_url: homepageUrl,
+    homepage_url: homepageUrl,
+    feed_url: feedUrl,
+    handle: null,
+    evidence: [{
+      kind: "author_feed",
+      url: feedUrl,
+      title: entry.name || null,
+      source_name: entry.name || null,
+      source_category: rawCategory || null,
+    }],
+    input_priority: inputPriority,
+  };
 }
 
 function substackPersonEvidence(item: SubstackLeaderboardItem): { person: SubstackPerson | null; rejection: string | null } {
@@ -3824,6 +3866,14 @@ export async function runColdStartAuthorSelection(
         .then((value) => ({ value, error: null as unknown }))
         .catch((error: unknown) => ({ value: null, error }))
     : Promise.resolve({ value: null, error: new Error("missing_django_backend") });
+  const sourceDirectoryTask = backendConfigured(env)
+    ? timedHarvest("curated_source_directory", (async () => {
+        requestCounts.django_source_directory = (requestCounts.django_source_directory || 0) + 1;
+        return fetchDiscoverCatalogSourceDirectory(env);
+      })())
+        .then((value) => ({ value, error: null as unknown }))
+        .catch((error: unknown) => ({ value: null, error }))
+    : Promise.resolve({ value: null, error: new Error("missing_django_backend") });
   const traditionalTask = options.includeTraditionalSitemaps !== false
     ? timedHarvest("traditional_media_sitemaps", fetchTraditionalMediaSitemapCandidates({
         maxProfilesPerSource: options.traditionalMaxProfilesPerSource,
@@ -3942,8 +3992,9 @@ export async function runColdStartAuthorSelection(
       })()
     : Promise.resolve({ editorial: emptyHarvest, tagRss: emptyHarvest });
 
-  const [catalogResult, traditional, flipboard, bluesky, xworkmind, substack, substackReads, hackerBlogPosts, blogroll, longreads, alDaily, kagi, medium] = await Promise.all([
+  const [catalogResult, sourceDirectoryResult, traditional, flipboard, bluesky, xworkmind, substack, substackReads, hackerBlogPosts, blogroll, longreads, alDaily, kagi, medium] = await Promise.all([
     catalogTask,
+    sourceDirectoryTask,
     traditionalTask,
     flipboardTask,
     blueskyTask,
@@ -3957,8 +4008,19 @@ export async function runColdStartAuthorSelection(
     kagiTask,
     mediumTask,
   ]);
-  for (const name of ["existing_catalog", "traditional_media_sitemaps", "flipboard", "bluesky_starter_packs", "xworkmind", "substack_leaderboard", "substack_reads", "hacker_blog_posts", "blogroll", "longreads", "al_daily", "kagi_small_web", "medium_editorial_curation", "medium_tag_rss"]) {
+  for (const name of ["existing_catalog", "curated_source_directory", "traditional_media_sitemaps", "flipboard", "bluesky_starter_packs", "xworkmind", "substack_leaderboard", "substack_reads", "hacker_blog_posts", "blogroll", "longreads", "al_daily", "kagi_small_web", "medium_editorial_curation", "medium_tag_rss"]) {
     sourceDurationMs[name] = sourceDurationMs[name] || 0;
+  }
+
+  if (sourceDirectoryResult.value) {
+    const directoryCandidates = sourceDirectoryResult.value
+      .map((entry, index) => sourceDirectoryEntryToColdStartCandidate(entry, 8_000 + index))
+      .filter((candidate): candidate is ColdStartCandidate => Boolean(candidate));
+    inputCounts.curated_source_directory = directoryCandidates.length;
+    rawCandidates.push(...directoryCandidates);
+  } else {
+    inputCounts.curated_source_directory = 0;
+    inputErrors.push(`source_directory:${sourceDirectoryResult.error instanceof Error ? sourceDirectoryResult.error.message : "fetch_failed"}`);
   }
 
   if (catalogResult.value) {
