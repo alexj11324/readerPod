@@ -1,0 +1,331 @@
+// Local cold-start validation driver for Issue #12.
+//
+// Runs the REAL cold-start selection + enrichment pipeline end-to-end against live
+// sources (no mocks): discovery channels -> selection -> per-author enrichment ->
+// admission report. Cloudflare R2/Queue bindings are emulated in-process; a
+// file-backed R2 store reproduces warm/cold cache behavior honestly.
+//
+// Usage (from infra/):
+//   node --import ./workers/__tests__/ts-loader.mjs scripts/coldstart-validation.mjs
+//
+// Environment knobs:
+//   COLD_START_R2_STORE_PATH   file-backed R2 store to load before the run (warm mode);
+//                              omit for a fresh cold-start.
+//   COLD_START_R2_PATH         where to dump the resulting R2 store after the run.
+//   COLD_START_SUMMARY_PATH    where to write the final summary JSON.
+//   COLD_START_PROGRESS_PATH   where to write periodic progress JSON.
+//   COLD_START_VALIDATION_WORKERS  enrichment concurrency (default 4).
+//   COLD_START_VALIDATION_NAMES    pipe-separated "Name|domain" entries; when set,
+//                              skips selection and enriches just those authors
+//                              (single-author regression mode).
+//   COLD_START_TRIGGER         trigger label recorded on enrich jobs
+//                              (default "cold_start"; use "incomplete_revalidate" for retry waves).
+
+import fs from "node:fs";
+import {
+  AUTHOR_COLD_START_MANIFEST_PREFIX,
+  buildColdStartAdmissionReport,
+  processAuthorColdStartQueueMessage,
+} from "../workers/author-cold-start.ts";
+import { handleAuthorEnrichQueue } from "../workers/authors.ts";
+
+function loadStore(path) {
+  if (!path || !fs.existsSync(path)) return new Map();
+  const raw = JSON.parse(fs.readFileSync(path, "utf8"));
+  return new Map(Object.entries(raw.objects || {}));
+}
+
+function dumpStore(store, path) {
+  fs.writeFileSync(path, JSON.stringify({ objects: Object.fromEntries(store) }));
+}
+
+function createFileBackedR2Bucket(store) {
+  const encode = async (value) => {
+    if (typeof value === "string") return Buffer.from(value, "utf8").toString("base64");
+    if (value instanceof ArrayBuffer) return Buffer.from(value).toString("base64");
+    if (value instanceof Uint8Array) return Buffer.from(value).toString("base64");
+    if (value && typeof value.getReader === "function") {
+      const chunks = [];
+      const reader = value.getReader();
+      for (;;) {
+        const { done, value: chunk } = await reader.read();
+        if (done) break;
+        chunks.push(Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks).toString("base64");
+    }
+    return Buffer.from(String(value), "utf8").toString("base64");
+  };
+  const makeObject = (key, entry) => ({
+    key,
+    size: Buffer.from(entry.value, "base64").length,
+    etag: entry.etag || "",
+    uploaded: new Date(entry.uploaded || Date.now()),
+    httpMetadata: entry.httpMetadata || {},
+    customMetadata: entry.customMetadata || {},
+    async text() {
+      return Buffer.from(entry.value, "base64").toString("utf8");
+    },
+    async json() {
+      return JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+    },
+    async arrayBuffer() {
+      const buf = Buffer.from(entry.value, "base64");
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  });
+  return {
+    async put(key, value, options = {}) {
+      store.set(key, {
+        value: await encode(value),
+        uploaded: new Date().toISOString(),
+        httpMetadata: options.httpMetadata || {},
+        customMetadata: options.customMetadata || {},
+      });
+      return makeObject(key, store.get(key));
+    },
+    async get(key) {
+      const entry = store.get(key);
+      return entry ? makeObject(key, entry) : null;
+    },
+    async head(key) {
+      const entry = store.get(key);
+      return entry ? makeObject(key, entry) : null;
+    },
+    async delete(keys) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
+    },
+    async list(options = {}) {
+      const prefix = options.prefix || "";
+      const keys = [...store.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const limited = keys.slice(0, options.limit || 1000);
+      return {
+        objects: limited.map((key) => makeObject(key, store.get(key))),
+        truncated: keys.length > limited.length,
+        cursor: "",
+      };
+    },
+  };
+}
+
+function createMessage(body, attempts = 1) {
+  return {
+    body,
+    attempts,
+    id: `local-${Math.random().toString(36).slice(2)}`,
+    timestamp: new Date(),
+    ack() {
+      this._acked = true;
+    },
+    retry() {
+      this._retry = true;
+    },
+  };
+}
+
+async function main() {
+  const startedAt = Date.now();
+  const storePath = process.env.COLD_START_R2_STORE_PATH || "";
+  const outR2Path = process.env.COLD_START_R2_PATH || "/tmp/coldstart-validation-r2.json";
+  const summaryPath = process.env.COLD_START_SUMMARY_PATH || "/tmp/coldstart-validation-summary.json";
+  const progressPath = process.env.COLD_START_PROGRESS_PATH || "/tmp/coldstart-validation-progress.json";
+  const workerCount = Math.max(1, Number(process.env.COLD_START_VALIDATION_WORKERS || 4));
+  const namesSpec = (process.env.COLD_START_VALIDATION_NAMES || "").trim();
+  const trigger = process.env.COLD_START_TRIGGER || "cold_start";
+  const warmStore = loadStore(storePath);
+
+  const env = {
+    CONTENT_BUCKET: createFileBackedR2Bucket(warmStore),
+    WORKER_SHARED_SECRET: process.env.WORKER_SHARED_SECRET || "local-validation-secret",
+  };
+
+  const queue = [];
+  let inFlight = 0;
+  let processed = 0;
+  let retried = 0;
+  let failed = 0;
+  let done = false;
+
+  const writeProgress = () => {
+    try {
+      fs.writeFileSync(
+        progressPath,
+        JSON.stringify({
+          elapsed_seconds: Math.round((Date.now() - startedAt) / 1000),
+          queued: queue.length,
+          in_flight: inFlight,
+          processed,
+          retried,
+          failed,
+          warm_start: Boolean(storePath),
+        })
+      );
+    } catch {
+      // progress is best-effort
+    }
+  };
+
+  const pumpOne = async (raw) => {
+    const { body, attempts } = raw;
+    inFlight += 1;
+    writeProgress();
+    try {
+      if (body.kind === "author_cold_start") {
+        const msg = createMessage(body, attempts);
+        await processAuthorColdStartQueueMessage(msg, env);
+        if (msg._retry) queue.push({ body, attempts: attempts + 1 });
+      } else if (body.kind === "author_enrich") {
+        const msg = createMessage(body, attempts);
+        await handleAuthorEnrichQueue([msg], env, undefined);
+        if (msg._retry) {
+          queue.push({ body, attempts: attempts + 1 });
+          retried += 1;
+        }
+      }
+      processed += 1;
+    } catch (err) {
+      failed += 1;
+      if (attempts < 3) queue.push({ body, attempts: attempts + 1 });
+      else console.error(`dropped after retries: ${body.kind} ${body.authorName || body.runId || ""}: ${err instanceof Error ? err.message : err}`);
+    } finally {
+      inFlight -= 1;
+      writeProgress();
+    }
+  };
+
+  const pumpLoop = async () => {
+    while (!done) {
+      const item = queue.shift();
+      if (!item) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        continue;
+      }
+      await pumpOne(item);
+    }
+  };
+
+  env.IMPORT_QUEUE = {
+    async send(body) {
+      queue.push({ body, attempts: 1 });
+    },
+    async sendBatch(batch) {
+      for (const entry of batch) queue.push({ body: entry.body, attempts: 1 });
+    },
+  };
+
+  const workers = Array.from({ length: workerCount }, () => pumpLoop());
+
+  if (namesSpec) {
+    // Single-author regression mode: bypass selection, enrich named authors directly.
+    for (const entry of namesSpec.split("|").filter(Boolean)) {
+      const [authorName, domain] = entry.split("@");
+      if (!authorName || !domain) continue;
+      queue.push({
+        body: {
+          kind: "author_enrich",
+          domain,
+          authorName,
+          homepageUrl: `https://${domain}/`,
+          feedUrl: `https://${domain}/feed`,
+          trigger,
+          disablePaidFallback: true,
+        },
+        attempts: 1,
+      });
+    }
+  } else {
+    queue.push({
+      body: {
+        kind: "author_cold_start",
+        runId: `local-${new Date().toISOString().slice(0, 10)}-validation`,
+        requestedAt: new Date().toISOString(),
+        options: { trigger },
+      },
+      attempts: 1,
+    });
+  }
+
+  // Wait until queue drains: no queued items, no in-flight work, and a quiet period
+  // to let downstream enqueues (continuation waves) surface.
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (queue.length === 0 && inFlight === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 8000));
+      if (queue.length === 0 && inFlight === 0) break;
+    }
+  }
+  done = true;
+  await Promise.allSettled(workers);
+
+  const report = await buildColdStartAdmissionReport(env);
+  const elapsed = Math.round((Date.now() - startedAt) / 1000);
+  let rows = report?.rows || [];
+  if (namesSpec && rows.length === 0) {
+    // Regression mode has no manifest; report directly from registry records.
+    rows = [];
+    for (const [key, entry] of warmStore) {
+      if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
+      try {
+        const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+        const articles = Array.isArray(rec.articles) ? rec.articles : [];
+        const editorial = articles.filter((a) => (a.content_kind || "article") !== "podcast" && (a.content_kind || "article") !== "video" && (a.content_kind || "article") !== "book");
+        rows.push({
+          seed_key: key.replace("authors/by-key/", "").replace(/\.json$/, ""),
+          author_name: rec.display_name || rec.normalized_name || "",
+          primary_domain: rec.domain || "",
+          primary_category: "regression",
+          admission_state: "admitted",
+          enrichment_status: rec.enrichment_status || "unknown",
+          editorial_work_count: editorial.length,
+          total_work_count: articles.length,
+          incomplete_archive_urls: rec.incomplete_archive_urls || [],
+        });
+      } catch {
+        // skip malformed records
+      }
+    }
+  }
+  const admitted = rows.filter((row) => row.admission_state === "admitted").length;
+  const incomplete = rows.filter((row) => row.admission_state === "incomplete").length;
+  const missing = rows.filter((row) => row.admission_state === "missing_registry_record").length;
+  const byStatus = {};
+  for (const row of rows) {
+    if (row.admission_state !== "admitted") continue;
+    byStatus[row.enrichment_status || "unknown"] = (byStatus[row.enrichment_status || "unknown"] || 0) + 1;
+  }
+  const byCategory = {};
+  for (const row of rows) {
+    const cat = row.primary_category || "unknown";
+    byCategory[cat] ||= { admitted: 0, incomplete: 0, missing: 0, total: 0 };
+    byCategory[cat].total += 1;
+    if (row.admission_state === "admitted") byCategory[cat].admitted += 1;
+    else if (row.admission_state === "incomplete") byCategory[cat].incomplete += 1;
+    else byCategory[cat].missing += 1;
+  }
+  const summary = {
+    elapsed_seconds: elapsed,
+    elapsed_minutes: Math.round((elapsed / 60) * 10) / 10,
+    warm_start: Boolean(storePath),
+    store_path_used: storePath || null,
+    processed,
+    retried,
+    failed,
+    total_rows: rows.length,
+    admitted,
+    incomplete,
+    missing_registry_record: missing,
+    reconciliation_exact: admitted + incomplete + missing === rows.length,
+    admitted_by_enrichment_status: byStatus,
+    by_category: byCategory,
+    rows,
+  };
+  fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2));
+  if (outR2Path) dumpStore(warmStore, outR2Path);
+  console.log(`done in ${elapsed}s: admitted=${admitted} incomplete=${incomplete} missing=${missing} total=${rows.length}`);
+  console.log(`summary: ${summaryPath}`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
