@@ -6339,6 +6339,43 @@ export function resolveXBioWebsiteIdentity(rawUrl: string | null | undefined): {
   return { websiteUrl, domain, isPersonalHomepage: isRoot };
 }
 
+function seedFeedProfileCandidates(feedUrl: string): string[] {
+  try {
+    const url = new URL(feedUrl);
+    const candidates = new Set<string>([`${url.origin}/`]);
+    const mediumProfile = /^\/feed\/(@[A-Za-z0-9_]+)\/?$/i.exec(url.pathname);
+    if (mediumProfile) candidates.add(`${url.origin}/${mediumProfile[1]}`);
+    if (/^\/feed\/?$/i.test(url.pathname)) candidates.add(`${url.origin}/`);
+    return Array.from(candidates)
+      .map((candidate) => canonicalizeIdentityUrl(candidate))
+      .filter((candidate): candidate is string => Boolean(candidate));
+  } catch {
+    return [];
+  }
+}
+
+function seedFeedProvesXOwnership(
+  feedUrl: string,
+  xWebsite: { websiteUrl: string | null; domain: string | null }
+): boolean {
+  try {
+    const feedHost = normalizeRegistryDomain(new URL(feedUrl).hostname);
+    const websiteDomain = normalizeRegistryDomain(xWebsite.domain || "");
+    // For a non-UGC domain linked from the X profile, domain control itself is strong
+    // ownership evidence even when the bio points to a subpage rather than the root.
+    if (feedHost && websiteDomain && (feedHost === websiteDomain || feedHost.endsWith(`.${websiteDomain}`))) {
+      return true;
+    }
+    const bioUrl = canonicalizeIdentityUrl(xWebsite.websiteUrl || "");
+    if (!bioUrl) return false;
+    // Multi-tenant platforms are not domain-controlled, so require the X bio link to match the
+    // author profile/publication represented by the feed rather than merely the platform host.
+    return seedFeedProfileCandidates(feedUrl).some((candidate) => candidate === bioUrl);
+  } catch {
+    return false;
+  }
+}
+
 async function enrichXAuthor(
   params: {
     rawAuthor: string;
@@ -6598,11 +6635,22 @@ async function enrichXAuthor(
       .map((url) => String(url || "").trim())
       .filter((url) => Boolean(url) && !isXTimelineFeedUrl(url));
   }
+  const rememberedNativeFeedKeys = new Set(
+    rememberedNativeFeedUrls.map((url) => canonicalizeArticleUrlForDedup(url) || url)
+  );
   const seedNativeFeedUrls = Array.from(new Set([
     params.seedFeedUrl || "",
     ...(params.seedFeedUrls || []),
     ...rememberedNativeFeedUrls,
-  ].map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5);
+  ].map((url) => String(url || "").trim()).filter(Boolean)))
+    .filter((url) => {
+      const key = canonicalizeArticleUrlForDedup(url) || url;
+      // Registry source memory was admitted by an earlier verified pipeline and may be re-harvested.
+      // Fresh caller/curation-selected feeds are only recall hints: exact display-name bylines are
+      // weak evidence, so they must also be owned by the site/profile linked from the X bio.
+      return rememberedNativeFeedKeys.has(key) || seedFeedProvesXOwnership(url, xWebsite);
+    })
+    .slice(0, 5);
   const seedNativeFeeds = await fetchVerifiedSeedNativeFeeds(seedNativeFeedUrls, displayName, false, feedUrl);
   for (const seedNativeFeed of seedNativeFeeds) {
     if (!feedUrl) feedUrl = seedNativeFeed.feedUrl;
