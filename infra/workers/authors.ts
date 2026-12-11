@@ -5449,6 +5449,8 @@ export function classifySiteAsMultiAuthor(
     articleSignals,
   } = input;
 
+
+
   if (isMultiTenantUgcHost(domain)) {
     return { isMultiAuthor: true, reason: "ugc_platform" };
   }
@@ -5561,7 +5563,8 @@ export function classifySiteAsMultiAuthor(
 export async function discoverPersonalWebsiteForWriter(
   authorName: string,
   env?: AuthorResolveEnv,
-  explicitHomepageUrl?: string | null
+  explicitHomepageUrl?: string | null,
+  resumeCursor?: string | null
 ): Promise<{
   domain: string;
   avatarUrl: string | null;
@@ -5697,7 +5700,7 @@ export async function discoverPersonalWebsiteForWriter(
     signals.indexPageUrls,
     candidateDomain,
     authorName,
-    { isPersonalSite: true, authorName }
+    { isPersonalSite: true, authorName, resumeCursor: resumeCursor ?? null }
   );
   fetchedPageUrls.push(...htmlIndex.fetchedUrls);
   nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
@@ -8807,6 +8810,7 @@ async function enrichMultiAuthorWriter(
     existingProfileUrl?: string | null;
     existingSameAs?: ReadonlyArray<string> | null;
     existingSourceFeeds?: ReadonlyArray<AuthorSourceFeedReference> | null;
+    substackResumeCursor?: string | null;
     seedProfileUrl?: string | null;
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
@@ -8899,7 +8903,7 @@ async function enrichMultiAuthorWriter(
   // latency, but do not use the resulting homepage as identity evidence unless independent
   // publisher evidence later trusts that Wikidata identity.
   const personalSitePromise = wikidataIdentityPromise.then((identity) =>
-    discoverPersonalWebsiteForWriter(rawAuthor, env, params.seedHomepageUrl || identity?.officialWebsites?.[0] || null)
+    discoverPersonalWebsiteForWriter(rawAuthor, env, params.seedHomepageUrl || identity?.officialWebsites?.[0] || null, params.substackResumeCursor ?? null)
   );
   const preProbedLayer1Promise = !hasArticleInput
     ? Promise.all([wikidataIdentityPromise, wikidataIdentityTrustedPromise]).then(([identity, identityTrusted]) =>
@@ -10809,6 +10813,36 @@ export async function enrichAuthorAndPersist(
   const rawHandle = params.handle ?? null;
   const rawArticleUrl = params.articleUrl ?? null;
 
+  // Checkpoint-driven continuation: the persisted ledger carries the exact substack
+  // cursor where the prior wave truncated. Revalidation must resume AT that cursor —
+  // re-running first-round discovery from page 0 is not continuation, it is a restart.
+  const resumeLedgerRecord = env?.CONTENT_BUCKET
+    ? (
+        await lookupAuthorRegistry(env, {
+          authorId: params.existingAuthorId,
+          domain,
+          authorName: rawAuthor || null,
+          handle: rawHandle,
+        })
+      ).record
+    : null;
+  const existingSubstackResumeCursor = (() => {
+    const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
+      ? resumeLedgerRecord.next_archive_urls
+      : [];
+    for (const url of ledger) {
+      if (typeof url !== "string") continue;
+      if (!/\/api\/v1\/archive/.test(url)) continue;
+      try {
+        const cursor = new URL(url).searchParams.get("cursor");
+        if (cursor) return cursor;
+      } catch {
+        // non-URL ledger entries are ignored here
+      }
+    }
+    return null;
+  })();
+
   if (isXHost(domain)) {
     return enrichXAuthor(
       {
@@ -10825,6 +10859,8 @@ export async function enrichAuthorAndPersist(
       requestUrl
     );
   }
+
+
 
   if (isMultiTenantUgcHost(domain)) {
     const existingUgcRegistryRecord = env?.CONTENT_BUCKET
@@ -10852,6 +10888,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
+        substackResumeCursor: existingSubstackResumeCursor,
       },
       env,
       ctx,
@@ -10872,25 +10909,7 @@ export async function enrichAuthorAndPersist(
   const existingSameAs = Array.isArray(existingRegistryRecord?.same_as)
     ? existingRegistryRecord.same_as
     : [];
-  // Checkpoint-driven continuation: the persisted ledger carries the exact substack
-  // cursor where the prior wave truncated. Revalidation must resume AT that cursor —
-  // re-running first-round discovery from page 0 is not continuation, it is a restart.
-  const existingSubstackResumeCursor = (() => {
-    const ledger = Array.isArray(existingRegistryRecord?.next_archive_urls)
-      ? existingRegistryRecord.next_archive_urls
-      : [];
-    for (const url of ledger) {
-      if (typeof url !== "string") continue;
-      if (!/\/api\/v1\/archive/.test(url)) continue;
-      try {
-        const cursor = new URL(url).searchParams.get("cursor");
-        if (cursor) return cursor;
-      } catch {
-        // non-URL ledger entries are ignored here
-      }
-    }
-    return null;
-  })();
+
   const existingProfileUrl =
     existingRegistryRecord?.profile_url ??
     existingSameAs.find(
@@ -10915,6 +10934,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
+        substackResumeCursor: existingSubstackResumeCursor,
       },
       env,
       ctx,
@@ -10996,6 +11016,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
+        substackResumeCursor: existingSubstackResumeCursor,
       },
       env,
       ctx,
