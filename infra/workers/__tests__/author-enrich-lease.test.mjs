@@ -162,15 +162,19 @@ describe("same-author enrichment lease", () => {
           profile_url: null,
           feed_url: null,
           same_as: [],
-          articles: [],
           article_count: 0,
           fetched_page_urls: [],
           next_archive_urls: [],
           source: "test",
           enrichment_layer: "complete",
-          enrichment_status: "complete",
+          enrichment_status: "completed",
           identity_conflict: false,
           bibliography_exhausted: true,
+          bibliography_discovery_version: 6,
+          bibliography_precision_version: 5,
+          avatar_source_url: "https://cdn.example/avatar.jpg",
+          articles: [{ title: "t", url: "https://lease-test-invalid-zzz.example/a1", content_kind: "article" }],
+          cross_platform_evidence: [],
           cached_at: nowIso,
           updated_at: nowIso,
         },
@@ -183,10 +187,12 @@ describe("same-author enrichment lease", () => {
         createWaitUntilCtx()
       );
       assert.equal(result.retried, 0, "exhausted terminal record must not requeue");
+      // Strict zero-upstream proof: the terminal freshness gate short-circuits BEFORE any
+      // enrichment network activity — a full enrichment execution would issue fetches.
+      assert.equal(upstreamCalls, before, "exhausted terminal skip must make zero upstream fetch calls");
+      assert.equal(upstreamCalls, 0, "no upstream fetch at all in the exhausted-skip path");
       const leaseKeys = [...bucket.store.keys()].filter((k) => k.startsWith("authors/enrich-leases/"));
-      // upstream freshness gate short-circuits before any enrichment fetch storms begin;
-      // zero additional upstream article-walk evidence gathering beyond initial lookup paths
-      assert.ok(leaseKeys.length <= 1, "no sustained lease contention expected for terminal record");
+      assert.equal(leaseKeys.length, 0, "no lease acquisition needed for terminal skip");
     } finally {
       globalThis.fetch = origFetch;
     }

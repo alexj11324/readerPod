@@ -992,7 +992,10 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
     const pub = pubByUrl.get(normUrl(u));
     const ms = pub ? Date.parse(pub) : NaN;
     if (!Number.isFinite(ms)) return "temporal_unknown";
-    if (Number.isFinite(cutoffMs) && ms > cutoffMs) return "post_cutoff_unscored";
+    // Missing/unparseable cutoff means provenance incomplete: dated extras cannot be PROVEN
+    // pre-cutoff, so they join temporal_unknown rather than masquerading as false positives.
+    if (!Number.isFinite(cutoffMs)) return "temporal_unknown";
+    if (ms > cutoffMs) return "post_cutoff_unscored";
     return "proven_false_positive";
   };
   const extraClassified = { post_cutoff_unscored: [], proven_false_positive: [], temporal_unknown: [] };
