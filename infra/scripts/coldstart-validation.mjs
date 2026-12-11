@@ -164,6 +164,11 @@ async function main() {
   const env = {
     CONTENT_BUCKET: createFileBackedR2Bucket(warmStore),
     WORKER_SHARED_SECRET: process.env.WORKER_SHARED_SECRET || "local-validation-secret",
+    // Jev transport propagation: the healing chain reads isJevConfigured(env) — without these
+    // the harness silently exercises the no-model deterministic path even when a real key exists.
+    // transparency: the run summary records which mode actually executed.
+    ...(process.env.TYPESAFE_API_KEY ? { TYPESAFE_API_KEY: process.env.TYPESAFE_API_KEY } : {}),
+    ...(process.env.JEV_BASE_URL ? { JEV_BASE_URL: process.env.JEV_BASE_URL } : {}),
   };
 
   const queue = [];
