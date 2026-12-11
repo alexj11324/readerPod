@@ -1303,6 +1303,10 @@ describe("author cold-start selection", () => {
       splitCatalogBylineAuthorNames("Written by Samira Shackle and read by Seyan Sarvan. Produced by Nicola Alexandrou and Jack Claramunt."),
       ["Samira Shackle"]
     );
+    assert.deepEqual(
+      splitCatalogBylineAuthorNames("Written by Imogen West-Knightsand read by Avena Mansergh-Wallace. Produced by Nicola Alexandrou."),
+      ["Imogen West-Knights"]
+    );
     assert.deepEqual(splitCatalogBylineAuthorNames("Paresh Dave, WIRED.com"), ["Paresh Dave"]);
     assert.deepEqual(splitCatalogBylineAuthorNames("Beth Daley, Executive Editor and General Manager, The Conversation"), ["Beth Daley"]);
 

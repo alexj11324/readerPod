@@ -596,4 +596,9 @@ def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
     assert _normalize_entry_authors({"author": "Adam G. Arian, Senior Lecturer Accounting & Finance, Australian Catholic University"}) == [
         {"name": "Adam G. Arian", "slug": "adam-g-arian"}
     ]
+    assert _normalize_entry_authors({
+        "author": "Written by Imogen West-Knightsand read by Avena Mansergh-Wallace. Produced by Nicola Alexandrou."
+    }) == [
+        {"name": "Imogen West-Knights", "slug": "imogen-west-knights"}
+    ]
 

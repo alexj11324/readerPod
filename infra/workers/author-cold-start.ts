@@ -582,7 +582,7 @@ function looksLikeCatalogRoleOrInstitution(segment: string): boolean {
 export function splitCatalogBylineAuthorNames(authorName: string): string[] {
   let clean = (authorName || "").replace(/\s+/g, " ").trim();
   if (!clean) return [];
-  const writtenByMatch = clean.match(/^written\s+by\s+(.+?)\s+and\s+read\s+by\s+.+$/i);
+  const writtenByMatch = clean.match(/^written\s+by\s+(.+?)(?:\s+and\s+read\s+by\s+|(?<=[a-z])and\s+read\s+by\s+).+$/i);
   if (writtenByMatch) clean = writtenByMatch[1] || "";
   const writtenAndReadMatch = clean.match(/^written\s+and\s+read\s+by\s+(.+?)(?:\.\s*produced\b|\s+produced\b|$)/i);
   if (writtenAndReadMatch) clean = writtenAndReadMatch[1] || "";

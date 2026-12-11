@@ -117,7 +117,7 @@ def _split_compound_byline_people(name: str) -> list[str]:
     clean = " ".join((name or "").split()).strip()
     if not clean:
         return []
-    written_by = re.match(r"^written\s+by\s+(.+?)\s+and\s+read\s+by\s+.+$", clean, flags=re.IGNORECASE)
+    written_by = re.match(r"^written\s+by\s+(.+?)(?:\s+and\s+read\s+by\s+|(?<=[a-z])and\s+read\s+by\s+).+$", clean, flags=re.IGNORECASE)
     if written_by:
         clean = written_by.group(1)
     written_and_read = re.match(
