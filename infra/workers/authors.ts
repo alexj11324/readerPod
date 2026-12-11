@@ -8505,10 +8505,13 @@ async function enrichPersonalSiteAuthor(
   const { domain, rawAuthor, safeArticleUrl, homepagePage, articlePage, signals } = params;
   let identityConflict = false;
 
-  if (rawAuthor && signals.jsonLdPersonNames.length > 1) {
+  const distinctNormalizedJsonLdPersonNames = Array.from(new Set(
+    signals.jsonLdPersonNames.map((name) => normalizedExactPersonName(name)).filter(Boolean)
+  ));
+  if (rawAuthor && distinctNormalizedJsonLdPersonNames.length > 1) {
     const normalizedTarget = normalizedExactPersonName(rawAuthor);
-    const hasExactTargetPerson = signals.jsonLdPersonNames.some(
-      (name) => normalizedExactPersonName(name) === normalizedTarget
+    const hasExactTargetPerson = distinctNormalizedJsonLdPersonNames.some(
+      (name) => name === normalizedTarget
     );
     if (!hasExactTargetPerson) {
       identityConflict = true;

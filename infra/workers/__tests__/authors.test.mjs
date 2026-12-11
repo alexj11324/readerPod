@@ -2770,6 +2770,41 @@ ${framedRows}
     }
   });
 
+  it("does not treat duplicate middle-initial variants of one JSON-LD person as an identity conflict", async () => {
+    const originalFetch = globalThis.fetch;
+    const articleUrl = "https://isabellavargas.com/essays/middle-initial-variant";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === articleUrl) {
+          return new Response(
+            `<!doctype html><html><head><script type="application/ld+json">${JSON.stringify({
+              "@context": "https://schema.org",
+              "@type": "Article",
+              author: [
+                { "@type": "Person", name: "Isabella B. Vargas" },
+                { "@type": "Person", name: "Isabella B Vargas" },
+              ],
+            })}</script></head><body>Article</body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url.startsWith("https://itunes.apple.com/search")) return Response.json({ results: [] });
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        `https://api.readerpod.internal/v1/authors/resolve?author=Isabella%20Vargas&url=${encodeURIComponent(articleUrl)}&refresh=1`
+      );
+      const resp = await handleAuthorResolve(req, undefined, { RSSHUB_BASE_URL: "https://rsshub.test" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.identity_conflict, false, "duplicate variants of the same person are not multiple identities");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("extracts target identity links only from people and canonical-equivalent bylines", () => {
     const organizationHtml = `<script type="application/ld+json">${JSON.stringify({
       "@context": "https://schema.org",
