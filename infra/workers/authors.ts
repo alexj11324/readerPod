@@ -7111,12 +7111,14 @@ async function runCrossPlatformEmployerDiscovery(options: {
             // (or publisher archive row-level bylines) that provably enumerates all
             // authors — with the target absent — is a closed negative determination.
             if (!corroborated) {
-              const authorArrayMatch = /"author"\s*:\s*\[([^\]]+)\]/s.exec(html);
-              if (authorArrayMatch) {
-                const names = [...authorArrayMatch[1].matchAll(/"name"\s*:\s*"([^"]+)"/g)].map((m) => m[1]);
-                if (names.length > 0 && !names.some((n) => n.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTarget)) {
-                  negativeVerified = true;
-                }
+              // Use the parsed structured author list — never raw HTML regex, which can
+              // hit unrelated scripts/escaped text and cannot confirm completeness.
+              const structuredNames = extractSignalsFromHtml(html, pub.url, displayName).jsonLdAuthorNames || [];
+              if (
+                structuredNames.length > 0 &&
+                !structuredNames.some((n) => n.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTarget)
+              ) {
+                negativeVerified = true;
               }
             }
           }
