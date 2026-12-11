@@ -6006,6 +6006,16 @@ export function createArticleAppender(
       const titleDomains = titleDomainsByKey.get(titleKey);
       if (titleIndex !== undefined && titleDomains && !titleDomains.has(titleDomain)) {
         existingIdx = titleIndex;
+      } else if (titleIndex !== undefined && titleDomains && titleDomains.has(titleDomain)) {
+        // Same-domain republication: identical canonical title plus matching summary is a
+        // duplicate publish (Substack double-post, CMS re-publish with a new slug), not two
+        // works. Recurring same-title series without matching summaries stay distinct.
+        const existing = articles[titleIndex];
+        const existingSummary = (existing.summary || "").trim().toLowerCase();
+        const incomingSummary = (normalized.summary || "").trim().toLowerCase();
+        if (existingSummary && incomingSummary && existingSummary === incomingSummary) {
+          existingIdx = titleIndex;
+        }
       }
     }
     if (existingIdx !== undefined) {
