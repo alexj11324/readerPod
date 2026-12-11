@@ -83,22 +83,79 @@ def _strip_html(raw: str) -> str:
     return _WHITESPACE_RE.sub(" ", without_tags).strip()
 
 
+_NAME_TOKEN_RE = re.compile(r"^[^\W\d_][^\W\d_'’\-.]*$", re.UNICODE)
+_ROLE_OR_INSTITUTION_RE = re.compile(
+    r"\b(?:phd|dr|professor|researcher|research|associate|assistant|fellow|director|editor|manager|"
+    r"university|institute|center|centre|department|school|consumer|reports|illustrations?|produced|producer|production|read)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_byline_person_segment(segment: str) -> str:
+    clean = " ".join((segment or "").split()).strip()
+    clean = re.sub(r"^written\s+by\s+", "", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r"^read\s+by\s+", "", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r"^for\s+[A-Z][\w.&'’ -]+$", "", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r"\s+for\s+[A-Z][\w.&'’ -]+$", "", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r"\((?:[A-Z]\.)+\)\s*", "", clean).strip()
+    return clean.strip(".; ")
+
+
+def _looks_like_role_or_institution(segment: str) -> bool:
+    return bool(_ROLE_OR_INSTITUTION_RE.search(segment or ""))
+
+
+def _looks_like_natural_person_name(name: str) -> bool:
+    clean = " ".join((name or "").split()).strip()
+    if len(clean) < 3 or re.search(r"[|@#*_+=\[\]{}<>]", clean):
+        return False
+    tokens = clean.split(" ")
+    return 2 <= len(tokens) <= 5 and all(_NAME_TOKEN_RE.match(token) for token in tokens)
+
+
+def _split_compound_byline_people(name: str) -> list[str]:
+    clean = " ".join((name or "").split()).strip()
+    if not clean:
+        return []
+    written_by = re.match(r"^written\s+by\s+(.+?)\s+and\s+read\s+by\s+.+$", clean, flags=re.IGNORECASE)
+    if written_by:
+        clean = written_by.group(1)
+    written_and_read = re.match(
+        r"^written\s+and\s+read\s+by\s+(.+?)(?:\.\s*produced\b|\s+produced\b|$)",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    if written_and_read:
+        clean = written_and_read.group(1)
+
+    rough_parts: list[str] = []
+    for part in re.split(r"[;,]", re.sub(r"\s*,\s*and\s+", ", ", clean)):
+        if _looks_like_role_or_institution(part):
+            rough_parts.append(part)
+        else:
+            rough_parts.extend(re.split(r"\s+\band\s+", part, flags=re.IGNORECASE))
+
+    people: list[str] = []
+    seen: set[str] = set()
+    for part in rough_parts:
+        person = _clean_byline_person_segment(part)
+        if not person or person.lower().startswith("the ") or _looks_like_role_or_institution(person):
+            continue
+        if not _looks_like_natural_person_name(person):
+            continue
+        key = normalize_author_name(person)
+        if key and key not in seen:
+            seen.add(key)
+            people.append(person)
+    return people
+
+
 def _expand_compound_byline_name(name: str) -> list[str]:
     """Split publisher compound bylines without treating organizations as people."""
     clean = " ".join((name or "").split()).strip()
-    if not clean or "," not in clean:
-        return [clean] if clean else []
-    parts = [part.strip() for part in re.split(r"\s*,\s*", clean) if part.strip()]
-    if len(parts) < 2:
-        return [clean]
-    organization_markers = ("staff", "editorial", "newsroom", "magazine", "press", "associated")
-    plausible_people = all(
-        2 <= len(part.replace(".", "").split()) <= 5
-        and any(ch.isalpha() for ch in part)
-        and not any(marker in part.casefold() for marker in organization_markers)
-        for part in parts
-    )
-    return parts if plausible_people else [clean]
+    if not clean:
+        return []
+    return _split_compound_byline_people(clean) or [clean]
 
 
 def _normalize_entry_authors(entry: Any, fallback_author: str = "") -> list[dict[str, str]]:

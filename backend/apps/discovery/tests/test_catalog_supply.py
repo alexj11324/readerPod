@@ -529,3 +529,28 @@ def test_compound_feed_bylines_are_preserved_as_multiple_authors():
         {"name": "WSJ Staff", "slug": "wsj-staff"}
     ]
 
+
+def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
+    assert _normalize_entry_authors({"author": "Sebastian Raschka, PhD"}) == [
+        {"name": "Sebastian Raschka", "slug": "sebastian-raschka"}
+    ]
+    assert _normalize_entry_authors({"author": "Chris Ray, Research Associate, University of Colorado Boulder"}) == [
+        {"name": "Chris Ray", "slug": "chris-ray"}
+    ]
+    assert _normalize_entry_authors({"author": "Paresh Dave, WIRED.com"}) == [
+        {"name": "Paresh Dave", "slug": "paresh-dave"}
+    ]
+    assert _normalize_entry_authors({"author": "Beth Daley, Executive Editor and General Manager, The Conversation"}) == [
+        {"name": "Beth Daley", "slug": "beth-daley"}
+    ]
+    assert _normalize_entry_authors({
+        "author": "Written by Samira Shackle and read by Seyan Sarvan. Produced by Nicola Alexandrou."
+    }) == [
+        {"name": "Samira Shackle", "slug": "samira-shackle"}
+    ]
+    assert _normalize_entry_authors({"author": "Jan van Eijck, Rineke (L.C.) Verbrugge, and Dominik Klein"}) == [
+        {"name": "Jan van Eijck", "slug": "jan-van-eijck"},
+        {"name": "Rineke Verbrugge", "slug": "rineke-verbrugge"},
+        {"name": "Dominik Klein", "slug": "dominik-klein"},
+    ]
+
