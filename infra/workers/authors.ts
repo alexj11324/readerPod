@@ -6886,7 +6886,11 @@ async function runCrossPlatformEmployerDiscovery(options: {
               authorDisplayName: displayName,
               resumeCursor: options.deepwalkResumeCursors?.get(candidate.domain.toLowerCase()) ?? null,
             })
-            if (deepWalk) {
+            if (deepWalk && (deepWalk.exhausted || deepWalk.lastCursor)) {
+              // Token invalidation is state-replacement, not attempt-counting: consume the
+              // old token only when the walk produced terminal proof (exhaustion) or a
+              // replacement cursor. A transient failure with neither must keep the old
+              // token or continuation state is permanently lost.
               const consumedToken = options.deepwalkTokenByDomain?.get(candidate.domain.toLowerCase());
               if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
             }
@@ -6994,7 +6998,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   authorDisplayName: displayName,
                   resumeCursor: options.deepwalkResumeCursors?.get(candidate.domain.toLowerCase()) ?? null,
                 })
-                if (deepWalk) {
+                if (deepWalk && (deepWalk.exhausted || deepWalk.lastCursor)) {
                   const consumedToken = options.deepwalkTokenByDomain?.get(candidate.domain.toLowerCase());
                   if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
                 }
@@ -7231,7 +7235,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   authorDisplayName: displayName,
                   resumeCursor: options.deepwalkResumeCursors?.get(host.toLowerCase()) ?? null,
                 })
-                if (deepWalk) {
+                if (deepWalk && (deepWalk.exhausted || deepWalk.lastCursor)) {
                   const consumedToken = options.deepwalkTokenByDomain?.get(host.toLowerCase());
                   if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
                 }
@@ -7336,7 +7340,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
           auditRows: xAuditRows,
           startCursor: options.xResumeCursors?.get(String(resolved.userId)) ?? null,
         });
-        {
+        if (walk.exhausted || walk.lastCursor) {
           const consumedToken = options.xTokenByUid?.get(String(resolved.userId));
           if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
         }
@@ -8270,7 +8274,7 @@ async function enrichXAuthor(
             ...(work.x_source_post_id ? { x_source_post_id: work.x_source_post_id } : {}),
           } as ResolvedAuthorArticle);
         }
-        if (xResumeTokenExact && params.consumedLedgerTokens instanceof Set) {
+        if (xResumeTokenExact && (xWalk.exhausted || xWalk.lastCursor) && params.consumedLedgerTokens instanceof Set) {
           params.consumedLedgerTokens.add(xResumeTokenExact);
         }
         if (xIdentity.seedTweetCount !== null && xWalk.exhausted) {
