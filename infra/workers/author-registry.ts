@@ -1891,13 +1891,19 @@ function mergeAuthorRecordsForReconciliation(
   winnerRecord: AuthorRegistryRecord,
   loserRecord: AuthorRegistryRecord
 ): AuthorRegistryRecord {
-  const seenUrls = new Set((winnerRecord.articles || []).map((a) => (a.url || "").toLowerCase()));
-  const mergedArticles = [...(winnerRecord.articles || [])];
-  for (const article of loserRecord.articles || []) {
-    const key = (article.url || "").toLowerCase();
-    if (key && !seenUrls.has(key)) {
-      seenUrls.add(key);
+  // Canonical dedupe with pair-merge provenance precedence — raw lowercase URL union would
+  // duplicate canonical-equal rows and drop exact evidence exactly in the identity-merge path.
+  const articleIndexByKey = new Map<string, number>();
+  const mergedArticles: RegistryAuthorArticle[] = [];
+  for (const article of [...(winnerRecord.articles || []), ...(loserRecord.articles || [])]) {
+    const key = canonicalizeArticleUrlForDedup(article.url) || (article.url || "").toLowerCase();
+    if (!key) continue;
+    const existingIdx = articleIndexByKey.get(key);
+    if (existingIdx === undefined) {
+      articleIndexByKey.set(key, mergedArticles.length);
       mergedArticles.push(article);
+    } else {
+      mergedArticles[existingIdx] = mergeRegistryArticlePair(mergedArticles[existingIdx], article);
     }
   }
   const mergedSameAs = Array.from(new Set([...(winnerRecord.same_as || []), ...(loserRecord.same_as || [])])).slice(0, 20);
@@ -1961,7 +1967,36 @@ function mergeAuthorRecordsForReconciliation(
     source_feeds: mergedFeeds,
     cross_platform_evidence: mergedEvidence,
     fetched_page_urls: unionStrings(winnerRecord.fetched_page_urls, loserRecord.fetched_page_urls),
-    next_archive_urls: unionStrings(winnerRecord.next_archive_urls, loserRecord.next_archive_urls, 64),
+    next_archive_urls: (() => {
+      // Per-adapter replacement semantics: continuation tokens are keyed by adapter prefix
+      // (scheme + host). A loser token whose adapter the winner has already drained must not
+      // resurrect — but a loser token for an adapter the winner never started is genuine
+      // merged continuation state and survives.
+      const adapterKey = (u: string) => {
+        const m = /^([a-z0-9-]+):\/\/([^/?]+)/i.exec(u);
+        if (m) return `${m[1].toLowerCase()}://${m[2].toLowerCase()}`;
+        try { return new URL(u).host.toLowerCase(); } catch { return u.slice(0, 40).toLowerCase(); }
+      };
+      const winnerTokens = winnerRecord.next_archive_urls || [];
+      const loserTokens = loserRecord.next_archive_urls || [];
+      const winnerAdapters = new Set(winnerTokens.map(adapterKey));
+      const winnerFetched = new Set((winnerRecord.fetched_page_urls || []).map((u) => u.toLowerCase()));
+      const merged: string[] = [];
+      const seen = new Set<string>();
+      for (const token of [...winnerTokens, ...loserTokens]) {
+        const key = adapterKey(token);
+        const low = token.toLowerCase();
+        if (seen.has(low)) continue;
+        // Loser token for an adapter the winner ALSO has tokens for: winner state already
+        // represents the furthest progress; the loser token is superseded. Same when the
+        // winner already fetched that exact token (drained).
+        const isLoserOnly = loserTokens.includes(token) && !winnerTokens.includes(token);
+        if (isLoserOnly && (winnerAdapters.has(key) || winnerFetched.has(low))) continue;
+        seen.add(low);
+        merged.push(token);
+      }
+      return merged.slice(0, 64);
+    })(),
     bio: pickRicher(loserRecord.bio, winnerRecord.bio),
     avatar_source_url: pickRicher(loserRecord.avatar_source_url, winnerRecord.avatar_source_url),
     avatar_r2_key: pickRicher(loserRecord.avatar_r2_key, winnerRecord.avatar_r2_key),
