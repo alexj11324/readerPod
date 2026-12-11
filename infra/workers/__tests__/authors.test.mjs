@@ -2085,7 +2085,7 @@ ${framedRows}
               <meta property="og:title" content="Slavery and Capitalism" />
               <meta name="parsely-author" content="Sven Beckert" />
               <meta property="og:site_name" content="The Chronicle of Higher Education" />
-              <script type="application/ld+json">{"@context":"https://schema.org","@type":"NewsArticle","headline":"Slavery and Capitalism","author":{"@type":"Person","name":"Sven Beckert"},"publisher":{"@type":"Organization","name":"The Chronicle of Higher Education"}}</script>
+              <script type="application/ld+json">{"@context":"https://schema.org","@type":"NewsArticle","headline":"Slavery and Capitalism","author":{"@type":"Person","name":"Sven Beckert, The Chronicle"},"publisher":{"@type":"Organization","name":"The Chronicle of Higher Education"}}</script>
             </head><body><h1>Slavery and Capitalism</h1><div>By Sven Beckert</div></body></html>`,
             { status: 200, headers: { "Content-Type": "text/html" } }
           );

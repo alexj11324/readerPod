@@ -2299,6 +2299,27 @@ function normalizedExactPersonName(value: string | null | undefined): string {
   return normalizeAuthorKeyName((value || "").normalize("NFC"));
 }
 
+function structuredPersonNameForTarget(value: string | null | undefined, targetName: string): string | null {
+  const normalizedTarget = normalizedExactPersonName(targetName);
+  if (!normalizedTarget) return null;
+  const clean = (value || "").trim().replace(/\s+/g, " ");
+  if (!clean) return null;
+  if (normalizedExactPersonName(clean) === normalizedTarget) return clean;
+  const firstSegment = clean.split(",")[0]?.trim() || "";
+  if (firstSegment && firstSegment !== clean && normalizedExactPersonName(firstSegment) === normalizedTarget) {
+    return firstSegment;
+  }
+  return null;
+}
+
+function structuredAuthorNameForTarget(names: readonly string[], targetName: string): string | null {
+  for (const name of names) {
+    const match = structuredPersonNameForTarget(name, targetName);
+    if (match) return match;
+  }
+  return null;
+}
+
 function canonicalArticleMatchKey(rawUrl: string): string {
   return (canonicalizeArticleUrlForDedup(rawUrl) || rawUrl).toLowerCase().replace(/\/+$/, "");
 }
@@ -2785,13 +2806,10 @@ async function fetchExactStructuredAuthorArticle(
 ): Promise<ResolvedAuthorArticle | null> {
   const page = await fetchHtmlWithTimeout(candidateUrl, 2_500).catch(() => null);
   if (!page) return null;
-  const normalizedTargetAuthor = normalizedExactPersonName(authorName);
   const signals = extractSignalsFromHtml(page.html, page.finalUrl, authorName);
   const exactStructuredAuthor =
-    signals.jsonLdAuthorNames.find((name) => normalizedExactPersonName(name) === normalizedTargetAuthor) ||
-    (signals.metaAuthorName && normalizedExactPersonName(signals.metaAuthorName) === normalizedTargetAuthor
-      ? signals.metaAuthorName
-      : null);
+    structuredAuthorNameForTarget(signals.jsonLdAuthorNames, authorName) ||
+    structuredPersonNameForTarget(signals.metaAuthorName, authorName);
   if (!exactStructuredAuthor) return null;
   return {
     title: extractArticleTitleFromHtmlDocument(page.html) || page.finalUrl,
@@ -7536,12 +7554,9 @@ async function enrichMultiAuthorWriter(
       bio = artSignals.jsonLdAuthorBio;
     }
 
-    const normalizedTargetAuthor = normalizedExactPersonName(rawAuthor);
     const exactStructuredAuthor =
-      artSignals.jsonLdAuthorNames.find((name) => normalizedExactPersonName(name) === normalizedTargetAuthor) ||
-      (artSignals.metaAuthorName && normalizedExactPersonName(artSignals.metaAuthorName) === normalizedTargetAuthor
-        ? artSignals.metaAuthorName
-        : null);
+      structuredAuthorNameForTarget(artSignals.jsonLdAuthorNames, rawAuthor) ||
+      structuredPersonNameForTarget(artSignals.metaAuthorName, rawAuthor);
     if (exactStructuredAuthor && safeArticleUrl) {
       const directTitle = extractArticleTitleFromHtmlDocument(articlePage.html);
       if (directTitle) {
