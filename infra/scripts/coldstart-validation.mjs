@@ -332,7 +332,7 @@ async function main() {
           enrichment_status: rec.enrichment_status || "unknown",
           editorial_work_count: editorial.length,
           total_work_count: articles.length,
-          incomplete_archive_urls: rec.incomplete_archive_urls || [],
+          incomplete_archive_urls: rec.next_archive_urls || rec.incomplete_archive_urls || [],
         });
       } catch {
         // skip malformed records

@@ -520,6 +520,11 @@ export function normalizeArchivePageUrl(rawUrl: string | null | undefined): stri
   if (!rawUrl) return null;
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
+  // Structured continuation namespaces ride the same ledger as opaque tokens: they carry
+  // adapter/domain/cursor checkpoints that HTTP normalization would destroy. They are
+  // never fetchable pages, so they can never be evicted into fetchedPageUrls — the
+  // continuation survives persistence exactly as written and the drain check stays honest.
+  if (/^(?:deepwalk|x-articles|ledger-overflow):\/\//i.test(trimmed)) return trimmed;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
