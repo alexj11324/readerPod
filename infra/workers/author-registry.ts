@@ -63,6 +63,8 @@ export const CANONICAL_CONTENT_KIND_ORDER: readonly AuthorContentKind[] = [
   "newsletter",
   "x_article",
   "video",
+  "discussion",
+  "qanda",
 ];
 const VALID_CONTENT_KIND_SET = new Set<string>(CANONICAL_CONTENT_KIND_ORDER);
 
