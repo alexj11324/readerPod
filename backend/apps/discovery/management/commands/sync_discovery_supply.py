@@ -276,6 +276,11 @@ def seed_curated_sources(
 
     for curated in selected:
         norm_domain = normalize_domain(curated.domain)
+        replacement_inherits_operator_pause = DiscoverySource.objects.filter(
+            feed_url__in=curated.replaces_feed_urls,
+            is_active=False,
+            is_withdrawn=False,
+        ).exists()
         discovery_source, src_created = DiscoverySource.objects.get_or_create(
             feed_url=curated.feed_url,
             defaults={
@@ -284,7 +289,7 @@ def seed_curated_sources(
                 "site_domain": norm_domain,
                 "default_topics": list(curated.topics),
                 "language_hint": curated.language,
-                "is_active": curated.is_active,
+                "is_active": curated.is_active and not replacement_inherits_operator_pause,
             },
         )
         if not src_created and curated.is_active is False and discovery_source.is_active:
