@@ -4333,6 +4333,30 @@ async function verifyMixedXWorkItems(
   return [...output, ...verified];
 }
 
+async function verifySeedXArticleUrls(
+  seedArticleUrls: ReadonlyArray<string> | null | undefined,
+  maxCandidatesPerHandle = 5
+): Promise<ResolvedAuthorArticle[]> {
+  const seedXArticlesByHandle = new Map<string, ResolvedAuthorArticle[]>();
+  for (const rawSeedArticleUrl of seedArticleUrls || []) {
+    const seedArticleUrl = String(rawSeedArticleUrl || "").trim();
+    const seedHandle = extractXHandleFromAnyUrl(seedArticleUrl);
+    if (!seedHandle) continue;
+    const list = seedXArticlesByHandle.get(seedHandle.toLowerCase()) || [];
+    list.push({
+      title: seedArticleUrl,
+      url: seedArticleUrl,
+      content_kind: "x_article",
+    });
+    seedXArticlesByHandle.set(seedHandle.toLowerCase(), list);
+  }
+  const verified: ResolvedAuthorArticle[] = [];
+  for (const [seedHandle, seedCandidates] of seedXArticlesByHandle) {
+    verified.push(...await verifyXArticleCandidates(seedCandidates, seedHandle, maxCandidatesPerHandle));
+  }
+  return verified;
+}
+
 function isUnverifiedXWork(article: RegistryAuthorArticle): boolean {
   const host = normalizeDomain(null, article.url);
   if (!host || !isXHost(host)) return false;
@@ -6923,6 +6947,7 @@ async function enrichMultiAuthorWriter(
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
+    seedArticleUrls?: ReadonlyArray<string> | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -7781,6 +7806,13 @@ async function enrichMultiAuthorWriter(
     }
   }
 
+  // 4b. High-value cross-platform seed articles carried by merged cold-start identities.
+  // X long-form candidates still require the canonical FxTwitter article object and exact
+  // handle match; a curation/ranking link is never bibliographic truth by itself.
+  for (const verifiedSeedArticle of await verifySeedXArticleUrls(params.seedArticleUrls)) {
+    appendArticle(verifiedSeedArticle);
+  }
+
   // 5. Verified R2 Discover Catalog articles written by this exact author
   for (const a of catalogArticles) appendArticle(a);
 
@@ -8125,6 +8157,7 @@ async function enrichPersonalSiteAuthor(
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
+    seedArticleUrls?: ReadonlyArray<string> | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -8468,6 +8501,10 @@ async function enrichPersonalSiteAuthor(
     for (const a of htmlIndex.articles) appendArticle(a);
   }
 
+  for (const verifiedSeedArticle of await verifySeedXArticleUrls(params.seedArticleUrls)) {
+    appendArticle(verifiedSeedArticle);
+  }
+
   // Append verified free Apple iTunes podcast episodes
   for (const ep of personalPodcasts) appendArticle(ep);
 
@@ -8619,6 +8656,7 @@ export async function enrichAuthorAndPersist(
     homepageUrl?: string | null;
     feedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
+    seedArticleUrls?: ReadonlyArray<string> | null;
     existingAuthorId?: string | null;
   },
   env?: AuthorResolveEnv,
@@ -8671,6 +8709,7 @@ export async function enrichAuthorAndPersist(
         seedHomepageUrl: params.homepageUrl || null,
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
+        seedArticleUrls: params.seedArticleUrls || [],
       },
       env,
       ctx,
@@ -8714,6 +8753,7 @@ export async function enrichAuthorAndPersist(
         seedHomepageUrl: params.homepageUrl || null,
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
+        seedArticleUrls: params.seedArticleUrls || [],
       },
       env,
       ctx,
@@ -8792,6 +8832,7 @@ export async function enrichAuthorAndPersist(
         seedHomepageUrl: params.homepageUrl || null,
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
+        seedArticleUrls: params.seedArticleUrls || [],
       },
       env,
       ctx,
@@ -8812,6 +8853,7 @@ export async function enrichAuthorAndPersist(
       seedHomepageUrl: params.homepageUrl || null,
       seedFeedUrl: params.feedUrl || null,
       seedFeedUrls: params.seedFeedUrls || [],
+      seedArticleUrls: params.seedArticleUrls || [],
     },
     env,
     ctx,
@@ -9873,6 +9915,7 @@ export async function handleAuthorEnrichQueue(
         homepageUrl: msg.homepageUrl ?? null,
         feedUrl: msg.feedUrl ?? null,
         seedFeedUrls: msg.seedFeedUrls || [],
+        seedArticleUrls: msg.seedArticleUrls || [],
         existingAuthorId: msg.authorId ?? null,
       },
       resolveEnv,
