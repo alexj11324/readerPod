@@ -6782,6 +6782,9 @@ async function runCrossPlatformEmployerDiscovery(options: {
   // ledger: cross-platform employer deepwalks resume at their exact truncation cursor
   // instead of restarting at page 0 (same acceptance shape as the substack checkpoint).
   deepwalkResumeCursors?: ReadonlyMap<string, string>;
+  xTokenByUid?: ReadonlyMap<string, string>;
+  deepwalkTokenByDomain?: ReadonlyMap<string, string>;
+  consumedLedgerTokens?: Set<string>;
 }): Promise<CrossPlatformEvidenceEdge[]> {
   const { bio, displayName, domain, homepageFinalUrl } = options;
   const appendArticle = options.appendArticle;
@@ -6883,6 +6886,10 @@ async function runCrossPlatformEmployerDiscovery(options: {
               authorDisplayName: displayName,
               resumeCursor: options.deepwalkResumeCursors?.get(candidate.domain.toLowerCase()) ?? null,
             })
+            if (deepWalk) {
+              const consumedToken = options.deepwalkTokenByDomain?.get(candidate.domain.toLowerCase());
+              if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
+            }
             if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
             if (deepWalk) {
               for (const work of deepWalk.works) {
@@ -6987,6 +6994,10 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   authorDisplayName: displayName,
                   resumeCursor: options.deepwalkResumeCursors?.get(candidate.domain.toLowerCase()) ?? null,
                 })
+                if (deepWalk) {
+                  const consumedToken = options.deepwalkTokenByDomain?.get(candidate.domain.toLowerCase());
+                  if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
+                }
             if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
                 if (deepWalk) {
                   for (const work of deepWalk.works) {
@@ -7220,6 +7231,10 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   authorDisplayName: displayName,
                   resumeCursor: options.deepwalkResumeCursors?.get(host.toLowerCase()) ?? null,
                 })
+                if (deepWalk) {
+                  const consumedToken = options.deepwalkTokenByDomain?.get(host.toLowerCase());
+                  if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
+                }
             if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
                 if (deepWalk) {
                   for (const work of deepWalk.works) {
@@ -7321,6 +7336,10 @@ async function runCrossPlatformEmployerDiscovery(options: {
           auditRows: xAuditRows,
           startCursor: options.xResumeCursors?.get(String(resolved.userId)) ?? null,
         });
+        {
+          const consumedToken = options.xTokenByUid?.get(String(resolved.userId));
+          if (consumedToken) options.consumedLedgerTokens?.add(consumedToken);
+        }
         for (const work of walk.works) {
           appendArticle({
             title: work.title,
@@ -7398,6 +7417,7 @@ async function finalizeAndPersistAuthorRecord(
     directArticleUrl?: string | null;
     persistToRegistry: boolean;
     crossPlatformEvidence?: CrossPlatformEvidenceEdge[];
+    consumedLedgerTokens?: Set<string>;
   },
   env: AuthorResolveEnv | undefined,
   ctx: ExecutionContext | undefined,
@@ -7572,8 +7592,13 @@ async function finalizeAndPersistAuthorRecord(
     .flatMap((record) => Array.isArray(record.same_as) ? record.same_as : []);
   const existingFetchedPageUrlInputs = historicalRecords
     .flatMap((record) => Array.isArray(record.fetched_page_urls) ? record.fetched_page_urls : []);
+  const consumedTokens = params.consumedLedgerTokens instanceof Set ? params.consumedLedgerTokens : null;
   const existingNextArchiveUrlInputs = historicalRecords
-    .flatMap((record) => Array.isArray(record.next_archive_urls) ? record.next_archive_urls : []);
+    .flatMap((record) => Array.isArray(record.next_archive_urls) ? record.next_archive_urls : [])
+    // Consumed structured continuation tokens must leave the ledger: a resumed walk that
+    // reached terminal or emitted a replacement cursor invalidates the original token.
+    // Unioning it back in would keep the ledger permanently undrained.
+    .filter((entry) => !(consumedTokens && typeof entry === "string" && consumedTokens.has(entry)));
 
   const cleanOptions = {
     authorName: params.displayName || params.requestedAuthor || null,
@@ -8044,6 +8069,8 @@ async function enrichXAuthor(
     rawHandle: string | null;
     rawArticleUrl: string | null;
     existingAuthorId?: string | null;
+    consumedLedgerTokens?: Set<string>;
+    xTokenByUid?: ReadonlyMap<string, string>;
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
@@ -8201,6 +8228,7 @@ async function enrichXAuthor(
         // prior wave truncated mid-enumeration — resume AT that cursor instead of
         // restarting from page 0 (same acceptance shape as the substack checkpoint proof).
         let xResumeCursor: string | null = null;
+        let xResumeTokenExact: string | null = null;
         try {
           const prior = env?.CONTENT_BUCKET
             ? (await lookupAuthorRegistry(env, { authorName: displayName, handle, domain: "x.com" })).record
@@ -8211,6 +8239,7 @@ async function enrichXAuthor(
             const m = new RegExp(`^x-articles://id:${xIdentity.userId}/articles\\?cursor=(.+)$`).exec(entry);
             if (m) {
               xResumeCursor = decodeURIComponent(m[1]);
+              xResumeTokenExact = entry;
               break;
             }
           }
@@ -8240,6 +8269,9 @@ async function enrichXAuthor(
             ...(work.x_article_id ? { x_article_id: work.x_article_id, x_article_verified: true } : {}),
             ...(work.x_source_post_id ? { x_source_post_id: work.x_source_post_id } : {}),
           } as ResolvedAuthorArticle);
+        }
+        if (xResumeTokenExact && params.consumedLedgerTokens instanceof Set) {
+          params.consumedLedgerTokens.add(xResumeTokenExact);
         }
         if (xIdentity.seedTweetCount !== null && xWalk.exhausted) {
           xArticleEnumerationComplete = true;
@@ -8679,6 +8711,7 @@ async function enrichXAuthor(
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false, nextArchiveUrls.length > 0),
       identityConflict: false,
       existingAuthorId: params.existingAuthorId,
+      consumedLedgerTokens: params.consumedLedgerTokens,
       directArticleUrl: params.rawArticleUrl,
       persistToRegistry: true,
     },
@@ -8988,6 +9021,9 @@ async function enrichMultiAuthorWriter(
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
     deepwalkResumeCursors?: ReadonlyMap<string, string>;
+    xTokenByUid?: ReadonlyMap<string, string>;
+    deepwalkTokenByDomain?: ReadonlyMap<string, string>;
+    consumedLedgerTokens?: Set<string>;
     seedProfileUrl?: string | null;
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
@@ -10371,6 +10407,9 @@ async function enrichPersonalSiteAuthor(
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
     deepwalkResumeCursors?: ReadonlyMap<string, string>;
+    xTokenByUid?: ReadonlyMap<string, string>;
+    deepwalkTokenByDomain?: ReadonlyMap<string, string>;
+    consumedLedgerTokens?: Set<string>;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -10873,6 +10912,9 @@ async function enrichPersonalSiteAuthor(
     nextArchiveUrls,
     xResumeCursors: params.xResumeCursors,
     deepwalkResumeCursors: params.deepwalkResumeCursors,
+    xTokenByUid: params.xTokenByUid,
+    deepwalkTokenByDomain: params.deepwalkTokenByDomain,
+    consumedLedgerTokens: params.consumedLedgerTokens,
   });
 
   // Bounded `<head>` `og:image` / `twitter:image` cover thumbnail backfill for text-only feeds
@@ -11056,17 +11098,7 @@ export async function enrichAuthorAndPersist(
     }
     return null;
   })();
-  const existingDeepwalkResumeCursor = (() => {
-    const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
-      ? resumeLedgerRecord.next_archive_urls
-      : [];
-    for (const entry of ledger) {
-      if (typeof entry !== "string") continue;
-      const m = /^deepwalk:\/\/[^/]+\/[^?]+\?cursor=(.+)$/.exec(entry);
-      if (m) return decodeURIComponent(m[1]);
-    }
-    return null;
-  })();
+  const existingDeepwalkTokenByDomain = new Map<string, string>();
   const existingDeepwalkResumeCursors = (() => {
     const cursors = new Map<string, string>();
     const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
@@ -11075,10 +11107,14 @@ export async function enrichAuthorAndPersist(
     for (const entry of ledger) {
       if (typeof entry !== "string") continue;
       const m = /^deepwalk:\/\/[^/]+\/([^?]+)\?cursor=(.+)$/.exec(entry);
-      if (m) cursors.set(m[1].toLowerCase(), decodeURIComponent(m[2]));
+      if (m) {
+        cursors.set(m[1].toLowerCase(), decodeURIComponent(m[2]));
+        existingDeepwalkTokenByDomain.set(m[1].toLowerCase(), entry);
+      }
     }
     return cursors;
   })();
+  const existingXTokenByUid = new Map<string, string>();
   const existingXResumeCursors = (() => {
     const cursors = new Map<string, string>();
     const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
@@ -11087,10 +11123,17 @@ export async function enrichAuthorAndPersist(
     for (const entry of ledger) {
       if (typeof entry !== "string") continue;
       const m = /^x-articles:\/\/id:(\d+)\/articles\?cursor=(.+)$/.exec(entry);
-      if (m) cursors.set(m[1], decodeURIComponent(m[2]));
+      if (m) {
+        cursors.set(m[1], decodeURIComponent(m[2]));
+        existingXTokenByUid.set(m[1], entry);
+      }
     }
     return cursors;
   })();
+  // Consumed structured continuation tokens: when a resumed walk produces a terminal or
+  // replacement-cursor result, the exact original token string must leave the ledger —
+  // otherwise mergePaginationLedgers unions it back in forever and the ledger never drains.
+  const consumedLedgerTokens = new Set<string>();
 
   if (isXHost(domain)) {
     return enrichXAuthor(
@@ -11138,9 +11181,12 @@ export async function enrichAuthorAndPersist(
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
         substackResumeCursor: existingSubstackResumeCursor,
-        deepwalkResumeCursor: existingDeepwalkResumeCursor,
+        deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
+        xTokenByUid: existingXTokenByUid,
+        deepwalkTokenByDomain: existingDeepwalkTokenByDomain,
+        consumedLedgerTokens,
       },
       env,
       ctx,
@@ -11187,9 +11233,12 @@ export async function enrichAuthorAndPersist(
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
         substackResumeCursor: existingSubstackResumeCursor,
-        deepwalkResumeCursor: existingDeepwalkResumeCursor,
+        deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
+        xTokenByUid: existingXTokenByUid,
+        deepwalkTokenByDomain: existingDeepwalkTokenByDomain,
+        consumedLedgerTokens,
       },
       env,
       ctx,
@@ -11272,9 +11321,12 @@ export async function enrichAuthorAndPersist(
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
         substackResumeCursor: existingSubstackResumeCursor,
-        deepwalkResumeCursor: existingDeepwalkResumeCursor,
+        deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
+        xTokenByUid: existingXTokenByUid,
+        deepwalkTokenByDomain: existingDeepwalkTokenByDomain,
+        consumedLedgerTokens,
       },
       env,
       ctx,
