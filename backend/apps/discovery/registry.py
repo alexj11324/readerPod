@@ -1095,17 +1095,51 @@ def _heal_stale_author_bibliography_catalog_items(author: AuthorProfile, catalog
             CanonicalArticle.objects.filter(pk=article_id).delete()
 
 
+def _author_name_matches(entries: Iterable[Any], display_name: str) -> bool:
+    clean_name = display_name.strip().casefold()
+    return any(
+        str(entry.get("name", "") if isinstance(entry, dict) else entry).strip().casefold() == clean_name
+        for entry in entries or []
+    )
+
+
 def _reconcile_author_article_snapshot(author: AuthorProfile, seen_hashes: set[str]) -> None:
     """Delete rows absent from an authoritative snapshot and heal their catalog projections."""
     snapshot_rows = AuthorArticle.objects.filter(author=author)
     if seen_hashes:
         snapshot_rows = snapshot_rows.exclude(url_hash__in=seen_hashes)
-    stale_catalog_item_ids = [
-        catalog_item_id
-        for catalog_item_id in snapshot_rows.exclude(catalog_item_id=None).values_list("catalog_item_id", flat=True)
-    ]
+    stale_rows = list(snapshot_rows.values("catalog_item_id", "source_domain"))
+    stale_catalog_item_ids = [row["catalog_item_id"] for row in stale_rows if row["catalog_item_id"]]
+    stale_domains = {row["source_domain"] for row in stale_rows if row["source_domain"]}
     snapshot_rows.delete()
     _heal_stale_author_bibliography_catalog_items(author, stale_catalog_item_ids)
+
+    # Orphan sweep: catalog rows orphaned by earlier pre-healing reconciles no longer have any
+    # AuthorArticle link, but they remain metadata-only projections attributed to this author on
+    # domains the authoritative snapshot covers. Anything the snapshot no longer contains on those
+    # domains is superseded noise and must lose this author's attribution or be deleted.
+    snapshot_domains = set(stale_domains)
+    if seen_hashes:
+        snapshot_domains.update(
+            AuthorArticle.objects.filter(author=author).values_list("source_domain", flat=True).distinct()
+        )
+    if not snapshot_domains:
+        return
+    candidates = (
+        CatalogItem.objects.filter(
+            rights_state=CatalogItem.RightsState.METADATA_ONLY,
+            source_domain__in=snapshot_domains,
+        )
+        .exclude(url_hash__in=seen_hashes)
+        .select_related("article")
+        .prefetch_related("discovery_evidence__source")
+    )
+    orphan_ids: list[Any] = []
+    for item in candidates:
+        if not _author_name_matches(item.authors, author.display_name):
+            continue
+        orphan_ids.append(item.pk)
+    _heal_stale_author_bibliography_catalog_items(author, orphan_ids)
 
 
 @transaction.atomic
