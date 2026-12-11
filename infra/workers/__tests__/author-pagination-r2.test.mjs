@@ -1871,5 +1871,39 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     assert.equal(data.returned_count, 1);
     assert.equal(data.article_count, 19);
     assert.equal(data.articles[0].title, "How Collectors Decide What Counts as Contemporary Art");
+
+  it("shallow-first + rich-second rows converge to full unioned byline list", async () => {
+    const shallow = [
+      {
+        title: "The Trick No. 2",
+        url: "https://constancegrady.substack.com/p/the-trick-no-2",
+        source_domain: "constancegrady.substack.com",
+        content_kind: "newsletter",
+        published_at: "2024-01-01T00:00:00.000Z",
+      },
+    ];
+    const rich = [
+      {
+        title: "The Trick No. 2",
+        url: "https://constancegrady.substack.com/p/the-trick-no-2",
+        source_domain: "constancegrady.substack.com",
+        content_kind: "newsletter",
+        published_at: "2024-01-01T00:00:00.000Z",
+        byline_authors: ["Constance Grady", "Coauthor One"],
+      },
+    ];
+    const forward = await deduplicateAndMergeArticles(shallow, rich);
+    assert.deepEqual(forward.merged[0].byline_authors, ["Constance Grady", "Coauthor One"]);
+    // reverse order must converge identically — merge precedence must not be order-dependent
+    const reverse = await deduplicateAndMergeArticles(rich, shallow);
+    assert.deepEqual(reverse.merged[0].byline_authors, ["Constance Grady", "Coauthor One"]);
+    // epoch dates never survive when either side carries a real timestamp
+    const epochy = [{ ...shallow[0], published_at: "1970-01-01T00:00:00.000Z" }];
+    const dated = await deduplicateAndMergeArticles(epochy, rich);
+    assert.equal(dated.merged[0].published_at, "2024-01-01T00:00:00.000Z");
+    // neither side valid -> cleared, not epoch
+    const bothBad = await deduplicateAndMergeArticles(epochy, [{ ...rich[0], published_at: null }]);
+    assert.equal(bothBad.merged[0].published_at, null);
+  });
   });
 });
