@@ -11241,6 +11241,59 @@ export async function handleAuthorEnrichQueue(
       execCtx,
       resolveEnv.PUBLIC_API_ORIGIN || null
     );
+
+    // Enrichment completion must always leave a registry record. Some legitimate paths
+    // (for example a byline-less personal feed where zero articles can be authorship-
+    // verified) otherwise finish successfully without persisting anything, which the
+    // cold-start admission report then surfaces as missing_registry_record — an
+    // unreconcilable state. Persisting a minimal incomplete record keeps the ledger
+    // truthful: the candidate exists, verification produced nothing, and incomplete
+    // revalidation can retry it in later waves.
+    if (resolveEnv.CONTENT_BUCKET) {
+      const postLookup = await lookupAuthorRegistry(resolveEnv, {
+        domain: msg.domain,
+        authorName: msg.authorName,
+        handle: msg.handle,
+      });
+      if (!postLookup.hit) {
+        const nowIso = new Date().toISOString();
+        const authorId = await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null);
+        await saveAuthorRegistryRecord(
+          resolveEnv,
+          {
+            schema_version: 2,
+            author_id: authorId,
+            domain: msg.domain,
+            display_name: msg.authorName,
+            normalized_name: normalizeAuthorKeyName(msg.authorName),
+            is_personal_site: false,
+            avatar_source_url: null,
+            avatar_r2_key: null,
+            avatar_source: "none",
+            avatar_license: null,
+            avatar_attribution: null,
+            feed_url: msg.feedUrl ?? null,
+            profile_url: msg.profileUrl ?? null,
+            rsshub_route: null,
+            source_feeds: [],
+            bio: null,
+            same_as: [],
+            articles: [],
+            article_count: 0,
+            fetched_page_urls: [],
+            next_archive_urls: [],
+            source: "cold_start_zero_verification",
+            enrichment_layer: "none",
+            enrichment_status: "failed",
+            identity_conflict: false,
+            bibliography_exhausted: false,
+            cached_at: nowIso,
+            updated_at: nowIso,
+          },
+          { ctx: execCtx }
+        );
+      }
+    }
   });
 }
 

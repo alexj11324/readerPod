@@ -274,7 +274,7 @@ async function main() {
           author_name: rec.display_name || rec.normalized_name || "",
           primary_domain: rec.domain || "",
           primary_category: "regression",
-          admission_state: "admitted",
+          admission_state: articles.length > 0 ? "admitted" : "incomplete",
           enrichment_status: rec.enrichment_status || "unknown",
           editorial_work_count: editorial.length,
           total_work_count: articles.length,
