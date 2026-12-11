@@ -6761,7 +6761,12 @@ async function enrichXAuthor(
         });
       }
 
-      if (countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
+      const personalSiteEditorialCount = countEditorialBibliographyWorks(
+        articles.filter((article) =>
+          normalizeRegistryDomain(article.source_domain || extractArticleOwnDomain(article.url, personalDomain)) === normalizeRegistryDomain(personalDomain)
+        )
+      );
+      if (personalSiteEditorialCount < MIN_SUFFICIENT_ARTICLES) {
         const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
           siteOrigin,
           homepagePage,
