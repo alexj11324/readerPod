@@ -1299,6 +1299,88 @@ ${framedRows}
     }
   });
 
+  it("never owner-attributes unresolved guest writer ids on mixed WordPress sites", async () => {
+    const originalFetch = globalThis.fetch;
+    const pageUrl = "https://example.com/wp-json/wp/v2/posts?per_page=100&page=1&_fields=id%2Cdate_gmt%2Clink%2Ctitle%2Cexcerpt%2Cauthor";
+    const posts = [
+      { id: 1, date_gmt: "2020-01-01 00:00:00", link: "https://example.com/2020/01/owner-one", title: { rendered: "Owner One" }, excerpt: { rendered: "" }, author: 1 },
+      { id: 2, date_gmt: "2020-01-02 00:00:00", link: "https://example.com/2020/01/owner-two", title: { rendered: "Owner Two" }, excerpt: { rendered: "" }, author: 1 },
+      { id: 3, date_gmt: "2020-01-03 00:00:00", link: "https://example.com/2020/01/owner-three", title: { rendered: "Owner Three" }, excerpt: { rendered: "" }, author: 1 },
+      { id: 4, date_gmt: "2020-01-04 00:00:00", link: "https://example.com/2020/01/owner-four", title: { rendered: "Owner Four" }, excerpt: { rendered: "" }, author: 1 },
+      { id: 5, date_gmt: "2020-01-05 00:00:00", link: "https://example.com/2020/01/guest-post", title: { rendered: "Guest Post" }, excerpt: { rendered: "" }, author: 99 },
+    ];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === pageUrl) {
+          return new Response(JSON.stringify(posts), {
+            status: 200,
+            headers: { "content-type": "application/json", "x-wp-totalpages": "1" },
+          });
+        }
+        // User metadata is hidden for every writer id (a 404 does not open the origin circuit).
+        if (url.includes("/wp-json/wp/v2/users/")) {
+          return new Response("not found", { status: 404 });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await fetchIncrementalArchivePage(pageUrl, {
+        authorId: "author-test",
+        authorName: "Target Author",
+        domain: "example.com",
+        isPersonalSite: true,
+      });
+      const urls = result.articles.map((article) => article.url);
+      assert.ok(!urls.includes("https://example.com/2020/01/guest-post"));
+      assert.equal(result.articles.length, 4);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("excludes resolved guest writers even when user resolution succeeds", async () => {
+    const originalFetch = globalThis.fetch;
+    const pageUrl = "https://example.com/wp-json/wp/v2/posts?per_page=100&page=1&_fields=id%2Cdate_gmt%2Clink%2Ctitle%2Cexcerpt%2Cauthor";
+    const posts = [
+      { id: 1, date_gmt: "2020-01-01 00:00:00", link: "https://example.com/2020/01/owner-one", title: { rendered: "Owner One" }, excerpt: { rendered: "" }, author: 1 },
+      { id: 5, date_gmt: "2020-01-05 00:00:00", link: "https://example.com/2020/01/guest-post", title: { rendered: "Guest Post" }, excerpt: { rendered: "" }, author: 99 },
+    ];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === pageUrl) {
+          return new Response(JSON.stringify(posts), {
+            status: 200,
+            headers: { "content-type": "application/json", "x-wp-totalpages": "1" },
+          });
+        }
+        if (url.includes("/wp-json/wp/v2/users/1")) {
+          return new Response(JSON.stringify({ id: 1, name: "Target Author", slug: "target" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.includes("/wp-json/wp/v2/users/99")) {
+          return new Response(JSON.stringify({ id: 99, name: "Guest Writer", slug: "guest" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await fetchIncrementalArchivePage(pageUrl, {
+        authorId: "author-test",
+        authorName: "Target Author",
+        domain: "example.com",
+        isPersonalSite: true,
+      });
+      const urls = result.articles.map((article) => article.url);
+      assert.deepEqual(urls, ["https://example.com/2020/01/owner-one"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("harvests bounded WordPress REST archive pages with exact author filtering", async () => {
     const originalFetch = globalThis.fetch;
     const post = (id, author, slug, title) => ({

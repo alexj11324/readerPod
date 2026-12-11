@@ -2842,6 +2842,46 @@ function wordPressApiPostsToArticles(
   const articles: ResolvedAuthorArticle[] = [];
   const seen = new Set<string>();
 
+  // Mixed-site guard: a personal-site owner can only be attributed posts carrying no author
+  // id at all, or the owner's own id. When several distinct writer ids appear, posts with a
+  // different unresolved id are missing evidence — never proof of the owner's authorship.
+  // The owner id is whichever id resolves to the target name, the only id present, or the
+  // dominant majority id on a verified personal site (guest posters are a small minority).
+  const authorIdCounts = new Map<number, number>();
+  for (const post of posts) {
+    const id = Number(post.author);
+    if (Number.isInteger(id) && id > 0) authorIdCounts.set(id, (authorIdCounts.get(id) || 0) + 1);
+  }
+  const distinctAuthorIds = Array.from(authorIdCounts.keys());
+  const mixedAuthorship = distinctAuthorIds.length > 1;
+  let ownerAuthorId: number | null = null;
+  if (allowOwnerAttribution) {
+    for (const id of authorIdCounts.keys()) {
+      const resolved = normalizedExactPersonName(String(usersById.get(id)?.name || ""));
+      if (resolved && resolved === targetName) {
+        ownerAuthorId = id;
+        break;
+      }
+    }
+    if (ownerAuthorId === null && distinctAuthorIds.length === 1) {
+      ownerAuthorId = distinctAuthorIds[0];
+    }
+    if (ownerAuthorId === null && mixedAuthorship) {
+      let majorityId: number | null = null;
+      let majorityCount = 0;
+      for (const [id, count] of authorIdCounts) {
+        if (count > majorityCount) {
+          majorityId = id;
+          majorityCount = count;
+        }
+      }
+      const totalWithIds = Array.from(authorIdCounts.values()).reduce((sum, count) => sum + count, 0);
+      if (majorityId !== null && totalWithIds > 0 && majorityCount / totalWithIds >= 0.8) {
+        ownerAuthorId = majorityId;
+      }
+    }
+  }
+
   for (const post of posts) {
     const rawLink = typeof post.link === "string" ? post.link.trim() : "";
     if (!rawLink) continue;
@@ -2863,6 +2903,11 @@ function wordPressApiPostsToArticles(
     if (explicitName) {
       if (!targetName || normalizedExplicitName !== targetName) continue;
       attributedName = explicitName;
+    } else if (Number.isInteger(authorId) && authorId > 0 && mixedAuthorship) {
+      // A mixed-authorship site never owner-attributes unidentified writer ids: only the
+      // verified owner's own id may inherit the personal-site attribution.
+      if (ownerAuthorId === null || authorId !== ownerAuthorId) continue;
+      attributedName = (options?.authorName || "").trim() || null;
     } else if (allowOwnerAttribution) {
       attributedName = (options?.authorName || "").trim() || null;
     } else {
