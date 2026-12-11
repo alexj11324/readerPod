@@ -449,7 +449,7 @@ export function parseCanonicalFeed(
     return null;
   }
 
-  const maxEntries = Math.max(1, Math.min(500, options.maxEntries ?? DEFAULT_MAX_ENTRIES));
+  const maxEntries = Math.max(1, Math.min(1000, options.maxEntries ?? DEFAULT_MAX_ENTRIES));
   const sanitizedInput = trimmed.startsWith("{") ? trimmed : stripUnsafeXmlDeclarations(trimmed);
 
   // If JSON input, ensure it's actually a JSON Feed (not an arbitrary API JSON response)
