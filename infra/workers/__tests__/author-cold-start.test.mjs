@@ -563,6 +563,7 @@ describe("author cold-start selection", () => {
 
     assert.equal(result.length, 1);
     assert.equal(result[0].author_name, "Jane Writer");
+    assert.equal(result[0].article_url, "https://medium.com/@janewriter/new");
     assert.equal(result[0].input_priority, 10);
   });
 

@@ -3453,9 +3453,12 @@ export function dedupeColdStartCandidatesByStrongIdentity(
       continue;
     }
     const base = (candidate.input_priority || 999999) < (existing.input_priority || 999999) ? candidate : existing;
+    const authorName = preferredAuthorName(existing, candidate);
+    const authorEvidenceRow = authorName === candidate.author_name ? candidate : existing;
     const replacement = {
       ...base,
-      author_name: preferredAuthorName(existing, candidate),
+      author_name: authorName,
+      article_url: authorEvidenceRow.article_url,
       evidence: mergeEvidence(existing, candidate),
       input_priority: Math.min(existing.input_priority || 999999, candidate.input_priority || 999999),
     };
