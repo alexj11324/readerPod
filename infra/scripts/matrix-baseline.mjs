@@ -66,7 +66,13 @@ function loadPersistedAuthors(path) {
   for (const [key, entry] of Object.entries(raw.objects || {})) {
     if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
     try {
-      authors.push(JSON.parse(Buffer.from(entry.value, "base64").toString("utf8")));
+      const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+      // Preserve composite-key provenance: seed resolution must match through the same
+      // registry identity surface it validates. Balaji's canonical record is keyed under
+      // x.com::balajis even though the canonical display domain is ns.com — discarding
+      // the key makes correct identity resolution score as failure.
+      rec.__composite_key = key.replace("authors/by-key/", "").replace(/\.json$/, "");
+      authors.push(rec);
     } catch { /* skip malformed */ }
   }
   return authors;
@@ -380,6 +386,14 @@ function loadExternalBaseline(seed) {
 }
 
 async function collectBaseline(seed) {
+  // Externally pinned baselines win FIRST — independent frozen inventories keep the
+  // comparison immune to live-source drift between baseline collection and matrix walks,
+  // and halve network cost/rate-limit exposure. Falling through to live walks makes the
+  // loader dead code and silently invalidates pinned comparisons.
+  {
+    const external = loadExternalBaseline(seed);
+    if (external) return external;
+  }
   if (seed.domain === "x.com") return baselineX(seed);
   if (seed.domain.endsWith(".substack.com") || seed.domain === "substack.com") return baselineSubstack(seed);
   // Substack custom domains (e.g. publicnotice.co) don't carry the platform host: probe
@@ -753,6 +767,28 @@ function compare(seed, baseline, persistedAuthors) {
   // then same-name cross-domain). Composite-alias copies are deduped by canonical author_id;
   // genuinely divergent live ids surface as duplicates rather than being masked by .find().
   const fullRecords = persistedAuthors.filter((rec) => rec && typeof rec.alias_of !== "string");
+  // Resolution order mirrors the registry identity surface being validated:
+  // 1. exact composite key (x.com::balajis) — strongest seed-level binding;
+  // 2. strong person-level anchor (x.com/<handle>, bsky profile) in same_as/cross-platform evidence;
+  // 3. display-name fallback — weakest, still surfaces divergent live ids.
+  const seedHandle = (seed.handle || "").toLowerCase();
+  const seedKeyExact = `${seed.domain}::${seedHandle || seedName.replace(/\s+/g, "-")}`;
+  const compositeMatches = fullRecords.filter((rec) => {
+    const ck = String(rec.__composite_key || "").toLowerCase();
+    if (ck === seedKeyExact) return true;
+    if (seedHandle && ck === `${seed.domain}::${seedHandle}`) return true;
+    return false;
+  });
+  const anchorMatches = fullRecords.filter((rec) => {
+    if (!seedHandle) return false;
+    const urls = [
+      ...(rec.same_as || []),
+      ...(rec.cross_platform_evidence || []).map((e) => e?.claim_source || ""),
+    ].map((u) => String(u).toLowerCase());
+    return urls.some((u) =>
+      u.endsWith(`x.com/${seedHandle}`) || u.endsWith(`twitter.com/${seedHandle}`)
+    );
+  });
   const exactDomainMatches = fullRecords.filter((rec) =>
     String(rec.display_name || "").trim().toLowerCase() === seedName &&
     String(rec.domain || "").toLowerCase() === seed.domain
@@ -764,7 +800,7 @@ function compare(seed, baseline, persistedAuthors) {
   // records on other domains — those are precisely the duplicate-identity failures the
   // matrix exists to catch. Composite aliases dedupe by canonical id; divergent live ids survive.
   const candidatePool = [...new Map(
-    [...exactDomainMatches, ...sameNameMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
+    [...compositeMatches, ...anchorMatches, ...exactDomainMatches, ...sameNameMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
   ).values()];
   const matchingIds = [...new Set(candidatePool.map((rec) => String(rec.author_id || "").toLowerCase()).filter(Boolean))];
   const match = candidatePool[0] || null;
