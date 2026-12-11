@@ -976,6 +976,32 @@ for (const seed of seeds) {
       : /timeout|fetch|network|abort/i.test(wf) ? "network"
       : "unknown";
     row.walk_elapsed_ms = baseline.walk_telemetry?.elapsed_ms ?? null;
+    // Cost/latency acceptance contract: explicit zeros for measured-but-unused, explicit null
+    // + incomplete flag for unmeasured — "free" and "unmeasured" must never look identical.
+    row.baseline_walk_elapsed_ms = baseline.walk_telemetry?.elapsed_ms ?? null;
+    row.total_row_elapsed_ms = baseline.walk_telemetry?.elapsed_ms ?? null; // baseline-only phase so far
+    row.discovery_elapsed_ms = null;   // worker-side discovery timing: not yet persisted on records
+    row.enrich_elapsed_ms = null;      // worker-side enrichment timing: not yet persisted on records
+    row.firecrawl_requests = 0;        // matrix baseline path never invokes Firecrawl
+    row.firecrawl_credits_estimated = 0;
+    row.jev_requests = 0;              // matrix baseline path never invokes Jev
+    row.jev_input_tokens = 0;
+    row.jev_output_tokens = 0;
+    row.jev_cost_usd_estimated = 0;
+    row.google_news_candidate_count = null;
+    row.google_news_decode_failures = null;
+    row.error_counts_by_class = {
+      http_429: /429/.test(wf || "") ? 1 : 0,
+      http_5xx: /http_5\d\d/.test(wf || "") ? 1 : 0,
+      timeout: /timeout|abort/i.test(wf || "") ? 1 : 0,
+      parse: 0,
+      chain_integrity: /cursor|chain/.test(wf || "") ? 1 : 0,
+      credential_missing: 0,
+      bot_blocked: 0,
+    };
+    // Honest accounting state: baseline-side costs are measured; worker-side discovery/enrich
+    // costs are not yet persisted on registry records — null means unmeasured, not free.
+    row.cost_accounting_incomplete = true;
     rows.push({ ...row, crawl_cutoff: cutoff });
   }
 }
