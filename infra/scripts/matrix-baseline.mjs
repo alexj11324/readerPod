@@ -1008,6 +1008,10 @@ function compare(seed, baseline, persistedAuthors) {
 }
 
 const seeds = parseSeeds(seedsRaw);
+// X mechanism controls: exact-account recall proofs (official-total closure) and negative
+// controls. These rows are mechanism evidence, NEVER natural-person sample slots.
+const X_CONTROL_HANDLES = new Set(["x", "github", "balajis", "sven_beckert"]);
+const isMechanismControl = (seed) => seed.domain === "x.com" && X_CONTROL_HANDLES.has((seed.handle || "").toLowerCase());
 if (seeds.length === 0) {
   console.error("FATAL: BASELINE_SEEDS empty or unparseable");
   process.exit(2);
@@ -1134,7 +1138,7 @@ for (const seed of seeds) {
     row.cost_accounting_incomplete = !(instrumented
       && row.enrich_elapsed_ms !== null
       && row.google_news_invoked === true);
-    rows.push({ ...row, crawl_cutoff: cutoff, baseline_crawl_cutoff: baseline.crawl_cutoff ?? null, matrix_generated_at: cutoff, baseline_provenance_incomplete: baseline.provenance_incomplete === true });
+    rows.push({ ...row, mechanism_control: isMechanismControl(seed), crawl_cutoff: cutoff, baseline_crawl_cutoff: baseline.crawl_cutoff ?? null, matrix_generated_at: cutoff, baseline_provenance_incomplete: baseline.provenance_incomplete === true });
   }
 }
 // --- Person-level aggregation ---
@@ -1228,6 +1232,16 @@ const artifact = {
   distinct_person_count: persons.length,
   rows,
   persons,
+  mechanism_controls: rows.filter((r) => r.mechanism_control === true).map((r) => ({
+    handle: r.handle || r.author,
+    expected_count: r.expected_count,
+    observed_count_in_scope: r.observed_count_in_scope,
+    recall_vs_baseline: r.recall_vs_baseline ?? null,
+    baseline_exhaustive: r.baseline_exhaustive,
+    x_proof: r.x_proof || null,
+    x_enumeration_matches_seed_count: r.x_enumeration_matches_seed_count ?? null,
+    failure_class: r.failure_class,
+  })),
   cost_summary: {
     discovery_elapsed_ms: costInstr?.discovery_elapsed_ms ?? null,
     discovery_phase: costInstr ? "measured_or_absent" : "not_applicable_regression_mode",
