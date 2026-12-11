@@ -6753,6 +6753,16 @@ function deepWalkContentKind(typename: string): AuthorContentKind {
   return "article" as const;
 }
 
+// Non-bibliographic candidate hosts: commerce/bookstore pages, academic profile systems,
+// event/social/profile platforms are NEVER active bibliographic sources. They can carry
+// identity evidence, but they must not block completion as open publication archives —
+// classification is explicit (excluded_non_bibliographic), never silent dropping.
+const NON_BIBLIOGRAPHIC_HOST_PATTERN =
+  /(?:^|\.)(?:amazon\.[a-z.]+|amzn\.[a-z.]+|goodreads\.com|interfolio\.com|eventbrite\.[a-z.]+|linkedin\.com|facebook\.com|instagram\.com|tiktok\.com|youtube\.com|youtu\.be|researchgate\.net|academia\.edu|orcid\.org|scholar\.google\.[a-z.]+|patreon\.com|ko-fi\.com|buymeacoffee\.com|gofundme\.com|calendly\.com|linktr\.ee|about\.me|gravatar\.com)$/i;
+function isNonBibliographicCandidateHost(host: string): boolean {
+  return NON_BIBLIOGRAPHIC_HOST_PATTERN.test(String(host || "").toLowerCase());
+}
+
 async function runCrossPlatformEmployerDiscovery(options: {
   bio: string | null;
   displayName: string;
@@ -7168,6 +7178,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
           corroborated,
           tense: "unknown",
           verified_at: new Date().toISOString(),
+          ...(isNonBibliographicCandidateHost(host) ? { disposition: "excluded_non_bibliographic" } : {}),
           ...(negativeVerified && !corroborated ? { disposition: "negative_verified" } : {}),
           ...(!corroborated && !negativeVerified && failureStatus
             ? {
@@ -7728,7 +7739,8 @@ async function finalizeAndPersistAuthorRecord(
     if (!edge || typeof edge !== "object") return false;
     const cause = typeof edge.incomplete_cause === "string" ? edge.incomplete_cause : "";
     if (cause === "structurally_unsupported") return false;
-    if ((edge as { disposition?: string }).disposition === "negative_verified") return false;
+    const edgeDisposition = (edge as { disposition?: string }).disposition;
+    if (edgeDisposition === "negative_verified" || edgeDisposition === "excluded_non_bibliographic") return false;
     if (edge.corroborated === false) return true;
     if (cause) return true;
     // An corroborated bibliographic source whose recall was never positively exhausted
@@ -7758,10 +7770,28 @@ async function finalizeAndPersistAuthorRecord(
     const primary = String(params.domain || "").toLowerCase();
     return edgeDomain === primary || edgeDomain.endsWith(`.${primary}`) || primary.endsWith(`.${edgeDomain}`);
   });
+  // Host-scoped primary evidence: ledger URLs only count toward PRIMARY closure when
+  // their host matches the primary source identity (seed domain, its subdomains, or the
+  // substack multi-tenant host family of the seed). A cross-platform Substack archive
+  // walk must never close a personal blog's primary source.
+  const primaryHost = String(params.domain || "").toLowerCase();
+  const ledgerUrlMatchesPrimary = (url: string): boolean => {
+    let host = "";
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+    if (!host || !primaryHost) return false;
+    if (host === primaryHost || host.endsWith(`.${primaryHost}`) || primaryHost.endsWith(`.${host}`)) return true;
+    const hostIsSubstack = host === "substack.com" || host.endsWith(".substack.com");
+    const primaryIsSubstack = primaryHost === "substack.com" || primaryHost.endsWith(".substack.com");
+    return hostIsSubstack && primaryIsSubstack;
+  };
   const walkedPrimaryArchiveApi = mergedLedgers.fetchedPageUrls.some((url) =>
-    /\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive/.test(url)
-  ) || mergedLedgers.fetchedPageUrls.some((url) =>
-    /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
+    ledgerUrlMatchesPrimary(url) &&
+    (/\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive/.test(url) ||
+      /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url))
   );
   const closurePositiveEvidence = primaryDomainEvidence || walkedPrimaryArchiveApi;
   const positiveBibliographicClosure =
