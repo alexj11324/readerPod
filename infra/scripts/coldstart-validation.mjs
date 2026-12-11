@@ -343,8 +343,9 @@ async function main() {
       }
     }
   }
-  if (namesSpec && rows.length === 0) {
-    // Regression mode has no manifest; report directly from registry records.
+  if ((namesSpec || trigger === "incomplete_revalidate") && rows.length === 0) {
+    // Regression mode and warm retry waves have no cold-start manifest; report directly
+    // from registry records — otherwise revalidated rows are invisible in acceptance evidence.
     // Alias composite keys (x.com::name vs x.com::handle) point at the same canonical
     // record — dedupe by author_id or the matrix double-counts one author as several.
     rows = [];
