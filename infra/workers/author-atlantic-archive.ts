@@ -337,6 +337,10 @@ export interface PublisherDeepArchiveResult {
   lastCursor: string | null;
   failure: "none" | "transient" | "definitive" | string;
   adapter: string;
+  /** Actual archive page URLs the adapter successfully walked — merged into the
+   * fetched ledger so generic pagination ledger entries for the same archive are
+   * reconciled as consumed instead of re-fetched forever. */
+  fetchedArchivePageUrls: string[];
 }
 
 /**
@@ -361,12 +365,21 @@ export async function walkPublisherDeepArchive(options: {
       authorSlug: slugMatch[1],
       authorDisplayName: options.authorDisplayName,
     });
+    const voxPages: string[] = [];
+    for (let p = 1; p <= walk.lastPage; p += 1) {
+      voxPages.push(
+        p === 1
+          ? `https://www.vox.com/authors/${slugMatch[1]}`
+          : `https://www.vox.com/authors/${slugMatch[1]}/archives/${p}`
+      );
+    }
     return {
       works: walk.works,
       exhausted: walk.exhausted,
       lastCursor: walk.exhausted ? null : `page:${walk.lastPage}`,
       failure: walk.failure,
       adapter: "vox_ssr_archive_pages",
+      fetchedArchivePageUrls: voxPages,
     };
   }
   if (
@@ -391,6 +404,7 @@ export async function walkPublisherDeepArchive(options: {
         lastCursor: walk.exhausted ? null : `page:${walk.lastPage}`,
         failure: walk.failure === null ? "none" : /^http_(404|410)$/.test(walk.failure) ? "definitive" : "transient",
         adapter: "theathletic_graphql_pages",
+        fetchedArchivePageUrls: [options.archiveUrl],
       };
     } catch {
       return null;
@@ -411,6 +425,7 @@ export async function walkPublisherDeepArchive(options: {
         lastCursor: walk.exhausted ? null : `page:${walk.lastPage}`,
         failure: walk.failure === null ? "none" : walk.failure.startsWith("total_mismatch") || /^http_(404|410)$/.test(walk.failure) ? "definitive" : "transient",
         adapter: "newyorker_verso_ssr_pages",
+        fetchedArchivePageUrls: [options.archiveUrl],
       };
     } catch {
       return null;
@@ -431,6 +446,7 @@ export async function walkPublisherDeepArchive(options: {
         lastCursor: null,
         failure: walk.failure === null ? "none" : /^http_(404|410)$/.test(walk.failure) ? "definitive" : "transient",
         adapter: "aeon_ssr_author_page",
+          fetchedArchivePageUrls: [options.archiveUrl],
       };
     } catch {
       return null;
@@ -449,7 +465,8 @@ export async function walkPublisherDeepArchive(options: {
       lastCursor: walk.lastCursor,
       failure: walk.failure,
       adapter: "atlantic_graphql_cursor",
-    };
+        fetchedArchivePageUrls: [options.archiveUrl],
+      };
   }
   return null;
 }

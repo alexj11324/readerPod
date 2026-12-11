@@ -218,13 +218,18 @@ async function main() {
   if (namesSpec) {
     // Single-author regression mode: bypass selection, enrich named authors directly.
     for (const entry of namesSpec.split("|").filter(Boolean)) {
-      const [authorName, domain] = entry.split("@");
+      // Split on the LAST @ so handle-bearing seeds like "Balaji Srinivasan (@balajis)@x.com" parse.
+      const at = entry.lastIndexOf("@");
+      const authorName = at > 0 ? entry.slice(0, at).trim() : "";
+      const domain = at > 0 ? entry.slice(at + 1).trim() : "";
       if (!authorName || !domain) continue;
+      const handleMatch = authorName.match(/\((@?[A-Za-z0-9_]{1,15})\)\s*$/);
       queue.push({
         body: {
           kind: "author_enrich",
           domain,
           authorName,
+          handle: handleMatch ? handleMatch[1].replace(/^@/, "") : undefined,
           homepageUrl: `https://${domain}/`,
           feedUrl: `https://${domain}/feed`,
           trigger,

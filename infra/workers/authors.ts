@@ -6862,7 +6862,8 @@ async function runCrossPlatformEmployerDiscovery(options: {
               publisherDomain: candidate.domain,
               archiveUrl: corroborationUrl,
               authorDisplayName: displayName,
-            });
+            })
+            if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
             if (deepWalk) {
               for (const work of deepWalk.works) {
                 appendArticle({
@@ -6964,7 +6965,8 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   publisherDomain: candidate.domain,
                   archiveUrl: corroborationUrl,
                   authorDisplayName: displayName,
-                });
+                })
+            if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
                 if (deepWalk) {
                   for (const work of deepWalk.works) {
                     appendArticle({
@@ -7160,7 +7162,8 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   publisherDomain: host,
                   archiveUrl: sameAsContributor,
                   authorDisplayName: displayName,
-                });
+                })
+            if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
                 if (deepWalk) {
                   for (const work of deepWalk.works) {
                     appendArticle({
