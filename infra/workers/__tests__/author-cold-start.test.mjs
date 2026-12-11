@@ -2243,6 +2243,23 @@ describe("author cold-start selection", () => {
     assert.equal(reclassified.primary_category, "traditional_media");
   });
 
+  it("classifies Substack custom domains by their official leaderboard identity", () => {
+    const [reclassified] = reclassifyColdStartCandidateCategories([
+      {
+        seed_key: "substack:readtpa.com:parker molloy",
+        author_name: "Parker Molloy",
+        primary_domain: "readtpa.com",
+        primary_category: "independent_blog",
+        discovery_channel: "substack_leaderboard_paid",
+        profile_url: "https://substack.com/@parkermolloy",
+        feed_url: "https://www.readtpa.com/feed",
+        evidence: [],
+        input_priority: 1,
+      },
+    ]);
+    assert.equal(reclassified.primary_category, "substack");
+  });
+
   it("uses the authoritative source directory before catalog provenance when classifying quota categories", () => {
     const [reclassified] = reclassifyColdStartCandidateCategories([
       {

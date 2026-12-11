@@ -587,6 +587,20 @@ function platformCategoryForDomain(domain: string): ColdStartCategory | null {
   return null;
 }
 
+function platformCategoryForCandidate(candidate: ColdStartCandidate): ColdStartCategory | null {
+  const direct = platformCategoryForDomain(candidate.primary_domain);
+  if (direct) return direct;
+  const channel = (candidate.discovery_channel || "").toLowerCase();
+  if (channel.includes("substack")) return "substack";
+  if (channel.includes("medium")) return "medium";
+  if (channel.includes("xworkmind") || channel.includes("x_article")) return "x_articles";
+  for (const rawUrl of [candidate.profile_url, candidate.feed_url, candidate.homepage_url]) {
+    const platform = rawUrl ? platformCategoryForDomain(rawUrl) : null;
+    if (platform) return platform;
+  }
+  return null;
+}
+
 export function reclassifyColdStartCandidateCategories(
   candidates: ColdStartCandidate[],
   catalogCandidates: CatalogCandidate[] = [],
@@ -610,7 +624,7 @@ export function reclassifyColdStartCandidateCategories(
     }
   }
   return candidates.map((candidate) => {
-    const platform = platformCategoryForDomain(candidate.primary_domain);
+    const platform = platformCategoryForCandidate(candidate);
     if (platform) return { ...candidate, primary_category: platform };
     const host = normalizeHost(candidate.primary_domain);
     const directoryCategory = sourceCategoryByDomain[host];
