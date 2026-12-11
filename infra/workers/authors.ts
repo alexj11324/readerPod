@@ -3097,6 +3097,7 @@ function substackArchiveEndpoint(canonicalOrigin: string, cursor: string | null)
   try {
     const url = new URL(`${canonicalOrigin.replace(/\/+$/, "")}/api/v1/archive`);
     url.searchParams.set("sort", "new");
+    url.searchParams.set("limit", "20");
     if (cursor) url.searchParams.set("cursor", cursor);
     return url.toString();
   } catch {
