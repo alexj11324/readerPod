@@ -2717,8 +2717,6 @@ async function fetchJsonWithTimeout(
   targetUrl: string,
   timeoutMs: number = PAGE_FETCH_TIMEOUT_MS
 ): Promise<{ json: unknown; finalUrl: string; headers: Headers } | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let currentUrl = targetUrl;
     for (let hop = 0; hop < 4; hop += 1) {
@@ -2726,15 +2724,23 @@ async function fetchJsonWithTimeout(
       if (!validated.ok) return null;
       currentUrl = validated.url.toString();
       if (isOriginThrottleOpen(currentUrl)) return null;
-      const resp = await withOriginConcurrency(currentUrl, () => fetch(currentUrl, {
-        method: "GET",
-        redirect: "manual",
-        signal: controller.signal,
-        headers: {
-          "User-Agent": USER_AGENT,
-          Accept: "application/json;q=0.9,*/*;q=0.1",
-        },
-      }));
+      const resp = await withOriginConcurrency(currentUrl, async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          return await fetch(currentUrl, {
+            method: "GET",
+            redirect: "manual",
+            signal: controller.signal,
+            headers: {
+              "User-Agent": USER_AGENT,
+              Accept: "application/json;q=0.9,*/*;q=0.1",
+            },
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      });
       if (resp.status >= 300 && resp.status < 400) {
         const location = resp.headers.get("location");
         await resp.body?.cancel().catch(() => {});
@@ -2760,8 +2766,6 @@ async function fetchJsonWithTimeout(
     return null;
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
