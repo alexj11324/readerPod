@@ -839,7 +839,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
       const data = await resp.json();
       assert.equal(firecrawlCalls, 0, "Firecrawl must NOT run when Layer 1 already delivered avatar + >= 20 textual articles");
       assert.equal(data.enrichment_layer, "native_rss");
-      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.enrichment_status, "partial", "feed-only recall cannot prove exhaustion without machine-readable archive evidence");
       assert.equal(data.articles.length, 20);
       assert.equal(data.avatar_url, "https://complete-blog.example/sora.png");
     } finally {
@@ -930,7 +930,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
       assert.equal(data.articles.length, 4, "Should combine 1 catalog article + 3 Firecrawl articles");
       assert.equal(data.article_count, 4);
       assert.equal(data.enrichment_layer, "firecrawl");
-      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.enrichment_status, "partial", "feed-only recall cannot prove exhaustion without machine-readable archive evidence");
       assert.ok(
         data.avatar_url.startsWith("https://api.readerpod.app/v1/authors/avatar/"),
         `Expected R2 CDN mirrored avatar URL, got: ${data.avatar_url}`

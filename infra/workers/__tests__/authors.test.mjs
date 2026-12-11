@@ -2599,7 +2599,7 @@ ${framedRows}
       assert.equal(data.avatar_url, "https://media.mas.to/accounts/avatars/ada.jpeg");
       assert.equal(data.avatar_source, "rel_me_mastodon");
       assert.equal(data.enrichment_layer, "rsshub_and_firecrawl");
-      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.enrichment_status, "partial", "feed-only recall without machine-readable archive evidence can never prove exhaustion");
       assert.equal(data.articles.length, 6);
       assert.ok(data.same_as.includes("https://mas.to/@adaessayist"));
       assert.equal(
@@ -2687,7 +2687,7 @@ ${framedRows}
       assert.equal(firecrawlCalls, 7);
       assert.equal(data.avatar_url, "https://upload.wikimedia.org/wikipedia/commons/a/a4/Ada_Lovelace_portrait.jpg");
       assert.equal(data.enrichment_layer, "rsshub_and_firecrawl");
-      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.enrichment_status, "partial", "feed-only recall without machine-readable archive evidence can never prove exhaustion");
       assert.equal(data.display_name, "Ada Lovelace", "a site/brand title must not replace the explicitly requested natural-person author");
       assert.equal(data.articles.length, 5);
     } finally {

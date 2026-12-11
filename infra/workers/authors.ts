@@ -5996,7 +5996,7 @@ export function createArticleAppender(
     // article/newsletter classification differs across harvest paths for the same post
     // (HTML index vs archive API), so kind must not partition the duplicate key — podcasts
     // and videos still partition because a podcast episode and its essay are distinct works.
-    const kindPartition = normalized.content_kind === "podcast" || normalized.content_kind === "video" ? normalized.content_kind : "text";
+    const kindPartition = normalized.content_kind === "podcast" || normalized.content_kind === "video" || normalized.content_kind === "book" ? normalized.content_kind : "text";
     const titleKey = `${kindPartition}:${normalized.title.trim().toLowerCase()}`;
     if (!urlKey || !titleKey) return;
 
@@ -7018,7 +7018,22 @@ async function finalizeAndPersistAuthorRecord(
       : {}),
     source: resolvedAvatarSource,
     enrichment_layer: params.enrichmentLayer,
-    enrichment_status: params.enrichmentStatus,
+    enrichment_status: (() => {
+      // Single-point positive-exhaustion invariant: "completed" is only meaningful when
+      // recall carries positive evidence of completeness — a machine-readable archive API
+      // (WP REST, Ghost content, Substack cursor) was actually walked, or deep discovery
+      // completed. A sliding-window feed without pagination can never prove exhaustion no
+      // matter how many items it happens to contain, so completed downgrades to partial.
+      if (params.enrichmentStatus !== "completed") return params.enrichmentStatus;
+      // Paginated archive feeds walked beyond page one count as positive evidence too:
+      // the walk either reached its definitive end or the remaining pages would sit in the
+      // recall ledger, which already forces partial on its own.
+      const walkedArchiveApi = mergedLedgers.fetchedPageUrls.some((url) =>
+        /\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive|[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
+      );
+      if (walkedArchiveApi || params.deepDiscoveryCompleted === true) return "completed";
+      return "partial";
+    })(),
     identity_conflict: identityConflict,
     cached_at: nowIso,
     updated_at: nowIso,

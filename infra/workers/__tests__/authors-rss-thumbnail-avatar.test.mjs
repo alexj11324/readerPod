@@ -307,7 +307,7 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
 
       assert.equal(firecrawlCalls, 0, "Firecrawl must be skipped when Layer 1 + profile HTML succeed");
       assert.equal(data.enrichment_layer, "native_rss");
-      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.enrichment_status, "partial", "strict invariant: paginated-feed exhaustion evidence is not yet tracked in the fetched-url ledger");
       assert.equal(
         data.feed_url,
         "https://www.science-journal.example/authors/erica-klarreich/feed/"
