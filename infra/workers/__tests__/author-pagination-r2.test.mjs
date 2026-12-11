@@ -1997,10 +1997,26 @@ describe("structured x-articles continuation token — bottom-scroll inline cons
       assert.ok(page.articles.length > 0, "inline consumption must produce rows, not an empty page");
       assert.notEqual(page.next_cursor, "12", "must never echo the same numeric cursor on this path");
 
-      // Persisted record: 17 rows total, token drained.
+      // Persisted record: 17 rows total, token drained, positive closure durable.
       const stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
       assert.equal(stored.record.articles.length, 17);
       assert.deepEqual(stored.record.next_archive_urls, [], "terminal proof must drain the token");
+      assert.equal(stored.record.x_articles_enumeration_complete, true, "positive closure must persist on the record");
+
+      // Terminal durability: the follow-up request past the frontier must never overwrite
+      // the closure state back to false nor erase the catalog.
+      const terminalResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=17&limit=20&kind=all`),
+        authorId,
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(terminalResp.status, 200);
+      const terminalPage = await terminalResp.json();
+      assert.notEqual(terminalPage.next_cursor, "17", "never echoes the same numeric cursor");
+      const storedAfter = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(storedAfter.record.x_articles_enumeration_complete, true, "closure is monotonic — later probes never unprove it");
+      assert.equal(storedAfter.record.articles.length, 17, "continuation passes never erase the catalog");
     } finally {
       globalThis.fetch = originalFetch;
     }
