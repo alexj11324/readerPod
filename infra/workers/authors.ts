@@ -11885,8 +11885,20 @@ export async function fetchIncrementalArchivePage(
       context.isPersonalSite ? context.authorName : pageDomain,
       { isPersonalSite: context.isPersonalSite, authorName: context.authorName }
     );
+    // Attribution invariant (multi-author publisher surfaces): isCleanAuthorWorkItem is
+    // hygiene only — it validates work shape but NEVER proves authorship. On non-personal
+    // sites a shallow HTML row is admissible only when the card itself carries exact author
+    // evidence (author_name / byline_authors exact match); sitewide/recommendation links on
+    // author archive pages otherwise enter as wrong-author works (real Vox regression).
+    const exactTarget = context.isPersonalSite ? null : normalizedExactPersonName(context.authorName);
     const cleanHtmlArticles = rawHtmlArticles
       .filter((art) => isCleanAuthorWorkItem(art, cleanOptions))
+      .filter((art) => {
+        if (!exactTarget) return true;
+        if (normalizedExactPersonName(art.author_name) === exactTarget) return true;
+        const bylines = Array.isArray(art.byline_authors) ? art.byline_authors : [];
+        return bylines.some((name) => normalizedExactPersonName(name) === exactTarget);
+      })
       .map(normalizeRegistryArticle);
     const discoveredNextUrls = extractPaginationLinksFromHtml(rawText, finalUrl, pageDomain);
     if (
