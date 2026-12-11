@@ -2334,7 +2334,7 @@ it("rejects publication-shaped curated source-directory names", () => {
     domain: "example.com",
     feed_url: "https://example.com/feed",
     source_category: "traditional_media",
-    default_author: "Example Media Team",
+    default_author: "Six Colors Podcasts",
     kind: "author",
     is_active: true,
     is_withdrawn: false,

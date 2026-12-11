@@ -1526,6 +1526,7 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         topics=("psychology", "philosophy", "business"),
         paywall_tier="open",
         quality_weight=0.94,
+        source_category="independent_blog",
     ),
     CuratedSource(
         slug="slate-star-codex",

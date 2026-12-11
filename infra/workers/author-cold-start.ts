@@ -453,6 +453,8 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "model",
     "network",
     "news",
+    "podcast",
+    "podcasts",
     "press",
     "repair",
     "review",
