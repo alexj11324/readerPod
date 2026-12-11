@@ -1,6 +1,8 @@
 const ALWAYS_TRACKING_QUERY_PARAMS = new Set<string>([
   "fbclid",
   "gclid",
+  "lrh",
+  "refid",
   "mc_cid",
   "mc_eid",
   "ref",

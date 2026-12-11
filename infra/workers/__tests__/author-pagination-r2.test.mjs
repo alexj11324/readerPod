@@ -6,6 +6,7 @@ import {
   MAX_PERSISTED_AUTHOR_ARTICLES,
   authorRegistryByCompositeKey,
   authorRegistryByIdKey,
+  canonicalizeArticleUrlForDedup,
   computeDeterministicAuthorId,
   deduplicateAndMergeArticles,
   fetchFreePodcastEpisodesForAuthor,
@@ -1096,6 +1097,10 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     assert.equal(
       normalizeArchivePageUrl("https://www.Example.org/author/ada/?utm_source=x&page=2#top"),
       "https://example.org/author/ada?page=2"
+    );
+    assert.equal(
+      canonicalizeArticleUrlForDedup("https://theweek.com/health/example-work?lrh=abc&refid=%7EREFERENCE_ID%7E"),
+      "https://theweek.com/health/example-work"
     );
     const ledgers = mergePaginationLedgers({
       existingFetched: ["https://www.example.org/author/ada?page=2&utm_medium=email"],
