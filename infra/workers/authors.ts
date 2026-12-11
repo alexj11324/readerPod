@@ -7734,6 +7734,11 @@ async function finalizeAndPersistAuthorRecord(
     if (edge.recall_exhausted === false) return true;
     return false;
   });
+  // Positive closure evidence is strictly per-source structured state: archive-walk
+  // exhaustion edges, official-total enumeration, or machine-readable cursor/pagination
+  // terminal proof. deepDiscoveryCompleted (Firecrawl/cross-web search success) is
+  // discovery-progress only — it can never prove bibliographic exhaustion, since a
+  // sliding latest-N feed plus a successful search would otherwise masquerade as complete.
   const closurePositiveEvidence =
     closureEdges.some((edge) => edge && edge.recall_exhausted === true) ||
     mergedLedgers.fetchedPageUrls.some((url) =>
@@ -7741,8 +7746,7 @@ async function finalizeAndPersistAuthorRecord(
     ) ||
     mergedLedgers.fetchedPageUrls.some((url) =>
       /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
-    ) ||
-    params.deepDiscoveryCompleted === true;
+    );
   const positiveBibliographicClosure =
     closureLedgerDrained && !closureHasOpenEdge && closurePositiveEvidence;
 
@@ -7857,12 +7861,12 @@ async function finalizeAndPersistAuthorRecord(
         /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
       );
       const evidence = mergedLedgers.nextArchiveUrls.length === 0
-        ? walkedCursorApi
-          ? "cursor_or_official_api_exhausted"
-          : walkedPagination
-            ? "final_page_reached"
-            : params.deepDiscoveryCompleted === true
-              ? "deep_discovery_completed"
+        ? closureEdges.some((edge) => edge && edge.recall_exhausted === true)
+          ? "structured_source_closure"
+          : walkedCursorApi
+            ? "cursor_or_official_api_exhausted"
+            : walkedPagination
+              ? "final_page_reached"
               : null
         : null;
       return evidence ? { exhaustion_evidence: evidence } : {};
@@ -10157,6 +10161,7 @@ async function enrichMultiAuthorWriter(
     homepageFinalUrl: null,
     sameAs: Array.from(observedSameAs),
     xResumeCursors: params.xResumeCursors,
+    deepwalkResumeCursors: params.deepwalkResumeCursors,
     appendArticle: (article) => {
       // finalArticles is already materialized by this point in the multi-author path;
       // append directly with canonical-URL dedupe so cross-platform works actually
@@ -11130,6 +11135,8 @@ export async function enrichAuthorAndPersist(
         seedArticleUrls: params.seedArticleUrls || [],
         substackResumeCursor: existingSubstackResumeCursor,
         deepwalkResumeCursor: existingDeepwalkResumeCursor,
+        xResumeCursors: existingXResumeCursors,
+        deepwalkResumeCursors: existingDeepwalkResumeCursors,
       },
       env,
       ctx,
@@ -11213,6 +11220,8 @@ export async function enrichAuthorAndPersist(
         seedArticleUrls: params.seedArticleUrls || [],
         substackResumeCursor: existingSubstackResumeCursor,
         deepwalkResumeCursor: existingDeepwalkResumeCursor,
+        xResumeCursors: existingXResumeCursors,
+        deepwalkResumeCursors: existingDeepwalkResumeCursors,
       },
       env,
       ctx,
