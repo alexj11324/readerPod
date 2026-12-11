@@ -2792,6 +2792,8 @@ function wordPressRenderedText(value: { rendered?: unknown } | string | undefine
   return stripTagsAndClean(raw);
 }
 
+const WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS = 25_000;
+
 function wordPressPostsEndpoint(origin: string, page: number): string | null {
   try {
     const url = new URL("/wp-json/wp/v2/posts", origin);
@@ -2833,7 +2835,7 @@ async function discoverWordPressApiArticles(
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[] }> {
   const firstUrl = wordPressPostsEndpoint(canonicalOrigin, 1);
   if (!firstUrl) return { articles: [], fetchedUrls: [] };
-  const first = await fetchJsonWithTimeout(firstUrl);
+  const first = await fetchJsonWithTimeout(firstUrl, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
   if (!first || !Array.isArray(first.json)) return { articles: [], fetchedUrls: [] };
 
   const totalPagesHeader = Number(first.headers.get("x-wp-totalpages") || "1");
@@ -2842,7 +2844,7 @@ async function discoverWordPressApiArticles(
   for (let pageNumber = 2; pageNumber <= maxPages; pageNumber += 1) {
     const url = wordPressPostsEndpoint(canonicalOrigin, pageNumber);
     if (!url) continue;
-    const page = await fetchJsonWithTimeout(url, 12_000);
+    const page = await fetchJsonWithTimeout(url, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
     if (!page) break;
     pages.push(page);
   }
