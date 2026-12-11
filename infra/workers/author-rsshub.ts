@@ -28,7 +28,7 @@ import { parseCanonicalFeed } from "./feed-parser";
 import { canonicalizeArticleUrlForDedup } from "./author-registry";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
 import { validateSafePublicHttpUrl } from "./url-safety";
-import { isOriginThrottleOpen, noteOriginHttpResult } from "./origin-throttle";
+import { isOriginThrottleOpen, noteOriginHttpResult, withOriginConcurrency } from "./origin-throttle";
 import {
   fetchFromRssHubContainer,
   stopRssHubContainer,
@@ -1416,7 +1416,7 @@ export async function fetchAndParseFeed(
       if (!validated.ok) return null;
       currentUrl = validated.url.toString();
       if (isOriginThrottleOpen(currentUrl)) return null;
-      const resp = await fetch(currentUrl, {
+      const resp = await withOriginConcurrency(currentUrl, () => fetch(currentUrl, {
         method: "GET",
         redirect: "manual",
         signal: controller.signal,
@@ -1425,7 +1425,7 @@ export async function fetchAndParseFeed(
           Accept:
             "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.1",
         },
-      });
+      }));
       if (resp.status >= 300 && resp.status < 400) {
         const location = resp.headers.get("location");
         await resp.body?.cancel().catch(() => {});

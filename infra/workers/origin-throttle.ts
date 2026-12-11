@@ -67,3 +67,27 @@ export function noteOriginHttpResult(rawUrl: string, status: number, retryAfterH
     consecutiveFailures,
   });
 }
+
+const originQueues = new Map<string, Promise<void>>();
+
+/**
+ * Serialize upstream requests per host inside this isolate. Whole-origin 429s are usually
+ * self-inflicted when independent queue messages race the same platform; a small per-origin
+ * queue is the bounded-concurrency half of the circuit breaker above.
+ */
+export async function withOriginConcurrency<T>(rawUrl: string, operation: () => Promise<T>): Promise<T> {
+  const key = originKey(rawUrl);
+  if (!key) return operation();
+  const previous = originQueues.get(key) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const current = previous.then(() => gate);
+  originQueues.set(key, current);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (originQueues.get(key) === current) originQueues.delete(key);
+  }
+}

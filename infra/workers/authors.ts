@@ -47,7 +47,7 @@ import {
   type FirecrawlEnv,
 } from "./author-firecrawl";
 import { isJevConfigured } from "./jev";
-import { isOriginThrottleOpen, noteOriginHttpResult } from "./origin-throttle";
+import { isOriginThrottleOpen, noteOriginHttpResult, withOriginConcurrency } from "./origin-throttle";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   decodeGoogleNewsArticleUrlDirect,
@@ -2029,7 +2029,7 @@ async function fetchHtmlWithTimeout(
       if (!validated.ok) return null;
       currentUrl = validated.url.toString();
       if (isOriginThrottleOpen(currentUrl)) return null;
-      const resp = await fetch(currentUrl, {
+      const resp = await withOriginConcurrency(currentUrl, () => fetch(currentUrl, {
         method: "GET",
         redirect: "manual",
         signal: controller.signal,
@@ -2037,7 +2037,7 @@ async function fetchHtmlWithTimeout(
           "User-Agent": USER_AGENT,
           Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
         },
-      });
+      }));
       if (resp.status >= 300 && resp.status < 400) {
         const location = resp.headers.get("location");
         await resp.body?.cancel().catch(() => {});
