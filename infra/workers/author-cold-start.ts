@@ -563,6 +563,48 @@ function xHandleFromArticleUrl(rawUrl: string | null | undefined): string | null
   }
 }
 
+function cleanCatalogPersonNameSegment(segment: string): string {
+  let clean = segment.replace(/\s+/g, " ").trim();
+  clean = clean.replace(/^written\s+by\s+/i, "").trim();
+  clean = clean.replace(/^read\s+by\s+/i, "").trim();
+  clean = clean.replace(/^for\s+[A-Z][\p{L}\p{N}.&'’ -]+$/u, "").trim();
+  clean = clean.replace(/\s+for\s+[A-Z][\p{L}\p{N}.&'’ -]+$/u, "").trim();
+  clean = clean.replace(/\((?:[A-Z]\.)+\)\s*/g, "").trim();
+  clean = clean.replace(/[.;\s]+$/g, "").trim();
+  return clean;
+}
+
+function looksLikeCatalogRoleOrInstitution(segment: string): boolean {
+  const clean = normalizeNameKey(segment);
+  return /\b(?:phd|dr|professor|researcher|research|associate|assistant|fellow|director|editor|manager|university|institute|center|centre|department|school|consumer|reports|illustrations?|produced|producer|production|read)\b/.test(clean);
+}
+
+export function splitCatalogBylineAuthorNames(authorName: string): string[] {
+  let clean = (authorName || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const writtenByMatch = clean.match(/^written\s+by\s+(.+?)\s+and\s+read\s+by\s+.+$/i);
+  if (writtenByMatch) clean = writtenByMatch[1] || "";
+  const writtenAndReadMatch = clean.match(/^written\s+and\s+read\s+by\s+(.+?)(?:\.\s*produced\b|\s+produced\b|$)/i);
+  if (writtenAndReadMatch) clean = writtenAndReadMatch[1] || "";
+  const roughSegments = clean
+    .replace(/\s*,\s*and\s+/g, ", ")
+    .split(/[;,]/)
+    .flatMap((part) => looksLikeCatalogRoleOrInstitution(part) ? [part] : part.split(/\s+\band\s+/i));
+  const people: string[] = [];
+  const seen = new Set<string>();
+  for (const rough of roughSegments) {
+    const person = cleanCatalogPersonNameSegment(rough);
+    if (!person || !looksLikeNaturalPersonName(person)) continue;
+    if (person.toLowerCase().startsWith("the ")) continue;
+    if (looksLikeCatalogRoleOrInstitution(person)) continue;
+    const key = normalizeNameKey(person);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    people.push(person);
+  }
+  return people;
+}
+
 export function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPriority: number): ColdStartCandidate {
   const evidence = (candidate.evidence || []).map((item) => ({
     kind: "catalog_article" as const,
@@ -584,7 +626,7 @@ export function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPr
     : null;
   return {
     seed_key: candidate.seed_key,
-    author_name: candidate.author_name,
+    author_name: splitCatalogBylineAuthorNames(candidate.author_name)[0] || candidate.author_name,
     primary_domain: candidate.primary_domain,
     primary_category: primaryCategory,
     discovery_channel: "existing_catalog_byline",
@@ -596,6 +638,18 @@ export function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPr
     evidence,
     input_priority: inputPriority,
   };
+}
+
+export function catalogCandidateToColdStartVariants(candidate: CatalogCandidate, inputPriority: number): ColdStartCandidate[] {
+  const names = splitCatalogBylineAuthorNames(candidate.author_name);
+  const base = catalogCandidateToColdStart(candidate, inputPriority);
+  if (names.length <= 1) return [base];
+  return names.map((name, index) => ({
+    ...base,
+    seed_key: `${candidate.seed_key}::writer:${normalizeNameKey(name)}`,
+    author_name: name,
+    input_priority: inputPriority + index * 0.01,
+  }));
 }
 
 function substackPersonEvidence(item: SubstackLeaderboardItem): { person: SubstackPerson | null; rejection: string | null } {
@@ -3468,8 +3522,8 @@ export async function runColdStartAuthorSelection(
   }
 
   if (catalogResult.value) {
-    const catalogCandidates = (catalogResult.value.candidates || []).map((candidate, index) =>
-      catalogCandidateToColdStart(candidate, index)
+    const catalogCandidates = (catalogResult.value.candidates || []).flatMap((candidate, index) =>
+      catalogCandidateToColdStartVariants(candidate, index)
     );
     inputCounts.existing_catalog = catalogCandidates.length;
     rawCandidates.push(...catalogCandidates);

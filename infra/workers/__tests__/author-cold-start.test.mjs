@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
   catalogCandidateToColdStart,
+  catalogCandidateToColdStartVariants,
+  splitCatalogBylineAuthorNames,
   fetchAlDailyCandidates,
   fetchBlueskyStarterPackCandidates,
   fetchBlogrollCandidates,
@@ -1265,6 +1267,30 @@ describe("author cold-start selection", () => {
   });
 
 
+
+  it("splits compound catalog bylines and strips narration or affiliation noise", () => {
+    assert.deepEqual(splitCatalogBylineAuthorNames("Brian Barrett, Zoë Schiffer, Manisha Krishnan"), ["Brian Barrett", "Zoë Schiffer", "Manisha Krishnan"]);
+    assert.deepEqual(splitCatalogBylineAuthorNames("Sebastian Raschka, PhD"), ["Sebastian Raschka"]);
+    assert.deepEqual(
+      splitCatalogBylineAuthorNames("Written by Samira Shackle and read by Seyan Sarvan. Produced by Nicola Alexandrou and Jack Claramunt."),
+      ["Samira Shackle"]
+    );
+    assert.deepEqual(splitCatalogBylineAuthorNames("Paresh Dave, WIRED.com"), ["Paresh Dave"]);
+    assert.deepEqual(splitCatalogBylineAuthorNames("Beth Daley, Executive Editor and General Manager, The Conversation"), ["Beth Daley"]);
+
+    const variants = catalogCandidateToColdStartVariants({
+      seed_key: "catalog:wired.com:compound",
+      author_name: "Brian Barrett, Zoë Schiffer, Manisha Krishnan",
+      author_slug: "compound",
+      primary_domain: "wired.com",
+      categories: ["traditional_media"],
+      distinct_article_count: 1,
+      independent_source_count: 1,
+      evidence: [{ canonical_url: "https://wired.com/story/example", title: "Example", source_feed_url: "https://www.wired.com/feed/rss" }],
+    }, 10);
+    assert.deepEqual(variants.map((candidate) => candidate.author_name), ["Brian Barrett", "Zoë Schiffer", "Manisha Krishnan"]);
+    assert.equal(new Set(variants.map((candidate) => candidate.seed_key)).size, 3);
+  });
 
   it("extracts independent blog authors and byline evidence from Kagi Small Web", async () => {
     const atom = `<?xml version="1.0" encoding="utf-8"?>
