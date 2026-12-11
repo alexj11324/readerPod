@@ -692,10 +692,21 @@ function baselineDomainOf(seed, baseline) {
 }
 
 function compare(seed, baseline, persistedAuthors) {
-  const match = persistedAuthors.find((rec) => {
-    const dn = String(rec.display_name || "").trim().toLowerCase();
-    return dn === seed.name.trim().toLowerCase() && String(rec.domain || "").toLowerCase() === seed.domain;
-  }) || persistedAuthors.find((rec) => String(rec.display_name || "").trim().toLowerCase() === seed.name.trim().toLowerCase());
+  const seedName = seed.name.trim().toLowerCase();
+  // Identity-masking fix: collect ALL non-alias candidate records (exact domain+name first,
+  // then same-name cross-domain). Composite-alias copies are deduped by canonical author_id;
+  // genuinely divergent live ids surface as duplicates rather than being masked by .find().
+  const fullRecords = persistedAuthors.filter((rec) => rec && typeof rec.alias_of !== "string");
+  const exactDomainMatches = fullRecords.filter((rec) =>
+    String(rec.display_name || "").trim().toLowerCase() === seedName &&
+    String(rec.domain || "").toLowerCase() === seed.domain
+  );
+  const sameNameMatches = fullRecords.filter((rec) =>
+    String(rec.display_name || "").trim().toLowerCase() === seedName
+  );
+  const candidatePool = exactDomainMatches.length > 0 ? exactDomainMatches : sameNameMatches;
+  const matchingIds = [...new Set(candidatePool.map((rec) => String(rec.author_id || "").toLowerCase()).filter(Boolean))];
+  const match = candidatePool[0] || null;
   const TEXT_KINDS = new Set(["article", "newsletter", "x_article", "discussion", "qanda", undefined]);
   const allUrls = match
     ? (match.articles || [])
@@ -729,6 +740,7 @@ function compare(seed, baseline, persistedAuthors) {
     baseline,
     persisted_found: Boolean(match),
     persisted_author_id: match?.author_id || null,
+    matching_author_ids: matchingIds,
     observed_count_in_scope: inScope.length,
     observed_count_cross_source: crossSource.length,
     cross_source_urls_sample: crossSource.slice(0, 10),
@@ -798,6 +810,7 @@ for (const row of rows) {
     precision_positive_zero: row.precision_positive_zero,
     persisted_found: row.persisted_found,
     persisted_author_id: row.persisted_author_id,
+    matching_author_ids: row.matching_author_ids,
   });
   if (!person.distinct_platforms.includes(row.domain)) person.distinct_platforms.push(row.domain);
   if (row.recall_vs_baseline !== null) {
@@ -812,6 +825,22 @@ for (const row of rows) {
   }
   if (row.precision_positive_zero === false) person.person_precision_positive_zero_failures += 1;
 }
+// Canonical consolidation verdict per person: an explicit person:<id> spanning multiple
+// platform rows MUST converge to exactly one canonical author id. Distinct live ids across
+// rows = duplicate_live (matrix failure independent of URL recall). One platform only with
+// no cross-platform evidence rows = insufficient_evidence (not a failure, but flagged).
+for (const person of personMap.values()) {
+  const allIds = new Set();
+  for (const prow of person.platform_rows) {
+    for (const id of prow.matching_author_ids || []) allIds.add(id);
+    if (prow.persisted_author_id) allIds.add(String(prow.persisted_author_id).toLowerCase());
+  }
+  person.canonical_author_ids = [...allIds];
+  person.canonical_consolidation_status =
+    allIds.size === 0 ? "insufficient_evidence"
+    : allIds.size === 1 ? "merged"
+    : "duplicate_live";
+}
 const persons = [...personMap.values()];
 const artifact = {
   generated_at: cutoff,
@@ -821,6 +850,7 @@ const artifact = {
   persons,
   summary: {
     distinct_persons: persons.length,
+    persons_duplicate_live: persons.filter((p) => p.canonical_consolidation_status === "duplicate_live").length,
     persons_all_platforms_exhaustive: persons.filter((p) => p.all_platforms_exhaustive).length,
     persons_with_failed_platform: persons.filter((p) => p.failed_platforms.length > 0).length,
     persons_with_partial_platform: persons.filter((p) => p.partial_platforms.length > 0).length,
