@@ -10118,6 +10118,24 @@ async function enrichMultiAuthorWriter(
         } else if (!primaryWalk.exhausted && primaryWalk.works.length > 0) {
           nextArchiveUrls.push(`deepwalk://${primaryWalk.adapter}/${domain}?resume=unknown`);
         }
+        // Per-source closure: the primary publisher's adapter walk is itself a source
+        // with its own exhaustion state. Recording it as evidence lets the completion
+        // invariant require THIS source positive-exhausted — a cursor API closing on an
+        // unrelated platform can no longer masquerade as primary-source completion.
+        crossPlatformEvidence.push({
+          kind: "cross_platform_employer",
+          publication: domain,
+          publisher_domain: domain,
+          claim_text: publisherAuthorProfileUrl,
+          claim_source: "primary_publisher_adapter",
+          corroboration_url: publisherAuthorProfileUrl,
+          corroborated: primaryWalk.works.length > 0,
+          tense: "current",
+          verified_at: new Date().toISOString(),
+          recall_work_count: primaryWalk.works.length,
+          recall_exhausted: primaryWalk.exhausted,
+          recall_failure: primaryWalk.exhausted ? "none" : primaryWalk.failure === "bot_blocked" ? "bot_blocked" : "transient",
+        });
       }
     } catch {
       // primary walk failure fails closed — generic recall remains partial evidence
