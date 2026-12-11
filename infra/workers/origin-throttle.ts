@@ -84,6 +84,11 @@ export async function withOriginConcurrency<T>(rawUrl: string, operation: () => 
   const current = previous.then(() => gate);
   originQueues.set(key, current);
   await previous;
+  if (isOriginThrottleOpen(rawUrl)) {
+    release();
+    if (originQueues.get(key) === current) originQueues.delete(key);
+    throw new Error("origin_throttle_open");
+  }
   try {
     return await operation();
   } finally {

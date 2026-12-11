@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { withOriginConcurrency } from "../origin-throttle.ts";
+import { noteOriginHttpResult, withOriginConcurrency } from "../origin-throttle.ts";
 
 test("serializes concurrent operations for the same origin without blocking other origins", async () => {
   const events = [];
@@ -19,4 +19,21 @@ test("serializes concurrent operations for the same origin without blocking othe
 
   assert.ok(events.indexOf("other:start") < events.indexOf("first:end"));
   assert.ok(events.indexOf("second:start") > events.indexOf("first:end"));
+});
+
+
+test("does not contact an origin when its circuit opens while a probe is queued", async () => {
+  const host = `queued-circuit-${Date.now()}.example`;
+  let secondCalled = false;
+
+  const first = withOriginConcurrency(`https://${host}/first`, async () => {
+    noteOriginHttpResult(`https://${host}/first`, 429);
+  });
+  const second = withOriginConcurrency(`https://${host}/second`, async () => {
+    secondCalled = true;
+  });
+
+  await first;
+  await assert.rejects(second, /origin_throttle_open/);
+  assert.equal(secondCalled, false);
 });
