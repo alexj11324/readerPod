@@ -1965,14 +1965,47 @@ export async function saveAuthorRegistryRecord(
           mergedFeeds.push(feed);
         }
       }
+      // Full-record merge invariant: union ALL accumulating evidence, not just works —
+      // cross-platform evidence edges, continuation/pagination ledgers, X completion flags,
+      // discovery telemetry, bio/avatar/exhaustion state. Dropping the winner's closure
+      // evidence would silently reopen finished walks.
+      const slicedArticles = mergedArticles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES);
+      const edgeKey = (e: { publisher_domain?: string; claim_source?: string }) =>
+        `${(e.publisher_domain || "").toLowerCase()}::${(e.claim_source || "").toLowerCase()}`;
+      const seenEdges = new Set((winnerRecord.cross_platform_evidence || []).map(edgeKey));
+      const mergedEvidence = [...(winnerRecord.cross_platform_evidence || [])];
+      for (const edge of normalizedRecord.cross_platform_evidence || []) {
+        const key = edgeKey(edge);
+        if (!seenEdges.has(key)) {
+          seenEdges.add(key);
+          mergedEvidence.push(edge);
+        }
+      }
+      const unionStrings = (a?: string[] | null, b?: string[] | null, cap = 400) =>
+        Array.from(new Set([...(a || []), ...(b || [])])).slice(0, cap);
+      const pickRicher = <T>(a: T | null | undefined, b: T | null | undefined): T | null =>
+        (a !== null && a !== undefined && a !== "") ? a : (b !== null && b !== undefined && b !== "") ? b : null;
       reconciledRecord = {
+        ...winnerRecord,
         ...normalizedRecord,
         author_id: winnerRecord.author_id,
         domain: winnerRecord.domain,
-        articles: mergedArticles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES),
-        article_count: mergedArticles.length,
+        normalized_name: winnerRecord.normalized_name || normalizedRecord.normalized_name,
+        display_name: winnerRecord.display_name || normalizedRecord.display_name,
+        articles: slicedArticles,
+        article_count: slicedArticles.length,
         same_as: mergedSameAs,
         source_feeds: mergedFeeds,
+        cross_platform_evidence: mergedEvidence,
+        fetched_page_urls: unionStrings(winnerRecord.fetched_page_urls, normalizedRecord.fetched_page_urls),
+        next_archive_urls: unionStrings(winnerRecord.next_archive_urls, normalizedRecord.next_archive_urls, 64),
+        bio: pickRicher(normalizedRecord.bio, winnerRecord.bio),
+        avatar_source_url: pickRicher(normalizedRecord.avatar_source_url, winnerRecord.avatar_source_url),
+        avatar_r2_key: pickRicher(normalizedRecord.avatar_r2_key, winnerRecord.avatar_r2_key),
+        feed_url: pickRicher(normalizedRecord.feed_url, winnerRecord.feed_url),
+        profile_url: pickRicher(normalizedRecord.profile_url, winnerRecord.profile_url),
+        exhaustion_evidence: pickRicher(normalizedRecord.exhaustion_evidence, winnerRecord.exhaustion_evidence) ?? undefined,
+        is_personal_site: normalizedRecord.is_personal_site === true || winnerRecord.is_personal_site === true,
       };
       if (!loserAliasIds.includes(normalizedRecord.author_id.toLowerCase())) {
         loserAliasIds.push(normalizedRecord.author_id.toLowerCase());
@@ -2013,11 +2046,11 @@ export async function saveAuthorRegistryRecord(
 
   // 4. Bare personal-site key ONLY when explicitly verified as personal site (NEVER for multi-author!)
   // Multi-tenant UGC hosts (x.com etc.) must never own a bare site key even if the
-  // enrichment path flags personal-site semantics: any two authors on the host would
+  // enrichment path flags personal-site semantics — two authors on the host would
   // overwrite each other's identity through it.
-  const bareSiteKeySuppressed = /(?:^|\.)x\.com$|(?:^|\.)twitter\.com$/i.test(record.domain);
-  if (record.is_personal_site === true && !bareSiteKeySuppressed) {
-    const siteKey = authorRegistryPersonalSiteKey(record.domain);
+  const bareSiteKeySuppressed = /(?:^|\.)x\.com$|(?:^|\.)twitter\.com$/i.test(finalRecord.domain);
+  if (finalRecord.is_personal_site === true && !bareSiteKeySuppressed) {
+    const siteKey = authorRegistryPersonalSiteKey(finalRecord.domain);
     if (!writtenCompositeKeys.has(siteKey)) {
       writes.push(bucket.put(siteKey, serialized, jsonMeta));
     }
@@ -2035,23 +2068,50 @@ export async function saveAuthorRegistryRecord(
     writes.push(bucket.put(authorRegistryByIdKey(cleanAlias), JSON.stringify(aliasPayload), jsonMeta));
   }
 
-  // 6. Canonical same_as reverse pointers
+  // 6. Canonical same_as reverse pointers — always the FINAL (post-reconciliation) identity,
+  // never the tombstoned loser, or the index would point at dead records.
   const canonicalSameAs = filterCanonicalSameAsUrls(
-    record.same_as,
-    record.domain,
-    record.is_personal_site
+    finalRecord.same_as,
+    finalRecord.domain,
+    finalRecord.is_personal_site
   );
   for (const canonicalUrl of canonicalSameAs.slice(0, 8)) {
     const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
     const idxKey = await authorRegistrySameAsKey(canonUrl);
     const ptr: SameAsIndexPointer = {
-      author_id: record.author_id,
-      updated_at: record.updated_at,
+      author_id: finalRecord.author_id,
+      updated_at: finalRecord.updated_at,
     };
     writes.push(bucket.put(idxKey, JSON.stringify(ptr), jsonMeta));
   }
 
   await scheduleR2Write(options.ctx, Promise.all(writes));
+
+  // Post-write convergence pass (closes the concurrent-first-save race the pre-check cannot):
+  // once the winner generation is durable, rewrite every loser-side binding we can enumerate.
+  // Best-effort and idempotent — a failure here never invalidates the canonical write, and
+  // the next save of either generation converges again.
+  const reconciledLoserIds = loserAliasIds.filter((id) => id !== finalRecord.author_id.toLowerCase());
+  if (reconciledLoserIds.length > 0) {
+    try {
+      const convergenceWrites: Array<Promise<unknown>> = [];
+      for (let i = 0; i < reconciledLoserIds.length; i++) {
+        // (a) loser id itself is already tombstoned above; (b) scan is impossible in R2 without
+        // listing, so we converge the enumerable bindings: loser composite keys for the loser
+        // record's own domain+name now carry the winner generation (never divergent copies).
+        convergenceWrites.push(
+          bucket.put(
+            authorRegistryByCompositeKey(record.domain, record.normalized_name || record.display_name),
+            serialized,
+            jsonMeta
+          )
+        );
+      }
+      await Promise.all(convergenceWrites);
+    } catch {
+      // convergence failure is non-fatal — next save reconverges
+    }
+  }
 }
 
 // ============================================================================

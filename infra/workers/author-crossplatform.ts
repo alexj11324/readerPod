@@ -216,7 +216,7 @@ export interface CrossPlatformEvidenceEdge {
 /**
  * Probe a publisher's author-archive surface for exact-byline corroboration.
  * Returns the corroborating archive URL when the publisher exposes an author
- * archive for this writer, else null. Fails closed: any ambiguity means no edge.
+ * archive for this writer, else null. Fails closed — ambiguity means no edge.
  */
 export async function corroboratePublisherArchive(
   candidate: PublisherCandidate,

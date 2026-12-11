@@ -26,9 +26,19 @@ function parseSeeds(raw) {
   // Rows may carry an explicit person id prefix "person:<id> | Name@domain" — the canonical
   // person key for artifact grouping, immune to namesake collision. Without a prefix the
   // fallback key is derived from the display name (documented as unsafe for namesakes).
-  const entries = raw.includes("\n")
-    ? raw.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))
-    : raw.split("|").map((e) => e.trim()).filter(Boolean);
+  // Parser contract (unambiguous): rows are newline-delimited; a leading
+  // "person:<id> | " prefix is the in-row person key. Pipe-separated single-line input is
+  // legacy and structurally cannot carry person prefixes — entries are split on every pipe.
+  // The matrix harness always invokes with the seed FILE contents (newline form).
+  let entries;
+  if (raw.includes("\n")) {
+    entries = raw.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  } else if (/^person:[a-z0-9-]+\s*\|/i.test(raw.trim())) {
+    // Single-row pipe form with explicit person prefix: split only on the FIRST pipe.
+    entries = [raw.trim()];
+  } else {
+    entries = raw.split("|").map((e) => e.trim()).filter(Boolean);
+  }
   for (const entry of entries) {
     let personId = null;
     let rest = entry;

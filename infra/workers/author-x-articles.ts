@@ -253,7 +253,7 @@ export async function resolveXNumericUserIdFromProfile(
       headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
     });
     if (!resp.ok) return null;
-    const html = await (resp as unknown as { text(): Promise<string> }).text();
+    const html = await resp.text();
     // The escaped JSON payload embeds "screen_name":"<handle>" near "rest_id":"<id>"
     // inside the same User object. Match rest_id appearing shortly BEFORE or AFTER the
     // exact screen_name within a bounded window, never an unrelated one.

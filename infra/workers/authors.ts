@@ -3175,6 +3175,14 @@ function substackPostsToArticles(
 
 export const substackWalkTelemetryByDomain = new Map<string, Record<string, unknown>>();
 
+// CSPRNG-backed jitter: retry/pacing jitter must not use Math.random (deploy-gated
+// anti-pattern and non-cryptographic). Uniformly distributed in [0, bound).
+function cryptoJitterMs(bound: number): number {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return Math.floor((buf[0] / 0xffffffff) * bound);
+}
+
 async function discoverSubstackArchiveApiArticles(
   canonicalOrigin: string,
   domain: string,
@@ -3235,14 +3243,14 @@ async function discoverSubstackArchiveApiArticles(
     // Substack rate-limits rapid-fire archive pagination: 40+ pages inside 15 seconds
     // draws sustained 429s that retry-backoff cannot outrun. Pacing the walk keeps deep
     // archives reachable; 67 pages at ~350ms costs ~24s, well within enrichment budgets.
-    await new Promise((resolve) => setTimeout(resolve, 700 + Math.floor(Math.random() * 250)));
+    await new Promise((resolve) => setTimeout(resolve, 700 + cryptoJitterMs(250)));
     // Transient failures (429/timeout/5xx) must not silently truncate deep archives:
     // retry each page with backoff before breaking the cursor chain. Only sustained
     // failure breaks — and then the incomplete ledger preserves honest continuation.
     let page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
     let pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
     for (let attempt = 0; attempt < 3 && (!page || !pageJson || !Array.isArray(pageJson.posts)); attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1) + Math.floor(Math.random() * 400)));
+      await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1) + cryptoJitterMs(400)));
       page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
       pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
     }
