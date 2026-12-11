@@ -7872,6 +7872,8 @@ async function enrichMultiAuthorWriter(
     for (const a of verifiedProfileArticles.accepted) {
       appendArticle({
         ...a,
+        evidence_url: profilePage.finalUrl,
+        evidence_source_url: profilePage.finalUrl,
         author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
       });
     }
@@ -8160,6 +8162,23 @@ async function enrichMultiAuthorWriter(
 
   if (!avatarLicense) {
     avatarLicense = inferDefaultAvatarLicense(source);
+  }
+
+  if (
+    profilePage &&
+    finalArticles.some((article) => {
+      const evidenceKey = normalizeComparableUrl(article.evidence_source_url || article.evidence_url || null);
+      return evidenceKey && evidenceKey === normalizeComparableUrl(profilePage.finalUrl);
+    })
+  ) {
+    // A probed publisher archive is verified source memory only after at least one exact
+    // attributed work survives final bibliography filtering. Card extraction alone is recall.
+    archiveSourceFeeds.push({
+      layer: "native_rss",
+      sourceUrl: profilePage.finalUrl,
+      feedUrl: null,
+      rsshubRoute: null,
+    });
   }
 
   const finalSource: AuthorAvatarSource = avatarUrl ? source : "multi_author_publication";
