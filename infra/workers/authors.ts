@@ -10567,6 +10567,7 @@ async function enrichMultiAuthorWriter(
 
   return finalizeAndPersistAuthorRecord(
     {
+      consumedLedgerTokens: params.consumedLedgerTokens,
       requestedDomain: domain,
       requestedAuthor: rawAuthor,
       requestedHandle: normalizeTwitterHandle(params.rawHandle),
