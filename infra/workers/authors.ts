@@ -6989,6 +6989,45 @@ async function runCrossPlatformEmployerDiscovery(options: {
             source_domain: host,
             evidence_source_url: pub.evidence.postUrl,
           });
+          // Deep recall: the corroborated article page may expose the author's publisher
+          // contributor archive (JSON-LD sameAs) — walk it via capability dispatch.
+          try {
+            const resp2 = await fetch(pub.url, {
+              headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
+            });
+            if (resp2.ok) {
+              const html2 = await resp2.text();
+              const jsonLdContributor = /"(?:sameAs|url)"\s*:\s*"(https?:\/\/(?:www\.)?newyorker\.com\/contributors\/[^"?#]+)"/.exec(html2)?.[1] ?? null;
+              const hrefContributor = /href="(\/contributors\/[a-z0-9-]+)"/.exec(html2)?.[1];
+              const sameAsContributor = jsonLdContributor ?? (hrefContributor ? `https://www.newyorker.com${hrefContributor}` : null);
+              if (sameAsContributor) {
+                const deepWalk = await walkPublisherDeepArchive({
+                  publisherDomain: host,
+                  archiveUrl: sameAsContributor,
+                  authorDisplayName: displayName,
+                });
+                if (deepWalk) {
+                  for (const work of deepWalk.works) {
+                    appendArticle({
+                      title: work.title,
+                      url: work.url,
+                      published_at: work.published_at,
+                      byline_authors: work.authors,
+                      content_kind: "article",
+                      source_domain: host,
+                      evidence_source_url: sameAsContributor,
+                    });
+                  }
+                  const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
+                  edge.recall_work_count = deepWalk.works.length;
+                  edge.recall_exhausted = deepWalk.exhausted;
+                  edge.recall_failure = deepWalk.failure;
+                }
+              }
+            }
+          } catch {
+            // fail closed — single article still corroborated
+          }
         }
       }
     } catch {

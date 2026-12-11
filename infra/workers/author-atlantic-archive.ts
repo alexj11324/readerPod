@@ -396,6 +396,26 @@ export async function walkPublisherDeepArchive(options: {
       return null;
     }
   }
+  if (options.publisherDomain === "newyorker.com") {
+    const slugMatch = /\/contributors\/([^/?#]+)/.exec(options.archiveUrl);
+    if (!slugMatch) return null;
+    try {
+      const { walkNewYorkerContributorArchive } = await import("./author-newyorker-archive");
+      const walk = await walkNewYorkerContributorArchive({
+        contributorPath: `/contributors/${slugMatch[1]}`,
+        authorDisplayName: options.authorDisplayName,
+      });
+      return {
+        works: walk.works,
+        exhausted: walk.exhausted,
+        lastCursor: walk.exhausted ? null : `page:${walk.lastPage}`,
+        failure: walk.failure === null ? "none" : walk.failure.startsWith("total_mismatch") || /^http_(404|410)$/.test(walk.failure) ? "definitive" : "transient",
+        adapter: "newyorker_verso_ssr_pages",
+      };
+    } catch {
+      return null;
+    }
+  }
   if (options.publisherDomain === "theatlantic.com") {
     const slugMatch = /\/author\/([^/?#]+)/.exec(options.archiveUrl);
     if (!slugMatch) return null;
