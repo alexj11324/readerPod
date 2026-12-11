@@ -290,6 +290,30 @@ async function main() {
   const report = await buildColdStartAdmissionReport(env);
   const elapsed = Math.round((Date.now() - startedAt) / 1000);
   let rows = report?.rows || [];
+  // Scope rows to the selected (state=queued) manifest entries only. The run manifest
+  // entries also carry rejected candidates, and admission accounting must cover exactly
+  // the 1000 selected seeds — otherwise row counts inflate beyond the sample size.
+  var droppedNonSeedRows = 0;
+  if (!namesSpec) {
+    const manifestKey = [...warmStore.keys()].find(
+      (k) => /^authors\/cold-start\/v1\/runs\/.+\.json$/.test(k) && !k.endsWith(".status.json")
+    );
+    if (manifestKey) {
+      try {
+        const manifest = JSON.parse(Buffer.from(warmStore.get(manifestKey).value, "base64").toString("utf8"));
+        const queuedSeedKeys = new Set(
+          (manifest.entries || []).filter((e) => e.state === "queued").map((e) => e.seed_key)
+        );
+        if (queuedSeedKeys.size > 0) {
+          const scoped = rows.filter((row) => queuedSeedKeys.has(row.seed_key));
+          droppedNonSeedRows = rows.length - scoped.length;
+          rows = scoped;
+        }
+      } catch {
+        // manifest unreadable — fall back to unscoped rows
+      }
+    }
+  }
   if (namesSpec && rows.length === 0) {
     // Regression mode has no manifest; report directly from registry records.
     rows = [];
@@ -341,6 +365,7 @@ async function main() {
     retried,
     failed,
     total_rows: rows.length,
+    dropped_non_seed_rows: droppedNonSeedRows,
     admitted,
     incomplete,
     missing_registry_record: missing,
