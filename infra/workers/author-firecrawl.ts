@@ -1648,10 +1648,13 @@ export function isCleanAuthorWorkItem(
   if (isChromeOrHelpdeskHost(parsed.hostname)) return false;
 
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  if (!cleanPath || cleanPath === "/") return false;
+  const hasWordPressPostIdQuery = /[?&](?:p|post_id|page_id)=\d+(?:&|$)/i.test(parsed.search);
+  const isWordPressPostPermalink = hasWordPressPostIdQuery && (!cleanPath || cleanPath === "/");
+  if ((!cleanPath || cleanPath === "/") && !hasWordPressPostIdQuery) return false;
   if (hasStaticAssetExtension(parsed.pathname)) return false;
   if (isRetailOrBookstoreCatalogUrl(parsed)) return false;
-  if (STRICT_PAGINATION_URL_RE.test(rawUrl)) return false;
+  if (STRICT_PAGINATION_URL_RE.test(rawUrl) && !isWordPressPostPermalink) return false;
+
   // Account/subscription utility routes are never works, even when their path happens
   // to contain the word "podcast" (for example podcast subscription handoff URLs).
   // Keep this deliberately narrower than the generic directory regex: legitimate

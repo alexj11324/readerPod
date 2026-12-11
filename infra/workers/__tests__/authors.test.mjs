@@ -3871,6 +3871,28 @@ describe("primary bibliography source provenance", () => {
     }
   });
 
+  it("accepts WordPress post-id permalinks and eponymous first-name feed bylines", () => {
+    const xml = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Shtetl-Optimized</title><description>The Blog of Scott Aaronson</description><item><title>BQP lives another day!</title><link>https://scottaaronson.blog/?p=10454</link><dc:creator><![CDATA[Scott]]></dc:creator><pubDate>Sat, 05 Dec 2026 19:29:54 +0000</pubDate></item></channel></rss>`;
+    const parsed = parseFeedDocument(
+      xml,
+      "https://scottaaronson.blog/?feed=rss2",
+      "application/rss+xml",
+      5,
+      { authorName: "Scott Aaronson", isPersonalSite: true }
+    );
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(parsed?.articles[0]?.url, "https://scottaaronson.blog/?p=10454");
+
+    const sharedHostParsed = parseFeedDocument(
+      xml.replaceAll("scottaaronson.blog", "shared-publication.example"),
+      "https://shared-publication.example/?feed=rss2",
+      "application/rss+xml",
+      5,
+      { authorName: "Scott Aaronson", isPersonalSite: true }
+    );
+    assert.equal(sharedHostParsed?.articles.length || 0, 0, "a first-name pseudonym alone must not verify on a non-eponymous host");
+  });
+
   it("parses real-world large newsletter feeds without truncating the XML document", () => {
     const padding = "x".repeat(600_000);
     const parsed = parseFeedDocument(
