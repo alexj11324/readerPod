@@ -125,10 +125,36 @@ async function baselineX(seed) {
       }
     }
   } catch (e) {
-    return { source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null };
+    return {
+      source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null,
+      walk_telemetry: {
+        pages_requested: 0,
+        pages_succeeded: 0,
+        terminal_page: 0,
+        stop_reason: "ssr_resolution_failed",
+        last_cursor: null,
+        page_size: 20,
+        elapsed_ms: Date.now() - xWalkStarted,
+        max_pages_constant: 60,
+        request_url_pattern: "https://api.fxtwitter.com/2/profile/id:<uid>/articles?count=20&cursor=<cursor>",
+      },
+    };
   }
   if (!uid) {
-    return { source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null };
+    return {
+      source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null,
+      walk_telemetry: {
+        pages_requested: 0,
+        pages_succeeded: 0,
+        terminal_page: 0,
+        stop_reason: "ssr_resolution_failed",
+        last_cursor: null,
+        page_size: 20,
+        elapsed_ms: Date.now() - xWalkStarted,
+        max_pages_constant: 60,
+        request_url_pattern: "https://api.fxtwitter.com/2/profile/id:<uid>/articles?count=20&cursor=<cursor>",
+      },
+    };
   }
   // Direct enumeration of the numeric articles endpoint — independent reimplementation.
   const urls = [];
