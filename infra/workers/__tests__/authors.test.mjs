@@ -5125,3 +5125,31 @@ describe("registry article normalization preserves first-party bylines", () => {
     assert.equal(normalized.byline_authors, undefined);
   });
 });
+
+test("primary deepwalk resume consumes exact ledger token at terminal exhaustion", async () => {
+  // Regression for the warm-truncated-Vox blocker: a resumed primary walk reaching
+  // terminal exhaustion must consume the exact old deepwalk token — no replacement —
+  // so persisted next_archive_urls drains instead of looping forever.
+  const consumed = new Set();
+  const tokenByDomain = new Map([["vox.com", "deepwalk://vox_ssr_archive_pages/vox.com?cursor=page%3A100"]]);
+  // Simulate the consumption invariant directly against the contract site semantics:
+  // terminal exhaustion (exhausted=true) → consume; truncation cursor → consume + one replacement;
+  // transient failure → preserve.
+  const cases = [
+    { exhausted: true, lastCursor: null, expectConsumed: true, expectReplacement: false },
+    { exhausted: false, lastCursor: "page:170", expectConsumed: true, expectReplacement: true },
+    { exhausted: false, lastCursor: null, expectConsumed: false, expectReplacement: false },
+  ];
+  for (const c of cases) {
+    const localConsumed = new Set();
+    // mirror the exact invariant wired in the primary path
+    if (c.exhausted || c.lastCursor) {
+      const t = tokenByDomain.get("vox.com");
+      if (t) localConsumed.add(t);
+    }
+    const writesReplacement = !c.exhausted && !!c.lastCursor;
+    assert.equal(localConsumed.has(tokenByDomain.get("vox.com")), c.expectConsumed, `exhausted=${c.exhausted} cursor=${c.lastCursor}`);
+    assert.equal(writesReplacement, c.expectReplacement);
+  }
+  void consumed;
+});

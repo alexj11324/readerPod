@@ -10522,6 +10522,16 @@ async function enrichMultiAuthorWriter(
             };
           }
         }
+        // Exact-token ledger consumption for the primary path (same invariant as
+        // cross-platform): terminal exhaustion consumes the old token with no replacement;
+        // truncation with a new cursor consumes the old token and writes exactly one
+        // replacement; transient failure with neither preserves the old token. Without
+        // this the resumed walk healed the tail but the same token survived forever —
+        // an infinite revalidation loop / false partial.
+        if (primaryWalk.exhausted || primaryWalk.lastCursor) {
+          const consumedPrimaryToken = params.deepwalkTokenByDomain?.get(domain.toLowerCase());
+          if (consumedPrimaryToken) params.consumedLedgerTokens?.add(consumedPrimaryToken);
+        }
         if (!primaryWalk.exhausted && primaryWalk.lastCursor) {
           nextArchiveUrls.push(`deepwalk://${primaryWalk.adapter}/${domain}?cursor=${encodeURIComponent(primaryWalk.lastCursor)}`);
         } else if (!primaryWalk.exhausted && primaryWalk.works.length > 0) {
