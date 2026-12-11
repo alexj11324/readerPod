@@ -356,14 +356,19 @@ export async function walkPublisherDeepArchive(options: {
   publisherDomain: string;
   archiveUrl: string;
   authorDisplayName: string;
+  resumeCursor?: string | null;
 }): Promise<PublisherDeepArchiveResult | null> {
   if (options.publisherDomain === "vox.com") {
     const slugMatch = /\/authors?\/([^/?#]+)/.exec(options.archiveUrl);
     if (!slugMatch) return null;
     const { walkVoxAuthorArchive } = await import("./author-vox-archive");
+    const pageCursor = options.resumeCursor && /^page:(\d+)$/.test(options.resumeCursor)
+      ? parseInt(options.resumeCursor.slice(5), 10)
+      : null;
     const walk = await walkVoxAuthorArchive({
       authorSlug: slugMatch[1],
       authorDisplayName: options.authorDisplayName,
+      ...(pageCursor ? { startPage: pageCursor } : {}),
     });
     const voxPages: string[] = [];
     for (let p = 1; p <= walk.lastPage; p += 1) {

@@ -8866,6 +8866,7 @@ async function enrichMultiAuthorWriter(
     existingSameAs?: ReadonlyArray<string> | null;
     existingSourceFeeds?: ReadonlyArray<AuthorSourceFeedReference> | null;
     substackResumeCursor?: string | null;
+    deepwalkResumeCursor?: string | null;
     seedProfileUrl?: string | null;
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
@@ -10110,10 +10111,14 @@ async function enrichMultiAuthorWriter(
   // merge works with full metadata/provenance.
   if (publisherAuthorProfileUrl && typeof domain === "string" && domain) {
     try {
+      // Checkpoint consumption: a persisted deepwalk continuation cursor for this exact
+      // adapter+domain means the prior wave truncated — resume there, never restart.
+      const primaryResumeCursor: string | null = params.deepwalkResumeCursor ?? null;
       const primaryWalk = await walkPublisherDeepArchive({
         publisherDomain: domain,
         archiveUrl: publisherAuthorProfileUrl,
         authorDisplayName: rawAuthor,
+        resumeCursor: primaryResumeCursor,
       });
       if (primaryWalk) {
         fetchedPageUrls.push(...primaryWalk.fetchedArchivePageUrls);
@@ -10916,6 +10921,17 @@ export async function enrichAuthorAndPersist(
     }
     return null;
   })();
+  const existingDeepwalkResumeCursor = (() => {
+    const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
+      ? resumeLedgerRecord.next_archive_urls
+      : [];
+    for (const entry of ledger) {
+      if (typeof entry !== "string") continue;
+      const m = /^deepwalk:\/\/[^/]+\/[^?]+\?cursor=(.+)$/.exec(entry);
+      if (m) return decodeURIComponent(m[1]);
+    }
+    return null;
+  })();
 
   if (isXHost(domain)) {
     return enrichXAuthor(
@@ -10963,6 +10979,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
         substackResumeCursor: existingSubstackResumeCursor,
+        deepwalkResumeCursor: existingDeepwalkResumeCursor,
       },
       env,
       ctx,
@@ -11009,6 +11026,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
         substackResumeCursor: existingSubstackResumeCursor,
+        deepwalkResumeCursor: existingDeepwalkResumeCursor,
       },
       env,
       ctx,
@@ -11091,6 +11109,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
         substackResumeCursor: existingSubstackResumeCursor,
+        deepwalkResumeCursor: existingDeepwalkResumeCursor,
       },
       env,
       ctx,
