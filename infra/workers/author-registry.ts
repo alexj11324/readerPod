@@ -1997,8 +1997,11 @@ export async function saveAuthorRegistryRecord(
       if (typeof existing.works_reconcile_revision === "number" && existing.works_reconcile_revision > reconcileRevision) {
         reconcileRevision = existing.works_reconcile_revision;
       }
-      const saturated = normalizedRecord.articles.length >= MAX_PERSISTED_AUTHOR_ARTICLES;
-      if (disappeared > 0 && !saturated) {
+      // Destructive reconciliation is unconditional: a disappeared canonical key ALWAYS bumps
+      // the revision — including cap-saturated catalogs. Cap eviction is itself
+      // server-authoritative reconciliation; high-volume authors are exactly where wrong-author
+      // deletions must invalidate client caches.
+      if (disappeared > 0) {
         reconcileRevision += 1;
       }
     }
@@ -2202,6 +2205,11 @@ export async function saveAuthorRegistryRecord(
       if (!otherObj) continue;
       const other = (await otherObj.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
       if (!other || typeof other.alias_of === "string" || typeof other.author_id !== "string") continue;
+      // Deterministic winner selection: the lexicographically lower canonical id ALWAYS wins.
+      // Concurrent races converge identically regardless of save ordering — no cross-run
+      // winner nondeterminism. If we are the lower id, the other generation converges into
+      // us when ITS save reads back; we must not tombstone ourselves.
+      if (finalRecord.author_id.toLowerCase() < otherId) continue;
       // We are the loser: FULL-record merge (same invariant as the pre-check path), then
       // tombstone our by-id and rewrite every composite binding we wrote this save.
       const winnerRecord = other as AuthorRegistryRecord;
