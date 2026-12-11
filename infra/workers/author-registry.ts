@@ -2007,6 +2007,7 @@ function mergeAuthorRecordsForReconciliation(
           .filter(Boolean)
       );
       const tokenDomain = (u: string) => {
+        if (/^x-articles:\/\//i.test(u)) return "x.com";
         const dw = /^deepwalk:\/\/[^/?]+\/([^/?]+)/i.exec(u);
         if (dw) return dw[1].toLowerCase();
         try { return new URL(u).host.toLowerCase().replace(/^www\./, ""); } catch { return ""; }
@@ -2141,10 +2142,18 @@ export async function saveAuthorRegistryRecord(
         let edgeWinnerId = "";
         if (incomingPersonKey) {
           const encodedIncoming = incomingPersonKey.replace(/[^a-z0-9:-]/gi, "_").slice(0, 80);
-          const keyedObj = await bucket.get(`${edgeKey.replace(/\.json$/, "")}__pk_${encodedIncoming}.json`);
-          if (keyedObj) {
-            const keyedPtr = (await keyedObj.json()) as { author_id?: string };
-            edgeWinnerId = typeof keyedPtr.author_id === "string" ? keyedPtr.author_id.trim().toLowerCase() : "";
+          // Per-author binding keys: same-person bindings live under the person-key prefix, one
+          // object per author id — concurrent writers cannot overwrite each other. Scan the
+          // prefix and consider bindings for OTHER author ids as merge candidates.
+          const ownLower = normalizedRecord.author_id.toLowerCase();
+          const samePersonList = await bucket.list({ prefix: `${edgeKey.replace(/\.json$/, "")}__pk_${encodedIncoming}__aid_` });
+          for (const obj of samePersonList?.objects || []) {
+            if (edgeWinnerId) break;
+            const bindingObj = await bucket.get(obj.key);
+            if (!bindingObj) continue;
+            const keyedPtr = (await bindingObj.json()) as { author_id?: string };
+            const candidate = typeof keyedPtr.author_id === "string" ? keyedPtr.author_id.trim().toLowerCase() : "";
+            if (candidate && candidate !== ownLower) edgeWinnerId = candidate;
           }
           // If ANY per-person keyed binding exists for a DIFFERENT person at this publisher+name,
           // namesake collision is proven — never merge through the unkeyed legacy binding.
@@ -2328,9 +2337,10 @@ export async function saveAuthorRegistryRecord(
     // retry needed. The legacy bare key stays for unkeyed/name-only bindings.
     if (personKey) {
       const encodedKey = personKey.replace(/[^a-z0-9:-]/gi, "_").slice(0, 80);
+      const encodedAid = finalRecord.author_id.toLowerCase().replace(/[^a-z0-9-]/gi, "_").slice(0, 64);
       writes.push(
         bucket.put(
-          `${edgeKey.replace(/\.json$/, "")}__pk_${encodedKey}.json`,
+          `${edgeKey.replace(/\.json$/, "")}__pk_${encodedKey}__aid_${encodedAid}.json`,
           JSON.stringify({ author_id: finalRecord.author_id, updated_at: finalRecord.updated_at, platform_person_key: personKey }),
           jsonMeta
         )
@@ -2400,10 +2410,15 @@ export async function saveAuthorRegistryRecord(
       let otherId = "";
       if (isEdgeKey && rbPersonKey) {
         const encodedRb = rbPersonKey.replace(/[^a-z0-9:-]/gi, "_").slice(0, 80);
-        const keyedObj2 = await bucket.get(`${idxKey.replace(/\.json$/, "")}__pk_${encodedRb}.json`);
-        if (keyedObj2) {
-          const kp = (await keyedObj2.json()) as { author_id?: string };
-          otherId = typeof kp.author_id === "string" ? kp.author_id.trim().toLowerCase() : "";
+        const ownLowerRb = finalRecord.author_id.toLowerCase();
+        const samePersonList = await bucket.list({ prefix: `${idxKey.replace(/\.json$/, "")}__pk_${encodedRb}__aid_` });
+        for (const obj of samePersonList?.objects || []) {
+          if (otherId) break;
+          const bindingObj = await bucket.get(obj.key);
+          if (!bindingObj) continue;
+          const kp = (await bindingObj.json()) as { author_id?: string };
+          const candidate = typeof kp.author_id === "string" ? kp.author_id.trim().toLowerCase() : "";
+          if (candidate && candidate !== ownLowerRb) otherId = candidate;
         }
         if (!otherId) {
           const kl = await bucket.list({ prefix: `${idxKey.replace(/\.json$/, "")}__pk_` });
