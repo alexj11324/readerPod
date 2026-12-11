@@ -411,6 +411,8 @@ const ACCOUNT_OR_SUBSCRIPTION_UTILITY_PATH_RE =
   /(?:^|\/)(?:account|myaccount|subscriptions?|subscribe|signin|sign-in|signup|sign-up|login|logout|order-support)(?:\/|$)|(?:opt-out|unsubscribe)(?:\.html?)?$/i;
 const SUBSCRIPTION_CONFIRMATION_TITLE_RE =
   /^(?:you['’]re all set|subscription confirmed|confirm(?:ed)? your subscription|thanks for subscribing)[.!\s]*$/i;
+const DATE_ARCHIVE_INDEX_PATH_RE = /^\/\d{4}(?:\/\d{2}){0,2}$/i;
+const CURATED_ARCHIVE_INDEX_PATH_RE = /^\/(?:top|popular|best)(?:-posts|-articles)?$/i;
 const ACADEMIC_RESEARCH_AREA_PATH_RE = /(?:^|\/)research\/[a-z0-9-]+$/i;
 const ACADEMIC_WORK_URL_PATH_RE = /(?:^|\/)(?:article|doi|stable|pii)\/[^/]+/i;
 const ACADEMIC_PAPER_SEGMENT_RE = /(?:^|\/)(?:article|articles|doi|papers?|stable|pii)(?:\/|$)/i;
@@ -1695,6 +1697,8 @@ export function isCleanAuthorWorkItem(
     effectiveKind !== "x_article"
   ) {
     if (BARE_SECTION_INDEX_PATH_RE.test(cleanPath)) return false;
+    if (DATE_ARCHIVE_INDEX_PATH_RE.test(cleanPath)) return false;
+    if (CURATED_ARCHIVE_INDEX_PATH_RE.test(cleanPath)) return false;
     if (NON_ARTICLE_DIRECTORY_PATH_RE.test(cleanPath)) return false;
     if (isUndatedAcademicResearchAreaPath(cleanPath, rawUrl, cleanPublishedAt)) return false;
   }

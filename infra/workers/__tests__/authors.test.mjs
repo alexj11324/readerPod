@@ -1233,6 +1233,24 @@ ${framedRows}
       ),
       false
     );
+    assert.equal(
+      isCleanAuthorWorkItem(
+        { title: "January archive", url: "https://example.com/2021/01/", published_at: null },
+        { authorName: "Target Author", isPersonalSite: true }
+      ),
+      false
+    );
+  });
+
+  it("strips WordPress permalink anchor chrome from archive titles", () => {
+    const articles = extractArticlesFromHtml(
+      '<html><body><article><a href="/2020/01/example-work" title="Permalink to Example Work Title"><span>Example Work Title</span></a></article></body></html>',
+      "https://example.com/archive",
+      "example.com",
+      "Example",
+      { isPersonalSite: true, authorName: "Target Author" }
+    );
+    assert.equal(articles[0]?.title, "Example Work Title");
   });
 
   it("harvests bounded WordPress REST archive pages with exact author filtering", async () => {

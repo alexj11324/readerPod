@@ -2283,7 +2283,7 @@ function extractArticleTitleFromAnchor(innerHtml: string, attrs: Record<string, 
 
   for (const rawAttr of [attrs["aria-label"], attrs.title]) {
     const text = normalizeAnchorTitleCandidate(
-      (rawAttr || "").replace(/^(?:read|open|view)\s+(?:article\s+)?/i, "")
+      (rawAttr || "").replace(/^(?:read|open|view)\s+(?:article\s+)?/i, "").replace(/^permalink\s+to\s+/i, "")
     );
     if (text) {
       candidates.push({ text, score: anchorTitleScore(text, 96), position: -1 });
