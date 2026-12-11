@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   discoverOfficialArchiveFeedArticles,
   discoverPersonalWebsiteForWriter,
+  enrichAuthorAndPersist,
   didFetchPrimaryBibliographySource,
   extractArticlesFromHtml,
   extractTargetPersonIdentityLinksFromHtml,
@@ -3050,6 +3051,113 @@ describe("primary bibliography source provenance", () => {
       assert.ok(
         payload.articles.some((article) => article.url === "https://medium.com/@mtaibbi/medium-linked-essay"),
         "a feed linked from the verified X identity must contribute works, not only source-feed metadata"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps merged cold-start X Article seeds when the platform feed is the primary input", async () => {
+    const originalFetch = globalThis.fetch;
+    const xSeedUrl = "https://x.com/janewriter/status/123456789012345";
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://medium.com/feed/@janewriter") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Jane Writer on Medium</title><item><title>Medium essay</title><link>https://medium.com/@janewriter/medium-essay</link><dc:creator>Jane Writer</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://api.fxtwitter.com/2/status/123456789012345") {
+          return Response.json({
+            code: 200,
+            status: {
+              id: "123456789012345",
+              created_timestamp: 1735689600,
+              author: { screen_name: "janewriter", name: "Jane Writer" },
+              article: { id: "987654321098765", title: "Seed X essay", preview_text: "Long-form seed" },
+            },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const payload = await enrichAuthorAndPersist(
+        {
+          domain: "medium.com",
+          authorName: "Jane Writer",
+          handle: "janewriter",
+          feedUrl: "https://medium.com/feed/@janewriter",
+          seedArticleUrls: [xSeedUrl],
+        },
+        undefined,
+        {}
+      );
+      assert.ok(
+        payload.articles.some((article) => article.url === "https://x.com/janewriter/article/123456789012345"),
+        "a verified merged X Article seed must survive final cross-platform bibliography filtering"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("harvests merged cold-start newsletter feeds during an X-first refresh", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/janewriter") {
+          return Response.json({
+            code: 200,
+            user: { screen_name: "janewriter", name: "Jane Writer", description: "Writer", avatar_url: "https://pbs.twimg.com/avatar.jpg" },
+          });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/janewriter/articles") {
+          return Response.json({ code: 200, results: [], cursor: { bottom: "" } });
+        }
+        if (url === "https://medium.com/feed/@janewriter") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Stories by Jane Writer on Medium</title><item><title>Merged Medium essay</title><link>https://medium.com/@janewriter/merged-medium-essay</link><dc:creator>Jane Writer</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const store = new Map();
+      const bucket = {
+        async get(key) {
+          const value = store.get(key);
+          if (value === undefined) return null;
+          return {
+            async json() { return JSON.parse(value); },
+            async text() { return value; },
+            async arrayBuffer() { return new TextEncoder().encode(value).buffer; },
+          };
+        },
+        async put(key, value) { store.set(key, String(value)); },
+        async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+      };
+      const payload = await enrichAuthorAndPersist(
+        {
+          domain: "x.com",
+          authorName: "Jane Writer",
+          handle: "janewriter",
+          seedFeedUrls: ["https://medium.com/feed/@janewriter"],
+        },
+        { CONTENT_BUCKET: bucket },
+        {}
+      );
+      assert.ok(
+        payload.articles.some((article) => article.url === "https://medium.com/@janewriter/merged-medium-essay"),
+        "a merged verified Medium feed must contribute works during X-first enrichment"
+      );
+      const persisted = JSON.parse(store.get(`authors/by-id/${payload.author_id}.json`));
+      assert.ok(
+        (persisted.source_feeds || []).some((source) => source.feedUrl === "https://medium.com/feed/@janewriter"),
+        "the merged Medium feed must persist as verified source memory"
       );
     } finally {
       globalThis.fetch = originalFetch;

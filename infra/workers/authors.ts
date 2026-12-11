@@ -6112,8 +6112,15 @@ async function finalizeAndPersistAuthorRecord(
     incomingNext: params.nextArchiveUrls,
   });
 
+  const verifiedXIdentityUrls = Array.from(new Set(
+    persistedArticles
+      .filter((article) => article.x_article_verified === true)
+      .map((article) => extractXHandleFromAnyUrl(article.url))
+      .filter((handle): handle is string => Boolean(handle))
+      .map((handle) => `https://x.com/${handle}`)
+  ));
   const mergedSameAs = mergeSameAsWithIdentityRevalidation(
-    params.sameAs,
+    [...params.sameAs, ...verifiedXIdentityUrls],
     existingSameAsInputs,
     25
   );
@@ -6317,6 +6324,8 @@ async function enrichXAuthor(
     rawHandle: string | null;
     rawArticleUrl: string | null;
     existingAuthorId?: string | null;
+    seedFeedUrl?: string | null;
+    seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
   },
   env?: AuthorResolveEnv,
@@ -6547,6 +6556,47 @@ async function enrichXAuthor(
       )
     ) {
       appendArticle(sourceXArticle);
+    }
+  }
+
+  // Cross-platform cold-start evidence can merge a verified Medium/Substack/blog feed
+  // into an X-first author. The feed still has to prove exact target authorship itself;
+  // the curation link is only recall evidence, never truth.
+  const seedNativeFeedUrls = Array.from(new Set([
+    params.seedFeedUrl || "",
+    ...(params.seedFeedUrls || []),
+  ].map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5);
+  const seedNativeFeeds = await fetchVerifiedSeedNativeFeeds(seedNativeFeedUrls, displayName, false, feedUrl);
+  for (const seedNativeFeed of seedNativeFeeds) {
+    if (!feedUrl) feedUrl = seedNativeFeed.feedUrl;
+    if (!bio && seedNativeFeed.bio) bio = seedNativeFeed.bio;
+    if (!avatarUrl && seedNativeFeed.avatarUrl && !isLikelyLogoOrIconImageUrl(seedNativeFeed.avatarUrl, true)) {
+      avatarUrl = seedNativeFeed.avatarUrl;
+      source = "native_rss_feed";
+    }
+    fetchedPageUrls.push(seedNativeFeed.feedUrl);
+    layer1SourceFeeds = mergeAuthorSourceFeedReferences([
+      {
+        layer: "native_rss",
+        sourceUrl: seedNativeFeed.feedUrl,
+        feedUrl: seedNativeFeed.feedUrl,
+        rsshubRoute: null,
+      },
+    ], layer1SourceFeeds);
+    for (const a of seedNativeFeed.articles) {
+      appendArticle({
+        title: a.title,
+        url: a.url,
+        published_at: a.published_at,
+        summary: a.summary,
+        source_domain: extractArticleOwnDomain(a.url, "x.com"),
+        source_name: a.source_name || seedNativeFeed.title || displayName,
+        cover_image_url: a.cover_image_url,
+        content_kind: a.content_kind,
+        audio_url: a.audio_url ?? null,
+        evidence_url: seedNativeFeed.feedUrl,
+        evidence_source_url: seedNativeFeed.feedUrl,
+      });
     }
   }
 
@@ -6957,6 +7007,7 @@ async function enrichMultiAuthorWriter(
   params: {
     domain: string;
     rawAuthor: string;
+    rawHandle?: string | null;
     rawArticleUrl: string | null;
     preFetchedArticlePage?: { html: string; finalUrl: string } | null;
     existingAuthorId?: string | null;
@@ -8122,6 +8173,7 @@ async function enrichMultiAuthorWriter(
     {
       requestedDomain: domain,
       requestedAuthor: rawAuthor,
+      requestedHandle: normalizeTwitterHandle(params.rawHandle),
       domain,
       displayName: rawAuthor,
       isPersonalSite: false,
@@ -8168,6 +8220,7 @@ async function enrichPersonalSiteAuthor(
   params: {
     domain: string;
     rawAuthor: string;
+    rawHandle?: string | null;
     safeArticleUrl: string | null;
     homepagePage: { html: string; finalUrl: string } | null;
     articlePage: { html: string; finalUrl: string } | null;
@@ -8631,6 +8684,7 @@ async function enrichPersonalSiteAuthor(
     {
       requestedDomain: domain,
       requestedAuthor: rawAuthor,
+      requestedHandle: normalizeTwitterHandle(params.rawHandle),
       domain,
       displayName,
       isPersonalSite: true,
@@ -8698,6 +8752,8 @@ export async function enrichAuthorAndPersist(
         rawHandle,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
+        seedFeedUrl: params.feedUrl || null,
+        seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
       },
       env,
@@ -8721,6 +8777,7 @@ export async function enrichAuthorAndPersist(
       {
         domain,
         rawAuthor,
+        rawHandle,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
         existingProfileUrl: existingUgcRegistryRecord?.profile_url || null,
@@ -8865,6 +8922,7 @@ export async function enrichAuthorAndPersist(
     {
       domain,
       rawAuthor,
+      rawHandle,
       safeArticleUrl,
       homepagePage,
       articlePage,
