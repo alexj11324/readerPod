@@ -3043,6 +3043,149 @@ function ghostApiPostsToArticles(
   return articles;
 }
 
+interface SubstackArchivePost {
+  canonical_url?: string;
+  title?: string;
+  post_date?: string;
+  description?: string;
+  cover_image?: string;
+  type?: string;
+  publishedBylines?: Array<{ name?: string; is_primary?: boolean }>;
+  evidencePageUrl?: string;
+}
+
+const SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS = 15_000;
+const SUBSTACK_ARCHIVE_MAX_PAGES = Math.max(1, Math.ceil(MAX_PERSISTED_AUTHOR_ARTICLES / 12));
+
+function isSubstackHostedSite(domain: string, homepageHtml: string | null | undefined): boolean {
+  const host = normalizeRegistryDomain(domain);
+  if (host === "substack.com" || host.endsWith(".substack.com")) return true;
+  return typeof homepageHtml === "string" && homepageHtml.includes("substackcdn.com");
+}
+
+function substackArchiveEndpoint(canonicalOrigin: string, cursor: string | null): string | null {
+  try {
+    const url = new URL(`${canonicalOrigin.replace(/\/+$/, "")}/api/v1/archive`);
+    url.searchParams.set("sort", "new");
+    if (cursor) url.searchParams.set("cursor", cursor);
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function substackPostsToArticles(
+  posts: SubstackArchivePost[],
+  domain: string,
+  sourceName: string | null,
+  options: { isPersonalSite?: boolean; authorName?: string | null } | undefined,
+  evidencePageUrl: string
+): ResolvedAuthorArticle[] {
+  const targetName = normalizedExactPersonName(options?.authorName);
+  const canonicalHost = normalizeRegistryDomain(domain);
+  const articles: ResolvedAuthorArticle[] = [];
+  const seen = new Set<string>();
+  for (const post of posts) {
+    const rawLink = typeof post.canonical_url === "string" ? post.canonical_url.trim() : "";
+    if (!rawLink) continue;
+    const canonical = canonicalizeArticleUrlForDedup(rawLink);
+    if (!canonical || seen.has(canonical.toLowerCase())) continue;
+    try {
+      const postHost = normalizeRegistryDomain(new URL(canonical).hostname);
+      if (postHost !== canonicalHost && !postHost.endsWith(`.${canonicalHost}`)) continue;
+    } catch {
+      continue;
+    }
+    seen.add(canonical.toLowerCase());
+    // Substack archive responses carry first-party per-post byline objects
+    // (publishedBylines with name/handle/role). Exact normalized matching decides
+    // admission; coauthored posts admit the target but never erase the other bylines.
+    const bylineAuthors = (post.publishedBylines || [])
+      .map((byline) => (byline?.name || "").trim())
+      .filter((name) => name.length > 0);
+    if (targetName) {
+      const matched = bylineAuthors.some((name) => normalizedExactPersonName(name) === targetName);
+      if (!matched) continue;
+    }
+    const primaryByline = targetName
+      ? bylineAuthors.find((name) => normalizedExactPersonName(name) === targetName) || bylineAuthors[0] || null
+      : bylineAuthors[0] || null;
+    articles.push({
+      url: canonical,
+      title: (post.title || "").trim() || canonical,
+      author_name: primaryByline || (options?.authorName || "").trim() || null,
+      byline_authors: bylineAuthors.length > 0 ? bylineAuthors : undefined,
+      published_at: typeof post.post_date === "string" ? post.post_date : null,
+      summary: typeof post.description === "string" ? post.description.trim().slice(0, 500) : null,
+      cover_image_url: typeof post.cover_image === "string" ? post.cover_image : null,
+      source_domain: domain,
+      source_name: sourceName,
+      evidence_url: post.evidencePageUrl || evidencePageUrl,
+      evidence_source_url: post.evidencePageUrl || evidencePageUrl,
+    });
+  }
+  return articles;
+}
+
+async function discoverSubstackArchiveApiArticles(
+  canonicalOrigin: string,
+  domain: string,
+  sourceName: string | null,
+  options: { isPersonalSite?: boolean; authorName?: string | null } | undefined,
+  homepageHtml: string | null | undefined
+): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[] }> {
+  if (!isSubstackHostedSite(domain, homepageHtml)) {
+    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  }
+  const firstUrl = substackArchiveEndpoint(canonicalOrigin, null);
+  if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  const first = await fetchJsonWithTimeout(firstUrl, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
+  const firstJson = first?.json as { posts?: unknown; nextCursor?: unknown } | null;
+  if (!first || !firstJson || !Array.isArray(firstJson.posts)) {
+    // A failed first probe is not proof of a small archive: fail closed into the
+    // incomplete ledger so continuation waves can retry instead of freezing at the
+    // feed first-page cap.
+    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [firstUrl] };
+  }
+
+  const pages: Array<{ json: { posts?: unknown; nextCursor?: unknown }; finalUrl: string }> = [
+    { json: firstJson, finalUrl: first.finalUrl },
+  ];
+  const fetchedUrls: string[] = [];
+  const incompleteArchiveUrls: string[] = [];
+  let cursor = typeof firstJson.nextCursor === "string" && firstJson.nextCursor ? firstJson.nextCursor : null;
+  while (cursor && pages.length < SUBSTACK_ARCHIVE_MAX_PAGES) {
+    const url = substackArchiveEndpoint(canonicalOrigin, cursor);
+    if (!url) break;
+    const page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
+    const pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
+    if (!page || !pageJson || !Array.isArray(pageJson.posts)) {
+      // 429/timeout/network failure mid-pagination: the cursor chain is broken but NOT
+      // exhausted. Recording the failing page URL keeps the ledger honest; a later wave
+      // re-probes the archive rather than treating the partial recall as complete.
+      incompleteArchiveUrls.push(url);
+      break;
+    }
+    pages.push({ json: pageJson, finalUrl: page.finalUrl });
+    cursor = typeof pageJson.nextCursor === "string" && pageJson.nextCursor ? pageJson.nextCursor : null;
+    if (!Array.isArray(pageJson.posts) || (pageJson.posts as unknown[]).length === 0) break;
+  }
+
+  const posts: SubstackArchivePost[] = [];
+  for (const page of pages) {
+    const pagePosts = page.json.posts;
+    if (!Array.isArray(pagePosts)) continue;
+    fetchedUrls.push(page.finalUrl);
+    posts.push(...(pagePosts as SubstackArchivePost[]).map((post) => ({ ...post, evidencePageUrl: page.finalUrl })));
+  }
+  if (posts.length === 0) return { articles: [], fetchedUrls, incompleteArchiveUrls };
+  return {
+    articles: substackPostsToArticles(posts, domain, sourceName, options, canonicalOrigin),
+    fetchedUrls,
+    incompleteArchiveUrls,
+  };
+}
+
 async function discoverGhostApiArticles(
   canonicalOrigin: string,
   domain: string,
@@ -3229,6 +3372,20 @@ export async function discoverHtmlIndexArticlesWithPagination(
     fetchedUrls.push(...ghostIndex.fetchedUrls);
     nextArchiveUrls.push(...ghostIndex.incompleteArchiveUrls);
     appendUniqueExtracted(ghostIndex.articles, canonicalOrigin);
+  }
+
+  // Substack carries the same machine-readable exhaustive archive evidence as WP REST
+  // and the Ghost content API: a public cursor-paginated archive endpoint whose posts
+  // embed first-party publishedBylines. Feed-first-page harvesting alone would cap
+  // recall at ~20 posts on exactly the long-running independent publications Issue #12
+  // cares about; mid-pagination failure is ledgered as incomplete, never as exhausted.
+  {
+    const substackIndex = await discoverSubstackArchiveApiArticles(
+      canonicalOrigin, domain, sourceName, options, homepagePage?.html
+    );
+    fetchedUrls.push(...substackIndex.fetchedUrls);
+    nextArchiveUrls.push(...substackIndex.incompleteArchiveUrls);
+    appendUniqueExtracted(substackIndex.articles, canonicalOrigin);
   }
 
   if (countRelevantEditorialWorks() < MIN_SUFFICIENT_ARTICLES) {
@@ -6020,10 +6177,15 @@ function determineEnrichmentLayer(
 function determineEnrichmentStatus(
   avatarUrl: string | null,
   articleCount: number,
-  isPublicationPlaceholder: boolean
+  isPublicationPlaceholder: boolean,
+  archiveLedgerIncomplete: boolean = false
 ): AuthorEnrichmentStatus {
   if (isPublicationPlaceholder) return "partial";
-  if (avatarUrl && articleCount >= MIN_COMPLETED_ARTICLES) return "completed";
+  // "completed" means the pipeline finished AND no unresolved archive recall ledger
+  // remains. A non-empty next_archive_urls ledger (failed cursor page, unfetched
+  // pagination frontier) means recall is not provably exhaustive, so the record must
+  // stay partial and eligible for continuation regardless of how many works are cached.
+  if (!archiveLedgerIncomplete && avatarUrl && articleCount >= MIN_COMPLETED_ARTICLES) return "completed";
   if (avatarUrl || articleCount > 0) return "partial";
   return "partial";
 }
@@ -7472,7 +7634,7 @@ async function enrichXAuthor(
       deepDiscoveryAttempted: deepSearchAttempted,
       xArticleEnumerationComplete: handle ? xArticleEnumerationComplete : undefined,
       enrichmentLayer,
-      enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false),
+      enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false, nextArchiveUrls.length > 0),
       identityConflict: false,
       existingAuthorId: params.existingAuthorId,
       directArticleUrl: params.rawArticleUrl,
@@ -9024,7 +9186,7 @@ async function enrichMultiAuthorWriter(
         ),
       deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
-      enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
+      enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false, nextArchiveUrls.length > 0),
       // Wikipedia/Wikidata ambiguity only means those encyclopedia identifiers are not
       // trustworthy evidence for this writer. It is not by itself a conflict with the
       // publisher/feed evidence that verified the author.
@@ -9646,7 +9808,7 @@ async function enrichPersonalSiteAuthor(
       deepDiscoveryCompleted,
       deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
-      enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
+      enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false, nextArchiveUrls.length > 0),
       identityConflict,
       existingAuthorId: params.existingAuthorId,
       directArticleUrl: safeArticleUrl,
