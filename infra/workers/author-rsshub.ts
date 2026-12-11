@@ -81,6 +81,8 @@ export interface ParsedFeedDocument {
   bio: string | null;
   avatarUrl: string | null;
   authorName: string | null;
+  /** Exact feed-channel ownership metadata; not per-item byline evidence. */
+  channelIdentityNames?: string[];
   articles: Layer1Article[];
   distinctAuthors: string[];
   nextPageUrl?: string | null;
@@ -631,7 +633,11 @@ function feedUrlHasEponymousPersonalIdentityEvidence(targetAuthor: string, feedU
   }
 }
 
-function authorNamesMatchForFeed(targetAuthor: string, candidateAuthor: string, context?: { feedUrl?: string | null }): boolean {
+function authorNamesMatchForFeed(
+  targetAuthor: string,
+  candidateAuthor: string,
+  context?: { feedUrl?: string | null; channelIdentityNames?: string[] | null }
+): boolean {
   const normTarget = normalizedAuthorNameForFeed(targetAuthor);
   if (!normTarget) return false;
   const candidates = [candidateAuthor, ...candidateAuthor.split(/\s*(?:\||;|,|\/|&|\s+and\s+)\s*/i)];
@@ -643,12 +649,15 @@ function authorNamesMatchForFeed(targetAuthor: string, candidateAuthor: string, 
     const candidateTokens = normCandidate.split(/\s+/).filter(Boolean);
     // Single-name bylines are weak evidence on shared publications, but can verify a feed on an
     // eponymous personal domain (for example "scott" on scottaaronson.blog).
+    const channelProvesExactTarget = Boolean(
+      (context?.channelIdentityNames || []).some((name) => normalizedAuthorNameForFeed(name) === normTarget)
+    );
     return Boolean(
       candidateTokens.length === 1 &&
         targetTokens.length >= 2 &&
         candidateTokens[0] === targetTokens[0] &&
-        context?.feedUrl &&
-        feedUrlHasEponymousPersonalIdentityEvidence(targetAuthor, context.feedUrl)
+        (channelProvesExactTarget ||
+          (context?.feedUrl && feedUrlHasEponymousPersonalIdentityEvidence(targetAuthor, context.feedUrl)))
     );
   });
 }
@@ -666,12 +675,16 @@ export function isFeedAuthoredByTarget(
   const target = (authorName || "").trim();
   if (!target) return true;
 
+  if ((parsed.channelIdentityNames || []).some((name) => authorNamesMatchForFeed(target, name, { feedUrl: parsed.feedUrl }))) {
+    return true;
+  }
+
   const evidenceGroups = (parsed.authorEvidenceGroups || [])
     .map((group) => group.filter((name) => Boolean(name && name.trim())))
     .filter((group) => group.length > 0);
   if (evidenceGroups.length > 0) {
     const targetEntryCount = evidenceGroups.filter((group) =>
-      group.some((name) => authorNamesMatchForFeed(target, name, { feedUrl: parsed.feedUrl }))
+      group.some((name) => authorNamesMatchForFeed(target, name, { feedUrl: parsed.feedUrl, channelIdentityNames: parsed.channelIdentityNames }))
     ).length;
     if (targetEntryCount === 0) return false;
     if (parsed.distinctAuthors.length >= 3 && targetEntryCount * 2 < evidenceGroups.length) return false;
@@ -684,7 +697,7 @@ export function isFeedAuthoredByTarget(
   // at least one target-bearing entry before their items may enter the canonical bibliography.
   const evidenceNames = (parsed.authorEvidenceNames || []).filter((name) => Boolean(name && name.trim()));
   if (evidenceNames.length > 0) {
-    const matchCount = evidenceNames.filter((name) => authorNamesMatchForFeed(target, name, { feedUrl: parsed.feedUrl })).length;
+    const matchCount = evidenceNames.filter((name) => authorNamesMatchForFeed(target, name, { feedUrl: parsed.feedUrl, channelIdentityNames: parsed.channelIdentityNames })).length;
     if (matchCount === 0) return false;
     if (parsed.distinctAuthors.length >= 3 && matchCount * 2 < evidenceNames.length) return false;
     return true;
@@ -705,14 +718,14 @@ export function isFeedAuthoredByTarget(
 
 function layer1ArticleMatchesTargetByline(
   article: Layer1Article,
-  input: { authorName?: string | null; isPersonalSite: boolean }
+  input: { authorName?: string | null; isPersonalSite: boolean; channelIdentityNames?: string[] | null }
 ): boolean {
   const target = (input.authorName || "").trim();
   if (!target) return true;
   const explicitBylines = (article.byline_authors || []).filter((name) => Boolean(name && name.trim()));
   // Missing bylines are not negative evidence. Explicit conflicting bylines are.
   if (explicitBylines.length === 0) return true;
-  return explicitBylines.some((name) => authorNamesMatchForFeed(target, name, { feedUrl: article.evidence_url }));
+  return explicitBylines.some((name) => authorNamesMatchForFeed(target, name, { feedUrl: article.evidence_url, channelIdentityNames: input.channelIdentityNames }));
 }
 
 function filterLayer1ArticlesForTargetByline(
@@ -753,6 +766,7 @@ export function parseFeedDocument(
   const targetInput = {
     authorName: targetAuthor?.authorName,
     isPersonalSite: targetAuthor?.isPersonalSite === true,
+    channelIdentityNames: canonical.channel_identity_names || [],
   };
   for (const entry of canonical.entries) {
     authorEvidenceNames.push(...entry.authors);
@@ -796,6 +810,7 @@ export function parseFeedDocument(
     bio: cleanExcerpt(canonical.description, 450),
     avatarUrl: filterAvatar(canonical.avatar_url),
     authorName: canonical.author_name,
+    channelIdentityNames: canonical.channel_identity_names || [],
     articles,
     distinctAuthors: canonical.distinct_authors,
     nextPageUrl: canonical.next_page_url,

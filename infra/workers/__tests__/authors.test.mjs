@@ -3893,6 +3893,28 @@ describe("primary bibliography source provenance", () => {
     assert.equal(sharedHostParsed?.articles.length || 0, 0, "a first-name pseudonym alone must not verify on a non-eponymous host");
   });
 
+  it("uses exact channel copyright identity to link first-name newsletter bylines", () => {
+    const makeXml = (copyright) => `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Gwern.net Newsletter</title>${copyright}<item><title>May 2021 Gwern.net Newsletter</title><link>https://gwern.substack.com/p/may-2021-gwernnet-newsletter</link><dc:creator>gwern</dc:creator><pubDate>Fri, 11 Jun 2021 14:16:22 GMT</pubDate></item></channel></rss>`;
+    const verified = parseFeedDocument(
+      makeXml("<copyright>Gwern Branwen</copyright>"),
+      "https://gwern.substack.com/feed",
+      "application/rss+xml",
+      5,
+      { authorName: "Gwern Branwen", isPersonalSite: true }
+    );
+    assert.equal(verified?.articles.length, 1);
+    assert.deepEqual(verified?.channelIdentityNames, ["Gwern Branwen"]);
+
+    const unverified = parseFeedDocument(
+      makeXml(""),
+      "https://gwern.substack.com/feed",
+      "application/rss+xml",
+      5,
+      { authorName: "Gwern Branwen", isPersonalSite: true }
+    );
+    assert.equal(unverified?.articles.length || 0, 0, "the same first-name byline remains insufficient without exact channel identity evidence");
+  });
+
   it("parses real-world large newsletter feeds without truncating the XML document", () => {
     const padding = "x".repeat(600_000);
     const parsed = parseFeedDocument(

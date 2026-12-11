@@ -74,6 +74,8 @@ export interface CanonicalFeedDocument {
   site_url: string | null;
   avatar_url: string | null;
   author_name: string | null;
+  /** Feed-channel identity metadata (copyright/owner/feed author) used only for source ownership verification, never as per-item byline truth. */
+  channel_identity_names?: string[];
   next_page_url: string | null;
   distinct_authors: string[];
   entries: CanonicalFeedEntry[];
@@ -770,6 +772,14 @@ export function parseCanonicalFeed(
     normalizeAuthorLabel(itunesFeed?.author) ||
     normalizeAuthorLabel(dcFeed?.creators?.[0]) ||
     null;
+  const copyrightName = normalizeAuthorLabel(
+    (extractTextValue(feed.copyright) || "")
+      .replace(/[©℗]/g, " ")
+      .replace(/\bcopyright\b/gi, " ")
+      .replace(/\b(?:19|20)\d{2}\b/g, " ")
+      .replace(/\s+/g, " ")
+  );
+  const channelIdentityNames = dedupeStrings([authorName, copyrightName]);
 
   const atomFeedLinks = (feed.atom as { links?: Array<Record<string, unknown>> } | undefined)?.links || [];
   const nextAtomLink = atomFeedLinks.find((l) => String(l.rel || "").toLowerCase() === "next");
@@ -937,6 +947,7 @@ export function parseCanonicalFeed(
     site_url: siteUrl,
     avatar_url: avatarUrl,
     author_name: authorName,
+    channel_identity_names: channelIdentityNames,
     next_page_url: nextPageUrl,
     distinct_authors: Array.from(distinctAuthorSet),
     entries,
