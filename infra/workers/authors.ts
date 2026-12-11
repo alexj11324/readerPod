@@ -5349,6 +5349,7 @@ export async function discoverOfficialArchiveFeedArticles(
   feedUrls: string[];
   rsshubRoutes: string[];
   archiveUrls: string[];
+  nextArchiveUrls: string[];
   layers: Array<"rsshub" | "native_rss">;
   sourceFeeds: AuthorSourceFeedReference[];
 }> {
@@ -5358,6 +5359,7 @@ export async function discoverOfficialArchiveFeedArticles(
   const feedUrls: string[] = [];
   const rsshubRoutes: string[] = [];
   const archiveUrls: string[] = [];
+  const nextArchiveUrls: string[] = [];
   const layers: Array<"rsshub" | "native_rss"> = [];
   const sourceFeeds: AuthorSourceFeedReference[] = [];
   const seenArchiveKeys = new Set<string>();
@@ -5399,6 +5401,11 @@ export async function discoverOfficialArchiveFeedArticles(
         if (directArchivePage) {
           archiveHtml = directArchivePage.html;
           archiveFinalUrl = directArchivePage.finalUrl || rawArchiveUrl;
+        }
+      }
+      if (archiveHtml) {
+        for (const nextUrl of extractPaginationLinksFromHtml(archiveHtml, archiveFinalUrl, host)) {
+          if (!nextArchiveUrls.includes(nextUrl) && nextArchiveUrls.length < 20) nextArchiveUrls.push(nextUrl);
         }
       }
       const layer1 = await discoverAuthorViaLayer1(
@@ -5484,7 +5491,7 @@ export async function discoverOfficialArchiveFeedArticles(
     }
   }
 
-  return { articles, feedUrls, rsshubRoutes, archiveUrls, layers, sourceFeeds };
+  return { articles, feedUrls, rsshubRoutes, archiveUrls, nextArchiveUrls, layers, sourceFeeds };
 }
 
 function determineEnrichmentLayer(
@@ -7929,6 +7936,7 @@ async function enrichMultiAuthorWriter(
       effectiveLayer1Kind = independentArchiveFeeds.layers[0];
     }
     archiveSourceFeeds.push(...independentArchiveFeeds.sourceFeeds);
+    nextArchiveUrls.push(...independentArchiveFeeds.nextArchiveUrls.filter((url) => !nextArchiveUrls.includes(url)));
     for (const a of independentArchiveFeeds.articles) {
       appendArticle({
         title: a.title,
@@ -8365,6 +8373,7 @@ async function enrichMultiAuthorWriter(
           effectiveLayer1Kind = officialArchiveFeeds.layers[0];
         }
         archiveSourceFeeds.push(...officialArchiveFeeds.sourceFeeds);
+        nextArchiveUrls.push(...officialArchiveFeeds.nextArchiveUrls.filter((url) => !nextArchiveUrls.includes(url)));
         for (const a of officialArchiveFeeds.articles) {
           appendArticle({
             title: a.title,
@@ -9465,7 +9474,7 @@ export async function fetchIncrementalArchivePage(
 
     const finalUrl = resp.url || cleanUrl;
     const contentType = (resp.headers.get("content-type") || "").toLowerCase();
-    const rawText = (await resp.text()).slice(0, MAX_HTML_CHARS);
+    const rawText = (await resp.text()).slice(0, MAX_AUTHOR_ARCHIVE_HTML_CHARS);
     const trimmed = rawText.trimStart();
 
     const looksLikeFeed =
@@ -9523,7 +9532,7 @@ export async function fetchIncrementalArchivePage(
       finalUrl,
       pageDomain,
       context.isPersonalSite ? context.authorName : pageDomain,
-      { isPersonalSite: context.isPersonalSite }
+      { isPersonalSite: context.isPersonalSite, authorName: context.authorName }
     );
     const cleanHtmlArticles = rawHtmlArticles
       .filter((art) => isCleanAuthorWorkItem(art, cleanOptions))

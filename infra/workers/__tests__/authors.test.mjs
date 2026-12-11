@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   discoverOfficialArchiveFeedArticles,
   discoverHtmlIndexArticlesWithPagination,
+  fetchIncrementalArchivePage,
   discoverPersonalWebsiteForWriter,
   enrichAuthorAndPersist,
   didFetchPrimaryBibliographySource,
@@ -1161,7 +1162,7 @@ ${framedRows}
     const originalFetch = globalThis.fetch;
     const archiveUrl = "https://theweek.com/author/irenie-forshaw-the-week-uk";
     const padding = `<div aria-hidden="true">${"x".repeat(700_000)}</div>`;
-    const html = `<!doctype html><html><body>${padding}<li class="listing__item"><section><a href="https://theweek.com/health/deep-archive-work">Deep archive work</a><span>Irenie Forshaw, The Week UK</span><time datetime="2026-12-02T10:22:19Z">2 December 26</time></section></li></body></html>`;
+    const html = `<!doctype html><html><body>${padding}<li class="listing__item"><section><a href="https://theweek.com/health/deep-archive-work">Deep archive work</a><span>Irenie Forshaw, The Week UK</span><time datetime="2026-12-02T10:22:19Z">2 December 26</time></section></li><a rel="next" href="/author/irenie-forshaw-the-week-uk/page/2">Next</a></body></html>`;
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -1178,6 +1179,34 @@ ${framedRows}
       });
       assert.equal(result.articles[0]?.url, "https://theweek.com/health/deep-archive-work");
       assert.equal(result.articles[0]?.author_name, "Irenie Forshaw");
+      assert.deepEqual(result.nextArchiveUrls, ["https://theweek.com/author/irenie-forshaw-the-week-uk/page/2"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+
+  it("extracts exact author cards from deep incremental archive pages", async () => {
+    const originalFetch = globalThis.fetch;
+    const pageUrl = "https://theweek.com/author/irenie-forshaw-the-week-uk/page/2";
+    const padding = `<div aria-hidden="true">${"x".repeat(700_000)}</div>`;
+    const html = `<!doctype html><html><body>${padding}<li class="listing__item"><section><a href="https://theweek.com/culture/deep-page-two-work">Deep page two work</a><span>Irenie Forshaw, The Week UK</span><time datetime="2026-08-18T10:58:05Z">18 August 26</time></section></li><a rel="next" href="/author/irenie-forshaw-the-week-uk/page/3">Next</a></body></html>`;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === pageUrl) {
+          return new Response(html, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await fetchIncrementalArchivePage(pageUrl, {
+        authorId: "author-test",
+        authorName: "Irenie Forshaw",
+        domain: "theweek.com",
+        isPersonalSite: false,
+      });
+      assert.equal(result.articles[0]?.url, "https://theweek.com/culture/deep-page-two-work");
+      assert.deepEqual(result.discoveredNextUrls, ["https://theweek.com/author/irenie-forshaw-the-week-uk/page/3"]);
     } finally {
       globalThis.fetch = originalFetch;
     }
