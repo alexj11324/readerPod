@@ -5912,6 +5912,23 @@ function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): b
   // (retry wave re-requests the cursor) no matter how many works are already persisted.
   // Cost throttling still applies via retry_after/negative caching downstream.
   if (Array.isArray(record.next_archive_urls) && record.next_archive_urls.length > 0) return true;
+  // Open cross-platform bibliographic sources force revalidation independent of any count:
+  // an edge that is neither exhausted nor negative-verified nor structurally excluded is an
+  // ACTIVE OPEN source — including hydration_incomplete rows that must be retried. Without
+  // this a >20-work author with one dropped row would stay permanently partial.
+  const edges = Array.isArray((record as { cross_platform_evidence?: unknown[] }).cross_platform_evidence)
+    ? ((record as { cross_platform_evidence?: unknown[] }).cross_platform_evidence as Array<Record<string, unknown>>)
+    : [];
+  for (const edge of edges) {
+    if (!edge || typeof edge !== "object") continue;
+    const cause = typeof edge.incomplete_cause === "string" ? edge.incomplete_cause : "";
+    if (cause === "structurally_unsupported") continue;
+    const disposition = typeof edge.disposition === "string" ? edge.disposition : "";
+    if (disposition === "negative_verified" || disposition === "excluded_non_bibliographic") continue;
+    if (edge.corroborated === false) return true;
+    if (cause) return true;
+    if (edge.recall_exhausted !== true) return true;
+  }
   const editorialWorkCount = countEditorialBibliographyWorks(record.articles);
   const missingPortrait = !record.avatar_r2_key && !record.avatar_source_url;
   const needsBackfill = editorialWorkCount < MIN_SUFFICIENT_ARTICLES || missingPortrait;
