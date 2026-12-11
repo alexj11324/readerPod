@@ -113,9 +113,17 @@ function extractInitialRiver(html: string): {
 }
 
 function normalizeWork(node: Record<string, unknown>): AtlanticArchiveWork | null {
-  const title = typeof node.title === "string" ? node.title.trim() : "";
+  let title = typeof node.title === "string" ? node.title.trim() : "";
   const url = typeof node.url === "string" ? node.url.trim() : "";
-  if (!title || !url) return null;
+  if (!url) return null;
+  if (!title) {
+    // Blank-title nodes are real works (the API occasionally emits them); dropping
+    // them silently loses recall. Derive a fallback from the URL slug.
+    const slug = /\/archive\/\d{4}\/\d{2}\/([^/]+)\/\d+\/?$/.exec(url)?.[1]
+      ?? /\/([^/]+)\/\d+\/?$/.exec(url)?.[1]
+      ?? "";
+    title = slug.replace(/-/g, " ").replace(/\s+/g, " ").trim() || "untitled";
+  }
   const authorsRaw = Array.isArray(node.authors) ? node.authors : [];
   const authors = authorsRaw
     .map((a) => (a && typeof a === "object" ? String((a as Record<string, unknown>).displayName ?? "").trim() : ""))
