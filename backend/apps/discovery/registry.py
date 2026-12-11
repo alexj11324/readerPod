@@ -1035,6 +1035,79 @@ def _upsert_author_article_catalog_entry(
     return item, article
 
 
+def _remove_author_attribution(item: CatalogItem, article: CanonicalArticle, display_name: str) -> bool:
+    """Drop one author's attribution, returning True when no authors remain on the item."""
+    clean_name = display_name.strip().casefold()
+    remaining_item_authors = [
+        entry
+        for entry in item.authors or []
+        if str(entry.get("name", "") if isinstance(entry, dict) else entry).strip().casefold() != clean_name
+    ]
+    remaining_article_authors = [
+        entry for entry in article.authors or [] if str(entry).strip().casefold() != clean_name
+    ]
+    if len(remaining_item_authors) != len(item.authors or []):
+        item.authors = remaining_item_authors
+        item.save(update_fields=["authors", "updated_at"])
+    if len(remaining_article_authors) != len(article.authors or []):
+        article.authors = remaining_article_authors
+        article.save(update_fields=["authors", "updated_at"])
+    return not remaining_item_authors
+
+
+def _heal_stale_author_bibliography_catalog_items(author: AuthorProfile, catalog_item_ids: list[Any]) -> None:
+    """Remove catalog pollution superseded by an authoritative author bibliography snapshot.
+
+    Rows created solely by the author-bibliography backfill channel are reproducible metadata-only
+    projections of the author registry, not independent editorial evidence. When a healed snapshot
+    drops them (for example date-archive index pages or wrong-author noise), the long-term catalog
+    copy must be deleted or de-attributed as well — otherwise the catalog permanently contradicts
+    the registry it mirrors. Rows corroborated by any non-bibliography discovery evidence, rows
+    holding full/extracted content, and rows still attributed to other authors are never deleted;
+    only this author's stale attribution is removed.
+    """
+    if not catalog_item_ids:
+        return
+    items = (
+        CatalogItem.objects.filter(pk__in=catalog_item_ids)
+        .select_related("article")
+        .prefetch_related("discovery_evidence__source")
+    )
+    for item in items:
+        if item.rights_state != CatalogItem.RightsState.METADATA_ONLY:
+            continue
+        evidence_rows = list(item.discovery_evidence.all())
+        externally_corroborated = any(
+            row.curator_id is not None
+            or row.source is None
+            or row.source.discovery_method != AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+            for row in evidence_rows
+        )
+        if not evidence_rows:
+            externally_corroborated = True
+        article = item.article
+        attribution_empty = _remove_author_attribution(item, article, author.display_name)
+        if externally_corroborated or not attribution_empty:
+            continue
+        article_id = article.pk
+        item.delete()
+        if not CatalogItem.objects.filter(article_id=article_id).exists():
+            CanonicalArticle.objects.filter(pk=article_id).delete()
+
+
+def _reconcile_author_article_snapshot(author: AuthorProfile, seen_hashes: set[str]) -> None:
+    """Delete rows absent from an authoritative snapshot and heal their catalog projections."""
+    snapshot_rows = AuthorArticle.objects.filter(author=author)
+    if seen_hashes:
+        snapshot_rows = snapshot_rows.exclude(url_hash__in=seen_hashes)
+    stale_catalog_item_ids = [
+        catalog_item_id
+        for catalog_item_id in snapshot_rows.exclude(catalog_item_id=None).values_list("catalog_item_id", flat=True)
+    ]
+    snapshot_rows.delete()
+    _heal_stale_author_bibliography_catalog_items(author, stale_catalog_item_ids)
+
+
 @transaction.atomic
 def upsert_author_articles(
     author: AuthorProfile,
@@ -1117,7 +1190,7 @@ def upsert_author_articles(
 
     if not normalized_entries:
         if reconcile_snapshot:
-            AuthorArticle.objects.filter(author=author).delete()
+            _reconcile_author_article_snapshot(author, seen_hashes)
             if author.article_count != 0:
                 author.article_count = 0
                 author.save(update_fields=["article_count", "updated_at"])
@@ -1199,10 +1272,7 @@ def upsert_author_articles(
         # Edge/backend enrichment sends an authoritative bibliography snapshot, not a
         # pagination slice. Rows absent from that snapshot are stale healed noise and must not
         # survive forever in PostgreSQL. Incremental callers leave reconcile_snapshot=False.
-        snapshot_rows = AuthorArticle.objects.filter(author=author)
-        if seen_hashes:
-            snapshot_rows = snapshot_rows.exclude(url_hash__in=seen_hashes)
-        snapshot_rows.delete()
+        _reconcile_author_article_snapshot(author, seen_hashes)
 
     total_count = AuthorArticle.objects.filter(author=author).count()
     if author.article_count != total_count:

@@ -1605,6 +1605,104 @@ def test_authors_api_worker_snapshot_reconciles_stale_articles_and_identities(au
     assert not AuthorArticle.objects.filter(author_id=author_id).exists()
 
 
+def test_authors_api_snapshot_reconcile_heals_stale_bibliography_catalog_items(author_api_client):
+    author_id = uuid.uuid4()
+    noise_url = "https://slatestarcodex.example/2018/12"
+    work_url = "https://slatestarcodex.example/2018/12/real-essay"
+    payload = {
+        "author_id": str(author_id),
+        "display_name": "Scott Archive",
+        "domain": "slatestarcodex.example",
+        "is_personal_site": True,
+        "enrichment_layer": "edge_sync",
+        "enrichment_status": "ready",
+        "articles": [
+            {"title": "December 2018", "url": noise_url, "acquisition_layer": "wordpress_api"},
+            {"title": "A Real Essay", "url": work_url, "acquisition_layer": "wordpress_api"},
+        ],
+    }
+    dirty = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=payload,
+    )
+    assert dirty.status_code == 200
+    assert CatalogItem.objects.filter(canonical_url=noise_url).exists()
+    noise_article_id = CatalogItem.objects.get(canonical_url=noise_url).article_id
+    work_item_id = CatalogItem.objects.get(canonical_url=work_url).pk
+
+    cleaned_payload = dict(payload)
+    cleaned_payload["articles"] = [
+        {"title": "A Real Essay", "url": work_url, "acquisition_layer": "wordpress_api"},
+    ]
+    cleaned = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=cleaned_payload,
+    )
+    assert cleaned.status_code == 200
+    assert cleaned.json()["article_count"] == 1
+
+    # Metadata-only catalog rows created solely by the author-bibliography backfill are
+    # reproducible projections of the registry snapshot; superseded noise must not survive.
+    assert not CatalogItem.objects.filter(canonical_url=noise_url).exists()
+    assert not CanonicalArticle.objects.filter(pk=noise_article_id).exists()
+    assert CatalogItem.objects.filter(pk=work_item_id).exists()
+
+
+def test_authors_api_snapshot_reconcile_preserves_corroborated_catalog_items(author_api_client):
+    author_id = uuid.uuid4()
+    shared_url = "https://shared.example/essay"
+    payload = {
+        "author_id": str(author_id),
+        "display_name": "Casey Writer",
+        "domain": "shared.example",
+        "is_personal_site": True,
+        "enrichment_layer": "edge_sync",
+        "enrichment_status": "ready",
+        "articles": [
+            {"title": "Shared Essay", "url": shared_url, "acquisition_layer": "wordpress_api"},
+        ],
+    }
+    first = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=payload,
+    )
+    assert first.status_code == 200
+    item = CatalogItem.objects.get(canonical_url=shared_url)
+
+    # Corroborate the same canonical row through an independent daily-feed evidence channel.
+    feed_source = DiscoverySource.objects.create(
+        feed_url="https://shared.example/feed.xml",
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Shared Example Feed",
+        site_domain="shared.example",
+        discovery_method="daily_feed",
+    )
+    ArticleDiscoveryEvidence.objects.create(
+        catalog_item=item,
+        source=feed_source,
+        daily_run_date=timezone.now().strftime("%Y-%m-%d"),
+        evidence_url="https://shared.example/feed.xml",
+    )
+
+    emptied_payload = dict(payload)
+    emptied_payload["articles"] = []
+    emptied = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json=emptied_payload,
+    )
+    assert emptied.status_code == 200
+
+    # A row corroborated by real feed evidence is never deleted; only the stale attribution goes.
+    item.refresh_from_db()
+    assert item.authors == []
+    assert not AuthorArticle.objects.filter(author_id=author_id).exists()
+
+
 def test_author_identity_conflict_does_not_block_bibliography_sync(author_api_client):
     owner_id = uuid.uuid4()
     owner = AuthorProfile.objects.create(
