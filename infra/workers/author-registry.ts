@@ -94,6 +94,10 @@ export interface RegistryAuthorArticle {
   source_name?: string | null;
   content_kind?: AuthorContentKind;
   audio_url?: string | null;
+  /** First-party per-item byline names exactly as the source feed/API records them. This is
+   * the strongest authorship evidence the pipeline ever holds and must never be stripped:
+   * owner attribution is derived and fallible, explicit bylines are not. */
+  byline_authors?: string[];
   /** Exact public feed/archive entrance that surfaced this work; internal catalog provenance. */
   evidence_url?: string | null;
   /** Identity/profile/source page that led to the evidence feed or route. */
@@ -622,6 +626,9 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
       audioUrl: cleanAudioUrl,
     }),
     audio_url: cleanAudioUrl,
+    ...(Array.isArray(article.byline_authors) && article.byline_authors.length > 0
+      ? { byline_authors: article.byline_authors.map((name) => String(name).trim()).filter(Boolean).slice(0, 10) }
+      : {}),
     ...(cleanEvidenceUrl ? { evidence_url: cleanEvidenceUrl } : {}),
     ...(cleanEvidenceSourceUrl ? { evidence_source_url: cleanEvidenceSourceUrl } : {}),
     ...(article.x_article_verified === true ? { x_article_verified: true } : {}),

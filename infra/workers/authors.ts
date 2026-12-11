@@ -9232,10 +9232,24 @@ async function enrichPersonalSiteAuthor(
     source = "apple_touch_icon";
   }
 
+  // The explicitly requested writer is the identity being enriched and always outranks
+  // site structured data: a misconfigured schema (for example a Ghost homepage naming the
+  // site developer as author) is untrusted input that may corroborate the requested writer
+  // but must never replace them. Schema casing is only borrowed when it normalizes to the
+  // same person; otherwise the requested name stands as-is.
+  const requestedDisplayName = (rawAuthor || "").trim();
+  const schemaDisplayName = (signals.jsonLdAuthorName || "").trim();
+  const corroboratedSchemaName =
+    requestedDisplayName &&
+    schemaDisplayName &&
+    normalizedExactPersonName(schemaDisplayName) === normalizedExactPersonName(requestedDisplayName)
+      ? schemaDisplayName
+      : "";
   let displayName =
-    signals.jsonLdAuthorName ||
+    corroboratedSchemaName ||
+    requestedDisplayName ||
     wikipediaDisplayName ||
-    rawAuthor ||
+    schemaDisplayName ||
     mastodonDisplayName ||
     signals.ogSiteName ||
     signals.htmlAvatarImgAlt ||
@@ -9581,6 +9595,32 @@ async function enrichPersonalSiteAuthor(
     usedFirecrawl,
     homepagePage || articlePage || avatarUrl ? "native_signals" : "none"
   );
+
+  // Schema-driven identity conflicts are resolved — not merely suppressed — when the
+  // harvest itself rests on explicit first-party per-item bylines naming the requested
+  // writer: poisoned or misconfigured structured data (for example a Ghost homepage naming
+  // the site developer) is outvoted by the publication's own article-level authorship
+  // records. Owner-attributed articles never count here because they derive from the very
+  // ownership evidence the conflict calls into question; only explicit byline_authors do.
+  if (identityConflict && rawAuthor) {
+    const normalizedTarget = normalizedExactPersonName(rawAuthor);
+    const explicitTargetBylineWorks = finalArticles.filter((article) =>
+      (article.byline_authors || []).some((name) => normalizedExactPersonName(name) === normalizedTarget)
+    );
+    const explicitConflictingBylineWorks = finalArticles.filter((article) =>
+      (article.byline_authors || []).length > 0 &&
+      !(article.byline_authors || []).some((name) => normalizedExactPersonName(name) === normalizedTarget)
+    );
+    if (explicitTargetBylineWorks.length >= 3 && explicitConflictingBylineWorks.length === 0) {
+      capturePostHogEvent(
+        env,
+        "author_identity_conflict_resolved_by_byline_evidence",
+        { domain, author_hint: rawAuthor, exact_byline_works: explicitTargetBylineWorks.length },
+        ctx
+      );
+      identityConflict = false;
+    }
+  }
 
   return finalizeAndPersistAuthorRecord(
     {
