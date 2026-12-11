@@ -1926,7 +1926,12 @@ export async function saveAuthorRegistryRecord(
   let reconciledRecord = normalizedRecord;
   const loserAliasIds: string[] = [...(options.aliasAuthorIds || [])];
   try {
-    const incomingSameAs = filterCanonicalSameAsUrls(record.same_as, record.domain, record.is_personal_site);
+    // Person-level evidence only: reconciliation triggers exclusively on strong social
+    // identity anchors (verified profile URLs), never on publisher/author-archive links —
+    // namesakes at the same publisher share those structurally and must never merge.
+    const STRONG_PROFILE = /^https?:\/\/(?:www\.)?(?:bsky\.app\/profile\/[A-Za-z0-9.-]+|x\.com\/[A-Za-z0-9_]{1,15}\/?$|twitter\.com\/[A-Za-z0-9_]{1,15}\/?$|github\.com\/[A-Za-z0-9-]+\/?$)/i;
+    const incomingSameAs = filterCanonicalSameAsUrls(record.same_as, record.domain, record.is_personal_site)
+      .filter((url) => STRONG_PROFILE.test(url.replace(/\/+$/, "")));
     for (const canonicalUrl of incomingSameAs.slice(0, 8)) {
       const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
       const idxKey = await authorRegistrySameAsKey(canonUrl);
