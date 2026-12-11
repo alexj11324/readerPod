@@ -347,7 +347,14 @@ async function main() {
   done = true;
   await Promise.allSettled(workers);
 
+  // Bounded reconciliation sweep: converges any duplicate-live identities left by truly
+  // simultaneous distributed first-seed writes before measurement. Metrics go into the report.
+  const { reconcilePublisherEdgeDuplicateIdentities } = await import("../workers/author-registry.ts");
+  const sweepMetrics = await reconcilePublisherEdgeDuplicateIdentities(env);
+  console.log(`reconciliation sweep: ${JSON.stringify(sweepMetrics)}`);
+
   const report = await buildColdStartAdmissionReport(env);
+  if (report && typeof report === "object") report.reconciliation_sweep = sweepMetrics;
   const elapsed = Math.round((Date.now() - startedAt) / 1000);
   let rows = report?.rows || [];
   // Scope rows to the selected (state=queued) manifest entries only. The run manifest
