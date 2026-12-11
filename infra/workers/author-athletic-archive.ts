@@ -15,12 +15,17 @@ export interface AthleticWork {
 }
 
 export interface AthleticAuditRow {
-  page_index: number;
+  page: number;
   url: string;
   title: string;
   date: string | null;
+  date_source: "started_at" | "url_path" | "none";
   typename: string;
-  authors: string[];
+  content_kind: string;
+  display_byline: string;
+  visible_chad_exact: boolean;
+  archive_associated: boolean;
+  attribution_state: "sole_exact" | "explicit_cobyline" | "collective_archive_associated" | "true_mismatch" | "unresolved";
   counted: boolean;
   count_reason: string;
 }
@@ -126,24 +131,53 @@ export async function walkAthleticAuthorArchive(options: {
         rowsThisPage += 1;
         const permalink = typeof node.permalink === "string" ? node.permalink : "";
         const title = typeof node.title === "string" ? node.title : "";
+        const typename2 = typeof node.type === "string" ? (node.type as string) : typename;
+        const startedAt = typeof node.started_at === "string" && node.started_at ? node.started_at : null;
+        const urlEarly = permalink.startsWith("http") ? permalink : permalink ? `https://www.nytimes.com${permalink}` : "";
+        const urlDate = /athletic\/\d+\/(\d{4})\/(\d{2})\/(\d{2})\//.exec(urlEarly);
+        const dateValue = startedAt ?? (urlDate ? `${urlDate[1]}-${urlDate[2]}-${urlDate[3]}` : null);
+        const dateSource: "started_at" | "url_path" | "none" = startedAt ? "started_at" : urlDate ? "url_path" : "none";
         const author = node.author as Record<string, unknown> | undefined;
         const authorName = author
           ? `${typeof author.first_name === "string" ? author.first_name : ""} ${typeof author.last_name === "string" ? author.last_name : ""}`.trim()
           : "";
         const authors = authorName ? [authorName] : [];
-        const url = permalink.startsWith("http") ? permalink : permalink ? `https://www.nytimes.com${permalink}` : "";
+        const url = urlEarly;
         const dedupeKey = url || (typeof node.consumable_id === "string" ? `cid:${node.consumable_id}` : "");
-        // The Athletic joins co-authors into one display string ("Chad Graff and Josh Kendall").
-        const authorParts = authors.flatMap((a) => a.split(/\s+and\s+/i).map((p) => p.trim()).filter(Boolean));
-        const exactAuthor = authorParts.some((a) => normName(a) === target);
+        // The Athletic joins co-authors into one display string. Attribution states:
+        // sole_exact (only Chad) / explicit_cobyline (Chad among named people) /
+        // collective_archive_associated ("The Athletic NFL Staff", "X, Y and more"
+        // — Chad not visible but the row lives in his author archive; cannot be
+        // negative-proofed from the feed alone) / true_mismatch (explicit other people).
+        const displayByline = authorName;
+        const rawParts = authorName.split(/,|\s+and\s+/i).map((p) => p.trim()).filter(Boolean);
+        const isCollective = /staff|and more/i.test(authorName);
+        const chadVisible = rawParts.some((p) => normName(p) === target);
+        const otherPeopleVisible = rawParts.some((p) => normName(p) !== target && !/staff|and more/i.test(p));
+        let attributionState: "sole_exact" | "explicit_cobyline" | "collective_archive_associated" | "true_mismatch" | "unresolved";
+        if (chadVisible && rawParts.filter((p) => !/staff|and more/i.test(p)).length === 1) {
+          attributionState = "sole_exact";
+        } else if (chadVisible) {
+          attributionState = "explicit_cobyline";
+        } else if (isCollective) {
+          attributionState = "collective_archive_associated";
+        } else if (otherPeopleVisible) {
+          attributionState = "true_mismatch";
+        } else {
+          attributionState = "unresolved";
+        }
+        const contentKind = /discussion/i.test(typename2) ? "discussion" : /qanda|q&a/i.test(typename2) ? "qanda" : "article";
+        // Counted = explicit visible byline only (sole or co-byline). Collective rows are
+        // archive-associated but never counted as exact-author works without article-level proof.
+        const exactAuthor = attributionState === "sole_exact" || attributionState === "explicit_cobyline";
         let counted = false;
-        let reason = "no_url_or_key";
+        let reason = "no_url";
         if (dedupeKey && seen.has(dedupeKey)) {
           reason = "duplicate";
         } else if (!url) {
           reason = "no_url";
         } else if (!exactAuthor) {
-          reason = "author_mismatch";
+          reason = attributionState;
         } else {
           seen.add(dedupeKey);
           counted = true;
@@ -151,17 +185,17 @@ export async function walkAthleticAuthorArchive(options: {
           works.push({
             url,
             title: title || (/athletic\/\d+\/\d{4}\/\d{2}\/\d{2}\/([^/]+)/.exec(url)?.[1] || "untitled").replace(/-/g, " "),
-            published_at: typeof node.started_at === "string" && node.started_at
-              ? node.started_at
-              : (/athletic\/\d+\/(\d{4})\/(\d{2})\/(\d{2})\//.exec(url) ? `${/athletic\/\d+\/(\d{4})\/(\d{2})\/(\d{2})\//.exec(url)![1]}-${/athletic\/\d+\/(\d{4})\/(\d{2})\/(\d{2})\//.exec(url)![2]}-${/athletic\/\d+\/(\d{4})\/(\d{2})\/(\d{2})\//.exec(url)![3]}` : null),
-            typename: typeof node.type === "string" ? (node.type as string) : "article",
+            published_at: dateValue,
+            typename: contentKind,
             authors,
             consumable_id: typeof node.consumable_id === "string" ? (node.consumable_id as string) : null,
           });
         }
         options.auditRows?.push({
-          page_index: page, url, title, date: (typeof node.started_at === "string" && node.started_at) ? node.started_at : (/athletic\/\d+\/(\d{4})\/(\d{2})\/(\d{2})\//.exec(url)?.slice(1).join("-") ?? null),
-          typename: typeof node.type === "string" ? (node.type as string) : typename, authors, counted, count_reason: reason,
+          page, url, title, date: dateValue, date_source: dateSource,
+          typename: typename2, content_kind: contentKind, display_byline: displayByline,
+          visible_chad_exact: chadVisible, archive_associated: true,
+          attribution_state: attributionState, counted, count_reason: reason,
         });
       }
     }
