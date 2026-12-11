@@ -321,11 +321,16 @@ async function main() {
   }
   if (namesSpec && rows.length === 0) {
     // Regression mode has no manifest; report directly from registry records.
+    // Alias composite keys (x.com::name vs x.com::handle) point at the same canonical
+    // record — dedupe by author_id or the matrix double-counts one author as several.
     rows = [];
+    const seenAuthorIds = new Set();
     for (const [key, entry] of warmStore) {
       if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
       try {
         const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+        if (rec.author_id && seenAuthorIds.has(rec.author_id)) continue;
+        if (rec.author_id) seenAuthorIds.add(rec.author_id);
         const articles = Array.isArray(rec.articles) ? rec.articles : [];
         const editorial = articles.filter((a) => (a.content_kind || "article") !== "podcast" && (a.content_kind || "article") !== "video" && (a.content_kind || "article") !== "book");
         rows.push({
