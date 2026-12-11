@@ -8482,7 +8482,10 @@ async function enrichXAuthor(
       requestedHandle: handle,
       domain: effectiveDomain,
       displayName,
-      isPersonalSite: true,
+      // X is a multi-author host: writing the bare `x.com::__site__` key would let
+      // any two X authors overwrite each other's identity. Personal-site semantics
+      // apply only when discovery moved the effective domain to the author's own site.
+      isPersonalSite: effectiveDomain !== "x.com",
       avatarSourceUrl: avatarUrl,
       avatarSource: source,
       avatarLicense: inferDefaultAvatarLicense(source),
