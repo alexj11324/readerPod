@@ -7102,6 +7102,56 @@ async function runCrossPlatformEmployerDiscovery(options: {
     }
   }
 
+  // X Articles pass: author-controlled X presence surfaces long-form X articles.
+  // Numeric user id resolves from status/article evidence URLs (handle routes are
+  // publicly dead). Ordinary tweets never enter the bibliography.
+  try {
+    const xEvidenceUrls: string[] = [];
+    for (const link of options.sameAs || []) {
+      if (/(?:x\.com|twitter\.com)\/\w+\/(?:status|article)\/\d+/i.test(link || "")) xEvidenceUrls.push(link);
+    }
+    if (xEvidenceUrls.length > 0) {
+      const { resolveXNumericUserId, walkXArticles } = await import("./author-x-articles");
+      const resolved = await resolveXNumericUserId(xEvidenceUrls[0]);
+      if (resolved) {
+        const walk = await walkXArticles({
+          numericUserId: resolved.userId,
+          authorDisplayName: displayName,
+        });
+        if (walk.works.length > 0) {
+          for (const work of walk.works) {
+            appendArticle({
+              title: work.title,
+              url: work.url,
+              published_at: work.published_at,
+              byline_authors: [displayName],
+              content_kind: "article",
+              source_domain: "x.com",
+              evidence_source_url: xEvidenceUrls[0],
+            });
+          }
+          crossPlatformEvidence.push({
+            kind: "cross_platform_employer",
+            publication: "X",
+            publisher_domain: "x.com",
+            claim_text: `x-articles uid:${resolved.userId}`,
+            claim_source: xEvidenceUrls[0],
+            corroboration_url: `https://x.com/${resolved.screenName}`,
+            corroborated: true,
+            tense: "unknown",
+            verified_at: new Date().toISOString(),
+            recall_work_count: walk.works.length,
+            recall_exhausted: walk.exhausted,
+            recall_cursor: walk.lastCursor,
+            recall_failure: walk.failure === null ? "none" : "transient",
+          });
+        }
+      }
+    }
+  } catch {
+    // X evidence failure fails closed.
+  }
+
   return crossPlatformEvidence;
 }
 

@@ -121,3 +121,30 @@ export async function walkXArticles(options: {
   }
   return { works, exhausted: false, lastCursor: cursor, failure: "max_pages_exceeded", pagesWalked: pages };
 }
+/** Resolve a numeric user id from tweet/status evidence. Handle-based lookup is
+ * publicly dead (404); a known status URL embeds the author's numeric id. */
+export async function resolveXNumericUserId(
+  statusUrl: string,
+  fetchImpl?: FetchLike
+): Promise<{ userId: string; screenName: string } | null> {
+  const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const idMatch = /(?:status|article)\/(\d+)/.exec(statusUrl);
+  if (!idMatch) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    const resp = await impl(`${FX_API}/status/${idMatch[1]}`, { signal: controller.signal });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as Record<string, unknown>;
+    const tweet = (data.tweet ?? data) as Record<string, unknown>;
+    const author = tweet.author as Record<string, unknown> | undefined;
+    const userId = typeof author?.id === "string" ? author.id : typeof author?.id === "number" ? String(author.id) : null;
+    const screenName = typeof author?.screen_name === "string" ? (author.screen_name as string) : "";
+    return userId ? { userId, screenName } : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
