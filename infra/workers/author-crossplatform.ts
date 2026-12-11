@@ -171,11 +171,11 @@ export function resolvePublisherCandidates(claims: EmployerClaim[]): PublisherCa
 }
 
 export interface CrossPlatformEvidenceEdge {
-  kind: "cross_platform_employer";
+  kind: "cross_platform_employer" | "social_bio" | "social_post_link";
   publication: string;
   publisher_domain: string;
   claim_text: string;
-  claim_source: "author_owned_about" | "publisher_bio";
+  claim_source: string;
   corroboration_url: string | null;
   corroborated: boolean;
   tense: EmployerClaim["tense"];

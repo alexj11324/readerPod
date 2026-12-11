@@ -6623,6 +6623,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
   displayName: string;
   domain: string;
   homepageFinalUrl?: string | null;
+  sameAs?: string[];
   appendArticle: (article: ResolvedAuthorArticle) => void;
   seedSourceFeeds: AuthorSourceFeedReference[];
   fetchedPageUrls: string[];
@@ -6754,6 +6755,108 @@ async function runCrossPlatformEmployerDiscovery(options: {
       } catch {
         // Corroboration failure fails closed: no edge, no guess.
       }
+    }
+  }
+
+  // Bluesky identity pass (author-controlled social evidence): when sameAs links or the
+  // resolved profile surface a bsky.app handle whose displayName exactly matches, the bio's
+  // employer claims count as social_bio evidence and author-shared external links reveal
+  // other-platform candidates (e.g. Substack) as social_post_link candidates. Social posts
+  // never enter the bibliography — they are identity evidence only.
+  const bskyHandles = new Set<string>();
+  for (const link of options.sameAs || []) {
+    const m = /bsky\.app\/profile\/([a-z0-9.-]+)/i.exec(link || "");
+    if (m) bskyHandles.add(m[1]);
+  }
+  for (const handle of bskyHandles) {
+    try {
+      const { fetchBlueskyProfile, fetchBlueskyAuthorExternalLinks, extractSubstackCandidates } = await import("./author-bluesky-identity");
+      const profile = await fetchBlueskyProfile(handle);
+      if (!profile) continue;
+      const nameMatches = (profile.displayName || "").trim().toLowerCase().replace(/\s+/g, " ")
+        === displayName.trim().toLowerCase().replace(/\s+/g, " ");
+      if (!nameMatches) continue;
+      if (profile.description) {
+        const socialClaims = extractEmployerClaims(profile.description);
+        for (const claim of socialClaims) {
+          for (const candidate of resolvePublisherCandidates([claim]).slice(0, 2)) {
+            if (candidate.domain === domain || candidate.domain.endsWith(`.${domain}`) || domain.endsWith(`.${candidate.domain}`)) continue;
+            const classification: { failureStatus: number | null } = { failureStatus: null };
+            const corroborationUrl = await corroboratePublisherArchive(candidate, displayName, fetch, classification);
+            crossPlatformEvidence.push({
+              kind: "social_bio",
+              publication: candidate.publication,
+              publisher_domain: candidate.domain,
+              claim_text: claim.claimText,
+              claim_source: profile.profileUrl,
+              corroboration_url: corroborationUrl,
+              corroborated: corroborationUrl !== null,
+              tense: claim.tense,
+              verified_at: new Date().toISOString(),
+              ...(!corroborationUrl && classification.failureStatus
+                ? {
+                    incomplete_cause:
+                      classification.failureStatus === 403 || classification.failureStatus === 401
+                        ? "bot_blocked"
+                        : classification.failureStatus === 404 || classification.failureStatus === 410
+                          ? "archive_absent_or_adapter_unimplemented"
+                          : "transient_retry_pending",
+                    corroboration_failure_status: classification.failureStatus,
+                  }
+                : {}),
+            });
+            if (corroborationUrl) {
+              try {
+                const deepWalk = await walkPublisherDeepArchive({
+                  publisherDomain: candidate.domain,
+                  archiveUrl: corroborationUrl,
+                  authorDisplayName: displayName,
+                });
+                if (deepWalk) {
+                  for (const work of deepWalk.works) {
+                    appendArticle({
+                      title: work.title,
+                      url: work.url,
+                      published_at: work.published_at,
+                      byline_authors: work.authors,
+                      content_kind: /video/i.test((work as { typename?: string }).typename || "") ? "video" : /podcast|audio/i.test((work as { typename?: string }).typename || "") ? "podcast" : "article",
+                      source_domain: candidate.domain,
+                      evidence_source_url: corroborationUrl,
+                    });
+                  }
+                  const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
+                  edge.recall_work_count = deepWalk.works.length;
+                  edge.recall_exhausted = deepWalk.exhausted;
+                  edge.recall_cursor = deepWalk.exhausted ? null : deepWalk.lastCursor;
+                  edge.recall_failure = deepWalk.failure;
+                  if (deepWalk.exhausted) {
+                    fetchedPageUrls.push(`${deepWalk.adapter}://${candidate.domain}/api/v1/archive`);
+                  }
+                }
+              } catch {
+                // fail closed
+              }
+            }
+          }
+        }
+      }
+      // Author-shared external links: other-platform candidates (social_post_link evidence).
+      const links = await fetchBlueskyAuthorExternalLinks(handle);
+      for (const candidate of extractSubstackCandidates(links).slice(0, 3)) {
+        crossPlatformEvidence.push({
+          kind: "social_post_link",
+          publication: "Substack",
+          publisher_domain: "substack.com",
+          claim_text: candidate.url,
+          claim_source: candidate.evidence.postUrl,
+          corroboration_url: null,
+          corroborated: false,
+          tense: "unknown",
+          verified_at: new Date().toISOString(),
+        });
+      }
+    } catch {
+      // Bluesky evidence failure fails closed.
     }
   }
 
@@ -9430,6 +9533,7 @@ async function enrichMultiAuthorWriter(
     displayName: rawAuthor,
     domain,
     homepageFinalUrl: null,
+    sameAs: Array.from(observedSameAs),
     appendArticle: (article) => {
       // finalArticles is already materialized by this point in the multi-author path;
       // append directly with canonical-URL dedupe so cross-platform works actually
@@ -10085,6 +10189,7 @@ async function enrichPersonalSiteAuthor(
     displayName,
     domain,
     homepageFinalUrl: homepagePage?.finalUrl || null,
+    sameAs: Array.from(sameAs),
     appendArticle,
     seedSourceFeeds,
     fetchedPageUrls,
