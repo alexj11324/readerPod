@@ -5,6 +5,7 @@ import {
   catalogCandidateToColdStart,
   catalogCandidateToColdStartVariants,
   coldStartCandidateSeedArticleUrls,
+  dedupeColdStartCandidatesByStrongIdentity,
   splitCatalogBylineAuthorNames,
   fetchAlDailyCandidates,
   fetchBlueskyStarterPackCandidates,
@@ -533,6 +534,32 @@ describe("author cold-start selection", () => {
     for (const name of ["The Week UK", "OpenGrants Network", "Edu Reviews", "The DSR Network"]) {
       assert.ok(organizationRejections.some((entry) => entry.author_name === name), `${name} must not fill a natural-person cold-start slot`);
     }
+  });
+
+
+  it("deduplicates same-platform handle variants before cold-start selection", () => {
+    const candidate = (name, priority, articleUrl) => ({
+      seed_key: `medium:bellabittencourtvargas:${name.toLowerCase().replaceAll(" ", "-")}`,
+      author_name: name,
+      primary_domain: "medium.com",
+      primary_category: "medium",
+      discovery_channel: "medium_tag_rss",
+      handle: "bellabittencourtvargas",
+      profile_url: "https://medium.com/@bellabittencourtvargas",
+      feed_url: "https://medium.com/feed/@bellabittencourtvargas",
+      article_url: articleUrl,
+      evidence: [{ kind: "catalog_article", url: articleUrl }],
+      input_priority: priority,
+    });
+
+    const result = dedupeColdStartCandidatesByStrongIdentity([
+      candidate("Isabella B. Vargas", 20, "https://medium.com/@bellabittencourtvargas/older"),
+      candidate("Isabella Vargas", 10, "https://medium.com/@bellabittencourtvargas/newer"),
+    ]);
+
+    assert.equal(result.length, 1);
+    assert.equal(result[0].author_name, "Isabella Vargas");
+    assert.equal(result[0].evidence.length, 2);
   });
 
 
@@ -1920,10 +1947,11 @@ describe("author cold-start selection", () => {
       }
     );
     const nonRejected = manifest.entries.filter((entry) => entry.state !== "rejected");
-    const duplicates = manifest.entries.filter((entry) => entry.rejection_reason === "duplicate_cross_platform_identity");
     assert.equal(nonRejected.length, 1, "the second publication must not consume another effective author slot");
     assert.equal(nonRejected[0]?.canonical_author_id, authorId);
-    assert.equal(duplicates.length, 1);
+    const evidenceUrls = new Set((nonRejected[0]?.evidence || []).map((item) => item.url));
+    assert.ok(evidenceUrls.has("https://one.substack.com/feed"));
+    assert.ok(evidenceUrls.has("https://two.substack.com/feed"));
   });
 
   it("does not admit an existing registry author whose only work is a podcast guest appearance", async () => {

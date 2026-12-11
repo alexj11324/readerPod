@@ -3338,6 +3338,60 @@ function coldStartSourceLedgerKey(sourceName: string): string {
   return `${AUTHOR_COLD_START_MANIFEST_PREFIX}source-ledger/${sourceName}.json`;
 }
 
+
+function coldStartStrongIdentityKey(candidate: ColdStartCandidate): string {
+  const handle = (candidate.handle || "").trim().toLowerCase();
+  if (!handle) return "";
+  const category = candidate.primary_category || "unknown";
+  if (category === "medium" || category === "substack" || category === "x_articles") {
+    return `${category}:handle:${handle}`;
+  }
+  return "";
+}
+
+export function dedupeColdStartCandidatesByStrongIdentity(
+  candidates: readonly ColdStartCandidate[]
+): ColdStartCandidate[] {
+  const byIdentity = new Map<string, ColdStartCandidate>();
+  const output: ColdStartCandidate[] = [];
+  const mergeEvidence = (target: ColdStartCandidate, incoming: ColdStartCandidate) => {
+    const seen = new Set((target.evidence || []).map((item) => `${item.kind}:${item.url}`));
+    for (const item of incoming.evidence || []) {
+      const key = `${item.kind}:${item.url}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      target.evidence.push(item);
+    }
+  };
+  for (const candidate of candidates) {
+    const key = coldStartStrongIdentityKey(candidate);
+    if (!key) {
+      output.push(candidate);
+      continue;
+    }
+    const existing = byIdentity.get(key);
+    if (!existing) {
+      byIdentity.set(key, candidate);
+      output.push(candidate);
+      continue;
+    }
+    mergeEvidence(existing, candidate);
+    if ((candidate.input_priority || 999999) < (existing.input_priority || 999999)) {
+      const mergedEvidence = existing.evidence;
+      const mergedEvidenceKeys = new Set(mergedEvidence.map((item) => `${item.kind}:${item.url}`));
+      for (const item of candidate.evidence || []) {
+        const evidenceKey = `${item.kind}:${item.url}`;
+        if (!mergedEvidenceKeys.has(evidenceKey)) mergedEvidence.push(item);
+      }
+      const replacement = { ...candidate, evidence: mergedEvidence };
+      const index = output.indexOf(existing);
+      if (index >= 0) output[index] = replacement;
+      byIdentity.set(key, replacement);
+    }
+  }
+  return output;
+}
+
 function coldStartCandidateDedupeKey(candidate: ColdStartCandidate): string {
   return candidate.seed_key || `${candidate.primary_category}:${candidate.primary_domain}:${normalizeNameKey(candidate.author_name)}`;
 }
@@ -3358,7 +3412,7 @@ export function mergeColdStartSourceCandidates(
     reused += 1;
     if (merged.length >= maxCandidates) break;
   }
-  return { candidates: merged.slice(0, maxCandidates), ledger_reuse_count: reused };
+  return { candidates: dedupeColdStartCandidatesByStrongIdentity(merged).slice(0, maxCandidates), ledger_reuse_count: reused };
 }
 
 async function readColdStartSourceLedger(
@@ -3676,7 +3730,7 @@ export async function runColdStartAuthorSelection(
   inputErrors.push(...medium.errors.map((error) => `medium:${error}`));
 
   const maxSelections = Math.max(1, Math.min(AUTHOR_COLD_START_TARGET, options.maxSelections ?? AUTHOR_COLD_START_TARGET));
-  const selection = selectColdStartCandidates(rawCandidates, { ...AUTHOR_COLD_START_QUOTAS, ...(options.quotas || {}) }, maxSelections);
+  const selection = selectColdStartCandidates(dedupeColdStartCandidatesByStrongIdentity(rawCandidates), { ...AUTHOR_COLD_START_QUOTAS, ...(options.quotas || {}) }, maxSelections);
   const entries: ColdStartManifestEntry[] = [];
   const dedupedAuthorIds = new Set<string>();
   let queuedCount = 0;
