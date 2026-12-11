@@ -2726,8 +2726,25 @@ export function extractArticlesFromHtml(
     .replace(/<menu\b[^>]*>[\s\S]*?<\/menu>/gi, " ");
   const mainArticles = extractArticlesFromHtmlChunk(withoutChrome, pageUrl, domain, sourceName, options);
   attachArchiveCardAuthorEvidence(html, pageUrl, mainArticles, options?.authorName);
-  if (mainArticles.length >= 3) return mainArticles;
-  if (options?.isPersonalSite === false) return mainArticles;
+  // Attribution invariant enforced at the extraction boundary itself — every shallow HTML
+  // ingestion call site is covered systematically, not just one. On multi-author surfaces
+  // (isPersonalSite=false) a row is admissible ONLY when exact author evidence exists:
+  // exact author_name or exact byline match. Author archive pages carry sitewide and
+  // recommendation links; without this, related-story rows persist as wrong-author works
+  // (real Vox contamination: Kenny Torrella/Eric Levitz rows on Constance Grady's archive).
+  const enforceExactAttribution = (articles: ResolvedAuthorArticle[]): ResolvedAuthorArticle[] => {
+    if (options?.isPersonalSite !== false) return articles;
+    const target = normalizedExactPersonName(options?.authorName);
+    if (!target) return [];
+    return articles.filter((article) => {
+      if (normalizedExactPersonName(article.author_name) === target) return true;
+      const bylines = Array.isArray(article.byline_authors) ? article.byline_authors : [];
+      return bylines.some((name) => normalizedExactPersonName(name) === target);
+    });
+  };
+  const admittedMain = enforceExactAttribution(mainArticles);
+  if (admittedMain.length >= 3) return admittedMain;
+  if (options?.isPersonalSite === false) return admittedMain;
   const fallbackArticles = extractArticlesFromHtmlChunk(html, pageUrl, domain, sourceName, options);
   attachArchiveCardAuthorEvidence(html, pageUrl, fallbackArticles, options?.authorName);
   return fallbackArticles;
