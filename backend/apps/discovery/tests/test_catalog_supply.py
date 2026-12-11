@@ -28,6 +28,7 @@ from apps.discovery.models import (
 )
 from apps.discovery.registry import normalize_author_name
 from apps.extraction.policy import evaluate_extraction_policy
+from apps.extraction.security import canonicalize_url
 from apps.library.models import CanonicalArticle
 
 pytestmark = pytest.mark.django_db
@@ -501,6 +502,40 @@ def test_verified_replacement_feed_withdraws_deprecated_transport():
     assert us_edition.is_withdrawn is True
 
 
+def test_relive_sync_replaces_stale_compound_authors_with_clean_feed_authors():
+    curated = CURATED_SOURCES_BY_SLUG["aeon"]
+    seed_curated_sources(sources=[curated])
+    source = DiscoverySource.objects.get(feed_url=curated.feed_url)
+    _, existing_url_hash = canonicalize_url("https://aeon.co/essays/example")
+    article = CanonicalArticle.objects.create(
+        url_hash=existing_url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_type="article",
+        canonical_url="https://aeon.co/essays/example",
+        source_domain="aeon.co",
+        title="Example",
+        authors=["Written by Samira Shackle and read by Seyan Sarvan"],
+    )
+    CatalogItem.objects.create(
+        article=article,
+        source=source,
+        url_hash=existing_url_hash,
+        canonical_url="https://aeon.co/essays/example",
+        title="Example",
+        authors=[{"name": "Written by Samira Shackle and read by Seyan Sarvan", "slug": "dirty"}],
+        source_name=curated.name,
+        source_domain="aeon.co",
+    )
+
+    def fetcher(url: str, timeout: float) -> str:
+        return """<?xml version='1.0'?><rss version='2.0'><channel><title>Aeon</title><item><title>Example</title><link>https://aeon.co/essays/example</link><author>Written by Samira Shackle and read by Seyan Sarvan. Produced by Nicola Alexandrou.</author></item></channel></rss>"""
+
+    sync_discovery_supply(sources=[curated], http_get=fetcher)
+
+    item = CatalogItem.objects.get(url_hash=existing_url_hash)
+    assert item.authors == [{"name": "Samira Shackle", "slug": "samira-shackle"}]
+
+
 def test_live_sync_never_fetches_inactive_or_withdrawn_sources():
     curated = CURATED_SOURCES_BY_SLUG["dan-luu"]
     fetched_urls: list[str] = []
@@ -552,5 +587,13 @@ def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
         {"name": "Jan van Eijck", "slug": "jan-van-eijck"},
         {"name": "Rineke Verbrugge", "slug": "rineke-verbrugge"},
         {"name": "Dominik Klein", "slug": "dominik-klein"},
+    ]
+    assert _normalize_entry_authors({
+        "author": "Written by Imogen West-Knights and read by Nikki Patel. Produced by Nicola Alexandrou."
+    }) == [
+        {"name": "Imogen West-Knights", "slug": "imogen-west-knights"}
+    ]
+    assert _normalize_entry_authors({"author": "Adam G. Arian, Senior Lecturer Accounting & Finance, Australian Catholic University"}) == [
+        {"name": "Adam G. Arian", "slug": "adam-g-arian"}
     ]
 

@@ -83,7 +83,7 @@ def _strip_html(raw: str) -> str:
     return _WHITESPACE_RE.sub(" ", without_tags).strip()
 
 
-_NAME_TOKEN_RE = re.compile(r"^[^\W\d_][^\W\d_'’\-.]*$", re.UNICODE)
+_NAME_TOKEN_RE = re.compile(r"^[^\W\d_](?:[^\W\d_]|['’\-.])*$", re.UNICODE)
 _ROLE_OR_INSTITUTION_RE = re.compile(
     r"\b(?:phd|dr|professor|researcher|research|associate|assistant|fellow|director|editor|manager|"
     r"university|institute|center|centre|department|school|consumer|reports|illustrations?|produced|producer|production|read)\b",
@@ -559,7 +559,7 @@ def ingest_curated_feed(
                 if cover_image_url and not item.cover_image_url:
                     item.cover_image_url = cover_image_url
                     updated_fields.append("cover_image_url")
-                if authors and not item.authors:
+                if authors and item.authors != authors:
                     item.authors = authors
                     updated_fields.append("authors")
                 if normalized_topics and not item.topics:
