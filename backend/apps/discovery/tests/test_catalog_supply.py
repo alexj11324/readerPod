@@ -468,6 +468,18 @@ def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
     assert source.is_active is False
 
 
+def test_curated_seed_assigns_category_from_publication_model():
+    seed_curated_sources(sources=[
+        CURATED_SOURCES_BY_SLUG["aeon"],
+        CURATED_SOURCES_BY_SLUG["wait-but-why"],
+        CURATED_SOURCES_BY_SLUG["after-babel"],
+    ])
+
+    assert DiscoverySource.objects.get(feed_url=CURATED_SOURCES_BY_SLUG["aeon"].feed_url).source_category == DiscoverySource.SourceCategory.TRADITIONAL_MEDIA
+    assert DiscoverySource.objects.get(feed_url=CURATED_SOURCES_BY_SLUG["wait-but-why"].feed_url).source_category == DiscoverySource.SourceCategory.INDEPENDENT_BLOG
+    assert DiscoverySource.objects.get(feed_url=CURATED_SOURCES_BY_SLUG["after-babel"].feed_url).source_category == DiscoverySource.SourceCategory.SUBSTACK
+
+
 def test_verified_replacement_feed_withdraws_deprecated_transport():
     curated = CURATED_SOURCES_BY_SLUG["asimov-press"]
     deprecated = DiscoverySource.objects.create(

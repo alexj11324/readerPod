@@ -264,6 +264,21 @@ def default_fetch_feed(url: str, timeout: float = MAX_FEED_TIMEOUT_SECONDS) -> s
     return response.text
 
 
+def _curated_discovery_source_category(curated: CuratedSource) -> str:
+    host = normalize_domain(curated.domain)
+    feed_host = normalize_domain(urlsplit(curated.feed_url).hostname or "")
+    hosts = {host, feed_host}
+    if any(candidate == "medium.com" or candidate.endswith(".medium.com") for candidate in hosts):
+        return DiscoverySource.SourceCategory.MEDIUM
+    if any(candidate == "x.com" or candidate == "twitter.com" for candidate in hosts):
+        return DiscoverySource.SourceCategory.X_ARTICLES
+    if curated.kind == "newsletter" or any(candidate == "substack.com" or candidate.endswith(".substack.com") for candidate in hosts):
+        return DiscoverySource.SourceCategory.SUBSTACK
+    if curated.kind == "publisher":
+        return DiscoverySource.SourceCategory.TRADITIONAL_MEDIA
+    return DiscoverySource.SourceCategory.INDEPENDENT_BLOG
+
+
 def seed_curated_sources(
     sources: Sequence[CuratedSource] = CURATED_SOURCES,
     *,
@@ -285,6 +300,7 @@ def seed_curated_sources(
             feed_url=curated.feed_url,
             defaults={
                 "source_kind": DiscoverySource.SourceKind.RSS,
+                "source_category": _curated_discovery_source_category(curated),
                 "name": curated.name,
                 "site_domain": norm_domain,
                 "default_topics": list(curated.topics),
@@ -302,6 +318,7 @@ def seed_curated_sources(
             # Refresh descriptive metadata without reactivating withdrawn/paused sources
             # or overwriting operator-controlled polling/license state.
             discovery_source.source_kind = DiscoverySource.SourceKind.RSS
+            discovery_source.source_category = _curated_discovery_source_category(curated)
             discovery_source.name = curated.name
             discovery_source.site_domain = norm_domain
             discovery_source.default_topics = list(curated.topics)
@@ -309,6 +326,7 @@ def seed_curated_sources(
             discovery_source.save(
                 update_fields=[
                     "source_kind",
+                    "source_category",
                     "name",
                     "site_domain",
                     "default_topics",
