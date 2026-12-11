@@ -98,6 +98,12 @@ import {
   type AuthorRegistryRecord,
   type AuthorSourceFeedReference,
 } from "./author-registry";
+import {
+  corroboratePublisherArchive,
+  extractEmployerClaims,
+  resolvePublisherCandidates,
+  type CrossPlatformEvidenceEdge,
+} from "./author-crossplatform";
 
 export {
   DEFAULT_AUTHOR_PAGE_SIZE,
@@ -6644,6 +6650,7 @@ async function finalizeAndPersistAuthorRecord(
     existingAuthorId?: string | null;
     directArticleUrl?: string | null;
     persistToRegistry: boolean;
+    crossPlatformEvidence?: CrossPlatformEvidenceEdge[];
   },
   env: AuthorResolveEnv | undefined,
   ctx: ExecutionContext | undefined,
@@ -6993,6 +7000,9 @@ async function finalizeAndPersistAuthorRecord(
     source_feeds: mergedSourceFeeds,
     bio: resolvedBio,
     same_as: mergedSameAs,
+    ...(params.crossPlatformEvidence && params.crossPlatformEvidence.length > 0
+      ? { cross_platform_evidence: params.crossPlatformEvidence }
+      : {}),
     articles: persistedArticles,
     article_count: persistedArticles.length,
     fetched_page_urls: mergedLedgers.fetchedPageUrls,
@@ -9868,6 +9878,36 @@ async function enrichPersonalSiteAuthor(
     }
   }
 
+  // Closed-loop cross-platform identity discovery (Issue #12 v1 scope): parse
+  // employer/publication claims from the author-owned bio, corroborate each candidate
+  // against the publisher's own archive surface with exact-name role evidence, and
+  // persist the evidence edges. Aggregation/social pages never close the loop — only
+  // author-owned claims corroborated by publisher archives (or vice versa) do.
+  const crossPlatformEvidence: CrossPlatformEvidenceEdge[] = [];
+  if (bio) {
+    const employerClaims = extractEmployerClaims(bio);
+    const publisherCandidates = resolvePublisherCandidates(employerClaims).slice(0, 3);
+    for (const candidate of publisherCandidates) {
+      if (candidate.domain === domain || candidate.domain.endsWith(`.${domain}`) || domain.endsWith(`.${candidate.domain}`)) continue;
+      try {
+        const corroborationUrl = await corroboratePublisherArchive(candidate, displayName);
+        crossPlatformEvidence.push({
+          kind: "cross_platform_employer",
+          publication: candidate.publication,
+          publisher_domain: candidate.domain,
+          claim_text: candidate.claim.claimText,
+          claim_source: "author_owned_about",
+          corroboration_url: corroborationUrl,
+          corroborated: corroborationUrl !== null,
+          tense: candidate.claim.tense,
+          verified_at: new Date().toISOString(),
+        });
+      } catch {
+        // Corroboration failure fails closed: no edge, no guess.
+      }
+    }
+  }
+
   return finalizeAndPersistAuthorRecord(
     {
       requestedDomain: domain,
@@ -9876,6 +9916,7 @@ async function enrichPersonalSiteAuthor(
       domain,
       displayName,
       isPersonalSite: true,
+      crossPlatformEvidence,
       avatarSourceUrl: avatarUrl,
       avatarSource: source,
       avatarLicense,

@@ -137,6 +137,18 @@ export interface AuthorRegistryRecord {
    * auditing only). Additive discovery changes it, so clients must NEVER use it to
    * invalidate pagination state.
    */
+  /** Closed-loop cross-platform employer identity evidence edges. */
+  cross_platform_evidence?: Array<{
+    kind: string;
+    publication: string;
+    publisher_domain: string;
+    claim_text: string;
+    claim_source: string;
+    corroboration_url: string | null;
+    corroborated: boolean;
+    tense: string;
+    verified_at: string;
+  }>;
   works_snapshot_hash?: string;
   /**
    * Monotonic destructive-reconciliation revision. Bumps ONLY when a previously persisted
