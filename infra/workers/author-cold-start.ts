@@ -3260,9 +3260,12 @@ async function readColdStartSourceLedger(
     const parsed = await object.json() as { generated_at?: string; candidates?: ColdStartCandidate[] };
     const generatedAtMs = Date.parse(parsed.generated_at || "");
     if (!Number.isFinite(generatedAtMs) || Date.parse(nowIso) - generatedAtMs > COLD_START_SOURCE_LEDGER_MAX_AGE_MS) return [];
-    return (Array.isArray(parsed.candidates) ? parsed.candidates : []).filter((candidate) =>
-      candidate && typeof candidate.seed_key === "string" && typeof candidate.author_name === "string"
-    );
+    const nowMs = Date.parse(nowIso);
+    return (Array.isArray(parsed.candidates) ? parsed.candidates : []).filter((candidate) => {
+      if (!candidate || typeof candidate.seed_key !== "string" || typeof candidate.author_name !== "string") return false;
+      const observedMs = Date.parse(candidate.observed_at || "");
+      return !Number.isFinite(observedMs) || nowMs - observedMs <= COLD_START_SOURCE_LEDGER_MAX_AGE_MS;
+    });
   } catch {
     return [];
   }
