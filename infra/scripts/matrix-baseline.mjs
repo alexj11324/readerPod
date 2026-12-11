@@ -491,7 +491,7 @@ async function baselineNewYorker(seed) {
     const npRaw = typeof np === "string" && np ? np : (np && typeof np.url === "string" ? np.url : null);
     const npResolved = npRaw ? (npRaw.startsWith("http") ? npRaw : `https://www.newyorker.com${npRaw}`) : null;
     if (!npResolved) { chainEnded = true; break; } // pagination chain positively ended
-    if (npResolved === nextUrl) { chainEnded = true; break; } // chain positively terminates
+    if (npResolved === nextUrl) { failure = "cursor_not_advancing"; break; } // loop guard — never positive closure
     nextUrl = npResolved;
   }
   // Exhaustion semantics: the pagination CHAIN must positively end or the scan must cover

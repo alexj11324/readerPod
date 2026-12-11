@@ -126,12 +126,12 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         max(articleCount ?? 0, articles.count)
     }
 
-    /// Textual bibliography works (articles, newsletters, and verified long-form X Articles).
+    /// Textual bibliography works (articles, newsletters, verified long-form X Articles, discussions, Q&As — matching the server first-class text kind contract).
     /// Podcast/video appearances are useful supplemental works but must not satisfy the initial
     /// article-discovery target.
     public var writtenWorkCount: Int {
         articles.reduce(0) { count, article in
-            ["article", "newsletter", "x_article"].contains(article.normalizedContentKind) ? count + 1 : count
+            ["article", "newsletter", "x_article", "discussion", "qanda"].contains(article.normalizedContentKind) ? count + 1 : count
         }
     }
 
