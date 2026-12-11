@@ -25,6 +25,7 @@ import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
   AUTHOR_AVATAR_MAX_BYTES,
+  MAX_PERSISTED_AUTHOR_ARTICLES,
   authorRegistryByCompositeKey,
   authorRegistryByIdKey,
   authorRegistryPersonalSiteKey,
@@ -1062,7 +1063,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
   });
 
   it("never lets high-volume feed expansion crowd verified X Articles out of the merge cap", async () => {
-    const nativeRows = Array.from({ length: 200 }, (_, index) => ({
+    const nativeRows = Array.from({ length: MAX_PERSISTED_AUTHOR_ARTICLES - 15 }, (_, index) => ({
       title: `Developer documentation ${index}`,
       url: `https://developers.example/docs/${index}`,
       published_at: null,
@@ -1086,7 +1087,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     for (const [existing, incoming] of [[nativeRows, xRows], [xRows, nativeRows]]) {
       const result = await deduplicateAndMergeArticles(existing, incoming);
       assert.equal(result.merged.filter((article) => article.content_kind === "x_article").length, 15);
-      assert.equal(result.merged.length, 200);
+      assert.equal(result.merged.length, MAX_PERSISTED_AUTHOR_ARTICLES);
     }
   });
 
