@@ -8629,7 +8629,7 @@ async function enrichMultiAuthorWriter(
         authorName: rawAuthor,
         archiveUrls: independentArchiveUrls,
         maxArchives: 6,
-        maxArticlesPerArchive: MIN_SUFFICIENT_ARTICLES,
+        maxArticlesPerArchive: MAX_PERSISTED_AUTHOR_ARTICLES,
       },
       env
     );
@@ -9084,7 +9084,7 @@ async function enrichMultiAuthorWriter(
             archiveUrls: fc.sameAs.filter((archiveUrl) => extractArticleOwnDomain(archiveUrl, domain) !== domain),
             archiveHtmlByUrl: fc.archiveHtmlByUrl,
             maxArchives: 4,
-            maxArticlesPerArchive: MIN_SUFFICIENT_ARTICLES,
+            maxArticlesPerArchive: MAX_PERSISTED_AUTHOR_ARTICLES,
           },
           env
         );
