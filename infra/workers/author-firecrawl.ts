@@ -4204,6 +4204,7 @@ export async function verifyCrossWebCandidatesWithJev(
 
   const fallbackFor = (items: FirecrawlAuthorArticle[]): JevCrossWebVerificationResult => {
     const kept: FirecrawlAuthorArticle[] = [];
+    const fallbackUnevaluated: FirecrawlAuthorArticle[] = [];
     let rejected = 0;
     for (const c of items) {
       if (
@@ -4215,6 +4216,7 @@ export async function verifyCrossWebCandidatesWithJev(
       }
       if (hasMixedStructuredAuthorEvidence(c, context.authorName)) {
         unevaluated.push(c);
+        fallbackUnevaluated.push(c);
         continue;
       }
       // `unattributedFallback: "reject"` is not permission to invent a negative verdict when
@@ -4222,11 +4224,16 @@ export async function verifyCrossWebCandidatesWithJev(
       // missing/blocked evidence remains unevaluated so a later configured Jev pass can decide.
       if (options?.unattributedFallback !== "keep" && !hasExplicitAuthorAttribution(c, context.authorName)) {
         unevaluated.push(c);
+        fallbackUnevaluated.push(c);
         continue;
       }
       kept.push(c);
     }
-    return { usedJev: false, verifiedCount: 0, accepted: kept, rejectedCount: rejected, unevaluated: [], incomplete: false };
+    // Unresolved candidates are returned as unevaluated with incomplete=true: the caller's
+    // healed-set union (explicit ∪ accepted ∪ unevaluated) preserves them for a later
+    // configured pass. Returning unevaluated:[] here silently DROPPED rows when the model
+    // was unavailable — a destructive false-negative, exactly what the invariant forbids.
+    return { usedJev: false, verifiedCount: 0, accepted: kept, rejectedCount: rejected, unevaluated: fallbackUnevaluated, incomplete: fallbackUnevaluated.length > 0 };
   };
 
   const finish = (

@@ -124,6 +124,11 @@ export interface RegistryAuthorArticle {
   x_discovery_cursor?: string;
   /** Precision-strategy version at which this work's attribution was positively verified. */
   author_attribution_precision_version?: number;
+  /** Exact visible/shallow-card author evidence preserved through normalization — attribution
+   *  provenance distinguishing evidence-backed rows from unattributed rows. */
+  author_name?: string | null;
+  /** First-party Substack byline handle — namesake-safe platform-person key. */
+  substack_byline_handle?: string | null;
   /** Precision-strategy version whose evidence pass last failed to fetch this work's page. */
   author_attribution_evidence_attempted_version?: number;
 }
@@ -722,6 +727,9 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     ...(cleanXDiscoveryEndpoint ? { x_discovery_endpoint: cleanXDiscoveryEndpoint } : {}),
     ...(typeof article.x_discovery_cursor === "string" && article.x_discovery_cursor.trim()
       ? { x_discovery_cursor: article.x_discovery_cursor.trim() }
+      : {}),
+    ...(typeof article.substack_byline_handle === "string" && article.substack_byline_handle.trim()
+      ? { substack_byline_handle: article.substack_byline_handle.trim().toLowerCase() }
       : {}),
     ...(typeof article.author_attribution_precision_version === "number"
       ? { author_attribution_precision_version: article.author_attribution_precision_version }
