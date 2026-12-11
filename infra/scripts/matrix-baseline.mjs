@@ -1052,10 +1052,14 @@ const googleNewsCountsFor = (name) => {
   try {
     const ledger = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
     const candidates = Array.isArray(ledger.candidates) ? ledger.candidates : [];
-    const decodeFails = candidates.filter((c) =>
-      c && c.target_url == null && typeof c.decode_reason === "string" && c.decode_reason !== "google_news_decode_not_requested"
-    ).length;
-    return { candidates: candidates.length, decode_failures: decodeFails };
+    // Decode taxonomy truth: budget/circuit states are cost-control behavior (no decode
+    // attempt happened), NEVER decode failures. Only attempted failure classes count.
+    const ATTEMPTED_FAILURE = new Set(["google_news_decode_error", "google_news_decode_failed", "google_news_decode_missing_target", "decode_error", "decode_failed", "decode_missing_target", "decode_timeout"]);
+    const NOT_ATTEMPTED = new Set(["google_news_decode_not_requested", "google_news_decode_budget_exhausted", "google_news_decode_circuit_open", "not_requested", "budget_exhausted", "circuit_open"]);
+    const withReason = candidates.filter((c) => c && c.target_url == null && typeof c.decode_reason === "string" && c.decode_reason);
+    const decodeFails = withReason.filter((c) => ATTEMPTED_FAILURE.has(c.decode_reason) || (!NOT_ATTEMPTED.has(c.decode_reason))).length;
+    const decodeNotAttempted = withReason.filter((c) => NOT_ATTEMPTED.has(c.decode_reason)).length;
+    return { candidates: candidates.length, decode_failures: decodeFails, decode_not_attempted: decodeNotAttempted };
   } catch { return null; }
 };
 // Harness cost-instrumentation sidecar: written by coldstart-validation next to the R2 dump.
@@ -1120,6 +1124,7 @@ for (const seed of seeds) {
     row.google_news_invoked = gn !== null;
     row.google_news_candidate_count = gn ? gn.candidates : null;
     row.google_news_decode_failures = gn ? gn.decode_failures : null;
+    row.google_news_decode_not_attempted = gn ? gn.decode_not_attempted : null;
     row.error_counts_by_class = {
       http_429: /429/.test(wf || "") ? 1 : 0,
       http_5xx: /http_5\d\d/.test(wf || "") ? 1 : 0,
@@ -1223,9 +1228,10 @@ const persons = [...personMap.values()];
 const googleAgg = rows.reduce((acc, r) => ({
   candidates: acc.candidates + (r.google_news_candidate_count || 0),
   decode_failures: acc.decode_failures + (r.google_news_decode_failures || 0),
+  decode_not_attempted: acc.decode_not_attempted + (r.google_news_decode_not_attempted || 0),
   invoked_rows: acc.invoked_rows + (r.google_news_invoked === true ? 1 : 0),
   uninvoked_rows: acc.uninvoked_rows + (r.google_news_invoked === true ? 0 : 1),
-}), { candidates: 0, decode_failures: 0, invoked_rows: 0, uninvoked_rows: 0 });
+}), { candidates: 0, decode_failures: 0, decode_not_attempted: 0, invoked_rows: 0, uninvoked_rows: 0 });
 const artifact = {
   generated_at: cutoff,
   seed_count: seeds.length,
