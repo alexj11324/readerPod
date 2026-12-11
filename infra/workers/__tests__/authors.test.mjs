@@ -3373,6 +3373,60 @@ describe("primary bibliography source provenance", () => {
     }
   });
 
+  it("persists personal-site HTML archive provenance when no feed transport exists", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://jane-writer.example/" || url === "https://jane-writer.example") {
+          return new Response(
+            `<html><head><title>Jane Writer</title><meta name="author" content="Jane Writer"></head><body><h1>Jane Writer</h1><a href="/articles">Articles</a></body></html>`,
+            { status: 200, headers: { "content-type": "text/html" } }
+          );
+        }
+        if (url === "https://jane-writer.example/articles" || url === "https://jane-writer.example/articles/") {
+          return new Response(
+            `<html><body><main><article><a href="/essays/personal-archive-essay"><h2>Personal Archive Essay Long Title</h2></a><time datetime="2024-01-02">January 2, 2024</time></article></main></body></html>`,
+            { status: 200, headers: { "content-type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const store = new Map();
+      const bucket = {
+        async get(key) {
+          const value = store.get(key);
+          if (value === undefined) return null;
+          return {
+            async json() { return JSON.parse(value); },
+            async text() { return value; },
+            async arrayBuffer() { return new TextEncoder().encode(value).buffer; },
+          };
+        },
+        async put(key, value) { store.set(key, String(value)); },
+        async delete(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key); },
+      };
+      const payload = await enrichAuthorAndPersist(
+        {
+          domain: "jane-writer.example",
+          authorName: "Jane Writer",
+        },
+        { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" },
+        {}
+      );
+      const persisted = JSON.parse(store.get(`authors/by-id/${payload.author_id}.json`));
+      assert.ok(persisted.articles.some((article) => article.url === "https://jane-writer.example/essays/personal-archive-essay"));
+      assert.ok(
+        (persisted.source_feeds || []).some((source) =>
+          source.sourceUrl === "https://jane-writer.example/articles" && source.feedUrl === null
+        ),
+        "a feedless personal archive that produced surviving works must remain verified source memory"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("persists a probed publisher archive only after verified archive works survive filtering", async () => {
     const originalFetch = globalThis.fetch;
     try {

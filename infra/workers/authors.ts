@@ -2707,8 +2707,15 @@ export async function discoverHtmlIndexArticlesWithPagination(
   const nextArchiveUrls: string[] = [];
   const collectedArticles: ResolvedAuthorArticle[] = [];
   const collectedKeys = new Set<string>();
-  const appendUniqueExtracted = (items: ReadonlyArray<ResolvedAuthorArticle>) => {
-    for (const article of items) {
+  const appendUniqueExtracted = (items: ReadonlyArray<ResolvedAuthorArticle>, evidencePageUrl?: string | null) => {
+    for (const item of items) {
+      const article = evidencePageUrl
+        ? {
+            ...item,
+            evidence_url: item.evidence_url || evidencePageUrl,
+            evidence_source_url: item.evidence_source_url || item.evidence_url || evidencePageUrl,
+          }
+        : item;
       const canonical = canonicalizeArticleUrlForDedup(article.url) || article.url;
       const key = canonical.toLowerCase().replace(/\/+$/, "");
       if (!key || collectedKeys.has(key)) continue;
@@ -2734,7 +2741,7 @@ export async function discoverHtmlIndexArticlesWithPagination(
     if (!page) continue;
     fetchedUrls.push(targetUrls[i], page.finalUrl);
     nextArchiveUrls.push(...extractPaginationLinksFromHtml(page.html, page.finalUrl, domain));
-    appendUniqueExtracted(extractArticlesFromHtml(page.html, page.finalUrl, domain, sourceName, options));
+    appendUniqueExtracted(extractArticlesFromHtml(page.html, page.finalUrl, domain, sourceName, options), page.finalUrl);
     if (countRelevantEditorialWorks() >= MIN_SUFFICIENT_ARTICLES) break;
   }
 
@@ -2745,7 +2752,8 @@ export async function discoverHtmlIndexArticlesWithPagination(
     );
     if (countRelevantEditorialWorks() < MIN_COMPLETED_ARTICLES) {
       appendUniqueExtracted(
-        extractArticlesFromHtml(homepagePage.html, homepagePage.finalUrl, domain, sourceName, options)
+        extractArticlesFromHtml(homepagePage.html, homepagePage.finalUrl, domain, sourceName, options),
+        homepagePage.finalUrl
       );
     }
   }
@@ -8867,6 +8875,7 @@ async function enrichPersonalSiteAuthor(
   const currentDomainEditorialCount = countEditorialBibliographyWorks(
     articles.filter((article) => normalizeRegistryDomain(article.source_domain || extractArticleOwnDomain(article.url, domain)) === normalizedCurrentDomain)
   );
+  const htmlArchiveEvidenceUrls = new Set<string>();
   if (currentDomainEditorialCount < MIN_SUFFICIENT_ARTICLES) {
     const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
       canonicalOrigin,
@@ -8877,7 +8886,11 @@ async function enrichPersonalSiteAuthor(
     );
     fetchedPageUrls.push(...htmlIndex.fetchedUrls);
     nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
-    for (const a of htmlIndex.articles) appendArticle(a);
+    for (const a of htmlIndex.articles) {
+      const evidenceUrl = a.evidence_source_url || a.evidence_url || null;
+      if (evidenceUrl) htmlArchiveEvidenceUrls.add(evidenceUrl);
+      appendArticle(a);
+    }
   }
 
   for (const verifiedSeedArticle of await verifySeedXArticleUrls(params.seedArticleUrls)) {
@@ -8978,6 +8991,28 @@ async function enrichPersonalSiteAuthor(
       { domain, display_name: displayName, fallback_articles_count: finalArticles.length },
       ctx
     );
+  }
+
+  const transportSourceKeys = new Set(
+    [...(layer1.sourceFeeds || []), ...seedSourceFeeds]
+      .flatMap((sourceFeed) => [sourceFeed.sourceUrl, sourceFeed.feedUrl, sourceFeed.rsshubRouteSourceUrl])
+      .map((url) => url ? canonicalArticleMatchKey(url) : "")
+      .filter((url) => Boolean(url))
+  );
+  for (const archiveUrl of Array.from(htmlArchiveEvidenceUrls).slice(0, 3)) {
+    const archiveKey = canonicalArticleMatchKey(archiveUrl);
+    if (!archiveKey || transportSourceKeys.has(archiveKey)) continue;
+    const hasSurvivingArchiveWork = finalArticles.some((article) =>
+      (article.evidence_source_url || article.evidence_url ? canonicalArticleMatchKey(article.evidence_source_url || article.evidence_url || "") : "") === archiveKey
+    );
+    if (!hasSurvivingArchiveWork) continue;
+    seedSourceFeeds.push({
+      layer: "native_rss",
+      sourceUrl: archiveUrl,
+      feedUrl: null,
+      rsshubRoute: null,
+    });
+    transportSourceKeys.add(archiveKey);
   }
 
   const enrichmentLayer = determineEnrichmentLayer(
