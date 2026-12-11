@@ -6716,11 +6716,13 @@ async function runCrossPlatformEmployerDiscovery(options: {
   appendArticle: (article: ResolvedAuthorArticle) => void;
   seedSourceFeeds: AuthorSourceFeedReference[];
   fetchedPageUrls: string[];
+  nextArchiveUrls: string[];
 }): Promise<CrossPlatformEvidenceEdge[]> {
   const { bio, displayName, domain, homepageFinalUrl } = options;
   const appendArticle = options.appendArticle;
   const seedSourceFeeds = options.seedSourceFeeds;
   const fetchedPageUrls = options.fetchedPageUrls;
+  const nextArchiveUrls = options.nextArchiveUrls;
   const fetchWithTimeoutCrossPlatform = async (url: string, init: Record<string, unknown>) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
@@ -6832,8 +6834,14 @@ async function runCrossPlatformEmployerDiscovery(options: {
               edge.recall_exhausted = deepWalk.exhausted;
               edge.recall_cursor = deepWalk.exhausted ? null : deepWalk.lastCursor;
               edge.recall_failure = deepWalk.failure;
+              // Structured proof, never a fabricated URL: adapter-terminal walks record
+              // the real corroboration URL; truncated walks become retryable continuation.
               if (deepWalk.exhausted) {
-                fetchedPageUrls.push(`${deepWalk.adapter}://${candidate.domain}/api/v1/archive`);
+                fetchedPageUrls.push(corroborationUrl);
+              } else if (deepWalk.lastCursor) {
+                nextArchiveUrls.push(`deepwalk://${deepWalk.adapter}/${candidate.domain}?cursor=${encodeURIComponent(deepWalk.lastCursor)}`);
+              } else if (deepWalk.works.length > 0) {
+                nextArchiveUrls.push(`deepwalk://${deepWalk.adapter}/${candidate.domain}?resume=unknown`);
               }
             }
           } catch {
@@ -6928,8 +6936,20 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   edge.recall_exhausted = deepWalk.exhausted;
                   edge.recall_cursor = deepWalk.exhausted ? null : deepWalk.lastCursor;
                   edge.recall_failure = deepWalk.failure;
+                  // Structured proof, never a fabricated URL (second site).
+
                   if (deepWalk.exhausted) {
-                    fetchedPageUrls.push(`${deepWalk.adapter}://${candidate.domain}/api/v1/archive`);
+
+                    fetchedPageUrls.push(corroborationUrl);
+
+                  } else if (deepWalk.lastCursor) {
+
+                    nextArchiveUrls.push(`deepwalk://${deepWalk.adapter}/${candidate.domain}?cursor=${encodeURIComponent(deepWalk.lastCursor)}`);
+
+                  } else if (deepWalk.works.length > 0) {
+
+                    nextArchiveUrls.push(`deepwalk://${deepWalk.adapter}/${candidate.domain}?resume=unknown`);
+
                   }
                 }
               } catch {
@@ -7125,48 +7145,104 @@ async function runCrossPlatformEmployerDiscovery(options: {
   }
 
   // X Articles pass: author-controlled X presence surfaces long-form X articles.
-  // Numeric user id resolves from status/article evidence URLs (handle routes are
-  // publicly dead). Ordinary tweets never enter the bibliography.
+  // uid + official article total resolve from ONE x.com profile HTML fetch
+  // (rest_id + user_seed_tweet_count in the same User object); status/article URLs
+  // in sameAs are a fallback evidence path. Ordinary tweets never enter the
+  // bibliography. An X evidence edge is ALWAYS written — including zero-control
+  // completed-empty, incomplete, and uid_resolution_failed — so the states are
+  // never indistinguishable from "the pass never ran".
   try {
     const xEvidenceUrls: string[] = [];
+    const xProfileHandles: string[] = [];
     for (const link of options.sameAs || []) {
-      if (/(?:x\.com|twitter\.com)\/\w+\/(?:status|article)\/\d+/i.test(link || "")) xEvidenceUrls.push(link);
+      if (/(?:x\.com|twitter\.com)\/\w+\/(?:status|article)\/\d+/i.test(link || "")) {
+        xEvidenceUrls.push(link);
+        continue;
+      }
+      const profileMatch = /(?:x\.com|twitter\.com)\/([A-Za-z0-9_]{1,20})\/?$/i.exec((link || "").trim());
+      if (profileMatch && !/^(home|explore|search|settings|i|messages|notifications)$/i.test(profileMatch[1])) {
+        xProfileHandles.push(profileMatch[1]);
+      }
     }
-    if (xEvidenceUrls.length > 0) {
-      const { resolveXNumericUserId, walkXArticles } = await import("./author-x-articles");
-      const resolved = await resolveXNumericUserId(xEvidenceUrls[0]);
-      if (resolved) {
+    const xHandles = new Set<string>();
+    for (const h of xProfileHandles) xHandles.add(h);
+    if (xHandles.size > 0 || xEvidenceUrls.length > 0) {
+      const { resolveXNumericUserId, resolveXNumericUserIdFromProfile, walkXArticles } = await import("./author-x-articles");
+      // Prefer profile-HTML resolution: one fetch yields BOTH the numeric uid and the
+      // official article total (user_seed_tweet_count) needed for Tier-1 exhaustion.
+      let resolved: { userId: string; screenName: string; seedTweetCount: number | null } | null = null;
+      let resolutionPath = "none";
+      for (const handle of xHandles) {
+        const fromProfile = await resolveXNumericUserIdFromProfile(handle);
+        if (fromProfile) {
+          resolved = fromProfile;
+          resolutionPath = "profile_ssr";
+          break;
+        }
+      }
+      if (!resolved && xEvidenceUrls.length > 0) {
+        const fromStatus = await resolveXNumericUserId(xEvidenceUrls[0]);
+        if (fromStatus) {
+          resolved = { ...fromStatus, seedTweetCount: null };
+          resolutionPath = "status_evidence";
+        }
+      }
+      const xEdgeBase = {
+        kind: "cross_platform_employer" as const,
+        publication: "X",
+        publisher_domain: "x.com",
+        claim_source: xEvidenceUrls[0] || (xHandles.size > 0 ? `https://x.com/${[...xHandles][0]}` : ""),
+        corroboration_url: resolved ? `https://x.com/${resolved.screenName}` : null,
+        tense: "unknown" as const,
+        verified_at: new Date().toISOString(),
+      };
+      if (!resolved) {
+        crossPlatformEvidence.push({
+          ...xEdgeBase,
+          claim_text: "x-articles uid_resolution_failed",
+          corroborated: false,
+          recall_work_count: 0,
+          recall_exhausted: false,
+          recall_cursor: null,
+          recall_failure: "uid_resolution_failed",
+        });
+      } else {
+        const xAuditRows: Array<Record<string, unknown>> = [];
         const walk = await walkXArticles({
           numericUserId: resolved.userId,
           authorDisplayName: displayName,
+          officialArticleTotal: resolved.seedTweetCount,
+          auditRows: xAuditRows,
         });
-        if (walk.works.length > 0) {
-          for (const work of walk.works) {
-            appendArticle({
-              title: work.title,
-              url: work.url,
-              published_at: work.published_at,
-              byline_authors: [displayName],
-              content_kind: "article",
-              source_domain: "x.com",
-              evidence_source_url: xEvidenceUrls[0],
-            });
-          }
-          crossPlatformEvidence.push({
-            kind: "cross_platform_employer",
-            publication: "X",
-            publisher_domain: "x.com",
-            claim_text: `x-articles uid:${resolved.userId}`,
-            claim_source: xEvidenceUrls[0],
-            corroboration_url: `https://x.com/${resolved.screenName}`,
-            corroborated: true,
-            tense: "unknown",
-            verified_at: new Date().toISOString(),
-            recall_work_count: walk.works.length,
-            recall_exhausted: walk.exhausted,
-            recall_cursor: walk.lastCursor,
-            recall_failure: walk.failure === null ? "none" : "transient",
+        for (const work of walk.works) {
+          appendArticle({
+            title: work.title,
+            url: work.url,
+            published_at: work.published_at,
+            byline_authors: [displayName],
+            content_kind: "x_article",
+            source_domain: "x.com",
+            evidence_source_url: xEvidenceUrls[0] || `https://x.com/${resolved.screenName}`,
           });
+        }
+        crossPlatformEvidence.push({
+          ...xEdgeBase,
+          claim_text: `x-articles uid:${resolved.userId} official_total:${resolved.seedTweetCount ?? "unknown"} path:${resolutionPath}`,
+          corroborated: true,
+          recall_work_count: walk.works.length,
+          recall_exhausted: walk.exhausted,
+          recall_cursor: walk.lastCursor,
+          recall_failure: walk.failure === null ? "none" : walk.failure,
+          recall_official_total: resolved.seedTweetCount,
+          // High-cardinality truncation must never masquerade as complete: when the
+          // walk hits the page cap with a live cursor, the continuation state rides
+          // the evidence edge and the global incomplete ledger.
+          ...(walk.exhausted || walk.works.length === 0
+            ? {}
+            : { recall_incomplete_continuation: `x-articles uid:${resolved.userId} cursor:${walk.lastCursor ?? "none"}` }),
+        });
+        if (!walk.exhausted && walk.lastCursor) {
+          nextArchiveUrls.push(`x-articles://id:${resolved.userId}/articles?cursor=${encodeURIComponent(walk.lastCursor)}`);
         }
       }
     }
@@ -9860,6 +9936,7 @@ async function enrichMultiAuthorWriter(
     },
     seedSourceFeeds: archiveSourceFeeds,
     fetchedPageUrls,
+    nextArchiveUrls,
   });
 
   return finalizeAndPersistAuthorRecord(
@@ -10507,6 +10584,7 @@ async function enrichPersonalSiteAuthor(
     appendArticle,
     seedSourceFeeds,
     fetchedPageUrls,
+    nextArchiveUrls,
   });
 
   return finalizeAndPersistAuthorRecord(
