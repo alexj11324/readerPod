@@ -6763,6 +6763,11 @@ async function runCrossPlatformEmployerDiscovery(options: {
   seedSourceFeeds: AuthorSourceFeedReference[];
   fetchedPageUrls: string[];
   nextArchiveUrls: string[];
+  // Checkpoint consumption for the cross-platform X pass: uid-keyed cursors recovered
+  // from the prior record continuation ledger. Without this the non-X-first path
+  // restarts truncated X enumerations from page 0 on every revalidation wave and the
+  // ledger never drains.
+  xResumeCursors?: ReadonlyMap<string, string>;
 }): Promise<CrossPlatformEvidenceEdge[]> {
   const { bio, displayName, domain, homepageFinalUrl } = options;
   const appendArticle = options.appendArticle;
@@ -7296,6 +7301,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
           authorDisplayName: displayName,
           officialArticleTotal: resolved.seedTweetCount,
           auditRows: xAuditRows,
+          startCursor: options.xResumeCursors?.get(String(resolved.userId)) ?? null,
         });
         for (const work of walk.works) {
           appendArticle({
@@ -7726,13 +7732,16 @@ async function finalizeAndPersistAuthorRecord(
     ...(params.crossPlatformEvidence && params.crossPlatformEvidence.length > 0
       ? {
           cross_platform_evidence: (() => {
-            // Dedupe edges per publisher: multiple discovery paths (employer claims,
-            // bluesky links, primary dispatch) can corroborate the same platform. Keep
-            // the strongest version — corroborated+exhausted outranks open duplicates.
+            // Dedupe edges per bibliographic source identity (publisher domain), NOT per
+            // evidence kind: the same platform corroborated through employer claims,
+            // social bios, and primary dispatch is ONE bibliographic source. Splitting by
+            // kind leaves weak/open duplicates that would re-block closure even after the
+            // strongest edge exhausted the source. Keep the strongest version and merge
+            // the provenance claim kinds onto it.
             const byPublisher = new Map();
             for (const edge of params.crossPlatformEvidence) {
               if (!edge || typeof edge !== "object") continue;
-              const key = `${edge.kind}|${edge.publisher_domain}`;
+              const key = String(edge.publisher_domain || "").toLowerCase() || `${edge.kind}|unknown`;
               const existing = byPublisher.get(key);
               if (!existing) {
                 byPublisher.set(key, edge);
@@ -7829,10 +7838,18 @@ async function finalizeAndPersistAuthorRecord(
         if (edge.recall_exhausted === false) return true;
         return false;
       });
+      // Positive exhaustion consumes structured per-source closure, not just URL-shape
+      // regexes: a Tier-3 final-archive-positive adapter walk (Vox/New Yorker/Atlantic
+      // deep-walk edge with recall_exhausted), the X official-total enumeration closure,
+      // or any cross-platform edge that reached positive exhaustion all count as
+      // machine-verified bibliographic closure. The open-edge gate above already enforces
+      // per-source closure globally — a single platform's cursor API can never complete
+      // the author while another active source edge stays open.
+      const structuredPositiveClosure = edges.some((edge) => edge && edge.recall_exhausted === true);
       const positiveExhaustion =
         ledgerDrained &&
         !hasOpenCrossPlatformEdge &&
-        (walkedCursorApi || walkedPagination || params.deepDiscoveryCompleted === true);
+        (structuredPositiveClosure || walkedCursorApi || walkedPagination || params.deepDiscoveryCompleted === true);
       if (!positiveExhaustion) return inputStatus === "completed" ? "partial" : inputStatus;
       return "completed";
     })(),
@@ -8919,6 +8936,7 @@ async function enrichMultiAuthorWriter(
     existingSourceFeeds?: ReadonlyArray<AuthorSourceFeedReference> | null;
     substackResumeCursor?: string | null;
     deepwalkResumeCursor?: string | null;
+    xResumeCursors?: ReadonlyMap<string, string>;
     seedProfileUrl?: string | null;
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
@@ -10141,6 +10159,7 @@ async function enrichMultiAuthorWriter(
     domain,
     homepageFinalUrl: null,
     sameAs: Array.from(observedSameAs),
+    xResumeCursors: params.xResumeCursors,
     appendArticle: (article) => {
       // finalArticles is already materialized by this point in the multi-author path;
       // append directly with canonical-URL dedupe so cross-platform works actually
@@ -10297,6 +10316,8 @@ async function enrichPersonalSiteAuthor(
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
     substackResumeCursor?: string | null;
+    deepwalkResumeCursor?: string | null;
+    xResumeCursors?: ReadonlyMap<string, string>;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -10880,6 +10901,7 @@ async function enrichPersonalSiteAuthor(
     seedSourceFeeds,
     fetchedPageUrls,
     nextArchiveUrls,
+    xResumeCursors: params.xResumeCursors,
   });
 
   return finalizeAndPersistAuthorRecord(
@@ -10988,6 +11010,18 @@ export async function enrichAuthorAndPersist(
     }
     return null;
   })();
+  const existingXResumeCursors = (() => {
+    const cursors = new Map<string, string>();
+    const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
+      ? resumeLedgerRecord.next_archive_urls
+      : [];
+    for (const entry of ledger) {
+      if (typeof entry !== "string") continue;
+      const m = /^x-articles:\/\/id:(\d+)\/articles\?cursor=(.+)$/.exec(entry);
+      if (m) cursors.set(m[1], decodeURIComponent(m[2]));
+    }
+    return cursors;
+  })();
 
   if (isXHost(domain)) {
     return enrichXAuthor(
@@ -11036,6 +11070,7 @@ export async function enrichAuthorAndPersist(
         seedArticleUrls: params.seedArticleUrls || [],
         substackResumeCursor: existingSubstackResumeCursor,
         deepwalkResumeCursor: existingDeepwalkResumeCursor,
+        xResumeCursors: existingXResumeCursors,
       },
       env,
       ctx,
