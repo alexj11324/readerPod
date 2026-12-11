@@ -7051,12 +7051,42 @@ async function finalizeAndPersistAuthorRecord(
       // Paginated archive feeds walked beyond page one count as positive evidence too:
       // the walk either reached its definitive end or the remaining pages would sit in the
       // recall ledger, which already forces partial on its own.
-      const walkedArchiveApi = mergedLedgers.fetchedPageUrls.some((url) =>
-        /\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive|[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
+      const walkedCursorApi = mergedLedgers.fetchedPageUrls.some((url) =>
+        /\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive/.test(url)
       );
-      if (walkedArchiveApi || params.deepDiscoveryCompleted === true) return "completed";
-      return "partial";
+      const walkedPagination = mergedLedgers.fetchedPageUrls.some((url) =>
+        /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
+      );
+      // Positive-exhaustion requires the walk to have actually terminated: a non-empty
+      // next-archive ledger means recall is unfinished regardless of how deep the walk
+      // got. Walking to page 2 alone never proves reaching the final page; it only counts
+      // when the ledger is empty (the walk produced no further pages). Cursor/official
+      // APIs additionally count as tier-1/tier-2 evidence of a machine-readable archive.
+      const ledgerDrained = mergedLedgers.nextArchiveUrls.length === 0;
+      const positiveExhaustion =
+        ledgerDrained &&
+        (walkedCursorApi || walkedPagination || params.deepDiscoveryCompleted === true);
+      if (!positiveExhaustion) return "partial";
+      return "completed";
     })(),
+    ...((() => {
+      const walkedCursorApi = mergedLedgers.fetchedPageUrls.some((url) =>
+        /\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive/.test(url)
+      );
+      const walkedPagination = mergedLedgers.fetchedPageUrls.some((url) =>
+        /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
+      );
+      const evidence = mergedLedgers.nextArchiveUrls.length === 0
+        ? walkedCursorApi
+          ? "cursor_or_official_api_exhausted"
+          : walkedPagination
+            ? "final_page_reached"
+            : params.deepDiscoveryCompleted === true
+              ? "deep_discovery_completed"
+              : null
+        : null;
+      return evidence ? { exhaustion_evidence: evidence } : {};
+    })()),
     identity_conflict: identityConflict,
     cached_at: nowIso,
     updated_at: nowIso,

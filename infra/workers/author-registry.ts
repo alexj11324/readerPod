@@ -137,6 +137,10 @@ export interface AuthorRegistryRecord {
    * auditing only). Additive discovery changes it, so clients must NEVER use it to
    * invalidate pagination state.
    */
+  /** Positive-exhaustion evidence backing a "completed" enrichment status, persisted
+   *  for auditability: cursor_or_official_api_exhausted | final_page_reached |
+   *  deep_discovery_completed. Absent when recall is partial/window-capped. */
+  exhaustion_evidence?: string;
   /** Closed-loop cross-platform employer identity evidence edges. */
   cross_platform_evidence?: Array<{
     kind: string;
