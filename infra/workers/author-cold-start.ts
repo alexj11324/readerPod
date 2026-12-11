@@ -4679,6 +4679,11 @@ export interface ColdStartAdmissionRow {
   unresolved_direct_article_url: string | null;
   missing_fields: string[];
   discovery_evidence: ColdStartEvidence[];
+  /** Retryable continuation audit: non-empty means positive exhaustion was never proven. */
+  next_archive_count: number;
+  next_archive_urls: string[];
+  /** Structured continuation states parsed from namespaced ledger tokens when present. */
+  continuation_states: Array<{ adapter: string; domain: string; cursor: string | null; kind: string }>;
 }
 
 export interface ColdStartAdmissionReport {
@@ -4771,6 +4776,9 @@ export async function buildColdStartAdmissionReport(
         unresolved_direct_article_url: null,
         missing_fields: baseMissing,
         discovery_evidence: entry.evidence || [],
+        next_archive_count: 0,
+        next_archive_urls: [],
+        continuation_states: [],
       };
     }
 
@@ -4848,6 +4856,19 @@ export async function buildColdStartAdmissionReport(
       source_feed_count: sourceFeeds.length,
       x_timeline_source_feed_count: sourceFeeds.filter(isXTimelineColdStartSourceFeed).length,
       unresolved_direct_article_url: record?.unresolved_direct_article_url || null,
+      next_archive_count: Array.isArray(record?.next_archive_urls) ? record.next_archive_urls.length : 0,
+      next_archive_urls: Array.isArray(record?.next_archive_urls) ? record.next_archive_urls : [],
+      continuation_states: (Array.isArray(record?.next_archive_urls) ? record.next_archive_urls : [])
+        .filter((url) => /^(?:deepwalk|x-articles):\/\//.test(url))
+        .map((url) => {
+          const m = /^(deepwalk|x-articles):\/\/([^/]+)\/([^?]+)(?:\?cursor=([^&]+))?/.exec(url);
+          return {
+            kind: m ? m[1] : "unknown",
+            adapter: m ? m[2] : "unknown",
+            domain: m ? m[3] : "unknown",
+            cursor: m && m[4] ? decodeURIComponent(m[4]) : null,
+          };
+        }),
       missing_fields: currentMissingFields,
       discovery_evidence: entry.evidence || [],
     };
