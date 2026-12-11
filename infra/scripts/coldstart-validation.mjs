@@ -357,6 +357,16 @@ async function main() {
           editorial_work_count: editorial.length,
           total_work_count: articles.length,
           incomplete_archive_urls: rec.next_archive_urls || rec.incomplete_archive_urls || [],
+          next_archive_count: (rec.next_archive_urls || []).length,
+          next_archive_urls: rec.next_archive_urls || [],
+          continuation_states: (rec.cross_platform_evidence || [])
+            .filter((e) => e && (e.recall_incomplete_continuation || (e.recall_exhausted === false && e.recall_cursor)))
+            .map((e) => ({
+              publisher_domain: e.publisher_domain,
+              continuation: e.recall_incomplete_continuation || null,
+              cursor: e.recall_cursor || null,
+              failure: e.recall_failure || null,
+            })),
         });
       } catch {
         // skip malformed records
