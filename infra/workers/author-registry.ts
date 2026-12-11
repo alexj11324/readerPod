@@ -1014,10 +1014,37 @@ function mergeRegistryArticlePair(
       : normDateMs >= 315532800000
         ? norm.published_at
         : null;
+  // Byline provenance precedence: first-party publishedBylines (exact author arrays) are
+  // audit-critical metadata, not fill-when-null decoration. The side carrying MORE byline
+  // information always wins regardless of merge order — an RSS row with no bylines must
+  // never shadow the API adapter's exact publishedBylines row for the same work.
+  const prevBylines = Array.isArray(prev.byline_authors) ? prev.byline_authors.filter(Boolean) : [];
+  const normBylines = Array.isArray(norm.byline_authors) ? norm.byline_authors.filter(Boolean) : [];
+  // Union exact byline names case-insensitively: coauthor arrays from first-party
+  // publishedBylines must never be dropped, and a shallow row's empty list never
+  // suppresses the rich row. Order follows first-seen provenance.
+  const seenBylineKeys = new Set<string>();
+  const unionBylines: string[] = [];
+  for (const name of [...prevBylines, ...normBylines]) {
+    const key = String(name).trim().toLowerCase().replace(/\s+/g, " ");
+    if (!key || seenBylineKeys.has(key)) continue;
+    seenBylineKeys.add(key);
+    unionBylines.push(String(name).trim());
+  }
+  const mergedBylines = unionBylines.length > 0 ? unionBylines : undefined;
+  const prevAny = prev as { author_name?: string | null };
+  const normAny = norm as { author_name?: string | null };
+  const mergedAuthorName =
+    prevAny.author_name && prevAny.author_name.trim()
+      ? prevAny.author_name
+      : normAny.author_name && normAny.author_name.trim()
+        ? normAny.author_name
+        : prevAny.author_name ?? normAny.author_name ?? null;
   return {
     ...prev,
     title: mergedTitle,
     url: preferIncomingUrl ? norm.url : prev.url,
+    byline_authors: mergedBylines,
     published_at: mergedPublishedAt,
     summary: prev.summary ?? norm.summary,
     cover_image_url: prev.cover_image_url ?? norm.cover_image_url,
