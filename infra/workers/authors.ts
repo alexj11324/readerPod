@@ -6050,7 +6050,10 @@ export async function discoverOfficialArchiveFeedArticles(
   sourceFeeds: AuthorSourceFeedReference[];
 }> {
   const maxArchives = input.maxArchives ?? 2;
-  const maxArticlesPerArchive = input.maxArticlesPerArchive ?? 20;
+  // 20 was the exact-N completion fingerprint: a feed serving hundreds of archive items
+  // must be harvested to the persistence budget, not the first page. The ledger and
+  // continuation machinery bound cost across waves; recall must not be pre-capped here.
+  const maxArticlesPerArchive = input.maxArticlesPerArchive ?? MAX_PERSISTED_AUTHOR_ARTICLES;
   const articles: Layer1Article[] = [];
   const feedUrls: string[] = [];
   const rsshubRoutes: string[] = [];

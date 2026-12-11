@@ -25,7 +25,7 @@
 
 import { parseHTML } from "linkedom/worker";
 import { parseCanonicalFeed } from "./feed-parser";
-import { canonicalizeArticleUrlForDedup } from "./author-registry";
+import { canonicalizeArticleUrlForDedup, MAX_PERSISTED_AUTHOR_ARTICLES } from "./author-registry";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import { isOriginThrottleOpen, noteOriginHttpResult, withOriginConcurrency } from "./origin-throttle";
@@ -146,7 +146,7 @@ export interface Layer1AuthorDiscoveryResult {
 export function mergeLayer1AuthorDiscoveryResults(
   primary: Layer1AuthorDiscoveryResult,
   supplemental: Layer1AuthorDiscoveryResult | null,
-  maxArticles = LAYER1_MAX_ARTICLES
+  maxArticles = MAX_PERSISTED_AUTHOR_ARTICLES
 ): Layer1AuthorDiscoveryResult {
   if (!supplemental) return primary;
   const seenArticleUrls = new Set(
@@ -794,7 +794,11 @@ export function parseFeedDocument(
   maxArticles: number = LAYER1_MAX_ARTICLES,
   targetAuthor?: { authorName?: string | null; isPersonalSite?: boolean }
 ): ParsedFeedDocument | null {
-  const limit = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, maxArticles));
+  // LAYER1_MAX_ARTICLES is the default budget for lightweight feed discovery, not a
+  // ceiling on caller-supplied budgets: author bibliography recall callers pass
+  // MAX_PERSISTED_AUTHOR_ARTICLES because capping a 500-item author archive feed at 30
+  // is exactly the exact-30 completion fingerprint Issue #12 forbids.
+  const limit = Math.max(1, maxArticles);
   const scanLimit = 1000;
   const canonical = parseCanonicalFeed(rawText, feedUrl, {
     contentType,
@@ -1680,7 +1684,10 @@ async function discoverAuthorViaLayer1FirstHit(
   input: Layer1AuthorDiscoveryInput,
   env?: RssHubEnv
 ): Promise<Layer1AuthorDiscoveryResult> {
-  const maxArticles = input.maxArticles ?? LAYER1_MAX_ARTICLES;
+  // Bibliography recall defaults to the persistence budget: a 30-item default cap on
+  // author archive feeds is the exact-30 completion fingerprint Issue #12 forbids.
+  // Lightweight discovery callers can still pass an explicit smaller maxArticles.
+  const maxArticles = input.maxArticles ?? MAX_PERSISTED_AUTHOR_ARTICLES;
   const transport = resolveRssHubTransport(env);
 
   // Discover author profile URL dynamically from article HTML if not already provided
