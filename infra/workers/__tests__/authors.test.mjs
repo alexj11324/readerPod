@@ -32,6 +32,7 @@ import {
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
 import { decodeGoogleNewsArticleUrlDirect, decodeGoogleNewsTargetsBatch } from "../google-news.ts";
+import { withOriginConcurrency } from "../origin-throttle.ts";
 
 describe("article URL normalization", () => {
   it("treats feed-source decoration on the same article path as the direct input", async () => {
@@ -1105,6 +1106,37 @@ ${framedRows}
     }
   });
 
+
+
+  it("starts feed fetch timeouts after queued origin access begins", async () => {
+    const originalFetch = globalThis.fetch;
+    const host = `lazy-feed-timeout-${Date.now()}.example.com`;
+    let releaseBlocker;
+    const blockerGate = new Promise((resolve) => { releaseBlocker = resolve; });
+    const blocker = withOriginConcurrency(`https://${host}/block`, () => blockerGate);
+    try {
+      globalThis.fetch = async (input, init) => {
+        if (init?.signal?.aborted) throw new Error("aborted_before_network");
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === `https://${host}/feed`) {
+          return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><title>Writer Feed</title><item><title>Real Essay</title><link>https://${host}/real-essay</link><author>Jane Writer</author></item></channel></rss>`, {
+            status: 200,
+            headers: { "content-type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const resultPromise = fetchAndParseFeed(`https://${host}/feed`, { timeoutMs: 20, maxArticles: 1 });
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      releaseBlocker();
+      const result = await resultPromise;
+      assert.equal(result?.articles[0]?.title, "Real Essay");
+      await blocker;
+    } finally {
+      releaseBlocker();
+      globalThis.fetch = originalFetch;
+    }
+  });
 
 
   it("keeps exact author evidence card-local instead of borrowing neighboring bylines", () => {

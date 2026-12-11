@@ -1380,7 +1380,10 @@ export async function fetchAndParseFeed(
   if (options.signal?.aborted) return null;
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? FEED_FETCH_TIMEOUT_MS;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const armTimeout = () => {
+    if (!timer) timer = setTimeout(() => controller.abort(), timeoutMs);
+  };
   const onExternalAbort = () => controller.abort();
   options.signal?.addEventListener("abort", onExternalAbort, { once: true });
   try {
@@ -1416,16 +1419,19 @@ export async function fetchAndParseFeed(
       if (!validated.ok) return null;
       currentUrl = validated.url.toString();
       if (isOriginThrottleOpen(currentUrl)) return null;
-      const resp = await withOriginConcurrency(currentUrl, () => fetch(currentUrl, {
-        method: "GET",
-        redirect: "manual",
-        signal: controller.signal,
-        headers: {
-          "User-Agent": USER_AGENT,
-          Accept:
-            "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.1",
-        },
-      }));
+      const resp = await withOriginConcurrency(currentUrl, () => {
+        armTimeout();
+        return fetch(currentUrl, {
+          method: "GET",
+          redirect: "manual",
+          signal: controller.signal,
+          headers: {
+            "User-Agent": USER_AGENT,
+            Accept:
+              "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.1",
+          },
+        });
+      });
       if (resp.status >= 300 && resp.status < 400) {
         const location = resp.headers.get("location");
         await resp.body?.cancel().catch(() => {});
@@ -1462,7 +1468,7 @@ export async function fetchAndParseFeed(
   } catch {
     return null;
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
     options.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
