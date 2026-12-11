@@ -893,16 +893,28 @@ export function mergePaginationLedgers(input: {
 
   const nextArchiveUrls: string[] = [];
   const nextSet = new Set<string>();
+  let nextOverflow = false;
   for (const list of [input.existingNext, input.incomingNext]) {
     if (!Array.isArray(list)) continue;
     for (const raw of list) {
       const canon = normalizeArchivePageUrl(raw);
       if (!canon || fetchedSet.has(canon) || nextSet.has(canon)) continue;
+      if (nextArchiveUrls.length >= MAX_NEXT_ARCHIVE_URLS) {
+        // Never silently drop continuation entries: a truncated tail would let the
+        // drain check (next_archive_urls.length === 0) pass on an unfinished deep
+        // archive. Overflow pins a permanent retryable marker instead — it is never
+        // in fetchedPageUrls, so the ledger can never falsely drain and the author
+        // stays retryable-incomplete until a structured checkpoint merge shrinks it.
+        nextOverflow = true;
+        break;
+      }
       nextSet.add(canon);
       nextArchiveUrls.push(canon);
-      if (nextArchiveUrls.length >= MAX_NEXT_ARCHIVE_URLS) break;
     }
-    if (nextArchiveUrls.length >= MAX_NEXT_ARCHIVE_URLS) break;
+    if (nextOverflow) break;
+  }
+  if (nextOverflow) {
+    nextArchiveUrls.push("ledger-overflow://unmerged-archive-continuation");
   }
 
   return { fetchedPageUrls, nextArchiveUrls };
