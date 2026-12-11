@@ -1925,26 +1925,47 @@ export async function saveAuthorRegistryRecord(
   // race — the later save always reconciles the loser.
   let reconciledRecord = normalizedRecord;
   const loserAliasIds: string[] = [...(options.aliasAuthorIds || [])];
+  const incomingWinnerIds = new Set<string>();
   try {
     // Person-level evidence only: reconciliation triggers exclusively on strong social
     // identity anchors (verified profile URLs), never on publisher/author-archive links —
     // namesakes at the same publisher share those structurally and must never merge.
     const STRONG_PROFILE = /^https?:\/\/(?:www\.)?(?:bsky\.app\/profile\/[A-Za-z0-9.-]+|x\.com\/[A-Za-z0-9_]{1,15}\/?$|twitter\.com\/[A-Za-z0-9_]{1,15}\/?$|github\.com\/[A-Za-z0-9-]+\/?$)/i;
+    // Publisher-edge reverse resolution: if a verified edge from an existing canonical
+    // author corroborates THIS domain+name, that author is the winner — even when neither
+    // side carries a discoverable shared social URL (real Substack/print cross-seed case).
+    // Person-level safeguard: the edge itself was corroborated at evidence time, and the
+    // exact-name slug must match, so unrelated namesakes at the same publisher never merge.
+    const edgeDomain = normalizeRegistryDomain(record.domain || "");
+    const edgeSlug = normalizeAuthorKeySlug(record.display_name || record.normalized_name || "");
+    if (edgeDomain && edgeSlug) {
+      const edgeKey = `authors/by-publisher-edge/${edgeDomain}/${edgeSlug}.json`;
+      const edgeObj = await bucket.get(edgeKey);
+      if (edgeObj) {
+        const edgePtr = (await edgeObj.json()) as { author_id?: string };
+        const edgeWinnerId = typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
+        if (edgeWinnerId && edgeWinnerId !== normalizedRecord.author_id.toLowerCase()) {
+          const winnerObj2 = await bucket.get(authorRegistryByIdKey(edgeWinnerId));
+          if (winnerObj2) {
+            const winnerParsed2 = (await winnerObj2.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
+            if (winnerParsed2 && typeof winnerParsed2.alias_of !== "string" && typeof winnerParsed2.author_id === "string") {
+              // Same merge path as the strong-anchor hit below — handled by injecting the
+              // winner into the same flow: emulate a same_as hit via the winner id.
+              incomingWinnerIds.add(edgeWinnerId);
+            }
+          }
+        }
+      }
+    }
     const incomingSameAs = filterCanonicalSameAsUrls(record.same_as, record.domain, record.is_personal_site)
       .filter((url) => STRONG_PROFILE.test(url.replace(/\/+$/, "")));
-    for (const canonicalUrl of incomingSameAs.slice(0, 8)) {
-      const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
-      const idxKey = await authorRegistrySameAsKey(canonUrl);
-      const ptrObj = await bucket.get(idxKey);
-      if (!ptrObj) continue;
-      const ptr = (await ptrObj.json()) as { author_id?: string };
-      const winnerId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "";
-      if (!winnerId || winnerId === normalizedRecord.author_id.toLowerCase()) continue;
+    const tryMergeIntoWinner = async (winnerId: string): Promise<boolean> => {
+      if (!winnerId || winnerId === normalizedRecord.author_id.toLowerCase()) return false;
       const winnerObj = await bucket.get(authorRegistryByIdKey(winnerId));
-      if (!winnerObj) continue;
+      if (!winnerObj) return false;
       const winnerParsed = (await winnerObj.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
-      if (!winnerParsed || typeof winnerParsed.alias_of === "string") continue;
-      if (typeof winnerParsed.author_id !== "string") continue;
+      if (!winnerParsed || typeof winnerParsed.alias_of === "string") return false;
+      if (typeof winnerParsed.author_id !== "string") return false;
       // Union-merge: winner keeps its stable id/domain; incoming works + identity links merge in.
       const winnerRecord = winnerParsed as AuthorRegistryRecord;
       const seenUrls = new Set((winnerRecord.articles || []).map((a) => (a.url || "").toLowerCase()));
@@ -2040,7 +2061,21 @@ export async function saveAuthorRegistryRecord(
       if (!loserAliasIds.includes(normalizedRecord.author_id.toLowerCase())) {
         loserAliasIds.push(normalizedRecord.author_id.toLowerCase());
       }
-      break;
+      return true;
+    };
+    // Publisher-edge hits resolve first when present — they are the strongest cross-seed proof.
+    for (const edgeWinnerId of incomingWinnerIds) {
+      if (await tryMergeIntoWinner(edgeWinnerId)) break;
+    }
+    for (const canonicalUrl of incomingSameAs.slice(0, 8)) {
+      const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
+      const idxKey = await authorRegistrySameAsKey(canonUrl);
+      const ptrObj = await bucket.get(idxKey);
+      if (!ptrObj) continue;
+      const ptr = (await ptrObj.json()) as { author_id?: string };
+      const hitId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "";
+      if (!hitId || hitId === normalizedRecord.author_id.toLowerCase()) continue;
+      if (await tryMergeIntoWinner(hitId)) break;
     }
   } catch {
     // Reconciliation failure must never block persistence; the record writes under its own
@@ -2096,6 +2131,26 @@ export async function saveAuthorRegistryRecord(
       updated_at: finalRecord.updated_at,
     };
     writes.push(bucket.put(authorRegistryByIdKey(cleanAlias), JSON.stringify(aliasPayload), jsonMeta));
+  }
+
+  // 5b. Corroborated publisher-edge reverse pointers: a verified cross-platform evidence
+  // edge is person-level proof that this canonical author publishes at publisher_domain
+  // under their exact byline name. A later first-seed enrichment of that domain+name must
+  // resolve here rather than mint a divergent identity — the only mechanism that closes
+  // real cross-seed identity when the secondary publication exposes no social links.
+  for (const edge of finalRecord.cross_platform_evidence || []) {
+    if (!edge || edge.corroborated !== true) continue;
+    const edgeDomain = normalizeRegistryDomain(edge.publisher_domain || "");
+    const edgeSlug = normalizeAuthorKeySlug(finalRecord.display_name || finalRecord.normalized_name || "");
+    if (!edgeDomain || !edgeSlug) continue;
+    const edgeKey = `authors/by-publisher-edge/${edgeDomain}/${edgeSlug}.json`;
+    writes.push(
+      bucket.put(
+        edgeKey,
+        JSON.stringify({ author_id: finalRecord.author_id, updated_at: finalRecord.updated_at }),
+        jsonMeta
+      )
+    );
   }
 
   // 6. Canonical same_as reverse pointers — always the FINAL (post-reconciliation) identity,
