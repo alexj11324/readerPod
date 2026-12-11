@@ -3271,7 +3271,7 @@ export async function processAuthorEnrichQueueBatch(
     ctx?: ExecutionContext,
     deadlineMs?: number
   ) => Promise<void>,
-  options?: { wallClockBudgetMs?: number }
+  options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number }
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
   let processed = 0;
   let succeeded = 0;
@@ -3279,18 +3279,20 @@ export async function processAuthorEnrichQueueBatch(
   let dropped = 0;
   const invocationStartedMs = Date.now();
   const invocationDeadlineMs = invocationStartedMs + (options?.wallClockBudgetMs ?? AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS);
+  const startReserveMs = options?.startReserveMs ?? AUTHOR_ENRICH_BATCH_START_RESERVE_MS;
+  const chunkStopReserveMs = options?.chunkStopReserveMs ?? AUTHOR_ENRICH_CHUNK_STOP_RESERVE_MS;
 
   for (const message of messages) {
     processed += 1;
     // Wall-clock admission control: never begin a chunk that cannot reach its own
     // checkpoint/persist exit inside the invocation budget. Unstarted messages are
     // retried (redelivered) rather than dropped — no work is lost.
-    if (Date.now() + AUTHOR_ENRICH_BATCH_START_RESERVE_MS >= invocationDeadlineMs) {
+    if (Date.now() + startReserveMs >= invocationDeadlineMs) {
       message.retry({ delaySeconds: 30 });
       retried += 1;
       continue;
     }
-    const chunkDeadlineMs = invocationDeadlineMs - AUTHOR_ENRICH_CHUNK_STOP_RESERVE_MS;
+    const chunkDeadlineMs = invocationDeadlineMs - chunkStopReserveMs;
     const body = message.body;
     if (!body || body.kind !== "author_enrich" || !body.domain) {
       message.ack();

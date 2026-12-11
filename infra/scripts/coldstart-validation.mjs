@@ -186,8 +186,11 @@ function createMessage(body, attempts = 1) {
     ack() {
       this._acked = true;
     },
-    retry() {
+    retry(options) {
       this._retry = true;
+      // Production queue retry backoff: the redelivery delay is part of the semantics
+      // (lease contention must not spin hot), so the harness carries it into visibleAt.
+      this._retryDelaySeconds = typeof options?.delaySeconds === "number" ? options.delaySeconds : 0;
     },
   };
 }
@@ -241,6 +244,12 @@ async function main() {
     }
   };
 
+  // Production-shaped redelivery: retry backoff delays are NOT time-compressed even when
+  // the revalidation wave is — lease/backoff semantics are part of what is being validated.
+  const requeueWithRetryDelay = (body, attempts, delaySeconds) => {
+    queue.push({ body, attempts, visibleAt: Date.now() + Math.max(0, (delaySeconds || 0) * 1000) });
+  };
+
   const pumpOne = async (raw) => {
     const { body, attempts } = raw;
     inFlight += 1;
@@ -251,7 +260,7 @@ async function main() {
         const discoveryStarted = Date.now();
         await processAuthorColdStartQueueMessage(msg, env);
         fetchStats.discovery_elapsed_ms = (fetchStats.discovery_elapsed_ms || 0) + (Date.now() - discoveryStarted);
-        if (msg._retry) queue.push({ body, attempts: attempts + 1 });
+        if (msg._retry) requeueWithRetryDelay(body, attempts + 1, msg._retryDelaySeconds || 0);
       } else if (body.kind === "author_enrich") {
         const msg = createMessage(body, attempts);
         const seedKey = `${body.domain || ""}::${(body.handle || body.authorName || "").toLowerCase()}`;
@@ -259,7 +268,7 @@ async function main() {
         await handleAuthorEnrichQueue([msg], env, undefined);
         perSeedEnrichMs.set(seedKey, (perSeedEnrichMs.get(seedKey) || 0) + (Date.now() - enrichStarted));
         if (msg._retry) {
-          queue.push({ body, attempts: attempts + 1 });
+          requeueWithRetryDelay(body, attempts + 1, msg._retryDelaySeconds || 0);
           retried += 1;
         }
       }
@@ -276,16 +285,74 @@ async function main() {
     }
   };
 
+  // Production-shaped batch composition: the deployed consumer uses max_batch_size 10, so
+  // a single invocation receives up to 10 visible author_enrich messages and the batch-level
+  // wall-clock admission/requeue behavior is genuinely exercised. Per-message outcomes are
+  // read back from each message's ack/retry flags exactly like the single-message path.
+  const MAX_BATCH_SIZE = Math.max(1, Number(process.env.COLD_START_BATCH_SIZE || 10));
+  const pumpEnrichBatch = async (items) => {
+    inFlight += items.length;
+    writeProgress();
+    const msgs = items.map((item) => createMessage(item.body, item.attempts));
+    try {
+      await handleAuthorEnrichQueue(msgs, env, undefined);
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        const msg = msgs[i];
+        const seedKey = `${item.body.domain || ""}::${(item.body.handle || item.body.authorName || "").toLowerCase()}`;
+        perSeedEnrichMs.set(seedKey, perSeedEnrichMs.get(seedKey) || 0);
+        if (msg._retry) {
+          requeueWithRetryDelay(item.body, item.attempts + 1, msg._retryDelaySeconds || 0);
+          retried += 1;
+        }
+        processed += 1;
+        enrichMessages += 1;
+      }
+    } catch (err) {
+      // Batch-level transport failure: each message independently requeues, mirroring
+      // Cloudflare redelivery semantics for an invocation that dies mid-batch.
+      for (const item of items) {
+        failed += 1;
+        if (item.attempts < 3) queue.push({ body: item.body, attempts: item.attempts + 1 });
+        else console.error(`dropped after retries: ${item.body.kind} ${item.body.authorName || ""}: ${err instanceof Error ? err.message : err}`);
+      }
+    } finally {
+      inFlight -= items.length;
+      writeProgress();
+    }
+  };
+
   const pumpLoop = async () => {
     while (!done) {
       const now = Date.now();
-      const idx = queue.findIndex((item) => (item.visibleAt || 0) <= now);
-      if (idx === -1) {
+      // Batch composition: gather up to MAX_BATCH_SIZE visible author_enrich messages in
+      // one consumer invocation; cold_start messages process singly (separate production
+      // consumer semantics). Batching is greedy-but-fair in queue order.
+      const visibleEnrich = [];
+      let coldStartIdx = -1;
+      for (let i = 0; i < queue.length; i += 1) {
+        const item = queue[i];
+        if ((item.visibleAt || 0) > now) continue;
+        if (item.body.kind === "author_enrich" && visibleEnrich.length < MAX_BATCH_SIZE) {
+          visibleEnrich.push(i);
+        } else if (item.body.kind !== "author_enrich" && coldStartIdx === -1) {
+          coldStartIdx = i;
+        }
+      }
+      if (visibleEnrich.length === 0 && coldStartIdx === -1) {
         await new Promise((resolve) => setTimeout(resolve, 200));
         continue;
       }
-      const item = queue.splice(idx, 1)[0];
-      await pumpOne(item);
+      if (visibleEnrich.length > 0) {
+        const items = [];
+        for (let i = visibleEnrich.length - 1; i >= 0; i -= 1) {
+          items.unshift(queue.splice(visibleEnrich[i], 1)[0]);
+        }
+        await pumpEnrichBatch(items);
+      } else {
+        const item = queue.splice(coldStartIdx, 1)[0];
+        await pumpOne(item);
+      }
     }
   };
 

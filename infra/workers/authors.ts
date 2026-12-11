@@ -13020,7 +13020,8 @@ export async function handleAuthorEnrichRequest(
 export async function handleAuthorEnrichQueue(
   messages: ReadonlyArray<Message<AuthorEnrichQueueMessage>>,
   env: AuthorResolveEnv,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number }
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
   return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx, deadlineMs) => {
     const resolveEnv = authorResolveEnvironmentForQueueTrigger(regEnv as AuthorResolveEnv, msg.trigger, {
@@ -13201,7 +13202,7 @@ export async function handleAuthorEnrichQueue(
     } finally {
       await releaseLease();
     }
-  });
+  }, options);
 }
 
 export const MAX_AUTHOR_BATCH_LOOKUP = 30;
