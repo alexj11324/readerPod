@@ -2169,9 +2169,13 @@ export async function fetchHackerBlogPostsCandidates(options: {
           const feedTitleMatchesRankedPerson = rankedTitleIsNatural && feedTitleProvesPersonalOwnership(parsed.title, entry.authorName);
           const observedRankedPerson = observed.has(rankedKey) || Array.from(observed.keys()).some((key) => key.startsWith(`${rankedKey} (`));
           const rankedEponymousDomainEvidence = rankedTitleIsNatural && personNameMatchesDomain(entry.authorName, canonicalDomain);
+          const ownershipEvidenceNotContradicted = observed.size === 0 || observedRankedPerson;
+          const rankedOwnershipEvidence = ownershipEvidenceNotContradicted && (
+            feedTitleMatchesRankedPerson || homepageProvesRankedPerson || rankedEponymousDomainEvidence
+          );
           if (
             rankedTitleIsNatural &&
-            (observedRankedPerson || feedTitleMatchesRankedPerson || homepageProvesRankedPerson || rankedEponymousDomainEvidence) &&
+            (observedRankedPerson || rankedOwnershipEvidence) &&
             (!looksLikePersonalPseudonym(entry.authorName, canonicalDomain) || personNameMatchesDomain(entry.authorName, canonicalDomain) || homepageProvesRankedPerson)
           ) {
             verifiedName = entry.authorName;

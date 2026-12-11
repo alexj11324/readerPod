@@ -1027,6 +1027,34 @@ describe("author cold-start selection", () => {
     assert.equal(result.candidates[0]?.feed_url, null);
   });
 
+  it("does not let an eponymous domain override conflicting feed authorship", async () => {
+    const listHtml = `<html><body><table><tbody>
+      <tr><td class="num rank">1</td><td><a class="blog-cell" href="/blog/siteowner.example"><span><strong>Site Owner</strong><small>siteowner.example</small></span></a></td><td class="hide-sm top-post"><a href="/p/post">Post</a></td><td class="num">9</td><td class="num">900</td></tr>
+    </tbody></table></body></html>`;
+    const detailHtml = `<html><body>
+      <a class="btn primary" href="https://siteowner.example/">Visit siteowner.example</a>
+      <a class="btn" href="https://siteowner.example/feed.xml" rel="noopener">RSS feed</a>
+    </body></html>`;
+    const conflictingFeed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Site Owner</title>
+      <item><title>Guest post</title><link>https://siteowner.example/guest</link><author>Guest Writer</author></item>
+      <item><title>Guest post 2</title><link>https://siteowner.example/guest-2</link><author>Guest Writer</author></item>
+    </channel></rss>`;
+    const result = await fetchHackerBlogPostsCandidates({
+      maxEntries: 1,
+      minIntervalMs: 0,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("https://hackerblogposts.com/blogs?")) return new Response(listHtml, { status: 200 });
+        if (url === "https://hackerblogposts.com/blog/siteowner.example") return new Response(detailHtml, { status: 200 });
+        if (url === "https://siteowner.example/feed.xml") return new Response(conflictingFeed, { status: 200 });
+        return new Response("missing", { status: 404 });
+      },
+    });
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.author_name, "Guest Writer");
+  });
+
   it("verifies Flipboard editorial candidates against structured original-article bylines", async () => {
     const rss = `<?xml version="1.0"?><rss version="2.0"><channel>
       <item><title>Reported Feature</title><link>https://news.example/reported-feature?utm_source=flipboard</link></item>
