@@ -12999,7 +12999,7 @@ export async function handleAuthorEnrichQueue(
     // become reschedule, never duplicate concurrent read-merge-write enrichment. Contention
     // throws into the batch retry path (production-shaped requeue). Freshness (30min) bounds
     // crash residue so a dead worker never permanently suppresses revalidation.
-    const leaseToken = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const leaseToken = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
     const leaseKeyId = msg.authorId ?? (await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null));
     const leaseKey = `authors/enrich-leases/v1/${leaseKeyId}.json`;
     const leaseBucket = resolveEnv.CONTENT_BUCKET;
