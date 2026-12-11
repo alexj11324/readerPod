@@ -437,7 +437,7 @@ const PODCAST_TITLE_SUFFIX_RE = /[-–—|]\s*podcast\s*$/i;
 
 export function normalizeAuthorContentKind(
   raw: string | null | undefined,
-  options?: { url?: string | null; title?: string | null; audioUrl?: string | null }
+  options?: { url?: string | null; title?: string | null; audioUrl?: string | null; authoritative?: boolean }
 ): AuthorContentKind {
   let cleaned = (raw || "").trim().toLowerCase();
   if (cleaned === "podcast_episode") cleaned = "podcast";
@@ -450,6 +450,13 @@ export function normalizeAuthorContentKind(
   }
   if (cleaned && cleaned !== "article" && VALID_CONTENT_KIND_SET.has(cleaned)) {
     return cleaned as AuthorContentKind;
+  }
+  // Structured first-party archive evidence (deep-archive adapter rows: Vox SSR archive,
+  // Atlantic river, Aeon GraphQL, Substack archive API) is authoritative provenance:
+  // generic URL/title heuristics must never re-classify it — a text article titled
+  // "episode 15" stays an article, and inferred podcast/book can never stick over it.
+  if (options?.authoritative === true && cleaned === "article") {
+    return "article";
   }
 
   const audio = (options?.audioUrl || "").trim();
@@ -686,6 +693,7 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
       url: article.url,
       title: article.title,
       audioUrl: cleanAudioUrl,
+      authoritative: (article as { kind_authoritative?: boolean }).kind_authoritative === true,
     }),
     audio_url: cleanAudioUrl,
     ...(Array.isArray(article.byline_authors) && article.byline_authors.length > 0
@@ -977,16 +985,22 @@ function mergeRegistryArticlePair(
   norm: RegistryAuthorArticle
 ): RegistryAuthorArticle {
   const mergedAudioUrl = prev.audio_url ?? norm.audio_url;
-  const mergedKind = normalizeAuthorContentKind(
-    prev.content_kind === "article" && norm.content_kind && norm.content_kind !== "article"
-      ? norm.content_kind
-      : prev.content_kind,
-    {
-      url: prev.url,
-      title: prev.title,
-      audioUrl: mergedAudioUrl,
-    }
-  );
+  const hasAudioEvidence = typeof mergedAudioUrl === "string" && /^https?:\/\//.test(mergedAudioUrl);
+  const eitherArticle = prev.content_kind === "article" || norm.content_kind === "article";
+  const rawMergedKind =
+    eitherArticle && !hasAudioEvidence
+      ? // Inference-only podcast/book (title/URL-shape heuristics without audio evidence)
+        // never outranks an explicit article classification from either merge side.
+        "article"
+      : prev.content_kind === "article" && norm.content_kind && norm.content_kind !== "article"
+        ? norm.content_kind
+        : prev.content_kind;
+  const mergedKind = normalizeAuthorContentKind(rawMergedKind, {
+    url: prev.url,
+    title: prev.title,
+    audioUrl: mergedAudioUrl,
+    authoritative: eitherArticle && !hasAudioEvidence,
+  });
   const preferIncomingUrl =
     norm.x_article_verified === true &&
     /\/status\//i.test(prev.url) &&

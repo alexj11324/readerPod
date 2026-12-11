@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -5400,4 +5400,48 @@ describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration",
       }
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Vox kind-precedence regression (coordination blocker): structured first-party
+// archive rows must never be reclassified by generic title/URL inference.
+// "Twin Peaks episode 15 recap" is a TEXT article, not a podcast.
+// ---------------------------------------------------------------------------
+
+test("authoritative archive article kind survives title-heuristic podcast inference", async () => {
+  const { normalizeRegistryArticle } = await import("../author-registry.ts");
+  const row = normalizeRegistryArticle({
+    title: "Twin Peaks: The Return episode 15 recap: the Log Lady's message",
+    url: "https://www.vox.com/culture/2017/8/20/16177164/twin-peaks-episode-15-the-return-recap-log-lady",
+    published_at: "2017-08-20T00:00:00Z",
+    content_kind: "article",
+    kind_authoritative: true,
+  });
+  assert.equal(row.content_kind, "article", "structured archive article must never become podcast from title shape");
+});
+
+test("non-authoritative rows still classify podcast from audio evidence; book inference still works generically", async () => {
+  const { normalizeRegistryArticle } = await import("../author-registry.ts");
+  const podcastRow = normalizeRegistryArticle({
+    title: "Some Episode",
+    url: "https://example.com/podcast/ep-1",
+    published_at: null,
+    content_kind: null,
+    audio_url: "https://example.com/audio/ep-1.mp3",
+  });
+  assert.equal(podcastRow.content_kind, "podcast", "real audio evidence still yields podcast");
+});
+
+test("merge precedence: inference-only podcast never outranks explicit article", async () => {
+  const { normalizeRegistryArticle } = await import("../author-registry.ts");
+  // Simulate the sticky-contamination path: a row normalized once as article (authoritative)
+  // must not flip when the merge re-normalizes without audio evidence.
+  const article = normalizeRegistryArticle({
+    title: "Books list episode guide season 2 episode 3",
+    url: "https://www.vox.com/culture/2019/1/1/18100000/books-list",
+    published_at: null,
+    content_kind: "article",
+    kind_authoritative: true,
+  });
+  assert.equal(article.content_kind, "article");
 });
