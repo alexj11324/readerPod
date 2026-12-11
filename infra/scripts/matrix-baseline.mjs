@@ -320,9 +320,11 @@ async function baselineVox(seed) {
   const MAX_PAGES = 250;
   for (let page = 1; page <= MAX_PAGES; page++) {
     if (page > 1) await new Promise((r) => setTimeout(r, 800));
+    // Vox SSR pagination is path-based, NOT query-param: /authors/{slug}/archives/N.
+    // Query params are silently ignored and return the identical first page.
     const pageUrl = page === 1
       ? `https://www.vox.com/authors/${slug}`
-      : `https://www.vox.com/authors/${slug}?page=${page}`;
+      : `https://www.vox.com/authors/${slug}/archives/${page}`;
     let html;
     try {
       const resp = await fetch(pageUrl, { headers: BROWSER_UA });
@@ -353,10 +355,11 @@ async function baselineVox(seed) {
       seen.add(key);
       urls.push(permalink);
     }
+    if (page % 25 === 0) console.error(`vox walk ${slug}: page ${page}/${totalPages ?? "?"}, urls ${urls.length}`);
     if (posts.pageInfo?.hasNextPage !== true) break;
     if (totalPages !== null && page >= totalPages) break;
   }
-  const exhaustive = failure === null && totalPages !== null && pagesWalked >= totalPages;
+  const exhaustive = failure === null && totalPages !== null && pagesWalked >= totalPages && urls.length > 0;
   return {
     source: "independent_vox_ssr_author_archive",
     baseline_query: `https://www.vox.com/authors/${slug}[?page=N]`,
