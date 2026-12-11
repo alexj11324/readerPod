@@ -613,7 +613,24 @@ function stripTrackingQueryParamsFromArticleUrl(rawUrl: string): string {
   return sanitizeArticleUrlForPersistence(trimmed) || trimmed;
 }
 
+function titleFromUrlSlug(url: string): string {
+  try {
+    const path = new URL(url).pathname.replace(/\/+$/, "");
+    const last = path.split("/").filter(Boolean).pop() || "";
+    const stem = last.replace(/\.html?$/, "").replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+    return stem ? stem.charAt(0).toUpperCase() + stem.slice(1) : "";
+  } catch {
+    return "";
+  }
+}
+
 export function normalizeRegistryArticle(article: RegistryAuthorArticle): RegistryAuthorArticle {
+  // A URL is never a title: when upstream extraction fails, derive a readable slug-title
+  // rather than persisting the raw URL string as the work's display title.
+  if (typeof article.title === "string" && /^https?:\/\//i.test(article.title.trim()) && typeof article.url === "string") {
+    const derived = titleFromUrlSlug(article.url);
+    if (derived) article = { ...article, title: derived };
+  }
   const ownDomain = extractArticleOwnDomain(article.url, article.source_domain);
   const cleanAudioUrl =
     typeof article.audio_url === "string" &&
