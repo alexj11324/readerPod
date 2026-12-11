@@ -233,11 +233,41 @@ async function main() {
         attempts: 1,
       });
     }
+  } else if (storePath && trigger === "incomplete_revalidate") {
+    // Warm retry wave: do NOT re-run selection. Enumerate existing registry records and
+    // re-enqueue the incomplete ones for revalidation — the queue consumer's own
+    // freshness/terminal checks decide per-record whether work is needed.
+    let enqueued = 0;
+    for (const [key, entry] of warmStore) {
+      if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
+      try {
+        const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+        if (!rec.domain || !rec.display_name) continue;
+        queue.push({
+          body: {
+            kind: "author_enrich",
+            domain: rec.domain,
+            authorName: rec.display_name,
+            authorId: rec.author_id || null,
+            homepageUrl: rec.profile_url || `https://${rec.domain}/`,
+            feedUrl: rec.feed_url || null,
+            trigger: "incomplete_revalidate",
+            disablePaidFallback: true,
+            forceRefresh: false,
+          },
+          attempts: 1,
+        });
+        enqueued += 1;
+      } catch {
+        // skip malformed records
+      }
+    }
+    console.log(`warm retry wave: enqueued ${enqueued} records for revalidation`);
   } else {
     queue.push({
       body: {
         kind: "author_cold_start",
-        runId: `local-${new Date().toISOString().slice(0, 10)}-validation`,
+        runId: `local-${Date.now()}-validation`,
         requestedAt: new Date().toISOString(),
         options: { trigger },
       },
