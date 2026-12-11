@@ -86,12 +86,26 @@ function exactNameMatch(authors: string[], target: string): boolean {
   return authors.some((a) => a.trim().toLowerCase().replace(/\s+/g, " ") === norm);
 }
 
+export interface VoxAuditRow {
+  page: number;
+  url: string;
+  title: string;
+  date: string | null;
+  typename: string;
+  resource_type: string;
+  authors: string[];
+  counted: boolean;
+  count_reason: string;
+}
+
 export async function walkVoxAuthorArchive(options: {
   authorSlug: string;
   authorDisplayName: string;
   startPage?: number;
   fetchImpl?: FetchLike;
   maxPages?: number;
+  auditRows?: VoxAuditRow[];
+  perPageCounts?: number[];
 }): Promise<VoxArchiveResult> {
   const fetchImpl: FetchLike =
     options.fetchImpl ??
@@ -139,15 +153,30 @@ export async function walkVoxAuthorArchive(options: {
 
     result.pagesWalked += 1;
     result.lastPage = page;
+    options.perPageCounts?.push(conn.nodes.length);
     for (const node of conn.nodes) {
       const title = typeof node.title === "string" ? node.title.trim() : "";
       const permalink = typeof node.permalink === "string" ? node.permalink.trim() : "";
-      if (!title || !permalink || seenUrls.has(permalink)) continue;
       const authorsRaw = Array.isArray(node.authors) ? node.authors : [];
       const authors = authorsRaw
         .map((a) => (a && typeof a === "object" ? String((a as Record<string, unknown>).name ?? "").trim() : ""))
         .filter(Boolean);
-      if (!exactNameMatch(authors, options.authorDisplayName)) continue;
+      const parsed = !!title && !!permalink;
+      const dupe = parsed && seenUrls.has(permalink);
+      const match = exactNameMatch(authors, options.authorDisplayName);
+      const counted = parsed && !dupe && match;
+      options.auditRows?.push({
+        page,
+        url: permalink,
+        title,
+        date: typeof node.publishedAt === "string" ? node.publishedAt : null,
+        typename: typeof node.__typename === "string" ? node.__typename : "unknown",
+        resource_type: typeof node.resourceType === "string" ? node.resourceType : "unknown",
+        authors,
+        counted,
+        count_reason: !parsed ? "unparsable_node" : dupe ? "duplicate_url" : !match ? "author_mismatch" : "counted",
+      });
+      if (!counted) continue;
       seenUrls.add(permalink);
       result.works.push({
         title,
