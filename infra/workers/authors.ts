@@ -4613,6 +4613,7 @@ interface FxTwitterUser {
   description: string | null;
   avatarUrl: string | null;
   websiteUrl: string | null;
+  numericUserId: string | null;
 }
 
 interface FxTwitterArticleObject {
@@ -4676,6 +4677,7 @@ async function fetchFxTwitterUser(handle: string): Promise<FxTwitterUser | null>
     const data = (await resp.json()) as {
       code?: number;
       user?: {
+        id?: string | number;
         screen_name?: string;
         name?: string;
         description?: string;
@@ -4695,6 +4697,7 @@ async function fetchFxTwitterUser(handle: string): Promise<FxTwitterUser | null>
       description: data.user.description?.trim() || null,
       avatarUrl: upgradeTwitterAvatarUrl(data.user.avatar_url),
       websiteUrl,
+      numericUserId: data.user.id !== undefined && data.user.id !== null ? String(data.user.id) : null,
     };
   } catch {
     return null;
@@ -8203,6 +8206,7 @@ async function enrichXAuthor(
   const nextArchiveUrls: string[] = [];
   let xArticleEnumerationComplete = false;
   const xClosureEdges: Array<Record<string, unknown>> = [];
+  let xUidResolutionOutcome = "not_attempted";
   const podcastPromise =
     !looksLikePublicationName(displayName, "x.com")
       ? fetchFreePodcastEpisodesForAuthor(displayName)
@@ -8290,10 +8294,19 @@ async function enrichXAuthor(
         // restarting from page 0 (same acceptance shape as the substack checkpoint proof).
         let xResumeCursor: string | null = null;
         let xResumeTokenExact: string | null = null;
+        const xPriorCountedIds = new Set<string>();
         try {
           const prior = env?.CONTENT_BUCKET
             ? (await lookupAuthorRegistry(env, { authorName: displayName, handle, domain: "x.com" })).record
             : null;
+          // Resumed walks see only the tail beyond the checkpoint: count-correctness proof
+          // needs the union of already-persisted verified entity ids + newly walked keys.
+          for (const row of Array.isArray(prior?.articles) ? prior.articles : []) {
+            const entityId = (row as { x_article_id?: string }).x_article_id;
+            if ((row as { x_article_verified?: boolean }).x_article_verified === true && typeof entityId === "string" && entityId) {
+              xPriorCountedIds.add(entityId);
+            }
+          }
           const ledger = Array.isArray(prior?.next_archive_urls) ? prior.next_archive_urls : [];
           for (const entry of ledger) {
             if (typeof entry !== "string") continue;
@@ -8312,6 +8325,7 @@ async function enrichXAuthor(
           authorDisplayName: displayName,
           officialArticleTotal: xIdentity.seedTweetCount,
           startCursor: xResumeCursor,
+          priorCountedIds: xPriorCountedIds,
         });
         let xHydrationDropped = 0;
         let xAdmittedCount = 0;
@@ -8350,7 +8364,10 @@ async function enrichXAuthor(
         // dropped walk rows means recall is unproven even when traversal reached its end.
         // official-total closure can never be claimed on rows that failed to persist.
         const xHydrationIncomplete = xHydrationDropped > 0;
-        const xEffectiveExhausted = xWalk.exhausted && !xHydrationIncomplete;
+        // Positive exhaustion requires the official total: when the SSR layer failed and
+        // user_seed_tweet_count is unavailable, cursor-end traversal alone is never
+        // count-correctness proof — the source stays explicitly incomplete.
+        const xEffectiveExhausted = xWalk.exhausted && !xHydrationIncomplete && xIdentity.seedTweetCount !== null;
         if (xIdentity.seedTweetCount !== null && xEffectiveExhausted) {
           xArticleEnumerationComplete = true;
         }
@@ -8377,7 +8394,9 @@ async function enrichXAuthor(
             ? "hydration_incomplete"
             : xEffectiveExhausted
               ? "none"
-              : (xWalk.failure || "transient"),
+              : xIdentity.seedTweetCount === null && xWalk.exhausted
+                ? "official_total_unavailable"
+                : (xWalk.failure || "transient"),
           recall_official_total: xIdentity.seedTweetCount ?? undefined,
         });
       }
@@ -8794,8 +8813,11 @@ async function enrichXAuthor(
           ? { outcome: "discovered", domain: personalDomain }
           : xWebsite.websiteUrl
             ? { outcome: "bio_link_present_unresolved", url: xWebsite.websiteUrl }
-            : { outcome: "no_bio_link" },
+            : fxUser === null
+              ? { outcome: "profile_fetch_failed" }
+              : { outcome: "no_bio_link" },
         firecrawl_deep_discovery: deepDiscoveryCompleted ? "completed" : deepSearchAttempted ? "attempted_incomplete" : "not_attempted",
+        x_uid_resolution: xUidResolutionOutcome,
       },
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false, nextArchiveUrls.length > 0),

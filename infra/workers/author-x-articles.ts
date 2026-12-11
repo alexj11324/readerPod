@@ -37,6 +37,11 @@ export async function walkXArticles(options: {
   auditRows?: Array<Record<string, unknown>>;
   officialArticleTotal?: number | null;
   startCursor?: string | null;
+  // Resumed walks only see the tail beyond the checkpoint cursor, so count-correctness
+  // can never compare this walk's rows alone against the official total. The caller
+  // passes the dedupe keys (article entity ids) of already-persisted verified rows;
+  // every exhaustion comparison uses the union of prior + newly counted keys.
+  priorCountedIds?: ReadonlySet<string>;
 }): Promise<{
   works: XArticleWork[];
   exhausted: boolean;
@@ -47,6 +52,13 @@ export async function walkXArticles(options: {
   const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
   const maxPages = options.maxPages ?? 50;
   const seen = new Set<string>();
+  const countedKeys = new Set<string>();
+  const unionCount = (): number => {
+    if (!options.priorCountedIds || options.priorCountedIds.size === 0) return countedKeys.size;
+    const union = new Set<string>(options.priorCountedIds);
+    for (const k of countedKeys) union.add(k);
+    return union.size;
+  };
   const works: XArticleWork[] = [];
   let cursor: string | null = options.startCursor || null;
   let pages = 0;
@@ -94,7 +106,7 @@ export async function walkXArticles(options: {
       if (total === 0) {
         return { works, exhausted: true, lastCursor: null, failure: null, pagesWalked: pages };
       }
-      if (total !== null && works.length >= total) {
+      if (total !== null && unionCount() >= total) {
         return { works, exhausted: true, lastCursor: null, failure: null, pagesWalked: pages };
       }
       if (pages >= maxPages) break;
@@ -130,10 +142,24 @@ export async function walkXArticles(options: {
         : "";
       // The nested article object's created_at is ISO; the top-level row date is the
       // Twitter display format ("Tue Jul 28 ...") which breaks downstream date parsing.
-      const nestedCreatedAt = articleObj && typeof articleObj.created_at === "string" ? (articleObj.created_at as string) : null;
+      const nestedCreatedAtRaw = articleObj && typeof articleObj.created_at === "string" ? (articleObj.created_at as string) : null;
       const topCreatedAt = typeof item.created_at === "string" ? (item.created_at as string) : null;
-      const createdAt = nestedCreatedAt
-        || (topCreatedAt && !Number.isNaN(Date.parse(topCreatedAt)) ? new Date(topCreatedAt).toISOString() : null);
+      const topCreatedTs = typeof (item as { created_timestamp?: unknown }).created_timestamp === "number"
+        ? ((item as { created_timestamp: number }).created_timestamp)
+        : null;
+      // FxTwitter older rows carry valid top-level dates but epoch nested article dates
+      // (article.created_at = 1970-01-01). The nested value only wins when it is real
+      // metadata: parseable AND after 1980. Otherwise fall back to the top-level row
+      // date (display format or unix seconds), never persist the epoch placeholder.
+      const validDate = (raw: string | null): string | null => {
+        if (!raw) return null;
+        const ms = Date.parse(raw);
+        if (!Number.isFinite(ms) || ms < 315532800000) return null;
+        return new Date(ms).toISOString();
+      };
+      const createdAt = validDate(nestedCreatedAtRaw)
+        || validDate(topCreatedAt)
+        || (topCreatedTs !== null && topCreatedTs * 1000 >= 315532800000 ? new Date(topCreatedTs * 1000).toISOString() : null);
       // Dedupe key is the article entity id: one article entity can surface through
       // multiple source posts, and post-id dedupe alone would double-count it.
       const dedupeKey = articleEntityId || articleUrl || postId;
@@ -145,6 +171,7 @@ export async function walkXArticles(options: {
       else if (dedupeKey && seen.has(dedupeKey)) reason = "duplicate";
       else {
         seen.add(dedupeKey);
+        countedKeys.add(dedupeKey);
         counted = true;
         works.push({
           url: articleUrl,
@@ -164,7 +191,7 @@ export async function walkXArticles(options: {
       });
     }
     const totalAfter = typeof options.officialArticleTotal === "number" ? options.officialArticleTotal : null;
-    if (totalAfter !== null && works.length >= totalAfter) {
+    if (totalAfter !== null && unionCount() >= totalAfter) {
       // Official total reached with exact-author unique rows: Tier-1 positive exhaustion.
       return { works, exhausted: true, lastCursor: null, failure: null, pagesWalked: pages };
     }
@@ -174,7 +201,7 @@ export async function walkXArticles(options: {
       // When the official total exists and the exact-author unique count falls short,
       // enumeration lost rows (endpoint drift/identity error) — that is incomplete,
       // never exhausted. Only a matching count (or unknown total) may close positively.
-      if (totalAfter !== null && works.length < totalAfter) {
+      if (totalAfter !== null && unionCount() < totalAfter) {
         return { works, exhausted: false, lastCursor: null, failure: "total_mismatch_cursor_end", pagesWalked: pages };
       }
       return { works, exhausted: true, lastCursor: null, failure: null, pagesWalked: pages };
