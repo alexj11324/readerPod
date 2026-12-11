@@ -1294,10 +1294,21 @@ for (const person of personMap.values()) {
     if (prow.persisted_author_id) allIds.add(String(prow.persisted_author_id).toLowerCase());
   }
   person.canonical_author_ids = [...allIds];
+  // Consolidation semantics: `merged` requires cross-platform resolution actually exercised —
+  // at least two distinct in-scope platforms verified/persisted to the same single canonical id,
+  // or a genuinely single-row person. A one-platform hit on a multi-platform person is
+  // insufficient evidence, never a merge claim.
+  const matchedDomains = new Set(
+    person.rows.filter((prow) => prow.match_verified === true && prow.persisted_author_id).map((prow) => prow.domain)
+  );
+  const personRowCount = person.rows.length;
+  person.matched_platform_count = matchedDomains.size;
   person.canonical_consolidation_status =
     allIds.size === 0 ? "insufficient_evidence"
-    : allIds.size === 1 ? "merged"
-    : "duplicate_live";
+    : allIds.size > 1 ? "duplicate_live"
+    : personRowCount === 1 ? "merged"
+    : matchedDomains.size >= 2 ? "merged"
+    : "partial_insufficient_evidence";
 }
 const persons = [...personMap.values()];
 // Batch-level cost summary per the acceptance model: discovery is batch-level truth
