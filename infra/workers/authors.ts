@@ -10003,7 +10003,7 @@ async function enrichPersonalSiteAuthor(
                   url: work.url,
                   published_at: work.published_at,
                   byline_authors: work.authors,
-                  content_kind: "article",
+                  content_kind: /video/i.test((work as { typename?: string }).typename || "") ? "video" : /podcast|audio/i.test((work as { typename?: string }).typename || "") ? "podcast" : "article",
                   source_domain: candidate.domain,
                   evidence_source_url: corroborationUrl,
                 });

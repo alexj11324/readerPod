@@ -18,6 +18,7 @@ export interface AtlanticArchiveWork {
   url: string;
   published_at: string | null;
   authors: string[];
+  typename: string;
 }
 
 export interface AtlanticArchiveResult {
@@ -32,7 +33,7 @@ export interface AtlanticArchiveResult {
 const ATLANTIC_GRAPHQL_QUERY = `query AuthorLatestPage($slug: String!, $after: String) {
   author(slug: $slug) {
     river(first: 40, after: $after) {
-      edges { cursor node { id title dek url authors { id displayName url } datePublished } }
+      edges { cursor node { __typename id title dek url authors { id displayName url } datePublished } }
       pageInfo { hasNextPage endCursor }
     }
   }
@@ -125,6 +126,7 @@ function normalizeWork(node: Record<string, unknown>): AtlanticArchiveWork | nul
     url: absoluteUrl,
     published_at: typeof node.datePublished === "string" ? node.datePublished : null,
     authors,
+    typename: typeof node.__typename === "string" ? node.__typename : "unknown",
   };
 }
 
@@ -133,12 +135,25 @@ function exactAuthorMatch(authors: string[], targetName: string): boolean {
   return authors.some((a) => a.trim().toLowerCase().replace(/\s+/g, " ") === normalizedTarget);
 }
 
+export interface AtlanticAuditEdge {
+  cursor: string | null;
+  page_index: number;
+  url: string;
+  title: string;
+  date: string | null;
+  typename: string;
+  authors: string[];
+  counted: boolean;
+  count_reason: string;
+}
+
 export async function walkAtlanticAuthorArchive(options: {
   authorSlug: string;
   authorDisplayName: string;
   startCursor?: string | null;
   fetchImpl?: FetchLike;
   maxPages?: number;
+  auditEdges?: AtlanticAuditEdge[];
 }): Promise<AtlanticArchiveResult> {
   const fetchImpl: FetchLike =
     options.fetchImpl ??
@@ -180,7 +195,19 @@ export async function walkAtlanticAuthorArchive(options: {
       const initial = extractInitialRiver(html);
       for (const edge of initial.edges) {
         const work = normalizeWork(edge.node ?? {});
-        if (work && !seenUrls.has(work.url) && exactAuthorMatch(work.authors, options.authorDisplayName)) {
+        const counted = !!work && !seenUrls.has(work.url) && exactAuthorMatch(work.authors, options.authorDisplayName);
+        options.auditEdges?.push({
+          cursor: edge.cursor ?? null,
+          page_index: 0,
+          url: work?.url ?? "",
+          title: work?.title ?? "",
+          date: work?.published_at ?? null,
+          typename: String((edge.node as Record<string, unknown>)?.__typename ?? "unknown"),
+          authors: work?.authors ?? [],
+          counted,
+          count_reason: !work ? "unparsable_node" : seenUrls.has(work.url) ? "duplicate_url" : !exactAuthorMatch(work.authors, options.authorDisplayName) ? "author_mismatch" : "counted",
+        });
+        if (counted && work) {
           seenUrls.add(work.url);
           result.works.push(work);
         }
@@ -259,7 +286,19 @@ export async function walkAtlanticAuthorArchive(options: {
       result.pagesWalked += 1;
       for (const edge of edges) {
         const work = normalizeWork(edge.node ?? {});
-        if (work && !seenUrls.has(work.url) && exactAuthorMatch(work.authors, options.authorDisplayName)) {
+        const counted = !!work && !seenUrls.has(work.url) && exactAuthorMatch(work.authors, options.authorDisplayName);
+        options.auditEdges?.push({
+          cursor: edge.cursor ?? null,
+          page_index: result.pagesWalked,
+          url: work?.url ?? "",
+          title: work?.title ?? "",
+          date: work?.published_at ?? null,
+          typename: String((edge.node as Record<string, unknown>)?.__typename ?? "unknown"),
+          authors: work?.authors ?? [],
+          counted,
+          count_reason: !work ? "unparsable_node" : seenUrls.has(work.url) ? "duplicate_url" : !exactAuthorMatch(work.authors, options.authorDisplayName) ? "author_mismatch" : "counted",
+        });
+        if (counted && work) {
           seenUrls.add(work.url);
           result.works.push(work);
         }
