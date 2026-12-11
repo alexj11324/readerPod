@@ -10858,6 +10858,23 @@ async function enrichPersonalSiteAuthor(
     for (const a of verifiedNews.accepted) appendArticle(a);
   }
 
+  // Cross-platform identity discovery MUST run before finalArticles materialization:
+  // appendArticle mutates `articles`, and works discovered after the array is snapshotted
+  // would silently drop from persistence — fragmenting one natural person by seed path.
+  const crossPlatformEvidence = await runCrossPlatformEmployerDiscovery({
+    bio,
+    displayName,
+    domain,
+    homepageFinalUrl: homepagePage?.finalUrl || null,
+    sameAs: Array.from(sameAs),
+    appendArticle,
+    seedSourceFeeds,
+    fetchedPageUrls,
+    nextArchiveUrls,
+    xResumeCursors: params.xResumeCursors,
+    deepwalkResumeCursors: params.deepwalkResumeCursors,
+  });
+
   // Bounded `<head>` `og:image` / `twitter:image` cover thumbnail backfill for text-only feeds
   const finalArticles = await backfillMissingArticleCovers(articles, {
     maxProbes: COVER_BACKFILL_MAX_PROBES,
@@ -10944,20 +10961,6 @@ async function enrichPersonalSiteAuthor(
   // against the publisher's own archive surface with exact-name role evidence, and
   // persist the evidence edges. Aggregation/social pages never close the loop — only
   // author-owned claims corroborated by publisher archives (or vice versa) do.
-  const crossPlatformEvidence = await runCrossPlatformEmployerDiscovery({
-    bio,
-    displayName,
-    domain,
-    homepageFinalUrl: homepagePage?.finalUrl || null,
-    sameAs: Array.from(sameAs),
-    appendArticle,
-    seedSourceFeeds,
-    fetchedPageUrls,
-    nextArchiveUrls,
-    xResumeCursors: params.xResumeCursors,
-    deepwalkResumeCursors: params.deepwalkResumeCursors,
-  });
-
   return finalizeAndPersistAuthorRecord(
     {
       requestedDomain: domain,
