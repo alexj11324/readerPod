@@ -6853,17 +6853,51 @@ async function runCrossPlatformEmployerDiscovery(options: {
       // Author-shared external links: other-platform candidates (social_post_link evidence).
       const links = await fetchBlueskyAuthorExternalLinks(handle);
       for (const candidate of extractSubstackCandidates(links).slice(0, 3)) {
+        const originMatch = /^(https?:\/\/[a-z0-9-]+\.substack\.com)/i.exec(candidate.url);
+        const substackOrigin = originMatch ? originMatch[1] : null;
+        // Exact-name corroboration: the linked Substack must actually belong to this
+        // author (feed channel title/author exact match) — a shared link alone is never
+        // proof of ownership.
+        let corroboratedFeedUrl: string | null = null;
+        if (substackOrigin) {
+          try {
+            const feedResp = await fetch(`${substackOrigin}/feed`, {
+              headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)" },
+            });
+            if (feedResp.ok) {
+              const feedXml = await feedResp.text();
+              const normalizedTarget = displayName.trim().toLowerCase().replace(/\s+/g, " ");
+              const names = Array.from(feedXml.matchAll(/<(?:dc:creator|author|managingEditor)>(?:<!\[CDATA\[)?([^<\]]+)/g)).map((m) => m[1].trim().toLowerCase().replace(/\s+/g, " "));
+              const titleMatch = /<title>(?:<!\[CDATA\[)?([^<\]]+)/.exec(feedXml)?.[1]?.toLowerCase() ?? "";
+              if (names.some((n) => n === normalizedTarget) || titleMatch.includes(normalizedTarget)) {
+                corroboratedFeedUrl = `${substackOrigin}/feed`;
+              }
+            }
+          } catch {
+            // fail closed
+          }
+        }
         crossPlatformEvidence.push({
           kind: "social_post_link",
           publication: "Substack",
-          publisher_domain: "substack.com",
+          publisher_domain: substackOrigin ? new URL(substackOrigin).hostname : "substack.com",
           claim_text: candidate.url,
           claim_source: candidate.evidence.postUrl,
-          corroboration_url: null,
-          corroborated: false,
+          corroboration_url: corroboratedFeedUrl,
+          corroborated: corroboratedFeedUrl !== null,
           tense: "unknown",
           verified_at: new Date().toISOString(),
         });
+        if (corroboratedFeedUrl) {
+          // Recall seeding: the corroborated Substack feed becomes a native_rss source;
+          // the harvest pipeline's Substack cursor machinery handles deep recall.
+          seedSourceFeeds.push({
+            layer: "native_rss",
+            sourceUrl: substackOrigin!,
+            feedUrl: corroboratedFeedUrl,
+            rsshubRoute: null,
+          });
+        }
       }
     } catch {
       // Bluesky evidence failure fails closed.
