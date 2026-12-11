@@ -2956,6 +2956,144 @@ function wordPressApiPostsToArticles(
   return articles;
 }
 
+interface GhostApiPost {
+  url?: string;
+  slug?: string;
+  title?: string;
+  published_at?: string;
+  custom_excerpt?: string;
+  feature_image?: string;
+  authors?: Array<{ name?: string }>;
+  evidencePageUrl?: string;
+}
+
+const GHOST_API_KEY_RE = /(?:data-key|key)\s*=\s*"([a-f0-9]{26})"/i;
+const GHOST_ARCHIVE_PAGE_TIMEOUT_MS = 15_000;
+
+function extractGhostContentApiKey(html: string | null | undefined): string | null {
+  if (!html || !/ghost/i.test(html)) return null;
+  const match = html.match(GHOST_API_KEY_RE);
+  return match ? match[1] : null;
+}
+
+function ghostApiPostsEndpoint(canonicalOrigin: string, apiKey: string, pageNumber: number): string | null {
+  try {
+    const url = new URL(`${canonicalOrigin.replace(/\/+$/, "")}/ghost/api/content/posts/`);
+    url.searchParams.set("key", apiKey);
+    url.searchParams.set("include", "authors");
+    url.searchParams.set("limit", "100");
+    url.searchParams.set("page", String(pageNumber));
+    url.searchParams.set("fields", "title,url,slug,published_at,custom_excerpt,feature_image");
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function ghostApiPostsToArticles(
+  posts: GhostApiPost[],
+  canonicalOrigin: string,
+  domain: string,
+  sourceName: string | null,
+  options: { isPersonalSite?: boolean; authorName?: string | null } | undefined
+): ResolvedAuthorArticle[] {
+  const targetName = normalizedExactPersonName(options?.authorName);
+  const canonicalHost = normalizeRegistryDomain(domain);
+  const articles: ResolvedAuthorArticle[] = [];
+  const seen = new Set<string>();
+  for (const post of posts) {
+    const rawLink = typeof post.url === "string" ? post.url.trim() : "";
+    if (!rawLink) continue;
+    const canonical = canonicalizeArticleUrlForDedup(rawLink);
+    if (!canonical || seen.has(canonical.toLowerCase())) continue;
+    try {
+      const postHost = normalizeRegistryDomain(new URL(canonical).hostname);
+      if (postHost !== canonicalHost && !postHost.endsWith(`.${canonicalHost}`)) continue;
+    } catch {
+      continue;
+    }
+    seen.add(canonical.toLowerCase());
+    // Ghost carries first-party per-post byline evidence inside the API response itself:
+    // every post's authors array is authoritative, so no owner-attribution guesswork is
+    // needed or permitted. Exact normalized matching decides admission on every site kind.
+    const bylineAuthors = (post.authors || [])
+      .map((author) => (author?.name || "").trim())
+      .filter((name) => name.length > 0);
+    if (targetName) {
+      const matched = bylineAuthors.some((name) => normalizedExactPersonName(name) === targetName);
+      if (!matched) continue;
+    }
+    const primaryByline = targetName
+      ? bylineAuthors.find((name) => normalizedExactPersonName(name) === targetName) || bylineAuthors[0] || null
+      : bylineAuthors[0] || null;
+    articles.push({
+      url: canonical,
+      title: (post.title || "").trim() || canonical,
+      author_name: primaryByline || (options?.authorName || "").trim() || null,
+      byline_authors: bylineAuthors.length > 0 ? bylineAuthors : undefined,
+      published_at: typeof post.published_at === "string" ? post.published_at : null,
+      summary: typeof post.custom_excerpt === "string" ? post.custom_excerpt.trim().slice(0, 500) : null,
+      cover_image_url: typeof post.feature_image === "string" ? post.feature_image : null,
+      source_domain: domain,
+      source_name: sourceName,
+      evidence_url: post.evidencePageUrl || canonicalOrigin,
+      evidence_source_url: post.evidencePageUrl || canonicalOrigin,
+    });
+  }
+  return articles;
+}
+
+async function discoverGhostApiArticles(
+  canonicalOrigin: string,
+  domain: string,
+  sourceName: string | null,
+  options: { isPersonalSite?: boolean; authorName?: string | null } | undefined,
+  homepageHtml: string | null | undefined
+): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[] }> {
+  const apiKey = extractGhostContentApiKey(homepageHtml);
+  if (!apiKey) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  const firstUrl = ghostApiPostsEndpoint(canonicalOrigin, apiKey, 1);
+  if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  const first = await fetchJsonWithTimeout(firstUrl, GHOST_ARCHIVE_PAGE_TIMEOUT_MS);
+  const firstJson = first?.json as { posts?: unknown; meta?: { pagination?: { pages?: unknown } } } | null;
+  if (!first || !firstJson || !Array.isArray(firstJson.posts)) {
+    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  }
+
+  const totalPages = Number(firstJson.meta?.pagination?.pages || 1);
+  const maxPages = Math.max(
+    1,
+    Math.min(Math.ceil(MAX_PERSISTED_AUTHOR_ARTICLES / 100), Number.isFinite(totalPages) ? totalPages : 1)
+  );
+  const pages: Array<{ json: unknown; finalUrl: string }> = [first];
+  const incompleteArchiveUrls: string[] = [];
+  for (let pageNumber = 2; pageNumber <= maxPages; pageNumber += 1) {
+    const url = ghostApiPostsEndpoint(canonicalOrigin, apiKey, pageNumber);
+    if (!url) continue;
+    const page = await fetchJsonWithTimeout(url, GHOST_ARCHIVE_PAGE_TIMEOUT_MS);
+    if (!page || !Array.isArray((page.json as { posts?: unknown })?.posts)) {
+      incompleteArchiveUrls.push(url);
+      break;
+    }
+    pages.push(page);
+  }
+
+  const posts: GhostApiPost[] = [];
+  const fetchedUrls: string[] = [];
+  for (const page of pages) {
+    const pagePosts = (page.json as { posts?: GhostApiPost[] }).posts;
+    if (!Array.isArray(pagePosts)) continue;
+    fetchedUrls.push(page.finalUrl);
+    posts.push(...pagePosts.map((post) => ({ ...post, evidencePageUrl: page.finalUrl })));
+  }
+  if (posts.length === 0) return { articles: [], fetchedUrls, incompleteArchiveUrls };
+  return {
+    articles: ghostApiPostsToArticles(posts, canonicalOrigin, domain, sourceName, options),
+    fetchedUrls,
+    incompleteArchiveUrls,
+  };
+}
+
 async function discoverWordPressApiArticles(
   canonicalOrigin: string,
   domain: string,
@@ -3079,6 +3217,19 @@ export async function discoverHtmlIndexArticlesWithPagination(
   fetchedUrls.push(...wordPressIndex.fetchedUrls);
   nextArchiveUrls.push(...wordPressIndex.incompleteArchiveUrls);
   appendUniqueExtracted(wordPressIndex.articles, canonicalOrigin);
+
+  if (wordPressIndex.articles.length === 0) {
+    // Ghost CMS carries the same machine-readable exhaustive archive evidence as WP REST:
+    // a public content API key embedded in the site's own pages, paginated posts with
+    // first-party byline arrays. Feed-first-page harvesting alone would cap recall at ~20
+    // posts on exactly the long-running independent publications Issue #12 cares about.
+    const ghostIndex = await discoverGhostApiArticles(
+      canonicalOrigin, domain, sourceName, options, homepagePage?.html
+    );
+    fetchedUrls.push(...ghostIndex.fetchedUrls);
+    nextArchiveUrls.push(...ghostIndex.incompleteArchiveUrls);
+    appendUniqueExtracted(ghostIndex.articles, canonicalOrigin);
+  }
 
   if (countRelevantEditorialWorks() < MIN_SUFFICIENT_ARTICLES) {
     const pages = await Promise.all(targetUrls.map((url) => fetchHtmlWithTimeout(url, PAGE_FETCH_TIMEOUT_MS, MAX_AUTHOR_ARCHIVE_HTML_CHARS)));
