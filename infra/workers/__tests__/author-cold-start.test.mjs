@@ -1786,6 +1786,42 @@ describe("author cold-start selection", () => {
     assert.equal(queue.sent.length, 1, "podcast-only evidence must trigger textual-work enrichment instead of admission");
   });
 
+  it("requeues an existing author whose works lack durable source memory", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    await saveColdStartRegistryRecord(bucket, {
+      articles: [{
+        title: "A real essay",
+        url: "https://one.substack.com/p/a-real-essay",
+        published_at: "2026-12-01T00:00:00.000Z",
+        content_kind: "article",
+      }],
+      article_count: 1,
+      enrichment_status: "completed",
+      feed_url: null,
+      source_feeds: [],
+    });
+    const mock = sharedPublicationMockFetch([{ name: "One Publication", baseUrl: "https://one.substack.com" }]);
+    const manifest = await runColdStartAuthorSelection(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      {
+        maxSelections: 10,
+        substackMaxCategories: 1,
+        substackMaxPagesPerCategory: 1,
+        substackMinIntervalMs: 0,
+        includeMedium: false,
+        includeTraditionalSitemaps: false,
+        includeXWorkMind: false,
+        includeKagiSmallWeb: false,
+        fetchImpl: mock.fetch,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      }
+    );
+    const entry = manifest.entries.find((row) => row.author_name === "Shared Writer");
+    assert.equal(entry.state, "queued");
+    assert.equal(queue.sent.length, 1);
+  });
+
   it("queues new evidence for an incomplete existing registry author instead of skipping it", async () => {
     const bucket = createMemoryR2();
     const queue = createMemoryQueue();

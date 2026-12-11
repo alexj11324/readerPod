@@ -3701,7 +3701,10 @@ export async function runColdStartAuthorSelection(
       seenRegistryAuthorIds.add(record.author_id);
       dedupedAuthorIds.add(record.author_id);
       const hasValidWorks = countEditorialBibliographyWorks(record.articles) > 0;
-      if (hasValidWorks && record.enrichment_status !== "failed") {
+      const hasVerifiedWorkSource = Boolean(
+        (Array.isArray(record.source_feeds) && record.source_feeds.length > 0) || record.feed_url
+      );
+      if (hasValidWorks && hasVerifiedWorkSource && record.enrichment_status !== "failed") {
         effectiveSelections += 1;
         categoryCounts[candidate.primary_category] = (categoryCounts[candidate.primary_category] || 0) + 1;
         admittedExisting += 1;
