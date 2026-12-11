@@ -157,14 +157,32 @@ export function resolvePublisherCandidates(claims: EmployerClaim[]): PublisherCa
   const candidates: PublisherCandidate[] = [];
   const seenDomains = new Set<string>();
   for (const claim of claims) {
+    let matched = false;
     for (const [pattern, domain] of PUBLICATION_DOMAIN_MAP) {
       if (pattern.test(claim.publication)) {
         if (!seenDomains.has(domain)) {
           seenDomains.add(domain);
           candidates.push({ publication: claim.publication, domain, claim });
         }
+        matched = true;
         break;
       }
+    }
+    if (matched) continue;
+    // Unmapped publications must never silently disappear: an employer claim is positive
+    // identity evidence, so emit a deterministic domain-guess candidate. The corroboration
+    // probe either verifies the archive (recall opens) or produces an explicit incomplete
+    // edge — both close the accounting, unlike a dropped claim.
+    const slug = claim.publication
+      .toLowerCase()
+      .replace(/^the\s+/, "")
+      .replace(/[^a-z0-9]+/g, "")
+      .trim();
+    if (slug.length < 3) continue;
+    const guessedDomain = `${slug}.com`;
+    if (!seenDomains.has(guessedDomain)) {
+      seenDomains.add(guessedDomain);
+      candidates.push({ publication: claim.publication, domain: guessedDomain, claim });
     }
   }
   return candidates;
