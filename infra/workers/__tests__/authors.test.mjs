@@ -3893,6 +3893,24 @@ describe("primary bibliography source provenance", () => {
     assert.equal(sharedHostParsed?.articles.length || 0, 0, "a first-name pseudonym alone must not verify on a non-eponymous host");
   });
 
+  it("scans deep mixed feeds before occupying target work slots", () => {
+    const entries = [];
+    for (let i = 0; i < 250; i += 1) {
+      entries.push(`<item><title>Other writer ${i}</title><link>https://publisher.example/articles/other-${i}</link><dc:creator>Other Writer</dc:creator><pubDate>Mon, 01 Dec 2025 00:00:00 GMT</pubDate></item>`);
+    }
+    entries.push(`<item><title>Target signed work</title><link>https://publisher.example/articles/target-signed</link><dc:creator>Target Author</dc:creator><pubDate>Sun, 30 Nov 2025 00:00:00 GMT</pubDate></item>`);
+    const xml = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Publisher</title>${entries.join("")}</channel></rss>`;
+    const parsed = parseFeedDocument(
+      xml,
+      "https://publisher.example/feed",
+      "application/rss+xml",
+      5,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(parsed?.articles[0]?.title, "Target signed work");
+  });
+
   it("uses exact channel copyright identity to link first-name newsletter bylines", () => {
     const makeXml = (copyright) => `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Gwern.net Newsletter</title>${copyright}<item><title>May 2021 Gwern.net Newsletter</title><link>https://gwern.substack.com/p/may-2021-gwernnet-newsletter</link><dc:creator>gwern</dc:creator><pubDate>Fri, 11 Jun 2021 14:16:22 GMT</pubDate></item></channel></rss>`;
     const verified = parseFeedDocument(

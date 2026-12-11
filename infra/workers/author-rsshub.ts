@@ -747,7 +747,7 @@ export function parseFeedDocument(
   targetAuthor?: { authorName?: string | null; isPersonalSite?: boolean }
 ): ParsedFeedDocument | null {
   const limit = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, maxArticles));
-  const scanLimit = Math.max(limit * 5, 200);
+  const scanLimit = 1000;
   const canonical = parseCanonicalFeed(rawText, feedUrl, {
     contentType,
     maxEntries: scanLimit,
