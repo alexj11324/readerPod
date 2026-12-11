@@ -3123,7 +3123,14 @@ function substackPostsToArticles(
     if (!canonical || seen.has(canonical.toLowerCase())) continue;
     try {
       const postHost = normalizeRegistryDomain(new URL(canonical).hostname);
-      if (postHost !== canonicalHost && !postHost.endsWith(`.${canonicalHost}`)) continue;
+      // Custom-domain publications: posts canonicalize to the custom domain
+      // (www.publicnotice.co) while the archive endpoint lives on the substack
+      // subdomain. exactAuthorCanonicalHosts carries every verified host for this
+      // publication (seed host + redirect-resolved custom domain).
+      const acceptedHosts = (options as { exactAuthorCanonicalHosts?: string[] } | undefined)?.exactAuthorCanonicalHosts;
+      if (acceptedHosts && acceptedHosts.length > 0) {
+        if (!acceptedHosts.some((h) => postHost === h || postHost.endsWith(`.${h}`))) continue;
+      } else if (postHost !== canonicalHost && !postHost.endsWith(`.${canonicalHost}`)) continue;
     } catch {
       continue;
     }
@@ -3171,6 +3178,21 @@ async function discoverSubstackArchiveApiArticles(
   }
   const firstUrl = substackArchiveEndpoint(canonicalOrigin, null);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  // Custom-domain resolution: if the seed origin redirects to a different host
+  // (aaronrupar.substack.com -> www.publicnotice.co), posts canonicalize there.
+  // Both hosts are verified identities of the same publication.
+  try {
+    const probe = await fetch(canonicalOrigin, { method: "HEAD", redirect: "follow" });
+    const finalHost = normalizeRegistryDomain(new URL(probe.url).hostname);
+    const seedHost = normalizeRegistryDomain(new URL(canonicalOrigin).hostname);
+    if (finalHost && seedHost && finalHost !== seedHost) {
+      const opts = (options ?? {}) as { exactAuthorCanonicalHosts?: string[] };
+      opts.exactAuthorCanonicalHosts = Array.from(new Set([seedHost, finalHost]));
+      options = { ...(options ?? {}), ...opts };
+    }
+  } catch {
+    // resolution failure is non-fatal — single-host fallback applies
+  }
   const ssStatus: { status?: number } = {};
   const first = await fetchJsonWithTimeout(firstUrl, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS, ssStatus);
   const firstJson = first?.json as { posts?: unknown; nextCursor?: unknown } | null;
