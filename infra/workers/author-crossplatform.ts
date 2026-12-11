@@ -181,6 +181,10 @@ export interface CrossPlatformEvidenceEdge {
   recall_exhausted?: boolean;
   recall_cursor?: string | null;
   recall_failure?: "none" | "transient" | "definitive";
+  /** Why corroboration/recall did not close: bot_blocked | archive_absent_or_adapter_unimplemented |
+   *  transient_retry_pending. Persisted for honest incomplete accounting. */
+  incomplete_cause?: string;
+  corroboration_failure_status?: number;
 }
 
 /**
@@ -191,7 +195,8 @@ export interface CrossPlatformEvidenceEdge {
 export async function corroboratePublisherArchive(
   candidate: PublisherCandidate,
   authorName: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  classification?: { failureStatus: number | null }
 ): Promise<string | null> {
   const slug = authorName
     .trim()
@@ -218,7 +223,16 @@ export async function corroboratePublisherArchive(
         headers: { "user-agent": "ReaderPod/1.0 (+https://readerpod.app)", accept: "text/html" },
         redirect: "follow",
       });
-      if (!resp.ok) continue;
+      if (!resp.ok) {
+        if (classification) {
+          // 403/401 outranks 404: bot-blocking means the archive may exist but is
+          // unreachable; 404/410 is evidence of absence.
+          if (resp.status === 403 || resp.status === 401 || classification.failureStatus === null) {
+            classification.failureStatus = resp.status;
+          }
+        }
+        continue;
+      }
       const html = await resp.text();
       if (html.length > 2_000_000) continue;
       const text = html

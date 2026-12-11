@@ -9963,7 +9963,8 @@ async function enrichPersonalSiteAuthor(
     for (const candidate of publisherCandidates) {
       if (candidate.domain === domain || candidate.domain.endsWith(`.${domain}`) || domain.endsWith(`.${candidate.domain}`)) continue;
       try {
-        const corroborationUrl = await corroboratePublisherArchive(candidate, displayName);
+        const corroborationClassification: { failureStatus: number | null } = { failureStatus: null };
+        const corroborationUrl = await corroboratePublisherArchive(candidate, displayName, fetch, corroborationClassification);
         crossPlatformEvidence.push({
           kind: "cross_platform_employer",
           publication: candidate.publication,
@@ -9974,6 +9975,17 @@ async function enrichPersonalSiteAuthor(
           corroborated: corroborationUrl !== null,
           tense: candidate.claim.tense,
           verified_at: new Date().toISOString(),
+          ...(!corroborationUrl && corroborationClassification.failureStatus
+            ? {
+                incomplete_cause:
+                  corroborationClassification.failureStatus === 403 || corroborationClassification.failureStatus === 401
+                    ? "bot_blocked"
+                    : corroborationClassification.failureStatus === 404 || corroborationClassification.failureStatus === 410
+                      ? "archive_absent_or_adapter_unimplemented"
+                      : "transient_retry_pending",
+                corroboration_failure_status: corroborationClassification.failureStatus,
+              }
+            : {}),
         });
         if (corroborationUrl) {
           // Recall seeding: corroborated publisher archive surfaces become native_rss
