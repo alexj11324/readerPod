@@ -612,7 +612,7 @@ describe("author cold-start selection", () => {
       1
     );
     assert.equal(result.selected.length, 1);
-    assert.deepEqual(coldStartCandidateSeedArticleUrls(result.selected[0]), []);
+    assert.deepEqual(coldStartCandidateSeedArticleUrls(result.selected[0]), [xArticleUrl]);
 
     const reverseResult = selectColdStartCandidates(
       [{ ...mediumCandidate, input_priority: 1 }, { ...xCandidate, input_priority: 2 }],

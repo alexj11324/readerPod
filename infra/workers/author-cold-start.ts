@@ -1005,12 +1005,11 @@ function mergeStronglyLinkedColdStartCandidate(target: ColdStartCandidate, sourc
 }
 
 export function coldStartCandidateSeedArticleUrls(candidate: ColdStartCandidate): string[] {
-  const primary = (candidate.article_url || "").trim().toLowerCase();
   return Array.from(new Set(
     (candidate.evidence || [])
       .filter((item) => item.kind === "xworkmind_article" && item.content_kind === "x_article")
       .map((item) => String(item.canonical_url || item.url || "").trim())
-      .filter((url) => /^https?:\/\//i.test(url) && url.toLowerCase() !== primary)
+      .filter((url) => /^https?:\/\//i.test(url))
   )).slice(0, 5);
 }
 
