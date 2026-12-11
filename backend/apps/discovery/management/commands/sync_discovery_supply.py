@@ -27,6 +27,7 @@ from apps.discovery.registry import (
     normalize_domain,
     resolve_or_upsert_author,
     resolve_or_upsert_publisher,
+    upsert_author_identity,
 )
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import (
@@ -389,6 +390,13 @@ def seed_curated_sources(
             if not existing_author_feed or should_replace_migration_feed:
                 author_result.author.feed_url = curated.feed_url
                 author_result.author.save(update_fields=["feed_url", "updated_at"])
+            upsert_author_identity(
+                author=author_result.author,
+                domain=norm_domain,
+                platform="web",
+                feed_url=curated.feed_url,
+                verified_at=timezone.now(),
+            )
             summary.authors_upserted += 1
             if author_result.created:
                 summary.authors_created += 1

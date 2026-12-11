@@ -342,6 +342,9 @@ def test_scott_alexander_migration_sources_share_one_author():
     assert "https://slatestarcodex.com" in authors[0].same_as_urls
     assert "https://astralcodexten.com" in authors[0].same_as_urls
     assert authors[0].feed_url == "https://www.astralcodexten.com/feed"
+    identity_feeds = set(authors[0].identities.values_list("feed_url", flat=True))
+    assert "https://slatestarcodex.com/feed/" in identity_feeds
+    assert "https://www.astralcodexten.com/feed" in identity_feeds
 
 
 def test_scott_migration_seed_does_not_overwrite_unlisted_verified_feed():
