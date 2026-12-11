@@ -215,6 +215,28 @@ def test_reseeding_multi_author_publication_detaches_legacy_default_feed():
     assert source.source_category == DiscoverySource.SourceCategory.INDEPENDENT_BLOG
 
 
+def test_reseeding_multi_author_publication_detaches_cross_platform_identity_feed():
+    after_babel = CURATED_SOURCES_BY_SLUG["after-babel"]
+    author = AuthorProfile.objects.create(
+        display_name="Jon Haidt",
+        normalized_name=normalize_author_name("Jon Haidt"),
+        primary_domain="afterbabel.com",
+    )
+    identity = AuthorIdentity.objects.create(
+        author=author,
+        domain="substack.com",
+        platform="substack",
+        profile_url="https://substack.com/@jonathanhaidt",
+        feed_url=after_babel.feed_url,
+    )
+
+    seed_curated_sources([after_babel])
+
+    identity.refresh_from_db()
+    assert identity.feed_url == ""
+    assert identity.profile_url == "https://substack.com/@jonathanhaidt"
+
+
 def test_curated_paywall_tiers_match_extraction_policy():
     for src in CURATED_SOURCES:
         decision = evaluate_extraction_policy(src.domain)

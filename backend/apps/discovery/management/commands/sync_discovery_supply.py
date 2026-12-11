@@ -397,11 +397,11 @@ def seed_curated_sources(
             # legacy seed once attributed the whole site to one writer. Detach that exact
             # transport while preserving the writer identity itself and any other feeds.
             publication_feed_key = curated_feed_url_key(curated.feed_url)
-            for author in AuthorProfile.objects.filter(primary_domain=norm_domain):
+            for author in AuthorProfile.objects.exclude(feed_url=""):
                 if curated_feed_url_key(author.feed_url) == publication_feed_key:
                     author.feed_url = ""
                     author.save(update_fields=["feed_url", "updated_at"])
-            for identity in AuthorIdentity.objects.filter(domain=norm_domain):
+            for identity in AuthorIdentity.objects.exclude(feed_url=""):
                 if curated_feed_url_key(identity.feed_url) == publication_feed_key:
                     identity.feed_url = ""
                     identity.save(update_fields=["feed_url", "updated_at"])
