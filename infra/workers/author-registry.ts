@@ -132,6 +132,22 @@ export interface AuthorSourceFeedReference {
 
 export interface AuthorRegistryRecord {
   schema_version: 2;
+  /**
+   * Content hash of the full canonical works identity set (diagnostic/reconciliation
+   * auditing only). Additive discovery changes it, so clients must NEVER use it to
+   * invalidate pagination state.
+   */
+  works_snapshot_hash?: string;
+  /**
+   * Monotonic destructive-reconciliation revision. Bumps ONLY when a previously persisted
+   * canonical work identity key (normalized kind + canonical URL + normalized title)
+   * disappears from the catalog — wrong-author healing, identity merges, dedupe
+   * suppression, kind/title authoritative corrections. Pure additive discovery (normal
+   * deep-recall continuation adding works) never bumps it, so mid-pagination additions
+   * do not force clients back to the first page. Clients discard local works/cursors and
+   * rebuild only when this revision changes.
+   */
+  works_reconcile_revision?: number;
   author_id: string;
   domain: string;
   display_name: string;
@@ -1674,6 +1690,46 @@ export async function saveAuthorRegistryRecord(
     fetched_page_urls: fetchedPageUrls,
     next_archive_urls: nextArchiveUrls,
   };
+
+  const canonicalWorkKey = (article: { content_kind?: string | null; url?: string | null; title?: string | null }) =>
+    `${(article.content_kind || "article").toLowerCase()}::${(article.url || "").trim().toLowerCase()}::${(article.title || "").trim().toLowerCase()}`;
+  const worksFingerprint = normalizedRecord.articles.map(canonicalWorkKey).sort().join("\n");
+  const worksDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(worksFingerprint));
+  normalizedRecord.works_snapshot_hash = Array.from(new Uint8Array(worksDigest).slice(0, 16))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+
+  // Destructive-reconciliation detection: compare against the previously persisted record.
+  // A canonical key that was persisted before and is gone now means an authoritative
+  // removal/correction — bump the monotonic revision. Pure additions never bump.
+  // When the new record is saturated at the persistence cap, truncation is
+  // indistinguishable from deletion, so we conservatively skip the bump (documented gap:
+  // destructive reconciliation of cap-saturated catalogs is rare and still converges via
+  // later non-saturated saves).
+  let reconcileRevision = typeof record.works_reconcile_revision === "number" ? record.works_reconcile_revision : 0;
+  try {
+    const existingObject = await bucket.get(authorRegistryByIdKey(record.author_id));
+    if (existingObject) {
+      const existing = (await existingObject.json()) as AuthorRegistryRecord;
+      const existingKeys = new Set((existing.articles || []).map(canonicalWorkKey));
+      const newKeys = new Set(normalizedRecord.articles.map(canonicalWorkKey));
+      let disappeared = 0;
+      for (const key of existingKeys) {
+        if (!newKeys.has(key)) disappeared += 1;
+      }
+      if (typeof existing.works_reconcile_revision === "number" && existing.works_reconcile_revision > reconcileRevision) {
+        reconcileRevision = existing.works_reconcile_revision;
+      }
+      const saturated = normalizedRecord.articles.length >= MAX_PERSISTED_AUTHOR_ARTICLES;
+      if (disappeared > 0 && !saturated) {
+        reconcileRevision += 1;
+      }
+    }
+  } catch {
+    // Revision continuity failure must never block persistence; worst case the client
+    // keeps stale works until the next successful reconcile save.
+  }
+  normalizedRecord.works_reconcile_revision = reconcileRevision;
 
   const serialized = JSON.stringify(normalizedRecord);
   const jsonMeta = { httpMetadata: { contentType: "application/json; charset=utf-8" } };

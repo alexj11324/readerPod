@@ -198,6 +198,8 @@ export interface AuthorResolvePayload {
   article_count: number;
   has_more: boolean;
   next_cursor: string | null;
+  works_snapshot_hash?: string | null;
+  works_reconcile_revision?: number;
   content_kinds: AuthorContentKind[];
   source_domains: string[];
   source: AuthorAvatarSource;
@@ -218,6 +220,8 @@ export interface AuthorArticlesPagePayload {
   cursor: string;
   next_cursor: string | null;
   has_more: boolean;
+  works_snapshot_hash?: string | null;
+  works_reconcile_revision?: number;
   fetched_new_count: number;
   served_from_cache: boolean;
   content_kinds: AuthorContentKind[];
@@ -232,6 +236,13 @@ export interface IncrementalArchiveFetchResult {
   articles: ResolvedAuthorArticle[];
   discoveredNextUrls: string[];
   method: "feed" | "html" | "firecrawl" | "wordpress_api" | "custom_hook" | "failed";
+  /**
+   * HTTP status observed for a failed fetch when known. Drives terminal-vs-transient
+   * ledger classification at the merge site: 404/410 are definitive negatives that may be
+   * ledgered as fetched (retrying is pointless), while 429/5xx/timeout/unknown must stay
+   * retryable and never enter the fetched ledger.
+   */
+  failureStatus?: number;
 }
 
 export type IncrementalArchivePageFetcher = (
@@ -5715,6 +5726,8 @@ function formatRegistryRecordAsPayload(
     article_count: totalCount,
     has_more: hasMore,
     next_cursor: nextCursor,
+    works_snapshot_hash: record.works_snapshot_hash ?? null,
+    works_reconcile_revision: record.works_reconcile_revision ?? 0,
     content_kinds: contentKinds,
     source_domains: sourceDomains,
     source: effectiveSource,
@@ -10215,7 +10228,8 @@ export async function fetchIncrementalArchivePage(
   }
 
   if (/\/wp-json\/wp\/v2\/posts(?:\?|$)/.test(cleanUrl)) {
-    const result = await fetchJsonWithTimeout(cleanUrl, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
+    const wpStatus: { status?: number } = {};
+    const result = await fetchJsonWithTimeout(cleanUrl, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS, wpStatus);
     if (!result || !Array.isArray(result.json)) {
       return {
         pageUrl: cleanUrl,
@@ -10223,6 +10237,7 @@ export async function fetchIncrementalArchivePage(
         articles: [],
         discoveredNextUrls: [],
         method: "failed",
+        failureStatus: wpStatus.status,
       };
     }
     let canonicalOrigin = "";
@@ -10594,6 +10609,8 @@ export async function handleAuthorArticlesPage(
       cursor: String(offset),
       next_cursor: nextCursor,
       has_more: hasMore,
+      works_snapshot_hash: record.works_snapshot_hash ?? null,
+      works_reconcile_revision: record.works_reconcile_revision ?? 0,
       fetched_new_count: 0,
       served_from_cache: true,
       content_kinds: contentKinds,
@@ -10654,7 +10671,14 @@ export async function handleAuthorArticlesPage(
       if (res.finalUrl && res.finalUrl !== res.pageUrl) {
         newlyFetchedUrls.push(res.finalUrl);
       }
+    } else if (isDefinitiveArchiveProbeNegative(res.failureStatus)) {
+      // 404/410 are definitive negatives: the archive page provably does not exist, so
+      // retrying it in later continuation waves is pure cost. Ledger it as fetched —
+      // terminal, never re-fetched.
+      newlyFetchedUrls.push(res.pageUrl);
     } else if (/^https?:\/\//i.test(res.pageUrl)) {
+      // 429/5xx/timeout/unknown transient failures must NEVER enter the fetched ledger;
+      // they stay in the next-page ledger so retry waves re-request them.
       newlyDiscoveredNextUrls.push(res.pageUrl);
     }
     newlyDiscoveredNextUrls.push(...res.discoveredNextUrls);
@@ -10966,6 +10990,8 @@ export async function handleAuthorArticlesPage(
     cursor: String(offset),
     next_cursor: nextCursor,
     has_more: hasMore,
+    works_snapshot_hash: updatedRecord.works_snapshot_hash ?? null,
+    works_reconcile_revision: updatedRecord.works_reconcile_revision ?? 0,
     fetched_new_count: addedCount,
     served_from_cache: false,
     content_kinds: contentKinds,

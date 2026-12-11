@@ -883,3 +883,172 @@ struct AuthorRegistryV2Tests {
         #expect(byDomain.hasMore == true)
     }
 }
+
+// MARK: - works_reconcile_revision regression (Issue #12 acceptance)
+
+extension AuthorRegistryV2Tests {
+    @Test("mid-pagination additive discovery must NOT reset local works or cursor")
+    func additiveDiscoveryDoesNotResetPaginationState() throws {
+        let dir = try makeTempCacheDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AuthorRegistryCacheStore(cacheDirectory: dir)
+        let authorID = "auth_rev_add"
+
+        let article1 = AuthorResolvedArticle(
+            title: "First",
+            url: "https://example.com/first",
+            publishedAt: "2026-12-01T00:00:00Z",
+            sourceDomain: "example.com",
+            contentKind: "article"
+        )
+        store.recordWriterProfile(
+            domain: "example.com",
+            authorName: "Ada Writer",
+            authorID: authorID,
+            profile: AuthorEntityProfile(
+                authorID: authorID,
+                domain: "example.com",
+                displayName: "Ada Writer",
+                isPersonalSite: true,
+                articles: [article1],
+                articleCount: 5,
+                hasMore: true,
+                nextCursor: "1",
+                worksReconcileRevision: 3
+            ),
+            now: Date()
+        )
+
+        // Same reconcile revision, server added one new article mid-pagination.
+        let page = AuthorArticlesPageResponseDTO(
+            authorID: authorID,
+            articles: [
+                article1,
+                AuthorResolvedArticle(
+                    title: "Second",
+                    url: "https://example.com/second",
+                    publishedAt: "2026-11-01T00:00:00Z",
+                    sourceDomain: "example.com",
+                    contentKind: "article"
+                )
+            ],
+            articleCount: 5,
+            nextCursor: "2",
+            hasMore: true,
+            worksReconcileRevision: 3
+        )
+        let updated = store.appendPaginatedArticles(authorID: authorID, domain: "example.com", authorName: "Ada Writer", page: page)
+        #expect(updated?.articles.count == 2)
+        #expect(updated?.nextCursor == "2")
+    }
+
+    @Test("authoritative reconcile revision bump discards cached works and cursor")
+    func reconcileRevisionBumpResetsCachedWorks() throws {
+        let dir = try makeTempCacheDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AuthorRegistryCacheStore(cacheDirectory: dir)
+        let authorID = "auth_rev_del"
+
+        let wrongAuthorNoise = AuthorResolvedArticle(
+            title: "Wrong Author Noise",
+            url: "https://example.com/noise",
+            publishedAt: "2026-12-01T00:00:00Z",
+            sourceDomain: "example.com",
+            contentKind: "article"
+        )
+        let legit = AuthorResolvedArticle(
+            title: "Legit",
+            url: "https://example.com/legit",
+            publishedAt: "2026-11-15T00:00:00Z",
+            sourceDomain: "example.com",
+            contentKind: "article"
+        )
+        store.recordWriterProfile(
+            domain: "example.com",
+            authorName: "Ada Writer",
+            authorID: authorID,
+            profile: AuthorEntityProfile(
+                authorID: authorID,
+                domain: "example.com",
+                displayName: "Ada Writer",
+                isPersonalSite: true,
+                articles: [wrongAuthorNoise, legit],
+                articleCount: 2,
+                hasMore: true,
+                nextCursor: "7",
+                worksReconcileRevision: 3
+            ),
+            now: Date()
+        )
+
+        // Server reconciled away the wrong-author noise: revision bumped, first page no longer contains it.
+        let page = AuthorArticlesPageResponseDTO(
+            authorID: authorID,
+            articles: [legit],
+            articleCount: 1,
+            nextCursor: nil,
+            hasMore: false,
+            worksReconcileRevision: 4
+        )
+        let updated = store.appendPaginatedArticles(authorID: authorID, domain: "example.com", authorName: "Ada Writer", page: page)
+        #expect(updated?.articles.count == 1)
+        #expect(updated?.articles.first?.url == "https://example.com/legit")
+        // Shrinking counts must be honored after a destructive reconcile.
+        #expect(updated?.articleCount == 1)
+        // Cursor from the pre-reconcile session must not survive.
+        #expect(updated?.nextCursor == nil)
+    }
+
+    @Test("server-authoritative merge replaces stale kind and metadata on the same URL")
+    func serverAuthoritativeMergeReplacesStaleKind() throws {
+        let dir = try makeTempCacheDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AuthorRegistryCacheStore(cacheDirectory: dir)
+        let authorID = "auth_rev_kind"
+
+        let stale = AuthorResolvedArticle(
+            title: "Old Title",
+            url: "https://example.com/work",
+            publishedAt: "2026-12-01T00:00:00Z",
+            sourceDomain: "example.com",
+            contentKind: "article"
+        )
+        store.recordWriterProfile(
+            domain: "example.com",
+            authorName: "Ada Writer",
+            authorID: authorID,
+            profile: AuthorEntityProfile(
+                authorID: authorID,
+                domain: "example.com",
+                displayName: "Ada Writer",
+                isPersonalSite: true,
+                articles: [stale],
+                articleCount: 1,
+                worksReconcileRevision: 5
+            ),
+            now: Date()
+        )
+
+        let corrected = AuthorResolvedArticle(
+            title: "Corrected Title",
+            url: "https://example.com/work",
+            publishedAt: "2026-12-01T00:00:00Z",
+            sourceDomain: "example.com",
+            contentKind: "podcast",
+            audioURL: "https://example.com/work.mp3"
+        )
+        let page = AuthorArticlesPageResponseDTO(
+            authorID: authorID,
+            articles: [corrected],
+            articleCount: 1,
+            nextCursor: nil,
+            hasMore: false,
+            worksReconcileRevision: 5
+        )
+        let updated = store.appendPaginatedArticles(authorID: authorID, domain: "example.com", authorName: "Ada Writer", page: page)
+        #expect(updated?.articles.count == 1)
+        #expect(updated?.articles.first?.contentKind == "podcast")
+        #expect(updated?.articles.first?.title == "Corrected Title")
+        #expect(updated?.articles.first?.audioURL == "https://example.com/work.mp3")
+    }
+}

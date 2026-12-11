@@ -114,6 +114,13 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
     public let contentKinds: [String]?
     public let sourceDomains: [String]?
     public let bibliographyExhausted: Bool?
+    /// Server-authoritative destructive-reconciliation revision. Bumps ONLY when works are
+    /// removed/corrected (wrong-author healing, identity merge, dedupe suppression,
+    /// kind/title authoritative correction). Pure additive discovery never bumps it, so
+    /// mid-pagination additions do NOT reset client state. When it changes, local
+    /// works/cursors must be discarded and rebuilt — append-only merges otherwise never
+    /// surface server-side deletions or corrections.
+    public let worksReconcileRevision: Int?
 
     public var resolvedArticleCount: Int {
         max(articleCount ?? 0, articles.count)
@@ -196,7 +203,8 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         nextCursor: String? = nil,
         contentKinds: [String]? = nil,
         sourceDomains: [String]? = nil,
-        bibliographyExhausted: Bool? = nil
+        bibliographyExhausted: Bool? = nil,
+        worksReconcileRevision: Int? = nil
     ) {
         self.authorID = authorID
         self.domain = domain
@@ -218,6 +226,7 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         self.contentKinds = contentKinds
         self.sourceDomains = sourceDomains
         self.bibliographyExhausted = bibliographyExhausted
+        self.worksReconcileRevision = worksReconcileRevision
     }
 
     enum CodingKeys: String, CodingKey {
@@ -241,6 +250,7 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         case contentKinds
         case sourceDomains
         case bibliographyExhausted
+        case worksReconcileRevision
     }
 
     public init(from decoder: any Decoder) throws {
@@ -265,6 +275,7 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         contentKinds = try container.decodeIfPresent([String].self, forKey: .contentKinds)
         sourceDomains = try container.decodeIfPresent([String].self, forKey: .sourceDomains)
         bibliographyExhausted = try container.decodeIfPresent(Bool.self, forKey: .bibliographyExhausted)
+        worksReconcileRevision = try container.decodeIfPresent(Int.self, forKey: .worksReconcileRevision)
     }
 }
 
@@ -428,6 +439,7 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
     public let sourceDomains: [String]?
     public let continuationIncomplete: Bool?
     public let retryAfterSeconds: Int?
+    public let worksReconcileRevision: Int?
 
     enum CodingKeys: String, CodingKey {
         case authorID = "author_id"
@@ -443,6 +455,7 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
         case sourceDomains = "source_domains"
         case continuationIncomplete = "continuation_incomplete"
         case retryAfterSeconds = "retry_after_seconds"
+        case worksReconcileRevision = "works_reconcile_revision"
     }
 
     public init(
@@ -458,7 +471,8 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
         contentKinds: [String]? = nil,
         sourceDomains: [String]? = nil,
         continuationIncomplete: Bool? = nil,
-        retryAfterSeconds: Int? = nil
+        retryAfterSeconds: Int? = nil,
+        worksReconcileRevision: Int? = nil
     ) {
         self.authorID = authorID
         self.articles = articles
@@ -473,6 +487,7 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
         self.sourceDomains = sourceDomains
         self.continuationIncomplete = continuationIncomplete
         self.retryAfterSeconds = retryAfterSeconds
+        self.worksReconcileRevision = worksReconcileRevision
     }
 
     public init(from decoder: any Decoder) throws {
@@ -491,6 +506,7 @@ public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
         sourceDomains = try container.decodeIfPresent([String].self, forKey: .sourceDomains)
         continuationIncomplete = try container.decodeIfPresent(Bool.self, forKey: .continuationIncomplete)
         retryAfterSeconds = try container.decodeIfPresent(Int.self, forKey: .retryAfterSeconds)
+        worksReconcileRevision = try container.decodeIfPresent(Int.self, forKey: .worksReconcileRevision)
     }
 }
 
@@ -863,7 +879,8 @@ public final class AuthorRegistryCacheStore: Sendable {
                 nextCursor: resolvedNextCursor,
                 contentKinds: resolvedContentKinds,
                 sourceDomains: resolvedSourceDomains,
-                bibliographyExhausted: resolvedBibliographyExhausted
+                bibliographyExhausted: resolvedBibliographyExhausted,
+                worksReconcileRevision: existing?.worksReconcileRevision
             )
 
             var didChange = false
@@ -1053,7 +1070,18 @@ public final class AuthorRegistryCacheStore: Sendable {
                 return nil
             }
 
-            let baseArticles = existing?.articles ?? []
+            // Server-authoritative revision invalidation: when the works revision changes,
+            // the server has removed/corrected/reconciled works (wrong-author healing,
+            // identity merges, dedupe). Append-only merges can never surface those deletions,
+            // so the locally cached works and pagination cursor must be discarded and rebuilt
+            // from the authoritative first page. A nil incoming revision (older server) keeps
+            // legacy append behavior; identical revisions merge as before.
+            let revisionChanged: Bool = {
+                guard let incomingRevision = page.worksReconcileRevision else { return false }
+                guard let existingRevision = existing?.worksReconcileRevision else { return false }
+                return incomingRevision != existingRevision
+            }()
+            let baseArticles = revisionChanged ? [] : (existing?.articles ?? [])
             let mergedArticles = Self.mergeDeduplicatedArticles(existing: baseArticles, incoming: validIncoming)
 
             let baseDomain: String = {
@@ -1068,15 +1096,17 @@ public final class AuthorRegistryCacheStore: Sendable {
             let baseDisplayName = existing?.displayName ?? cleanAuthorName ?? baseDomain
             let isPersonal = existing?.isPersonalSite ?? false
 
-            let resolvedArticleCount = max(
-                existing?.articleCount ?? 0,
-                page.articleCount,
-                mergedArticles.count
-            )
+            let resolvedArticleCount = revisionChanged
+                ? max(page.articleCount, mergedArticles.count)
+                : max(
+                    existing?.articleCount ?? 0,
+                    page.articleCount,
+                    mergedArticles.count
+                )
             let resolvedHasMore = updatePaginationCursor ? page.hasMore : existing?.hasMore
             let resolvedNextCursor = updatePaginationCursor
                 ? Self.trimmedNonEmpty(page.nextCursor)
-                : existing?.nextCursor
+                : (revisionChanged ? nil : existing?.nextCursor)
             let resolvedContentKinds = Self.mergeDistinctNormalizedKinds(
                 existing: existing?.contentKinds,
                 incoming: page.contentKinds,
@@ -1108,7 +1138,8 @@ public final class AuthorRegistryCacheStore: Sendable {
                 nextCursor: resolvedNextCursor,
                 contentKinds: resolvedContentKinds,
                 sourceDomains: resolvedSourceDomains,
-                bibliographyExhausted: existing?.bibliographyExhausted
+                bibliographyExhausted: existing?.bibliographyExhausted,
+                worksReconcileRevision: page.worksReconcileRevision ?? existing?.worksReconcileRevision
             )
 
             var didChange = false
@@ -1457,7 +1488,8 @@ public final class AuthorRegistryCacheStore: Sendable {
             nextCursor: resolvedNextCursor,
             contentKinds: resolvedContentKinds,
             sourceDomains: resolvedSourceDomains,
-            bibliographyExhausted: resolvedBibliographyExhausted
+            bibliographyExhausted: resolvedBibliographyExhausted,
+            worksReconcileRevision: incoming.worksReconcileRevision ?? existing?.worksReconcileRevision
         )
     }
 
@@ -1478,17 +1510,23 @@ public final class AuthorRegistryCacheStore: Sendable {
             let key = canonicalArticleURLKey(article.url)
             if !key.isEmpty, let existingIdx = indexByURLKey[key] {
                 let current = merged[existingIdx]
+                // Server-authoritative merge: the server's non-empty fields always win over
+                // locally cached values, because the server is the authoritative source for
+                // kind reclassifications, title corrections, and metadata fixes. Local values
+                // survive only where the server has no value (e.g. fields only ever
+                // populated client-side). current-first merging would pin authoritative
+                // corrections out forever — including article→podcast reclassifications.
                 merged[existingIdx] = AuthorResolvedArticle(
-                    title: current.title,
-                    url: current.url,
-                    publishedAt: trimmedNonEmpty(current.publishedAt) ?? trimmedNonEmpty(article.publishedAt),
-                    summary: trimmedNonEmpty(current.summary) ?? trimmedNonEmpty(article.summary),
-                    sourceName: trimmedNonEmpty(current.sourceName) ?? trimmedNonEmpty(article.sourceName),
-                    coverImageURL: trimmedNonEmpty(current.coverImageURL) ?? trimmedNonEmpty(article.coverImageURL),
-                    readingTimeMinutes: current.readingTimeMinutes ?? article.readingTimeMinutes,
-                    sourceDomain: trimmedNonEmpty(current.sourceDomain) ?? trimmedNonEmpty(article.sourceDomain),
-                    contentKind: trimmedNonEmpty(current.contentKind) ?? trimmedNonEmpty(article.contentKind),
-                    audioURL: trimmedNonEmpty(current.audioURL) ?? trimmedNonEmpty(article.audioURL)
+                    title: trimmedNonEmpty(article.title) ?? current.title,
+                    url: trimmedNonEmpty(article.url) ?? current.url,
+                    publishedAt: trimmedNonEmpty(article.publishedAt) ?? trimmedNonEmpty(current.publishedAt),
+                    summary: trimmedNonEmpty(article.summary) ?? trimmedNonEmpty(current.summary),
+                    sourceName: trimmedNonEmpty(article.sourceName) ?? trimmedNonEmpty(current.sourceName),
+                    coverImageURL: trimmedNonEmpty(article.coverImageURL) ?? trimmedNonEmpty(current.coverImageURL),
+                    readingTimeMinutes: article.readingTimeMinutes ?? current.readingTimeMinutes,
+                    sourceDomain: trimmedNonEmpty(article.sourceDomain) ?? trimmedNonEmpty(current.sourceDomain),
+                    contentKind: trimmedNonEmpty(article.contentKind) ?? trimmedNonEmpty(current.contentKind),
+                    audioURL: trimmedNonEmpty(article.audioURL) ?? trimmedNonEmpty(current.audioURL)
                 )
                 continue
             }
