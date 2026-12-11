@@ -3419,14 +3419,73 @@ export async function fetchSubstackReadsCandidates(options: {
       // participating publications rather than the bylined writer. Do not infer a
       // Substack profile handle from those weak links; downstream identity verification
       // must establish the author's own publication/profile independently.
+      // `post.substack.com` is Substack's own editorial publication hosting guest posts; it is
+      // never the guest writer's own home. Resolve the writer's identity evidence from the
+      // article's JSON-LD author profile (`https://substack.com/@handle`) and, when available,
+      // the writer's primary publication host so downstream enrichment starts on the correct
+      // domain. Resolution failure is truthful incompleteness, not evidence against the writer.
+      let handle: string | null = null;
+      let primaryDomain = "post.substack.com";
+      let profileUrl: string | null = null;
+      try {
+        const articleResponse = await fetchImpl(entry.url, {
+          headers: { "User-Agent": "ReaderPod/1.0 author-cold-start-audit" },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (options.requestCounts) options.requestCounts.substack_reads_article = (options.requestCounts.substack_reads_article || 0) + 1;
+        if (articleResponse.status === 200) {
+          const articleHtml = await articleResponse.text();
+          // JSON-LD on post.substack.com attributes the editorial host `@substack`, never the
+          // guest writer. The writer's own profile only appears inside the contributor bio box
+          // ("A guest post by ..."), so scope handle extraction to that region; body links to
+          // subjects/interviewees must never be treated as identity evidence.
+          const bioMatch = articleHtml.match(/post-contributor-bio[\s\S]{0,20000}?post-contributor-bio-end|post-contributor-bio[\s\S]{0,20000}/i);
+          const scope = bioMatch ? bioMatch[0].slice(0, 20000) : "";
+          const handleMatch = scope.match(/https?:\/\/substack\.com\/@([a-z0-9][a-z0-9-]{2,60})/i);
+          if (handleMatch && handleMatch[1].toLowerCase() !== "substack") {
+            handle = handleMatch[1].toLowerCase();
+            profileUrl = `https://substack.com/@${handle}`;
+          }
+        }
+      } catch {
+        // resolution best-effort only
+      }
+      if (handle && profileUrl) {
+        try {
+          const profileResponse = await fetchImpl(profileUrl, {
+            headers: { "User-Agent": "ReaderPod/1.0 author-cold-start-audit" },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (options.requestCounts) options.requestCounts.substack_reads_profile = (options.requestCounts.substack_reads_profile || 0) + 1;
+          if (profileResponse.status === 200) {
+            const profileHtml = await profileResponse.text();
+            const primaryIdx = profileHtml.indexOf('"primaryPublication":{');
+            if (primaryIdx >= 0) {
+              const primarySlice = profileHtml.slice(primaryIdx, primaryIdx + 2000);
+              const endIdx = primarySlice.indexOf("}}");
+              const objectSlice = endIdx > 0 ? primarySlice.slice(0, endIdx) : primarySlice;
+              const subdomainMatch = objectSlice.match(/"subdomain":"([^"]+)"/);
+              const customMatch = objectSlice.match(/"custom_domain":"([^"]+)"/);
+              if (subdomainMatch) {
+                const customDomain = customMatch ? customMatch[1].replace(/^www\./, "") : null;
+                primaryDomain = customDomain || `${subdomainMatch[1]}.substack.com`;
+              }
+            }
+          }
+        } catch {
+          // resolution best-effort only
+        }
+      }
       const rank = index + 1;
       const candidate: ColdStartCandidate = {
         seed_key: `substack-reads:${normalizeNameKey(authorName)}`,
         author_name: authorName,
-        primary_domain: "post.substack.com",
+        primary_domain: primaryDomain,
         primary_category: "substack",
         discovery_channel: "substack_reads_official_curation",
         article_url: entry.url,
+        profile_url: profileUrl,
+        handle,
         original_rank: rank,
         observed_at: nowIso,
         evidence: [{

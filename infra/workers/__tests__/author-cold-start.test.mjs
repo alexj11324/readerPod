@@ -1473,19 +1473,49 @@ describe("author cold-start selection", () => {
       <item><title>Curated Essay</title><link>https://post.substack.com/p/curated-essay</link><dc:creator>Jenny Writer</dc:creator><content:encoded xmlns:content="http://purl.org/rss/1.0/modules/content/"><![CDATA[<p>First appeared at <a href="https://substack.com/@jennywriter">Jenny Writer</a></p>]]></content:encoded></item>
       <item><title>House Post</title><link>https://post.substack.com/p/house-post</link><dc:creator>Substack</dc:creator></item>
     </channel></rss>`;
+    const guestArticleHtml = '<html><body><div class="post-contributor-bio"><div class="post-contributor-bio-preamble">A guest post by</div><a href="https://substack.com/@jennywriter">Jenny Writer</a></div></body></html>';
+    const profileHtml = '<html><script>window._preloads={"primaryPublication":{"id":1,"subdomain":"jennywriter","custom_domain":null,"name":"Jenny Writes"}}</script></html>';
     const result = await fetchSubstackReadsCandidates({
       maxEntries: 2,
       nowIso: "2026-12-10T00:00:00.000Z",
-      fetchImpl: async () => new Response(rss, { status: 200 }),
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://post.substack.com/p/curated-essay") return new Response(guestArticleHtml, { status: 200 });
+        if (url === "https://substack.com/@jennywriter") return new Response(profileHtml, { status: 200 });
+        return new Response(rss, { status: 200 });
+      },
     });
     assert.deepEqual(result.errors, []);
     assert.equal(result.candidates.length, 1);
     assert.equal(result.candidates[0]?.author_name, "Jenny Writer");
-    assert.equal(result.candidates[0]?.profile_url, undefined);
-    assert.equal(result.candidates[0]?.handle, undefined);
+    assert.equal(result.candidates[0]?.profile_url, "https://substack.com/@jennywriter");
+    assert.equal(result.candidates[0]?.handle, "jennywriter");
+    assert.equal(result.candidates[0]?.primary_domain, "jennywriter.substack.com");
     assert.equal(result.candidates[0]?.feed_url, undefined);
     assert.equal(result.candidates[0]?.primary_category, "substack");
     assert.equal(result.rejected.length, 1);
+  });
+
+  it("never treats Substack Reads editorial host attribution or body links as guest identity evidence", async () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <item><title>House Curated Essay</title><link>https://post.substack.com/p/house-essay</link><dc:creator>Jane Housewriter</dc:creator></item>
+    </channel></rss>`;
+    // The article has no contributor bio box but does link to a profile inside the body —
+    // interviewee/subject links must never be treated as the writer's identity.
+    const articleHtml = '<html><body><p>Interview with <a href="https://substack.com/@someinterviewee">a subject</a></p></body></html>';
+    const result = await fetchSubstackReadsCandidates({
+      maxEntries: 1,
+      nowIso: "2026-12-10T00:00:00.000Z",
+      fetchImpl: async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://post.substack.com/p/house-essay") return new Response(articleHtml, { status: 200 });
+        return new Response(rss, { status: 200 });
+      },
+    });
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.candidates.length, 1);
+    assert.equal(result.candidates[0]?.handle, null);
+    assert.equal(result.candidates[0]?.primary_domain, "post.substack.com");
   });
 
   it("uses AL Daily outbound articles as recall candidates only when structured authorship exists", async () => {
