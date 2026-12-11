@@ -143,6 +143,8 @@ async function main() {
   const queue = [];
   let inFlight = 0;
   let processed = 0;
+  let coldStartMessages = 0;
+  let enrichMessages = 0;
   let retried = 0;
   let failed = 0;
   let done = false;
@@ -184,6 +186,8 @@ async function main() {
         }
       }
       processed += 1;
+      if (body.kind === "author_cold_start") coldStartMessages += 1;
+      else if (body.kind === "author_enrich") enrichMessages += 1;
     } catch (err) {
       failed += 1;
       if (attempts < 3) queue.push({ body, attempts: attempts + 1 });
@@ -214,6 +218,8 @@ async function main() {
     },
   };
 
+  let inputSeedCount = 0;
+  const uniqueSeedKeys = new Set();
   const workers = Array.from({ length: workerCount }, () => pumpLoop());
 
   if (namesSpec) {
@@ -230,6 +236,8 @@ async function main() {
         process.exit(2);
       }
       const handleMatch = authorName.match(/\((@?[A-Za-z0-9_]{1,15})\)\s*$/);
+      inputSeedCount += 1;
+      uniqueSeedKeys.add(`${domain}::${(handleMatch ? handleMatch[1].replace(/^@/, "") : authorName).toLowerCase().replace(/\s+/g, "-")}`);
       queue.push({
         body: {
           kind: "author_enrich",
@@ -380,6 +388,12 @@ async function main() {
     processed,
     retried,
     failed,
+    input_seed_count: inputSeedCount || rows.length,
+    unique_seed_keys: uniqueSeedKeys.size || rows.length,
+    queue_messages_processed: processed,
+    cold_start_messages: coldStartMessages,
+    enrich_messages: enrichMessages,
+    author_records_scoped: rows.length + droppedNonSeedRows,
     total_rows: rows.length,
     dropped_non_seed_rows: droppedNonSeedRows,
     admitted,
