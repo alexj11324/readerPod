@@ -1027,6 +1027,25 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     );
   });
 
+  it("does not collapse distinct same-domain posts merely because they share a title", async () => {
+    const appender = createArticleAppender(10);
+    for (const url of [
+      "https://example.com/2018/10/is-science-slowing-down/",
+      "https://example.com/2018/11/is-science-slowing-down-2/",
+    ]) {
+      appender.append({
+        title: "Is Science Slowing Down?",
+        url,
+        published_at: null,
+        source_domain: "example.com",
+        content_kind: "article",
+      });
+    }
+    assert.equal(appender.articles.length, 2);
+    const registryMerge = await deduplicateAndMergeArticles([], appender.articles);
+    assert.equal(registryMerge.merged.length, 2);
+  });
+
   it("deduplicates canonical books without collapsing same-titled articles", async () => {
     const result = await deduplicateAndMergeArticles(
       [

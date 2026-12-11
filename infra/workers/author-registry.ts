@@ -945,7 +945,7 @@ export async function deduplicateAndMergeArticles(
   const merged: RegistryAuthorArticle[] = [];
   const indexByHash = new Map<string, number>();
   const indexByXSourcePostId = new Map<string, number>();
-  const seenTitleKeys = new Set<string>();
+  const titleDomainsByKey = new Map<string, Set<string>>();
 
   // Verified long-form X Articles are primary author works, not ordinary social provenance.
   // Process them as a cross-collection high-priority tier so high-volume native/docs/video
@@ -971,12 +971,27 @@ export async function deduplicateAndMergeArticles(
     }
 
     const titleKey = `${norm.content_kind}:${norm.title.toLowerCase()}`;
-    if (norm.x_article_verified !== true && seenTitleKeys.has(titleKey)) continue;
+    const titleDomain = normalizeRegistryDomain(norm.source_domain || (() => {
+      try {
+        return new URL(canonUrl).hostname;
+      } catch {
+        return "";
+      }
+    })());
+    const titleDomains = titleDomainsByKey.get(titleKey);
+    // Same-domain reposts or multipart works can share an exact title while remaining distinct
+    // canonical URLs (for example a two-part essay published a month apart). Title-only fallback
+    // is therefore exclusively a cross-platform dedupe heuristic, never a same-domain drop rule.
+    if (norm.x_article_verified !== true && titleDomains && !titleDomains.has(titleDomain)) continue;
     if (merged.length >= cap) break;
 
     indexByHash.set(urlHash, merged.length);
     if (xSourcePostId) indexByXSourcePostId.set(xSourcePostId, merged.length);
-    if (norm.x_article_verified !== true) seenTitleKeys.add(titleKey);
+    if (norm.x_article_verified !== true) {
+      const domains = titleDomainsByKey.get(titleKey) || new Set<string>();
+      domains.add(titleDomain);
+      titleDomainsByKey.set(titleKey, domains);
+    }
     merged.push(norm);
     if (item.isIncoming) addedCount += 1;
   }

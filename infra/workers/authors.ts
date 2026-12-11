@@ -5503,6 +5503,7 @@ export function createArticleAppender(
   const articles: ResolvedAuthorArticle[] = [];
   const indexByUrl = new Map<string, number>();
   const indexByTitle = new Map<string, number>();
+  const titleDomainsByKey = new Map<string, Set<string>>();
   const indexByXArticleId = new Map<string, number>();
 
   const mergeInto = (existing: ResolvedAuthorArticle, incoming: ResolvedAuthorArticle) => {
@@ -5569,8 +5570,13 @@ export function createArticleAppender(
     let existingIdx =
       (xArticleIdKey ? indexByXArticleId.get(xArticleIdKey) : undefined) ??
       indexByUrl.get(urlKey);
+    const titleDomain = normalizeRegistryDomain(normalized.source_domain || extractArticleOwnDomain(normalized.url, ""));
     if (existingIdx === undefined && normalized.x_article_verified !== true) {
-      existingIdx = indexByTitle.get(titleKey);
+      const titleIndex = indexByTitle.get(titleKey);
+      const titleDomains = titleDomainsByKey.get(titleKey);
+      if (titleIndex !== undefined && titleDomains && !titleDomains.has(titleDomain)) {
+        existingIdx = titleIndex;
+      }
     }
     if (existingIdx !== undefined) {
       mergeInto(articles[existingIdx], normalized);
@@ -5583,7 +5589,10 @@ export function createArticleAppender(
     if (articles.length >= maxCount) return;
     const idx = articles.length;
     indexByUrl.set(urlKey, idx);
-    indexByTitle.set(titleKey, idx);
+    if (!indexByTitle.has(titleKey)) indexByTitle.set(titleKey, idx);
+    const titleDomains = titleDomainsByKey.get(titleKey) || new Set<string>();
+    titleDomains.add(titleDomain);
+    titleDomainsByKey.set(titleKey, titleDomains);
     if (xArticleIdKey) indexByXArticleId.set(xArticleIdKey, idx);
     articles.push({ ...normalized });
   };
