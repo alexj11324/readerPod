@@ -24,6 +24,7 @@ import {
   resolvePersistedAuthorSubscriptionReferences,
   resolveGoogleNewsArticleUrlCachedForAuthorRecall,
   resolveXBioWebsiteIdentity,
+  classifySiteAsMultiAuthor,
 } from "../authors.ts";
 import { discoverAuthorViaLayer1, fetchAndParseFeed, mergeLayer1AuthorDiscoveryResults, parseFeedDocument } from "../author-rsshub.ts";
 import {
@@ -5009,5 +5010,44 @@ describe("cross-publication official archive feed discovery", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe("wrong-owner attribution vetoes", () => {
+  it("never classifies a site as the requested writer's personal site when the feed's sole author conflicts", () => {
+    const result = classifySiteAsMultiAuthor({
+      domain: "thediff.co",
+      rawAuthor: "David Darnes",
+      catalogDistinctAuthors: [],
+      rssDistinctAuthors: ["byrne hobart"],
+      homepageSignals: {
+        jsonLdAuthorName: "David Darnes",
+        ogSiteName: "The Diff",
+        displayName: "David Darnes",
+        jsonLdPersonNames: [],
+        jsonLdHasOrganizationPublisher: false,
+      },
+      articleSignals: null,
+    });
+    assert.equal(result.isMultiAuthor, true);
+    assert.equal(result.reason, "sole_rss_author_conflicts_with_requested_writer");
+  });
+
+  it("still classifies a genuine single-writer site as personal when feed authorship matches", () => {
+    const result = classifySiteAsMultiAuthor({
+      domain: "dynomight.net",
+      rawAuthor: "Dynomight",
+      catalogDistinctAuthors: [],
+      rssDistinctAuthors: ["dynomight"],
+      homepageSignals: {
+        jsonLdAuthorName: "Dynomight",
+        ogSiteName: "Dynomight",
+        displayName: "Dynomight",
+        jsonLdPersonNames: [],
+        jsonLdHasOrganizationPublisher: false,
+      },
+      articleSignals: null,
+    });
+    assert.equal(result.isMultiAuthor, false);
   });
 });

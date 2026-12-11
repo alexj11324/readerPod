@@ -5078,6 +5078,19 @@ export function classifySiteAsMultiAuthor(
     return { isMultiAuthor: true, reason: "unverified_writer_fail_closed" };
   }
 
+  // Hard veto: when the site's own feed is consistently bylined by exactly one writer who
+  // conflicts with the requested author, the site belongs to that other person. No amount of
+  // catalog/homepage corroboration may override first-party authorship evidence — catalog rows
+  // can themselves be poisoned downstream of a wrong attribution, so treating them as ownership
+  // proof would make the wrong attribution self-confirming. Owner attribution must never apply.
+  const soleRssAuthorConflicts =
+    hasHumanAuthorHint &&
+    rssDistinctAuthors.length === 1 &&
+    namesConflict(rawAuthor, rssDistinctAuthors[0]);
+  if (soleRssAuthorConflicts) {
+    return { isMultiAuthor: true, reason: "sole_rss_author_conflicts_with_requested_writer" };
+  }
+
   return { isMultiAuthor: false, reason: "verified_personal_site" };
 }
 
@@ -8489,7 +8502,21 @@ async function enrichMultiAuthorWriter(
   // 6. Verified personal website portrait, bio, feed & essays. A Wikidata P856 homepage
   // remains only a hypothesis until independent publisher evidence trusts that identity.
   const canUseProbedPersonalSite = Boolean(params.seedHomepageUrl) || !wikidataIdentity?.officialWebsites?.[0] || wikidataIdentityTrusted;
-  if (personalSite && canUseProbedPersonalSite) {
+  // First-party feed authorship outranks a probed homepage's ownership claim: a misconfigured
+  // or poisoned site schema (for example a Ghost default author naming the site developer) can
+  // make a publication look like the writer's personal site, but the publication's own feed
+  // bylines are independent evidence. When they consistently name exactly one other writer,
+  // the site is not the target author's personal site and owner attribution must never apply.
+  let personalSiteFeedConflicts = false;
+  if (personalSite?.feedUrl) {
+    const personalSiteFeedAuthors = await probeRssFeedAuthorCardinality(
+      personalSite.feedUrl,
+      normalizeRegistryDomain(personalSite.feedUrl) || domain
+    );
+    personalSiteFeedConflicts =
+      personalSiteFeedAuthors.length === 1 && namesConflict(rawAuthor, personalSiteFeedAuthors[0]);
+  }
+  if (personalSite && canUseProbedPersonalSite && !personalSiteFeedConflicts) {
     if (!avatarUrl && personalSite.avatarUrl) {
       avatarUrl = personalSite.avatarUrl;
       source = personalSite.avatarSource;
@@ -9579,15 +9606,13 @@ export async function enrichAuthorAndPersist(
 
   let rssDistinctAuthors: string[] = [];
   const candidateFeedForCardinality = signals.feedUrl;
-  const authorAlreadyMatchesBrand =
-    Boolean(rawAuthor) &&
-    authorMatchesSiteIdentity(
-      rawAuthor,
-      domain,
-      homepageSignals?.ogSiteName || articleSignals?.ogSiteName,
-      homepageSignals?.displayName
-    );
-  if (candidateFeedForCardinality && !authorAlreadyMatchesBrand) {
+  // Always probe first-party feed authorship when a feed exists, even when the requested
+  // author already matches the site brand: brand matches can themselves derive from poisoned
+  // or misconfigured structured data (for example a Ghost default "author" naming the site
+  // developer rather than the writer), and the feed's per-item bylines are the only
+  // independent first-party evidence that can contradict them. One cheap probe prevents a
+  // self-confirming wrong-owner attribution loop.
+  if (candidateFeedForCardinality) {
     rssDistinctAuthors = await probeRssFeedAuthorCardinality(candidateFeedForCardinality, domain);
   }
 
