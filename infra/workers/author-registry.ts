@@ -1995,6 +1995,22 @@ function mergeAuthorRecordsForReconciliation(
       const loserTokens = loserRecord.next_archive_urls || [];
       const winnerAdapters = new Set(winnerTokens.map(adapterKey));
       const winnerFetched = new Set((winnerRecord.fetched_page_urls || []).map((u) => u.toLowerCase()));
+      // Durable terminal state: positively-exhausted winner evidence edges prove the domain's
+      // continuation is CONSUMED — drained structured tokens are never moved into
+      // fetched_page_urls, so token-ledger checks alone cannot see terminal exhaustion.
+      // A loser token for a positively-exhausted domain is precisely the resurrection the
+      // merge must suppress.
+      const winnerExhaustedDomains = new Set(
+        (winnerRecord.cross_platform_evidence || [])
+          .filter((e) => e && (e as { recall_exhausted?: boolean }).recall_exhausted === true)
+          .map((e) => String(e.publisher_domain || "").toLowerCase())
+          .filter(Boolean)
+      );
+      const tokenDomain = (u: string) => {
+        const dw = /^deepwalk:\/\/[^/?]+\/([^/?]+)/i.exec(u);
+        if (dw) return dw[1].toLowerCase();
+        try { return new URL(u).host.toLowerCase().replace(/^www\./, ""); } catch { return ""; }
+      };
       const merged: string[] = [];
       const seen = new Set<string>();
       for (const token of [...winnerTokens, ...loserTokens]) {
@@ -2006,6 +2022,9 @@ function mergeAuthorRecordsForReconciliation(
         // winner already fetched that exact token (drained).
         const isLoserOnly = loserTokens.includes(token) && !winnerTokens.includes(token);
         if (isLoserOnly && (winnerAdapters.has(key) || winnerFetched.has(low))) continue;
+        // Terminal-exhaustion suppression: winner positively exhausted this domain — the
+        // loser token is consumed state and must never resurrect.
+        if (isLoserOnly && winnerExhaustedDomains.has(tokenDomain(token))) continue;
         seen.add(low);
         merged.push(token);
       }
