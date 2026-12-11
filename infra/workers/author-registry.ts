@@ -440,6 +440,12 @@ export function normalizeAuthorContentKind(
   let cleaned = (raw || "").trim().toLowerCase();
   if (cleaned === "podcast_episode") cleaned = "podcast";
   if (cleaned === "x_post") cleaned = "x_article";
+  // Substack `/s/` section index/archive pages are never author works regardless of how
+  // an upstream classifier tagged them — they belong in the excluded ledger only.
+  const rawUrl = (options?.url || "").trim();
+  if (rawUrl && /\.substack\.com\/s\//i.test(rawUrl)) {
+    return "excluded_non_article";
+  }
   if (cleaned && cleaned !== "article" && VALID_CONTENT_KIND_SET.has(cleaned)) {
     return cleaned as AuthorContentKind;
   }
