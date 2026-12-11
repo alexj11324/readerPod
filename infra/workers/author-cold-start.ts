@@ -3942,15 +3942,17 @@ export async function buildColdStartAdmissionReport(
         recordDisplayName &&
         namesConflict(entry.author_name, recordDisplayName)
     );
+    const hasVerifiedWorkSource = verifiedSources.length > 0;
     const admissionState: ColdStartAdmissionRow["admission_state"] = !record
       ? "missing_registry_record"
       : record.identity_conflict || recordNameMismatch
         ? "incomplete"
-        : editorialWorkCount > 0
+        : editorialWorkCount > 0 && hasVerifiedWorkSource
           ? "admitted"
           : "incomplete";
     const currentMissingFields: string[] = [];
-    if (editorialWorkCount === 0 && verifiedSources.length === 0) currentMissingFields.push("work_source");
+    if (editorialWorkCount === 0) currentMissingFields.push("editorial_work");
+    if (!hasVerifiedWorkSource) currentMissingFields.push("verified_work_source");
     if (!record?.profile_url && !entry.profile_url && !entry.homepage_url && !(record?.same_as || []).length) {
       currentMissingFields.push("author_profile_or_homepage");
     }
@@ -3958,7 +3960,7 @@ export async function buildColdStartAdmissionReport(
       currentMissingFields.push("subscription_feed_or_route");
     }
     if (!record?.author_id) currentMissingFields.push("canonical_author_id");
-    if (admissionState !== "admitted") currentMissingFields.push("verified_identity");
+    if (editorialWorkCount === 0 && !hasVerifiedWorkSource) currentMissingFields.push("verified_identity");
 
     return {
       seed_key: entry.seed_key,

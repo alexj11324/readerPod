@@ -200,6 +200,7 @@ describe("author cold-start admission report", () => {
     const podcastOnlyId = "22222222-2222-5222-8222-222222222222";
     const missingId = "33333333-3333-5333-8333-333333333333";
     const conflictedId = "44444444-4444-5444-8444-444444444444";
+    const unsourcedId = "55555555-5555-5555-8555-555555555555";
     await saveColdStartRegistryRecord(bucket, {
       author_id: admittedId,
       display_name: "Admitted Writer",
@@ -240,6 +241,24 @@ describe("author cold-start admission report", () => {
       article_count: 1,
     });
     await saveColdStartRegistryRecord(bucket, {
+      author_id: unsourcedId,
+      display_name: "Unsourced Writer",
+      normalized_name: "unsourced writer",
+      articles: [{
+        title: "A verified-looking essay without durable source memory",
+        url: "https://unsourced.example/p/a-real-essay",
+        published_at: "2026-12-01T00:00:00.000Z",
+        summary: "A real essay",
+        cover_image_url: null,
+        reading_time_minutes: null,
+        source_domain: "unsourced.example",
+        source_name: "Unsourced",
+        content_kind: "article",
+        audio_url: null,
+      }],
+      article_count: 1,
+    });
+    await saveColdStartRegistryRecord(bucket, {
       author_id: conflictedId,
       display_name: "Conflicted Writer",
       normalized_name: "conflicted writer",
@@ -264,7 +283,7 @@ describe("author cold-start admission report", () => {
       generated_at: "2026-12-10T00:00:00.000Z",
       target_total: 1000,
       quota_targets: { traditional_media: 350, substack: 250, medium: 200, independent_blog: 150, x_articles: 50 },
-      selected_count: 4,
+      selected_count: 5,
       entries: [
         {
           seed_key: "admitted", author_name: "Admitted Writer", primary_domain: "one.substack.com", primary_category: "substack",
@@ -280,6 +299,11 @@ describe("author cold-start admission report", () => {
           seed_key: "missing", author_name: "Missing Writer", primary_domain: "missing.example", primary_category: "medium",
           discovery_channel: "test", evidence: [], input_priority: 3,
           state: "queued", canonical_author_id: missingId, missing_fields: [],
+        },
+        {
+          seed_key: "unsourced", author_name: "Unsourced Writer", primary_domain: "unsourced.example", primary_category: "traditional_media",
+          discovery_channel: "test", evidence: [], input_priority: 4,
+          state: "queued", canonical_author_id: unsourcedId, missing_fields: [],
         },
         {
           seed_key: "conflicted", author_name: "Conflicted Writer", primary_domain: "conflicted.example", primary_category: "independent_blog",
@@ -301,7 +325,7 @@ describe("author cold-start admission report", () => {
     assert.equal(report.podcast_only_count, 1);
     assert.equal(report.missing_registry_record_count, 1);
     assert.equal(report.rejected_seed_count, 1);
-    assert.equal(report.incomplete_count, 2);
+    assert.equal(report.incomplete_count, 3);
     assert.equal(report.admitted_category_counts.substack, 1);
     assert.equal(report.admitted_quota_gaps.medium, 200);
     const admittedRow = report.rows.find((row) => row.seed_key === "admitted");
@@ -313,6 +337,10 @@ describe("author cold-start admission report", () => {
     assert.equal(conflictedRow.admission_state, "incomplete");
     assert.equal(conflictedRow.identity_verification_state, "identity_conflict");
     assert.equal(conflictedRow.editorial_work_count, 1);
+    const unsourcedRow = report.rows.find((row) => row.seed_key === "unsourced");
+    assert.equal(unsourcedRow.admission_state, "incomplete");
+    assert.equal(unsourcedRow.editorial_work_count, 1);
+    assert.ok(unsourcedRow.missing_fields.includes("verified_work_source"));
 
     const response = await handleAuthorColdStartRun(
       new Request("https://api.readerpod.internal/v1/authors/cold-start/run?run_id=run-test&admission=1"),
@@ -352,6 +380,7 @@ describe("author cold-start admission report", () => {
       normalized_name: "derek sivers",
       articles: [article("https://sivers.org/post")],
       article_count: 1,
+      source_feeds: [{ layer: "native_rss", sourceUrl: "https://sivers.org", feedUrl: null, rsshubRoute: null }],
       enrichment_status: "completed",
     });
     await saveColdStartRegistryRecord(bucket, {
@@ -361,6 +390,7 @@ describe("author cold-start admission report", () => {
       normalized_name: "derek sivers",
       articles: [article("https://sive.rs/post")],
       article_count: 1,
+      source_feeds: [{ layer: "native_rss", sourceUrl: "https://sive.rs", feedUrl: null, rsshubRoute: null }],
       enrichment_status: "completed",
     });
     const manifest = {
