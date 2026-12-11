@@ -756,6 +756,7 @@ for (const row of rows) {
     recall: row.recall_vs_baseline,
     precision_positive_zero: row.precision_positive_zero,
     persisted_found: row.persisted_found,
+    persisted_author_id: row.persisted_author_id,
   });
   if (!person.distinct_platforms.includes(row.domain)) person.distinct_platforms.push(row.domain);
   if (row.recall_vs_baseline !== null) {
