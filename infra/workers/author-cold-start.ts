@@ -46,6 +46,7 @@ async function enqueueColdStartInitialAndRevalidate(
   await enqueueAuthorEnrichJob(env, {
     ...job,
     trigger: "incomplete_revalidate",
+    disablePaidFallback: true,
     forceRefresh: false,
     bypassDedup: true,
     delaySeconds: COLD_START_INCOMPLETE_REVALIDATE_DELAY_SECONDS,

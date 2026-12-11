@@ -10323,7 +10323,9 @@ export async function handleAuthorEnrichQueue(
   ctx?: ExecutionContext
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
   return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx) => {
-    const resolveEnv = authorResolveEnvironmentForQueueTrigger(regEnv as AuthorResolveEnv, msg.trigger);
+    const resolveEnv = authorResolveEnvironmentForQueueTrigger(regEnv as AuthorResolveEnv, msg.trigger, {
+      disablePaidFallback: msg.disablePaidFallback === true,
+    });
     // Skip redundant re-enrichment when a fresh (<24h) Registry record already exists.
     // Manual force-refresh jobs bypass this check, but strategy-upgrade incomplete revalidation
     // must still stop if a concurrent run has already written a current-version terminal record.

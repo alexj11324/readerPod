@@ -799,7 +799,14 @@ describe("author cold-start selection", () => {
     assert.equal(manifest.entries[0]?.author_name, "Jane Writer");
     assert.equal(queue.sent.length, 2);
     assert.deepEqual(queue.sent.map((message) => message.trigger), ["cold_start", "incomplete_revalidate"]);
+    assert.equal(queue.sent[1]?.disablePaidFallback, true);
     assert.equal(queue.sentOptions[1]?.delaySeconds, 1800);
+    const sanitized = authorResolveEnvironmentForQueueTrigger(
+      { FIRECRAWL_API_KEY: "paid-key", CF_AIG_TOKEN: "aig-token", CF_AIG_FIRECRAWL_PROVIDER: "firecrawl" },
+      "incomplete_revalidate",
+      { disablePaidFallback: true }
+    );
+    assert.deepEqual(sanitized, { FIRECRAWL_API_KEY: "", CF_AIG_TOKEN: "", CF_AIG_FIRECRAWL_PROVIDER: "" });
   });
 
   it("does not reuse a source ledger when that discovery channel is disabled", async () => {

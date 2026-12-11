@@ -196,9 +196,10 @@ export function authorResolveEnvironmentForQueueTrigger<
   },
 >(
   env: TEnv,
-  trigger?: string
+  trigger?: string,
+  options?: { disablePaidFallback?: boolean }
 ): TEnv {
-  return trigger === "cold_start"
+  return trigger === "cold_start" || options?.disablePaidFallback === true
     ? { ...env, FIRECRAWL_API_KEY: "", CF_AIG_TOKEN: "", CF_AIG_FIRECRAWL_PROVIDER: "" }
     : env;
 }
@@ -215,6 +216,8 @@ export interface AuthorEnrichQueueMessage {
   feedUrl?: string | null;
   seedFeedUrls?: string[] | null;
   seedArticleUrls?: string[] | null;
+  /** Internal queue-only cost constraint; cold-start retries must remain free-source validation. */
+  disablePaidFallback?: boolean;
   trigger:
     | "stale_revalidate"
     | "discover_refresh"
@@ -2314,6 +2317,8 @@ export async function enqueueAuthorEnrichJob(
     bypassDedup?: boolean;
     /** Cloudflare Queue delivery delay, used for bounded transient-incomplete revalidation waves. */
     delaySeconds?: number;
+    /** Disable already-configured paid fallback providers for free-only validation waves. */
+    disablePaidFallback?: boolean;
   },
   _ctx?: ExecutionContext
 ): Promise<{ enqueued: boolean; reason: string; idempotencyKey?: string; dedupStatus?: "completed" | "failed" | "queued" }> {
@@ -2370,6 +2375,7 @@ export async function enqueueAuthorEnrichJob(
     ...(Array.isArray(job.seedFeedUrls) && job.seedFeedUrls.length > 0 ? { seedFeedUrls: Array.from(new Set(job.seedFeedUrls.map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5) } : {}),
     ...(Array.isArray(job.seedArticleUrls) && job.seedArticleUrls.length > 0 ? { seedArticleUrls: Array.from(new Set(job.seedArticleUrls.map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5) } : {}),
     trigger: job.trigger,
+    ...(job.disablePaidFallback ? { disablePaidFallback: true } : {}),
     ...(job.forceRefresh ? { forceRefresh: true } : {}),
     idempotencyKey,
     enqueuedAt: nowIso,
