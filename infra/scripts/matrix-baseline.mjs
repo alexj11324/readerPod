@@ -403,6 +403,17 @@ async function baselineGeneric(seed) {
     collected_count: urls.length,
     expected_urls: urls,
     walk_failure: failure,
+      walk_telemetry: {
+      pages_requested: 1,
+      pages_succeeded: 1,
+      terminal_page: 1,
+      stop_reason: "recall_ceiling",
+      last_cursor: null,
+      page_size: 0,
+      elapsed_ms: 0,
+      max_pages_constant: 1,
+      request_url_pattern: "bing search single-shot — not a paginated walk",
+    },
   };
 }
 
