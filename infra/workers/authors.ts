@@ -6897,6 +6897,31 @@ async function runCrossPlatformEmployerDiscovery(options: {
             feedUrl: corroboratedFeedUrl,
             rsshubRoute: null,
           });
+          // Direct deep recall: seeding alone misses this enrichment pass (harvest ran
+          // earlier), so walk the Substack archive cursor API now and append works.
+          try {
+            const substackHost = new URL(substackOrigin!).hostname;
+            const deep = await discoverSubstackArchiveApiArticles(
+              substackOrigin!,
+              substackHost,
+              null,
+              { isPersonalSite: true, authorName: displayName },
+              null
+            );
+            for (const article of deep.articles) {
+              appendArticle({
+                ...article,
+                evidence_source_url: article.evidence_source_url || candidate.evidence.postUrl,
+              });
+            }
+            fetchedPageUrls.push(...deep.fetchedUrls);
+            const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
+            edge.recall_work_count = deep.articles.length;
+            edge.recall_exhausted = deep.incompleteArchiveUrls.length === 0;
+            edge.recall_failure = deep.incompleteArchiveUrls.length === 0 ? "none" : "transient";
+          } catch {
+            // fail closed — seeding still queued for later waves
+          }
         }
       }
     } catch {
