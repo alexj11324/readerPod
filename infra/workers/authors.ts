@@ -6058,6 +6058,30 @@ export function createArticleAppender(
   const indexByXArticleId = new Map<string, number>();
 
   const mergeInto = (existing: ResolvedAuthorArticle, incoming: ResolvedAuthorArticle) => {
+    // First-party byline provenance unions at the appender layer too: a shallow feed row
+    // already inside the appender must never suppress the archive adapter's exact
+    // publishedBylines for the same work — same union semantics as the registry merge,
+    // which stays as the second line of defense.
+    const existingBylines = Array.isArray((existing as { byline_authors?: string[] }).byline_authors)
+      ? ((existing as { byline_authors?: string[] }).byline_authors as string[])
+      : [];
+    const incomingBylines = Array.isArray((incoming as { byline_authors?: string[] }).byline_authors)
+      ? ((incoming as { byline_authors?: string[] }).byline_authors as string[])
+      : [];
+    if (incomingBylines.length > 0) {
+      const seen = new Set(existingBylines.map((n) => n.trim().toLowerCase().replace(/\s+/g, " ")));
+      const union = [...existingBylines];
+      for (const name of incomingBylines) {
+        const key = name.trim().toLowerCase().replace(/\s+/g, " ");
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        union.push(name.trim());
+      }
+      (existing as { byline_authors?: string[] }).byline_authors = union;
+    }
+    if (!(existing as { author_name?: string | null }).author_name && (incoming as { author_name?: string | null }).author_name) {
+      (existing as { author_name?: string | null }).author_name = (incoming as { author_name?: string | null }).author_name;
+    }
     if (!existing.cover_image_url && incoming.cover_image_url) {
       existing.cover_image_url = incoming.cover_image_url;
     }
