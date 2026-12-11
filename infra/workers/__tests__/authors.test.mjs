@@ -5184,3 +5184,39 @@ test("primary deepwalk resume consumes exact ledger token at terminal exhaustion
   }
   void consumed;
 });
+
+
+test("kind_authoritative text article titled 'episode 15 recap' survives facet and editorial count; real podcast/audio positives intact", async () => {
+  const { computeAuthorArticleFacets, normalizeRegistryArticle } = await import("../author-registry.ts");
+  const { countEditorialBibliographyWorks } = await import("../authors.ts");
+  // Structured authoritative TEXT row with a podcast-sounding title.
+  const textRow = normalizeRegistryArticle({
+    title: "episode 15 recap",
+    url: "https://vox.com/culture/episode-15-recap",
+    content_kind: "article",
+    kind_authoritative: true,
+    source_domain: "vox.com",
+  });
+  // Positive controls: real structured podcast and real audio row must stay podcast.
+  const realPodcast = normalizeRegistryArticle({
+    title: "the gray area episode 9",
+    url: "https://vox.com/podcasts/gray-area-9",
+    content_kind: "podcast",
+    kind_authoritative: true,
+    source_domain: "vox.com",
+  });
+  const realAudio = {
+    title: "interview audio",
+    url: "https://example.com/post-interview",
+    content_kind: "article",
+    audio_url: "https://example.com/audio.mp3",
+    source_domain: "example.com",
+  };
+  assert.equal(textRow.content_kind, "article", "authoritative text survives normalize/save-read");
+  const { contentKinds } = computeAuthorArticleFacets([textRow, realPodcast, realAudio]);
+  assert.ok(contentKinds.includes("article"), "facets carry article kind for the text row");
+  assert.ok(contentKinds.includes("podcast"), "real podcast positive control intact");
+  const editorial = countEditorialBibliographyWorks([textRow, realPodcast, realAudio]);
+  assert.equal(editorial, 1, "exactly the authoritative text row counts editorially");
+});
+
