@@ -3194,12 +3194,20 @@ async function discoverSubstackArchiveApiArticles(
   while (cursor && pages.length < SUBSTACK_ARCHIVE_MAX_PAGES) {
     const url = substackArchiveEndpoint(canonicalOrigin, cursor);
     if (!url) break;
-    const page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
-    const pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
+    // Transient failures (429/timeout/5xx) must not silently truncate deep archives:
+    // retry each page with backoff before breaking the cursor chain. Only sustained
+    // failure breaks — and then the incomplete ledger preserves honest continuation.
+    let page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
+    let pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
+    for (let attempt = 0; attempt < 3 && (!page || !pageJson || !Array.isArray(pageJson.posts)); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1) + Math.floor(Math.random() * 400)));
+      page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
+      pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
+    }
     if (!page || !pageJson || !Array.isArray(pageJson.posts)) {
-      // 429/timeout/network failure mid-pagination: the cursor chain is broken but NOT
-      // exhausted. Recording the failing page URL keeps the ledger honest; a later wave
-      // re-probes the archive rather than treating the partial recall as complete.
+      // Sustained 429/timeout/network failure mid-pagination: the cursor chain is broken
+      // but NOT exhausted. Recording the failing page URL keeps the ledger honest; a later
+      // wave re-probes the archive rather than treating the partial recall as complete.
       incompleteArchiveUrls.push(url);
       break;
     }
