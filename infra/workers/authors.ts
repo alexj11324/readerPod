@@ -7724,7 +7724,30 @@ async function finalizeAndPersistAuthorRecord(
     bio: resolvedBio,
     same_as: mergedSameAs,
     ...(params.crossPlatformEvidence && params.crossPlatformEvidence.length > 0
-      ? { cross_platform_evidence: params.crossPlatformEvidence }
+      ? {
+          cross_platform_evidence: (() => {
+            // Dedupe edges per publisher: multiple discovery paths (employer claims,
+            // bluesky links, primary dispatch) can corroborate the same platform. Keep
+            // the strongest version — corroborated+exhausted outranks open duplicates.
+            const byPublisher = new Map();
+            for (const edge of params.crossPlatformEvidence) {
+              if (!edge || typeof edge !== "object") continue;
+              const key = `${edge.kind}|${edge.publisher_domain}`;
+              const existing = byPublisher.get(key);
+              if (!existing) {
+                byPublisher.set(key, edge);
+                continue;
+              }
+              const rank = (e: (typeof params.crossPlatformEvidence)[number]) =>
+                (e.corroborated === true ? 4 : 0) +
+                (e.recall_exhausted === true ? 2 : 0) +
+                (e.disposition === "negative_verified" ? 2 : 0) +
+                (e.incomplete_cause ? 0 : 1);
+              if (rank(edge) >= rank(existing)) byPublisher.set(key, edge);
+            }
+            return Array.from(byPublisher.values());
+          })(),
+        }
       : {}),
     articles: persistedArticles,
     article_count: persistedArticles.length,

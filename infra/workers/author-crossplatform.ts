@@ -191,6 +191,7 @@ export interface CrossPlatformEvidenceEdge {
   /** Why corroboration/recall did not close: bot_blocked | archive_absent_or_adapter_unimplemented |
    *  transient_retry_pending. Persisted for honest incomplete accounting. */
   incomplete_cause?: string;
+  disposition?: string;
   corroboration_failure_status?: number;
 }
 
