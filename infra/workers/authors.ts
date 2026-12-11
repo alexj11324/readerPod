@@ -6768,6 +6768,10 @@ async function runCrossPlatformEmployerDiscovery(options: {
   // restarts truncated X enumerations from page 0 on every revalidation wave and the
   // ledger never drains.
   xResumeCursors?: ReadonlyMap<string, string>;
+  // Domain-keyed deep-archive resume cursors recovered from the prior continuation
+  // ledger: cross-platform employer deepwalks resume at their exact truncation cursor
+  // instead of restarting at page 0 (same acceptance shape as the substack checkpoint).
+  deepwalkResumeCursors?: ReadonlyMap<string, string>;
 }): Promise<CrossPlatformEvidenceEdge[]> {
   const { bio, displayName, domain, homepageFinalUrl } = options;
   const appendArticle = options.appendArticle;
@@ -6867,6 +6871,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
               publisherDomain: candidate.domain,
               archiveUrl: corroborationUrl,
               authorDisplayName: displayName,
+              resumeCursor: options.deepwalkResumeCursors?.get(candidate.domain.toLowerCase()) ?? null,
             })
             if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
             if (deepWalk) {
@@ -6970,6 +6975,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   publisherDomain: candidate.domain,
                   archiveUrl: corroborationUrl,
                   authorDisplayName: displayName,
+                  resumeCursor: options.deepwalkResumeCursors?.get(candidate.domain.toLowerCase()) ?? null,
                 })
             if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
                 if (deepWalk) {
@@ -7201,6 +7207,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   publisherDomain: host,
                   archiveUrl: sameAsContributor,
                   authorDisplayName: displayName,
+                  resumeCursor: options.deepwalkResumeCursors?.get(host.toLowerCase()) ?? null,
                 })
             if (deepWalk) fetchedPageUrls.push(...deepWalk.fetchedArchivePageUrls);;
                 if (deepWalk) {
@@ -8926,6 +8933,7 @@ async function enrichMultiAuthorWriter(
     substackResumeCursor?: string | null;
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
+    deepwalkResumeCursors?: ReadonlyMap<string, string>;
     seedProfileUrl?: string | null;
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
@@ -10307,6 +10315,7 @@ async function enrichPersonalSiteAuthor(
     substackResumeCursor?: string | null;
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
+    deepwalkResumeCursors?: ReadonlyMap<string, string>;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -10891,6 +10900,7 @@ async function enrichPersonalSiteAuthor(
     fetchedPageUrls,
     nextArchiveUrls,
     xResumeCursors: params.xResumeCursors,
+    deepwalkResumeCursors: params.deepwalkResumeCursors,
   });
 
   return finalizeAndPersistAuthorRecord(
@@ -10999,6 +11009,18 @@ export async function enrichAuthorAndPersist(
     }
     return null;
   })();
+  const existingDeepwalkResumeCursors = (() => {
+    const cursors = new Map<string, string>();
+    const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
+      ? resumeLedgerRecord.next_archive_urls
+      : [];
+    for (const entry of ledger) {
+      if (typeof entry !== "string") continue;
+      const m = /^deepwalk:\/\/[^/]+\/([^?]+)\?cursor=(.+)$/.exec(entry);
+      if (m) cursors.set(m[1].toLowerCase(), decodeURIComponent(m[2]));
+    }
+    return cursors;
+  })();
   const existingXResumeCursors = (() => {
     const cursors = new Map<string, string>();
     const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
@@ -11060,6 +11082,7 @@ export async function enrichAuthorAndPersist(
         substackResumeCursor: existingSubstackResumeCursor,
         deepwalkResumeCursor: existingDeepwalkResumeCursor,
         xResumeCursors: existingXResumeCursors,
+        deepwalkResumeCursors: existingDeepwalkResumeCursors,
       },
       env,
       ctx,
