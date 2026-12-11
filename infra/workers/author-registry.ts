@@ -1144,6 +1144,29 @@ export function mergeRegistryArticlePair(
         norm.author_attribution_evidence_attempted_version ?? 0
       ) || undefined,
     ...(mergedAuthoritative ? { kind_authoritative: true } : {}),
+    // Exact-evidence provenance never dies in a merge: prefer whichever side carries it.
+    // Dedupe order is existing-first/incoming-later, so a shallow evidence-less row merged
+    // with a later structured row must inherit the structured provenance — both for
+    // attribution healing and for platform-person-key derivation downstream.
+    ...(() => {
+      const pick = (a: unknown, b: unknown): Record<string, unknown> => {
+        const av = typeof a === "string" && a.trim() ? a : null;
+        const bv = typeof b === "string" && b.trim() ? b : null;
+        if (av && bv && av !== bv) return {}; // conflicting evidence: preserve neither for identity use
+        const v = av || bv;
+        return v ? { value: v } : {};
+      };
+      const out: Record<string, unknown> = {};
+      const an = pick((prev as { author_name?: string }).author_name, (norm as { author_name?: string }).author_name);
+      if (an.value) out.author_name = an.value;
+      const bh = pick((prev as { substack_byline_handle?: string }).substack_byline_handle, (norm as { substack_byline_handle?: string }).substack_byline_handle);
+      if (bh.value) out.substack_byline_handle = bh.value;
+      const uidPrev = (prev as { substack_user_id?: string | number }).substack_user_id;
+      const uidNorm = (norm as { substack_user_id?: string | number }).substack_user_id;
+      const uid = pick(uidPrev != null ? String(uidPrev) : null, uidNorm != null ? String(uidNorm) : null);
+      if (uid.value) out.substack_user_id = uid.value;
+      return out;
+    })(),
   };
 }
 
@@ -1949,6 +1972,20 @@ function mergeAuthorRecordsForReconciliation(
   };
 }
 
+
+/** Namesake-safe platform-person key derivation: immutable substack uid preferred, handle fallback. */
+function derivePlatformPersonKey(record: Partial<AuthorRegistryRecord>): string | null {
+  for (const a of (record.articles || []) as unknown as Array<Record<string, unknown>>) {
+    const uid = a?.substack_user_id;
+    if (uid !== undefined && uid !== null && String(uid).trim()) return `uid:${String(uid).trim()}`;
+  }
+  for (const a of (record.articles || []) as unknown as Array<Record<string, unknown>>) {
+    const h = typeof a?.substack_byline_handle === "string" ? (a.substack_byline_handle as string).trim().toLowerCase() : "";
+    if (h) return `handle:${h}`;
+  }
+  return null;
+}
+
 export async function saveAuthorRegistryRecord(
   env: AuthorRegistryEnv | undefined,
   record: AuthorRegistryRecord,
@@ -2057,8 +2094,24 @@ export async function saveAuthorRegistryRecord(
       const edgeKey = `authors/by-publisher-edge/${edgeDomain}/${edgeSlug}.json`;
       const edgeObj = await bucket.get(edgeKey);
       if (edgeObj) {
-        const edgePtr = (await edgeObj.json()) as { author_id?: string };
-        const edgeWinnerId = typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
+        const edgePtr = (await edgeObj.json()) as { author_id?: string; persons?: Record<string, { author_id?: string }> };
+        // Namesake enforcement: derive the incoming record's platform person key. When BOTH
+        // sides carry person keys, only an exact key match may merge — a mismatch is a
+        // namesake collision and must never merge nor overwrite. Unkeyed legacy bindings
+        // remain mergeable on exact-name+corroboration (the real Constance path).
+        const incomingPersonKey = derivePlatformPersonKey(normalizedRecord);
+        let edgeWinnerId = "";
+        const persons = edgePtr.persons || {};
+        if (incomingPersonKey && persons[incomingPersonKey]?.author_id) {
+          edgeWinnerId = String(persons[incomingPersonKey].author_id).trim().toLowerCase();
+        } else if (incomingPersonKey && Object.keys(persons).some((k) => k !== "unkeyed" && k !== incomingPersonKey)) {
+          // keyed entries exist for OTHER people at this publisher+name — namesake territory;
+          // an unkeyed legacy slot may still apply only when no keyed conflicts exist.
+          edgeWinnerId = persons.unkeyed?.author_id ? String(persons.unkeyed.author_id).trim().toLowerCase() : "";
+        } else {
+          edgeWinnerId = typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase()
+            : persons.unkeyed?.author_id ? String(persons.unkeyed.author_id).trim().toLowerCase() : "";
+        }
         if (edgeWinnerId && edgeWinnerId !== normalizedRecord.author_id.toLowerCase()) {
           const winnerObj2 = await bucket.get(authorRegistryByIdKey(edgeWinnerId));
           if (winnerObj2) {
@@ -2172,24 +2225,24 @@ export async function saveAuthorRegistryRecord(
     // Namesake-safe platform-person key: when any corroborated row carries a first-party
     // Substack byline handle, bind it into the pointer so merge decisions can demand it —
     // exact-name domain keys alone are namesake-unsafe.
-    const personKey = (() => {
-      // Numeric immutable id wins over mutable handle.
-      for (const a of finalRecord.articles || []) {
-        const uid = (a as { substack_user_id?: string | number }).substack_user_id;
-        if (uid !== undefined && uid !== null && String(uid).trim()) return `uid:${String(uid).trim()}`;
-      }
-      for (const a of finalRecord.articles || []) {
-        const h = typeof (a as { substack_byline_handle?: string }).substack_byline_handle === "string"
-          ? (a as { substack_byline_handle?: string }).substack_byline_handle!.trim().toLowerCase()
-          : "";
-        if (h) return `handle:${h}`;
-      }
-      return null;
-    })();
+    const personKey = derivePlatformPersonKey(finalRecord);
+    // Collision-safe bucketed pointer: two same-display-name people at one publisher must
+    // never overwrite each other. Each person key (or the legacy unkeyed slot) gets its own
+    // binding inside one document; read-modify-write preserves sibling bindings.
+    const slotKey = personKey || "unkeyed";
+    let edgeDoc: { persons?: Record<string, { author_id?: string; updated_at?: string }> } = {};
+    try {
+      const existingEdge = await bucket.get(edgeKey);
+      if (existingEdge) edgeDoc = (await existingEdge.json()) as typeof edgeDoc;
+    } catch { /* best-effort read-modify-write */ }
+    const persons = { ...(edgeDoc.persons || {}) };
+    persons[slotKey] = { author_id: finalRecord.author_id, updated_at: finalRecord.updated_at };
+    // legacy flat shape compatibility: keep top-level author_id for the unkeyed slot
+    const flat = slotKey === "unkeyed" ? { author_id: finalRecord.author_id, updated_at: finalRecord.updated_at } : {};
     writes.push(
       bucket.put(
         edgeKey,
-        JSON.stringify({ author_id: finalRecord.author_id, updated_at: finalRecord.updated_at, ...(personKey ? { platform_person_key: personKey } : {}) }),
+        JSON.stringify({ ...flat, persons }),
         jsonMeta
       )
     );
@@ -2233,11 +2286,23 @@ export async function saveAuthorRegistryRecord(
     if (rbEdgeDomain && rbEdgeSlug) {
       checkKeys.push(`authors/by-publisher-edge/${rbEdgeDomain}/${rbEdgeSlug}.json`);
     }
+    const rbPersonKey = derivePlatformPersonKey(finalRecord);
     for (const idxKey of checkKeys) {
       const ptrObj = await bucket.get(idxKey);
       if (!ptrObj) continue;
-      const ptr = (await ptrObj.json()) as { author_id?: string };
-      const otherId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "";
+      const ptr = (await ptrObj.json()) as { author_id?: string; persons?: Record<string, { author_id?: string }> };
+      // Same namesake enforcement as the pre-check: keyed person slots win on exact match;
+      // mismatched keyed entries never merge.
+      let otherId = "";
+      const rbPersons = ptr.persons || {};
+      if (rbPersonKey && rbPersons[rbPersonKey]?.author_id) {
+        otherId = String(rbPersons[rbPersonKey].author_id).trim().toLowerCase();
+      } else if (rbPersonKey && Object.keys(rbPersons).some((k) => k !== "unkeyed" && k !== rbPersonKey)) {
+        otherId = rbPersons.unkeyed?.author_id ? String(rbPersons.unkeyed.author_id).trim().toLowerCase() : "";
+      } else {
+        otherId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase()
+          : rbPersons.unkeyed?.author_id ? String(rbPersons.unkeyed.author_id).trim().toLowerCase() : "";
+      }
       if (!otherId || otherId === finalRecord.author_id.toLowerCase()) continue;
       const otherObj = await bucket.get(authorRegistryByIdKey(otherId));
       if (!otherObj) continue;

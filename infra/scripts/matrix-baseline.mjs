@@ -325,7 +325,7 @@ async function baselineSubstack(seed) {
       last_cursor: cursor,
       page_size: 20,
       elapsed_ms: Date.now() - walkStarted,
-      max_pages_constant: MAX_PAGES,
+      max_pages_constant: PAGE_CAP,
       request_url_pattern: `https://${host}/api/v1/archive?sort=new&limit=20&cursor=<cursor>`,
     },
   };
@@ -607,12 +607,15 @@ async function baselineNewYorker(seed) {
     type_counts: nyTypeCounts,
     excluded_non_text_count: nyExcluded,
     walk_telemetry: {
+      pages_requested: nyPagesWalked,
       pages_succeeded: nyPagesWalked,
+      terminal_page: nyPagesWalked,
       scanned_rows: nyScanned,
       stop_reason: failure || (chainEnded ? "chain_positive_end" : "chain_open"),
       last_cursor: nextUrl ?? null,
       page_size: 20,
       elapsed_ms: Date.now() - nyWalkStarted,
+      max_pages_constant: null, // NY walk is total-count bounded, not page-cap bounded
       request_url_pattern: `https://www.newyorker.com/contributors/${slug}?page=<N>`,
     },
   };
@@ -799,9 +802,10 @@ async function baselineAtlantic(seed) {
     expected_count: exhausted ? urls.length : null,
     collected_count: urls.length,
     walk_telemetry: {
-      pages_requested: pages,
-      pages_succeeded: pages,
-      terminal_page: pages,
+      // Logical archive pages = initial SSR archive page + GraphQL cursor pages.
+      pages_requested: pages + 1,
+      pages_succeeded: pages + 1,
+      terminal_page: pages + 1,
       stop_reason: exhausted ? "exhausted" : "bounded_walk",
       last_cursor: endCursor ?? null,
       page_size: 40,
