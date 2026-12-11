@@ -7764,6 +7764,17 @@ async function enrichMultiAuthorWriter(
     publisherAuthorProfileUrl = params.existingProfileUrl;
     sameAs.add(params.existingProfileUrl); // cached identity seed only; not fresh evidence
   }
+  if (
+    !publisherAuthorProfileUrl &&
+    params.seedProfileUrl &&
+    normalizeRegistryDomain(params.seedProfileUrl) === domain &&
+    isAuthorScopedFeedUrl(params.seedProfileUrl, rawAuthor)
+  ) {
+    // A cold-start or direct-input author archive URL (contributor sitemap, curated directory,
+    // editorial pack evidence) is the strongest recall entrance a traditional-media writer has.
+    // It must be harvested like an article-discovered profile, not merely recorded as identity.
+    publisherAuthorProfileUrl = params.seedProfileUrl;
+  }
   const independentIdentityEvidence = new Set<string>(existingIdentitySameAs);
   if (personalSite && params.seedHomepageUrl) {
     for (const url of personalSite.sameAs) independentIdentityEvidence.add(url);
