@@ -83,6 +83,7 @@ import {
   normalizeRegistryDomain,
   parseAuthorContentKindFilter,
   processAuthorEnrichQueueBatch,
+  enqueueAuthorDeadlineContinuation,
   authorResolveEnvironmentForQueueTrigger,
   resolvePublicAvatarUrl,
   saveAuthorRegistryRecord,
@@ -3246,9 +3247,10 @@ async function discoverSubstackArchiveApiArticles(
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
-  options: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null } | undefined,
+  options: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null; deadlineMs?: number | null } | undefined,
   homepageHtml: string | null | undefined
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[]; walkTelemetry?: Record<string, unknown> }> {
+  const archiveDeadlineMs = typeof options?.deadlineMs === "number" ? options.deadlineMs : null;
   if (!isSubstackHostedSite(domain, homepageHtml)) {
     return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
   }
@@ -3297,6 +3299,13 @@ async function discoverSubstackArchiveApiArticles(
       ? firstJson.nextCursor
       : null;
   while (cursor && pages.length < SUBSTACK_ARCHIVE_MAX_PAGES) {
+    // Wall-clock deadline: stop STARTING new pages here. The current cursor remains
+    // unconsumed, so the incomplete-ledger continuation path below persists it exactly
+    // and the next chunk resumes at this cursor rather than restarting.
+    if (archiveDeadlineMs !== null && Date.now() >= archiveDeadlineMs) {
+      walkStopReason = "deadline_exceeded";
+      break;
+    }
     const url = substackArchiveEndpoint(canonicalOrigin, cursor);
     if (!url) break;
     // Substack rate-limits rapid-fire archive pagination: 40+ pages inside 15 seconds
@@ -3501,7 +3510,7 @@ export async function discoverHtmlIndexArticlesWithPagination(
   discoveredIndexUrls: string[],
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null }
+  options?: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null; deadlineMs?: number | null }
 ): Promise<{
   articles: ResolvedAuthorArticle[];
   fetchedUrls: string[];
@@ -4980,10 +4989,12 @@ async function fetchPublicXExternalLinkCandidates(
 
 export async function fetchPublicXAuthorArticles(
   handle: string,
-  displayName?: string | null
+  displayName?: string | null,
+  deadlineMs?: number | null
 ): Promise<{ articles: ResolvedAuthorArticle[]; avatarUrl: string | null; enumerationComplete: boolean }> {
   const cleanHandle = normalizeTwitterHandle(handle);
   if (!cleanHandle) return { articles: [], avatarUrl: null, enumerationComplete: false };
+  const xWalkDeadlineMs = typeof deadlineMs === "number" ? deadlineMs : null;
 
   const statuses: FxTwitterStatusObject[] = [];
   const provenanceBySourcePostId = new Map<string, { endpoint: string; requestUrl: string; cursor: string | null }>();
@@ -5003,6 +5014,9 @@ export async function fetchPublicXAuthorArticles(
   };
 
   for (let page = 0; page < 6 && statuses.length < MAX_RESOLVED_ARTICLES; page += 1) {
+    // Wall-clock deadline: an unfinished enumeration must not claim completeness; the
+    // truncated cursor flows into the continuation ledger exactly like the page cap.
+    if (xWalkDeadlineMs !== null && Date.now() >= xWalkDeadlineMs) break;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4_500);
     try {
@@ -6919,6 +6933,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
   bio: string | null;
   displayName: string;
   domain: string;
+  deadlineMs?: number | null;
   homepageFinalUrl?: string | null;
   sameAs?: string[];
   appendArticle: (article: ResolvedAuthorArticle) => void;
@@ -7033,6 +7048,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
               archiveUrl: corroborationUrl,
               authorDisplayName: displayName,
               resumeCursor: options.deepwalkResumeCursors?.get(candidate.domain.toLowerCase()) ?? null,
+              ...(typeof options.deadlineMs === "number" ? { deadlineMs: options.deadlineMs } : {}),
             })
             if (deepWalk && (deepWalk.exhausted || deepWalk.lastCursor)) {
               // Token invalidation is state-replacement, not attempt-counting: consume the
@@ -7141,6 +7157,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   archiveUrl: corroborationUrl,
                   authorDisplayName: displayName,
                   resumeCursor: options.deepwalkResumeCursors?.get(candidate.domain.toLowerCase()) ?? null,
+                  ...(typeof options.deadlineMs === "number" ? { deadlineMs: options.deadlineMs } : {}),
                 })
                 if (deepWalk && (deepWalk.exhausted || deepWalk.lastCursor)) {
                   const consumedToken = options.deepwalkTokenByDomain?.get(candidate.domain.toLowerCase());
@@ -7251,7 +7268,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
               substackOrigin!,
               substackHost,
               null,
-              { isPersonalSite: true, authorName: displayName },
+              { isPersonalSite: true, authorName: displayName, deadlineMs: options.deadlineMs ?? null },
               null
             );
             for (const article of deep.articles) {
@@ -7374,6 +7391,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   archiveUrl: sameAsContributor,
                   authorDisplayName: displayName,
                   resumeCursor: options.deepwalkResumeCursors?.get(host.toLowerCase()) ?? null,
+                  ...(typeof options.deadlineMs === "number" ? { deadlineMs: options.deadlineMs } : {}),
                 })
                 if (deepWalk && (deepWalk.exhausted || deepWalk.lastCursor)) {
                   const consumedToken = options.deepwalkTokenByDomain?.get(host.toLowerCase());
@@ -8247,6 +8265,7 @@ function seedFeedProvesXOwnership(
 
 async function enrichXAuthor(
   params: {
+    deadlineMs?: number | null;
     rawAuthor: string;
     rawHandle: string | null;
     rawArticleUrl: string | null;
@@ -8346,7 +8365,7 @@ async function enrichXAuthor(
         },
         env
       ),
-      fetchPublicXAuthorArticles(handle, displayName),
+      fetchPublicXAuthorArticles(handle, displayName, params.deadlineMs ?? null),
       fetchR2CatalogArticlesForAuthor(env, { xHandle: handle }),
       fetchFxTwitterStatusArticle(params.rawArticleUrl, handle),
     ]);
@@ -9314,6 +9333,7 @@ async function fetchVerifiedSeedNativeFeeds(
 async function enrichMultiAuthorWriter(
   params: {
     domain: string;
+    deadlineMs?: number | null;
     rawAuthor: string;
     rawHandle?: string | null;
     rawArticleUrl: string | null;
@@ -10585,6 +10605,7 @@ async function enrichMultiAuthorWriter(
         archiveUrl: publisherAuthorProfileUrl,
         authorDisplayName: rawAuthor,
         resumeCursor: primaryResumeCursor,
+        ...(typeof params.deadlineMs === "number" ? { deadlineMs: params.deadlineMs } : {}),
       });
       if (primaryWalk) {
         fetchedPageUrls.push(...primaryWalk.fetchedArchivePageUrls);
@@ -10710,6 +10731,7 @@ async function enrichMultiAuthorWriter(
 async function enrichPersonalSiteAuthor(
   params: {
     domain: string;
+    deadlineMs?: number | null;
     rawAuthor: string;
     rawHandle?: string | null;
     safeArticleUrl: string | null;
@@ -11224,6 +11246,7 @@ async function enrichPersonalSiteAuthor(
     bio,
     displayName,
     domain,
+    deadlineMs: params.deadlineMs ?? null,
     homepageFinalUrl: homepagePage?.finalUrl || null,
     sameAs: Array.from(sameAs),
     appendArticle,
@@ -11377,11 +11400,16 @@ export async function enrichAuthorAndPersist(
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
     existingAuthorId?: string | null;
+    /** Invocation wall-clock deadline (epoch ms). Pagination loops must stop starting
+     *  new page work once crossed so the chunk can persist its checkpoint and exit
+     *  before the Cloudflare Queue consumer 15-minute limit. */
+    deadlineMs?: number | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
   requestUrl?: string | null
 ): Promise<AuthorResolvePayload> {
+  const enrichmentDeadlineMs = typeof params.deadlineMs === "number" ? params.deadlineMs : null;
   const domain = normalizeDomain(params.domain, params.articleUrl);
   if (!domain) {
     throw new Error("A valid public domain or url is required.");
@@ -11468,6 +11496,7 @@ export async function enrichAuthorAndPersist(
   if (isXHost(domain)) {
     return enrichXAuthor(
       {
+        deadlineMs: enrichmentDeadlineMs,
         rawAuthor,
         rawHandle,
         rawArticleUrl,
@@ -11501,6 +11530,7 @@ export async function enrichAuthorAndPersist(
     return enrichMultiAuthorWriter(
       {
         domain,
+        deadlineMs: enrichmentDeadlineMs,
         rawAuthor,
         rawHandle,
         rawArticleUrl,
@@ -11555,6 +11585,7 @@ export async function enrichAuthorAndPersist(
     return enrichMultiAuthorWriter(
       {
         domain,
+        deadlineMs: enrichmentDeadlineMs,
         rawAuthor,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
@@ -11643,6 +11674,7 @@ export async function enrichAuthorAndPersist(
     return enrichMultiAuthorWriter(
       {
         domain,
+        deadlineMs: enrichmentDeadlineMs,
         rawAuthor,
         rawArticleUrl,
         preFetchedArticlePage: articlePage,
@@ -11673,6 +11705,7 @@ export async function enrichAuthorAndPersist(
   return enrichPersonalSiteAuthor(
     {
       domain,
+      deadlineMs: enrichmentDeadlineMs,
       rawAuthor,
       rawHandle,
       safeArticleUrl,
@@ -12989,7 +13022,7 @@ export async function handleAuthorEnrichQueue(
   env: AuthorResolveEnv,
   ctx?: ExecutionContext
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
-  return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx) => {
+  return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx, deadlineMs) => {
     const resolveEnv = authorResolveEnvironmentForQueueTrigger(regEnv as AuthorResolveEnv, msg.trigger, {
       disablePaidFallback: msg.disablePaidFallback === true,
     });
@@ -13071,11 +13104,47 @@ export async function handleAuthorEnrichQueue(
         seedFeedUrls: msg.seedFeedUrls || [],
         seedArticleUrls: msg.seedArticleUrls || [],
         existingAuthorId: msg.authorId ?? null,
+        deadlineMs: typeof deadlineMs === "number" ? deadlineMs : null,
       },
       resolveEnv,
       execCtx,
       resolveEnv.PUBLIC_API_ORIGIN || null
     );
+
+    // Deadline-continuation chaining: if this chunk hit the invocation wall clock and
+    // the persisted ledger still carries resumable continuation state, enqueue the exact
+    // continuation NOW (small delay) rather than waiting for the 30-minute incomplete
+    // revalidation wave. Terminal exhaustion leaves an empty ledger and chains nothing.
+    // Loop safety: the checkpoint fingerprint is the drained ledger state itself — a chunk
+    // that makes no progress persists an identical ledger, but page/transport-level retry
+    // budgets inside the walk eventually convert stuck cursors into terminal or
+    // transport-incomplete states rather than infinite identical continuation.
+    if (typeof deadlineMs === "number" && resolveEnv.CONTENT_BUCKET && Date.now() >= deadlineMs - 30_000) {
+      const ledgerLookup = await lookupAuthorRegistry(resolveEnv, {
+        authorId: msg.authorId,
+        domain: msg.domain,
+        authorName: msg.authorName,
+        handle: msg.handle,
+      }).catch(() => null);
+      const ledger = Array.isArray(ledgerLookup?.record?.next_archive_urls) ? ledgerLookup.record.next_archive_urls : [];
+      if (ledgerLookup?.record && ledger.length > 0) {
+        const fingerprintSource = ledger.slice().sort().join("\n");
+        const fingerprintBytes = new TextEncoder().encode(fingerprintSource);
+        const digest = await crypto.subtle.digest("SHA-256", fingerprintBytes);
+        const checkpointFingerprint = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+        await enqueueAuthorDeadlineContinuation(resolveEnv, {
+          authorId: ledgerLookup.record.author_id,
+          domain: msg.domain,
+          authorName: msg.authorName,
+          handle: msg.handle ?? null,
+          profileUrl: msg.profileUrl ?? null,
+          homepageUrl: msg.homepageUrl ?? null,
+          feedUrl: msg.feedUrl ?? null,
+          checkpointFingerprint,
+          delaySeconds: 5,
+        }).catch(() => null);
+      }
+    }
 
     // Enrichment completion must always leave a registry record. Some legitimate paths
     // (for example a byline-less personal feed where zero articles can be authorship-

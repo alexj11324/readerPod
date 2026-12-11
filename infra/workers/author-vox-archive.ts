@@ -107,6 +107,9 @@ export async function walkVoxAuthorArchive(options: {
   maxPages?: number;
   auditRows?: VoxAuditRow[];
   perPageCounts?: number[];
+  /** Invocation wall-clock deadline (epoch ms): stop starting new pages once crossed;
+   *  the unconsumed page cursor persists into the continuation ledger for exact resume. */
+  deadlineMs?: number | null;
 }): Promise<VoxArchiveResult> {
   const fetchImpl: FetchLike =
     options.fetchImpl ??
@@ -126,6 +129,7 @@ export async function walkVoxAuthorArchive(options: {
   let hasNextPage = true;
 
   while (hasNextPage && result.pagesWalked < maxPages) {
+    if (typeof options.deadlineMs === "number" && Date.now() >= options.deadlineMs) break;
     const url =
       page === 1
         ? `https://www.vox.com/authors/${options.authorSlug}`

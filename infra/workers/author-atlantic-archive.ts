@@ -162,6 +162,9 @@ export async function walkAtlanticAuthorArchive(options: {
   fetchImpl?: FetchLike;
   maxPages?: number;
   auditEdges?: AtlanticAuditEdge[];
+  /** Invocation wall-clock deadline (epoch ms): stop starting new pages once crossed;
+   *  the unconsumed cursor persists into the continuation ledger for exact resume. */
+  deadlineMs?: number | null;
 }): Promise<AtlanticArchiveResult> {
   const fetchImpl: FetchLike =
     options.fetchImpl ??
@@ -228,6 +231,7 @@ export async function walkAtlanticAuthorArchive(options: {
     }
 
     while (hasNextPage && result.pagesWalked < maxPages) {
+      if (typeof options.deadlineMs === "number" && Date.now() >= options.deadlineMs) break;
       if (!apiUrl || !apiKey) {
         // Continuation from a persisted cursor still needs the runtime config;
         // fetch it cheaply from the author page without re-walking the SSR river.
@@ -361,6 +365,7 @@ export async function walkPublisherDeepArchive(options: {
   archiveUrl: string;
   authorDisplayName: string;
   resumeCursor?: string | null;
+  deadlineMs?: number | null;
 }): Promise<PublisherDeepArchiveResult | null> {
   if (options.publisherDomain === "vox.com") {
     const slugMatch = /\/authors?\/([^/?#]+)/.exec(options.archiveUrl);
@@ -373,6 +378,7 @@ export async function walkPublisherDeepArchive(options: {
       authorSlug: slugMatch[1],
       authorDisplayName: options.authorDisplayName,
       ...(pageCursor ? { startPage: pageCursor } : {}),
+      ...(typeof options.deadlineMs === "number" ? { deadlineMs: options.deadlineMs } : {}),
     });
     const voxPages: string[] = [];
     for (let p = 1; p <= walk.lastPage; p += 1) {
@@ -467,6 +473,7 @@ export async function walkPublisherDeepArchive(options: {
     const walk = await walkAtlanticAuthorArchive({
       authorSlug: slugMatch[1],
       authorDisplayName: options.authorDisplayName,
+      ...(typeof options.deadlineMs === "number" ? { deadlineMs: options.deadlineMs } : {}),
     });
     return {
       works: walk.works,

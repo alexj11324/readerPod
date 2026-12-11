@@ -274,7 +274,10 @@ export interface AuthorEnrichQueueMessage {
     | "extract"
     | "manual_enrich"
     | "incomplete_revalidate"
-    | "cold_start";
+    | "cold_start"
+    | "deadline_continuation";
+  /** Exact resumable checkpoint fingerprint for internally generated deadline-continuation messages. */
+  continuationCheckpoint?: string;
   forceRefresh?: boolean;
   idempotencyKey: string;
   enqueuedAt: string;
@@ -3094,6 +3097,7 @@ export async function enqueueAuthorEnrichJob(
     seedFeedUrls?: string[] | null;
     seedArticleUrls?: string[] | null;
     trigger: AuthorEnrichQueueMessage["trigger"];
+    continuationCheckpoint?: string;
     forceRefresh?: boolean;
     dedupTtlMs?: number;
     /** Explicit user-initiated refresh may bypass dedup; automatic force refreshes may not. */
@@ -3158,6 +3162,7 @@ export async function enqueueAuthorEnrichJob(
     ...(Array.isArray(job.seedFeedUrls) && job.seedFeedUrls.length > 0 ? { seedFeedUrls: Array.from(new Set(job.seedFeedUrls.map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5) } : {}),
     ...(Array.isArray(job.seedArticleUrls) && job.seedArticleUrls.length > 0 ? { seedArticleUrls: Array.from(new Set(job.seedArticleUrls.map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5) } : {}),
     trigger: job.trigger,
+    ...(job.continuationCheckpoint ? { continuationCheckpoint: job.continuationCheckpoint } : {}),
     ...(job.disablePaidFallback ? { disablePaidFallback: true } : {}),
     ...(job.forceRefresh ? { forceRefresh: true } : {}),
     idempotencyKey,
@@ -3207,6 +3212,55 @@ async function writeAuthorEnrichDedupStatus(
   }
 }
 
+/** Cloudflare Queue consumer invocations have a hard 15-minute wall-clock limit. */
+export const AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS = 15 * 60 * 1000;
+/** Reserve enough time for a chunk to persist its checkpoint and exit cleanly. */
+export const AUTHOR_ENRICH_BATCH_START_RESERVE_MS = 90 * 1000;
+/** Per-chunk deadline reserve: enrichment must stop starting new page work this far
+ *  before the invocation deadline so final merge/persist can complete. */
+export const AUTHOR_ENRICH_CHUNK_STOP_RESERVE_MS = 60 * 1000;
+
+/**
+ * Enqueues an internally generated deadline-continuation message for a chunked
+ * enrichment that hit the invocation wall clock with a non-empty resumable ledger.
+ * This bypasses the external cost dedup ledger BY DESIGN: continuation is not new
+ * discovery work, it is the exact same job resuming at a persisted checkpoint.
+ * Idempotency/loop safety comes from (a) the checkpoint fingerprint carried on the
+ * message, (b) terminal exhaustion producing an empty ledger so no further
+ * continuation is generated, and (c) the same-author enrichment lease.
+ */
+export async function enqueueAuthorDeadlineContinuation(
+  env: AuthorRegistryEnv | undefined,
+  job: {
+    authorId?: string;
+    domain: string;
+    authorName: string;
+    handle?: string | null;
+    profileUrl?: string | null;
+    homepageUrl?: string | null;
+    feedUrl?: string | null;
+    checkpointFingerprint: string;
+    delaySeconds?: number;
+  }
+): Promise<{ enqueued: boolean; reason: string }> {
+  const checkpoint = job.checkpointFingerprint.trim();
+  if (!checkpoint) return { enqueued: false, reason: "missing_checkpoint" };
+  const result = await enqueueAuthorEnrichJob(env, {
+    authorId: job.authorId,
+    domain: job.domain,
+    authorName: job.authorName,
+    handle: job.handle ?? null,
+    profileUrl: job.profileUrl ?? null,
+    homepageUrl: job.homepageUrl ?? null,
+    feedUrl: job.feedUrl ?? null,
+    trigger: "deadline_continuation",
+    continuationCheckpoint: checkpoint,
+    bypassDedup: true,
+    delaySeconds: job.delaySeconds ?? 5,
+  });
+  return { enqueued: result.enqueued, reason: result.reason };
+}
+
 export async function processAuthorEnrichQueueBatch(
   messages: ReadonlyArray<Message<AuthorEnrichQueueMessage>>,
   env: AuthorRegistryEnv,
@@ -3214,16 +3268,29 @@ export async function processAuthorEnrichQueueBatch(
   enricher: (
     msg: AuthorEnrichQueueMessage,
     env: AuthorRegistryEnv,
-    ctx?: ExecutionContext
-  ) => Promise<void>
+    ctx?: ExecutionContext,
+    deadlineMs?: number
+  ) => Promise<void>,
+  options?: { wallClockBudgetMs?: number }
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
   let processed = 0;
   let succeeded = 0;
   let retried = 0;
   let dropped = 0;
+  const invocationStartedMs = Date.now();
+  const invocationDeadlineMs = invocationStartedMs + (options?.wallClockBudgetMs ?? AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS);
 
   for (const message of messages) {
     processed += 1;
+    // Wall-clock admission control: never begin a chunk that cannot reach its own
+    // checkpoint/persist exit inside the invocation budget. Unstarted messages are
+    // retried (redelivered) rather than dropped — no work is lost.
+    if (Date.now() + AUTHOR_ENRICH_BATCH_START_RESERVE_MS >= invocationDeadlineMs) {
+      message.retry({ delaySeconds: 30 });
+      retried += 1;
+      continue;
+    }
+    const chunkDeadlineMs = invocationDeadlineMs - AUTHOR_ENRICH_CHUNK_STOP_RESERVE_MS;
     const body = message.body;
     if (!body || body.kind !== "author_enrich" || !body.domain) {
       message.ack();
@@ -3232,7 +3299,7 @@ export async function processAuthorEnrichQueueBatch(
     }
 
     try {
-      await enricher(body, env, ctx);
+      await enricher(body, env, ctx, chunkDeadlineMs);
       message.ack();
       await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "completed", await authorEnrichJobEvidenceKey(body));
       succeeded += 1;
