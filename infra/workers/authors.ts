@@ -46,7 +46,6 @@ import {
   type FirecrawlAuthorArticle,
   type FirecrawlEnv,
 } from "./author-firecrawl";
-import { isJevConfigured } from "./jev";
 import { isOriginThrottleOpen, noteOriginHttpResult, withOriginConcurrency } from "./origin-throttle";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import {
@@ -3087,6 +3086,7 @@ function ghostApiPostsToArticles(
     const primaryByline = targetName
       ? bylineAuthors.find((name) => normalizedExactPersonName(name) === targetName) || bylineAuthors[0] || null
       : bylineAuthors[0] || null;
+
     articles.push({
       url: canonical,
       title: (post.title || "").trim() || canonical,
@@ -3120,7 +3120,7 @@ interface SubstackArchivePost {
   description?: string;
   cover_image?: string;
   type?: string;
-  publishedBylines?: Array<{ name?: string; is_primary?: boolean }>;
+  publishedBylines?: Array<{ name?: string; handle?: string; id?: number | string; is_primary?: boolean }>;
   evidencePageUrl?: string;
 }
 
@@ -3194,10 +3194,23 @@ function substackPostsToArticles(
     const primaryByline = targetName
       ? bylineAuthors.find((name) => normalizedExactPersonName(name) === targetName) || bylineAuthors[0] || null
       : bylineAuthors[0] || null;
+
+    // Namesake-safe platform-person key: the first-party byline HANDLE/ID is person-level
+    // identity on the publication — immune to display-name collisions. Persisted on the row
+    // so publisher-edge reconciliation keys can require it instead of exact-name alone.
+    const targetBylineObj = primaryByline
+      ? (post.publishedBylines || []).find(
+          (byline) => normalizedExactPersonName(String(byline?.name || "")) === normalizedExactPersonName(primaryByline)
+        )
+      : null;
+    const targetBylineHandle = targetBylineObj
+      ? String((targetBylineObj as { handle?: string }).handle || "").trim().toLowerCase() || null
+      : null;
     articles.push({
       url: canonical,
       title: (post.title || "").trim() || canonical,
       author_name: primaryByline || (options?.authorName || "").trim() || null,
+      ...(targetBylineHandle ? { substack_byline_handle: targetBylineHandle } : {}),
       byline_authors: bylineAuthors.length > 0 ? bylineAuthors : undefined,
       published_at: typeof post.post_date === "string" ? post.post_date : null,
       summary: typeof post.description === "string" ? post.description.trim().slice(0, 500) : null,
@@ -6607,10 +6620,6 @@ async function verifyLegacyRegistryAttribution(
   if (uncertain.length === 0) {
     return { articles, completed: true, uncertainCount: 0, acceptedCount: 0, unevaluatedCount: 0 };
   }
-  if (!isJevConfigured(env)) {
-    return { articles, completed: false, uncertainCount: uncertain.length, acceptedCount: 0, unevaluatedCount: uncertain.length };
-  }
-
   const verification = await verifyCrossWebCandidatesWithJev(
     env,
     uncertain.map(registryArticleAsAttributionCandidate),
