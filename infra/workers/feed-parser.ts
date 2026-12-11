@@ -409,11 +409,15 @@ export function truncateXmlFeedAtCompleteEntry(rawText: string, maxChars: number
     if (closeIndex >= 0) endIndex = Math.max(endIndex, closeIndex + closeTag.length);
   }
   if (endIndex <= 0) return null;
-  const rootMatch = rawText.match(/^\s*(?:<\?xml[^?]*\?>\s*)?<([A-Za-z_][\w:.-]*)(?:\s|>)/);
+  const rootMatch = rawText.match(/^\s*(?:<\?[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*)*<([A-Za-z_][\w:.-]*)(?:\s|>)/);
   if (!rootMatch) return null;
   const rootName = rootMatch[1];
   let prefix = rawText.slice(0, endIndex);
-  if (/<channel[\s>]/i.test(prefix) && !/<\/channel>\s*$/i.test(prefix)) {
+  const channelOpenMatches = Array.from(prefix.matchAll(/<channel(?:\s|>)/gi));
+  const channelCloseMatches = Array.from(prefix.matchAll(/<\/channel\s*>/gi));
+  const lastChannelOpen = channelOpenMatches.length ? channelOpenMatches[channelOpenMatches.length - 1].index ?? -1 : -1;
+  const lastChannelClose = channelCloseMatches.length ? channelCloseMatches[channelCloseMatches.length - 1].index ?? -1 : -1;
+  if (lastChannelOpen > lastChannelClose) {
     prefix += "\n</channel>";
   }
   return `${prefix}\n</${rootName}>`;

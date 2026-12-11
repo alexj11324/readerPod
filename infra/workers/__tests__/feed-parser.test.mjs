@@ -203,6 +203,17 @@ describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
     const doc = parseCanonicalFeed(oversizedRss, "https://example.com/feed");
     assert.ok(doc);
     assert.deepEqual(doc.entries.map((entry) => entry.title), ["First"]);
+
+    const styledRss = `<?xml version="1.0"?><?xml-stylesheet type="text/xsl" href="/feed.xsl"?><rss version="2.0"><channel><title>Styled feed</title><item><title>First</title><link>https://example.com/first</link></item><item><title>Second ${"x".repeat(1000)}</title><link>https://example.com/second</link></item></channel></rss>`;
+    const styledBounded = truncateXmlFeedAtCompleteEntry(styledRss, styledRss.indexOf("<item><title>Second"));
+    assert.ok(styledBounded?.endsWith("</rss>"));
+    assert.deepEqual(parseCanonicalFeed(styledBounded || "", "https://example.com/feed")?.entries.map((entry) => entry.title), ["First"]);
+
+    const rss10 = `<?xml version="1.0"?><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/"><channel rdf:about="https://example.com/feed"><title>RDF feed</title><link>https://example.com/</link><description>RDF</description><items><rdf:Seq><rdf:li rdf:resource="https://example.com/first"/></rdf:Seq></items></channel><item rdf:about="https://example.com/first"><title>First</title><link>https://example.com/first</link></item><item rdf:about="https://example.com/second"><title>Second ${"x".repeat(1000)}</title><link>https://example.com/second</link></item></rdf:RDF>`;
+    const rdfBounded = truncateXmlFeedAtCompleteEntry(rss10, rss10.indexOf("<item rdf:about=\"https://example.com/second"));
+    assert.ok(rdfBounded?.endsWith("</rdf:RDF>"));
+    assert.equal((rdfBounded?.match(/<\/channel\s*>/g) || []).length, 1);
+    assert.deepEqual(parseCanonicalFeed(rdfBounded || "", "https://example.com/feed")?.entries.map((entry) => entry.title), ["First"]);
   });
 
   it("passes all cross-language conformance fixtures in evals/feed-newsletter-conformance.json", () => {
