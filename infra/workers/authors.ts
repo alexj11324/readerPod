@@ -7711,6 +7711,34 @@ async function finalizeAndPersistAuthorRecord(
     }
   }
 
+  // Positive bibliographic closure, hoisted: the same structured per-source invariant
+  // that decides enrichment_status also terminates pagination. A completed/closed record
+  // must never emit hasMore=true at the exact cache frontier — closure is closure
+  // regardless of volume.
+  const closureEdges = Array.isArray(params.crossPlatformEvidence) ? params.crossPlatformEvidence : [];
+  const closureLedgerDrained = mergedLedgers.nextArchiveUrls.length === 0;
+  const closureHasOpenEdge = closureEdges.some((edge) => {
+    if (!edge || typeof edge !== "object") return false;
+    const cause = typeof edge.incomplete_cause === "string" ? edge.incomplete_cause : "";
+    if (cause === "structurally_unsupported") return false;
+    if ((edge as { disposition?: string }).disposition === "negative_verified") return false;
+    if (edge.corroborated === false) return true;
+    if (cause) return true;
+    if (edge.recall_exhausted === false) return true;
+    return false;
+  });
+  const closurePositiveEvidence =
+    closureEdges.some((edge) => edge && edge.recall_exhausted === true) ||
+    mergedLedgers.fetchedPageUrls.some((url) =>
+      /\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive/.test(url)
+    ) ||
+    mergedLedgers.fetchedPageUrls.some((url) =>
+      /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
+    ) ||
+    params.deepDiscoveryCompleted === true;
+  const positiveBibliographicClosure =
+    closureLedgerDrained && !closureHasOpenEdge && closurePositiveEvidence;
+
   const record: AuthorRegistryRecord = {
     schema_version: 2,
     author_id: canonicalAuthorId,
@@ -7769,7 +7797,8 @@ async function finalizeAndPersistAuthorRecord(
       : {}),
     ...(unresolvedDirectArticleUrl ? { unresolved_direct_article_url: unresolvedDirectArticleUrl } : {}),
     bibliography_exhausted:
-      mergedLedgers.nextArchiveUrls.length === 0 &&
+      positiveBibliographicClosure ||
+      (mergedLedgers.nextArchiveUrls.length === 0 &&
       countEditorialBibliographyWorks(persistedArticles) < MIN_SUFFICIENT_ARTICLES &&
       params.deepDiscoveryCompleted === true &&
       persistedArticles.some((article) => {
@@ -7787,7 +7816,7 @@ async function finalizeAndPersistAuthorRecord(
         rsshubRoute: resolvedRsshubRoute,
         rsshubRouteSourceUrl: params.rsshubRouteSourceUrl,
         fetchedPageUrls: mergedLedgers.fetchedPageUrls,
-      }),
+      })),
     ...(params.deepDiscoveryAttempted === true
       ? {
           bibliography_continuation_article_count: persistedArticles.length,
@@ -7807,49 +7836,9 @@ async function finalizeAndPersistAuthorRecord(
       // completed — the count threshold only triggers further discovery, it can never
       // override positive evidence of exhaustion (X zero-control, single-essay authors).
       const inputStatus = params.enrichmentStatus;
-      // Paginated archive feeds walked beyond page one count as positive evidence too:
-      // the walk either reached its definitive end or the remaining pages would sit in the
-      // recall ledger, which already forces partial on its own.
-      const walkedCursorApi = mergedLedgers.fetchedPageUrls.some((url) =>
-        /\/wp-json\/wp\/v2\/posts|\/ghost\/api\/content\/posts|\/api\/v1\/archive/.test(url)
-      );
-      const walkedPagination = mergedLedgers.fetchedPageUrls.some((url) =>
-        /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
-      );
-      // Positive-exhaustion requires the walk to have actually terminated: a non-empty
-      // next-archive ledger means recall is unfinished regardless of how deep the walk
-      // got. Walking to page 2 alone never proves reaching the final page; it only counts
-      // when the ledger is empty (the walk produced no further pages). Cursor/official
-      // APIs additionally count as tier-1/tier-2 evidence of a machine-readable archive.
-      const ledgerDrained = mergedLedgers.nextArchiveUrls.length === 0;
-      // Cross-platform closure gate: any known candidate edge that failed corroboration,
-      // carries an incomplete cause, or whose recall was never exhausted keeps the author
-      // partial — "not yet implemented/verified" is never silently repackaged as complete.
-      // Only edges explicitly classified structurally_unsupported are exempt, and zero-work
-      // exhausted edges (positive empty proof, e.g. X official total 0) count as closed.
-      const edges = Array.isArray(params.crossPlatformEvidence) ? params.crossPlatformEvidence : [];
-      const hasOpenCrossPlatformEdge = edges.some((edge) => {
-        if (!edge || typeof edge !== "object") return false;
-        const cause = typeof edge.incomplete_cause === "string" ? edge.incomplete_cause : "";
-        if (cause === "structurally_unsupported") return false;
-        if ((edge as { disposition?: string }).disposition === "negative_verified") return false;
-        if (edge.corroborated === false) return true;
-        if (cause) return true;
-        if (edge.recall_exhausted === false) return true;
-        return false;
-      });
-      // Positive exhaustion consumes structured per-source closure, not just URL-shape
-      // regexes: a Tier-3 final-archive-positive adapter walk (Vox/New Yorker/Atlantic
-      // deep-walk edge with recall_exhausted), the X official-total enumeration closure,
-      // or any cross-platform edge that reached positive exhaustion all count as
-      // machine-verified bibliographic closure. The open-edge gate above already enforces
-      // per-source closure globally — a single platform's cursor API can never complete
-      // the author while another active source edge stays open.
-      const structuredPositiveClosure = edges.some((edge) => edge && edge.recall_exhausted === true);
-      const positiveExhaustion =
-        ledgerDrained &&
-        !hasOpenCrossPlatformEdge &&
-        (structuredPositiveClosure || walkedCursorApi || walkedPagination || params.deepDiscoveryCompleted === true);
+      // The positive-exhaustion invariant is computed once (hoisted) so pagination
+      // termination and enrichment status share identical closure semantics.
+      const positiveExhaustion = positiveBibliographicClosure;
       if (!positiveExhaustion) return inputStatus === "completed" ? "partial" : inputStatus;
       return "completed";
     })(),
