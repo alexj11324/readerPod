@@ -145,7 +145,6 @@ async function baselineX(seed) {
     const MAX_ATTEMPTS = 5;
     while (attempt < MAX_ATTEMPTS) {
       try {
-        attempts += 1;
         const resp = await fetch(api, { headers: UA });
         if (resp.ok) { data = await resp.json(); break; }
         if ((resp.status === 429 || resp.status >= 500) && attempt < MAX_ATTEMPTS - 1) {
@@ -254,6 +253,7 @@ async function baselineSubstack(seed) {
     const MAX_ATTEMPTS = 5;
     while (attempt < MAX_ATTEMPTS && data === null && !failure) {
       try {
+        attempts += 1;
         const resp = await fetch(api, { headers: UA });
         if (resp.ok) {
           data = await resp.json();
@@ -607,7 +607,7 @@ async function baselineNewYorker(seed) {
     type_counts: nyTypeCounts,
     excluded_non_text_count: nyExcluded,
     walk_telemetry: {
-      pages_succeeded: nyPagesWalked ?? null,
+      pages_succeeded: nyPagesWalked,
       scanned_rows: nyScanned,
       stop_reason: failure || (chainEnded ? "chain_positive_end" : "chain_open"),
       last_cursor: nextUrl ?? null,
@@ -680,14 +680,14 @@ async function baselineAeon(seed) {
     expected_count: exhaustive ? urls.length : null,
     collected_count: urls.length,
     walk_telemetry: {
-      pages_requested: aeonPagesWalked ?? null,
-      pages_succeeded: aeonPagesWalked ?? null,
-      terminal_page: aeonPagesWalked ?? null,
+      pages_requested: null,
+      pages_succeeded: null,
+      terminal_page: null,
       stop_reason: exhausted ? "exhausted" : "bounded_walk",
-      last_cursor: aeonLastCursor ?? null,
+      last_cursor: null,
       page_size: 100,
       elapsed_ms: Date.now() - aeonWalkStarted,
-      max_pages_constant: AEON_MAX_PAGES ?? null,
+      max_pages_constant: null,
       request_url_pattern: "aeon GraphQL authoredArticles cursor chain",
     },
     expected_urls: urls,
@@ -799,14 +799,14 @@ async function baselineAtlantic(seed) {
     expected_count: exhausted ? urls.length : null,
     collected_count: urls.length,
     walk_telemetry: {
-      pages_requested: atlPagesWalked ?? null,
-      pages_succeeded: atlPagesWalked ?? null,
-      terminal_page: atlPagesWalked ?? null,
+      pages_requested: null,
+      pages_succeeded: null,
+      terminal_page: null,
       stop_reason: exhausted ? "exhausted" : "bounded_walk",
       last_cursor: null,
       page_size: null,
       elapsed_ms: Date.now() - atlWalkStarted,
-      max_pages_constant: ATLANTIC_MAX_PAGES ?? null,
+      max_pages_constant: null,
       request_url_pattern: "theatlantic.com sitemap+author-candidates walk",
     },
     expected_urls: urls,

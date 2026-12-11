@@ -3186,6 +3186,7 @@ function substackPostsToArticles(
     const bylineAuthors = (post.publishedBylines || [])
       .map((byline) => (byline?.name || "").trim())
       .filter((name) => name.length > 0);
+
     if (targetName) {
       const matched = bylineAuthors.some((name) => normalizedExactPersonName(name) === targetName);
       if (!matched) continue;
