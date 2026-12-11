@@ -339,7 +339,8 @@ async function baselineGeneric(seed) {
     baseline_query: query,
     exhaustive: false,
     baseline_partial_reason: "search-engine recall ceiling — overlap comparison only, never total recall",
-    expected_count: urls.length > 0 ? urls.length : null,
+    expected_count: null,
+    collected_count: urls.length,
     expected_urls: urls,
     walk_failure: failure,
   };
@@ -354,11 +355,16 @@ function loadExternalBaseline(seed) {
     const all = JSON.parse(fs.readFileSync(path, "utf8"));
     const entry = all[`${seed.name}@${seed.domain}`];
     if (!entry || !Array.isArray(entry.expected_urls)) return null;
+    // Same contract as internal collectors: non-exhaustive external baselines expose
+    // collected_count evidence only — expected_count stays null or partial counts would
+    // masquerade as verified expectations.
+    const extExhaustive = entry.exhaustive === true;
     return {
       source: entry.source || "external_supplied",
       baseline_query: entry.baseline_query || "external",
-      exhaustive: entry.exhaustive === true,
-      expected_count: entry.expected_urls.length,
+      exhaustive: extExhaustive,
+      expected_count: extExhaustive ? entry.expected_urls.length : null,
+      collected_count: entry.expected_urls.length,
       expected_urls: entry.expected_urls,
     };
   } catch { return null; }
@@ -709,7 +715,8 @@ async function baselineAtlantic(seed) {
     crawl_cutoff: new Date().toISOString(),
     exhaustive: exhausted,
     baseline_partial_reason: exhausted ? null : `walk incomplete: ${failure || (hasNext ? "budget/chain incomplete" : "zero exact-author rows")}`,
-    expected_count: exhausted ? urls.length : (urls.length > 0 ? urls.length : null),
+    expected_count: exhausted ? urls.length : null,
+    collected_count: urls.length,
     expected_urls: urls,
     walk_failure: failure,
   };
@@ -761,9 +768,12 @@ function compare(seed, baseline, persistedAuthors) {
   const expectedSet = new Map((baseline.expected_urls || []).map((u) => [normUrl(u), u]));
   const observedSet = new Map(inScope.map((u) => [normUrl(u), u]));
   const missing = [...expectedSet.keys()].filter((k) => !observedSet.has(k)).map((k) => expectedSet.get(k));
-  // Positive-zero precision: extra URLs are ALWAYS evaluated — especially when
-  // expected_count=0, where every observed in-scope row is a false positive.
+  // Extra-url semantics depend on baseline completeness: with an EXHAUSTIVE baseline,
+  // observed-not-expected rows are proven false positives. With a partial baseline the same
+  // rows may simply be uncollected truth — they are reported as unverifiable observations,
+  // never as precision failures.
   const extra = [...observedSet.keys()].filter((k) => !expectedSet.has(k)).map((k) => observedSet.get(k));
+  const extrasAreProvenFalsePositives = baseline.exhaustive === true;
   return {
     author: seed.name,
     person_id: seed.personId || null,
@@ -779,7 +789,9 @@ function compare(seed, baseline, persistedAuthors) {
     missing_urls: missing,
     extra_urls: extra,
     recall_vs_baseline: baseline.expected_count > 0 ? (baseline.expected_count - missing.length) / baseline.expected_count : null,
-    precision_positive_zero: baseline.expected_count === 0 ? (inScope.length === 0) : null,
+    precision_positive_zero: baseline.exhaustive === true && baseline.expected_count === 0 ? (inScope.length === 0) : null,
+    extras_proven_false_positives: extrasAreProvenFalsePositives,
+    observed_not_in_partial_baseline: baseline.exhaustive === true ? [] : extra,
     baseline_exhaustive: baseline.exhaustive,
   };
 }
