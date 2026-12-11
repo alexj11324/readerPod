@@ -76,7 +76,7 @@ const EMPLOYER_PATTERNS: Array<{ regex: RegExp; tense: EmployerClaim["tense"] }>
 ];
 
 /** Extract publication-employer claims from author-owned bio/about text. */
-const MENTION_ONLY_CONTEXTS = /(?:bestseller|best seller|award|prize|pulitzer|book|bestselling|listed in|featured in|as seen in|reviewed by|praised by|blurbs?|according to|writes for the|opinions? expressed)/i;
+const MENTION_ONLY_CONTEXTS = /(?:bestseller|best seller|award|prize|pulitzer|bestselling|listed in|featured in|as seen in|reviewed by|praised by|blurbs?|according to|writes for the|opinions? expressed)/i;
 
 export function extractEmployerClaims(bioText: string): EmployerClaim[] {
   const clean = (bioText || "").replace(/\s+/g, " ").trim();
