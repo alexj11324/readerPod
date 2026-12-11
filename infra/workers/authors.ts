@@ -8049,6 +8049,47 @@ async function enrichXAuthor(
       })
     );
 
+    // Numeric-id X Articles enumeration (Tier-1): handle routes are publicly dead, so the
+    // walk resolves rest_id + user_seed_tweet_count from the x.com profile SSR in one fetch
+    // and enumerates the numeric-id articles endpoint with exact row-level verification.
+    try {
+      const { resolveXNumericUserIdFromProfile, walkXArticles } = await import("./author-x-articles");
+      const xIdentity = await resolveXNumericUserIdFromProfile(handle);
+      if (xIdentity) {
+        const xWalk = await walkXArticles({
+          numericUserId: xIdentity.userId,
+          authorDisplayName: displayName,
+          officialArticleTotal: xIdentity.seedTweetCount,
+        });
+        for (const work of xWalk.works) {
+          appendArticle({
+            title: work.title,
+            url: work.url,
+            published_at: work.published_at,
+            byline_authors: [displayName],
+            content_kind: "x_article",
+            source_domain: "x.com",
+            evidence_source_url: `https://x.com/${xIdentity.screenName}`,
+            summary: null,
+            source_name: "X",
+            cover_image_url: null,
+            audio_url: null,
+            author_name: displayName,
+            ...(work.x_article_id ? { x_article_id: work.x_article_id } : {}),
+            ...(work.x_source_post_id ? { x_source_post_id: work.x_source_post_id } : {}),
+          } as ResolvedAuthorArticle);
+        }
+        if (xIdentity.seedTweetCount !== null && xWalk.exhausted) {
+          xArticleEnumerationComplete = true;
+        }
+        if (!xWalk.exhausted && xWalk.lastCursor) {
+          nextArchiveUrls.push(`x-articles://id:${xIdentity.userId}/articles?cursor=${encodeURIComponent(xWalk.lastCursor)}`);
+        }
+      }
+    } catch {
+      // numeric enumeration failure fails closed — enumeration stays incomplete
+    }
+
     // RSSHub `/twitter/user` is a social timeline (RSSHub classifies it as
     // `ViewType.SocialMedia`). Treat it only as an identity/avatar/bio source and
     // as a candidate list: each candidate must be positively verified through the
