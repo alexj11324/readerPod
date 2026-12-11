@@ -7783,10 +7783,13 @@ async function finalizeAndPersistAuthorRecord(
       return false;
     }
     if (!host || !primaryHost) return false;
-    if (host === primaryHost || host.endsWith(`.${primaryHost}`) || primaryHost.endsWith(`.${host}`)) return true;
-    const hostIsSubstack = host === "substack.com" || host.endsWith(".substack.com");
-    const primaryIsSubstack = primaryHost === "substack.com" || primaryHost.endsWith(".substack.com");
-    return hostIsSubstack && primaryIsSubstack;
+    // Exact source identity only: the host must be the primary host itself or a direct
+    // subdomain/superdomain pair. The substack multi-tenant family is deliberately NOT
+    // transitive — aaronrupar.substack.com and otherwriter.substack.com are distinct
+    // bibliographic sources, so family-level matching would reintroduce cross-source
+    // pollution. Custom-domain/subdomain alias pairs fail closed (honest incomplete)
+    // rather than risk cross-contamination.
+    return host === primaryHost || host.endsWith(`.${primaryHost}`) || primaryHost.endsWith(`.${host}`);
   };
   const walkedPrimaryArchiveApi = mergedLedgers.fetchedPageUrls.some((url) =>
     ledgerUrlMatchesPrimary(url) &&
