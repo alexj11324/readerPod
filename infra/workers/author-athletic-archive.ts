@@ -144,6 +144,11 @@ export async function walkAthleticAuthorArchive(options: {
         const authors = authorName ? [authorName] : [];
         const url = urlEarly;
         const dedupeKey = url || (typeof node.consumable_id === "string" ? `cid:${node.consumable_id}` : "");
+        // SCHEMA DEFINITION (acceptance-locked): sole_exact = the only named NATURAL
+        // PERSON is the target author; collective staff entities ("The Athletic Staff",
+        // "The Athletic NFL staff") are not natural-person coauthors and are ignored
+        // for the coauthor count. Thus "Chad Graff and The Athletic Staff" classifies
+        // as sole_exact, while "Chad Graff and Josh Kendall" is explicit_cobyline.
         // The Athletic joins co-authors into one display string. Attribution states:
         // sole_exact (only Chad) / explicit_cobyline (Chad among named people) /
         // collective_archive_associated ("The Athletic NFL Staff", "X, Y and more"
