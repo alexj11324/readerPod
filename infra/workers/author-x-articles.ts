@@ -36,6 +36,7 @@ export async function walkXArticles(options: {
   maxPages?: number;
   auditRows?: Array<Record<string, unknown>>;
   officialArticleTotal?: number | null;
+  startCursor?: string | null;
 }): Promise<{
   works: XArticleWork[];
   exhausted: boolean;
@@ -47,7 +48,7 @@ export async function walkXArticles(options: {
   const maxPages = options.maxPages ?? 50;
   const seen = new Set<string>();
   const works: XArticleWork[] = [];
-  let cursor: string | null = null;
+  let cursor: string | null = options.startCursor || null;
   let pages = 0;
   let consecutiveEmpty = 0;
   const nextCursorOf = (data: Record<string, unknown>): string | null => {

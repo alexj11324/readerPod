@@ -8096,10 +8096,31 @@ async function enrichXAuthor(
       const { resolveXNumericUserIdFromProfile, walkXArticles } = await import("./author-x-articles");
       const xIdentity = await resolveXNumericUserIdFromProfile(handle);
       if (xIdentity) {
+        // Checkpoint consumption: a persisted x-articles continuation cursor means the
+        // prior wave truncated mid-enumeration — resume AT that cursor instead of
+        // restarting from page 0 (same acceptance shape as the substack checkpoint proof).
+        let xResumeCursor: string | null = null;
+        try {
+          const prior = env?.CONTENT_BUCKET
+            ? (await lookupAuthorRegistry(env, { authorName: displayName, handle, domain: "x.com" })).record
+            : null;
+          const ledger = Array.isArray(prior?.next_archive_urls) ? prior.next_archive_urls : [];
+          for (const entry of ledger) {
+            if (typeof entry !== "string") continue;
+            const m = new RegExp(`^x-articles://id:${xIdentity.userId}/articles\\?cursor=(.+)$`).exec(entry);
+            if (m) {
+              xResumeCursor = decodeURIComponent(m[1]);
+              break;
+            }
+          }
+        } catch {
+          xResumeCursor = null;
+        }
         const xWalk = await walkXArticles({
           numericUserId: xIdentity.userId,
           authorDisplayName: displayName,
           officialArticleTotal: xIdentity.seedTweetCount,
+          startCursor: xResumeCursor,
         });
         for (const work of xWalk.works) {
           appendArticle({
