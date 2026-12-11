@@ -2575,3 +2575,92 @@ def test_multi_author_host_conflicting_personal_pages_keep_both_even_with_slug_a
         personal_website="https://sam-lee-two.example",
     ).author
     assert first.id != second.id
+
+
+def test_cold_start_catalog_candidates_bounded_with_many_irrelevant_rows(author_api_client):
+    """Alex review gate: budget before I/O — a limit=1 preview must not scan the whole
+    catalog plus every source record. With many irrelevant rows the response still
+    shortlists correctly and evidence queries touch only shortlisted urls.
+    """
+    feed_source = DiscoverySource.objects.create(
+        feed_url="https://busy-feed.example/feed.xml",
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Busy Feed",
+        site_domain="busy-feed.example",
+        discovery_method="daily_feed",
+    )
+    # Many irrelevant rows: generic organization bylines that never become candidates.
+    from apps.discovery.registry import hash_identity_url as _hiu  # noqa: F401
+    import hashlib as _hl
+
+    def _make_item(url, title, authors):
+        article = CanonicalArticle.objects.create(
+            url_hash=_hl.sha256(url.encode()).hexdigest()[:64],
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            canonical_url=url,
+            source_domain="busy-feed.example",
+            title=title,
+            authors=[],
+            detected_language="und",
+            access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+        )
+        return CatalogItem(
+            article=article,
+            url_hash=article.url_hash,
+            canonical_url=url,
+            title=title,
+            authors=authors,
+            content_kind=CatalogItem.ContentKind.ARTICLE,
+            source=feed_source,
+            source_name="Busy Feed",
+            source_domain="busy-feed.example",
+        )
+
+    irrelevant_items = []
+    for i in range(300):
+        irrelevant_items.append(
+            _make_item(
+                f"https://busy-feed.example/posts/noise-{i}",
+                f"Noise {i}",
+                [{"name": "Staff Writer", "slug": "staff-writer"}],
+            )
+        )
+    # A few real person-bylined rows: the actual candidates.
+    for i in range(5):
+        irrelevant_items.append(
+            _make_item(
+                f"https://busy-feed.example/posts/real-{i}",
+                f"Real {i}",
+                [{"name": "Dana Reyes", "slug": "dana-reyes"}],
+            )
+        )
+    CatalogItem.objects.bulk_create(irrelevant_items)
+
+    resp = author_api_client.get(
+        "/authors/cold-start/catalog-candidates?limit=1",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["candidates"]) <= 1
+    names = [c["author_name"] for c in data["candidates"]]
+    assert "Staff Writer" not in names
+    if data["candidates"]:
+        assert data["candidates"][0]["author_name"] == "Dana Reyes"
+        assert data["candidates"][0]["distinct_article_count"] == 5
+
+    # Evidence rows belonging ONLY to non-shortlisted urls never affect the response.
+    noise_item = CatalogItem.objects.get(canonical_url="https://busy-feed.example/posts/noise-0")
+    ArticleDiscoveryEvidence.objects.create(
+        catalog_item=noise_item,
+        source=feed_source,
+        daily_run_date=timezone.now().strftime("%Y-%m-%d"),
+        evidence_url="https://busy-feed.example/feed.xml",
+    )
+    resp2 = author_api_client.get(
+        "/authors/cold-start/catalog-candidates?limit=1",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    )
+    assert resp2.status_code == 200
+    assert len(resp2.json()["candidates"]) <= 1

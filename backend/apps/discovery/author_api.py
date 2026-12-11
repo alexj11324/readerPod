@@ -394,8 +394,16 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
             "source__name",
         )
     )
+    # Budget before I/O: the scan is bounded regardless of how large the catalog grows.
+    # Rows arrive recency-first, so the freshest evidence wins the budget; a limit=1
+    # preview never scans the whole catalog plus every source record.
+    CATALOG_SCAN_BUDGET = 30000
     article_candidate_keys: dict[str, set[tuple[str, str]]] = {}
+    scanned_rows = 0
     for row in rows.iterator():
+        scanned_rows += 1
+        if scanned_rows > CATALOG_SCAN_BUDGET:
+            break
         host = _canonical_url_host(str(row["canonical_url"] or "")) or str(row["source_domain"] or "")
         if not host:
             continue
@@ -453,31 +461,6 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
                     }
                 )
 
-    evidence_rows = (
-        ArticleDiscoveryEvidence.objects.select_related("catalog_item", "source")
-        .order_by("-captured_at")
-        .values(
-            "catalog_item__canonical_url",
-            "source__feed_url",
-            "source__source_category",
-        )
-        .iterator()
-    )
-    for evidence_row in evidence_rows:
-        keys = article_candidate_keys.get(str(evidence_row["catalog_item__canonical_url"] or ""))
-        if not keys:
-            continue
-        feed_url = str(evidence_row["source__feed_url"] or "")
-        category = str(evidence_row["source__source_category"] or "")
-        for key in keys:
-            candidate = grouped.get(key)
-            if not candidate:
-                continue
-            if feed_url:
-                candidate["source_feed_urls"].add(feed_url)
-            if category:
-                candidate["categories"].add(category)
-
     host_author_counts: dict[str, int] = {}
     for _author_key, host in grouped.keys():
         host_author_counts[host] = host_author_counts.get(host, 0) + 1
@@ -510,6 +493,57 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
             category_counts[category] = category_counts.get(category, 0) + 1
     candidates.sort(key=_candidate_sort_key)
     page_limit = max(1, min(5000, int(limit)))
+    shortlisted = candidates[:page_limit]
+
+    # Budget before I/O, phase 2: evidence/source records are fetched ONLY for urls that
+    # belong to shortlisted candidates — never the full evidence table. The serialized
+    # candidate dicts no longer carry the grouping sets, so re-derive url membership
+    # from article_candidate_keys filtered to shortlisted keys.
+    shortlisted_keys = {
+        ( _normalized_author_name_key(c["author_name"]), str(c["primary_domain"] or "") )
+        for c in shortlisted
+    }
+    shortlisted_urls = [
+        url
+        for url, keys in article_candidate_keys.items()
+        if keys & shortlisted_keys
+    ]
+    if shortlisted_urls:
+        for chunk_start in range(0, len(shortlisted_urls), 500):
+            url_chunk = shortlisted_urls[chunk_start : chunk_start + 500]
+            evidence_rows = (
+                ArticleDiscoveryEvidence.objects.filter(catalog_item__canonical_url__in=url_chunk)
+                .select_related("source")
+                .order_by("-captured_at")[:2000]
+                .values(
+                    "catalog_item__canonical_url",
+                    "source__feed_url",
+                    "source__source_category",
+                )
+            )
+            for evidence_row in evidence_rows.iterator():
+                keys = article_candidate_keys.get(str(evidence_row["catalog_item__canonical_url"] or ""))
+                if not keys:
+                    continue
+                feed_url = str(evidence_row["source__feed_url"] or "")
+                category = str(evidence_row["source__source_category"] or "")
+                for key in keys:
+                    candidate = grouped.get(key)
+                    if not candidate:
+                        continue
+                    if feed_url:
+                        candidate["source_feed_urls"].add(feed_url)
+                    if category:
+                        candidate["categories"].add(category)
+            # Re-serialize counts after evidence enrichment: evidence merged into the
+            # grouping sets, so rebuild the affected serialized fields in place.
+            for c in shortlisted:
+                key = (_normalized_author_name_key(c["author_name"]), str(c["primary_domain"] or ""))
+                g = grouped.get(key)
+                if g is None:
+                    continue
+                c["categories"] = sorted(g["categories"])
+                c["independent_source_count"] = len(g["source_feed_urls"])
 
     category_priority = {
         DiscoverySource.SourceCategory.X_ARTICLES: 60,
