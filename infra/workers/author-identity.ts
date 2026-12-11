@@ -10,6 +10,8 @@ export interface WikidataAuthorIdentity {
   substackHandles: string[];
   substackUserIds: string[];
   sameAs: string[];
+  /** Official websites of notable written works that Wikidata explicitly attributes to this author. */
+  notableWorkWebsites: string[];
   ambiguous: boolean;
 }
 
@@ -78,6 +80,38 @@ function stringClaimValues(entity: WikidataEntity, property: string): string[] {
   ));
 }
 
+function entityIdClaimValues(entity: WikidataEntity, property: string): string[] {
+  return Array.from(new Set(
+    activeClaims(entity, property)
+      .map((claim) => objectRecord(claim?.mainsnak?.datavalue?.value)?.id)
+      .filter((value): value is string => typeof value === "string" && /^Q\d+$/.test(value))
+  ));
+}
+
+
+const EDITORIAL_NOTABLE_WORK_INSTANCE_IDS = new Set([
+  "Q30849", // blog
+  "Q11032", // newspaper
+  "Q41298", // magazine
+  "Q1714118", // online publication
+]);
+
+function isEditorialNotableWorkEntity(entity: WikidataEntity | undefined): boolean {
+  if (!entity) return false;
+  return entityIdClaimValues(entity, "P31").some((id) => EDITORIAL_NOTABLE_WORK_INSTANCE_IDS.has(id));
+}
+
+function normalizeIdentityHost(value: string | null | undefined): string {
+  const clean = (value || "").trim().toLowerCase();
+  if (!clean) return "";
+  try {
+    const url = clean.includes("://") ? new URL(clean) : new URL(`https://${clean}`);
+    return url.hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  } catch {
+    return clean.replace(/^www\./, "").replace(/\.$/, "");
+  }
+}
+
 function stringQualifierValues(claim: WikidataClaim, property: string): string[] {
   return stringSnakValues(claim.qualifiers?.[property]);
 }
@@ -121,7 +155,10 @@ function entityExactNameMatches(entity: WikidataEntity, normalizedTarget: string
   );
 }
 
-export async function lookupWikidataAuthorIdentity(authorName: string): Promise<WikidataAuthorIdentity | null> {
+export async function lookupWikidataAuthorIdentity(
+  authorName: string,
+  options: { domain?: string | null } = {}
+): Promise<WikidataAuthorIdentity | null> {
   const cleanAuthor = authorName.trim();
   const normalizedTarget = normalizeIdentityName(cleanAuthor);
   if (!cleanAuthor || normalizedTarget.split(/\s+/).length < 2) return null;
@@ -151,32 +188,87 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
   const entities = objectRecord(entitiesRecord?.entities) as Record<string, WikidataEntity | undefined> | null;
   if (!entities) return null;
 
-  const exactHumanEntities = candidateIds
+  const humanEntities = candidateIds
     .map((id: string) => entities[id])
-    .filter((entity: WikidataEntity | undefined): entity is WikidataEntity =>
-      Boolean(entity && isHumanEntity(entity) && entityExactNameMatches(entity, normalizedTarget))
-    );
-  if (exactHumanEntities.length !== 1) {
-    if (exactHumanEntities.length > 1) {
-      return {
-        qid: "",
-        label: cleanAuthor,
-        description: null,
-        wikidataUrl: "",
-        wikipediaUrl: null,
-        officialWebsites: [],
-        xUsernames: [],
-        mediumUsernames: [],
-        substackHandles: [],
-        substackUserIds: [],
-        sameAs: [],
-        ambiguous: true,
-      };
+    .filter((entity: WikidataEntity | undefined): entity is WikidataEntity => Boolean(entity && isHumanEntity(entity)));
+  const exactHumanEntities = humanEntities.filter((entity) => entityExactNameMatches(entity, normalizedTarget));
+
+  const emptyAmbiguous = (): WikidataAuthorIdentity => ({
+    qid: "",
+    label: cleanAuthor,
+    description: null,
+    wikidataUrl: "",
+    wikipediaUrl: null,
+    officialWebsites: [],
+    xUsernames: [],
+    mediumUsernames: [],
+    substackHandles: [],
+    substackUserIds: [],
+    sameAs: [],
+    notableWorkWebsites: [],
+    ambiguous: true,
+  });
+
+  const targetHost = normalizeIdentityHost(options.domain);
+  let entity: WikidataEntity | null = null;
+  let notableWorkEntities: Record<string, WikidataEntity | undefined> = {};
+
+  // A full-name Wikidata candidate can be the correct person even when the public byline uses
+  // only their first two names (for example Scott Alexander -> Scott Alexander Siskind). Do not
+  // accept that partial match on name similarity alone: require a notable-work official website
+  // that exactly matches the publisher/domain being enriched. This also disambiguates exact-name
+  // namesakes when the domain itself is strong bibliographic evidence.
+  if (targetHost && humanEntities.length > 0) {
+    const candidateWorkIds = Array.from(new Set(
+      humanEntities.flatMap((candidate) => entityIdClaimValues(candidate, "P800"))
+    )).slice(0, 40);
+    if (candidateWorkIds.length > 0) {
+      const workResponse = await fetchWikidataJson({
+        action: "wbgetentities",
+        ids: candidateWorkIds.join("|"),
+        props: "labels|claims",
+        languages: "en",
+      });
+      notableWorkEntities = (objectRecord(objectRecord(workResponse)?.entities) as Record<string, WikidataEntity | undefined> | null) || {};
+      const corroborated = humanEntities.filter((candidate) =>
+        entityIdClaimValues(candidate, "P800").some((workId) => {
+          const work = notableWorkEntities[workId];
+          return stringClaimValues(work || {}, "P856").some((url) => normalizeIdentityHost(url) === targetHost);
+        })
+      );
+      if (corroborated.length > 1) return emptyAmbiguous();
+      if (corroborated.length === 1) entity = corroborated[0];
     }
-    return null;
   }
 
-  const entity = exactHumanEntities[0];
+  if (!entity) {
+    if (exactHumanEntities.length !== 1) {
+      if (exactHumanEntities.length > 1) return emptyAmbiguous();
+      return null;
+    }
+    entity = exactHumanEntities[0];
+  }
+
+  const selectedWorkIds = entityIdClaimValues(entity, "P800").slice(0, 20);
+  const missingWorkIds = selectedWorkIds.filter((id) => !notableWorkEntities[id]);
+  if (missingWorkIds.length > 0) {
+    const workResponse = await fetchWikidataJson({
+      action: "wbgetentities",
+      ids: missingWorkIds.join("|"),
+      props: "labels|claims",
+      languages: "en",
+    });
+    notableWorkEntities = {
+      ...notableWorkEntities,
+      ...((objectRecord(objectRecord(workResponse)?.entities) as Record<string, WikidataEntity | undefined> | null) || {}),
+    };
+  }
+  const notableWorkWebsites = Array.from(new Set(
+    selectedWorkIds
+      .filter((workId) => isEditorialNotableWorkEntity(notableWorkEntities[workId]))
+      .flatMap((workId) => stringClaimValues(notableWorkEntities[workId] || {}, "P856"))
+      .filter((url) => /^https?:\/\//i.test(url))
+  ));
   const qid = typeof entity.id === "string" ? entity.id : candidateIds[0];
   const labelValue = entity.labels?.en?.value;
   const descriptionValue = entity.descriptions?.en?.value;
@@ -223,6 +315,7 @@ export async function lookupWikidataAuthorIdentity(authorName: string): Promise<
     substackHandles,
     substackUserIds,
     sameAs,
+    notableWorkWebsites,
     ambiguous: false,
   };
 }

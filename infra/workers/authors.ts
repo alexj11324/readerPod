@@ -6895,6 +6895,16 @@ async function isWikidataIdentityTrustedForAuthor(
   env?: AuthorRegistryEnv
 ): Promise<boolean> {
   if (!identity || identity.ambiguous) return false;
+  const inputHost = normalizeRegistryDomain(input.domain);
+  if (
+    inputHost &&
+    (identity.notableWorkWebsites || []).some((url) => normalizeRegistryDomain(url) === inputHost)
+  ) {
+    // Wikidata's work→author edge plus the work's official site is structured bibliographic
+    // evidence, not a guessed personal-homepage/P856 self-loop. It is strong enough to trust
+    // the already name-compatible identity for cross-platform source recall.
+    return true;
+  }
   const independentSameAs = (input.existingSameAs || []).filter((url) => {
     try {
       const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
@@ -6987,6 +6997,131 @@ async function discoverVerifiedAuthorMigrationFeeds(
     }
   }
   return verified;
+}
+
+async function harvestVerifiedNotableWorkSite(
+  input: {
+    authorName: string;
+    siteUrl: string;
+    currentDomain: string;
+  },
+  env?: AuthorResolveEnv
+): Promise<{
+  sourceUrl: string;
+  feedUrl: string;
+  articles: ResolvedAuthorArticle[];
+  sourceFeeds: AuthorSourceFeedReference[];
+  fetchedUrls: string[];
+  nextArchiveUrls: string[];
+} | null> {
+  const currentHost = normalizeRegistryDomain(input.currentDomain);
+  let siteHost = "";
+  try {
+    siteHost = normalizeRegistryDomain(new URL(input.siteUrl).hostname);
+  } catch {
+    return null;
+  }
+  if (!siteHost || siteHost === currentHost) return null;
+
+  const homepagePage = await fetchHtmlWithTimeout(input.siteUrl, FAST_PROFILE_PROBE_TIMEOUT_MS);
+  if (!homepagePage?.html) return null;
+  const layer1 = await discoverAuthorViaLayer1(
+    {
+      domain: siteHost,
+      authorName: input.authorName,
+      isPersonalSite: true,
+      homepageUrl: homepagePage.finalUrl,
+      homepageHtml: homepagePage.html,
+    },
+    env
+  );
+  if (!layer1.feedUrl) return null;
+
+  const targetName = normalizedExactPersonName(input.authorName);
+  const hasExactTargetEvidence = layer1.articles.some((article) =>
+    normalizedExactPersonName(article.author_name || "") === targetName ||
+    (article.byline_authors || []).some((byline) => normalizedExactPersonName(byline) === targetName)
+  );
+  if (!hasExactTargetEvidence) return null;
+  // Historical archive pages on a personal/periodical site often omit repeated bylines because
+  // the whole publication is single-author. Only use owner-style extraction when the feed evidence
+  // shows no conflicting author; otherwise every card must carry exact author evidence through the
+  // normal non-personal extraction path.
+  const hasConflictingFeedAuthor = layer1.distinctAuthors.some(
+    (name) => normalizedExactPersonName(name) && normalizedExactPersonName(name) !== targetName
+  );
+  if (hasConflictingFeedAuthor) return null;
+
+  let canonicalOrigin = `https://${siteHost}`;
+  try {
+    canonicalOrigin = new URL(homepagePage.finalUrl).origin;
+  } catch {
+    // Keep the host-derived origin fallback.
+  }
+
+  const articles: ResolvedAuthorArticle[] = [];
+  const seen = new Set<string>();
+  const appendUnique = (article: ResolvedAuthorArticle) => {
+    const key = canonicalizeArticleUrlForDedup(article.url) || article.url;
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    articles.push(article);
+  };
+  for (const article of layer1.articles) {
+    appendUnique(normalizeRegistryArticle({
+      title: article.title,
+      url: article.url,
+      published_at: article.published_at,
+      summary: article.summary,
+      source_domain: extractArticleOwnDomain(article.url, siteHost),
+      source_name: article.source_name || siteHost,
+      cover_image_url: article.cover_image_url,
+      content_kind: article.content_kind,
+      audio_url: article.audio_url ?? null,
+      evidence_url: article.evidence_url ?? layer1.feedUrl,
+      evidence_source_url: article.evidence_source_url ?? layer1.feedUrl,
+    }));
+  }
+
+  const fetchedUrls = [homepagePage.finalUrl, layer1.feedUrl];
+  const nextArchiveUrls: string[] = [];
+  if (countEditorialBibliographyWorks(articles) < MIN_SUFFICIENT_ARTICLES) {
+    const homepageSignals = extractSignalsFromHtml(homepagePage.html, homepagePage.finalUrl, input.authorName);
+    const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
+      canonicalOrigin,
+      homepagePage,
+      homepageSignals.indexPageUrls,
+      siteHost,
+      input.authorName,
+      { isPersonalSite: true }
+    );
+    fetchedUrls.push(...htmlIndex.fetchedUrls);
+    nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+    for (const article of htmlIndex.articles) appendUnique(normalizeRegistryArticle(article));
+  }
+
+  const sourceFeeds = layer1.sourceFeeds && layer1.sourceFeeds.length > 0
+    ? layer1.sourceFeeds.map((sourceFeed) => ({
+        layer: sourceFeed.layer,
+        sourceUrl: sourceFeed.sourceUrl,
+        feedUrl: sourceFeed.feedUrl,
+        rsshubRoute: sourceFeed.rsshubRoute,
+        rsshubRouteSourceUrl: sourceFeed.rsshubRouteSourceUrl || null,
+      }))
+    : [{
+        layer: "native_rss" as const,
+        sourceUrl: homepagePage.finalUrl,
+        feedUrl: layer1.feedUrl,
+        rsshubRoute: layer1.rsshubRoute,
+      }];
+  return {
+    sourceUrl: homepagePage.finalUrl,
+    feedUrl: layer1.feedUrl,
+    articles,
+    sourceFeeds,
+    fetchedUrls: Array.from(new Set(fetchedUrls)),
+    nextArchiveUrls,
+  };
 }
 
 async function fetchVerifiedSeedNativeFeed(
@@ -7103,7 +7238,7 @@ async function enrichMultiAuthorWriter(
     }
   };
 
-  const wikidataIdentityPromise = lookupWikidataAuthorIdentity(rawAuthor);
+  const wikidataIdentityPromise = lookupWikidataAuthorIdentity(rawAuthor, { domain });
   const existingIdentitySameAs = (params.existingSameAs || []).filter(
     (url): url is string => typeof url === "string" && Boolean(url.trim())
   );
@@ -8470,6 +8605,33 @@ async function enrichPersonalSiteAuthor(
     ...(params.seedHomepageUrl ? [params.seedHomepageUrl] : []),
   ]);
 
+  const identityLookupName = rawAuthor || displayName;
+  const wikidataIdentity = identityLookupName && identityLookupName !== domain
+    ? await lookupWikidataAuthorIdentity(identityLookupName, { domain })
+    : null;
+  const notableWorkUrls = (wikidataIdentity?.notableWorkWebsites || []).filter((url) => {
+    try {
+      return normalizeRegistryDomain(new URL(url).hostname) !== normalizeRegistryDomain(domain);
+    } catch {
+      return false;
+    }
+  });
+  if (
+    wikidataIdentity &&
+    !wikidataIdentity.ambiguous &&
+    (wikidataIdentity.notableWorkWebsites || []).some((url) => {
+      try {
+        return normalizeRegistryDomain(new URL(url).hostname) === normalizeRegistryDomain(domain);
+      } catch {
+        return false;
+      }
+    })
+  ) {
+    // The current publication itself is a Wikidata-attributed notable work, so its structured
+    // authorship edge is strong cross-platform identity evidence rather than a guessed homepage.
+    for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
+  }
+
   let bio = signals.jsonLdAuthorBio || wikipediaBio || signals.metaDescription || null;
   let feedUrl = signals.feedUrl;
   let rsshubRoute: string | null = null;
@@ -8598,6 +8760,27 @@ async function enrichPersonalSiteAuthor(
         evidence_source_url: migration.feed.feedUrl,
       });
     }
+  }
+
+  // Wikidata notable-work edges are a curated cross-platform source registry for author-run
+  // periodicals. Harvest only sites whose own feed independently proves the same target author;
+  // this recalls historical archives such as a prior blog without treating Wikidata alone as truth.
+  for (const notableWorkUrl of notableWorkUrls.slice(0, 3)) {
+    const notableHarvest = await harvestVerifiedNotableWorkSite(
+      {
+        authorName: identityLookupName,
+        siteUrl: notableWorkUrl,
+        currentDomain: domain,
+      },
+      env
+    );
+    if (!notableHarvest) continue;
+    sameAs.add(notableHarvest.sourceUrl);
+    seedSourceFeeds.push(...notableHarvest.sourceFeeds);
+    fetchedPageUrls.push(...notableHarvest.fetchedUrls);
+    nextArchiveUrls.push(...notableHarvest.nextArchiveUrls);
+    if (!feedUrl) feedUrl = notableHarvest.feedUrl;
+    for (const article of notableHarvest.articles) appendArticle(article);
   }
 
   // Supplement the current site's HTML article index when that site itself did not yield a full

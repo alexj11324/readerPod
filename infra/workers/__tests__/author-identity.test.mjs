@@ -206,3 +206,42 @@ test("extracts numeric Substack user IDs qualified on handle claims", async () =
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("uses notable-work official sites to disambiguate a fuller-name author identity", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const exactNamesake = wikidataEntity({ id: "Q1", label: "Scott Alexander" });
+    const blogger = wikidataEntity({ id: "Q2", label: "Scott Alexander Siskind", x: "slatestarcodex" });
+    blogger.claims.P800 = [
+      { mainsnak: { datavalue: { value: { id: "Q3" } } } },
+      { mainsnak: { datavalue: { value: { id: "Q4" } } } },
+    ];
+    const currentBlog = wikidataEntity({ id: "Q4", label: "Astral Codex Ten", human: false, official: "https://astralcodexten.com" });
+    const priorBlog = wikidataEntity({ id: "Q3", label: "Slate Star Codex", human: false, official: "https://www.slatestarcodex.com/" });
+    currentBlog.claims.P31 = [{ mainsnak: { datavalue: { value: { id: "Q30849" } } } }];
+    priorBlog.claims.P31 = [{ mainsnak: { datavalue: { value: { id: "Q30849" } } } }];
+    globalThis.fetch = async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.url);
+      if (url.searchParams.get("action") === "wbsearchentities") {
+        return Response.json({ search: [{ id: "Q1" }, { id: "Q2" }] });
+      }
+      return Response.json({
+        entities: {
+          Q1: exactNamesake,
+          Q2: blogger,
+          Q3: priorBlog,
+          Q4: currentBlog,
+        },
+      });
+    };
+
+    const identity = await lookupWikidataAuthorIdentity("Scott Alexander", { domain: "astralcodexten.com" });
+    assert.equal(identity.qid, "Q2");
+    assert.equal(identity.ambiguous, false);
+    assert.deepEqual(identity.notableWorkWebsites, ["https://www.slatestarcodex.com/", "https://astralcodexten.com"]);
+    assert.ok(identity.sameAs.includes("https://x.com/slatestarcodex"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
