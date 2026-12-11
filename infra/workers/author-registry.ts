@@ -1902,17 +1902,85 @@ export async function saveAuthorRegistryRecord(
   }
   normalizedRecord.works_reconcile_revision = reconcileRevision;
 
-  const serialized = JSON.stringify(normalizedRecord);
+  // Cross-id identity reconciliation BEFORE writing: a canonical same_as URL that already
+  // reverse-indexes to a different live author proves both records are one natural person.
+  // The pre-existing id stays the stable canonical id (never mint-and-orphan); the incoming
+  // record's id is tombstoned to an alias pointer and its works union into the winner.
+  // This closes both the sequential warm cross-seed case and the concurrent first-seed
+  // race — the later save always reconciles the loser.
+  let reconciledRecord = normalizedRecord;
+  const loserAliasIds: string[] = [...(options.aliasAuthorIds || [])];
+  try {
+    const incomingSameAs = filterCanonicalSameAsUrls(record.same_as, record.domain, record.is_personal_site);
+    for (const canonicalUrl of incomingSameAs.slice(0, 8)) {
+      const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
+      const idxKey = await authorRegistrySameAsKey(canonUrl);
+      const ptrObj = await bucket.get(idxKey);
+      if (!ptrObj) continue;
+      const ptr = (await ptrObj.json()) as { author_id?: string };
+      const winnerId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "";
+      if (!winnerId || winnerId === normalizedRecord.author_id.toLowerCase()) continue;
+      const winnerObj = await bucket.get(authorRegistryByIdKey(winnerId));
+      if (!winnerObj) continue;
+      const winnerParsed = (await winnerObj.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
+      if (!winnerParsed || typeof winnerParsed.alias_of === "string") continue;
+      if (typeof winnerParsed.author_id !== "string") continue;
+      // Union-merge: winner keeps its stable id/domain; incoming works + identity links merge in.
+      const winnerRecord = winnerParsed as AuthorRegistryRecord;
+      const seenUrls = new Set((winnerRecord.articles || []).map((a) => (a.url || "").toLowerCase()));
+      const mergedArticles = [...(winnerRecord.articles || [])];
+      for (const article of normalizedRecord.articles || []) {
+        const key = (article.url || "").toLowerCase();
+        if (key && !seenUrls.has(key)) {
+          seenUrls.add(key);
+          mergedArticles.push(article);
+        }
+      }
+      const mergedSameAs = Array.from(new Set([...(winnerRecord.same_as || []), ...(normalizedRecord.same_as || [])])).slice(0, 20);
+      // Verified publisher source feeds accumulate across refreshes: union by feed identity
+      // so a later Atlantic-only refresh never drops the NYT verified source.
+      const feedKey = (f: { feedUrl?: string | null; sourceUrl?: string | null; feed_url?: string | null; source_url?: string | null }) =>
+        (f.feedUrl || f.sourceUrl || f.feed_url || f.source_url || "").toLowerCase();
+      const seenFeeds = new Set((winnerRecord.source_feeds || []).map(feedKey));
+      const mergedFeeds = [...(winnerRecord.source_feeds || [])];
+      for (const feed of normalizedRecord.source_feeds || []) {
+        const key = feedKey(feed);
+        if (key && !seenFeeds.has(key)) {
+          seenFeeds.add(key);
+          mergedFeeds.push(feed);
+        }
+      }
+      reconciledRecord = {
+        ...normalizedRecord,
+        author_id: winnerRecord.author_id,
+        domain: winnerRecord.domain,
+        articles: mergedArticles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES),
+        article_count: mergedArticles.length,
+        same_as: mergedSameAs,
+        source_feeds: mergedFeeds,
+      };
+      if (!loserAliasIds.includes(normalizedRecord.author_id.toLowerCase())) {
+        loserAliasIds.push(normalizedRecord.author_id.toLowerCase());
+      }
+      break;
+    }
+  } catch {
+    // Reconciliation failure must never block persistence; the record writes under its own
+    // id and converges on the next verified save.
+  }
+
+  const finalRecord = reconciledRecord;
+  const serialized = JSON.stringify(finalRecord);
   const jsonMeta = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
   const writes: Array<Promise<unknown>> = [];
 
-  // 1. Canonical by-id record
-  writes.push(bucket.put(authorRegistryByIdKey(record.author_id), serialized, jsonMeta));
+  // 1. Canonical by-id record (stable winner id after reconciliation)
+  writes.push(bucket.put(authorRegistryByIdKey(finalRecord.author_id), serialized, jsonMeta));
 
-  // 2. Primary composite key (`authors/by-key/<domain>::<normalized_name>.json`)
+  // 2. Primary composite key (`authors/by-key/<domain>::<normalized_name>.json`) — winner domain
   const primaryCompositeKey = authorRegistryByCompositeKey(
-    record.domain,
-    record.normalized_name || record.display_name
+    finalRecord.domain,
+    finalRecord.normalized_name || finalRecord.display_name
   );
   const writtenCompositeKeys = new Set<string>([primaryCompositeKey]);
   writes.push(bucket.put(primaryCompositeKey, serialized, jsonMeta));
@@ -1941,12 +2009,13 @@ export async function saveAuthorRegistryRecord(
   }
 
   // 5. Alias ID pointers (so pre-enrichment composite author_ids seamlessly resolve to canonical ID)
-  for (const aliasId of options.aliasAuthorIds || []) {
+  // Post-reconciliation this also tombstones the loser id — it must never remain a separate live author.
+  for (const aliasId of loserAliasIds) {
     const cleanAlias = aliasId.trim().toLowerCase();
-    if (!cleanAlias || cleanAlias === record.author_id.toLowerCase()) continue;
+    if (!cleanAlias || cleanAlias === finalRecord.author_id.toLowerCase()) continue;
     const aliasPayload: AuthorIdAliasPointer = {
-      alias_of: record.author_id,
-      updated_at: record.updated_at,
+      alias_of: finalRecord.author_id,
+      updated_at: finalRecord.updated_at,
     };
     writes.push(bucket.put(authorRegistryByIdKey(cleanAlias), JSON.stringify(aliasPayload), jsonMeta));
   }

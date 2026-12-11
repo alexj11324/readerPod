@@ -179,10 +179,14 @@ async function baselineX(seed) {
 async function baselineSubstack(seed) {
   const host = seed.domain;
   const urls = [];
+  const substackTypeCounts = {};
+  let excludedNonText = 0;
   let cursor = null;
   let pages = 0;
   let failure = null;
-  while (pages < 80) {
+  let chainComplete = false;
+  const PAGE_CAP = Number(process.env.BASELINE_SUBSTACK_PAGE_CAP || 200);
+  while (pages < PAGE_CAP) {
     if (pages > 0) await new Promise((r) => setTimeout(r, 800));
     const api = `https://${host}/api/v1/archive?sort=new&limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
     let data = null;
@@ -193,7 +197,7 @@ async function baselineSubstack(seed) {
     } catch { failure = "fetch_error"; break; }
     pages += 1;
     const rows = Array.isArray(data) ? data : Array.isArray(data?.posts) ? data.posts : [];
-    if (rows.length === 0) break;
+    if (rows.length === 0) { chainComplete = true; break; }
     for (const row of rows) {
       const bylines = Array.isArray(row.publishedBylines) ? row.publishedBylines : [];
       const exact = bylines.some((b) => String(b?.name || "").trim().toLowerCase() === seed.name.trim().toLowerCase());
@@ -201,7 +205,9 @@ async function baselineSubstack(seed) {
       // type "newsletter", classic posts type "post". Podcast/thread/restack rows are never
       // text articles — exclude by type, never by absence of the field.
       const type = String(row.type || "post").toLowerCase();
+      if (exact) substackTypeCounts[type] = (substackTypeCounts[type] || 0) + 1;
       const isTextWork = type !== "podcast" && type !== "thread" && type !== "restack" && type !== "video";
+      if (exact && !isTextWork) excludedNonText += 1;
       if (exact && isTextWork && row.canonical_url) urls.push(row.canonical_url);
     }
     // The API contract: pass the returned nextCursor verbatim. Falling back to post_date
@@ -209,13 +215,19 @@ async function baselineSubstack(seed) {
     const nextCursor = typeof data?.nextCursor === "string" && data.nextCursor ? data.nextCursor
       : typeof data?.next_cursor === "string" && data.next_cursor ? data.next_cursor
         : null;
-    if (!nextCursor || rows.length < 20) break;
+    if (!nextCursor || rows.length < 20) { chainComplete = true; break; }
     cursor = nextCursor;
   }
+  // Positive-exhaustion invariant: hitting the page cap with a live cursor is NEVER
+  // exhaustion — it is a retryable partial baseline.
+  if (!chainComplete && !failure) failure = "page_budget_exhausted";
   return {
     source: "substack_archive_api_direct",
     baseline_query: `https://${host}/api/v1/archive?sort=new (nextCursor contract, exact byline + type=post filter)`,
-    exhaustive: failure === null,
+    exhaustive: failure === null && chainComplete,
+    baseline_partial_reason: failure === null && chainComplete ? null : `incomplete: ${failure || "chain not closed"}`,
+    type_counts: substackTypeCounts,
+    excluded_non_text_count: excludedNonText,
     expected_count: urls.length,
     expected_urls: urls,
     pages_walked: pages,
@@ -327,6 +339,8 @@ async function baselineVox(seed) {
   const slug = authorSlugOf(seed.name);
   const target = normNameKey(seed.name);
   const urls = [];
+  const voxTypeCounts = {};
+  let voxExcluded = 0;
   const seen = new Set();
   let failure = null;
   let totalPages = null;
@@ -362,6 +376,12 @@ async function baselineVox(seed) {
       const authors = Array.isArray(node?.authors) ? node.authors : [];
       const exact = authors.some((a) => normNameKey(a?.name) === target);
       if (!exact) continue;
+      // Evidence-based text scope: text rows are resourceType "post" (typename
+      // PostResourceType). Video/gallery/audio resource types are non-text surface —
+      // same scope as the adapter, auditable via type_counts.
+      const rtype = String(node?.resourceType ?? node?.__typename ?? "unknown").toLowerCase();
+      voxTypeCounts[rtype] = (voxTypeCounts[rtype] || 0) + 1;
+      if (rtype !== "post") { voxExcluded += 1; continue; }
       const permalink = typeof node?.permalink === "string" ? node.permalink : null;
       if (!permalink) continue;
       const key = normUrl(permalink);
@@ -383,6 +403,8 @@ async function baselineVox(seed) {
     expected_count: exhaustive ? urls.length : (urls.length > 0 ? urls.length : null),
     expected_urls: urls,
     walk_failure: failure,
+    type_counts: voxTypeCounts,
+    excluded_non_text_count: voxExcluded,
   };
 }
 
@@ -391,6 +413,8 @@ async function baselineVox(seed) {
 async function baselineNewYorker(seed) {
   const slug = authorSlugOf(seed.name);
   const urls = [];
+  const nyTypeCounts = {};
+  let nyExcluded = 0;
   const seen = new Set();
   let failure = null;
   let total = null;
@@ -415,6 +439,9 @@ async function baselineNewYorker(seed) {
     const rw = data?.transformed?.recentWork || {};
     if (total === null && typeof rw.total === "number") total = rw.total;
     for (const item of rw.items || []) {
+      const ctype = String(item?.contentType ?? "unknown").toLowerCase();
+      nyTypeCounts[ctype] = (nyTypeCounts[ctype] || 0) + 1;
+      if (ctype !== "article") { nyExcluded += 1; continue; }
       const raw = typeof item?.url === "string" ? item.url : typeof item?.permalink === "string" ? item.permalink : null;
       if (!raw) continue;
       const permalink = raw.startsWith("http") ? raw : `https://www.newyorker.com${raw}`;
@@ -441,6 +468,8 @@ async function baselineNewYorker(seed) {
     expected_count: exhaustive ? urls.length : (urls.length > 0 ? urls.length : null),
     expected_urls: urls,
     walk_failure: failure,
+    type_counts: nyTypeCounts,
+    excluded_non_text_count: nyExcluded,
   };
 }
 
