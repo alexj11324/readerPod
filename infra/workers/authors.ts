@@ -12072,6 +12072,29 @@ export async function handleAuthorArticlesPage(
         ? { continuation_incomplete: true, retry_after_seconds: continuationRetryAfterSeconds }
         : {}),
     };
+    // A continuation-incomplete response must make progress: schedule real revalidation
+    // so the client's retry actually re-enters the enrich pipeline (dedup TTL throttles cost).
+    if (continuationRetryable && env?.CONTENT_BUCKET) {
+      try {
+        const enqueuePromise = enqueueAuthorEnrichJob(
+          env,
+          {
+            authorId: record.author_id,
+            domain: record.domain,
+            authorName: record.display_name,
+            handle: recordXHandle,
+            trigger: "incomplete_revalidate",
+          } as never
+        );
+        if (ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(enqueuePromise);
+        } else {
+          await enqueuePromise;
+        }
+      } catch {
+        // scheduling failure is non-fatal; incomplete state is still explicit in the payload
+      }
+    }
     return new Response(JSON.stringify(payload), {
       status: 200,
       headers: {
@@ -12153,9 +12176,13 @@ export async function handleAuthorArticlesPage(
             priorCountedIds: priorIds,
             maxPages: 4,
           });
+          let inlineHydrationDropped = 0;
           for (const work of walk.works) {
             const workTime = work.published_at ? Date.parse(work.published_at) : 0;
-            if (!Number.isFinite(workTime) || workTime < 315532800000) continue;
+            if (!Number.isFinite(workTime) || workTime < 315532800000) {
+              inlineHydrationDropped += 1;
+              continue;
+            }
             incomingArchiveArticles.push({
               title: work.title,
               url: work.url,
@@ -12178,7 +12205,7 @@ export async function handleAuthorArticlesPage(
             // Positive exhaustion (union count reached official total) is record-level
             // closure state: the bottom-scroll must terminate instead of forcing an
             // extra cross-web probe for a source already proven complete.
-            if (walk.exhausted && inlineOfficialTotal !== null) xInlinePositiveClosure = true;
+            if (walk.exhausted && inlineOfficialTotal !== null && inlineHydrationDropped === 0) xInlinePositiveClosure = true;
             continue;
           }
           if (!walk.exhausted && walk.lastCursor && walk.lastCursor !== t.cursor) {
@@ -12382,7 +12409,7 @@ export async function handleAuthorArticlesPage(
     }
     if (recordXHandle) {
       continuationXEnumerationComplete =
-        xContinuation?.enumerationComplete ?? record.x_articles_enumeration_complete === true;
+        record.x_articles_enumeration_complete === true || xContinuation?.enumerationComplete === true;
       if (!continuationXEnumerationComplete) {
         continuationDeepSearchSucceeded = false;
         continuationEvidenceIncomplete = true;
