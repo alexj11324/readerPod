@@ -1032,14 +1032,6 @@ function mergeRegistryArticlePair(
     unionBylines.push(String(name).trim());
   }
   const mergedBylines = unionBylines.length > 0 ? unionBylines : undefined;
-  const prevAny = prev as { author_name?: string | null };
-  const normAny = norm as { author_name?: string | null };
-  const mergedAuthorName =
-    prevAny.author_name && prevAny.author_name.trim()
-      ? prevAny.author_name
-      : normAny.author_name && normAny.author_name.trim()
-        ? normAny.author_name
-        : prevAny.author_name ?? normAny.author_name ?? null;
   return {
     ...prev,
     title: mergedTitle,
