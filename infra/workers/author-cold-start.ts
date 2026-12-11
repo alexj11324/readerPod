@@ -582,6 +582,39 @@ function platformCategoryForDomain(domain: string): ColdStartCategory | null {
   return null;
 }
 
+export function reclassifyColdStartCandidateCategories(
+  candidates: ColdStartCandidate[],
+  catalogCandidates: CatalogCandidate[] = []
+): ColdStartCandidate[] {
+  const catalogCategoryByHost = new Map<string, Map<string, number>>();
+  for (const catalogCandidate of catalogCandidates) {
+    for (const item of catalogCandidate.evidence || []) {
+      const category = String(item.source_category || "").trim();
+      if (!["traditional_media", "substack", "medium", "independent_blog", "x_articles"].includes(category)) continue;
+      let host = normalizeHost(catalogCandidate.primary_domain);
+      try {
+        if (item.canonical_url) host = normalizeHost(new URL(item.canonical_url).hostname) || host;
+      } catch {
+        // Keep the candidate host when the article URL is malformed.
+      }
+      if (!host) continue;
+      const counts = catalogCategoryByHost.get(host) || new Map<string, number>();
+      counts.set(category, (counts.get(category) || 0) + 1);
+      catalogCategoryByHost.set(host, counts);
+    }
+  }
+  return candidates.map((candidate) => {
+    const platform = platformCategoryForDomain(candidate.primary_domain);
+    if (platform) return { ...candidate, primary_category: platform };
+    const counts = catalogCategoryByHost.get(normalizeHost(candidate.primary_domain));
+    if (!counts) return candidate;
+    const category = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+    return category && category !== candidate.primary_category
+      ? { ...candidate, primary_category: category as ColdStartCategory }
+      : candidate;
+  });
+}
+
 function catalogPrimaryCategory(candidate: CatalogCandidate): ColdStartCategory | "uncategorized" {
   const platform = platformCategoryForDomain(candidate.primary_domain);
   if (platform) return platform;
@@ -3807,7 +3840,8 @@ export async function runColdStartAuthorSelection(
   inputErrors.push(...medium.errors.map((error) => `medium:${error}`));
 
   const maxSelections = Math.max(1, Math.min(AUTHOR_COLD_START_TARGET, options.maxSelections ?? AUTHOR_COLD_START_TARGET));
-  const selection = selectColdStartCandidates(dedupeColdStartCandidatesByStrongIdentity(rawCandidates), { ...AUTHOR_COLD_START_QUOTAS, ...(options.quotas || {}) }, maxSelections);
+  const classifiedCandidates = reclassifyColdStartCandidateCategories(rawCandidates, catalogResult.value?.candidates || []);
+  const selection = selectColdStartCandidates(dedupeColdStartCandidatesByStrongIdentity(classifiedCandidates), { ...AUTHOR_COLD_START_QUOTAS, ...(options.quotas || {}) }, maxSelections);
   const entries: ColdStartManifestEntry[] = [];
   const dedupedAuthorIds = new Set<string>();
   let queuedCount = 0;

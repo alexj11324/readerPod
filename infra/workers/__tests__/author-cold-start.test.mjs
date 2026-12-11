@@ -23,6 +23,7 @@ import {
   handleAuthorColdStartRun,
   parseXWorkMindArticleRankingEntries,
   processAuthorColdStartQueueMessage,
+  reclassifyColdStartCandidateCategories,
   runColdStartAuthorSelection,
   selectColdStartCandidates,
 } from "../author-cold-start.ts";
@@ -2182,4 +2183,28 @@ describe("author cold-start selection", () => {
     assert.equal(entry?.state, "queued");
     assert.equal(entry?.canonical_author_id, authorId);
   });
+
+  it("uses catalog article source categories to keep curated traditional media out of blog quotas", () => {
+    const [reclassified] = reclassifyColdStartCandidateCategories([
+      {
+        seed_key: "longreads:wired.com:peiyue wu",
+        author_name: "Peiyue Wu",
+        primary_domain: "wired.com",
+        primary_category: "independent_blog",
+        discovery_channel: "longreads_editors_picks",
+        article_url: "https://www.wired.com/story/example",
+        evidence: [],
+        input_priority: 1,
+      },
+    ], [
+      {
+        seed_key: "catalog:wired.com:peiyue wu",
+        author_name: "Peiyue Wu",
+        primary_domain: "wired.com",
+        evidence: [{ canonical_url: "https://www.wired.com/story/example", source_category: "traditional_media" }],
+      },
+    ]);
+    assert.equal(reclassified.primary_category, "traditional_media");
+  });
+
 });
