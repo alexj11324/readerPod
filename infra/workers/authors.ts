@@ -290,6 +290,7 @@ const EXTERNAL_CHECK_TIMEOUT_MS = 3_000;
 const POSTHOG_CAPTURE_TIMEOUT_MS = 2_500;
 const DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com";
 const MAX_HTML_CHARS = 650_000;
+const MAX_AUTHOR_ARCHIVE_HTML_CHARS = 2_000_000;
 const MAX_RESOLVED_ARTICLES = MAX_PERSISTED_AUTHOR_ARTICLES;
 const MIN_SUFFICIENT_ARTICLES = DEFAULT_AUTHOR_PAGE_SIZE;
 const MIN_COMPLETED_ARTICLES = 3;
@@ -2018,7 +2019,8 @@ function mergeSignals(
 
 async function fetchHtmlWithTimeout(
   targetUrl: string,
-  timeoutMs: number = PAGE_FETCH_TIMEOUT_MS
+  timeoutMs: number = PAGE_FETCH_TIMEOUT_MS,
+  maxChars: number = MAX_HTML_CHARS
 ): Promise<{ html: string; finalUrl: string } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -2064,7 +2066,7 @@ async function fetchHtmlWithTimeout(
       }
       const text = await resp.text();
       return {
-        html: text.slice(0, MAX_HTML_CHARS),
+        html: text.slice(0, maxChars),
         finalUrl: currentUrl,
       };
     }
@@ -2101,7 +2103,7 @@ async function probeStandardCmsAuthorProfilePage(
 
   const nameTokens = extractHumanNameTokens(authorName);
   const pages = await Promise.all(
-    Array.from(new Set(candidates)).map((url) => fetchHtmlWithTimeout(url, timeoutMs))
+    Array.from(new Set(candidates)).map((url) => fetchHtmlWithTimeout(url, timeoutMs, MAX_AUTHOR_ARCHIVE_HTML_CHARS))
   );
 
   for (const page of pages) {
@@ -2723,7 +2725,7 @@ export async function discoverHtmlIndexArticlesWithPagination(
   }
 
   const targetUrls = candidateUrls.slice(0, 6);
-  const pages = await Promise.all(targetUrls.map((url) => fetchHtmlWithTimeout(url)));
+  const pages = await Promise.all(targetUrls.map((url) => fetchHtmlWithTimeout(url, PAGE_FETCH_TIMEOUT_MS, MAX_AUTHOR_ARCHIVE_HTML_CHARS)));
 
   const fetchedUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
@@ -5393,7 +5395,7 @@ export async function discoverOfficialArchiveFeedArticles(
         }
       }
       if (!archiveHtml) {
-        const directArchivePage = await fetchHtmlWithTimeout(rawArchiveUrl, FAST_PROFILE_PROBE_TIMEOUT_MS);
+        const directArchivePage = await fetchHtmlWithTimeout(rawArchiveUrl, FAST_PROFILE_PROBE_TIMEOUT_MS, MAX_AUTHOR_ARCHIVE_HTML_CHARS);
         if (directArchivePage) {
           archiveHtml = directArchivePage.html;
           archiveFinalUrl = directArchivePage.finalUrl || rawArchiveUrl;
@@ -7327,7 +7329,7 @@ async function enrichMultiAuthorWriter(
   const triggerEarlyProfileFetch = (discoveredUrl: string) => {
     if (!earlyProfilePagePromise && discoveredUrl) {
       earlyProfileTargetUrl = discoveredUrl;
-      earlyProfilePagePromise = fetchHtmlWithTimeout(discoveredUrl, 3_000);
+      earlyProfilePagePromise = fetchHtmlWithTimeout(discoveredUrl, 3_000, MAX_AUTHOR_ARCHIVE_HTML_CHARS);
     }
   };
 
@@ -7607,7 +7609,7 @@ async function enrichMultiAuthorWriter(
         earlyProfilePagePromise &&
         normalizeComparableUrl(earlyProfileTargetUrl) === normalizeComparableUrl(publisherAuthorProfileUrl)
           ? await earlyProfilePagePromise
-          : await fetchHtmlWithTimeout(publisherAuthorProfileUrl, 3_000);
+          : await fetchHtmlWithTimeout(publisherAuthorProfileUrl, 3_000, MAX_AUTHOR_ARCHIVE_HTML_CHARS);
       fetchedProfileUrl = profilePage?.finalUrl || publisherAuthorProfileUrl;
       if (profilePage) {
         fetchedPageUrls.push(publisherAuthorProfileUrl, profilePage.finalUrl);
@@ -7619,7 +7621,7 @@ async function enrichMultiAuthorWriter(
     }
   } else if (publisherAuthorProfileUrl) {
     const [fetchedPage, initialLayer1] = await Promise.all([
-      fetchHtmlWithTimeout(publisherAuthorProfileUrl, 3_000),
+      fetchHtmlWithTimeout(publisherAuthorProfileUrl, 3_000, MAX_AUTHOR_ARCHIVE_HTML_CHARS),
       discoverAuthorViaLayer1(
         {
           domain,
@@ -7673,7 +7675,7 @@ async function enrichMultiAuthorWriter(
         earlyProfilePagePromise &&
         normalizeComparableUrl(earlyProfileTargetUrl) === normalizeComparableUrl(layer1.profileUrl)
           ? await earlyProfilePagePromise
-          : await fetchHtmlWithTimeout(layer1.profileUrl, 3_000);
+          : await fetchHtmlWithTimeout(layer1.profileUrl, 3_000, MAX_AUTHOR_ARCHIVE_HTML_CHARS);
       fetchedProfileUrl = profilePage?.finalUrl || layer1.profileUrl;
       if (profilePage) {
         fetchedPageUrls.push(layer1.profileUrl, profilePage.finalUrl);
@@ -8232,7 +8234,7 @@ async function enrichMultiAuthorWriter(
 
         const [postProfilePage, initialPostLayer1] = await Promise.all([
           shouldFetchPostProfile
-            ? fetchHtmlWithTimeout(fc.profileUrl, 3_000)
+            ? fetchHtmlWithTimeout(fc.profileUrl, 3_000, MAX_AUTHOR_ARCHIVE_HTML_CHARS)
             : Promise.resolve(null),
           shouldProbePostFeed
             ? discoverAuthorViaLayer1(
