@@ -540,6 +540,33 @@ describe("author cold-start selection", () => {
   });
 
 
+  it("keeps the current byline when a stronger-ranked historical Medium label is stale", () => {
+    const candidate = (name, priority, observedAt, articleUrl) => ({
+      seed_key: `medium:janewriter:${name.toLowerCase().replaceAll(" ", "-")}`,
+      author_name: name,
+      primary_domain: "medium.com",
+      primary_category: "medium",
+      discovery_channel: "medium_tag_rss",
+      handle: "janewriter",
+      profile_url: "https://medium.com/@janewriter",
+      feed_url: "https://medium.com/feed/@janewriter",
+      article_url: articleUrl,
+      observed_at: observedAt,
+      evidence: [{ kind: "catalog_article", url: articleUrl, observed_at: observedAt }],
+      input_priority: priority,
+    });
+
+    const result = dedupeColdStartCandidatesByStrongIdentity([
+      candidate("AI Writing Daily", 10, "2026-01-01T00:00:00.000Z", "https://medium.com/@janewriter/old"),
+      candidate("Jane Writer", 20, "2026-12-01T00:00:00.000Z", "https://medium.com/@janewriter/new"),
+    ]);
+
+    assert.equal(result.length, 1);
+    assert.equal(result[0].author_name, "Jane Writer");
+    assert.equal(result[0].input_priority, 10);
+  });
+
+
   it("deduplicates same-platform handle variants before cold-start selection", () => {
     const candidate = (name, priority, articleUrl) => ({
       seed_key: `medium:bellabittencourtvargas:${name.toLowerCase().replaceAll(" ", "-")}`,

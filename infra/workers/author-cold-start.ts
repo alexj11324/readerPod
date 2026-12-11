@@ -3394,14 +3394,50 @@ export function dedupeColdStartCandidatesByStrongIdentity(
 ): ColdStartCandidate[] {
   const byIdentity = new Map<string, ColdStartCandidate>();
   const output: ColdStartCandidate[] = [];
-  const mergeEvidence = (target: ColdStartCandidate, incoming: ColdStartCandidate) => {
-    const seen = new Set((target.evidence || []).map((item) => `${item.kind}:${item.url}`));
-    for (const item of incoming.evidence || []) {
+  const mergeEvidence = (
+    first: ColdStartCandidate,
+    second: ColdStartCandidate
+  ): ColdStartCandidate["evidence"] => {
+    const merged: ColdStartCandidate["evidence"] = [];
+    const seen = new Set<string>();
+    for (const item of [...(first.evidence || []), ...(second.evidence || [])]) {
       const key = `${item.kind}:${item.url}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      target.evidence.push(item);
+      merged.push(item);
     }
+    return merged;
+  };
+  const observedMs = (candidate: ColdStartCandidate): number => {
+    const values = [
+      candidate.observed_at,
+      ...(candidate.evidence || []).map((item) => item.observed_at),
+    ]
+      .map((value) => Date.parse(value || ""))
+      .filter((value) => Number.isFinite(value));
+    return values.length > 0 ? Math.max(...values) : 0;
+  };
+  const nameQuality = (candidate: ColdStartCandidate): number => {
+    if (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain)) return 0;
+    return looksLikeNaturalPersonName(candidate.author_name) ? 2 : 1;
+  };
+  const preferredAuthorName = (existing: ColdStartCandidate, incoming: ColdStartCandidate): string => {
+    const existingQuality = nameQuality(existing);
+    const incomingQuality = nameQuality(incoming);
+    if (incomingQuality !== existingQuality) {
+      return incomingQuality > existingQuality ? incoming.author_name : existing.author_name;
+    }
+    const existingObserved = observedMs(existing);
+    const incomingObserved = observedMs(incoming);
+    if (incomingObserved !== existingObserved) {
+      return incomingObserved > existingObserved ? incoming.author_name : existing.author_name;
+    }
+    const existingPriority = existing.input_priority || 999999;
+    const incomingPriority = incoming.input_priority || 999999;
+    if (incomingPriority !== existingPriority) {
+      return incomingPriority < existingPriority ? incoming.author_name : existing.author_name;
+    }
+    return existing.author_name;
   };
   for (const candidate of candidates) {
     const key = coldStartStrongIdentityKey(candidate);
@@ -3415,19 +3451,16 @@ export function dedupeColdStartCandidatesByStrongIdentity(
       output.push(candidate);
       continue;
     }
-    mergeEvidence(existing, candidate);
-    if ((candidate.input_priority || 999999) < (existing.input_priority || 999999)) {
-      const mergedEvidence = existing.evidence;
-      const mergedEvidenceKeys = new Set(mergedEvidence.map((item) => `${item.kind}:${item.url}`));
-      for (const item of candidate.evidence || []) {
-        const evidenceKey = `${item.kind}:${item.url}`;
-        if (!mergedEvidenceKeys.has(evidenceKey)) mergedEvidence.push(item);
-      }
-      const replacement = { ...candidate, evidence: mergedEvidence };
-      const index = output.indexOf(existing);
-      if (index >= 0) output[index] = replacement;
-      byIdentity.set(key, replacement);
-    }
+    const base = (candidate.input_priority || 999999) < (existing.input_priority || 999999) ? candidate : existing;
+    const replacement = {
+      ...base,
+      author_name: preferredAuthorName(existing, candidate),
+      evidence: mergeEvidence(existing, candidate),
+      input_priority: Math.min(existing.input_priority || 999999, candidate.input_priority || 999999),
+    };
+    const index = output.indexOf(existing);
+    if (index >= 0) output[index] = replacement;
+    byIdentity.set(key, replacement);
   }
   return output;
 }
