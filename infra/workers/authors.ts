@@ -2691,7 +2691,7 @@ async function discoverHtmlIndexArticlesWithPagination(
   discoveredIndexUrls: string[],
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean }
+  options?: { isPersonalSite?: boolean; authorName?: string | null }
 ): Promise<{
   articles: ResolvedAuthorArticle[];
   fetchedUrls: string[];
@@ -7101,10 +7101,10 @@ async function harvestVerifiedNotableWorkSite(
   if (!layer1.feedUrl) return null;
 
   const targetName = normalizedExactPersonName(input.authorName);
-  const hasExactTargetEvidence = layer1.articles.some((article) =>
+  const articleHasExactTargetEvidence = (article: { author_name?: string | null; byline_authors?: string[] | null }) =>
     normalizedExactPersonName(article.author_name || "") === targetName ||
-    (article.byline_authors || []).some((byline) => normalizedExactPersonName(byline) === targetName)
-  );
+    (article.byline_authors || []).some((byline) => normalizedExactPersonName(byline) === targetName);
+  const hasExactTargetEvidence = layer1.articles.some(articleHasExactTargetEvidence);
   if (!hasExactTargetEvidence) return null;
   // Historical archive pages on a personal/periodical site often omit repeated bylines because
   // the whole publication is single-author. Only use owner-style extraction when the feed evidence
@@ -7113,7 +7113,6 @@ async function harvestVerifiedNotableWorkSite(
   const hasConflictingFeedAuthor = layer1.distinctAuthors.some(
     (name) => normalizedExactPersonName(name) && normalizedExactPersonName(name) !== targetName
   );
-  if (hasConflictingFeedAuthor) return null;
 
   let canonicalOrigin = `https://${siteHost}`;
   try {
@@ -7131,6 +7130,7 @@ async function harvestVerifiedNotableWorkSite(
     articles.push(article);
   };
   for (const article of layer1.articles) {
+    if (hasConflictingFeedAuthor && !articleHasExactTargetEvidence(article)) continue;
     appendUnique(normalizeRegistryArticle({
       title: article.title,
       url: article.url,
@@ -7156,11 +7156,14 @@ async function harvestVerifiedNotableWorkSite(
       homepageSignals.indexPageUrls,
       siteHost,
       input.authorName,
-      { isPersonalSite: true }
+      { isPersonalSite: !hasConflictingFeedAuthor, authorName: input.authorName }
     );
     fetchedUrls.push(...htmlIndex.fetchedUrls);
     nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
-    for (const article of htmlIndex.articles) appendUnique(normalizeRegistryArticle(article));
+    for (const article of htmlIndex.articles) {
+      if (hasConflictingFeedAuthor && !articleHasExactTargetEvidence(article)) continue;
+      appendUnique(normalizeRegistryArticle(article));
+    }
   }
 
   const sourceFeeds = layer1.sourceFeeds && layer1.sourceFeeds.length > 0
