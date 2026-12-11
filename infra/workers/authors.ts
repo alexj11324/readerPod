@@ -3117,6 +3117,11 @@ function substackPostsToArticles(
   const articles: ResolvedAuthorArticle[] = [];
   const seen = new Set<string>();
   for (const post of posts) {
+    // restack/thread rows are non-original non-editorial entries: restacks republish
+    // another author's work and threads are discussion posts. Neither is a bibliography
+    // work regardless of byline exactness; they belong in the excluded_non_article ledger.
+    const postType = typeof (post as { type?: unknown }).type === "string" ? ((post as { type: string }).type) : "";
+    if (postType === "restack" || postType === "thread") continue;
     const rawLink = typeof post.canonical_url === "string" ? post.canonical_url.trim() : "";
     if (!rawLink) continue;
     const canonical = canonicalizeArticleUrlForDedup(rawLink);
