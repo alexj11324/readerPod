@@ -379,7 +379,7 @@ export async function walkPublisherDeepArchive(options: {
       lastCursor: walk.exhausted ? null : `page:${walk.lastPage}`,
       failure: walk.failure,
       adapter: "vox_ssr_archive_pages",
-      fetchedArchivePageUrls: voxPages,
+      fetchedArchivePageUrls: Array.isArray(walk.fetchedPageUrls) && walk.fetchedPageUrls.length > 0 ? walk.fetchedPageUrls : voxPages,
     };
   }
   if (

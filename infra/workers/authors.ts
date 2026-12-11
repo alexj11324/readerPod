@@ -10068,6 +10068,7 @@ async function enrichMultiAuthorWriter(
         authorDisplayName: rawAuthor,
       });
       if (primaryWalk) {
+        fetchedPageUrls.push(...primaryWalk.fetchedArchivePageUrls);
         for (const work of primaryWalk.works) {
           const normalized = normalizeRegistryArticle({
             title: work.title,

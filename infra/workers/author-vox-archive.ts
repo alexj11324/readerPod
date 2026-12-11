@@ -21,6 +21,7 @@ export interface VoxArchiveResult {
   exhausted: boolean;
   totalPages: number | null;
   pagesWalked: number;
+  fetchedPageUrls: string[];
   lastPage: number;
   failure: "none" | "transient" | "definitive" | "bot_blocked" | "archive_absent" | "first_page_empty_unproven" | string;
 }
@@ -116,6 +117,7 @@ export async function walkVoxAuthorArchive(options: {
     exhausted: false,
     totalPages: null,
     pagesWalked: 0,
+    fetchedPageUrls: [],
     lastPage: (options.startPage ?? 1) - 1,
     failure: "none",
   };
@@ -165,6 +167,7 @@ export async function walkVoxAuthorArchive(options: {
     if (conn.totalPages !== null) result.totalPages = conn.totalPages;
 
     result.pagesWalked += 1;
+    result.fetchedPageUrls.push(url);
     result.lastPage = page;
     options.perPageCounts?.push(conn.nodes.length);
     for (const node of conn.nodes) {
