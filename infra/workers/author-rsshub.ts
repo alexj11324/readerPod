@@ -686,9 +686,7 @@ export function isFeedAuthoredByTarget(
     const targetEntryCount = evidenceGroups.filter((group) =>
       group.some((name) => authorNamesMatchForFeed(target, name, { feedUrl: parsed.feedUrl, channelIdentityNames: parsed.channelIdentityNames }))
     ).length;
-    if (targetEntryCount === 0) return false;
-    if (parsed.distinctAuthors.length >= 3 && targetEntryCount * 2 < evidenceGroups.length) return false;
-    return true;
+    return targetEntryCount > 0;
   }
 
   // Channel-level RSS managingEditor/feed author fallback is not per-work authorship evidence.
@@ -698,9 +696,7 @@ export function isFeedAuthoredByTarget(
   const evidenceNames = (parsed.authorEvidenceNames || []).filter((name) => Boolean(name && name.trim()));
   if (evidenceNames.length > 0) {
     const matchCount = evidenceNames.filter((name) => authorNamesMatchForFeed(target, name, { feedUrl: parsed.feedUrl, channelIdentityNames: parsed.channelIdentityNames })).length;
-    if (matchCount === 0) return false;
-    if (parsed.distinctAuthors.length >= 3 && matchCount * 2 < evidenceNames.length) return false;
-    return true;
+    return matchCount > 0;
   }
 
   // Some valid author-feed CMSes omit per-item dc:creator because the author-branded channel

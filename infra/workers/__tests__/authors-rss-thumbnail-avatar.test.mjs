@@ -583,6 +583,29 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     }
   });
 
+  it("accepts exact minority bylines in a mixed publisher feed without admitting guest rows", () => {
+    const rss = buildRssPageXml({
+      channelTitle: "Roots-like Publisher",
+      items: [
+        ...Array.from({ length: 7 }, (_, index) => ({
+          title: `Guest essay ${index}`,
+          url: `https://publisher.example/guest-${index}`,
+          author: index % 2 ? "Guest Writer" : "Other Writer",
+        })),
+        { title: "Target essay", url: "https://publisher.example/target-essay", author: "Target Author" },
+      ],
+    });
+    const parsed = parseFeedDocument(
+      rss,
+      "https://publisher.example/feed.xml",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.deepEqual(parsed?.articles.map((article) => article.title), ["Target essay"]);
+    assert.equal(isFeedAuthoredByTarget(parsed, "Target Author"), true);
+  });
+
   it("does not treat an RSS channel managing editor as per-entry authorship evidence", () => {
     const rss = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0">
