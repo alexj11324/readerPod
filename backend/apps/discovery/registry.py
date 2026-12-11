@@ -1437,6 +1437,33 @@ def upsert_author_articles(
 
 
 @transaction.atomic
+def _multi_author_merge_allowed(
+    *,
+    candidate: "AuthorProfile",
+    norm_domain: str,
+    personal_website: str,
+    profile_slug: str,
+    norm_same_as: list[str],
+) -> bool:
+    """Person-level merge gate for multi-author hosts.
+
+    Same name + same multi-author host is never proof of same person. Merging is
+    allowed only with person-level verifiable evidence: a matching stable identity
+    (profile slug on this domain), an overlapping verified cross-platform link —
+    and never when the two sides carry conflicting personal pages.
+    """
+    incoming_personal = normalize_identity_url(personal_website)
+    existing_personal = normalize_identity_url(candidate.personal_website)
+    if incoming_personal and existing_personal and incoming_personal != existing_personal:
+        return False
+    incoming_slug = normalize_profile_slug(profile_slug)
+    if incoming_slug and AuthorIdentity.objects.filter(
+        author=candidate, domain=norm_domain, profile_slug=incoming_slug
+    ).exists():
+        return True
+    return bool(norm_same_as and set(norm_same_as) & set(candidate.same_as_urls or []))
+
+
 def resolve_or_upsert_author(
     *,
     display_name: str,
@@ -1588,8 +1615,21 @@ def resolve_or_upsert_author(
 
     # 4. Match by primary_domain (+ normalized_name) or existing AuthorIdentity on norm_domain
     if norm_domain:
+        multi_author_host = is_domain_multi_author(norm_domain)
+        rejected_same_domain: list[Any] = []
         for candidate in same_name_qs:
             if candidate.primary_domain == norm_domain:
+                if multi_author_host and not _multi_author_merge_allowed(
+                    candidate=candidate,
+                    norm_domain=norm_domain,
+                    personal_website=personal_website,
+                    profile_slug=profile_slug,
+                    norm_same_as=norm_same_as,
+                ):
+                    # No person-level evidence (or active conflict): do not merge —
+                    # fall through to the conflict-aware creation path below.
+                    rejected_same_domain.append(candidate)
+                    continue
                 updated = _apply_author_updates(candidate, **update_kwargs)
                 _maybe_attach_identity(updated)
                 conflicting_ids = tuple(
@@ -1623,12 +1663,17 @@ def resolve_or_upsert_author(
                 identity_conflict=updated.identity_conflict,
             )
 
-        # Check for identity conflict: same normalized_name on a different non-empty domain
+        # Check for identity conflict: same normalized_name on a different non-empty domain,
+        # plus same-domain candidates rejected by the multi-author person-level gate —
+        # a namesake on the same host IS a conflict pair that must stay two people.
         conflicting = [
             candidate
             for candidate in same_name_qs
             if candidate.primary_domain and candidate.primary_domain != norm_domain
         ]
+        for rejected in rejected_same_domain:
+            if rejected not in conflicting:
+                conflicting.append(rejected)
         if conflicting:
             conflicting_ids = tuple(c.id for c in conflicting)
             AuthorProfile.objects.filter(id__in=conflicting_ids).update(identity_conflict=True)
@@ -1670,8 +1715,22 @@ def resolve_or_upsert_author(
                 conflicting_author_ids=conflicting_ids,
             )
 
-    # 5. Fallback to normalized_name when unambiguous
-    if len(same_name_qs) == 1:
+    # 5. Fallback to normalized_name when unambiguous — but never into a candidate the
+    # multi-author person-level gate rejects: that merge is exactly the namesake mistake.
+    name_fallback_blocked = bool(
+        norm_domain
+        and len(same_name_qs) == 1
+        and same_name_qs[0].primary_domain == norm_domain
+        and is_domain_multi_author(norm_domain)
+        and not _multi_author_merge_allowed(
+            candidate=same_name_qs[0],
+            norm_domain=norm_domain,
+            personal_website=personal_website,
+            profile_slug=profile_slug,
+            norm_same_as=norm_same_as,
+        )
+    )
+    if len(same_name_qs) == 1 and not name_fallback_blocked:
         updated = _apply_author_updates(same_name_qs[0], **update_kwargs)
         _maybe_attach_identity(updated)
         return AuthorResolutionResult(

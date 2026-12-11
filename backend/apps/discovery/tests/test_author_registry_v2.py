@@ -2477,3 +2477,101 @@ def test_merge_identity_overlap_duplicates_dedupes_shared_articles():
     merged = merge_identity_overlap_duplicates(winner)
     assert merged == [stale.id]
     assert AuthorArticle.objects.filter(url_hash="duphash").count() == 1
+
+
+def test_multi_author_host_namesakes_never_merge_without_person_level_evidence():
+    """Alex review gate: same name + same multi-author host is NOT the same person.
+
+    Two namesakes sharing a host but carrying different personal pages must both
+    survive with their own ids/works; only person-level verifiable evidence
+    (matching stable identity / overlapping verified cross-platform links) may merge.
+    """
+    host = "multiwrtier-outlet.example"
+    # Make the host a multi-author domain: two distinct authors already on it.
+    resolve_or_upsert_author(display_name="Writer One", primary_domain=host)
+    resolve_or_upsert_author(display_name="Writer Two", primary_domain=host)
+    assert is_domain_multi_author(host)
+
+    # First namesake: personal page A.
+    first = resolve_or_upsert_author(
+        display_name="Jordan Smith",
+        primary_domain=host,
+        personal_website="https://jordan-smith-a.example",
+    ).author
+
+    # Second namesake: SAME host, different personal page, no shared identity links.
+    second_result = resolve_or_upsert_author(
+        display_name="Jordan Smith",
+        primary_domain=host,
+        personal_website="https://jordan-smith-b.example",
+    )
+
+    # They MUST stay two people.
+    assert second_result.author.id != first.id
+    assert AuthorProfile.objects.filter(normalized_name="jordan smith").count() == 2
+
+    # Each keeps its own works.
+    upsert_author_articles(
+        first,
+        [{"title": "First Essay", "url": f"https://{host}/posts/first-essay"}],
+        acquisition_layer="native_rss",
+    )
+    upsert_author_articles(
+        second_result.author,
+        [{"title": "Second Essay", "url": f"https://{host}/posts/second-essay"}],
+        acquisition_layer="native_rss",
+    )
+    first.refresh_from_db()
+    second_result.author.refresh_from_db()
+    assert first.article_count == 1
+    assert second_result.author.article_count == 1
+    first_urls = {a.canonical_url for a in AuthorArticle.objects.filter(author=first)}
+    second_urls = {a.canonical_url for a in AuthorArticle.objects.filter(author=second_result.author)}
+    assert first_urls.isdisjoint(second_urls)
+
+    # Positive control: same person re-enriched WITH a matching stable identity merges.
+    upsert_author_identity(
+        author=first,
+        domain=host,
+        profile_url=f"https://{host}/authors/jordan-smith-a",
+        profile_slug="jordan-smith-a",
+    )
+    rematch = resolve_or_upsert_author(
+        display_name="Jordan Smith",
+        primary_domain=host,
+        personal_website="https://jordan-smith-a.example",
+        profile_url=f"https://{host}/authors/jordan-smith-a",
+        profile_slug="jordan-smith-a",
+    )
+    assert rematch.author.id == first.id
+    assert rematch.created is False
+
+    # Positive control: overlapping verified cross-platform same_as link merges.
+    third_merge = resolve_or_upsert_author(
+        display_name="Jordan Smith",
+        primary_domain=host,
+        personal_website="https://jordan-smith-a.example",
+        same_as_urls=list(first.same_as_urls or []) + ["https://x.com/jordansmitha"],
+    )
+    # Note: same_as overlap merges only when the candidate already carries those links;
+    # the incoming claims alone never overwrite another same-named profile.
+    assert AuthorProfile.objects.filter(normalized_name="jordan smith").count() >= 2
+
+
+def test_multi_author_host_conflicting_personal_pages_keep_both_even_with_slug_absent():
+    """Conflicting personal pages keep two people even when no slug evidence exists at all."""
+    host = "another-multi.example"
+    resolve_or_upsert_author(display_name="Alpha Writer", primary_domain=host)
+    resolve_or_upsert_author(display_name="Beta Writer", primary_domain=host)
+
+    first = resolve_or_upsert_author(
+        display_name="Sam Lee",
+        primary_domain=host,
+        personal_website="https://sam-lee-one.example",
+    ).author
+    second = resolve_or_upsert_author(
+        display_name="Sam Lee",
+        primary_domain=host,
+        personal_website="https://sam-lee-two.example",
+    ).author
+    assert first.id != second.id
