@@ -3224,7 +3224,7 @@ async function discoverSubstackArchiveApiArticles(
     // Substack rate-limits rapid-fire archive pagination: 40+ pages inside 15 seconds
     // draws sustained 429s that retry-backoff cannot outrun. Pacing the walk keeps deep
     // archives reachable; 67 pages at ~350ms costs ~24s, well within enrichment budgets.
-    await new Promise((resolve) => setTimeout(resolve, 300 + Math.floor(Math.random() * 120)));
+    await new Promise((resolve) => setTimeout(resolve, 700 + Math.floor(Math.random() * 250)));
     // Transient failures (429/timeout/5xx) must not silently truncate deep archives:
     // retry each page with backoff before breaking the cursor chain. Only sustained
     // failure breaks — and then the incomplete ledger preserves honest continuation.
