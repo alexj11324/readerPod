@@ -548,6 +548,58 @@ describe("author cold-start selection", () => {
     assert.equal(result.rejected[0]?.reason, "unresolved_exact_name_duplicate");
   });
 
+  it("merges historical source recall candidates when a time-varying origin is rate limited", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ledgerCandidate = {
+      seed_key: "medium:janewriter:jane writer",
+      author_name: "Jane Writer",
+      primary_domain: "medium.com",
+      primary_category: "medium",
+      discovery_channel: "medium_tag_rss",
+      article_url: "https://medium.com/@janewriter/essay-abcdef123456",
+      profile_url: "https://medium.com/@janewriter",
+      feed_url: "https://medium.com/feed/@janewriter",
+      handle: "janewriter",
+      original_rank: 1,
+      observed_at: "2026-12-09T00:00:00.000Z",
+      evidence: [{ kind: "catalog_article", url: "https://medium.com/@janewriter/essay-abcdef123456", canonical_url: "https://medium.com/@janewriter/essay-abcdef123456" }],
+      input_priority: 20000,
+    };
+    await bucket.put(`${AUTHOR_COLD_START_MANIFEST_PREFIX}source-ledger/medium_tag_rss.json`, JSON.stringify({
+      schema_version: 1,
+      source: "medium_tag_rss",
+      generated_at: "2026-12-09T00:00:00.000Z",
+      candidates: [ledgerCandidate],
+    }));
+
+    const manifest = await runColdStartAuthorSelection({ CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }, {
+      nowIso: "2026-12-10T00:00:00.000Z",
+      runId: "ledger-test",
+      maxSelections: 1,
+      includeTraditionalSitemaps: false,
+      includeFlipboard: false,
+      includeBlueskyStarterPacks: false,
+      includeXWorkMind: false,
+      includeSubstack: false,
+      includeSubstackReads: false,
+      includeHackerBlogPosts: false,
+      includeBlogroll: false,
+      includeLongreads: false,
+      includeAlDaily: false,
+      includeKagiSmallWeb: false,
+      includeMedium: true,
+      mediumMaxTags: 1,
+      mediumMinIntervalMs: 0,
+      fetchImpl: async () => new Response("rate limited", { status: 429 }),
+    });
+
+    assert.equal(manifest.input_counts.medium_tag_rss, 1);
+    assert.equal(manifest.ledger_candidate_counts.medium_tag_rss, 1);
+    assert.equal(manifest.entries[0]?.author_name, "Jane Writer");
+    assert.equal(queue.sent.length, 1);
+  });
+
   it("removes paid Firecrawl credentials from cold-start queue enrichment environments", () => {
     const baseEnv = {
       FIRECRAWL_API_KEY: "fc-live-key",

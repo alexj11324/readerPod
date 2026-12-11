@@ -275,6 +275,7 @@ export interface ColdStartManifest {
   supply_quota_gaps: Record<string, number>;
   redistributed_count: number;
   input_counts: Record<string, number>;
+  ledger_candidate_counts?: Record<string, number>;
   input_errors: string[];
   channel_coverage: ColdStartChannelCoverage[];
   api_request_counts: Record<string, number>;
@@ -3216,6 +3217,85 @@ function enrichmentJobQueuedOrInProgress(result: {
   return result.enqueued || (result.reason === "dedup_cooldown" && result.dedupStatus !== "completed" && result.dedupStatus !== "failed");
 }
 
+const COLD_START_SOURCE_LEDGER_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const COLD_START_SOURCE_LEDGER_MAX_CANDIDATES = 2500;
+
+function coldStartSourceLedgerKey(sourceName: string): string {
+  return `${AUTHOR_COLD_START_MANIFEST_PREFIX}source-ledger/${sourceName}.json`;
+}
+
+function coldStartCandidateDedupeKey(candidate: ColdStartCandidate): string {
+  return candidate.seed_key || `${candidate.primary_category}:${candidate.primary_domain}:${normalizeNameKey(candidate.author_name)}`;
+}
+
+export function mergeColdStartSourceCandidates(
+  currentCandidates: readonly ColdStartCandidate[],
+  ledgerCandidates: readonly ColdStartCandidate[],
+  maxCandidates = COLD_START_SOURCE_LEDGER_MAX_CANDIDATES
+): { candidates: ColdStartCandidate[]; ledger_reuse_count: number } {
+  const currentKeys = new Set(currentCandidates.map(coldStartCandidateDedupeKey));
+  const merged = [...currentCandidates];
+  let reused = 0;
+  for (const candidate of ledgerCandidates) {
+    const key = coldStartCandidateDedupeKey(candidate);
+    if (!key || currentKeys.has(key)) continue;
+    currentKeys.add(key);
+    merged.push(candidate);
+    reused += 1;
+    if (merged.length >= maxCandidates) break;
+  }
+  return { candidates: merged.slice(0, maxCandidates), ledger_reuse_count: reused };
+}
+
+async function readColdStartSourceLedger(
+  env: AuthorRegistryEnv,
+  sourceName: string,
+  nowIso: string
+): Promise<ColdStartCandidate[]> {
+  const bucket = env.CONTENT_BUCKET;
+  if (!bucket) return [];
+  try {
+    const object = await bucket.get(coldStartSourceLedgerKey(sourceName));
+    if (!object) return [];
+    const parsed = await object.json() as { generated_at?: string; candidates?: ColdStartCandidate[] };
+    const generatedAtMs = Date.parse(parsed.generated_at || "");
+    if (!Number.isFinite(generatedAtMs) || Date.parse(nowIso) - generatedAtMs > COLD_START_SOURCE_LEDGER_MAX_AGE_MS) return [];
+    return (Array.isArray(parsed.candidates) ? parsed.candidates : []).filter((candidate) =>
+      candidate && typeof candidate.seed_key === "string" && typeof candidate.author_name === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function writeColdStartSourceLedger(
+  env: AuthorRegistryEnv,
+  sourceName: string,
+  candidates: readonly ColdStartCandidate[],
+  nowIso: string
+): Promise<void> {
+  const bucket = env.CONTENT_BUCKET;
+  if (!bucket) return;
+  await bucket.put(coldStartSourceLedgerKey(sourceName), JSON.stringify({
+    schema_version: 1,
+    source: sourceName,
+    generated_at: nowIso,
+    candidates: candidates.slice(0, COLD_START_SOURCE_LEDGER_MAX_CANDIDATES),
+  }), { httpMetadata: { contentType: "application/json; charset=utf-8" } });
+}
+
+async function recallColdStartSourceWithLedger(
+  env: AuthorRegistryEnv,
+  sourceName: string,
+  currentCandidates: readonly ColdStartCandidate[],
+  nowIso: string
+): Promise<{ candidates: ColdStartCandidate[]; ledger_reuse_count: number }> {
+  const ledgerCandidates = await readColdStartSourceLedger(env, sourceName, nowIso);
+  const merged = mergeColdStartSourceCandidates(currentCandidates, ledgerCandidates);
+  await writeColdStartSourceLedger(env, sourceName, merged.candidates, nowIso);
+  return merged;
+}
+
 export async function runColdStartAuthorSelection(
   env: AuthorRegistryEnv,
   options: ColdStartRunOptions & {
@@ -3229,6 +3309,7 @@ export async function runColdStartAuthorSelection(
   const requestCounts: Record<string, number> = {};
   const inputErrors: string[] = [];
   const inputCounts: Record<string, number> = {};
+  const ledgerCandidateCounts: Record<string, number> = {};
   const rawCandidates: ColdStartCandidate[] = [];
   const rejectedInputs: ColdStartCandidateRejection[] = [];
   const sourceDurationMs: Record<string, number> = {};
@@ -3381,63 +3462,87 @@ export async function runColdStartAuthorSelection(
     inputErrors.push(`catalog:${catalogResult.error instanceof Error ? catalogResult.error.message : "fetch_failed"}`);
   }
 
-  inputCounts.traditional_media_sitemaps = traditional.candidates.length;
-  rawCandidates.push(...traditional.candidates);
+  const traditionalRecall = await recallColdStartSourceWithLedger(env, "traditional_media_sitemaps", traditional.candidates, nowIso);
+  inputCounts.traditional_media_sitemaps = traditionalRecall.candidates.length;
+  ledgerCandidateCounts["traditional_media_sitemaps"] = traditionalRecall.ledger_reuse_count;
+  rawCandidates.push(...traditionalRecall.candidates);
   rejectedInputs.push(...traditional.rejected);
   inputErrors.push(...traditional.errors.map((error) => `traditional:${error}`));
 
-  inputCounts.flipboard = flipboard.candidates.length;
-  rawCandidates.push(...flipboard.candidates);
+  const flipboardRecall = await recallColdStartSourceWithLedger(env, "flipboard", flipboard.candidates, nowIso);
+  inputCounts.flipboard = flipboardRecall.candidates.length;
+  ledgerCandidateCounts["flipboard"] = flipboardRecall.ledger_reuse_count;
+  rawCandidates.push(...flipboardRecall.candidates);
   rejectedInputs.push(...flipboard.rejected);
   inputErrors.push(...flipboard.errors.map((error) => `flipboard:${error}`));
 
-  inputCounts.bluesky_starter_packs = bluesky.candidates.length;
-  rawCandidates.push(...bluesky.candidates);
+  const blueskyRecall = await recallColdStartSourceWithLedger(env, "bluesky_starter_packs", bluesky.candidates, nowIso);
+  inputCounts.bluesky_starter_packs = blueskyRecall.candidates.length;
+  ledgerCandidateCounts["bluesky_starter_packs"] = blueskyRecall.ledger_reuse_count;
+  rawCandidates.push(...blueskyRecall.candidates);
   rejectedInputs.push(...bluesky.rejected);
   inputErrors.push(...bluesky.errors.map((error) => `bluesky:${error}`));
 
-  inputCounts.xworkmind = xworkmind.candidates.length;
-  rawCandidates.push(...xworkmind.candidates);
+  const xworkmindRecall = await recallColdStartSourceWithLedger(env, "xworkmind", xworkmind.candidates, nowIso);
+  inputCounts.xworkmind = xworkmindRecall.candidates.length;
+  ledgerCandidateCounts["xworkmind"] = xworkmindRecall.ledger_reuse_count;
+  rawCandidates.push(...xworkmindRecall.candidates);
   rejectedInputs.push(...xworkmind.rejected);
   inputErrors.push(...xworkmind.errors.map((error) => `xworkmind:${error}`));
 
-  inputCounts.substack_leaderboard = substack.candidates.length;
-  rawCandidates.push(...substack.candidates);
+  const substackRecall = await recallColdStartSourceWithLedger(env, "substack_leaderboard", substack.candidates, nowIso);
+  inputCounts.substack_leaderboard = substackRecall.candidates.length;
+  ledgerCandidateCounts["substack_leaderboard"] = substackRecall.ledger_reuse_count;
+  rawCandidates.push(...substackRecall.candidates);
   rejectedInputs.push(...substack.rejected);
   inputErrors.push(...substack.errors.map((error) => `substack:${error}`));
 
-  inputCounts.substack_reads = substackReads.candidates.length;
-  rawCandidates.push(...substackReads.candidates);
+  const substackReadsRecall = await recallColdStartSourceWithLedger(env, "substack_reads", substackReads.candidates, nowIso);
+  inputCounts.substack_reads = substackReadsRecall.candidates.length;
+  ledgerCandidateCounts["substack_reads"] = substackReadsRecall.ledger_reuse_count;
+  rawCandidates.push(...substackReadsRecall.candidates);
   rejectedInputs.push(...substackReads.rejected);
   inputErrors.push(...substackReads.errors.map((error) => `substack_reads:${error}`));
 
-  inputCounts.hacker_blog_posts = hackerBlogPosts.candidates.length;
-  rawCandidates.push(...hackerBlogPosts.candidates);
+  const hackerBlogPostsRecall = await recallColdStartSourceWithLedger(env, "hacker_blog_posts", hackerBlogPosts.candidates, nowIso);
+  inputCounts.hacker_blog_posts = hackerBlogPostsRecall.candidates.length;
+  ledgerCandidateCounts["hacker_blog_posts"] = hackerBlogPostsRecall.ledger_reuse_count;
+  rawCandidates.push(...hackerBlogPostsRecall.candidates);
   rejectedInputs.push(...hackerBlogPosts.rejected);
   inputErrors.push(...hackerBlogPosts.errors.map((error) => `hacker_blog_posts:${error}`));
 
-  inputCounts.blogroll = blogroll.candidates.length;
-  rawCandidates.push(...blogroll.candidates);
+  const blogrollRecall = await recallColdStartSourceWithLedger(env, "blogroll", blogroll.candidates, nowIso);
+  inputCounts.blogroll = blogrollRecall.candidates.length;
+  ledgerCandidateCounts["blogroll"] = blogrollRecall.ledger_reuse_count;
+  rawCandidates.push(...blogrollRecall.candidates);
   rejectedInputs.push(...blogroll.rejected);
   inputErrors.push(...blogroll.errors.map((error) => `blogroll:${error}`));
 
-  inputCounts.longreads = longreads.candidates.length;
-  rawCandidates.push(...longreads.candidates);
+  const longreadsRecall = await recallColdStartSourceWithLedger(env, "longreads", longreads.candidates, nowIso);
+  inputCounts.longreads = longreadsRecall.candidates.length;
+  ledgerCandidateCounts["longreads"] = longreadsRecall.ledger_reuse_count;
+  rawCandidates.push(...longreadsRecall.candidates);
   rejectedInputs.push(...longreads.rejected);
   inputErrors.push(...longreads.errors.map((error) => `longreads:${error}`));
 
-  inputCounts.al_daily = alDaily.candidates.length;
-  rawCandidates.push(...alDaily.candidates);
+  const alDailyRecall = await recallColdStartSourceWithLedger(env, "al_daily", alDaily.candidates, nowIso);
+  inputCounts.al_daily = alDailyRecall.candidates.length;
+  ledgerCandidateCounts["al_daily"] = alDailyRecall.ledger_reuse_count;
+  rawCandidates.push(...alDailyRecall.candidates);
   rejectedInputs.push(...alDaily.rejected);
   inputErrors.push(...alDaily.errors.map((error) => `al_daily:${error}`));
 
-  inputCounts.kagi_small_web = kagi.candidates.length;
-  rawCandidates.push(...kagi.candidates);
+  const kagiRecall = await recallColdStartSourceWithLedger(env, "kagi_small_web", kagi.candidates, nowIso);
+  inputCounts.kagi_small_web = kagiRecall.candidates.length;
+  ledgerCandidateCounts["kagi_small_web"] = kagiRecall.ledger_reuse_count;
+  rawCandidates.push(...kagiRecall.candidates);
   rejectedInputs.push(...kagi.rejected);
   inputErrors.push(...kagi.errors.map((error) => `kagi:${error}`));
 
-  inputCounts.medium_tag_rss = medium.candidates.length;
-  rawCandidates.push(...medium.candidates);
+  const mediumRecall = await recallColdStartSourceWithLedger(env, "medium_tag_rss", medium.candidates, nowIso);
+  inputCounts.medium_tag_rss = mediumRecall.candidates.length;
+  ledgerCandidateCounts["medium_tag_rss"] = mediumRecall.ledger_reuse_count;
+  rawCandidates.push(...mediumRecall.candidates);
   rejectedInputs.push(...medium.rejected);
   inputErrors.push(...medium.errors.map((error) => `medium:${error}`));
 
@@ -3649,6 +3754,7 @@ export async function runColdStartAuthorSelection(
     supply_quota_gaps: supplyQuotaGaps,
     redistributed_count: selection.redistributed_count,
     input_counts: inputCounts,
+    ledger_candidate_counts: ledgerCandidateCounts,
     input_errors: inputErrors,
     channel_coverage: buildColdStartChannelCoverage(inputCounts, inputErrors),
     api_request_counts: requestCounts,
