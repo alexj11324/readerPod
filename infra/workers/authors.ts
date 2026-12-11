@@ -3166,13 +3166,15 @@ function substackPostsToArticles(
   return articles;
 }
 
+export const substackWalkTelemetryByDomain = new Map<string, Record<string, unknown>>();
+
 async function discoverSubstackArchiveApiArticles(
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
   options: { isPersonalSite?: boolean; authorName?: string | null } | undefined,
   homepageHtml: string | null | undefined
-): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[] }> {
+): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[]; walkTelemetry?: Record<string, unknown> }> {
   if (!isSubstackHostedSite(domain, homepageHtml)) {
     return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
   }
@@ -3207,6 +3209,9 @@ async function discoverSubstackArchiveApiArticles(
     };
   }
 
+  const walkStartedMs = Date.now();
+  let walkPagesRequested = 1;
+  let walkStopReason = "unknown";
   const pages: Array<{ json: { posts?: unknown; nextCursor?: unknown }; finalUrl: string }> = [
     { json: firstJson, finalUrl: first.finalUrl },
   ];
@@ -3226,17 +3231,37 @@ async function discoverSubstackArchiveApiArticles(
       page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
       pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
     }
+    walkPagesRequested += 1;
     if (!page || !pageJson || !Array.isArray(pageJson.posts)) {
       // Sustained 429/timeout/network failure mid-pagination: the cursor chain is broken
       // but NOT exhausted. Recording the failing page URL keeps the ledger honest; a later
       // wave re-probes the archive rather than treating the partial recall as complete.
       incompleteArchiveUrls.push(url);
+      walkStopReason = "sustained_page_failure";
       break;
     }
     pages.push({ json: pageJson, finalUrl: page.finalUrl });
     cursor = typeof pageJson.nextCursor === "string" && pageJson.nextCursor ? pageJson.nextCursor : null;
-    if (!Array.isArray(pageJson.posts) || (pageJson.posts as unknown[]).length === 0) break;
+    if (!Array.isArray(pageJson.posts) || (pageJson.posts as unknown[]).length === 0) {
+      walkStopReason = "empty_page";
+      break;
+    }
+    if (!cursor) walkStopReason = "terminal_nextcursor_null";
   }
+  if (walkStopReason === "unknown") {
+    walkStopReason = cursor ? "max_pages_cap" : "terminal_nextcursor_null";
+  }
+  const walkTelemetry = {
+    pages_requested: walkPagesRequested,
+    pages_succeeded: pages.length,
+    terminal: walkStopReason === "terminal_nextcursor_null" || walkStopReason === "empty_page",
+    stop_reason: walkStopReason,
+    last_cursor: cursor,
+    elapsed_ms: Date.now() - walkStartedMs,
+    max_pages_constant: SUBSTACK_ARCHIVE_MAX_PAGES,
+    request_url_pattern: substackArchiveEndpoint(canonicalOrigin, null),
+    page_size: 20,
+  };
 
   const posts: SubstackArchivePost[] = [];
   for (const page of pages) {
@@ -3245,11 +3270,12 @@ async function discoverSubstackArchiveApiArticles(
     fetchedUrls.push(page.finalUrl);
     posts.push(...(pagePosts as SubstackArchivePost[]).map((post) => ({ ...post, evidencePageUrl: page.finalUrl })));
   }
-  if (posts.length === 0) return { articles: [], fetchedUrls, incompleteArchiveUrls };
+  if (posts.length === 0) return { articles: [], fetchedUrls, incompleteArchiveUrls, walkTelemetry };
   return {
     articles: substackPostsToArticles(posts, domain, sourceName, options, canonicalOrigin),
     fetchedUrls,
     incompleteArchiveUrls,
+    walkTelemetry,
   };
 }
 
@@ -3462,6 +3488,12 @@ export async function discoverHtmlIndexArticlesWithPagination(
     const substackIndex = await discoverSubstackArchiveApiArticles(
       canonicalOrigin, domain, sourceName, options, homepagePage?.html
     );
+    if (substackIndex.walkTelemetry) {
+      substackWalkTelemetryByDomain.set(domain, {
+        ...substackIndex.walkTelemetry,
+        articles_returned: substackIndex.articles.length,
+      });
+    }
     fetchedUrls.push(...substackIndex.fetchedUrls);
     nextArchiveUrls.push(...substackIndex.incompleteArchiveUrls);
     appendUniqueExtracted(substackIndex.articles, canonicalOrigin);
