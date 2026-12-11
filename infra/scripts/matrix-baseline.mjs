@@ -23,15 +23,28 @@ const UA = { "user-agent": "Mozilla/5.0 (compatible; ReaderPodBaseline/1.0)", ac
 
 function parseSeeds(raw) {
   const out = [];
-  for (const entry of raw.split("|").map((e) => e.trim()).filter(Boolean)) {
-    const at = entry.lastIndexOf("@");
+  // Rows may carry an explicit person id prefix "person:<id> | Name@domain" — the canonical
+  // person key for artifact grouping, immune to namesake collision. Without a prefix the
+  // fallback key is derived from the display name (documented as unsafe for namesakes).
+  const entries = raw.includes("\n")
+    ? raw.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))
+    : raw.split("|").map((e) => e.trim()).filter(Boolean);
+  for (const entry of entries) {
+    let personId = null;
+    let rest = entry;
+    if (/^person:[a-z0-9-]+\s*\|\s*/i.test(entry)) {
+      const pm = /^(person:[a-z0-9-]+)\s*\|\s*(.+)$/i.exec(entry);
+      personId = pm[1].toLowerCase();
+      rest = pm[2];
+    }
+    const at = rest.lastIndexOf("@");
     if (at <= 0) continue;
-    const namePart = entry.slice(0, at).trim();
-    const domain = entry.slice(at + 1).trim().toLowerCase();
+    const namePart = rest.slice(0, at).trim();
+    const domain = rest.slice(at + 1).trim().toLowerCase();
     const handleMatch = /\(@?([A-Za-z0-9_]+)\)\s*$/.exec(namePart);
     const handle = handleMatch ? handleMatch[1] : null;
     const name = handleMatch ? namePart.replace(/\s*\(@?[A-Za-z0-9_]+\)\s*$/, "").trim() : namePart;
-    out.push({ name, domain, handle });
+    out.push({ name, domain, handle, personId });
   }
   return out;
 }
@@ -641,6 +654,7 @@ function compare(seed, baseline, persistedAuthors) {
   const extra = [...observedSet.keys()].filter((k) => !expectedSet.has(k)).map((k) => observedSet.get(k));
   return {
     author: seed.name,
+    person_id: seed.personId || null,
     domain: seed.domain,
     baseline,
     persisted_found: Boolean(match),
@@ -676,12 +690,15 @@ for (const seed of seeds) {
 // slots. Person-level recall/precision aggregates per-platform truth WITHOUT averaging
 // away a failed platform: any platform with missing rows or a non-exhaustive baseline
 // is reported explicitly in failed_platforms/partial_platforms.
-function personKeyOf(name) {
+function personKeyOf(name, explicitId) {
+  // Explicit seed-inventory person ids are the canonical key — normalized display names
+  // are NOT safe (namesakes collide) and remain only a legacy fallback for unprefixed seeds.
+  if (explicitId) return explicitId;
   return String(name || "").toLowerCase().replace(/\s+/g, " ").trim();
 }
 const personMap = new Map();
 for (const row of rows) {
-  const key = personKeyOf(row.author);
+  const key = personKeyOf(row.author, row.person_id);
   if (!personMap.has(key)) {
     personMap.set(key, {
       canonical_person_key: key,
