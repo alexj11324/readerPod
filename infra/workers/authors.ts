@@ -11464,6 +11464,14 @@ export async function handleAuthorArticlesPage(
   const remainingQueue: string[] = [];
   for (const candidate of initialLedgers.nextArchiveUrls) {
     if (fetchedSet.has(candidate)) continue;
+    // Structured continuation tokens are not fetchable HTML/feed pages: they belong to
+    // adapter-specific resumers, never the bottom-scroll fetch queue. They stay in the
+    // remaining ledger untouched so a failed "fetch" can never silently delete them and
+    // the drain check keeps blocking false completed until the resumer consumes them.
+    if (/^(?:deepwalk|x-articles|ledger-overflow):\/\//i.test(candidate)) {
+      remainingQueue.push(candidate);
+      continue;
+    }
     if (unseenBatch.length < MAX_INCREMENTAL_ARCHIVE_PAGES_PER_CALL) {
       unseenBatch.push(candidate);
     } else {
