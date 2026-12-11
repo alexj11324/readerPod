@@ -2345,6 +2345,11 @@ export async function saveAuthorRegistryRecord(
   }
 
   await scheduleR2Write(options.ctx, Promise.all(writes));
+  // Lockstep-race closure: yield one event-loop turn before scanning. Truly concurrent saves
+  // (Promise.all) interleave at await boundaries — the yield window lets the sibling writer's
+  // write phase complete, so the post-write scan observes its keyed/anchor pointers. Without
+  // this, lockstep saves both scan before either writes and never converge in one pass.
+  await new Promise((resolve) => setTimeout(resolve, 0));
 
   // Post-write read-back reconciliation (the real concurrent-race closure). Anchor keys are
   // enumerable — strong social anchors AND the publisher-edge key for this record's own
