@@ -630,6 +630,54 @@ describe("author cold-start selection", () => {
     assert.equal(queue.sent.length, 1);
   });
 
+  it("does not reuse a source ledger when that discovery channel is disabled", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ledgerCandidate = {
+      seed_key: "medium:janewriter:jane writer",
+      author_name: "Jane Writer",
+      primary_domain: "medium.com",
+      primary_category: "medium",
+      discovery_channel: "medium_tag_rss",
+      article_url: "https://medium.com/@janewriter/essay-abcdef123456",
+      profile_url: "https://medium.com/@janewriter",
+      feed_url: "https://medium.com/feed/@janewriter",
+      handle: "janewriter",
+      observed_at: "2026-12-09T00:00:00.000Z",
+      evidence: [{ kind: "catalog_article", url: "https://medium.com/@janewriter/essay-abcdef123456" }],
+      input_priority: 20000,
+    };
+    await bucket.put(`${AUTHOR_COLD_START_MANIFEST_PREFIX}source-ledger/medium_tag_rss.json`, JSON.stringify({
+      schema_version: 1,
+      source: "medium_tag_rss",
+      generated_at: "2026-12-09T00:00:00.000Z",
+      candidates: [ledgerCandidate],
+    }));
+
+    const manifest = await runColdStartAuthorSelection(
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      {
+        maxSelections: 10,
+        includeMedium: false,
+        includeTraditionalSitemaps: false,
+        includeFlipboard: false,
+        includeBlueskyStarterPacks: false,
+        includeXWorkMind: false,
+        includeSubstack: false,
+        includeSubstackReads: false,
+        includeHackerBlogPosts: false,
+        includeBlogroll: false,
+        includeLongreads: false,
+        includeAlDaily: false,
+        includeKagiSmallWeb: false,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      }
+    );
+    assert.equal(manifest.input_counts.medium_tag_rss, 0);
+    assert.equal(manifest.selected_count, 0);
+    assert.equal(queue.sent.length, 0);
+  });
+
   it("removes paid Firecrawl credentials from cold-start queue enrichment environments", () => {
     const baseEnv = {
       FIRECRAWL_API_KEY: "fc-live-key",
