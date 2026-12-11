@@ -132,11 +132,35 @@ async function baselineX(seed) {
     if (pages > 0) await new Promise((r) => setTimeout(r, 350));
     const api = `${FX_API}/profile/id:${encodeURIComponent(uid)}/articles?count=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
     let data = null;
-    try {
-      const resp = await fetch(api, { headers: UA });
-      if (!resp.ok) { failure = `http_${resp.status}`; break; }
-      data = await resp.json();
-    } catch { failure = "fetch_error"; break; }
+    let attempt = 0;
+    const MAX_ATTEMPTS = 5;
+    while (attempt < MAX_ATTEMPTS) {
+      try {
+        const resp = await fetch(api, { headers: UA });
+        if (resp.ok) { data = await resp.json(); break; }
+        if ((resp.status === 429 || resp.status >= 500) && attempt < MAX_ATTEMPTS - 1) {
+          // Honor Retry-After when present, bounded exponential backoff otherwise.
+          const retryAfter = Number(resp.headers.get("retry-after") || 0);
+          const waitMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 60000) : Math.min(2000 * 2 ** attempt, 30000);
+          await new Promise((r) => setTimeout(r, waitMs));
+          attempt += 1;
+          continue;
+        }
+        failure = `http_${resp.status}`;
+        break;
+      } catch {
+        if (attempt < MAX_ATTEMPTS - 1) {
+          await new Promise((r) => setTimeout(r, Math.min(2000 * 2 ** attempt, 30000)));
+          attempt += 1;
+          continue;
+        }
+        failure = "fetch_error";
+        break;
+      }
+      break;
+    }
+    if (!data && !failure) failure = "fetch_error";
+    if (failure) break;
     pages += 1;
     const rows = Array.isArray(data?.articles) ? data.articles : Array.isArray(data?.results) ? data.results : [];
     if (rows.length === 0) {
