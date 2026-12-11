@@ -2050,10 +2050,10 @@ function derivePlatformPersonKey(record: Partial<AuthorRegistryRecord>): string 
   // is merge-restricted but never wrongly bound. Same for handles when no uid exists.
   const uids = new Set<string>();
   const handles = new Set<string>();
-  for (const a of (record.articles || []) as unknown as Array<Record<string, unknown>>) {
+  for (const a of record.articles || []) {
     const uid = a?.substack_user_id;
     if (uid !== undefined && uid !== null && String(uid).trim()) uids.add(String(uid).trim());
-    const h = typeof a?.substack_byline_handle === "string" ? (a.substack_byline_handle as string).trim().toLowerCase() : "";
+    const h = typeof a?.substack_byline_handle === "string" ? a.substack_byline_handle.trim().toLowerCase() : "";
     if (h) handles.add(h);
   }
   if (uids.size === 1) return `substack:uid:${[...uids][0]}`;
