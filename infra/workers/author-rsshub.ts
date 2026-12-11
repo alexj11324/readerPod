@@ -202,7 +202,6 @@ const CONTAINER_RADAR_FETCH_TIMEOUT_MS = 12_000;
 export const RADAR_CACHE_R2_KEY = "authors/rsshub-radar-rules/v2.json";
 export const RSSHUB_CONTAINER_CACHE_SOURCE = "container://rsshub";
 const RADAR_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_FEED_TEXT_CHARS = 2_000_000;
 export const LAYER1_MAX_ARTICLES = 30;
 
 export const COMMON_PERSONAL_FEED_PATHS: readonly string[] = [
@@ -707,7 +706,7 @@ export function parseFeedDocument(
 ): ParsedFeedDocument | null {
   const limit = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, maxArticles));
   const scanLimit = Math.max(limit * 5, 200);
-  const canonical = parseCanonicalFeed(rawText.slice(0, MAX_FEED_TEXT_CHARS), feedUrl, {
+  const canonical = parseCanonicalFeed(rawText, feedUrl, {
     contentType,
     maxEntries: scanLimit,
   });
