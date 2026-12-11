@@ -2764,6 +2764,7 @@ ${framedRows}
       assert.equal(data.same_as.some((url) => url.includes("wikidata.org/wiki/Q999999")), false);
       assert.equal(data.same_as.includes("https://x.com/wrong_sven"), false);
       assert.equal(data.same_as.includes("https://www.svenbeckert.com/"), false);
+      assert.equal(data.identity_conflict, false, "coauthors must not be treated as an identity conflict when the target is explicit");
     } finally {
       globalThis.fetch = originalFetch;
     }

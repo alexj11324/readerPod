@@ -8502,18 +8502,20 @@ async function enrichPersonalSiteAuthor(
   const { domain, rawAuthor, safeArticleUrl, homepagePage, articlePage, signals } = params;
   let identityConflict = false;
 
-  if (signals.jsonLdPersonNames.length > 1) {
-    const first = signals.jsonLdPersonNames[0];
-    if (signals.jsonLdPersonNames.slice(1).some((other) => namesConflict(first, other))) {
+  if (rawAuthor && signals.jsonLdPersonNames.length > 1) {
+    const normalizedTarget = normalizedExactPersonName(rawAuthor);
+    const hasExactTargetPerson = signals.jsonLdPersonNames.some(
+      (name) => normalizedExactPersonName(name) === normalizedTarget
+    );
+    if (!hasExactTargetPerson) {
       identityConflict = true;
       capturePostHogEvent(
         env,
         "author_identity_conflict",
         {
           domain,
-          reason: "multiple_json_ld_persons",
+          reason: "multiple_json_ld_persons_without_target",
           author_hint: rawAuthor || null,
-          resolved_name: first,
           candidates: signals.jsonLdPersonNames.slice(0, 5),
         },
         ctx
