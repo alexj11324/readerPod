@@ -7458,6 +7458,10 @@ async function finalizeAndPersistAuthorRecord(
     persistToRegistry: boolean;
     crossPlatformEvidence?: CrossPlatformEvidenceEdge[];
     consumedLedgerTokens?: Set<string>;
+    // Identity-discovery telemetry: homepage/personal-site discovery outcomes must be
+    // explicit record state, never silent absence — a discovery miss and a verified
+    // no-homepage are different truths with different revalidation semantics.
+    discoveryTelemetry?: Record<string, unknown>;
   },
   env: AuthorResolveEnv | undefined,
   ctx: ExecutionContext | undefined,
@@ -7914,6 +7918,7 @@ async function finalizeAndPersistAuthorRecord(
       : {}),
     articles: persistedArticles,
     article_count: persistedArticles.length,
+    ...(params.discoveryTelemetry ? { discovery_telemetry: params.discoveryTelemetry } : {}),
     fetched_page_urls: mergedLedgers.fetchedPageUrls,
     next_archive_urls: mergedLedgers.nextArchiveUrls,
     bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
@@ -8784,6 +8789,14 @@ async function enrichXAuthor(
       deepDiscoveryAttempted: deepSearchAttempted,
       xArticleEnumerationComplete: handle ? xArticleEnumerationComplete : undefined,
       crossPlatformEvidence: xClosureEdges as never,
+      discoveryTelemetry: {
+        personal_site_discovery: personalDomain
+          ? { outcome: "discovered", domain: personalDomain }
+          : xWebsite.websiteUrl
+            ? { outcome: "bio_link_present_unresolved", url: xWebsite.websiteUrl }
+            : { outcome: "no_bio_link" },
+        firecrawl_deep_discovery: deepDiscoveryCompleted ? "completed" : deepSearchAttempted ? "attempted_incomplete" : "not_attempted",
+      },
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(articles), false, nextArchiveUrls.length > 0),
       identityConflict: false,
