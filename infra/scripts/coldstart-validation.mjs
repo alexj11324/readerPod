@@ -277,21 +277,35 @@ async function main() {
 
   const pumpLoop = async () => {
     while (!done) {
-      const item = queue.shift();
-      if (!item) {
+      const now = Date.now();
+      const idx = queue.findIndex((item) => (item.visibleAt || 0) <= now);
+      if (idx === -1) {
         await new Promise((resolve) => setTimeout(resolve, 200));
         continue;
       }
+      const item = queue.splice(idx, 1)[0];
       await pumpOne(item);
     }
   };
 
+  // Delayed visibility semantics: production queue send({delaySeconds}) means the message is
+  // invisible until the delay elapses — the 30-minute incomplete_revalidate wave must not fire
+  // immediately. COLD_START_REVALIDATE_DELAY_SECONDS compresses ONLY revalidation delays for
+  // matrix practicality, and the artifact labels compressed-time validation honestly.
+  const revalidateDelayOverride = process.env.COLD_START_REVALIDATE_DELAY_SECONDS;
+  const delayScale = revalidateDelayOverride !== undefined && revalidateDelayOverride !== ""
+    ? Math.max(0, Number(revalidateDelayOverride) / 1800)
+    : 1;
+  const effectiveDelayMs = (delaySeconds) => Math.max(0, (delaySeconds || 0) * 1000 * delayScale);
+  const enqueueWithDelay = (body, delaySeconds) => {
+    queue.push({ body, attempts: 1, visibleAt: Date.now() + effectiveDelayMs(delaySeconds) });
+  };
   env.IMPORT_QUEUE = {
-    async send(body) {
-      queue.push({ body, attempts: 1 });
+    async send(body, options) {
+      enqueueWithDelay(body, options?.delaySeconds || 0);
     },
     async sendBatch(batch) {
-      for (const entry of batch) queue.push({ body: entry.body, attempts: 1 });
+      for (const entry of batch) enqueueWithDelay(entry.body, entry.options?.delaySeconds || 0);
     },
   };
 
@@ -584,6 +598,9 @@ async function main() {
   // Cost sidecar emission is independent of manifest/report existence: regression mode has no
   // cold-start manifest (report null) but the harness really measured the run — regression
   // overlay is exactly where row-level enrichment timing is needed.
+  summary.time_compression = delayScale < 1
+    ? { compressed: true, revalidate_delay_scale: delayScale, note: "compressed-time validation — retry wave timing shortened, NOT full-fidelity 1800s" }
+    : { compressed: false };
   summary.cost_instrumentation = {
     active: fetchStats.active,
     requests_total: fetchStats.requests_total,
