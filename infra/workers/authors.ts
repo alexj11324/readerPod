@@ -6618,6 +6618,148 @@ export function mergeAuthorSourceFeedReferences(
   return merged;
 }
 
+async function runCrossPlatformEmployerDiscovery(options: {
+  bio: string | null;
+  displayName: string;
+  domain: string;
+  homepageFinalUrl?: string | null;
+  appendArticle: (article: ResolvedAuthorArticle) => void;
+  seedSourceFeeds: AuthorSourceFeedReference[];
+  fetchedPageUrls: string[];
+}): Promise<CrossPlatformEvidenceEdge[]> {
+  const { bio, displayName, domain, homepageFinalUrl } = options;
+  const appendArticle = options.appendArticle;
+  const seedSourceFeeds = options.seedSourceFeeds;
+  const fetchedPageUrls = options.fetchedPageUrls;
+  const fetchWithTimeoutCrossPlatform = async (url: string, init: Record<string, unknown>) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      return await fetch(url, { ...init, signal: controller.signal } as RequestInit);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const crossPlatformEvidence: CrossPlatformEvidenceEdge[] = [];
+  // The feed channel description is usually a publication tagline, not the author-written
+  // bio carrying employer claims — the closed loop needs the About page text. Fetch it
+  // when the resolved bio yields no claims.
+  let bioForClaims = bio;
+  const initialClaims = bio ? extractEmployerClaims(bio) : [];
+  if (initialClaims.length === 0) {
+    try {
+      const origin = homepageFinalUrl ? new URL(homepageFinalUrl).origin : `https://${domain}`;
+      for (const aboutPath of ["/about", "/about/", "/bio"]) {
+        const aboutResp = await fetchWithTimeoutCrossPlatform(`${origin}${aboutPath}`, {
+          headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
+        });
+        if (!aboutResp?.ok) continue;
+        const aboutHtml = await aboutResp.text();
+        const aboutText = aboutHtml
+          .replace(/<script[\s\S]*?<\/script>/gi, " ")
+          .replace(/<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<[^>]+>/g, " ")
+          .replace(/&[a-z]+;/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 12000);
+        if (extractEmployerClaims(aboutText).length > 0) {
+          bioForClaims = aboutText;
+          break;
+        }
+      }
+    } catch {
+      // About-page probe failure fails closed: no claims, no edges.
+    }
+  }
+  if (bioForClaims) {
+    const employerClaims = extractEmployerClaims(bioForClaims);
+    const publisherCandidates = resolvePublisherCandidates(employerClaims).slice(0, 3);
+    for (const candidate of publisherCandidates) {
+      if (candidate.domain === domain || candidate.domain.endsWith(`.${domain}`) || domain.endsWith(`.${candidate.domain}`)) continue;
+      try {
+        const corroborationClassification: { failureStatus: number | null } = { failureStatus: null };
+        const corroborationUrl = await corroboratePublisherArchive(candidate, displayName, fetch, corroborationClassification);
+        crossPlatformEvidence.push({
+          kind: "cross_platform_employer",
+          publication: candidate.publication,
+          publisher_domain: candidate.domain,
+          claim_text: candidate.claim.claimText,
+          claim_source: "author_owned_about",
+          corroboration_url: corroborationUrl,
+          corroborated: corroborationUrl !== null,
+          tense: candidate.claim.tense,
+          verified_at: new Date().toISOString(),
+          ...(!corroborationUrl && corroborationClassification.failureStatus
+            ? {
+                incomplete_cause:
+                  corroborationClassification.failureStatus === 403 || corroborationClassification.failureStatus === 401
+                    ? "bot_blocked"
+                    : corroborationClassification.failureStatus === 404 || corroborationClassification.failureStatus === 410
+                      ? "archive_absent_or_adapter_unimplemented"
+                      : "transient_retry_pending",
+                corroboration_failure_status: corroborationClassification.failureStatus,
+              }
+            : {}),
+        });
+        if (corroborationUrl) {
+          // Recall seeding: corroborated publisher archive surfaces become native_rss
+          // source feeds so the harvest pipeline picks up cross-platform works. These
+          // publisher feeds are typically sliding windows — ledger semantics correctly
+          // record partial/window-capped rather than completed.
+          seedSourceFeeds.push({
+            layer: "native_rss",
+            sourceUrl: corroborationUrl,
+            feedUrl: null,
+            rsshubRoute: null,
+          });
+          // Tier-2 deep recall: publishers with machine-readable cursor archives are
+          // walked directly via capability-dispatched adapters (domain knowledge lives
+          // in the adapter module per AGENTS.md D9). Exhaustion requires the adapter's
+          // positive cursor-end evidence.
+          try {
+            const deepWalk = await walkPublisherDeepArchive({
+              publisherDomain: candidate.domain,
+              archiveUrl: corroborationUrl,
+              authorDisplayName: displayName,
+            });
+            if (deepWalk) {
+              for (const work of deepWalk.works) {
+                appendArticle({
+                  title: work.title,
+                  url: work.url,
+                  published_at: work.published_at,
+                  byline_authors: work.authors,
+                  content_kind: /video/i.test((work as { typename?: string }).typename || "") ? "video" : /podcast|audio/i.test((work as { typename?: string }).typename || "") ? "podcast" : "article",
+                  source_domain: candidate.domain,
+                  evidence_source_url: corroborationUrl,
+                });
+              }
+              const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
+              edge.recall_work_count = deepWalk.works.length;
+              edge.recall_exhausted = deepWalk.exhausted;
+              edge.recall_cursor = deepWalk.exhausted ? null : deepWalk.lastCursor;
+              edge.recall_failure = deepWalk.failure;
+              if (deepWalk.exhausted) {
+                fetchedPageUrls.push(`${deepWalk.adapter}://${candidate.domain}/api/v1/archive`);
+              }
+            }
+          } catch {
+            // Deep-recall failure fails closed: the edge stays corroborated but
+            // recall fields stay absent, keeping the record partial.
+          }
+        }
+      } catch {
+        // Corroboration failure fails closed: no edge, no guess.
+      }
+    }
+  }
+
+  return crossPlatformEvidence;
+}
+
 async function finalizeAndPersistAuthorRecord(
   params: {
     requestedDomain: string;
@@ -9279,6 +9421,20 @@ async function enrichMultiAuthorWriter(
     finalArticles.length > 0 || avatarUrl ? "native_signals" : "none"
   );
 
+  // Closed-loop cross-platform identity discovery (Issue #12 v1) — same mechanism as
+  // the personal-site path: bio employer claims -> publisher corroboration -> deep-archive
+  // recall. Multi-author writers are exactly the cross-platform population (job-changers,
+  // multi-media publishers), so the loop must fire here too.
+  const crossPlatformEvidence = await runCrossPlatformEmployerDiscovery({
+    bio,
+    displayName: rawAuthor,
+    domain,
+    homepageFinalUrl: null,
+    appendArticle: (article) => appendArticle(normalizeRegistryArticle(article)),
+    seedSourceFeeds: archiveSourceFeeds,
+    fetchedPageUrls,
+  });
+
   return finalizeAndPersistAuthorRecord(
     {
       requestedDomain: domain,
@@ -9301,6 +9457,7 @@ async function enrichMultiAuthorWriter(
       articles: finalArticles,
       fetchedPageUrls,
       nextArchiveUrls,
+      crossPlatformEvidence,
       deepDiscoveryCompleted:
         deepDiscoveryCompleted &&
         !nativeProfileAttributionIncomplete &&
@@ -9914,131 +10071,15 @@ async function enrichPersonalSiteAuthor(
   // against the publisher's own archive surface with exact-name role evidence, and
   // persist the evidence edges. Aggregation/social pages never close the loop — only
   // author-owned claims corroborated by publisher archives (or vice versa) do.
-  const fetchWithTimeoutCrossPlatform = async (url: string, init: Record<string, unknown>) => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-    try {
-      return await fetch(url, { ...init, signal: controller.signal } as RequestInit);
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-  const crossPlatformEvidence: CrossPlatformEvidenceEdge[] = [];
-  // The feed channel description is usually a publication tagline, not the author-written
-  // bio carrying employer claims — the closed loop needs the About page text. Fetch it
-  // when the resolved bio yields no claims.
-  let bioForClaims = bio;
-  const initialClaims = bio ? extractEmployerClaims(bio) : [];
-  if (initialClaims.length === 0) {
-    try {
-      const origin = homepagePage?.finalUrl ? new URL(homepagePage.finalUrl).origin : `https://${domain}`;
-      for (const aboutPath of ["/about", "/about/", "/bio"]) {
-        const aboutResp = await fetchWithTimeoutCrossPlatform(`${origin}${aboutPath}`, {
-          headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
-        });
-        if (!aboutResp?.ok) continue;
-        const aboutHtml = await aboutResp.text();
-        const aboutText = aboutHtml
-          .replace(/<script[\s\S]*?<\/script>/gi, " ")
-          .replace(/<style[\s\S]*?<\/style>/gi, " ")
-          .replace(/<[^>]+>/g, " ")
-          .replace(/&[a-z]+;/gi, " ")
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 12000);
-        if (extractEmployerClaims(aboutText).length > 0) {
-          bioForClaims = aboutText;
-          break;
-        }
-      }
-    } catch {
-      // About-page probe failure fails closed: no claims, no edges.
-    }
-  }
-  if (bioForClaims) {
-    const employerClaims = extractEmployerClaims(bioForClaims);
-    const publisherCandidates = resolvePublisherCandidates(employerClaims).slice(0, 3);
-    for (const candidate of publisherCandidates) {
-      if (candidate.domain === domain || candidate.domain.endsWith(`.${domain}`) || domain.endsWith(`.${candidate.domain}`)) continue;
-      try {
-        const corroborationClassification: { failureStatus: number | null } = { failureStatus: null };
-        const corroborationUrl = await corroboratePublisherArchive(candidate, displayName, fetch, corroborationClassification);
-        crossPlatformEvidence.push({
-          kind: "cross_platform_employer",
-          publication: candidate.publication,
-          publisher_domain: candidate.domain,
-          claim_text: candidate.claim.claimText,
-          claim_source: "author_owned_about",
-          corroboration_url: corroborationUrl,
-          corroborated: corroborationUrl !== null,
-          tense: candidate.claim.tense,
-          verified_at: new Date().toISOString(),
-          ...(!corroborationUrl && corroborationClassification.failureStatus
-            ? {
-                incomplete_cause:
-                  corroborationClassification.failureStatus === 403 || corroborationClassification.failureStatus === 401
-                    ? "bot_blocked"
-                    : corroborationClassification.failureStatus === 404 || corroborationClassification.failureStatus === 410
-                      ? "archive_absent_or_adapter_unimplemented"
-                      : "transient_retry_pending",
-                corroboration_failure_status: corroborationClassification.failureStatus,
-              }
-            : {}),
-        });
-        if (corroborationUrl) {
-          // Recall seeding: corroborated publisher archive surfaces become native_rss
-          // source feeds so the harvest pipeline picks up cross-platform works. These
-          // publisher feeds are typically sliding windows — ledger semantics correctly
-          // record partial/window-capped rather than completed.
-          seedSourceFeeds.push({
-            layer: "native_rss",
-            sourceUrl: corroborationUrl,
-            feedUrl: null,
-            rsshubRoute: null,
-          });
-          // Tier-2 deep recall: publishers with machine-readable cursor archives are
-          // walked directly via capability-dispatched adapters (domain knowledge lives
-          // in the adapter module per AGENTS.md D9). Exhaustion requires the adapter's
-          // positive cursor-end evidence.
-          try {
-            const deepWalk = await walkPublisherDeepArchive({
-              publisherDomain: candidate.domain,
-              archiveUrl: corroborationUrl,
-              authorDisplayName: displayName,
-            });
-            if (deepWalk) {
-              for (const work of deepWalk.works) {
-                appendArticle({
-                  title: work.title,
-                  url: work.url,
-                  published_at: work.published_at,
-                  byline_authors: work.authors,
-                  content_kind: /video/i.test((work as { typename?: string }).typename || "") ? "video" : /podcast|audio/i.test((work as { typename?: string }).typename || "") ? "podcast" : "article",
-                  source_domain: candidate.domain,
-                  evidence_source_url: corroborationUrl,
-                });
-              }
-              const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
-              edge.recall_work_count = deepWalk.works.length;
-              edge.recall_exhausted = deepWalk.exhausted;
-              edge.recall_cursor = deepWalk.exhausted ? null : deepWalk.lastCursor;
-              edge.recall_failure = deepWalk.failure;
-              if (deepWalk.exhausted) {
-                fetchedPageUrls.push(`${deepWalk.adapter}://${candidate.domain}/api/v1/archive`);
-              }
-            }
-          } catch {
-            // Deep-recall failure fails closed: the edge stays corroborated but
-            // recall fields stay absent, keeping the record partial.
-          }
-        }
-      } catch {
-        // Corroboration failure fails closed: no edge, no guess.
-      }
-    }
-  }
+  const crossPlatformEvidence = await runCrossPlatformEmployerDiscovery({
+    bio,
+    displayName,
+    domain,
+    homepageFinalUrl: homepagePage?.finalUrl || null,
+    appendArticle,
+    seedSourceFeeds,
+    fetchedPageUrls,
+  });
 
   return finalizeAndPersistAuthorRecord(
     {
