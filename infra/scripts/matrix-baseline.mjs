@@ -445,6 +445,7 @@ function loadExternalBaseline(seed) {
       collected_count: entry.expected_urls.length,
       expected_urls: entry.expected_urls,
       crawl_cutoff: extCutoff,
+      crawl_cutoff_provenance: typeof entry.crawl_cutoff_provenance === "string" ? entry.crawl_cutoff_provenance : (extCutoff ? "collector_recorded_or_unspecified" : null),
       provenance_incomplete: extCutoff === null,
     };
   } catch { return null; }
@@ -1169,7 +1170,7 @@ for (const seed of seeds) {
     row.cost_accounting_incomplete = !(instrumented
       && row.enrich_elapsed_ms !== null
       && row.google_news_invoked === true);
-    rows.push({ ...row, mechanism_control: isMechanismControl(seed), crawl_cutoff: cutoff, baseline_crawl_cutoff: baseline.crawl_cutoff ?? null, matrix_generated_at: cutoff, baseline_provenance_incomplete: baseline.provenance_incomplete === true });
+    rows.push({ ...row, mechanism_control: isMechanismControl(seed), crawl_cutoff: cutoff, baseline_crawl_cutoff: baseline.crawl_cutoff ?? null, baseline_crawl_cutoff_provenance: baseline.crawl_cutoff_provenance ?? null, matrix_generated_at: cutoff, baseline_provenance_incomplete: baseline.provenance_incomplete === true });
   }
 }
 // --- Person-level aggregation ---
