@@ -175,6 +175,10 @@ export interface CrossPlatformEvidenceEdge {
   corroborated: boolean;
   tense: EmployerClaim["tense"];
   verified_at: string;
+  recall_work_count?: number;
+  recall_exhausted?: boolean;
+  recall_cursor?: string | null;
+  recall_failure?: "none" | "transient" | "definitive";
 }
 
 /**
