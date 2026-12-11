@@ -975,8 +975,33 @@ function mergeRegistryArticlePair(
     reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
     audio_url: mergedAudioUrl,
     content_kind: mergedKind,
-    evidence_url: prev.evidence_url ?? norm.evidence_url,
-    evidence_source_url: prev.evidence_source_url ?? norm.evidence_source_url,
+    // Kind/evidence precedence must match createArticleAppender: when the incoming row
+    // carries a more specific archive/adapter-verified kind, its provenance replaces the
+    // weaker sliding-feed evidence instead of first-write-wins.
+    ...((): { evidence_url?: string | null; evidence_source_url?: string | null } => {
+      const rank = (kind: string | null | undefined): number => {
+        switch (kind) {
+          case "newsletter": return 5;
+          case "x_article": return 5;
+          case "podcast": return 4;
+          case "video": return 4;
+          case "discussion": return 3;
+          case "qanda": return 3;
+          case "book": return 2;
+          default: return kind === "article" ? 1 : 0;
+        }
+      };
+      if (rank(norm.content_kind) > rank(prev.content_kind)) {
+        return {
+          evidence_url: norm.evidence_url ?? prev.evidence_url,
+          evidence_source_url: norm.evidence_source_url ?? prev.evidence_source_url,
+        };
+      }
+      return {
+        evidence_url: prev.evidence_url ?? norm.evidence_url,
+        evidence_source_url: prev.evidence_source_url ?? norm.evidence_source_url,
+      };
+    })(),
     x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
     x_article_id: prev.x_article_id ?? norm.x_article_id,
     x_source_post_id: prev.x_source_post_id ?? norm.x_source_post_id,

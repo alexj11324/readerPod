@@ -3177,7 +3177,7 @@ async function discoverSubstackArchiveApiArticles(
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
-  options: { isPersonalSite?: boolean; authorName?: string | null } | undefined,
+  options: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null } | undefined,
   homepageHtml: string | null | undefined
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[]; walkTelemetry?: Record<string, unknown> }> {
   if (!isSubstackHostedSite(domain, homepageHtml)) {
@@ -3200,10 +3200,11 @@ async function discoverSubstackArchiveApiArticles(
   } catch {
     // resolution failure is non-fatal — single-host fallback applies
   }
+  const resumeCursor = typeof options?.resumeCursor === "string" && options.resumeCursor ? options.resumeCursor : null;
   const ssStatus: { status?: number } = {};
-  const first = await fetchJsonWithTimeout(firstUrl, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS, ssStatus);
+  const first = resumeCursor ? null : await fetchJsonWithTimeout(firstUrl, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS, ssStatus);
   const firstJson = first?.json as { posts?: unknown; nextCursor?: unknown } | null;
-  if (!first || !firstJson || !Array.isArray(firstJson.posts)) {
+  if (!resumeCursor && (!first || !firstJson || !Array.isArray(firstJson.posts))) {
     // A failed first probe is not proof of a small archive: fail closed into the
     // incomplete ledger so continuation waves can retry instead of freezing at the
     // feed first-page cap.
@@ -3215,14 +3216,17 @@ async function discoverSubstackArchiveApiArticles(
   }
 
   const walkStartedMs = Date.now();
-  let walkPagesRequested = 1;
+  let walkPagesRequested = resumeCursor ? 0 : 1;
   let walkStopReason = "unknown";
-  const pages: Array<{ json: { posts?: unknown; nextCursor?: unknown }; finalUrl: string }> = [
-    { json: firstJson, finalUrl: first.finalUrl },
-  ];
+  const pages: Array<{ json: { posts?: unknown; nextCursor?: unknown }; finalUrl: string }> =
+    firstJson && first ? [{ json: firstJson, finalUrl: first.finalUrl }] : [];
   const fetchedUrls: string[] = [];
   const incompleteArchiveUrls: string[] = [];
-  let cursor = typeof firstJson.nextCursor === "string" && firstJson.nextCursor ? firstJson.nextCursor : null;
+  let cursor = resumeCursor
+    ? resumeCursor
+    : firstJson && typeof firstJson.nextCursor === "string" && firstJson.nextCursor
+      ? firstJson.nextCursor
+      : null;
   while (cursor && pages.length < SUBSTACK_ARCHIVE_MAX_PAGES) {
     const url = substackArchiveEndpoint(canonicalOrigin, cursor);
     if (!url) break;
@@ -3428,7 +3432,7 @@ export async function discoverHtmlIndexArticlesWithPagination(
   discoveredIndexUrls: string[],
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean; authorName?: string | null }
+  options?: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null }
 ): Promise<{
   articles: ResolvedAuthorArticle[];
   fetchedUrls: string[];
@@ -7908,6 +7912,7 @@ async function enrichXAuthor(
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
+    substackResumeCursor?: string | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -10152,6 +10157,7 @@ async function enrichPersonalSiteAuthor(
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
+    substackResumeCursor?: string | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -10556,7 +10562,7 @@ async function enrichPersonalSiteAuthor(
     signals.indexPageUrls,
     domain,
     displayName !== domain ? displayName : null,
-    { isPersonalSite: true, authorName: displayName }
+    { isPersonalSite: true, authorName: displayName, resumeCursor: params.substackResumeCursor ?? null }
   );
   fetchedPageUrls.push(...htmlIndex.fetchedUrls);
   nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
@@ -10866,6 +10872,25 @@ export async function enrichAuthorAndPersist(
   const existingSameAs = Array.isArray(existingRegistryRecord?.same_as)
     ? existingRegistryRecord.same_as
     : [];
+  // Checkpoint-driven continuation: the persisted ledger carries the exact substack
+  // cursor where the prior wave truncated. Revalidation must resume AT that cursor —
+  // re-running first-round discovery from page 0 is not continuation, it is a restart.
+  const existingSubstackResumeCursor = (() => {
+    const ledger = Array.isArray(existingRegistryRecord?.next_archive_urls)
+      ? existingRegistryRecord.next_archive_urls
+      : [];
+    for (const url of ledger) {
+      if (typeof url !== "string") continue;
+      if (!/\/api\/v1\/archive/.test(url)) continue;
+      try {
+        const cursor = new URL(url).searchParams.get("cursor");
+        if (cursor) return cursor;
+      } catch {
+        // non-URL ledger entries are ignored here
+      }
+    }
+    return null;
+  })();
   const existingProfileUrl =
     existingRegistryRecord?.profile_url ??
     existingSameAs.find(
@@ -10993,6 +11018,7 @@ export async function enrichAuthorAndPersist(
       seedFeedUrl: params.feedUrl || null,
       seedFeedUrls: params.seedFeedUrls || [],
       seedArticleUrls: params.seedArticleUrls || [],
+      substackResumeCursor: existingSubstackResumeCursor,
     },
     env,
     ctx,

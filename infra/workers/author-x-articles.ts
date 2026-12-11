@@ -127,7 +127,12 @@ export async function walkXArticles(options: {
       const title = articleObj && typeof articleObj.title === "string" && (articleObj.title as string)
         ? (articleObj.title as string)
         : "";
-      const createdAt = typeof item.created_at === "string" ? (item.created_at as string) : null;
+      // The nested article object's created_at is ISO; the top-level row date is the
+      // Twitter display format ("Tue Jul 28 ...") which breaks downstream date parsing.
+      const nestedCreatedAt = articleObj && typeof articleObj.created_at === "string" ? (articleObj.created_at as string) : null;
+      const topCreatedAt = typeof item.created_at === "string" ? (item.created_at as string) : null;
+      const createdAt = nestedCreatedAt
+        || (topCreatedAt && !Number.isNaN(Date.parse(topCreatedAt)) ? new Date(topCreatedAt).toISOString() : null);
       // Dedupe key is the article entity id: one article entity can surface through
       // multiple source posts, and post-id dedupe alone would double-count it.
       const dedupeKey = articleEntityId || articleUrl || postId;
