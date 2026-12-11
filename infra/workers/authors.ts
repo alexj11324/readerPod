@@ -9430,7 +9430,16 @@ async function enrichMultiAuthorWriter(
     displayName: rawAuthor,
     domain,
     homepageFinalUrl: null,
-    appendArticle: (article) => appendArticle(normalizeRegistryArticle(article)),
+    appendArticle: (article) => {
+      // finalArticles is already materialized by this point in the multi-author path;
+      // append directly with canonical-URL dedupe so cross-platform works actually
+      // reach the persisted bibliography rather than only the evidence edge.
+      const normalized = normalizeRegistryArticle(article);
+      const key = canonicalizeArticleUrlForDedup(normalized.url) || normalized.url;
+      if (key && !finalArticles.some((existing) => (canonicalizeArticleUrlForDedup(existing.url) || existing.url) === key)) {
+        finalArticles.push(normalized);
+      }
+    },
     seedSourceFeeds: archiveSourceFeeds,
     fetchedPageUrls,
   });
