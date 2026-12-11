@@ -17,6 +17,16 @@ from typing import Literal
 
 SourceKind = Literal["publisher", "author", "newsletter"]
 PaywallTier = Literal["open", "allowlisted_paywall", "handoff_paywall"]
+CuratedSourceCategory = Literal[
+    "x_articles",
+    "substack",
+    "medium",
+    "cross_media_curated",
+    "traditional_media",
+    "independent_blog",
+    "tech_community",
+    "podcast_episodes",
+]
 
 CURATED_CATEGORIES: tuple[str, ...] = (
     "ai",
@@ -57,6 +67,9 @@ class CuratedSource:
     # Deprecated feed transport URLs superseded by this curated source. They remain visible
     # as withdrawn lifecycle rows instead of competing with the verified replacement.
     replaces_feed_urls: tuple[str, ...] = ()
+    # Explicit platform/category override for independent publications whose ``kind``
+    # alone would incorrectly imply traditional-media quota classification.
+    source_category: CuratedSourceCategory | None = None
 
 
 CURATED_SOURCES: tuple[CuratedSource, ...] = (
@@ -388,6 +401,7 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         topics=("science", "economics", "philosophy"),
         paywall_tier="open",
         quality_weight=0.93,
+        source_category="independent_blog",
     ),
     CuratedSource(
         slug="experimental-history",
@@ -1691,6 +1705,7 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         topics=("philosophy", "ai", "psychology"),
         paywall_tier="open",
         quality_weight=0.90,
+        source_category="independent_blog",
     ),
     CuratedSource(
         slug="daily-stoic",

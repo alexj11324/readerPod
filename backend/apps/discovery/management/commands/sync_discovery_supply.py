@@ -265,6 +265,8 @@ def default_fetch_feed(url: str, timeout: float = MAX_FEED_TIMEOUT_SECONDS) -> s
 
 
 def _curated_discovery_source_category(curated: CuratedSource) -> str:
+    if curated.source_category:
+        return curated.source_category
     host = normalize_domain(curated.domain)
     feed_host = normalize_domain(urlsplit(curated.feed_url).hostname or "")
     hosts = {host, feed_host}

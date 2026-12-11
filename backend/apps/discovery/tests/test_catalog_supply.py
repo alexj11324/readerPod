@@ -176,6 +176,7 @@ def test_multi_author_regression_sources_are_not_single_person_seeds():
     roots = CURATED_SOURCES_BY_SLUG["rootsofprogress"]
     assert roots.kind == "publisher"
     assert not roots.author_name
+    assert roots.source_category == "independent_blog"
 
     after_babel = CURATED_SOURCES_BY_SLUG["after-babel"]
     assert after_babel.kind == "newsletter"
@@ -184,6 +185,7 @@ def test_multi_author_regression_sources_are_not_single_person_seeds():
     lesswrong = CURATED_SOURCES_BY_SLUG["lesswrong"]
     assert lesswrong.kind == "publisher"
     assert not lesswrong.author_name
+    assert lesswrong.source_category == "independent_blog"
 
 
 def test_curated_paywall_tiers_match_extraction_policy():
