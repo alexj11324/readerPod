@@ -292,6 +292,7 @@ async function collectBaseline(seed) {
   if (seed.domain === "vox.com" || seed.domain.endsWith(".vox.com")) return baselineVox(seed);
   if (seed.domain === "newyorker.com" || seed.domain.endsWith(".newyorker.com")) return baselineNewYorker(seed);
   if (seed.domain === "aeon.co" || seed.domain.endsWith(".aeon.co")) return baselineAeon(seed);
+  if (seed.domain === "theatlantic.com" || seed.domain.endsWith(".theatlantic.com")) return baselineAtlantic(seed);
   return baselineGeneric(seed);
 }
 
@@ -489,6 +490,107 @@ async function baselineAeon(seed) {
     exhaustive,
     baseline_partial_reason: exhaustive ? null : `walk incomplete: ${failure || "budget exhausted"}`,
     expected_count: exhaustive ? urls.length : (urls.length > 0 ? urls.length : null),
+    expected_urls: urls,
+    walk_failure: failure,
+  };
+}
+
+
+// --- Independent Atlantic baseline: SSR runtime-config key + AuthorLatestPage cursor chain ---
+// Contract verified live 2026-12-11: SSR exposes GRAPHQL_API_URL/GRAPHQL_API_KEY public
+// frontend config; river edges carry exact authors[].displayName. Independent
+// reimplementation — zero pipeline imports.
+
+async function baselineAtlantic(seed) {
+  const slug = authorSlugOf(seed.name);
+  const target = normNameKey(seed.name);
+  const urls = [];
+  const seen = new Set();
+  let failure = null;
+  // Step 1: SSR fetch for runtime config + first-page river.
+  let html;
+  try {
+    const resp = await fetch(`https://www.theatlantic.com/author/${slug}/`, {
+      headers: { "user-agent": "Frontend/1.0 (The Atlantic)", accept: "text/html" },
+    });
+    if (!resp.ok) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: `ssr http_${resp.status}`, expected_count: null, expected_urls: [], walk_failure: `http_${resp.status}` };
+    html = await resp.text();
+  } catch { return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "ssr fetch_error", expected_count: null, expected_urls: [], walk_failure: "fetch_error" }; }
+  const keyMatch = /GRAPHQL_API_KEY\\?":\\?"([^"\\]+)"/.exec(html) || /GRAPHQL_API_KEY[^a-zA-Z0-9]+([A-Za-z0-9_-]{8,})/.exec(html);
+  const apiKey = keyMatch ? keyMatch[1] : null;
+  if (!apiKey) {
+    return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "graphql api key not found in SSR", expected_count: null, expected_urls: [], walk_failure: "api_key_missing" };
+  }
+  const collectEdges = (edges) => {
+    for (const edge of edges || []) {
+      const node = edge?.node || {};
+      const authors = Array.isArray(node.authors) ? node.authors : [];
+      if (!authors.some((a) => normNameKey(a?.displayName) === target)) continue;
+      const url = typeof node.url === "string" ? node.url : null;
+      if (!url) continue;
+      const key = normUrl(url);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      urls.push(url);
+    }
+  };
+  // Step 2: first-page river from dehydrated urqlState.
+  let endCursor = null;
+  let hasNext = false;
+  const nm = /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
+  if (!nm) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "next_data missing", expected_count: null, expected_urls: [], walk_failure: "next_data_missing" };
+  try {
+    const nd = JSON.parse(nm[1]);
+    const urqlState = nd?.props?.pageProps?.urqlState || {};
+    for (const entry of Object.values(urqlState)) {
+      const d = typeof entry?.data === "string" ? JSON.parse(entry.data) : entry?.data;
+      const river = d?.author?.river;
+      if (river?.edges) {
+        collectEdges(river.edges);
+        endCursor = river.pageInfo?.endCursor || null;
+        hasNext = river.pageInfo?.hasNextPage === true;
+        break;
+      }
+    }
+  } catch { failure = "ssr_parse_error"; }
+  // Step 3: cursor chain via GraphQL.
+  const QUERY = "query AuthorLatestPage($slug: String!, $after: String) { author(slug: $slug) { river(first: 40, after: $after) { edges { cursor node { __typename id title dek url authors { id displayName url } datePublished } } pageInfo { hasNextPage endCursor } } } }";
+  let pages = 0;
+  const MAX_PAGES = 150;
+  while (hasNext && endCursor && pages < MAX_PAGES && !failure) {
+    pages += 1;
+    if (pages > 1) await new Promise((r) => setTimeout(r, 350));
+    try {
+      const resp = await fetch("https://graphql.theatlantic.com/", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+          "x-forwarded-host": "www.theatlantic.com",
+          "user-agent": "Frontend/1.0 (The Atlantic)",
+        },
+        body: JSON.stringify({ operationName: "AuthorLatestPage", query: QUERY, variables: { slug, after: endCursor } }),
+      });
+      if (!resp.ok) { failure = `http_${resp.status}`; break; }
+      const payload = JSON.parse(await resp.text());
+      const river = payload?.data?.author?.river;
+      if (!river) { failure = payload?.errors ? "graphql_errors" : "malformed_response"; break; }
+      collectEdges(river.edges);
+      const pi = river.pageInfo || {};
+      const newCursor = typeof pi.endCursor === "string" && pi.endCursor ? pi.endCursor : null;
+      hasNext = pi.hasNextPage === true;
+      if (hasNext && (!newCursor || newCursor === endCursor)) { failure = "cursor_not_advancing"; break; }
+      endCursor = newCursor;
+    } catch { failure = "fetch_error"; break; }
+  }
+  const exhausted = failure === null && hasNext === false && urls.length > 0;
+  return {
+    source: "independent_atlantic_graphql_author_river",
+    baseline_query: `graphql.theatlantic.com AuthorLatestPage slug=${slug}`,
+    crawl_cutoff: new Date().toISOString(),
+    exhaustive: exhausted,
+    baseline_partial_reason: exhausted ? null : `walk incomplete: ${failure || (hasNext ? "budget/chain incomplete" : "zero exact-author rows")}`,
+    expected_count: exhausted ? urls.length : (urls.length > 0 ? urls.length : null),
     expected_urls: urls,
     walk_failure: failure,
   };
