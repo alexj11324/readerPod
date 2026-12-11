@@ -9914,9 +9914,51 @@ async function enrichPersonalSiteAuthor(
   // against the publisher's own archive surface with exact-name role evidence, and
   // persist the evidence edges. Aggregation/social pages never close the loop — only
   // author-owned claims corroborated by publisher archives (or vice versa) do.
+  const fetchWithTimeoutCrossPlatform = async (url: string, init: Record<string, unknown>) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      return await fetch(url, { ...init, signal: controller.signal } as RequestInit);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   const crossPlatformEvidence: CrossPlatformEvidenceEdge[] = [];
-  if (bio) {
-    const employerClaims = extractEmployerClaims(bio);
+  // The feed channel description is usually a publication tagline, not the author-written
+  // bio carrying employer claims — the closed loop needs the About page text. Fetch it
+  // when the resolved bio yields no claims.
+  let bioForClaims = bio;
+  const initialClaims = bio ? extractEmployerClaims(bio) : [];
+  if (initialClaims.length === 0) {
+    try {
+      const origin = homepagePage?.finalUrl ? new URL(homepagePage.finalUrl).origin : `https://${domain}`;
+      for (const aboutPath of ["/about", "/about/", "/bio"]) {
+        const aboutResp = await fetchWithTimeoutCrossPlatform(`${origin}${aboutPath}`, {
+          headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
+        });
+        if (!aboutResp?.ok) continue;
+        const aboutHtml = await aboutResp.text();
+        const aboutText = aboutHtml
+          .replace(/<script[\s\S]*?<\/script>/gi, " ")
+          .replace(/<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<[^>]+>/g, " ")
+          .replace(/&[a-z]+;/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 12000);
+        if (extractEmployerClaims(aboutText).length > 0) {
+          bioForClaims = aboutText;
+          break;
+        }
+      }
+    } catch {
+      // About-page probe failure fails closed: no claims, no edges.
+    }
+  }
+  if (bioForClaims) {
+    const employerClaims = extractEmployerClaims(bioForClaims);
     const publisherCandidates = resolvePublisherCandidates(employerClaims).slice(0, 3);
     for (const candidate of publisherCandidates) {
       if (candidate.domain === domain || candidate.domain.endsWith(`.${domain}`) || domain.endsWith(`.${candidate.domain}`)) continue;
