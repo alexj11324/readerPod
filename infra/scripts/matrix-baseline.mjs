@@ -683,7 +683,7 @@ async function baselineAeon(seed) {
       pages_requested: pages,
       pages_succeeded: pages,
       terminal_page: pages,
-      stop_reason: exhausted ? "exhausted" : "bounded_walk",
+      stop_reason: exhaustive ? "exhausted" : "bounded_walk",
       last_cursor: afterCursor ?? null,
       page_size: 12,
       elapsed_ms: Date.now() - aeonWalkStarted,

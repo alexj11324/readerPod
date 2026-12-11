@@ -2162,10 +2162,22 @@ export async function saveAuthorRegistryRecord(
     const edgeSlug = normalizeAuthorKeySlug(finalRecord.display_name || finalRecord.normalized_name || "");
     if (!edgeDomain || !edgeSlug) continue;
     const edgeKey = `authors/by-publisher-edge/${edgeDomain}/${edgeSlug}.json`;
+    // Namesake-safe platform-person key: when any corroborated row carries a first-party
+    // Substack byline handle, bind it into the pointer so merge decisions can demand it —
+    // exact-name domain keys alone are namesake-unsafe.
+    const personKey = (() => {
+      for (const a of finalRecord.articles || []) {
+        const h = typeof (a as { substack_byline_handle?: string }).substack_byline_handle === "string"
+          ? (a as { substack_byline_handle?: string }).substack_byline_handle!.trim().toLowerCase()
+          : "";
+        if (h) return h;
+      }
+      return null;
+    })();
     writes.push(
       bucket.put(
         edgeKey,
-        JSON.stringify({ author_id: finalRecord.author_id, updated_at: finalRecord.updated_at }),
+        JSON.stringify({ author_id: finalRecord.author_id, updated_at: finalRecord.updated_at, ...(personKey ? { platform_person_key: personKey } : {}) }),
         jsonMeta
       )
     );
