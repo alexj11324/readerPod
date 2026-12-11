@@ -257,6 +257,13 @@ def test_catalog_source_directory_preserves_hn_algolia_adapter_and_hides_urn_fee
     assert hn["adapter"] == "hn_algolia"
     assert all(not row["feed_url"].startswith("urn:") for row in rows)
 
+    states = catalog_sync_client.get(
+        "/discover/catalog/source-states",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+    assert states.status_code == 200
+    assert all(not row["feed_url"].startswith("urn:") for row in states.json()["sources"])
+
 
 def test_catalog_sync_does_not_overwrite_operator_curated_source_metadata(catalog_sync_client):
     source = DiscoverySource.objects.create(

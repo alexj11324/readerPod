@@ -353,7 +353,11 @@ def get_discover_catalog_source_states(request: Any):
                 is_withdrawn=source.is_withdrawn,
             )
             for source in sorted(
-                DiscoverySource.objects.only("feed_url", "is_active", "is_withdrawn", "created_at"),
+                (
+                    row
+                    for row in DiscoverySource.objects.only("feed_url", "is_active", "is_withdrawn", "created_at")
+                    if _is_pollable_feed_url(row.feed_url)
+                ),
                 key=lambda row: (row.feed_url, row.created_at),
             )
         ],
