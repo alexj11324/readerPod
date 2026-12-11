@@ -1047,6 +1047,10 @@ export async function deduplicateAndMergeArticles(
   let addedCount = 0;
   for (const item of mergeItems) {
     const norm = normalizeRegistryArticle(item.raw);
+    // Excluded non-article rows (section indexes, restacks, threads) are audit concepts,
+    // never bibliography entries: hard-filter them here rather than letting a kind tag
+    // leak them into the persisted works list where clients/counts can pick them up.
+    if (norm.content_kind === "excluded_non_article") continue;
     const canonUrl = canonicalizeArticleUrlForDedup(norm.url);
     if (!canonUrl || !norm.title) continue;
     const urlHash = await sha256Hex(canonUrl);
