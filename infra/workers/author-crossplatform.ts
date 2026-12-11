@@ -68,6 +68,9 @@ const EMPLOYER_PATTERNS: Array<{ regex: RegExp; tense: EmployerClaim["tense"] }>
   { regex: /(?:\d+\s+years?\s+(?:as\s+)?(?:a\s+)?(?:staff writer|writer|columnist|correspondent|editor)\s+at)\s+(?:the\s+)?([A-Z][A-Za-z0-9.'&\- ]{2,50})/gi, tense: "historical" },
   { regex: /(?:formerly|previously|was)\s+(?:a\s+)?(?:staff writer|writer|columnist|correspondent|editor)?\s*(?:at|for|with)\s+(?:the\s+)?([A-Z][A-Za-z0-9.'&\- ]{2,50})/gi, tense: "historical" },
   { regex: /(?:still\s+)?(?:a\s+)?contributing\s+(?:writer|editor)\s+(?:at|for|with)\s+(?:the\s+)?([A-Z][A-Za-z0-9.'&\- ]{2,50})/gi, tense: "current" },
+  // Tenure phrases: "Over three years at Vox" / "five years at the Times" — word
+  // numbers included, no role token required (tenure-at is itself employment evidence).
+  { regex: /(?:over\s+|spent\s+|for\s+)?(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|several)\s+years?\s+at\s+(?:the\s+)?([A-Z][A-Za-z0-9.'&\- ]{2,50})/gi, tense: "unknown" },
   // Inverse order: "as a New York Times opinion writer" — publication precedes the role.
   { regex: /\bas\s+(?:a|an|the)\s+([A-Z][A-Za-z0-9.'&\- ]{2,50}?)\s+(?:opinion\s+|senior\s+|staff\s+|chief\s+|contributing\s+)*(?:writer|writers|columnist|correspondent|editor|reporter|journalist|critic)/g, tense: "unknown" },
 ];
