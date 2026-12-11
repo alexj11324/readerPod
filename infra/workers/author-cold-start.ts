@@ -438,6 +438,7 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "trader",
     "trading",
     "ventures",
+    "weekly",
     "world",
   ]);
   if (clean.split(/\s+/).some((token) => organizationTokens.has(token))) return true;
@@ -849,11 +850,11 @@ export async function fetchSubstackLeaderboardCandidates(options: {
               }
             }
             existing.input_priority = Math.min(existing.input_priority, candidate.input_priority);
-            const existingIsPublicationEcho = isPublicationEchoName(existing.author_name, existing.evidence);
-            const candidateIsPublicationEcho = isPublicationEchoName(candidate.author_name, candidate.evidence);
-            if (
-              ((!looksLikeNaturalPersonName(existing.author_name) || existingIsPublicationEcho) && looksLikeNaturalPersonName(candidate.author_name) && !candidateIsPublicationEcho)
-            ) {
+            const authorNameScore = (name: string, evidence: ReadonlyArray<ColdStartEvidence>): number => {
+              if (!looksLikeNaturalPersonName(name)) return 0;
+              return isPublicationEchoName(name, evidence) ? 1 : 2;
+            };
+            if (authorNameScore(candidate.author_name, candidate.evidence) > authorNameScore(existing.author_name, existing.evidence)) {
               existing.author_name = candidate.author_name;
             }
             if ((candidate.original_rank || 9999) < (existing.original_rank || 9999)) {
@@ -1052,7 +1053,7 @@ export function selectColdStartCandidates(
     if (
       (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain) ||
         hasPublicationStyledEvidenceName(candidate) ||
-        isPublicationEchoName(candidate.author_name, candidate.evidence)) &&
+        (isPublicationEchoName(candidate.author_name, candidate.evidence) && !looksLikeNaturalPersonName(candidate.author_name))) &&
       !hasVerifiedPersonalPseudonymEvidence(candidate)
     ) {
       rejected.push(rejectCandidate(candidate, "organization_or_publication_not_natural_person"));

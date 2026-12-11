@@ -563,6 +563,29 @@ describe("author cold-start selection", () => {
   });
 
 
+  it("does not reject a verified Substack writer whose newsletter uses their full name", () => {
+    const result = selectColdStartCandidates(
+      [{
+        seed_key: "substack:roxanegay.substack.com:roxane gay",
+        author_name: "Roxane Gay",
+        primary_domain: "roxanegay.substack.com",
+        primary_category: "substack",
+        discovery_channel: "substack_leaderboard_paid",
+        feed_url: "https://roxanegay.substack.com/feed",
+        evidence: [
+          { kind: "substack_leaderboard", title: "Roxane Gay", url: "https://substack.com/leaderboard/culture" },
+          { kind: "author_feed", title: "Roxane Gay", url: "https://roxanegay.substack.com/feed" },
+        ],
+        input_priority: 1,
+      }],
+      { traditional_media: 0, substack: 1, medium: 0, independent_blog: 0, x_articles: 0 },
+      1
+    );
+    assert.deepEqual(result.selected.map((entry) => entry.author_name), ["Roxane Gay"]);
+    assert.equal(result.rejected.length, 0);
+  });
+
+
   it("does not let unresolved exact-name cross-domain duplicates consume first-wave slots", () => {
     const candidate = (name, category, rank, domain) => ({
       seed_key: `${category}:${domain}:${name.toLowerCase().replaceAll(" ", "-")}`,
