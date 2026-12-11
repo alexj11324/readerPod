@@ -357,7 +357,12 @@ async function main() {
         // Dedupe key scoped by platform: same canonical person across DIFFERENT domains is
         // cross-platform evidence that must remain separate rows (the matrix measures
         // per-platform recall). Only true same-platform alias duplicates collapse.
-        const dedupeKey = `${rec.author_id || key}::${rec.domain || ""}`;
+        // Platform scope comes from the composite KEY itself, never rec.domain: alias
+        // composite copies serialize the canonical winner's domain in every copy, so
+        // rec.domain is identical across platforms and would silently collapse the
+        // cross-platform evidence rows the matrix measures.
+        const keyDomain = key.replace("authors/by-key/", "").split("::")[0] || rec.domain || "";
+        const dedupeKey = `${rec.author_id || key}::${keyDomain}`;
         if (seenAuthorIds.has(dedupeKey)) continue;
         seenAuthorIds.add(dedupeKey);
         const articles = Array.isArray(rec.articles) ? rec.articles : [];

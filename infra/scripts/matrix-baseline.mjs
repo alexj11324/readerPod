@@ -796,14 +796,27 @@ function compare(seed, baseline, persistedAuthors) {
             url: a.url || null,
             title: a.title || null,
             verified: a.x_article_verified === true,
+            exact_match_reason: "user_id_scoped_timeline_enumeration",
           }))
+      : undefined,
+    x_scope_identity: seed.domain === "x.com" && match
+      ? {
+          handle: seed.handle || null,
+          resolved_uid: match.x_user_id || match.x_user_uid || null,
+        }
       : undefined,
     x_enumeration_matches_seed_count: seed.domain === "x.com" && match
       ? (() => {
           const entities = new Set(
             (match.articles || []).filter((a) => a.content_kind === "x_article" && a.x_article_id).map((a) => a.x_article_id)
           );
-          const declared = typeof match.x_user_seed_tweet_count === "number" ? match.x_user_seed_tweet_count : null;
+          // Official total lives on the corroborated x.com cross-platform edge as
+          // recall_official_total (17 GitHub / 85 X / 3 Balaji / 0 Sven), never on the record root.
+          const edge = (match.cross_platform_evidence || []).find((e) =>
+            String(e?.publisher_domain || "").toLowerCase() === "x.com" && typeof e?.recall_official_total === "number"
+          );
+          const declared = edge ? edge.recall_official_total
+            : typeof match.x_user_seed_tweet_count === "number" ? match.x_user_seed_tweet_count : null;
           return declared === null ? null : declared === entities.size;
         })()
       : undefined,
