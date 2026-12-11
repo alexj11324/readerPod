@@ -236,11 +236,42 @@ test("uses notable-work official sites to disambiguate a fuller-name author iden
       });
     };
 
-    const identity = await lookupWikidataAuthorIdentity("Scott Alexander", { domain: "astralcodexten.com" });
+    const identity = await lookupWikidataAuthorIdentity("Scott Alexander", { domain: "astralcodexten.com", allowWorkDomainDisambiguation: true });
     assert.equal(identity.qid, "Q2");
     assert.equal(identity.ambiguous, false);
     assert.deepEqual(identity.notableWorkWebsites, ["https://www.slatestarcodex.com/", "https://astralcodexten.com"]);
     assert.ok(identity.sameAs.includes("https://x.com/slatestarcodex"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test("does not replace an exact author match through shared-publisher work domain evidence", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const exactAuthor = wikidataEntity({ id: "Q1", label: "Jane Writer" });
+    const publisherFigure = wikidataEntity({ id: "Q2", label: "Jane Writer Smith" });
+    publisherFigure.claims.P800 = [{ mainsnak: { datavalue: { value: { id: "Q3" } } } }];
+    const magazine = wikidataEntity({ id: "Q3", label: "Shared Magazine", human: false, official: "https://shared-publisher.example" });
+    magazine.claims.P31 = [{ mainsnak: { datavalue: { value: { id: "Q41298" } } } }];
+    globalThis.fetch = async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.url);
+      if (url.searchParams.get("action") === "wbsearchentities") {
+        return Response.json({ search: [{ id: "Q1" }, { id: "Q2" }] });
+      }
+      return Response.json({
+        entities: {
+          Q1: exactAuthor,
+          Q2: publisherFigure,
+          Q3: magazine,
+        },
+      });
+    };
+
+    const identity = await lookupWikidataAuthorIdentity("Jane Writer", { domain: "shared-publisher.example" });
+    assert.equal(identity.qid, "Q1");
+    assert.equal(identity.ambiguous, false);
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -155,9 +155,30 @@ function entityExactNameMatches(entity: WikidataEntity, normalizedTarget: string
   );
 }
 
+function identityNameTokens(value: string): string[] {
+  return normalizeIdentityName(value).split(/\s+/).filter(Boolean);
+}
+
+function tokenPrefixMatches(shorter: string[], longer: string[]): boolean {
+  return shorter.length >= 2 && shorter.length <= longer.length && shorter.every((token, index) => token === longer[index]);
+}
+
+function entityCompatibleNameMatches(entity: WikidataEntity, normalizedTarget: string): boolean {
+  if (entityExactNameMatches(entity, normalizedTarget)) return true;
+  const targetTokens = normalizedTarget.split(/\s+/).filter(Boolean);
+  const names = [
+    entity?.labels?.en?.value,
+    ...(Array.isArray(entity?.aliases?.en) ? entity.aliases.en.map((alias) => alias?.value) : []),
+  ].filter((value): value is string => typeof value === "string" && Boolean(value.trim()));
+  return names.some((name) => {
+    const candidateTokens = identityNameTokens(name);
+    return tokenPrefixMatches(targetTokens, candidateTokens) || tokenPrefixMatches(candidateTokens, targetTokens);
+  });
+}
+
 export async function lookupWikidataAuthorIdentity(
   authorName: string,
-  options: { domain?: string | null } = {}
+  options: { domain?: string | null; allowWorkDomainDisambiguation?: boolean } = {}
 ): Promise<WikidataAuthorIdentity | null> {
   const cleanAuthor = authorName.trim();
   const normalizedTarget = normalizeIdentityName(cleanAuthor);
@@ -218,7 +239,7 @@ export async function lookupWikidataAuthorIdentity(
   // accept that partial match on name similarity alone: require a notable-work official website
   // that exactly matches the publisher/domain being enriched. This also disambiguates exact-name
   // namesakes when the domain itself is strong bibliographic evidence.
-  if (targetHost && humanEntities.length > 0) {
+  if (options.allowWorkDomainDisambiguation && targetHost && humanEntities.length > 0) {
     const candidateWorkIds = Array.from(new Set(
       humanEntities.flatMap((candidate) => entityIdClaimValues(candidate, "P800"))
     )).slice(0, 40);
@@ -231,6 +252,7 @@ export async function lookupWikidataAuthorIdentity(
       });
       notableWorkEntities = (objectRecord(objectRecord(workResponse)?.entities) as Record<string, WikidataEntity | undefined> | null) || {};
       const corroborated = humanEntities.filter((candidate) =>
+        entityCompatibleNameMatches(candidate, normalizedTarget) &&
         entityIdClaimValues(candidate, "P800").some((workId) => {
           const work = notableWorkEntities[workId];
           return stringClaimValues(work || {}, "P856").some((url) => normalizeIdentityHost(url) === targetHost);
