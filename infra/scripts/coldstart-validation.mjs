@@ -15,7 +15,8 @@
 //   COLD_START_SUMMARY_PATH    where to write the final summary JSON.
 //   COLD_START_PROGRESS_PATH   where to write periodic progress JSON.
 //   COLD_START_VALIDATION_WORKERS  enrichment concurrency (default 4).
-//   COLD_START_VALIDATION_NAMES    pipe-separated "Name|domain" entries; when set,
+//   COLD_START_VALIDATION_NAMES    pipe-separated entries, each "Name@domain" or
+//                                  "Display Name (@handle)@x.com"; when set,
 //                              skips selection and enriches just those authors
 //                              (single-author regression mode).
 //   COLD_START_TRIGGER         trigger label recorded on enrich jobs
@@ -222,7 +223,12 @@ async function main() {
       const at = entry.lastIndexOf("@");
       const authorName = at > 0 ? entry.slice(0, at).trim() : "";
       const domain = at > 0 ? entry.slice(at + 1).trim() : "";
-      if (!authorName || !domain) continue;
+      if (!authorName || !domain) {
+        // Invalid seed entries must never silently skip: a dropped entry produces
+        // total=0 artifacts that look like pipeline failure but are input-format bugs.
+        console.error(`FATAL: invalid COLD_START_VALIDATION_NAMES entry ${JSON.stringify(entry)} — expected "Name@domain" or "Name (@handle)@x.com"`);
+        process.exit(2);
+      }
       const handleMatch = authorName.match(/\((@?[A-Za-z0-9_]{1,15})\)\s*$/);
       queue.push({
         body: {
