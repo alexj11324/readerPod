@@ -670,16 +670,78 @@ for (const seed of seeds) {
   const baseline = await collectBaseline(seed);
   rows.push({ ...compare(seed, baseline, persisted), crawl_cutoff: cutoff });
 }
+// --- Person-level aggregation ---
+// Canonical person key = normalized natural-person name. Cross-platform seed rows for
+// the same person are evidence rows underneath one person object — never extra sample
+// slots. Person-level recall/precision aggregates per-platform truth WITHOUT averaging
+// away a failed platform: any platform with missing rows or a non-exhaustive baseline
+// is reported explicitly in failed_platforms/partial_platforms.
+function personKeyOf(name) {
+  return String(name || "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+const personMap = new Map();
+for (const row of rows) {
+  const key = personKeyOf(row.author);
+  if (!personMap.has(key)) {
+    personMap.set(key, {
+      canonical_person_key: key,
+      display_name: row.author,
+      platform_rows: [],
+      distinct_platforms: [],
+      person_recall_min: null, // worst platform recall — a failed platform is never hidden by the mean
+      person_precision_positive_zero_failures: 0,
+      failed_platforms: [],
+      partial_platforms: [],
+      all_platforms_exhaustive: true,
+    });
+  }
+  const person = personMap.get(key);
+  person.platform_rows.push({
+    domain: row.domain,
+    baseline_source: row.baseline.source,
+    baseline_query: row.baseline.baseline_query,
+    crawl_cutoff: row.crawl_cutoff,
+    exhaustive: row.baseline_exhaustive,
+    expected_count: row.expected_count,
+    observed_in_scope: row.observed_count_in_scope,
+    observed_cross_source: row.observed_count_cross_source,
+    missing_urls: row.missing_urls,
+    extra_urls: row.extra_urls,
+    recall: row.recall_vs_baseline,
+    precision_positive_zero: row.precision_positive_zero,
+    persisted_found: row.persisted_found,
+  });
+  if (!person.distinct_platforms.includes(row.domain)) person.distinct_platforms.push(row.domain);
+  if (row.recall_vs_baseline !== null) {
+    person.person_recall_min = person.person_recall_min === null
+      ? row.recall_vs_baseline
+      : Math.min(person.person_recall_min, row.recall_vs_baseline);
+  }
+  if (row.missing_urls.length > 0) person.failed_platforms.push(row.domain);
+  if (!row.baseline_exhaustive) {
+    person.partial_platforms.push(row.domain);
+    person.all_platforms_exhaustive = false;
+  }
+  if (row.precision_positive_zero === false) person.person_precision_positive_zero_failures += 1;
+}
+const persons = [...personMap.values()];
 const artifact = {
   generated_at: cutoff,
   seed_count: seeds.length,
+  distinct_person_count: persons.length,
   rows,
+  persons,
   summary: {
-    authors_with_exhaustive_baseline: rows.filter((r) => r.baseline_exhaustive).length,
-    authors_missing_rows: rows.filter((r) => r.missing_urls.length > 0).length,
+    distinct_persons: persons.length,
+    persons_all_platforms_exhaustive: persons.filter((p) => p.all_platforms_exhaustive).length,
+    persons_with_failed_platform: persons.filter((p) => p.failed_platforms.length > 0).length,
+    persons_with_partial_platform: persons.filter((p) => p.partial_platforms.length > 0).length,
     positive_zero_precision_failures: rows.filter((r) => r.precision_positive_zero === false).length,
     mean_recall: rows.filter((r) => r.recall_vs_baseline !== null).length > 0
       ? rows.filter((r) => r.recall_vs_baseline !== null).reduce((a, r) => a + r.recall_vs_baseline, 0) / rows.filter((r) => r.recall_vs_baseline !== null).length
+      : null,
+    min_person_recall: persons.filter((p) => p.person_recall_min !== null).length > 0
+      ? Math.min(...persons.filter((p) => p.person_recall_min !== null).map((p) => p.person_recall_min))
       : null,
   },
 };
