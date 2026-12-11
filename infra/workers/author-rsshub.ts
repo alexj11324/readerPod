@@ -712,6 +712,36 @@ export function isFeedAuthoredByTarget(
   return false;
 }
 
+/**
+ * Channel metadata is author profile evidence only when the channel itself is owned by or
+ * scoped to that writer. A mixed publisher feed can be a valid work source because one entry
+ * carries the target byline while its description/image still describe the publication, not the person.
+ */
+export function feedChannelMetadataBelongsToAuthor(
+  parsed: ParsedFeedDocument,
+  authorName?: string | null,
+  options?: { profileScopedFeedUrl?: boolean }
+): boolean {
+  const target = (authorName || "").trim();
+  if (!target) return false;
+  const normalizedTarget = normalizedAuthorNameForFeed(target);
+  if (!normalizedTarget) return false;
+  if ((parsed.channelIdentityNames || []).some((name) => normalizedAuthorNameForFeed(name) === normalizedTarget)) {
+    return true;
+  }
+  if ((parsed.authorName || "").trim() && authorNamesMatchForFeed(target, parsed.authorName || "", {
+    feedUrl: parsed.feedUrl,
+    channelIdentityNames: parsed.channelIdentityNames,
+  })) {
+    return true;
+  }
+  return Boolean(
+    parsed.title &&
+      authorChannelTitleMatchesTarget(target, parsed.title) &&
+      (options?.profileScopedFeedUrl === true || isAuthorScopedFeedUrl(parsed.feedUrl, target))
+  );
+}
+
 function layer1ArticleMatchesTargetByline(
   article: Layer1Article,
   input: {

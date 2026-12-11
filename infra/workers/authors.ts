@@ -20,6 +20,7 @@ import {
   discoverAlternateFeedUrlsFromHtml,
   discoverAuthorViaLayer1,
   fetchAndParseFeed,
+  feedChannelMetadataBelongsToAuthor,
   feedUrlMatchesProfilePrefix,
   isAuthorScopedFeedUrl,
   isFeedAuthoredByTarget,
@@ -6658,9 +6659,10 @@ async function enrichXAuthor(
     .slice(0, 5);
   const seedNativeFeeds = await fetchVerifiedSeedNativeFeeds(seedNativeFeedUrls, displayName, false, feedUrl);
   for (const seedNativeFeed of seedNativeFeeds) {
+    const seedChannelMetadataIsAuthor = feedChannelMetadataBelongsToAuthor(seedNativeFeed, displayName);
     if (!feedUrl) feedUrl = seedNativeFeed.feedUrl;
-    if (!bio && seedNativeFeed.bio) bio = seedNativeFeed.bio;
-    if (!avatarUrl && seedNativeFeed.avatarUrl && !isLikelyLogoOrIconImageUrl(seedNativeFeed.avatarUrl, true)) {
+    if (!bio && seedChannelMetadataIsAuthor && seedNativeFeed.bio) bio = seedNativeFeed.bio;
+    if (!avatarUrl && seedChannelMetadataIsAuthor && seedNativeFeed.avatarUrl && !isLikelyLogoOrIconImageUrl(seedNativeFeed.avatarUrl, true)) {
       avatarUrl = seedNativeFeed.avatarUrl;
       source = "native_rss_feed";
     }
@@ -8037,9 +8039,10 @@ async function enrichMultiAuthorWriter(
     layer1.feedUrl
   );
   for (const seedNativeFeed of seedNativeFeeds) {
+    const seedChannelMetadataIsAuthor = feedChannelMetadataBelongsToAuthor(seedNativeFeed, rawAuthor);
     if (!feedUrl) feedUrl = seedNativeFeed.feedUrl;
-    if (!bio && seedNativeFeed.bio) bio = seedNativeFeed.bio;
-    if (!avatarUrl && seedNativeFeed.avatarUrl && !isBlockedAuthorAvatar(seedNativeFeed.avatarUrl)) {
+    if (!bio && seedChannelMetadataIsAuthor && seedNativeFeed.bio) bio = seedNativeFeed.bio;
+    if (!avatarUrl && seedChannelMetadataIsAuthor && seedNativeFeed.avatarUrl && !isBlockedAuthorAvatar(seedNativeFeed.avatarUrl)) {
       avatarUrl = seedNativeFeed.avatarUrl;
       source = "native_rss_feed";
     }
@@ -8791,9 +8794,10 @@ async function enrichPersonalSiteAuthor(
   );
   const seedSourceFeeds: AuthorSourceFeedReference[] = [];
   for (const seedNativeFeed of seedNativeFeeds) {
+    const seedChannelMetadataIsAuthor = feedChannelMetadataBelongsToAuthor(seedNativeFeed, rawAuthor);
     if (!feedUrl) feedUrl = seedNativeFeed.feedUrl;
-    if (!bio && seedNativeFeed.bio) bio = seedNativeFeed.bio;
-    if (!avatarUrl && seedNativeFeed.avatarUrl) {
+    if (!bio && seedChannelMetadataIsAuthor && seedNativeFeed.bio) bio = seedNativeFeed.bio;
+    if (!avatarUrl && seedChannelMetadataIsAuthor && seedNativeFeed.avatarUrl) {
       avatarUrl = seedNativeFeed.avatarUrl;
       source = "native_rss_feed";
     }

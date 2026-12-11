@@ -7,6 +7,7 @@ import {
   deriveProfileUrlFromAuthorFeedUrl,
   discoverAuthorViaLayer1,
   extractFeedItemCoverImage,
+  feedChannelMetadataBelongsToAuthor,
   fetchAndParseFeedWithPagination,
   filterParsedFeedArticlesForTargetByline,
   isFeedAuthoredByTarget,
@@ -605,6 +606,39 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     );
     assert.deepEqual(parsed?.articles.map((article) => article.title), ["Target essay"]);
     assert.equal(isFeedAuthoredByTarget(parsed, "Target Author"), true);
+  });
+
+  it("does not treat mixed publisher channel metadata as the minority writer's profile metadata", () => {
+    const mixedRss = buildRssPageXml({
+      channelTitle: "Roots-like Publisher",
+      items: [
+        { title: "Guest essay", url: "https://publisher.example/guest", author: "Guest Writer" },
+        { title: "Target essay", url: "https://publisher.example/target-essay", author: "Target Author" },
+      ],
+    });
+    const mixedParsed = parseFeedDocument(
+      mixedRss,
+      "https://publisher.example/feed.xml",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(mixedParsed, "Target Author"), true);
+    assert.equal(feedChannelMetadataBelongsToAuthor(mixedParsed, "Target Author"), false);
+
+    const ownedRss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Stories by Target Author - Medium</title>
+      <item><title>Owned essay</title><link>https://medium.com/@targetauthor/owned-essay</link><dc:creator>Target Author</dc:creator></item>
+    </channel></rss>`;
+    const ownedParsed = parseFeedDocument(
+      ownedRss,
+      "https://medium.com/feed/@targetauthor",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(ownedParsed, "Target Author"), true);
+    assert.equal(feedChannelMetadataBelongsToAuthor(ownedParsed, "Target Author"), true);
   });
 
   it("does not let exact channel copyright override conflicting signed writers or attribute unsigned rows", () => {
