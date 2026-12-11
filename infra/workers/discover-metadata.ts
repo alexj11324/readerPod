@@ -87,7 +87,7 @@ async function readJsonObject<T>(bucket: R2Bucket, key: string): Promise<R2Read<
   }
 }
 
-function conditionalWriteOptions(object: R2ObjectBody | null): R2PutOptions {
+export function conditionalWriteOptions(object: R2ObjectBody | null): R2PutOptions {
   const etag = object?.etag || object?.httpEtag?.replace(/^W\//, "");
   return {
     httpMetadata: JSON_METADATA,

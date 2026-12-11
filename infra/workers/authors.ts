@@ -12993,6 +12993,45 @@ export async function handleAuthorEnrichQueue(
     const resolveEnv = authorResolveEnvironmentForQueueTrigger(regEnv as AuthorResolveEnv, msg.trigger, {
       disablePaidFallback: msg.disablePaidFallback === true,
     });
+    // Same-author in-flight lease backed by R2 CAS (create-if-absent / etagMatches, same
+    // primitive as discover-metadata task records). Pre-enqueued initial + delayed revalidate
+    // messages can become visible concurrently under production queue semantics; overlap must
+    // become reschedule, never duplicate concurrent read-merge-write enrichment. Contention
+    // throws into the batch retry path (production-shaped requeue). Freshness (30min) bounds
+    // crash residue so a dead worker never permanently suppresses revalidation.
+    const leaseToken = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const leaseKeyId = msg.authorId ?? (await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null));
+    const leaseKey = `authors/enrich-leases/v1/${leaseKeyId}.json`;
+    const leaseBucket = resolveEnv.CONTENT_BUCKET;
+    const readLeaseJson = async (obj: { text(): Promise<string> } | null) => {
+      if (!obj) return null;
+      try { return JSON.parse(await obj.text()); } catch { return null; }
+    };
+    let leaseHeld = false;
+    if (leaseBucket) {
+      const nowMs = Date.now();
+      const freshMs = 30 * 60 * 1000;
+      const priorObj = await leaseBucket.get(leaseKey).catch(() => null);
+      const prior = await readLeaseJson(priorObj);
+      if (prior && typeof prior.started_ms === "number" && nowMs - prior.started_ms < freshMs) {
+        throw new Error(`author_enrich_lease_contention:${leaseKeyId}`);
+      }
+      const putResult = await leaseBucket.put(
+        leaseKey,
+        JSON.stringify({ token: leaseToken, started_ms: nowMs, trigger: msg.trigger || null }),
+        conditionalWriteOptions(priorObj)
+      ).catch(() => null);
+      if (putResult === null) {
+        throw new Error(`author_enrich_lease_contention:${leaseKeyId}`);
+      }
+      leaseHeld = true;
+    }
+    const releaseLease = async () => {
+      if (!leaseBucket || !leaseHeld) return;
+      const rb = await readLeaseJson(await leaseBucket.get(leaseKey).catch(() => null));
+      if (rb && rb.token === leaseToken) await leaseBucket.delete(leaseKey).catch(() => {});
+    };
+    try {
     // Skip redundant re-enrichment when a fresh (<24h) Registry record already exists.
     // Manual force-refresh jobs bypass this check, but strategy-upgrade incomplete revalidation
     // must still stop if a concurrent run has already written a current-version terminal record.
@@ -13089,6 +13128,9 @@ export async function handleAuthorEnrichQueue(
           { ctx: execCtx }
         );
       }
+    }
+    } finally {
+      await releaseLease();
     }
   });
 }
@@ -13342,4 +13384,5 @@ export async function handleAuthorBatchLookup(
     },
   });
 }
+import { conditionalWriteOptions } from "./discover-metadata";
 
