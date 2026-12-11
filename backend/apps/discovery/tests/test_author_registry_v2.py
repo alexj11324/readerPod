@@ -1858,6 +1858,9 @@ def test_author_cold_start_catalog_candidates_worker_only_and_auditable(author_a
         "https://medium.com/feed/tag/technology",
     }
     assert body["category_counts"] == {"independent_blog": 1, "medium": 1, "traditional_media": 1}
+    assert body["source_category_by_domain"]["longreads.com"] == "independent_blog"
+    assert body["source_category_by_domain"]["medium.com"] == "medium"
+    assert body["source_category_by_domain"]["traditional.example"] == "traditional_media"
 
     for index, name in enumerate(["Ben Writer", "Carla Writer", "Dana Writer"], start=1):
         add_item(

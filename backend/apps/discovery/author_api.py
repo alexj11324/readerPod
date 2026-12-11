@@ -17,7 +17,12 @@ from apps.accounts.auth import ClerkBearerAuth, _extract_header, _get_worker_sha
 from apps.accounts.models import UserProfile
 from apps.discovery.api import optional_clerk_auth
 from apps.discovery.author_enrichment import enrich_author
-from apps.discovery.models import ArticleDiscoveryEvidence, AuthorProfile, CatalogItem
+from apps.discovery.models import (
+    ArticleDiscoveryEvidence,
+    AuthorProfile,
+    CatalogItem,
+    DiscoverySource,
+)
 from apps.discovery.registry import (
     DEFAULT_AUTHOR_PAGE_SIZE,
     MAX_AUTHOR_PAGE_SIZE,
@@ -178,6 +183,7 @@ class AuthorColdStartCatalogCandidatesResponseSchema(Schema):
     candidate_count: int
     category_counts: dict[str, int]
     candidates: list[AuthorColdStartCatalogCandidateSchema]
+    source_category_by_domain: dict[str, str] = Field(default_factory=dict)
 
 
 
@@ -503,6 +509,31 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
             category_counts[category] = category_counts.get(category, 0) + 1
     candidates.sort(key=_candidate_sort_key)
     page_limit = max(1, min(5000, int(limit)))
+
+    category_priority = {
+        DiscoverySource.SourceCategory.X_ARTICLES: 60,
+        DiscoverySource.SourceCategory.SUBSTACK: 50,
+        DiscoverySource.SourceCategory.MEDIUM: 50,
+        DiscoverySource.SourceCategory.TRADITIONAL_MEDIA: 40,
+        DiscoverySource.SourceCategory.CROSS_MEDIA_CURATED: 30,
+        DiscoverySource.SourceCategory.TECH_COMMUNITY: 20,
+        DiscoverySource.SourceCategory.PODCAST_EPISODES: 10,
+        DiscoverySource.SourceCategory.INDEPENDENT_BLOG: 0,
+    }
+    source_category_by_domain: dict[str, str] = {}
+    source_category_rank: dict[str, int] = {}
+    for source in DiscoverySource.objects.filter(is_withdrawn=False).only("feed_url", "site_domain", "source_category"):
+        # Author-bibliography URNs are provenance channels, not publication-category truth.
+        if urlsplit(source.feed_url).scheme not in {"http", "https"}:
+            continue
+        host = normalize_domain(source.site_domain) or normalize_domain(source.feed_url)
+        if not host:
+            continue
+        rank = category_priority.get(source.source_category, 0)
+        if host not in source_category_by_domain or rank >= source_category_rank.get(host, -1):
+            source_category_by_domain[host] = source.source_category
+            source_category_rank[host] = rank
+
     return Status(
         200,
         AuthorColdStartCatalogCandidatesResponseSchema(
@@ -510,6 +541,7 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
             candidate_count=len(candidates),
             category_counts=dict(sorted(category_counts.items())),
             candidates=candidates[:page_limit],
+            source_category_by_domain=dict(sorted(source_category_by_domain.items())),
         ),
     )
 
