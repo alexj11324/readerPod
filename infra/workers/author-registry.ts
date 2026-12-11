@@ -989,8 +989,15 @@ function mergeRegistryArticlePair(
     norm.x_article_verified === true &&
     /\/status\//i.test(prev.url) &&
     /\/article\//i.test(norm.url);
+  // URL-shaped titles are extraction-failure placeholders, not metadata: when one side
+  // carries a real adapter/extracted title, it always outranks the placeholder regardless
+  // of merge order. Same-shape ties keep first-write precedence.
+  const prevTitleUrlShaped = /^https?:\/\//i.test((prev.title || "").trim());
+  const normTitleUrlShaped = /^https?:\/\//i.test((norm.title || "").trim());
+  const mergedTitle = prevTitleUrlShaped && !normTitleUrlShaped ? norm.title : prev.title;
   return {
     ...prev,
+    title: mergedTitle,
     url: preferIncomingUrl ? norm.url : prev.url,
     published_at: prev.published_at ?? norm.published_at,
     summary: prev.summary ?? norm.summary,
