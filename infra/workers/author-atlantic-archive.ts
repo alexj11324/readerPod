@@ -416,6 +416,26 @@ export async function walkPublisherDeepArchive(options: {
       return null;
     }
   }
+  if (options.publisherDomain === "aeon.co") {
+    const slugMatch = /\/users\/([^/?#]+)/.exec(options.archiveUrl);
+    if (!slugMatch) return null;
+    try {
+      const { walkAeonAuthorArchive } = await import("./author-aeon-archive");
+      const walk = await walkAeonAuthorArchive({
+        authorSlug: slugMatch[1],
+        authorDisplayName: options.authorDisplayName,
+      });
+      return {
+        works: walk.works,
+        exhausted: walk.exhausted,
+        lastCursor: null,
+        failure: walk.failure === null ? "none" : /^http_(404|410)$/.test(walk.failure) ? "definitive" : "transient",
+        adapter: "aeon_ssr_author_page",
+      };
+    } catch {
+      return null;
+    }
+  }
   if (options.publisherDomain === "theatlantic.com") {
     const slugMatch = /\/author\/([^/?#]+)/.exec(options.archiveUrl);
     if (!slugMatch) return null;
