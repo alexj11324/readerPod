@@ -704,6 +704,12 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     ...(Array.isArray(article.byline_authors) && article.byline_authors.length > 0
       ? { byline_authors: article.byline_authors.map((name) => String(name).trim()).filter(Boolean).slice(0, 10) }
       : {}),
+    // Exact shallow-card evidence must survive normalization: attribution healing and
+    // precision accounting distinguish evidence-backed rows from unattributed rows by
+    // this field — stripping it makes provenance invisible after persistence.
+    ...(typeof (article as { author_name?: string }).author_name === "string" && (article as { author_name?: string }).author_name!.trim()
+      ? { author_name: (article as { author_name?: string }).author_name!.trim() }
+      : {}),
     ...(cleanEvidenceUrl ? { evidence_url: cleanEvidenceUrl } : {}),
     ...(cleanEvidenceSourceUrl ? { evidence_source_url: cleanEvidenceSourceUrl } : {}),
     ...(article.x_article_verified === true ? { x_article_verified: true } : {}),
