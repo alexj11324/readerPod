@@ -31,6 +31,28 @@ const CATEGORY_ORDER = [
 
 type ColdStartCategory = (typeof CATEGORY_ORDER)[number];
 
+const COLD_START_INCOMPLETE_REVALIDATE_DELAY_SECONDS = 30 * 60;
+
+type ColdStartEnrichJob = Parameters<typeof enqueueAuthorEnrichJob>[1];
+
+async function enqueueColdStartInitialAndRevalidate(
+  env: AuthorRegistryEnv | undefined,
+  job: ColdStartEnrichJob
+): Promise<Awaited<ReturnType<typeof enqueueAuthorEnrichJob>>> {
+  const queued = await enqueueAuthorEnrichJob(env, job);
+  if (!queued.enqueued) return queued;
+  // Cold-start harvesting must not treat a 429/timeout-ridden first pass as terminal. Queue
+  // one bounded delayed revalidation wave; the consumer skips it if the record is terminal or complete.
+  await enqueueAuthorEnrichJob(env, {
+    ...job,
+    trigger: "incomplete_revalidate",
+    forceRefresh: false,
+    bypassDedup: true,
+    delaySeconds: COLD_START_INCOMPLETE_REVALIDATE_DELAY_SECONDS,
+  });
+  return queued;
+}
+
 type FetchLike = typeof fetch;
 
 export interface ColdStartRunOptions {
@@ -3875,7 +3897,7 @@ export async function runColdStartAuthorSelection(
         continue;
       }
 
-      const queued = await enqueueAuthorEnrichJob(env, {
+      const queued = await enqueueColdStartInitialAndRevalidate(env, {
         authorId: record.author_id,
         domain: candidate.primary_domain,
         authorName: candidate.author_name,
@@ -3909,7 +3931,7 @@ export async function runColdStartAuthorSelection(
     }
 
     const authorId = await computeCompositeAuthorId(candidate.primary_domain, candidate.author_name, false, candidate.handle);
-    const queued = await enqueueAuthorEnrichJob(env, {
+    const queued = await enqueueColdStartInitialAndRevalidate(env, {
       authorId,
       domain: candidate.primary_domain,
       authorName: candidate.author_name,

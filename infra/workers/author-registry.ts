@@ -2312,6 +2312,8 @@ export async function enqueueAuthorEnrichJob(
     dedupTtlMs?: number;
     /** Explicit user-initiated refresh may bypass dedup; automatic force refreshes may not. */
     bypassDedup?: boolean;
+    /** Cloudflare Queue delivery delay, used for bounded transient-incomplete revalidation waves. */
+    delaySeconds?: number;
   },
   _ctx?: ExecutionContext
 ): Promise<{ enqueued: boolean; reason: string; idempotencyKey?: string; dedupStatus?: "completed" | "failed" | "queued" }> {
@@ -2374,7 +2376,7 @@ export async function enqueueAuthorEnrichJob(
   };
 
   try {
-    await queue.send(message);
+    await queue.send(message, job.delaySeconds ? { delaySeconds: job.delaySeconds } : undefined);
     if (bucket) {
       // Dedup state is part of the cost guard, not an optional cache write. Await it so an
       // immediate repeated trigger cannot slip through before the negative-cache object exists.

@@ -59,10 +59,13 @@ function createMemoryR2() {
 
 function createMemoryQueue() {
   const sent = [];
+  const sentOptions = [];
   return {
     sent,
-    async send(message) {
+    sentOptions,
+    async send(message, options) {
       sent.push(message);
+      sentOptions.push(options);
     },
   };
 }
@@ -767,7 +770,9 @@ describe("author cold-start selection", () => {
     assert.equal(manifest.input_counts.medium_tag_rss, 1);
     assert.equal(manifest.ledger_candidate_counts.medium_tag_rss, 1);
     assert.equal(manifest.entries[0]?.author_name, "Jane Writer");
-    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent.length, 2);
+    assert.deepEqual(queue.sent.map((message) => message.trigger), ["cold_start", "incomplete_revalidate"]);
+    assert.equal(queue.sentOptions[1]?.delaySeconds, 1800);
   });
 
   it("does not reuse a source ledger when that discovery channel is disabled", async () => {
@@ -858,10 +863,12 @@ describe("author cold-start selection", () => {
     assert.equal(manifest.selected_count, 3);
     assert.equal(manifest.queued_count, 3);
     assert.equal(manifest.queue_failed_count, 0);
-    assert.equal(queue.sent.length, 3);
-    assert.ok(queue.sent.every((message) => message.trigger === "cold_start"));
+    assert.equal(queue.sent.length, 6);
+    assert.equal(queue.sent.filter((message) => message.trigger === "cold_start").length, 3);
+    assert.equal(queue.sent.filter((message) => message.trigger === "incomplete_revalidate").length, 3);
     assert.ok(queue.sent.every((message) => message.kind === "author_enrich"));
-    const roxaneMessage = queue.sent.find((message) => message.authorName === "Roxane Gay");
+    assert.equal(queue.sentOptions.filter((options) => options?.delaySeconds === 1800).length, 3);
+    const roxaneMessage = queue.sent.find((message) => message.authorName === "Roxane Gay" && message.trigger === "cold_start");
     assert.equal(roxaneMessage?.handle, "roxanegay");
     assert.equal(roxaneMessage?.profileUrl, "https://substack.com/@roxanegay");
     assert.equal(roxaneMessage?.homepageUrl, "https://roxanegay.substack.com");
@@ -1014,9 +1021,10 @@ describe("author cold-start selection", () => {
       }
     );
     assert.equal(manifest.queued_count, 1);
-    assert.equal(queue.sent.length, 1);
-    assert.deepEqual(queue.sent[0]?.feedUrl, "https://platform.example.com/feed");
-    assert.deepEqual(queue.sent[0]?.seedFeedUrls, ["https://casey.substack.com/feed"]);
+    assert.equal(queue.sent.length, 2);
+    const initialMessage = queue.sent.find((message) => message.trigger === "cold_start");
+    assert.deepEqual(initialMessage?.feedUrl, "https://platform.example.com/feed");
+    assert.deepEqual(initialMessage?.seedFeedUrls, ["https://casey.substack.com/feed"]);
   });
 
   it("verifies ranked Hacker Blog Posts people through their documented site feeds", async () => {
@@ -1955,7 +1963,7 @@ describe("author cold-start selection", () => {
     assert.equal(finished.queue_reason, "dedup_cooldown");
     assert.equal(replacement.state, "queued");
     assert.equal(manifest.selected_count, 1);
-    assert.equal(queue.sent.length, 2);
+    assert.equal(queue.sent.length, 3);
     assert.equal(queue.sent[1]?.authorName, "Replacement Writer");
   });
 
@@ -2033,7 +2041,7 @@ describe("author cold-start selection", () => {
     const entry = manifest.entries.find((item) => item.author_name === "Shared Writer");
     assert.notEqual(entry.state, "admitted_existing_registry");
     assert.equal(manifest.admitted_existing_count, 0);
-    assert.equal(queue.sent.length, 1, "podcast-only evidence must trigger textual-work enrichment instead of admission");
+    assert.equal(queue.sent.length, 2, "podcast-only evidence must trigger textual-work enrichment instead of admission");
   });
 
   it("requeues an existing author whose works lack durable source memory", async () => {
@@ -2069,7 +2077,7 @@ describe("author cold-start selection", () => {
     );
     const entry = manifest.entries.find((row) => row.author_name === "Shared Writer");
     assert.equal(entry.state, "queued");
-    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent.length, 2);
   });
 
   it("requeues an admitted-shape existing author when a merged seed carries a new verified feed", async () => {
@@ -2106,7 +2114,7 @@ describe("author cold-start selection", () => {
     const entry = manifest.entries.find((row) => row.author_name === "Shared Writer");
     assert.equal(entry.state, "queued");
     assert.equal(entry.canonical_author_id, existingAuthorId);
-    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent.length, 2);
     assert.equal(queue.sent[0]?.feedUrl, "https://one.substack.com/feed");
   });
 
@@ -2132,7 +2140,7 @@ describe("author cold-start selection", () => {
         nowIso: "2026-12-10T00:00:00.000Z",
       }
     );
-    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent.length, 2);
     assert.equal(queue.sent[0]?.authorId, authorId);
     assert.equal(queue.sent[0]?.forceRefresh, true);
     const entry = manifest.entries.find((item) => item.author_name === "Shared Writer");
