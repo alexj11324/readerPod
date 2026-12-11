@@ -27,7 +27,7 @@ import {
   buildColdStartAdmissionReport,
   processAuthorColdStartQueueMessage,
 } from "../workers/author-cold-start.ts";
-import { handleAuthorEnrichQueue } from "../workers/authors.ts";
+import { handleAuthorEnrichQueue, substackWalkTelemetryByDomain } from "../workers/authors.ts";
 
 function loadStore(path) {
   if (!path || !fs.existsSync(path)) return new Map();
@@ -374,6 +374,7 @@ async function main() {
     by_category: byCategory,
     rows,
   };
+  summary.substack_walk_telemetry = Object.fromEntries(substackWalkTelemetryByDomain.entries());
   fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2));
   if (outR2Path) dumpStore(warmStore, outR2Path);
   console.log(`done in ${elapsed}s: admitted=${admitted} incomplete=${incomplete} missing=${missing} total=${rows.length}`);
