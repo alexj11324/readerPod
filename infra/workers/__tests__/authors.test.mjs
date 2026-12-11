@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   discoverOfficialArchiveFeedArticles,
+  discoverHtmlIndexArticlesWithPagination,
   discoverPersonalWebsiteForWriter,
   enrichAuthorAndPersist,
   didFetchPrimaryBibliographySource,
@@ -10,6 +11,7 @@ import {
   fetchGoogleNewsRssArticles,
   fetchPublicXAuthorArticles,
   handleAuthorResolve,
+  harvestVerifiedNotableWorkSite,
   isArticleStrictlyForXAuthor,
   isXHost,
   layer1DiscoveryRecoveredWorks,
@@ -1104,6 +1106,97 @@ ${framedRows}
   });
 
 
+
+  it("keeps exact author evidence card-local instead of borrowing neighboring bylines", () => {
+    const html = `<!doctype html><html><body><ul>
+      <li><a href="https://example.com/other-writer-piece">Other writer piece headline</a></li>
+      <li><span>Target Author</span><a href="https://example.com/target-piece">Target author piece headline</a></li>
+    </ul></body></html>`;
+    const articles = extractArticlesFromHtml(
+      html,
+      "https://example.com/archive",
+      "example.com",
+      "example.com",
+      { isPersonalSite: false, authorName: "Target Author" }
+    );
+    const other = articles.find((article) => article.url.endsWith("/other-writer-piece"));
+    const target = articles.find((article) => article.url.endsWith("/target-piece"));
+    assert.equal(other?.author_name, undefined);
+    assert.equal(target?.author_name, "Target Author");
+  });
+
+  it("does not let unrelated archive cards satisfy the mixed-author pagination threshold", async () => {
+    const originalFetch = globalThis.fetch;
+    const firstPageCards = Array.from({ length: 20 }, (_, index) =>
+      `<article><a href="https://example.com/other-${index}">Unrelated archive piece number ${index}</a><span>Other Writer</span></article>`
+    ).join("");
+    const firstPage = `<html><body>${firstPageCards}<a rel="next" href="/archive/page/2">Next</a></body></html>`;
+    const secondPage = `<html><body><article><a href="https://example.com/target-work">Target author archive piece</a><span>Target Author</span></article></body></html>`;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://example.com/archive" || url === "https://example.com/archive/") {
+          return new Response(firstPage, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        if (url === "https://example.com/archive/page/2" || url === "https://example.com/archive/page/2/") {
+          return new Response(secondPage, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await discoverHtmlIndexArticlesWithPagination(
+        "https://example.com",
+        null,
+        ["https://example.com/archive", "https://example.com/archive/page/2"],
+        "example.com",
+        "example.com",
+        { isPersonalSite: false, authorName: "Target Author" }
+      );
+      const target = result.articles.find((article) => article.url === "https://example.com/target-work");
+      assert.equal(target?.author_name, "Target Author");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("filters mixed notable-work feeds by explicit bylines and does not queue owner-style archive continuation", async () => {
+    const originalFetch = globalThis.fetch;
+    const feed = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Site</title><dc:creator>Target Author</dc:creator>
+      <item><title>Unsigned inherited item long title</title><link>https://oldsite.example/unsigned</link></item>
+      <item><title>Explicit target item long title</title><link>https://oldsite.example/target</link><dc:creator>Target Author</dc:creator></item>
+      <item><title>Guest writer item long title</title><link>https://oldsite.example/guest</link><dc:creator>Guest Writer</dc:creator></item>
+    </channel></rss>`;
+    const home = '<html><head><link rel="alternate" type="application/rss+xml" href="/feed.xml"></head><body><a href="/archive">Archive</a></body></html>';
+    const archive = `<html><body><ul>
+      <li><a href="/target-archive-piece">Target archive piece headline</a><span>Target Author</span></li>
+      <li><a href="/guest-archive-piece">Guest archive piece headline</a><span>Guest Writer</span></li>
+    </ul><a rel="next" href="/archive/page/2">Next</a></body></html>`;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://oldsite.example/" || url === "https://oldsite.example") {
+          return new Response(home, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        if (url === "https://oldsite.example/feed.xml" || url === "https://oldsite.example/feed.xml/") {
+          return new Response(feed, { status: 200, headers: { "content-type": "application/rss+xml" } });
+        }
+        if (url === "https://oldsite.example/archive" || url === "https://oldsite.example/archive/") {
+          return new Response(archive, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const result = await harvestVerifiedNotableWorkSite(
+        { authorName: "Target Author", siteUrl: "https://oldsite.example/", currentDomain: "current.example" },
+        undefined
+      );
+      assert.deepEqual(
+        result?.articles.map((article) => article.url).sort(),
+        ["https://oldsite.example/target", "https://oldsite.example/target-archive-piece"].sort()
+      );
+      assert.deepEqual(result?.nextArchiveUrls, []);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 
   it("extracts external bibliography links from a verified personal-site articles page without social icons", () => {
     const html = `<!doctype html><html><body>

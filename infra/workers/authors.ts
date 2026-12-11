@@ -2348,10 +2348,10 @@ function attachArchiveCardAuthorEvidence(
   if (anchors.length === 0) return;
 
   const bylineEvidenceFor = (anchor: Element): boolean => {
-    const card = anchor.closest("article,li");
+    const card = anchor.closest("article,li,[class*=post],[class*=entry],[class*=card],[class*=story],[class*=article]");
     if (!card) return false;
     const cardAnchors = Array.from(card.querySelectorAll("a[href]"));
-    return cardAnchors.some((candidate) => {
+    const hasAuthorLink = cardAnchors.some((candidate) => {
       if (normalizedExactPersonName(candidate.textContent || "") !== targetName) return false;
       const attrs = [
         candidate.getAttribute("rel") || "",
@@ -2361,6 +2361,10 @@ function attachArchiveCardAuthorEvidence(
       ].join(" ").toLowerCase();
       return /(?:^|\b)author(?:\b|$)|byline|writer/.test(attrs);
     });
+    if (hasAuthorLink) return true;
+    const normalizedCardText = normalizedExactPersonName((card.innerHTML || "").replace(/<[^>]+>/g, " "));
+    const paddedCardText = ` ${normalizedCardText} `;
+    return paddedCardText.includes(` ${targetName} `);
   };
 
   for (const article of articles) {
@@ -2484,24 +2488,6 @@ function extractArticlesFromHtmlChunk(
     const contextEnd = Math.min(html.length, match.index + match[0].length + 420);
     const itemContext = html.slice(contextStart, contextEnd);
     const publishedAt = extractDateFromUrlOrContext(canonicalArticleUrl, itemContext);
-    const normalizedAuthorName = (options?.authorName || "")
-      .normalize("NFKD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase()
-      .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
-      .trim();
-    const normalizedContext = itemContext
-      .normalize("NFKD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase()
-      .replace(/<[^>]+>/g, " ")
-      .replace(/&(?:nbsp|amp|quot|#39);/g, " ")
-      .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
-      .trim();
-    const exactAuthorInContext = Boolean(
-      normalizedAuthorName && ` ${normalizedContext} `.includes(` ${normalizedAuthorName} `)
-    );
-
     results.push({
       title,
       url: canonicalArticleUrl,
@@ -2513,7 +2499,6 @@ function extractArticlesFromHtmlChunk(
       source_name: sourceName,
       content_kind: normalizeAuthorContentKind(null, { url: canonicalArticleUrl, title }),
       audio_url: null,
-      ...(exactAuthorInContext ? { author_name: options?.authorName || null } : {}),
     });
   }
 
@@ -2685,7 +2670,7 @@ export function extractArticlesFromHtml(
   return fallbackArticles;
 }
 
-async function discoverHtmlIndexArticlesWithPagination(
+export async function discoverHtmlIndexArticlesWithPagination(
   canonicalOrigin: string,
   homepagePage: { html: string; finalUrl: string } | null,
   discoveredIndexUrls: string[],
@@ -2731,6 +2716,18 @@ async function discoverHtmlIndexArticlesWithPagination(
       collectedArticles.push(article);
     }
   };
+  const targetName = normalizedExactPersonName(options?.authorName);
+  const countRelevantEditorialWorks = () => {
+    if (options?.isPersonalSite !== false || !targetName) {
+      return countEditorialBibliographyWorks(collectedArticles);
+    }
+    return countEditorialBibliographyWorks(
+      collectedArticles.filter((article) =>
+        normalizedExactPersonName(article.author_name || "") === targetName ||
+        (article.byline_authors || []).some((byline) => normalizedExactPersonName(byline) === targetName)
+      )
+    );
+  };
 
   for (let i = 0; i < pages.length; i += 1) {
     const page = pages[i];
@@ -2738,7 +2735,7 @@ async function discoverHtmlIndexArticlesWithPagination(
     fetchedUrls.push(targetUrls[i], page.finalUrl);
     nextArchiveUrls.push(...extractPaginationLinksFromHtml(page.html, page.finalUrl, domain));
     appendUniqueExtracted(extractArticlesFromHtml(page.html, page.finalUrl, domain, sourceName, options));
-    if (countEditorialBibliographyWorks(collectedArticles) >= MIN_SUFFICIENT_ARTICLES) break;
+    if (countRelevantEditorialWorks() >= MIN_SUFFICIENT_ARTICLES) break;
   }
 
   if (homepagePage) {
@@ -2746,7 +2743,7 @@ async function discoverHtmlIndexArticlesWithPagination(
     nextArchiveUrls.push(
       ...extractPaginationLinksFromHtml(homepagePage.html, homepagePage.finalUrl, domain)
     );
-    if (countEditorialBibliographyWorks(collectedArticles) < MIN_COMPLETED_ARTICLES) {
+    if (countRelevantEditorialWorks() < MIN_COMPLETED_ARTICLES) {
       appendUniqueExtracted(
         extractArticlesFromHtml(homepagePage.html, homepagePage.finalUrl, domain, sourceName, options)
       );
@@ -7062,7 +7059,7 @@ async function discoverVerifiedAuthorMigrationFeeds(
   return verified;
 }
 
-async function harvestVerifiedNotableWorkSite(
+export async function harvestVerifiedNotableWorkSite(
   input: {
     authorName: string;
     siteUrl: string;
@@ -7101,9 +7098,10 @@ async function harvestVerifiedNotableWorkSite(
   if (!layer1.feedUrl) return null;
 
   const targetName = normalizedExactPersonName(input.authorName);
-  const articleHasExactTargetEvidence = (article: { author_name?: string | null; byline_authors?: string[] | null }) =>
-    normalizedExactPersonName(article.author_name || "") === targetName ||
+  const articleHasExplicitTargetByline = (article: { byline_authors?: string[] | null }) =>
     (article.byline_authors || []).some((byline) => normalizedExactPersonName(byline) === targetName);
+  const articleHasExactTargetEvidence = (article: { author_name?: string | null; byline_authors?: string[] | null }) =>
+    normalizedExactPersonName(article.author_name || "") === targetName || articleHasExplicitTargetByline(article);
   const hasExactTargetEvidence = layer1.articles.some(articleHasExactTargetEvidence);
   if (!hasExactTargetEvidence) return null;
   // Historical archive pages on a personal/periodical site often omit repeated bylines because
@@ -7130,7 +7128,7 @@ async function harvestVerifiedNotableWorkSite(
     articles.push(article);
   };
   for (const article of layer1.articles) {
-    if (hasConflictingFeedAuthor && !articleHasExactTargetEvidence(article)) continue;
+    if (hasConflictingFeedAuthor && !articleHasExplicitTargetByline(article)) continue;
     appendUnique(normalizeRegistryArticle({
       title: article.title,
       url: article.url,
@@ -7158,7 +7156,10 @@ async function harvestVerifiedNotableWorkSite(
     { isPersonalSite: !hasConflictingFeedAuthor, authorName: input.authorName }
   );
   fetchedUrls.push(...htmlIndex.fetchedUrls);
-  nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+  // Mixed-author archive pages cannot be replayed later with owner-style personal-site
+  // extraction. Keep their already exact-attributed first-page works, but do not queue
+  // unattributed continuation pages as if the whole archive belonged to the target author.
+  if (!hasConflictingFeedAuthor) nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
   for (const article of htmlIndex.articles) {
     if (hasConflictingFeedAuthor && !articleHasExactTargetEvidence(article)) continue;
     appendUnique(normalizeRegistryArticle(article));
