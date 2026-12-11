@@ -1149,22 +1149,29 @@ export function mergeRegistryArticlePair(
     // with a later structured row must inherit the structured provenance — both for
     // attribution healing and for platform-person-key derivation downstream.
     ...(() => {
-      const pick = (a: unknown, b: unknown): Record<string, unknown> => {
-        const av = typeof a === "string" && a.trim() ? a : null;
-        const bv = typeof b === "string" && b.trim() ? b : null;
-        if (av && bv && av !== bv) return {}; // conflicting evidence: preserve neither for identity use
+      // pick returns {value} when exactly one side carries evidence, {conflict:true} when
+      // both carry DISAGREEING evidence. On conflict the key MUST be explicitly undefined —
+      // the spread starts from ...prev, so omitting the key would silently retain prev's
+      // conflicting value. "Preserve neither" means actively erasing it for identity use.
+      const pick = (a: unknown, b: unknown): { value?: string; conflict?: boolean } => {
+        const av = typeof a === "string" && a.trim() ? a.trim() : null;
+        const bv = typeof b === "string" && b.trim() ? b.trim() : null;
+        if (av && bv && av !== bv) return { conflict: true };
         const v = av || bv;
         return v ? { value: v } : {};
       };
       const out: Record<string, unknown> = {};
       const an = pick((prev as { author_name?: string }).author_name, (norm as { author_name?: string }).author_name);
       if (an.value) out.author_name = an.value;
+      else if (an.conflict) out.author_name = undefined;
       const bh = pick((prev as { substack_byline_handle?: string }).substack_byline_handle, (norm as { substack_byline_handle?: string }).substack_byline_handle);
       if (bh.value) out.substack_byline_handle = bh.value;
+      else if (bh.conflict) out.substack_byline_handle = undefined;
       const uidPrev = (prev as { substack_user_id?: string | number }).substack_user_id;
       const uidNorm = (norm as { substack_user_id?: string | number }).substack_user_id;
       const uid = pick(uidPrev != null ? String(uidPrev) : null, uidNorm != null ? String(uidNorm) : null);
       if (uid.value) out.substack_user_id = uid.value;
+      else if (uid.conflict) out.substack_user_id = undefined;
       return out;
     })(),
   };
@@ -2063,11 +2070,8 @@ export async function saveAuthorRegistryRecord(
 
   const canonicalWorkKey = (article: { content_kind?: string | null; url?: string | null; title?: string | null }) =>
     `${(article.content_kind || "article").toLowerCase()}::${(article.url || "").trim().toLowerCase()}::${(article.title || "").trim().toLowerCase()}`;
-  const worksFingerprint = normalizedRecord.articles.map(canonicalWorkKey).sort().join("\n");
-  const worksDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(worksFingerprint));
-  normalizedRecord.works_snapshot_hash = Array.from(new Uint8Array(worksDigest).slice(0, 16))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
+  // NOTE: works_snapshot_hash is computed AFTER reconciliation on the final merged catalog —
+  // a pre-merge hash would be stale exactly when identity merging changed the works set.
 
   // Destructive-reconciliation detection: compare against the previously persisted record.
   // A canonical key that was persisted before and is gone now means an authoritative
@@ -2076,33 +2080,7 @@ export async function saveAuthorRegistryRecord(
   // indistinguishable from deletion, so we conservatively skip the bump (documented gap:
   // destructive reconciliation of cap-saturated catalogs is rare and still converges via
   // later non-saturated saves).
-  let reconcileRevision = typeof record.works_reconcile_revision === "number" ? record.works_reconcile_revision : 0;
-  try {
-    const existingObject = await bucket.get(authorRegistryByIdKey(record.author_id));
-    if (existingObject) {
-      const existing = (await existingObject.json()) as AuthorRegistryRecord;
-      const existingKeys = new Set((existing.articles || []).map(canonicalWorkKey));
-      const newKeys = new Set(normalizedRecord.articles.map(canonicalWorkKey));
-      let disappeared = 0;
-      for (const key of existingKeys) {
-        if (!newKeys.has(key)) disappeared += 1;
-      }
-      if (typeof existing.works_reconcile_revision === "number" && existing.works_reconcile_revision > reconcileRevision) {
-        reconcileRevision = existing.works_reconcile_revision;
-      }
-      // Destructive reconciliation is unconditional: a disappeared canonical key ALWAYS bumps
-      // the revision — including cap-saturated catalogs. Cap eviction is itself
-      // server-authoritative reconciliation; high-volume authors are exactly where wrong-author
-      // deletions must invalidate client caches.
-      if (disappeared > 0) {
-        reconcileRevision += 1;
-      }
-    }
-  } catch {
-    // Revision continuity failure must never block persistence; worst case the client
-    // keeps stale works until the next successful reconcile save.
-  }
-  normalizedRecord.works_reconcile_revision = reconcileRevision;
+
 
   // Cross-id identity reconciliation BEFORE writing: a canonical same_as URL that already
   // reverse-indexes to a different live author proves both records are one natural person.
@@ -2213,6 +2191,42 @@ export async function saveAuthorRegistryRecord(
   }
 
   const finalRecord = reconciledRecord;
+  // Final-catalog hash: represents exactly what clients will paginate.
+  {
+    const worksFingerprint = finalRecord.articles.map(canonicalWorkKey).sort().join("\n");
+    const worksDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(worksFingerprint));
+    finalRecord.works_snapshot_hash = Array.from(new Uint8Array(worksDigest).slice(0, 16))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  let reconcileRevision = typeof record.works_reconcile_revision === "number" ? record.works_reconcile_revision : 0;
+  try {
+    const existingObject = await bucket.get(authorRegistryByIdKey(record.author_id));
+    if (existingObject) {
+      const existing = (await existingObject.json()) as AuthorRegistryRecord;
+      const existingKeys = new Set((existing.articles || []).map(canonicalWorkKey));
+      const newKeys = new Set(finalRecord.articles.map(canonicalWorkKey));
+      let disappeared = 0;
+      for (const key of existingKeys) {
+        if (!newKeys.has(key)) disappeared += 1;
+      }
+      if (typeof existing.works_reconcile_revision === "number" && existing.works_reconcile_revision > reconcileRevision) {
+        reconcileRevision = existing.works_reconcile_revision;
+      }
+      // Destructive reconciliation is unconditional: a disappeared canonical key ALWAYS bumps
+      // the revision — including cap-saturated catalogs. Cap eviction is itself
+      // server-authoritative reconciliation; high-volume authors are exactly where wrong-author
+      // deletions must invalidate client caches.
+      if (disappeared > 0) {
+        reconcileRevision += 1;
+      }
+    }
+  } catch {
+    // Revision continuity failure must never block persistence; worst case the client
+    // keeps stale works until the next successful reconcile save.
+  }
+  finalRecord.works_reconcile_revision = reconcileRevision;
+
   const serialized = JSON.stringify(finalRecord);
   const jsonMeta = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
   const writes: Array<Promise<unknown>> = [];

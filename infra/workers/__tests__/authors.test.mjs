@@ -1677,6 +1677,31 @@ ${framedRows}
     }
   });
 
+
+it("mergeRegistryArticlePair erases conflicting provenance and inherits one-sided evidence", async () => {
+  const { mergeRegistryArticlePair } = await import("../author-registry");
+  const base = { title: "T", url: "https://x.example/p/1", published_at: null, source_domain: "x.example", content_kind: "article" };
+  // one-sided: shallow prev + structured norm → structured provenance survives
+  const merged1 = mergeRegistryArticlePair(
+    { ...base },
+    { ...base, substack_user_id: "4202", substack_byline_handle: "constancegrady", author_name: "Constance Grady" }
+  );
+  assert.equal(merged1.substack_user_id, "4202");
+  assert.equal(merged1.substack_byline_handle, "constancegrady");
+  assert.equal(merged1.author_name, "Constance Grady");
+  // conflict: disagreeing uids must erase BOTH — never silently retain prev
+  const merged2 = mergeRegistryArticlePair(
+    { ...base, substack_user_id: "111" },
+    { ...base, substack_user_id: "222" }
+  );
+  assert.equal(merged2.substack_user_id, undefined);
+  const merged3 = mergeRegistryArticlePair(
+    { ...base, author_name: "Alice" },
+    { ...base, author_name: "Bob" }
+  );
+  assert.equal(merged3.author_name, undefined);
+});
+
   it("handleAuthorResolve resolves X author articles WITHOUT EXA_API_KEY via public articles tab", async () => {
     const originalFetch = globalThis.fetch;
     const fetchedUrls = [];
