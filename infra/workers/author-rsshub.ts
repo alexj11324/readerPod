@@ -675,10 +675,6 @@ export function isFeedAuthoredByTarget(
   const target = (authorName || "").trim();
   if (!target) return true;
 
-  if ((parsed.channelIdentityNames || []).some((name) => authorNamesMatchForFeed(target, name, { feedUrl: parsed.feedUrl }))) {
-    return true;
-  }
-
   const evidenceGroups = (parsed.authorEvidenceGroups || [])
     .map((group) => group.filter((name) => Boolean(name && name.trim())))
     .filter((group) => group.length > 0);
@@ -699,6 +695,10 @@ export function isFeedAuthoredByTarget(
     return matchCount > 0;
   }
 
+  if ((parsed.channelIdentityNames || []).some((name) => authorNamesMatchForFeed(target, name, { feedUrl: parsed.feedUrl }))) {
+    return true;
+  }
+
   // Some valid author-feed CMSes omit per-item dc:creator because the author-branded channel
   // itself is the ownership evidence. Accept that positive channel signal only together with an
   // author-scoped feed URL; a generic site-wide title on an unknown author slug remains rejected.
@@ -714,21 +714,43 @@ export function isFeedAuthoredByTarget(
 
 function layer1ArticleMatchesTargetByline(
   article: Layer1Article,
-  input: { authorName?: string | null; isPersonalSite: boolean; channelIdentityNames?: string[] | null }
+  input: {
+    authorName?: string | null;
+    isPersonalSite: boolean;
+    channelIdentityNames?: string[] | null;
+    hasConflictingExplicitAuthorEvidence?: boolean;
+  }
 ): boolean {
   const target = (input.authorName || "").trim();
   if (!target) return true;
   const explicitBylines = (article.byline_authors || []).filter((name) => Boolean(name && name.trim()));
-  // Missing bylines are not negative evidence. Explicit conflicting bylines are.
-  if (explicitBylines.length === 0) return true;
+  // Missing bylines are neutral in a single-author/no-byline feed, but cannot be attributed
+  // in a mixed feed where other writers are explicitly signed.
+  if (explicitBylines.length === 0) return !input.hasConflictingExplicitAuthorEvidence;
   return explicitBylines.some((name) => authorNamesMatchForFeed(target, name, { feedUrl: article.evidence_url, channelIdentityNames: input.channelIdentityNames }));
 }
 
 function filterLayer1ArticlesForTargetByline(
   articles: ReadonlyArray<Layer1Article>,
-  input: { authorName?: string | null; isPersonalSite: boolean }
+  input: {
+    authorName?: string | null;
+    isPersonalSite: boolean;
+    channelIdentityNames?: string[] | null;
+    hasConflictingExplicitAuthorEvidence?: boolean;
+  }
 ): Layer1Article[] {
   return articles.filter((article) => layer1ArticleMatchesTargetByline(article, input));
+}
+
+export function filterParsedFeedArticlesForTargetByline(
+  parsed: ParsedFeedDocument,
+  articles: ReadonlyArray<Layer1Article>,
+  input: { authorName?: string | null; isPersonalSite: boolean }
+): Layer1Article[] {
+  return filterLayer1ArticlesForTargetByline(articles, {
+    ...input,
+    channelIdentityNames: parsed.channelIdentityNames || [],
+  });
 }
 
 /**
@@ -759,10 +781,19 @@ export function parseFeedDocument(
   const articles: Layer1Article[] = [];
   const authorEvidenceNames: string[] = [];
   const authorEvidenceGroups: string[][] = [];
+  const channelIdentityNames = canonical.channel_identity_names || [];
+  const targetName = (targetAuthor?.authorName || "").trim();
+  const hasConflictingExplicitAuthorEvidence = Boolean(
+    targetName &&
+      canonical.distinct_authors.some(
+        (name) => !authorNamesMatchForFeed(targetName, name, { feedUrl, channelIdentityNames })
+      )
+  );
   const targetInput = {
     authorName: targetAuthor?.authorName,
     isPersonalSite: targetAuthor?.isPersonalSite === true,
-    channelIdentityNames: canonical.channel_identity_names || [],
+    channelIdentityNames,
+    hasConflictingExplicitAuthorEvidence,
   };
   for (const entry of canonical.entries) {
     authorEvidenceNames.push(...entry.authors);
@@ -806,7 +837,7 @@ export function parseFeedDocument(
     bio: cleanExcerpt(canonical.description, 450),
     avatarUrl: filterAvatar(canonical.avatar_url),
     authorName: canonical.author_name,
-    channelIdentityNames: canonical.channel_identity_names || [],
+    channelIdentityNames,
     articles,
     distinctAuthors: canonical.distinct_authors,
     nextPageUrl: canonical.next_page_url,
@@ -1717,7 +1748,7 @@ async function discoverAuthorViaLayer1FirstHit(
         }
 
         if (!parsed) continue;
-        const filteredArticles = filterLayer1ArticlesForTargetByline(parsed.articles, input).slice(0, maxArticles);
+        const filteredArticles = filterParsedFeedArticlesForTargetByline(parsed, parsed.articles, input).slice(0, maxArticles);
         if (filteredArticles.length === 0 && !parsed.avatarUrl && !parsed.bio) continue;
         const xTimelineRoute = isXTimelineRssHubRoute(routeMatch.route);
         const routeProfileUrl =
@@ -1866,7 +1897,7 @@ async function discoverAuthorViaLayer1FirstHit(
         avatarUrl: paginated.avatarUrl,
         bio: paginated.bio,
         authorName: paginated.authorName,
-        articles: filterLayer1ArticlesForTargetByline(paginated.articles, input).slice(0, maxArticles),
+        articles: filterParsedFeedArticlesForTargetByline(paginated, paginated.articles, input).slice(0, maxArticles),
         distinctAuthors: paginated.distinctAuthors,
       });
     }
@@ -1912,7 +1943,7 @@ async function discoverAuthorViaLayer1FirstHit(
           avatarUrl: paginated.avatarUrl,
           bio: paginated.bio,
           authorName: paginated.authorName,
-          articles: filterLayer1ArticlesForTargetByline(paginated.articles, input).slice(0, maxArticles),
+          articles: filterParsedFeedArticlesForTargetByline(paginated, paginated.articles, input).slice(0, maxArticles),
           distinctAuthors: paginated.distinctAuthors,
         });
       }
@@ -1955,7 +1986,7 @@ async function discoverAuthorViaLayer1FirstHit(
           avatarUrl: paginated.avatarUrl,
           bio: paginated.bio,
           authorName: paginated.authorName,
-          articles: filterLayer1ArticlesForTargetByline(paginated.articles, input).slice(0, maxArticles),
+          articles: filterParsedFeedArticlesForTargetByline(paginated, paginated.articles, input).slice(0, maxArticles),
           distinctAuthors: paginated.distinctAuthors,
         });
       }
@@ -2002,7 +2033,7 @@ async function discoverAuthorViaLayer1FirstHit(
           avatarUrl: paginated.avatarUrl,
           bio: paginated.bio,
           authorName: paginated.authorName,
-          articles: filterLayer1ArticlesForTargetByline(paginated.articles, input).slice(0, maxArticles),
+          articles: filterParsedFeedArticlesForTargetByline(paginated, paginated.articles, input).slice(0, maxArticles),
           distinctAuthors: paginated.distinctAuthors,
         });
       }
@@ -2229,7 +2260,7 @@ async function discoverVerifiedIdentitySourceFeed(
       avatarUrl: paginated.avatarUrl,
       bio: paginated.bio,
       authorName: paginated.authorName,
-      articles: filterLayer1ArticlesForTargetByline(paginated.articles, input).slice(0, maxArticles),
+      articles: filterParsedFeedArticlesForTargetByline(paginated, paginated.articles, input).slice(0, maxArticles),
       distinctAuthors: paginated.distinctAuthors,
     },
   };

@@ -8,6 +8,7 @@ import {
   discoverAuthorViaLayer1,
   extractFeedItemCoverImage,
   fetchAndParseFeedWithPagination,
+  filterParsedFeedArticlesForTargetByline,
   isFeedAuthoredByTarget,
   parseFeedDocument,
 } from "../author-rsshub.ts";
@@ -604,6 +605,46 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     );
     assert.deepEqual(parsed?.articles.map((article) => article.title), ["Target essay"]);
     assert.equal(isFeedAuthoredByTarget(parsed, "Target Author"), true);
+  });
+
+  it("does not let exact channel copyright override conflicting signed writers or attribute unsigned rows", () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Owner Newsletter</title><copyright>Target Author</copyright>
+      <item><title>Guest signed essay</title><link>https://newsletter.example/p/guest</link><dc:creator>Guest Writer</dc:creator></item>
+      <item><title>Unsigned essay</title><link>https://newsletter.example/p/unsigned</link></item>
+    </channel></rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://newsletter.example/feed",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: true }
+    );
+    assert.equal(parsed?.articles.length, 0, "unsigned rows in a mixed signed feed must not be attributed to the copyright holder");
+    assert.equal(isFeedAuthoredByTarget(parsed, "Target Author"), false);
+  });
+
+  it("keeps exact-channel first-name newsletter items through parsed-feed refiltering", () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Newsletter</title><copyright>Gwern Branwen</copyright>
+      <item><title>Newsletter issue</title><link>https://newsletter.example/p/issue</link><dc:creator>gwern</dc:creator></item>
+    </channel></rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://newsletter.example/feed",
+      "application/rss+xml",
+      30,
+      { authorName: "Gwern Branwen", isPersonalSite: true }
+    );
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(
+      filterParsedFeedArticlesForTargetByline(parsed, parsed?.articles || [], {
+        authorName: "Gwern Branwen",
+        isPersonalSite: true,
+      }).length,
+      1,
+      "the second discovery filter must retain the same channel identity context"
+    );
   });
 
   it("does not treat an RSS channel managing editor as per-entry authorship evidence", () => {
