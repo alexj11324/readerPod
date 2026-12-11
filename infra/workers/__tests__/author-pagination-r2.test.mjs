@@ -1907,3 +1907,183 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
   });
   });
 });
+
+
+describe("structured x-articles continuation token — bottom-scroll inline consumption", () => {
+  it("seeded 12/17 + valid cursor token resumes inline: rows merge, token drains, never same-cursor empty page", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = new Date().toISOString();
+    const authorId = await computeDeterministicAuthorId({ domain: "x.com", authorName: "GitHub", handle: "github" });
+    // Seed 12 already-verified X articles (entity ids a1..a12) + exact continuation token.
+    const cached = [];
+    for (let i = 1; i <= 12; i++) {
+      cached.push({
+        title: `Article ${i}`,
+        url: `https://x.com/github/article/${1000 + i}`,
+        published_at: "2025-06-01T00:00:00.000Z",
+        byline_authors: ["GitHub"],
+        content_kind: "x_article",
+        source_domain: "x.com",
+        source_name: "X",
+        x_article_id: `9000000000000${100 + i}`,
+        x_source_post_id: `${1000 + i}`,
+        x_article_verified: true,
+      });
+    }
+    const token = "x-articles://id:13334762/articles?cursor=CURSOR_BOTTOM_A";
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        author_id: authorId,
+        domain: "x.com",
+        display_name: "GitHub",
+        handle: "github",
+        is_personal_site: false,
+        profile_url: "https://x.com/github",
+        same_as: [],
+        articles: cached,
+        article_count: cached.length,
+        fetched_page_urls: [],
+        next_archive_urls: [token],
+        source: "x_profile",
+        enrichment_layer: "native_signals",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = String(input);
+        // x.com SSR profile: embeds rest_id + user_seed_tweet_count=17
+        if (url.startsWith("https://x.com/github")) {
+          const ssr = '\\"screen_name\\":\\"github\\"' + "x".repeat(100) + '\\"rest_id\\":\\"13334762\\"' + "x".repeat(100) + '\\"user_seed_tweet_count\\":17';
+          return new Response(ssr, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        // FxTwitter articles endpoint: tail page returns the remaining 5 rows then null cursor
+        if (url.includes("/profile/id:13334762/articles")) {
+          if (!url.includes("cursor=CURSOR_BOTTOM_A")) {
+            return new Response(JSON.stringify({ code: 200, results: [], cursor: {} }), { status: 200 });
+          }
+          const results = [];
+          for (let i = 13; i <= 17; i++) {
+            results.push({
+              id: `${1000 + i}`,
+              created_at: "Tue Jul 01 12:00:00 +0000 2025",
+              author: { id: "13334762", screen_name: "github" },
+              url: `https://x.com/github/status/${1000 + i}`,
+              article: { id: `9000000000000${100 + i}`, title: `Article ${i}`, created_at: `2025-07-0${i - 12}T00:00:00.000Z` },
+            });
+          }
+          return new Response(JSON.stringify({ code: 200, results, cursor: {} }), { status: 200 });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      };
+
+      // Bottom-scroll past the cached frontier: cursor=12 with only 12 cached rows.
+      const resp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=12&limit=20&kind=all`),
+        authorId,
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp.status, 200);
+      const page = await resp.json();
+      // Inline consumption merged the tail rows: the page must serve them, never an
+      // empty same-cursor loop.
+      assert.ok(page.articles.length > 0, "inline consumption must produce rows, not an empty page");
+      assert.notEqual(page.next_cursor, "12", "must never echo the same numeric cursor on this path");
+
+      // Persisted record: 17 rows total, token drained.
+      const stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(stored.record.articles.length, 17);
+      assert.deepEqual(stored.record.next_archive_urls, [], "terminal proof must drain the token");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("transient failure without cursor advancement keeps the token and emits v2 retry cursor", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = new Date().toISOString();
+    const authorId = await computeDeterministicAuthorId({ domain: "x.com", authorName: "GitHub", handle: "github" });
+    const cached = [];
+    for (let i = 1; i <= 12; i++) {
+      cached.push({
+        title: `Article ${i}`,
+        url: `https://x.com/github/article/${1000 + i}`,
+        published_at: "2025-06-01T00:00:00.000Z",
+        byline_authors: ["GitHub"],
+        content_kind: "x_article",
+        source_domain: "x.com",
+        source_name: "X",
+        x_article_id: `9000000000000${100 + i}`,
+        x_source_post_id: `${1000 + i}`,
+        x_article_verified: true,
+      });
+    }
+    const token = "x-articles://id:13334762/articles?cursor=CURSOR_BOTTOM_A";
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        author_id: authorId,
+        domain: "x.com",
+        display_name: "GitHub",
+        handle: "github",
+        is_personal_site: false,
+        profile_url: "https://x.com/github",
+        same_as: [],
+        articles: cached,
+        article_count: cached.length,
+        fetched_page_urls: [],
+        next_archive_urls: [token],
+        source: "x_profile",
+        enrichment_layer: "native_signals",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = String(input);
+        if (url.startsWith("https://x.com/github")) {
+          return new Response('\\"screen_name\\":\\"github\\"x\\"rest_id\\":\\"13334762\\"x\\"user_seed_tweet_count\\":17', { status: 200 });
+        }
+        if (url.includes("/profile/id:13334762/articles")) {
+          return new Response("upstream meltdown", { status: 500 });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      };
+
+      const resp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=12&limit=20&kind=all`),
+        authorId,
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp.status, 200);
+      const page = await resp.json();
+      // Deadlock invariant: never the same numeric cursor on an empty page — the v2
+      // watermark retry cursor carries the continuation instead.
+      assert.notEqual(page.next_cursor, "12");
+      if (page.articles.length === 0) {
+        assert.ok(String(page.next_cursor || "").startsWith("v2:"), `expected v2 retry cursor, got ${page.next_cursor}`);
+      }
+      const stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.ok(
+        stored.record.next_archive_urls.includes(token),
+        "transient failure without advancement must KEEP the original token"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+

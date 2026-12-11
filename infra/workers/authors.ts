@@ -12037,6 +12037,12 @@ export async function handleAuthorArticlesPage(
     // adapter-specific resumers, never the bottom-scroll fetch queue. They stay in the
     // remaining ledger untouched so a failed "fetch" can never silently delete them and
     // the drain check keeps blocking false completed until the resumer consumes them.
+    if (/^x-articles:\/\/id:\d+\/articles\?cursor=.+$/i.test(candidate)) {
+      // x-articles tokens are consumed INLINE below by the numeric adapter resumer:
+      // bottom-scroll either yields rows/replacement cursor/terminal proof or an
+      // explicit incomplete signal — never a silent same-cursor empty page.
+      continue;
+    }
     if (/^(?:deepwalk|x-articles|ledger-overflow):\/\//i.test(candidate)) {
       remainingQueue.push(candidate);
       continue;
@@ -12045,6 +12051,91 @@ export async function handleAuthorArticlesPage(
       unseenBatch.push(candidate);
     } else {
       remainingQueue.push(candidate);
+    }
+  }
+
+  // Inline x-articles continuation consumption (bounded): the token's tail walk resumes
+  // at its exact cursor. Terminal proof drains the token; an advanced cursor writes exactly
+  // one replacement; transient failure without advancement keeps the old token and marks
+  // the continuation explicitly incomplete so the response never loops an empty numeric cursor.
+  const xInlineTokens: Array<{ token: string; uid: string; cursor: string }> = [];
+  for (const candidate of initialLedgers.nextArchiveUrls) {
+    if (typeof candidate !== "string") continue;
+    const m = /^x-articles:\/\/id:(\d+)\/articles\?cursor=(.+)$/i.exec(candidate);
+    if (m) xInlineTokens.push({ token: candidate, uid: m[1], cursor: decodeURIComponent(m[2]) });
+  }
+  const newlyFetchedUrls: string[] = [];
+  const newlyDiscoveredNextUrls: string[] = [];
+  const incomingArchiveArticles: ResolvedAuthorArticle[] = [];
+  let xInlineIncomplete = false;
+  if (xInlineTokens.length > 0) {
+    try {
+      const { resolveXNumericUserIdFromProfile, walkXArticles } = await import("./author-x-articles");
+      const priorIds = new Set<string>();
+      for (const row of existingArticles) {
+        const entityId = (row as { x_article_id?: string }).x_article_id;
+        if ((row as { x_article_verified?: boolean }).x_article_verified === true && typeof entityId === "string" && entityId) {
+          priorIds.add(entityId);
+        }
+      }
+      let inlineOfficialTotal: number | null = null;
+      if (recordXHandle) {
+        try {
+          const ssr = await resolveXNumericUserIdFromProfile(recordXHandle);
+          inlineOfficialTotal = ssr?.seedTweetCount ?? null;
+        } catch {
+          inlineOfficialTotal = null;
+        }
+      }
+      for (const t of xInlineTokens) {
+        try {
+          const walk = await walkXArticles({
+            numericUserId: t.uid,
+            authorDisplayName: record.display_name,
+            officialArticleTotal: inlineOfficialTotal,
+            startCursor: t.cursor,
+            priorCountedIds: priorIds,
+            maxPages: 4,
+          });
+          for (const work of walk.works) {
+            const workTime = work.published_at ? Date.parse(work.published_at) : 0;
+            if (!Number.isFinite(workTime) || workTime < 315532800000) continue;
+            incomingArchiveArticles.push({
+              title: work.title,
+              url: work.url,
+              published_at: work.published_at,
+              byline_authors: [record.display_name],
+              content_kind: "x_article",
+              source_domain: "x.com",
+              evidence_source_url: recordXHandle ? `https://x.com/${recordXHandle}` : null,
+              summary: null,
+              source_name: "X",
+              cover_image_url: null,
+              audio_url: null,
+              ...(work.x_article_id ? { x_article_id: work.x_article_id, x_article_verified: true } : {}),
+              ...(work.x_source_post_id ? { x_source_post_id: work.x_source_post_id } : {}),
+            } as ResolvedAuthorArticle);
+            if (work.x_article_id) priorIds.add(work.x_article_id);
+          }
+          if (walk.exhausted || (!walk.failure && !walk.lastCursor)) {
+            // Terminal proof: drain — nothing remains beyond this checkpoint.
+            continue;
+          }
+          if (!walk.exhausted && walk.lastCursor && walk.lastCursor !== t.cursor) {
+            newlyDiscoveredNextUrls.push(`x-articles://id:${t.uid}/articles?cursor=${encodeURIComponent(walk.lastCursor)}`);
+            continue;
+          }
+          // Transient failure without cursor advancement: keep the old token, flag incomplete.
+          remainingQueue.push(t.token);
+          xInlineIncomplete = true;
+        } catch {
+          remainingQueue.push(t.token);
+          xInlineIncomplete = true;
+        }
+      }
+    } catch {
+      for (const t of xInlineTokens) remainingQueue.push(t.token);
+      xInlineIncomplete = true;
     }
   }
 
@@ -12064,9 +12155,6 @@ export async function handleAuthorArticlesPage(
     )
   );
 
-  const newlyFetchedUrls: string[] = [];
-  const newlyDiscoveredNextUrls: string[] = [];
-  const incomingArchiveArticles: ResolvedAuthorArticle[] = [];
   const pageCleanOptions = {
     authorName: record.display_name,
     isPersonalSite: record.is_personal_site,
@@ -12358,10 +12446,21 @@ export async function handleAuthorArticlesPage(
     continuationAddedCount > 0 &&
     catalogAdvanced &&
     updatedRecord.bibliography_exhausted !== true;
+  // Deadlock invariant: when the slice is empty but structured continuation tokens remain
+  // unconsumed, the page MUST NOT echo the same numeric cursor — the client would re-request
+  // the same offset forever. Emit the v2 watermark retry cursor with an explicit incomplete
+  // signal; the retry re-enters this path and either consumes tokens inline or revalidates.
+  const structuredTokensRemain = updatedLedgers.nextArchiveUrls.some((entry) =>
+    typeof entry === "string" && /^(?:deepwalk|x-articles|ledger-overflow):\/\//i.test(entry)
+  );
+  const emptySliceTokensOpen =
+    slice.length === 0 && structuredTokensRemain && updatedRecord.bibliography_exhausted !== true;
   const continuationRetryable =
-    shouldRunContinuationDiscovery &&
-    continuationEvidenceIncomplete &&
-    updatedRecord.bibliography_exhausted !== true;
+    (shouldRunContinuationDiscovery &&
+      continuationEvidenceIncomplete &&
+      updatedRecord.bibliography_exhausted !== true) ||
+    (xInlineIncomplete && updatedRecord.bibliography_exhausted !== true) ||
+    emptySliceTokensOpen;
   const exactFrontierAfterFetch =
     slice.length > 0 &&
     updatedFiltered.length === offset + slice.length &&
