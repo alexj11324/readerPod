@@ -1217,6 +1217,24 @@ ${framedRows}
   });
 
 
+  it("filters subscription utility posts out of WordPress owner archives", async () => {
+    const { isCleanAuthorWorkItem } = await import("../author-firecrawl.ts");
+    assert.equal(
+      isCleanAuthorWorkItem(
+        { title: "You’re all set", url: "https://example.com/2026/03/live-sub-confirmation.html", published_at: "2026-03-01T00:00:00Z" },
+        { authorName: "Target Author", isPersonalSite: true }
+      ),
+      false
+    );
+    assert.equal(
+      isCleanAuthorWorkItem(
+        { title: "Idea Labs Opt-Out", url: "https://example.com/2023/04/idea-labs-opt-out.html", published_at: "2023-04-01T00:00:00Z" },
+        { authorName: "Target Author", isPersonalSite: true }
+      ),
+      false
+    );
+  });
+
   it("harvests bounded WordPress REST archive pages with exact author filtering", async () => {
     const originalFetch = globalThis.fetch;
     const post = (id, author, slug, title) => ({
