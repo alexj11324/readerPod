@@ -104,7 +104,7 @@ import {
   resolvePublisherCandidates,
   type CrossPlatformEvidenceEdge,
 } from "./author-crossplatform";
-import { walkAtlanticAuthorArchive } from "./author-atlantic-archive";
+import { walkPublisherDeepArchive } from "./author-atlantic-archive";
 
 export {
   DEFAULT_AUTHOR_PAGE_SIZE,
@@ -9987,40 +9987,39 @@ async function enrichPersonalSiteAuthor(
             rsshubRoute: null,
           });
           // Tier-2 deep recall: publishers with machine-readable cursor archives are
-          // walked directly. The Atlantic GraphQL river paginates the full author
-          // bibliography with exact-author edges; exhaustion requires hasNextPage=false.
-          if (candidate.domain === "theatlantic.com") {
-            try {
-              const slugMatch = /\/author\/([^/?#]+)/.exec(corroborationUrl);
-              if (slugMatch) {
-                const walk = await walkAtlanticAuthorArchive({
-                  authorSlug: slugMatch[1],
-                  authorDisplayName: displayName,
+          // walked directly via capability-dispatched adapters (domain knowledge lives
+          // in the adapter module per AGENTS.md D9). Exhaustion requires the adapter's
+          // positive cursor-end evidence.
+          try {
+            const deepWalk = await walkPublisherDeepArchive({
+              publisherDomain: candidate.domain,
+              archiveUrl: corroborationUrl,
+              authorDisplayName: displayName,
+            });
+            if (deepWalk) {
+              for (const work of deepWalk.works) {
+                appendArticle({
+                  title: work.title,
+                  url: work.url,
+                  published_at: work.published_at,
+                  byline_authors: work.authors,
+                  content_kind: "article",
+                  source_domain: candidate.domain,
+                  evidence_source_url: corroborationUrl,
                 });
-                for (const work of walk.works) {
-                  appendArticle({
-                    title: work.title,
-                    url: work.url,
-                    published_at: work.published_at,
-                    byline_authors: work.authors,
-                    content_kind: "article",
-                    source_domain: "theatlantic.com",
-                    evidence_source_url: corroborationUrl,
-                  });
-                }
-                const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
-                edge.recall_work_count = walk.works.length;
-                edge.recall_exhausted = walk.exhausted;
-                edge.recall_cursor = walk.exhausted ? null : walk.lastCursor;
-                edge.recall_failure = walk.failure;
-                if (walk.exhausted) {
-                  fetchedPageUrls.push(`atlantic-graphql://author/${slugMatch[1]}/api/v1/archive`);
-                }
               }
-            } catch {
-              // Deep-recall failure fails closed: the edge stays corroborated but
-              // recall fields stay absent, keeping the record partial.
+              const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
+              edge.recall_work_count = deepWalk.works.length;
+              edge.recall_exhausted = deepWalk.exhausted;
+              edge.recall_cursor = deepWalk.exhausted ? null : deepWalk.lastCursor;
+              edge.recall_failure = deepWalk.failure;
+              if (deepWalk.exhausted) {
+                fetchedPageUrls.push(`${deepWalk.adapter}://${candidate.domain}/api/v1/archive`);
+              }
             }
+          } catch {
+            // Deep-recall failure fails closed: the edge stays corroborated but
+            // recall fields stay absent, keeping the record partial.
           }
         }
       } catch {

@@ -276,3 +276,48 @@ export async function walkAtlanticAuthorArchive(options: {
     return result;
   }
 }
+
+export interface PublisherDeepArchiveWork {
+  title: string;
+  url: string;
+  published_at: string | null;
+  authors: string[];
+}
+
+export interface PublisherDeepArchiveResult {
+  works: PublisherDeepArchiveWork[];
+  exhausted: boolean;
+  lastCursor: string | null;
+  failure: "none" | "transient" | "definitive";
+  adapter: string;
+}
+
+/**
+ * Capability-dispatched publisher deep-archive walk. Adapter modules own their
+ * publisher-specific knowledge; enrichment stays domain-agnostic (AGENTS.md D9:
+ * no hardcoded editorial domain branching in authors.ts). Publishers without a
+ * machine-readable deep-archive adapter return null — the caller keeps the
+ * sliding-window feed semantics (never completed).
+ */
+export async function walkPublisherDeepArchive(options: {
+  publisherDomain: string;
+  archiveUrl: string;
+  authorDisplayName: string;
+}): Promise<PublisherDeepArchiveResult | null> {
+  if (options.publisherDomain === "theatlantic.com") {
+    const slugMatch = /\/author\/([^/?#]+)/.exec(options.archiveUrl);
+    if (!slugMatch) return null;
+    const walk = await walkAtlanticAuthorArchive({
+      authorSlug: slugMatch[1],
+      authorDisplayName: options.authorDisplayName,
+    });
+    return {
+      works: walk.works,
+      exhausted: walk.exhausted,
+      lastCursor: walk.lastCursor,
+      failure: walk.failure,
+      adapter: "atlantic_graphql_cursor",
+    };
+  }
+  return null;
+}
