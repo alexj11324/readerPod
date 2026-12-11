@@ -421,7 +421,6 @@ function looksLikeOrganizationOrPublicationName(name: string, _domain: string): 
     "model",
     "network",
     "news",
-    "post",
     "press",
     "repair",
     "review",
@@ -457,6 +456,23 @@ function looksLikePersonalPseudonym(name: string, domain: string): boolean {
   const compactDomain = domainCore.replace(/[^a-z0-9]/gi, "").toLowerCase();
   const compactName = lower.replace(/[^\p{L}\p{N}]+/gu, "");
   return compactName.length >= 3 && compactDomain.length >= 3 && (compactDomain === compactName || compactDomain.includes(compactName) || compactName.includes(compactDomain));
+}
+
+function hasInstitutionalPublicationDomainEcho(candidate: ColdStartCandidate): boolean {
+  if (candidate.primary_category !== "traditional_media") return false;
+  const fold = (value: string) => value
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+  const host = normalizeHost(candidate.primary_domain);
+  const hasExactPersonalFeedEvidence = (candidate.evidence || []).some((item) =>
+    item.kind === "author_feed" && normalizeHost(item.url || "") === host
+  );
+  if (hasExactPersonalFeedEvidence) return false;
+  const nameKey = fold(candidate.author_name);
+  const hostLabel = fold(host.split(".")[0] || "");
+  return Boolean(nameKey && hostLabel && nameKey === hostLabel);
 }
 
 function hasPublicationStyledEvidenceName(candidate: ColdStartCandidate): boolean {
@@ -1052,6 +1068,7 @@ export function selectColdStartCandidates(
     }
     if (
       (looksLikeOrganizationOrPublicationName(candidate.author_name, candidate.primary_domain) ||
+        hasInstitutionalPublicationDomainEcho(candidate) ||
         hasPublicationStyledEvidenceName(candidate) ||
         (isPublicationEchoName(candidate.author_name, candidate.evidence) && !looksLikeNaturalPersonName(candidate.author_name))) &&
       !hasVerifiedPersonalPseudonymEvidence(candidate)

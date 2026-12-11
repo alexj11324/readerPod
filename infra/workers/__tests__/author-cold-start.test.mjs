@@ -563,6 +563,27 @@ describe("author cold-start selection", () => {
   });
 
 
+  it("accepts structured article bylines whose surname is Post while rejecting the publication itself", () => {
+    const candidate = (authorName, domain) => ({
+      seed_key: `flipboard:${domain}:${authorName.toLowerCase().replaceAll(" ", "-")}`,
+      author_name: authorName,
+      primary_domain: domain,
+      primary_category: "traditional_media",
+      discovery_channel: "flipboard_editorial_picks",
+      article_url: `https://${domain}/story/example`,
+      evidence: [{ kind: "curated_article_recommendation", url: `https://${domain}/story/example` }],
+      input_priority: 1,
+    });
+    const result = selectColdStartCandidates(
+      [candidate("Emily Post", "example-media.com"), candidate("Washington Post", "washingtonpost.com")],
+      { traditional_media: 2, substack: 0, medium: 0, independent_blog: 0, x_articles: 0 },
+      2
+    );
+    assert.deepEqual(result.selected.map((entry) => entry.author_name), ["Emily Post"]);
+    assert.equal(result.rejected.find((entry) => entry.author_name === "Washington Post")?.reason, "organization_or_publication_not_natural_person");
+  });
+
+
   it("does not reject a verified Substack writer whose newsletter uses their full name", () => {
     const result = selectColdStartCandidates(
       [{
