@@ -537,9 +537,55 @@ describe("author cold-start selection", () => {
     assert.equal(result.redistributed_count, 1);
     const organizationRejections = result.rejected.filter((entry) => entry.reason === "organization_or_publication_not_natural_person");
     assert.ok(organizationRejections.length >= 5);
+
     for (const name of ["The Week UK", "OpenGrants Network", "Edu Reviews", "The DSR Network"]) {
       assert.ok(organizationRejections.some((entry) => entry.author_name === name), `${name} must not fill a natural-person cold-start slot`);
     }
+  });
+
+  it("brand-shaped single-token publication aliases fail closed without external natural-person corroboration", () => {
+    const candidate = (name, domain, evidence, discoveryChannel = "substack_leaderboard") => ({
+      seed_key: `substack:${domain}:${name.toLowerCase()}`,
+      author_name: name,
+      primary_domain: domain,
+      primary_category: "substack",
+      discovery_channel: discoveryChannel,
+      feed_url: `https://${domain}/feed`,
+      original_rank: 1,
+      evidence,
+      input_priority: 1,
+    });
+    const selfFeedEvidence = (name, domain) => [
+      { kind: "substack_leaderboard", title: name, url: "https://substack.com/leaderboard/culture" },
+      { kind: "author_feed", url: `https://${domain}/feed`, title: name },
+    ];
+    const result = selectColdStartCandidates(
+      [
+        // Negative regressions: brand/collective names whose only evidence is the
+        // publication's own self-titled feed must never occupy natural-person seats.
+        candidate("NomoFomo", "nomofomo.substack.com", selfFeedEvidence("NomoFomo", "nomofomo.substack.com")),
+        candidate("Eyes On Ice", "eyesonice.substack.com", selfFeedEvidence("Eyes On Ice", "eyesonice.substack.com")),
+        candidate("Snaxshot", "snaxshot.substack.com", selfFeedEvidence("Snaxshot", "snaxshot.substack.com")),
+        candidate("UnPresidented", "unpresidented.substack.com", selfFeedEvidence("UnPresidented", "unpresidented.substack.com")),
+        // Positive control: a pseudonymous blogger attested by a curated person directory
+        // (the dynomight/gwern pattern) remains admissible.
+        candidate("dynomight", "dynomight.net", selfFeedEvidence("dynomight", "dynomight.net"), "blogroll_curated_directory"),
+        // Positive control: a normal person name is unaffected.
+        {
+          ...candidate("Andrea Hernández", "andrea.example", selfFeedEvidence("Andrea Hernández", "andrea.example")),
+          seed_key: "substack:andrea.example:andrea",
+        },
+      ],
+      { traditional_media: 0, substack: 6, medium: 0, independent_blog: 0, x_articles: 0 },
+      6
+    );
+    const rejectedNames = result.rejected.filter((entry) => entry.reason === "organization_or_publication_not_natural_person").map((entry) => entry.author_name);
+    for (const name of ["NomoFomo", "Snaxshot", "UnPresidented"]) {
+      assert.ok(rejectedNames.includes(name), `${name} is a publication/brand alias and must fail closed, not occupy a natural-person seat`);
+    }
+    const selectedNames = result.selected.map((entry) => entry.author_name);
+    assert.ok(selectedNames.includes("dynomight"), "curated-directory-attested pseudonymous bloggers stay admissible");
+    assert.ok(selectedNames.includes("Andrea Hernández"), "person-shaped names are unaffected");
   });
 
 

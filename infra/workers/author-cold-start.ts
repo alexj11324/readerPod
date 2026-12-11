@@ -522,9 +522,43 @@ function hasPublicationStyledEvidenceName(candidate: ColdStartCandidate): boolea
 function hasVerifiedPersonalPseudonymEvidence(candidate: ColdStartCandidate): boolean {
   if (!looksLikePersonalPseudonym(candidate.author_name, candidate.primary_domain)) return false;
   const nameKey = normalizeNameKey(candidate.author_name);
-  return (candidate.evidence || []).some((item) =>
+  const hasSelfFeed = (candidate.evidence || []).some((item) =>
     item.kind === "author_feed" && normalizeNameKey(item.title || "") === nameKey
   );
+  if (!hasSelfFeed) return false;
+  // A single-token pseudonym that exactly echoes its own publication domain is the
+  // publication's brand alias, not yet a verified natural person: the feed title only
+  // proves the brand publishes, never who writes it. It only counts as personal-pseudonym
+  // evidence when independent evidence corroborates a natural person behind the alias —
+  // for example a curated directory or cross-platform profile describing the writer with
+  // a person-shaped multi-token name. Without it, admission must fail closed rather than
+  // occupy a natural-person seat with a brand placeholder.
+  if (!looksLikeNaturalPersonName(candidate.author_name)) {
+    // Two forms of external corroboration count:
+    // 1. a curated person-directory channel (blogroll, hacker blogs, longreads editors)
+    //    whose curation itself attests individual authorship — this is how legitimate
+    //    pseudonymous bloggers like dynomight or gwern are verified;
+    // 2. evidence text carrying a person-shaped multi-token name tied to the publication.
+    const curatedChannels = new Set([
+      "blogroll_curated_directory",
+      "hacker_blog_posts",
+      "kagi_small_web",
+      "longreads",
+      "al_daily",
+    ]);
+    const evidence = candidate.evidence || [];
+    const curatedAttestation = evidence.some((item) =>
+      curatedChannels.has(item.kind || "") || curatedChannels.has((item as { source_name?: string }).source_name || "") ||
+      curatedChannels.has((candidate as { discovery_channel?: string }).discovery_channel || "")
+    );
+    const personNameCorroboration = evidence.some((item) => {
+      if (item.kind === "author_feed") return false;
+      const text = `${item.title || ""} ${(item as { source_name?: string }).source_name || ""}`;
+      return Boolean(text.match(/\b\p{Lu}[\p{Ll}'’-]+(?:\s+\p{Lu}[\p{Ll}'’-]+){1,3}\b/u));
+    });
+    if (!curatedAttestation && !personNameCorroboration) return false;
+  }
+  return true;
 }
 
 function looksLikePersonStyledTitle(name: string): boolean {
