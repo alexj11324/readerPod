@@ -354,8 +354,12 @@ async function main() {
       if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
       try {
         const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
-        if (rec.author_id && seenAuthorIds.has(rec.author_id)) continue;
-        if (rec.author_id) seenAuthorIds.add(rec.author_id);
+        // Dedupe key scoped by platform: same canonical person across DIFFERENT domains is
+        // cross-platform evidence that must remain separate rows (the matrix measures
+        // per-platform recall). Only true same-platform alias duplicates collapse.
+        const dedupeKey = `${rec.author_id || key}::${rec.domain || ""}`;
+        if (seenAuthorIds.has(dedupeKey)) continue;
+        seenAuthorIds.add(dedupeKey);
         const articles = Array.isArray(rec.articles) ? rec.articles : [];
         const editorial = articles.filter((a) => (a.content_kind || "article") !== "podcast" && (a.content_kind || "article") !== "video" && (a.content_kind || "article") !== "book");
         rows.push({

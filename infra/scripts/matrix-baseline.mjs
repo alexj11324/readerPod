@@ -742,7 +742,12 @@ function compare(seed, baseline, persistedAuthors) {
   const sameNameMatches = fullRecords.filter((rec) =>
     String(rec.display_name || "").trim().toLowerCase() === seedName
   );
-  const candidatePool = exactDomainMatches.length > 0 ? exactDomainMatches : sameNameMatches;
+  // Union, never either/or: an exact-domain match must not hide divergent live same-name
+  // records on other domains — those are precisely the duplicate-identity failures the
+  // matrix exists to catch. Composite aliases dedupe by canonical id; divergent live ids survive.
+  const candidatePool = [...new Map(
+    [...exactDomainMatches, ...sameNameMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
+  ).values()];
   const matchingIds = [...new Set(candidatePool.map((rec) => String(rec.author_id || "").toLowerCase()).filter(Boolean))];
   const match = candidatePool[0] || null;
   const TEXT_KINDS = new Set(["article", "newsletter", "x_article", "discussion", "qanda", undefined]);
@@ -782,6 +787,26 @@ function compare(seed, baseline, persistedAuthors) {
     persisted_found: Boolean(match),
     persisted_author_id: match?.author_id || null,
     matching_author_ids: matchingIds,
+    x_article_proofs: seed.domain === "x.com" && match
+      ? (match.articles || [])
+          .filter((a) => a.content_kind === "x_article")
+          .map((a) => ({
+            x_article_id: a.x_article_id || null,
+            x_source_post_id: a.x_source_post_id || null,
+            url: a.url || null,
+            title: a.title || null,
+            verified: a.x_article_verified === true,
+          }))
+      : undefined,
+    x_enumeration_matches_seed_count: seed.domain === "x.com" && match
+      ? (() => {
+          const entities = new Set(
+            (match.articles || []).filter((a) => a.content_kind === "x_article" && a.x_article_id).map((a) => a.x_article_id)
+          );
+          const declared = typeof match.x_user_seed_tweet_count === "number" ? match.x_user_seed_tweet_count : null;
+          return declared === null ? null : declared === entities.size;
+        })()
+      : undefined,
     observed_count_in_scope: inScope.length,
     observed_count_cross_source: crossSource.length,
     cross_source_urls_sample: crossSource.slice(0, 10),
