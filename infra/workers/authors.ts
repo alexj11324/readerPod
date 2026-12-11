@@ -6093,6 +6093,29 @@ export function createArticleAppender(
     if (existing.content_kind !== "podcast" && incoming.content_kind === "podcast") {
       existing.content_kind = "podcast";
     }
+    // Kind/evidence precedence: a row re-verified by a deep archive/adapter carries a
+    // more specific kind and authoritative provenance than a first-screen sliding-feed
+    // row. Non-generic kinds outrank generic "article", and when the kind upgrades the
+    // archive evidence replaces the weaker feed provenance instead of first-write-wins.
+    const kindRank = (kind: string | undefined): number => {
+      switch (kind) {
+        case "newsletter": return 5;
+        case "x_article": return 5;
+        case "podcast": return 4;
+        case "video": return 4;
+        case "discussion": return 3;
+        case "qanda": return 3;
+        case "book": return 2;
+        case "excluded_non_article": return 1;
+        case "article": return 1;
+        default: return 0;
+      }
+    };
+    if (kindRank(incoming.content_kind) > kindRank(existing.content_kind)) {
+      existing.content_kind = incoming.content_kind;
+      if (incoming.evidence_source_url) existing.evidence_source_url = incoming.evidence_source_url;
+      if (incoming.evidence_url) existing.evidence_url = incoming.evidence_url;
+    }
     const incomingAttributionVersion = incoming.author_attribution_precision_version ?? 0;
     if (incomingAttributionVersion > (existing.author_attribution_precision_version ?? 0)) {
       existing.author_attribution_precision_version = incomingAttributionVersion;
@@ -7719,8 +7742,24 @@ async function finalizeAndPersistAuthorRecord(
       // when the ledger is empty (the walk produced no further pages). Cursor/official
       // APIs additionally count as tier-1/tier-2 evidence of a machine-readable archive.
       const ledgerDrained = mergedLedgers.nextArchiveUrls.length === 0;
+      // Cross-platform closure gate: any known candidate edge that failed corroboration,
+      // carries an incomplete cause, or whose recall was never exhausted keeps the author
+      // partial — "not yet implemented/verified" is never silently repackaged as complete.
+      // Only edges explicitly classified structurally_unsupported are exempt, and zero-work
+      // exhausted edges (positive empty proof, e.g. X official total 0) count as closed.
+      const edges = Array.isArray(params.crossPlatformEvidence) ? params.crossPlatformEvidence : [];
+      const hasOpenCrossPlatformEdge = edges.some((edge) => {
+        if (!edge || typeof edge !== "object") return false;
+        const cause = typeof edge.incomplete_cause === "string" ? edge.incomplete_cause : "";
+        if (cause === "structurally_unsupported") return false;
+        if (edge.corroborated === false) return true;
+        if (cause) return true;
+        if (edge.recall_exhausted === false) return true;
+        return false;
+      });
       const positiveExhaustion =
         ledgerDrained &&
+        !hasOpenCrossPlatformEdge &&
         (walkedCursorApi || walkedPagination || params.deepDiscoveryCompleted === true);
       if (!positiveExhaustion) return "partial";
       return "completed";
