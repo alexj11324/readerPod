@@ -346,6 +346,8 @@ export interface PublisherDeepArchiveResult {
  * machine-readable deep-archive adapter return null — the caller keeps the
  * sliding-window feed semantics (never completed).
  */
+import { walkAthleticAuthorArchive, extractAthleticAuthorId } from "./author-athletic-archive";
+
 export async function walkPublisherDeepArchive(options: {
   publisherDomain: string;
   archiveUrl: string;
@@ -366,6 +368,33 @@ export async function walkPublisherDeepArchive(options: {
       failure: walk.failure,
       adapter: "vox_ssr_archive_pages",
     };
+  }
+  if (
+    options.publisherDomain === "theathletic.com" ||
+    (options.publisherDomain === "nytimes.com" && /\/athletic\//.test(options.archiveUrl))
+  ) {
+    try {
+      const pageResp = await fetch(options.archiveUrl, {
+        headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)" },
+      });
+      if (!pageResp.ok) return null;
+      const html = await pageResp.text();
+      const feedId = extractAthleticAuthorId(html);
+      if (feedId === null) return null;
+      const walk = await walkAthleticAuthorArchive({
+        authorFeedId: feedId,
+        authorDisplayName: options.authorDisplayName,
+      });
+      return {
+        works: walk.works,
+        exhausted: walk.exhausted,
+        lastCursor: walk.exhausted ? null : `page:${walk.lastPage}`,
+        failure: walk.failure === null ? "none" : /^http_(404|410)$/.test(walk.failure) ? "definitive" : "transient",
+        adapter: "theathletic_graphql_pages",
+      };
+    } catch {
+      return null;
+    }
   }
   if (options.publisherDomain === "theatlantic.com") {
     const slugMatch = /\/author\/([^/?#]+)/.exec(options.archiveUrl);

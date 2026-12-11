@@ -6767,7 +6767,17 @@ async function runCrossPlatformEmployerDiscovery(options: {
   for (const link of options.sameAs || []) {
     const m = /bsky\.app\/profile\/([a-z0-9.-]+)/i.exec(link || "");
     if (m) bskyHandles.add(m[1]);
+    // Twitter/X handles are candidate-generation hints only: many authors reuse
+    // the same handle on Bluesky. The guess is verified strictly below (exact
+    // displayName match required) before any evidence edge is written.
+    const tw = /(?:twitter\.com|x\.com)\/(@?[A-Za-z0-9_]{2,30})/i.exec(link || "");
+    if (tw) bskyHandles.add(`${tw[1].replace(/^@/, "").toLowerCase()}.bsky.social`);
   }
+  // Name-slug candidate (e.g. "Constance Grady" -> constancegrady.bsky.social):
+  // heuristic candidate generation only; identity proof comes from the verified
+  // profile displayName exact match, never from the slug itself.
+  const slug = displayName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (slug.length >= 5) bskyHandles.add(`${slug}.bsky.social`);
   for (const handle of bskyHandles) {
     try {
       const { fetchBlueskyProfile, fetchBlueskyAuthorExternalLinks, extractSubstackCandidates } = await import("./author-bluesky-identity");
