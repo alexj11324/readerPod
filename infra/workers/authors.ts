@@ -6317,6 +6317,7 @@ async function enrichXAuthor(
     rawHandle: string | null;
     rawArticleUrl: string | null;
     existingAuthorId?: string | null;
+    seedArticleUrls?: ReadonlyArray<string> | null;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -6514,6 +6515,25 @@ async function enrichXAuthor(
         appendArticle(a);
       }
     }
+    const seedXArticleUrls = (params.seedArticleUrls || []).filter(
+      (url) => String(url || "").trim() && String(url || "").trim() !== String(params.rawArticleUrl || "").trim()
+    );
+    for (const seededXArticle of await verifySeedXArticleUrls(seedXArticleUrls)) {
+      if (
+        isArticleStrictlyForXAuthor(
+          seededXArticle.url,
+          seededXArticle.title,
+          displayName,
+          handle,
+          displayName,
+          personalDomain,
+          hasVerifiedXArticleEvidence(seededXArticle)
+        )
+      ) {
+        appendArticle(seededXArticle);
+      }
+    }
+
     if (
       sourceXArticle &&
       isArticleStrictlyForXAuthor(
@@ -8678,6 +8698,7 @@ export async function enrichAuthorAndPersist(
         rawHandle,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
+        seedArticleUrls: params.seedArticleUrls || [],
       },
       env,
       ctx,
