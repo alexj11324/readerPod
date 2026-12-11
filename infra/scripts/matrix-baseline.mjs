@@ -217,6 +217,8 @@ async function baselineX(seed) {
 // --- Independent Substack baseline: correct nextCursor contract ---
 
 async function baselineSubstack(seed) {
+  const walkStarted = Date.now();
+  let attempts = 0;
   const host = seed.domain;
   const urls = [];
   const substackTypeCounts = {};
@@ -301,12 +303,14 @@ async function baselineSubstack(seed) {
     pages_walked: pages,
     walk_failure: failure,
     walk_telemetry: {
-      pages_requested: pages,
+      pages_requested: attempts,
       pages_succeeded: pages,
       terminal_page: pages,
       stop_reason: chainComplete ? "chain_complete" : (failure || "unknown"),
       last_cursor: cursor,
       page_size: 20,
+      elapsed_ms: Date.now() - walkStarted,
+      max_pages_constant: MAX_PAGES,
       request_url_pattern: `https://${host}/api/v1/archive?sort=new&limit=20&cursor=<cursor>`,
     },
   };
@@ -427,6 +431,8 @@ function authorSlugOf(name) {
 const normNameKey = (n) => String(n || "").toLowerCase().replace(/\s+/g, " ").trim();
 
 async function baselineVox(seed) {
+  const voxWalkStarted = Date.now();
+  let pagesRequested = 0;
   const slug = authorSlugOf(seed.name);
   const target = normNameKey(seed.name);
   const urls = [];
@@ -498,12 +504,14 @@ async function baselineVox(seed) {
     type_counts: voxTypeCounts,
     excluded_non_text_count: voxExcluded,
     walk_telemetry: {
-      pages_requested: pagesWalked,
+      pages_requested: pagesRequested ?? pagesWalked,
       pages_succeeded: pagesWalked,
       terminal_page: totalPages,
       stop_reason: failure || (pagesWalked >= (totalPages || Infinity) ? "total_pages_reached" : "chain_open"),
       last_cursor: pagesWalked > 0 ? `page:${pagesWalked}` : null,
       page_size: 10,
+      elapsed_ms: Date.now() - voxWalkStarted,
+      max_pages_constant: VOX_MAX_PAGES ?? null,
       request_url_pattern: `https://www.vox.com/authors/${slug}/archives/<N>`,
     },
   };
@@ -512,6 +520,8 @@ async function baselineVox(seed) {
 // --- Independent New Yorker baseline: __PRELOADED_STATE__ recentWork pagination ---
 
 async function baselineNewYorker(seed) {
+  const nyWalkStarted = Date.now();
+  let nyPagesWalked = 0;
   const slug = authorSlugOf(seed.name);
   const urls = [];
   const nyTypeCounts = {};
@@ -539,6 +549,7 @@ async function baselineNewYorker(seed) {
     if (!m) { failure = "preloaded_state_missing"; break; }
     let data;
     try { data = JSON.parse(m[1]); } catch { failure = "preloaded_state_malformed"; break; }
+    nyPagesWalked += 1;
     const rw = data?.transformed?.recentWork || {};
     if (total === null && typeof rw.total === "number") total = rw.total;
     for (const item of rw.items || []) {
@@ -579,6 +590,15 @@ async function baselineNewYorker(seed) {
     walk_failure: failure,
     type_counts: nyTypeCounts,
     excluded_non_text_count: nyExcluded,
+    walk_telemetry: {
+      pages_succeeded: nyPagesWalked ?? null,
+      scanned_rows: nyScanned,
+      stop_reason: failure || (chainEnded ? "chain_positive_end" : "chain_open"),
+      last_cursor: nextUrl ?? null,
+      page_size: 20,
+      elapsed_ms: Date.now() - nyWalkStarted,
+      request_url_pattern: `https://www.newyorker.com/contributors/${slug}?page=<N>`,
+    },
   };
 }
 
@@ -586,6 +606,7 @@ async function baselineNewYorker(seed) {
 // Reimplemented directly (no pipeline import) per the independence rule.
 
 async function baselineAeon(seed) {
+  const aeonWalkStarted = Date.now();
   const slug = authorSlugOf(seed.name);
   const urls = [];
   const seen = new Set();
@@ -642,6 +663,11 @@ async function baselineAeon(seed) {
     baseline_partial_reason: exhaustive ? null : `walk incomplete: ${failure || "budget exhausted"}`,
     expected_count: exhaustive ? urls.length : null,
     collected_count: urls.length,
+    walk_telemetry: {
+      stop_reason: exhausted ? "exhausted" : "bounded_walk",
+      elapsed_ms: Date.now() - aeonWalkStarted,
+      request_url_pattern: "aeon GraphQL authoredArticles cursor chain",
+    },
     expected_urls: urls,
     walk_failure: failure,
   };
@@ -654,6 +680,7 @@ async function baselineAeon(seed) {
 // reimplementation — zero pipeline imports.
 
 async function baselineAtlantic(seed) {
+  const atlWalkStarted = Date.now();
   const slug = authorSlugOf(seed.name);
   const target = normNameKey(seed.name);
   const urls = [];
@@ -749,6 +776,11 @@ async function baselineAtlantic(seed) {
     baseline_partial_reason: exhausted ? null : `walk incomplete: ${failure || (hasNext ? "budget/chain incomplete" : "zero exact-author rows")}`,
     expected_count: exhausted ? urls.length : null,
     collected_count: urls.length,
+    walk_telemetry: {
+      stop_reason: exhausted ? "exhausted" : "bounded_walk",
+      elapsed_ms: Date.now() - atlWalkStarted,
+      request_url_pattern: "theatlantic.com sitemap+author-candidates walk",
+    },
     expected_urls: urls,
     walk_failure: failure,
   };
@@ -899,7 +931,19 @@ const rows = [];
 for (const seed of seeds) {
   process.stderr.write(`baseline: ${seed.name}@${seed.domain}\n`);
   const baseline = await collectBaseline(seed);
-  rows.push({ ...compare(seed, baseline, persisted), crawl_cutoff: cutoff });
+  {
+    const row = compare(seed, baseline, persisted);
+    // Failure taxonomy + wall-clock per author row: diagnosable rather than numeric silence.
+    const wf = baseline.walk_failure || null;
+    row.failure_class = wf === null ? "none"
+      : /429/.test(wf) ? "http_429"
+      : /http_5\d\d/.test(wf) ? "http_5xx"
+      : /cursor|chain/.test(wf) ? "chain_integrity"
+      : /timeout|fetch|network|abort/i.test(wf) ? "network"
+      : "unknown";
+    row.walk_elapsed_ms = baseline.walk_telemetry?.elapsed_ms ?? null;
+    rows.push({ ...row, crawl_cutoff: cutoff });
+  }
 }
 // --- Person-level aggregation ---
 // Canonical person key = normalized natural-person name. Cross-platform seed rows for
