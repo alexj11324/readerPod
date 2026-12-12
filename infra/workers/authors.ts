@@ -3156,6 +3156,13 @@ function isDefinitiveArchiveProbeNegative(status: number | undefined): boolean {
   return status === 404 || status === 410;
 }
 
+function isRetryableArchiveProbeFailure(status: number | undefined): boolean {
+  // Transport timeout/network failure has no HTTP status and is always retryable.
+  // 403 is not proof of absence either: bot/WAF interstitials can be transient or
+  // adapter-specific, so it must remain incomplete rather than masquerading as exhaustion.
+  return status === undefined || status === 403 || status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
 interface SubstackArchivePost {
   canonical_url?: string;
   title?: string;
@@ -3354,7 +3361,7 @@ export async function discoverSubstackArchiveApiArticles(
     return {
       articles: [],
       fetchedUrls: [],
-      incompleteArchiveUrls: [], // never ledger first-page probes — unsupported guesses are not continuations,
+      incompleteArchiveUrls: isRetryableArchiveProbeFailure(ssStatus.status) && firstUrl ? [firstUrl] : [],
     };
   }
 
@@ -3486,7 +3493,7 @@ async function discoverGhostApiArticles(
     return {
       articles: [],
       fetchedUrls: [],
-      incompleteArchiveUrls: [], // never ledger first-page probes — unsupported guesses are not continuations,
+      incompleteArchiveUrls: isRetryableArchiveProbeFailure(ghostStatus.status) && firstUrl ? [firstUrl] : [],
     };
   }
 
@@ -3544,7 +3551,7 @@ async function discoverWordPressApiArticles(
     return {
       articles: [],
       fetchedUrls: [],
-      incompleteArchiveUrls: !isDefinitiveArchiveProbeNegative(wpStatus.status) && firstUrl ? [firstUrl] : [],
+      incompleteArchiveUrls: isRetryableArchiveProbeFailure(wpStatus.status) && firstUrl ? [firstUrl] : [],
     };
   }
 
