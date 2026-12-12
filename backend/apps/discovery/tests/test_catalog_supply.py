@@ -701,4 +701,3 @@ def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
     }) == [
         {"name": "Imogen West-Knights", "slug": "imogen-west-knights"}
     ]
-

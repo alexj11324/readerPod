@@ -174,4 +174,3 @@ export function extractPublisherLinkCandidates(
   }
   return Array.from(out.values());
 }
-

@@ -466,7 +466,6 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
         host_author_counts[host] = host_author_counts.get(host, 0) + 1
 
     candidates: list[dict[str, Any]] = []
-    category_counts: dict[str, int] = {}
     for candidate in grouped.values():
         host = str(candidate["primary_domain"] or "")
         if (
@@ -489,8 +488,6 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
             "evidence": candidate["evidence"],
         }
         candidates.append(serialized)
-        for category in serialized["categories"] or ["uncategorized"]:
-            category_counts[category] = category_counts.get(category, 0) + 1
     candidates.sort(key=_candidate_sort_key)
     page_limit = max(1, min(5000, int(limit)))
     shortlisted = candidates[:page_limit]
@@ -535,15 +532,20 @@ def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(d
                         candidate["source_feed_urls"].add(feed_url)
                     if category:
                         candidate["categories"].add(category)
-            # Re-serialize counts after evidence enrichment: evidence merged into the
-            # grouping sets, so rebuild the affected serialized fields in place.
-            for c in shortlisted:
-                key = (_normalized_author_name_key(c["author_name"]), str(c["primary_domain"] or ""))
-                g = grouped.get(key)
-                if g is None:
-                    continue
-                c["categories"] = sorted(g["categories"])
-                c["independent_source_count"] = len(g["source_feed_urls"])
+
+        # Apply the combined evidence once, after the final batch.
+        for candidate in shortlisted:
+            key = (_normalized_author_name_key(candidate["author_name"]), candidate["primary_domain"])
+            group = grouped[key]
+            candidate["categories"] = sorted(group["categories"])
+            candidate["independent_source_count"] = len(group["source_feed_urls"])
+
+    # Keep the same population as candidate_count, including candidates outside
+    # the page, and count each candidate once per category after enrichment.
+    category_counts: dict[str, int] = {}
+    for candidate in candidates:
+        for category in candidate["categories"] or ["uncategorized"]:
+            category_counts[category] = category_counts.get(category, 0) + 1
 
     category_priority = {
         DiscoverySource.SourceCategory.X_ARTICLES: 60,

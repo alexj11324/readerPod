@@ -5219,4 +5219,3 @@ test("kind_authoritative text article titled 'episode 15 recap' survives facet a
   const editorial = countEditorialBibliographyWorks([textRow, realPodcast, realAudio]);
   assert.equal(editorial, 1, "exactly the authoritative text row counts editorially");
 });
-

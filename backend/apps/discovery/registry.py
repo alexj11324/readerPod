@@ -1166,9 +1166,9 @@ def _heal_stale_author_bibliography_catalog_items(author: AuthorProfile, catalog
     projections of the author registry, not independent editorial evidence. When a healed snapshot
     drops them (for example date-archive index pages or wrong-author noise), the long-term catalog
     copy must be deleted or de-attributed as well — otherwise the catalog permanently contradicts
-    the registry it mirrors. Rows corroborated by any non-bibliography discovery evidence, rows
-    holding full/extracted content, and rows still attributed to other authors are never deleted;
-    only this author's stale attribution is removed.
+    the registry it mirrors. Independently corroborated rows and full-content rows retain their
+    bylines. For bibliography-only projections, remove only the stale author's attribution and
+    preserve the row when any coauthor remains.
     """
     if not catalog_item_ids:
         return

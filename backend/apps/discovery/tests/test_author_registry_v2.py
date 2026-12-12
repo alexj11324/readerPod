@@ -1796,9 +1796,12 @@ def test_authors_api_snapshot_reconcile_preserves_corroborated_catalog_items(aut
     )
     assert emptied.status_code == 200
 
-    # A row corroborated by real feed evidence is never deleted; only the stale attribution goes.
+    # The snapshot owns its bibliography link, but cannot retract the byline
+    # of a work independently corroborated by a daily feed.
     item.refresh_from_db()
-    assert item.authors == []
+    assert item.authors == [{"name": "Casey Writer", "slug": "casey-writer"}]
+    assert item.article.authors == ["Casey Writer"]
+    assert item.discovery_evidence.filter(source=feed_source).exists()
     assert not AuthorArticle.objects.filter(author_id=author_id).exists()
 
 
@@ -2075,6 +2078,14 @@ def test_author_cold_start_catalog_candidates_worker_only_and_auditable(author_a
     multi_candidates = [row for row in body["candidates"] if row["primary_domain"] == "multi.example"]
     assert len(multi_candidates) == 3
     assert all("traditional_media" in row["categories"] for row in multi_candidates)
+
+    preview = author_api_client.get(
+        "/authors/cold-start/catalog-candidates?limit=1",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    ).json()
+    assert len(preview["candidates"]) == 1
+    assert preview["candidate_count"] == 4
+    assert preview["category_counts"] == {"independent_blog": 4, "medium": 1, "traditional_media": 4}
 
 
 # ---------------------------------------------------------------------------
@@ -2596,6 +2607,7 @@ def test_multi_author_host_namesakes_never_merge_without_person_level_evidence()
         display_name="Jordan Smith",
         primary_domain=host,
         personal_website="https://jordan-smith-a.example",
+        same_as_urls=["https://x.com/jordansmitha"],
     ).author
 
     # Second namesake: SAME host, different personal page, no shared identity links.
@@ -2645,16 +2657,15 @@ def test_multi_author_host_namesakes_never_merge_without_person_level_evidence()
     assert rematch.author.id == first.id
     assert rematch.created is False
 
-    # Positive control: overlapping verified cross-platform same_as link merges.
+    # An already stored cross-platform identity selects the correct namesake.
     third_merge = resolve_or_upsert_author(
         display_name="Jordan Smith",
         primary_domain=host,
         personal_website="https://jordan-smith-a.example",
-        same_as_urls=list(first.same_as_urls or []) + ["https://x.com/jordansmitha"],
+        same_as_urls=["https://x.com/jordansmitha"],
     )
-    # Note: same_as overlap merges only when the candidate already carries those links;
-    # the incoming claims alone never overwrite another same-named profile.
-    assert AuthorProfile.objects.filter(normalized_name="jordan smith").count() >= 2
+    assert third_merge.author.id == first.id
+    assert AuthorProfile.objects.filter(normalized_name="jordan smith").count() == 2
 
 
 def test_multi_author_host_conflicting_personal_pages_keep_both_even_with_slug_absent():
@@ -2690,7 +2701,6 @@ def test_cold_start_catalog_candidates_bounded_with_many_irrelevant_rows(author_
         discovery_method="daily_feed",
     )
     # Many irrelevant rows: generic organization bylines that never become candidates.
-    from apps.discovery.registry import hash_identity_url as _hiu  # noqa: F401
     import hashlib as _hl
 
     def _make_item(url, title, authors):
