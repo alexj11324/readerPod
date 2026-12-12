@@ -9563,6 +9563,7 @@ async function enrichMultiAuthorWriter(
     xTokenByUid?: ReadonlyMap<string, string>;
     deepwalkTokenByDomain?: ReadonlyMap<string, string>;
     consumedLedgerTokens?: Set<string>;
+    adapterLedgerUrls?: ReadonlyArray<string>;
     seedProfileUrl?: string | null;
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
@@ -10965,6 +10966,7 @@ async function enrichPersonalSiteAuthor(
     xTokenByUid?: ReadonlyMap<string, string>;
     deepwalkTokenByDomain?: ReadonlyMap<string, string>;
     consumedLedgerTokens?: Set<string>;
+    adapterLedgerUrls?: ReadonlyArray<string>;
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -11379,6 +11381,41 @@ async function enrichPersonalSiteAuthor(
     appendArticle(a);
   }
 
+  // Transactional adapter-ledger consumption (queue-side exact resume): plain WP REST /
+  // Ghost Content API / Substack archive continuation tokens are consumed HERE during
+  // enrichment — not deferred to bottom-scroll — so deadline/incomplete chains actually
+  // drain the ledger instead of hot-looping identical work. Token invalidation is
+  // state-replacement: consume only when the fetch produced terminal proof or a
+  // replacement continuation; transient failure keeps the original token.
+  if (Array.isArray(params.adapterLedgerUrls) && params.adapterLedgerUrls.length > 0) {
+    const consumptionDeadlineMs = typeof params.deadlineMs === "number" ? params.deadlineMs : null;
+    for (const token of params.adapterLedgerUrls.slice(0, 8)) {
+      if (consumptionDeadlineMs !== null && Date.now() >= consumptionDeadlineMs) break;
+      try {
+        const consumed = await fetchIncrementalArchivePage(token, {
+          authorId: params.existingAuthorId || "",
+          authorName: displayName,
+          domain,
+          isPersonalSite: true,
+        }, env);
+        if (!consumed || consumed.method === "failed") continue;
+        for (const row of consumed.articles || []) {
+          appendArticle(row as ResolvedAuthorArticle);
+        }
+        const replacements = Array.isArray(consumed.discoveredNextUrls) ? consumed.discoveredNextUrls.filter((u) => u && u !== token) : [];
+        // Terminal drain or replacement — either way the original token leaves the ledger exactly once.
+        params.consumedLedgerTokens?.add(token);
+        for (const replacement of replacements) {
+          if (!nextArchiveUrls.includes(replacement)) nextArchiveUrls.push(replacement);
+        }
+        if (Array.isArray(consumed.articles) && consumed.articles.length > 0) fetchedPageUrls.push(token);
+      } catch {
+        // consumption failure keeps the token — fail closed, no evidence invented
+      }
+    }
+  }
+
+
   for (const verifiedSeedArticle of await verifySeedXArticleUrls(params.seedArticleUrls)) {
     appendArticle(verifiedSeedArticle);
   }
@@ -11644,6 +11681,7 @@ export async function enrichAuthorAndPersist(
         })
       ).record
     : null;
+  const existingSubstackTokenByHost = new Map<string, string>();
   const existingSubstackResumeCursor = (() => {
     const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
       ? resumeLedgerRecord.next_archive_urls
@@ -11653,13 +11691,27 @@ export async function enrichAuthorAndPersist(
       if (!/\/api\/v1\/archive/.test(url)) continue;
       try {
         const cursor = new URL(url).searchParams.get("cursor");
-        if (cursor) return cursor;
+        if (cursor) {
+          existingSubstackTokenByHost.set(normalizeRegistryDomain(new URL(url).hostname), url);
+          return cursor;
+        }
       } catch {
         // non-URL ledger entries are ignored here
       }
     }
     return null;
   })();
+  // Plain adapter HTTP ledger tokens (WP REST / Ghost Content API / Substack archive):
+  // structurally consumable continuation state that queue enrichment MUST drain
+  // transactionally — leaving them for bottom-scroll alone hot-chains identical
+  // enrichment up to the depth cap without draining anything.
+  const existingAdapterLedgerUrls: string[] = [];
+  for (const entry of (Array.isArray(resumeLedgerRecord?.next_archive_urls) ? resumeLedgerRecord.next_archive_urls : [])) {
+    if (typeof entry !== "string") continue;
+    if (/\/wp-json\/wp\/v2\/posts(?:\?|$)|\/ghost\/api\/content\/posts(?:\?|$)|\/api\/v1\/archive(?:\?|$)/.test(entry)) {
+      existingAdapterLedgerUrls.push(entry);
+    }
+  }
   const existingDeepwalkTokenByDomain = new Map<string, string>();
   const existingDeepwalkResumeCursors = (() => {
     const cursors = new Map<string, string>();
@@ -11764,6 +11816,7 @@ export async function enrichAuthorAndPersist(
         deepwalkTokenByDomain: existingDeepwalkTokenByDomain,
         consumedLedgerTokens,
         xPriorCountedIds: existingXPriorCountedIds,
+        adapterLedgerUrls: existingAdapterLedgerUrls,
       },
       env,
       ctx,
@@ -11932,6 +11985,8 @@ export async function enrichAuthorAndPersist(
       seedFeedUrls: params.seedFeedUrls || [],
       seedArticleUrls: params.seedArticleUrls || [],
       substackResumeCursor: existingSubstackResumeCursor,
+      consumedLedgerTokens,
+      adapterLedgerUrls: existingAdapterLedgerUrls,
     },
     env,
     ctx,
