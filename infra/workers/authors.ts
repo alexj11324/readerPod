@@ -11,6 +11,7 @@
 // ZERO per-publisher API clients.
 
 import { parseCanonicalFeed } from "./feed-parser";
+import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
 import {
   buildAuthorSlug,
   discoverAuthorViaLayer1,
@@ -41,6 +42,7 @@ import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+  canonicalizeIdentityUrl,
   DEFAULT_AUTHOR_PAGE_SIZE,
   MAX_AUTHOR_PAGE_SIZE,
   MAX_PERSISTED_AUTHOR_ARTICLES,
@@ -1537,6 +1539,79 @@ function extractJsonLdSignals(html: string, baseUrl: string) {
     githubUser,
     twitterHandle,
   };
+}
+
+export function extractTargetPersonIdentityLinksFromHtml(
+  html: string,
+  baseUrl: string,
+  targetName: string
+): { sameAs: string[]; authorUrl: string | null } {
+  const normalizedTarget = normalizeAuthorKeyName(targetName.normalize("NFC"));
+  if (!normalizedTarget) return { sameAs: [], authorUrl: null };
+
+  const sameAsSet = new Set<string>();
+  let authorUrl: string | null = null;
+
+  const recordTargetPerson = (value: unknown, requirePersonType: boolean) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const node = value as Record<string, unknown>;
+    if (requirePersonType && !isPersonType(node["@type"])) return;
+    if (isOrganizationType(node["@type"]) && !isPersonType(node["@type"])) return;
+    if (typeof node.name !== "string" || normalizeAuthorKeyName(node.name.normalize("NFC")) !== normalizedTarget) return;
+
+    if (!authorUrl && typeof node.url === "string") {
+      const resolvedUrl = resolveAbsoluteHttpUrl(node.url, baseUrl);
+      if (resolvedUrl) {
+        authorUrl = resolvedUrl;
+        sameAsSet.add(resolvedUrl);
+      }
+    }
+    for (const sameAs of collectSameAsUrls(node.sameAs)) {
+      const resolved = resolveAbsoluteHttpUrl(sameAs, baseUrl);
+      if (resolved) sameAsSet.add(resolved);
+    }
+  };
+
+  const inspectNode = (node: unknown, depth: number) => {
+    if (!node || depth > 6) return;
+    if (Array.isArray(node)) {
+      for (const item of node) inspectNode(item, depth + 1);
+      return;
+    }
+    if (typeof node !== "object") return;
+    const obj = node as Record<string, unknown>;
+
+    recordTargetPerson(obj, true);
+
+    if (isProfilePageType(obj["@type"])) {
+      recordTargetPerson(obj.mainEntity, false);
+      recordTargetPerson(obj.about, false);
+    }
+
+    if (obj.author) {
+      const authors = Array.isArray(obj.author) ? obj.author : [obj.author];
+      for (const author of authors) recordTargetPerson(author, false);
+    }
+    recordTargetPerson(obj.creator, false);
+
+    if (obj.mainEntity) inspectNode(obj.mainEntity, depth + 1);
+    if (obj["@graph"]) inspectNode(obj["@graph"], depth + 1);
+  };
+
+  const scriptRegex =
+    /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = scriptRegex.exec(html)) !== null) {
+    const rawJson = match[1].trim();
+    if (!rawJson) continue;
+    try {
+      inspectNode(JSON.parse(rawJson), 0);
+    } catch {
+      // Ignore malformed JSON-LD blocks
+    }
+  }
+
+  return { sameAs: Array.from(sameAsSet), authorUrl };
 }
 
 function extractSignalsFromHtml(
@@ -4371,7 +4446,9 @@ async function finalizeAndPersistAuthorRecord(
   const nowIso = new Date().toISOString();
   const normalizedName = normalizeAuthorKeyName(params.displayName || params.requestedAuthor);
 
-  // Check if a cross-domain existing record matches via same_as or name (consult Jev if cross-domain without same_as overlap)
+  // Check whether an existing record matches via same_as. Even same-domain hits must pass
+  // identity disambiguation because publisher profile links are weak evidence and can be shared
+  // by distinct writers; exact-name/strong-evidence cases still resolve deterministically.
   let identityConflict = params.identityConflict;
   let canonicalAuthorId = params.existingAuthorId?.trim() || "";
 
@@ -4381,31 +4458,29 @@ async function finalizeAndPersistAuthorRecord(
       authorName: params.displayName,
     });
     if (sameAsHit.hit && sameAsHit.record) {
-      if (sameAsHit.record.domain !== params.domain) {
-        const disambig = await disambiguateAuthorIdentityWithJev(
-          {
-            displayName: params.displayName,
-            domain: params.domain,
-            bio: params.bio,
-            sameAs: params.sameAs,
-            sampleTitles: params.articles.slice(0, 5).map((a) => a.title),
-          },
-          {
-            displayName: sameAsHit.record.display_name,
-            domain: sameAsHit.record.domain,
-            bio: sameAsHit.record.bio,
-            sameAs: sameAsHit.record.same_as,
-            sampleTitles: sameAsHit.record.articles.slice(0, 5).map((a) => a.title),
-          },
-          env
-        );
-        if (disambig.decision === "same_person") {
-          canonicalAuthorId = sameAsHit.record.author_id;
-        } else if (disambig.identityConflict) {
-          identityConflict = true;
-        }
-      } else {
+      const disambig = await disambiguateAuthorIdentityWithJev(
+        {
+          displayName: params.displayName,
+          domain: params.domain,
+          isPersonalSite: params.isPersonalSite,
+          bio: params.bio,
+          sameAs: params.sameAs,
+          sampleTitles: params.articles.slice(0, 5).map((a) => a.title),
+        },
+        {
+          displayName: sameAsHit.record.display_name,
+          domain: sameAsHit.record.domain,
+          isPersonalSite: sameAsHit.record.is_personal_site,
+          bio: sameAsHit.record.bio,
+          sameAs: sameAsHit.record.same_as,
+          sampleTitles: sameAsHit.record.articles.slice(0, 5).map((a) => a.title),
+        },
+        env
+      );
+      if (disambig.decision === "same_person") {
         canonicalAuthorId = sameAsHit.record.author_id;
+      } else if (disambig.identityConflict) {
+        identityConflict = true;
       }
     }
   }
@@ -4697,6 +4772,26 @@ function didFirecrawlDeepSearchSucceed(fc: {
   return fc.endpointsUsed.includes("search") && !fc.errors.some((error) => error.startsWith("search:"));
 }
 
+export function resolveXBioWebsiteIdentity(rawUrl: string | null | undefined): {
+  websiteUrl: string | null;
+  domain: string | null;
+  isPersonalHomepage: boolean;
+} {
+  const websiteUrl = canonicalizeIdentityUrl(rawUrl);
+  if (!websiteUrl) return { websiteUrl: null, domain: null, isPersonalHomepage: false };
+  const domain = normalizeDomain(null, websiteUrl);
+  if (!domain || isXHost(domain) || isMultiTenantUgcHost(domain)) {
+    return { websiteUrl, domain: null, isPersonalHomepage: false };
+  }
+  let isRoot = false;
+  try {
+    isRoot = new URL(websiteUrl).pathname.replace(/\/+$/, "") === "";
+  } catch {
+    isRoot = false;
+  }
+  return { websiteUrl, domain, isPersonalHomepage: isRoot };
+}
+
 async function enrichXAuthor(
   params: {
     rawAuthor: string;
@@ -4746,12 +4841,8 @@ async function enrichXAuthor(
   }
 
   const fxUser: FxTwitterUser | null = handle ? await fetchFxTwitterUser(handle) : null;
-  let personalDomain: string | null = fxUser?.websiteUrl
-    ? normalizeDomain(null, fxUser.websiteUrl)
-    : null;
-  if (personalDomain && (isXHost(personalDomain) || isMultiTenantUgcHost(personalDomain))) {
-    personalDomain = null;
-  }
+  const xWebsite = resolveXBioWebsiteIdentity(fxUser?.websiteUrl);
+  let personalDomain = xWebsite.isPersonalHomepage ? xWebsite.domain : null;
 
   const displayName = fxUser?.name || cleanedAuthor || (handle ? `@${handle}` : "x.com");
   let avatarUrl: string | null = fxUser?.avatarUrl || null;
@@ -4763,7 +4854,7 @@ async function enrichXAuthor(
 
   const sameAs = new Set<string>();
   if (handle) sameAs.add(`https://x.com/${handle}`);
-  if (personalDomain) sameAs.add(`https://${personalDomain}`);
+  if (xWebsite.websiteUrl) sameAs.add(xWebsite.websiteUrl);
 
   const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
     authorName: displayName,
@@ -5116,6 +5207,44 @@ async function enrichXAuthor(
   );
 }
 
+async function isWikidataIdentityTrustedForAuthor(
+  identity: WikidataAuthorIdentity | null,
+  input: {
+    authorName: string;
+    domain: string;
+    existingSameAs?: string[];
+  },
+  env?: AuthorRegistryEnv
+): Promise<boolean> {
+  if (!identity || identity.ambiguous) return false;
+  const independentSameAs = (input.existingSameAs || []).filter((url) => {
+    try {
+      const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+      return host !== "wikidata.org" && !host.endsWith(".wikipedia.org");
+    } catch {
+      return false;
+    }
+  });
+  const disambiguation = await disambiguateAuthorIdentityWithJev(
+    {
+      displayName: input.authorName,
+      domain: input.domain,
+      bio: null,
+      sameAs: independentSameAs,
+      sampleTitles: [],
+    },
+    {
+      displayName: identity.label,
+      domain: "wikidata.org",
+      bio: identity.description,
+      sameAs: identity.sameAs,
+      sampleTitles: [],
+    },
+    env
+  );
+  return disambiguation.decision === "same_person";
+}
+
 async function enrichMultiAuthorWriter(
   params: {
     domain: string;
@@ -5182,28 +5311,60 @@ async function enrichMultiAuthorWriter(
     }
   };
 
-  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1] =
+  const wikidataIdentityPromise = lookupWikidataAuthorIdentity(rawAuthor);
+  const existingIdentitySameAs = (params.existingSameAs || []).filter(
+    (url): url is string => typeof url === "string" && Boolean(url.trim())
+  );
+  const articlePagePromise = params.preFetchedArticlePage !== undefined
+    ? Promise.resolve(params.preFetchedArticlePage)
+    : safeArticleUrl
+      ? fetchHtmlWithTimeout(safeArticleUrl)
+      : Promise.resolve(null);
+  const wikidataIdentityTrustedPromise = Promise.all([wikidataIdentityPromise, articlePagePromise]).then(([identity, articleEvidencePage]) => {
+    const evidenceSameAs = [...existingIdentitySameAs];
+    if (articleEvidencePage) {
+      const targetIdentity = extractTargetPersonIdentityLinksFromHtml(
+        articleEvidencePage.html,
+        articleEvidencePage.finalUrl,
+        rawAuthor
+      );
+      if (targetIdentity.authorUrl) evidenceSameAs.push(targetIdentity.authorUrl);
+      evidenceSameAs.push(...targetIdentity.sameAs);
+    }
+    return isWikidataIdentityTrustedForAuthor(
+      identity,
+      { authorName: rawAuthor, domain, existingSameAs: evidenceSameAs },
+      env
+    );
+  });
+  const preProbedLayer1Promise = !hasArticleInput
+    ? Promise.all([wikidataIdentityPromise, wikidataIdentityTrustedPromise]).then(([identity, identityTrusted]) =>
+        discoverAuthorViaLayer1(
+          {
+            domain,
+            authorName: rawAuthor,
+            isPersonalSite: false,
+            sameAs: [
+              ...existingIdentitySameAs,
+              ...(identityTrusted && identity ? identity.sameAs : []),
+            ],
+            onProfileUrlDiscovered: triggerEarlyProfileFetch,
+          },
+          env
+        )
+      )
+    : Promise.resolve(null);
+
+  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity, wikidataIdentityTrusted] =
     await Promise.all([
-      params.preFetchedArticlePage !== undefined
-        ? Promise.resolve(params.preFetchedArticlePage)
-        : safeArticleUrl
-          ? fetchHtmlWithTimeout(safeArticleUrl)
-          : Promise.resolve(null),
+      articlePagePromise,
       resolveWikipediaPortrait([rawAuthor]),
       discoverPersonalWebsiteForWriter(rawAuthor, env),
       fetchR2CatalogArticlesForAuthor(env, { authorName: rawAuthor, domain }),
       fetchFreePodcastEpisodesForAuthor(rawAuthor),
-      !hasArticleInput
-        ? discoverAuthorViaLayer1(
-            {
-              domain,
-              authorName: rawAuthor,
-              isPersonalSite: false,
-              onProfileUrlDiscovered: triggerEarlyProfileFetch,
-            },
-            env
-          )
-        : Promise.resolve(null),
+      preProbedLayer1Promise,
+      wikidataIdentityPromise,
+      wikidataIdentityTrustedPromise,
     ]);
 
   let avatarUrl: string | null = null;
@@ -5221,6 +5382,9 @@ async function enrichMultiAuthorWriter(
     if (typeof existingSameAsUrl === "string" && existingSameAsUrl.trim()) {
       sameAs.add(existingSameAsUrl.trim());
     }
+  }
+  if (wikidataIdentity && wikidataIdentityTrusted) {
+    for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
   }
   if (
     params.existingProfileUrl &&
@@ -5332,13 +5496,18 @@ async function enrichMultiAuthorWriter(
     ) {
       bio = artSignals.jsonLdAuthorBio;
     }
-    if (artSignals.jsonLdAuthorUrl) {
-      sameAs.add(artSignals.jsonLdAuthorUrl);
-      if (isAuthorScopedFeedUrl(artSignals.jsonLdAuthorUrl, rawAuthor)) {
-        publisherAuthorProfileUrl = artSignals.jsonLdAuthorUrl;
+    const targetIdentity = extractTargetPersonIdentityLinksFromHtml(
+      articlePage.html,
+      articlePage.finalUrl,
+      rawAuthor
+    );
+    if (targetIdentity.authorUrl) {
+      sameAs.add(targetIdentity.authorUrl);
+      if (isAuthorScopedFeedUrl(targetIdentity.authorUrl, rawAuthor)) {
+        publisherAuthorProfileUrl = targetIdentity.authorUrl;
       }
     }
-    for (const u of artSignals.jsonLdSameAs) sameAs.add(u);
+    for (const u of targetIdentity.sameAs) sameAs.add(u);
   }
 
   // 2. Layer 1 Discovery + Publisher Author Profile HTML Extraction (parallel where possible)
@@ -5876,7 +6045,7 @@ async function enrichMultiAuthorWriter(
       deepDiscoveryAttempted: deepSearchAttempted,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, countEditorialBibliographyWorks(finalArticles), false),
-      identityConflict: wikiLookup.disambiguationCandidates.length > 0,
+      identityConflict: wikiLookup.disambiguationCandidates.length > 0 || wikidataIdentity?.ambiguous === true,
       existingAuthorId: params.existingAuthorId,
       persistToRegistry: true,
     },

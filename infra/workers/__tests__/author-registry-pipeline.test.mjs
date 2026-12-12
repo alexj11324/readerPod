@@ -28,6 +28,7 @@ import {
   authorRegistryByIdKey,
   authorRegistryPersonalSiteKey,
   canonicalizeArticleUrlForDedup,
+  canonicalizeIdentityUrl,
   computeDeterministicAuthorId,
   deduplicateAndMergeArticles,
   detectImageMagicBytes,
@@ -3299,6 +3300,668 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     });
     assert.equal(jevUncertain.decision, "uncertain_keep_separate");
     assert.equal(jevUncertain.identityConflict, true);
+  });
+
+  it("treats unaccented byline variants as compatible enough for deterministic same_as overlap", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose Marti",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://www.josemarti.example/"],
+      },
+      {
+        displayName: "José Martí",
+        domain: "wikidata.org",
+        bio: "Cuban writer",
+        sameAs: ["https://josemarti.example/"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("treats a longer canonical first name as a fuzzy variant when strong identity evidence overlaps", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Matt Yglesias",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://x.com/mattyglesias"],
+      },
+      {
+        displayName: "Matthew Yglesias",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://x.com/mattyglesias"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("does not merge different writers who share only one accent-folded name token", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose Rivera",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {
+        displayName: "José Silva",
+        domain: "wikidata.org",
+        bio: "unrelated writer",
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "different_person");
+    assert.equal(result.method, "name_mismatch");
+  });
+
+  it("does not merge writers with conflicting middle initials through shared links", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose A Alvarez",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {
+        displayName: "Jose B Alvarez",
+        domain: "wikidata.org",
+        bio: "unrelated writer",
+        sameAs: ["https://shared-publication.example/authors/shared"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "different_person");
+    assert.equal(result.method, "name_mismatch");
+  });
+
+  it("does not merge writers when one byline adds a full middle name", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "John Smith",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: [
+          "https://shared-publication.example/authors/shared",
+          "https://www.wikidata.org/wiki/Q111111",
+        ],
+      },
+      {
+        displayName: "John Quincy Smith",
+        domain: "wikidata.org",
+        bio: "unrelated writer",
+        sameAs: [
+          "https://shared-publication.example/authors/shared",
+          "https://www.wikidata.org/wiki/Q222222",
+        ],
+      },
+      {}
+    );
+    assert.equal(result.decision, "different_person");
+    assert.equal(result.method, "strong_identity_conflict");
+  });
+
+  it("accepts omitted surname particles when shared identity evidence exists", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Ana Silva",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://x.com/ana_silva"],
+      },
+      {
+        displayName: "ANA DA SILVA",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://x.com/ana_silva"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("does not treat accented Vietnamese middle names as optional surname particles", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Nguyen Văn An",
+        domain: "first-personal-site.example",
+        bio: null,
+        sameAs: ["https://shared-group-site.example/team"],
+      },
+      {
+        displayName: "Nguyen An",
+        domain: "second-personal-site.example",
+        bio: null,
+        sameAs: ["https://shared-group-site.example/team"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.method, "unconfigured_fail_closed");
+  });
+
+  it("accepts an omitted middle initial when shared identity evidence exists", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "John Smith",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://www.johnsmith.example"],
+      },
+      {
+        displayName: "John Q Smith",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://www.johnsmith.example"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("does not merge a name variant solely because both sides cite the same publisher profile", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "John Smith",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/john-smith"],
+      },
+      {
+        displayName: "John Quincy Smith",
+        domain: "another-publication.example",
+        bio: null,
+        sameAs: ["https://shared-publication.example/authors/john-smith"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.method, "unconfigured_fail_closed");
+  });
+
+  it("uses a strong identity overlap even when a weaker shared link appears first", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Ana Silva",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: [
+          "https://shared-publication.example/authors/ana-silva",
+          "https://x.com/ana_silva",
+        ],
+      },
+      {
+        displayName: "Ana da Silva",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: [
+          "https://shared-publication.example/authors/ana-silva",
+          "https://x.com/ana_silva",
+        ],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("does not treat alternate X accounts as a hard identity conflict when a personal homepage overlaps", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Sven Beckert",
+        domain: "aeon.co",
+        bio: null,
+        sameAs: ["https://x.com/Sven_Beckert", "https://www.svenbeckert.com/"],
+      },
+      {
+        displayName: "Sven Beckert",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://x.com/SvenBeckertAlt", "https://svenbeckert.com"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("strips locale query noise while preserving identity-bearing query parameters", async () => {
+    assert.equal(canonicalizeIdentityUrl("https://x.com/Jane_Smith?lang=en"), "https://x.com/jane_smith");
+    assert.equal(
+      canonicalizeIdentityUrl("https://publisher.example/Staff/Jane-Smith?utm_source=x"),
+      "https://publisher.example/Staff/Jane-Smith",
+      "non-X profile paths are case-sensitive identity targets and must not be lowercased away"
+    );
+    assert.equal(
+      canonicalizeIdentityUrl("https://en.wikipedia.org/wiki/sven_Beckert"),
+      "https://en.wikipedia.org/wiki/sven_Beckert",
+      "canonical identity storage must preserve the exact case-sensitive target URL"
+    );
+    assert.equal(
+      canonicalizeIdentityUrl("https://tr.wikipedia.org/wiki/istanbul"),
+      "https://tr.wikipedia.org/wiki/istanbul",
+      "non-English Wikipedia titles must not receive ASCII-only capitalization rewrites"
+    );
+    const enWikiLower = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/sven_Beckert"],
+    });
+    const enWikiUpper = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Sven_Beckert"],
+    });
+    assert.equal(enWikiLower, enWikiUpper, "English Wikipedia first-letter aliases must share one deterministic author identity");
+
+    const trWikiLower = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: ["https://tr.wikipedia.org/wiki/sven_Beckert"],
+    });
+    const trWikiUpper = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: ["https://tr.wikipedia.org/wiki/Sven_Beckert"],
+    });
+    assert.equal(trWikiLower, trWikiUpper, "non-English Wikipedia first-letter aliases must share one deterministic author identity");
+
+    const trDotlessUpper = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Istanbul Writer",
+      isPersonalSite: false,
+      sameAs: ["https://tr.wikipedia.org/wiki/Istanbul"],
+    });
+    const trLowerI = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Istanbul Writer",
+      isPersonalSite: false,
+      sameAs: ["https://tr.wikipedia.org/wiki/istanbul"],
+    });
+    assert.notEqual(trDotlessUpper, trLowerI, "Turkish dotted and dotless I titles must remain distinct identities");
+    const trDottedUpper = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Istanbul Writer",
+      isPersonalSite: false,
+      sameAs: ["https://tr.wikipedia.org/wiki/İstanbul"],
+    });
+    assert.equal(trDottedUpper, trLowerI, "Turkish dotted İ is the uppercase alias of lowercase i");
+
+    const uzUpper = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Uzbek Writer",
+      isPersonalSite: false,
+      sameAs: ["https://uz.wikipedia.org/wiki/Inson"],
+    });
+    const uzLower = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Uzbek Writer",
+      isPersonalSite: false,
+      sameAs: ["https://uz.wikipedia.org/wiki/inson"],
+    });
+    assert.equal(uzUpper, uzLower, "Uzbek Latin I/i first-letter aliases must share one identity");
+
+    const escapedParen = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Jane_Smith_%28writer%29"],
+    });
+    const literalParen = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Jane_Smith_(writer)"],
+    });
+    assert.equal(escapedParen, literalParen, "escaped and literal punctuation must share one Wikipedia identity");
+
+    const escapedQuestionTitle = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Question Title",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Foo%3Fbar"],
+    });
+    const queryVariant = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Query Variant",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Foo?bar"],
+    });
+    assert.notEqual(escapedQuestionTitle, queryVariant, "escaped title punctuation must not collide with query strings");
+
+    const strongIdentitySameAs = [
+      "https://www.wikidata.org/wiki/Q7651945",
+      "https://en.wikipedia.org/wiki/Sven_Beckert",
+      "https://x.com/Sven_Beckert",
+      "https://www.svenbeckert.com/",
+    ];
+    const withoutPublisherProfile = await computeDeterministicAuthorId({
+      domain: "aeon.co",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: strongIdentitySameAs,
+    });
+    const withPublisherProfile = await computeDeterministicAuthorId({
+      domain: "aeon.co",
+      authorName: "Sven Beckert",
+      isPersonalSite: false,
+      sameAs: [...strongIdentitySameAs, "https://aeon.co/users/sven-beckert"],
+    });
+    assert.equal(withPublisherProfile, withoutPublisherProfile, "publisher-profile discovery must not replace a stronger stable identity seed");
+
+    const sharedHomepageWriterA = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Ana Smith",
+      isPersonalSite: false,
+      sameAs: ["https://shared-homepage.example/", "https://publisher.example/authors/ana-smith"],
+    });
+    const sharedHomepageWriterB = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Ben Jones",
+      isPersonalSite: false,
+      sameAs: ["https://shared-homepage.example/", "https://publisher.example/authors/ben-jones"],
+    });
+    assert.notEqual(sharedHomepageWriterA, sharedHomepageWriterB, "a shared non-personal homepage must not merge distinct writer profiles");
+
+    const brandedHomepageA = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jose Alvarez",
+      isPersonalSite: false,
+      sameAs: ["https://branded-writer-home.example/"],
+    });
+    const brandedHomepageReordered = await computeDeterministicAuthorId({
+      domain: "other-outlet.example",
+      authorName: "Álvarez, José",
+      isPersonalSite: false,
+      sameAs: ["https://branded-writer-home.example/"],
+    });
+    assert.equal(brandedHomepageA, brandedHomepageReordered, "a shared verified personal homepage must be stable across reordered equivalent bylines");
+
+    const wikiAliasOrderA = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Other_Page", "https://en.wikipedia.org/wiki/jane_Smith"],
+    });
+    const wikiAliasOrderB = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://en.wikipedia.org/wiki/Other_Page", "https://en.wikipedia.org/wiki/Jane_Smith"],
+    });
+    assert.equal(wikiAliasOrderA, wikiAliasOrderB, "Wikipedia alias casing must not change deterministic author IDs");
+    assert.equal(
+      canonicalizeIdentityUrl("https://profiles.example/author?id=123&utm_source=share"),
+      "https://profiles.example/author?id=123"
+    );
+
+    const withHomepageQuery = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://publisher.example/?lang=en"],
+    });
+    const withoutHomepageEvidence = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [],
+    });
+    assert.equal(withHomepageQuery, withoutHomepageEvidence);
+  });
+
+  it("does not seed deterministic author identity from shared publisher contributor pages", async () => {
+    const sharedContributorPage = "https://publisher.example/contributors";
+    const janeWithSharedPage = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [sharedContributorPage],
+    });
+    const janeWithoutWeakEvidence = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [],
+    });
+    const janetWithSharedPage = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Janet Smith",
+      isPersonalSite: false,
+      sameAs: [sharedContributorPage],
+    });
+
+    assert.equal(janeWithSharedPage, janeWithoutWeakEvidence);
+    assert.notEqual(janeWithSharedPage, janetWithSharedPage);
+  });
+
+  it("keeps exact author-slug publisher profiles usable as deterministic identity evidence", async () => {
+    const withProfile = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://publisher.example/users/jane-smith"],
+    });
+    const withoutProfile = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [],
+    });
+    const crossDomainWithProfile = await computeDeterministicAuthorId({
+      domain: "other-outlet.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: ["https://publisher.example/users/jane-smith"],
+    });
+
+    assert.notEqual(withProfile, withoutProfile);
+    assert.equal(withProfile, crossDomainWithProfile);
+  });
+
+  it("treats a verified personal homepage as strong identity evidence on both sides of resolution", async () => {
+    const homepage = "https://janesmith.example/";
+    const personalResolutionId = await computeDeterministicAuthorId({
+      domain: "janesmith.example",
+      authorName: "Jane Smith",
+      isPersonalSite: true,
+      sameAs: [homepage],
+    });
+    const publisherResolutionId = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Jane Smith",
+      isPersonalSite: false,
+      sameAs: [homepage],
+    });
+    assert.equal(personalResolutionId, publisherResolutionId);
+
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jane Smith",
+        domain: "publisher.example",
+        isPersonalSite: false,
+        bio: null,
+        sameAs: [homepage],
+      },
+      {
+        displayName: "Jane Smith",
+        domain: "janesmith.example",
+        isPersonalSite: true,
+        bio: null,
+        sameAs: [homepage],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("matches X identity links regardless of locale query parameters", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jane Smith",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://x.com/jane_smith?lang=en"],
+      },
+      {
+        displayName: "Jane Smith",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://x.com/jane_smith"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("preserves query parameters that distinguish query-based author profiles", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jane Smith",
+        domain: "directory.example",
+        bio: null,
+        sameAs: ["https://profiles.example/author?id=123"],
+      },
+      {
+        displayName: "Jane Smith",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://profiles.example/author?id=456"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.method, "unconfigured_fail_closed");
+  });
+
+  it("does not treat a publisher homepage as strong personal identity evidence", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jane Smith",
+        domain: "publisher.example",
+        bio: null,
+        sameAs: ["https://publisher.example", "https://x.com/jane_smith_one"],
+      },
+      {
+        displayName: "Jane Smith",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://publisher.example", "https://x.com/jane_smith_two"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.method, "unconfigured_fail_closed");
+  });
+
+  it("accepts decomposed accents inside byline words", async () => {
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose A\u0301lvarez",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://josealvarez.example"],
+      },
+      {
+        displayName: "Jose Álvarez",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://josealvarez.example"],
+      },
+      {}
+    );
+    assert.equal(result.decision, "same_person");
+    assert.equal(result.method, "same_as_overlap");
+  });
+
+  it("accepts reordered and canonically equivalent accented byline names", async () => {
+    const reordered = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Jose Alvarez",
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://josealvarez.example"],
+      },
+      {
+        displayName: "Álvarez, José",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://josealvarez.example"],
+      },
+      {}
+    );
+    assert.equal(reordered.decision, "same_person");
+    assert.equal(reordered.method, "same_as_overlap");
+
+    const composed = "José Alvarez";
+    const decomposed = "Jose\u0301 Alvarez";
+    const equivalent = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: composed,
+        domain: "editorial.example",
+        bio: null,
+        sameAs: ["https://josealvarez.example"],
+      },
+      {
+        displayName: decomposed,
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: ["https://josealvarez.example"],
+      },
+      {}
+    );
+    assert.equal(equivalent.decision, "same_person");
+  });
+
+  it("fails closed instead of throwing when the Jev budget ledger cannot be read", async () => {
+    let aiCalls = 0;
+    const result = await disambiguateAuthorIdentityWithJev(
+      {
+        displayName: "Alex Rivera",
+        domain: "science-daily.example",
+        bio: null,
+        sameAs: [],
+      },
+      {
+        displayName: "Alex Rivera",
+        domain: "wikidata.org",
+        bio: null,
+        sameAs: [],
+      },
+      {
+        CONTENT_BUCKET: {
+          get: async () => ({
+            json: async () => {
+              throw new Error("corrupt ledger");
+            },
+          }),
+        },
+        AI: {
+          run: async () => {
+            aiCalls += 1;
+            return { answers: { is_same_person: { type: "noul", noul: 0.95 } } };
+          },
+        },
+      }
+    );
+    assert.equal(result.decision, "uncertain_keep_separate");
+    assert.equal(result.identityConflict, true);
+    assert.equal(aiCalls, 0);
   });
 
 

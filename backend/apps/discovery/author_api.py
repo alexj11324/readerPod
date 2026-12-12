@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.utils import timezone
@@ -216,6 +217,23 @@ class AuthorEnrichResponseSchema(Schema):
     author: AuthorRegistryResponseSchema | None = None
 
 
+def _identity_platform_and_slug(profile_url: str) -> tuple[str, str]:
+    try:
+        parsed = urlsplit(profile_url)
+    except ValueError:
+        return "web", ""
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    slug = segments[-1].lstrip("@") if segments else ""
+    if host in {"x.com", "twitter.com"}:
+        return "x", slug
+    if host == "wikidata.org":
+        return "wikidata", slug
+    if host.endswith(".wikipedia.org"):
+        return "wikipedia", slug
+    return "web", slug
+
+
 def _parse_bool_query(value: str | bool | None) -> bool:
     if isinstance(value, bool):
         return value
@@ -365,6 +383,11 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     )
     author = resolution.author
 
+    def record_identity_conflict() -> None:
+        if not author.identity_conflict:
+            author.identity_conflict = True
+            author.save(update_fields=["identity_conflict", "updated_at"])
+
     if norm_domain and (
         clean_profile_url or clean_profile_slug or clean_rsshub_route or clean_feed_url
     ):
@@ -379,11 +402,25 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 feed_url=clean_feed_url,
                 verified_at=payload.verified_at,
             )
-        except ValueError as exc:
-            return Status(
-                400,
-                ErrorResponseSchema(code="author_identity_conflict", message=str(exc)),
+        except ValueError:
+            record_identity_conflict()
+
+    for identity_url in payload.same_as[:25]:
+        clean_identity_url = (identity_url or "").strip()
+        if not clean_identity_url.startswith(("http://", "https://")):
+            continue
+        identity_platform, identity_slug = _identity_platform_and_slug(clean_identity_url)
+        try:
+            upsert_author_identity(
+                author=author,
+                domain=clean_identity_url,
+                profile_url=clean_identity_url,
+                profile_slug=identity_slug,
+                platform=identity_platform,
+                verified_at=payload.verified_at,
             )
+        except ValueError:
+            record_identity_conflict()
 
     if payload.articles:
         upsert_author_articles(

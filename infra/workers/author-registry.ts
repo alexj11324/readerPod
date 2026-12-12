@@ -246,6 +246,7 @@ export interface AvatarMirrorResult {
 export interface AuthorIdentityCandidate {
   displayName: string;
   domain: string;
+  isPersonalSite?: boolean;
   bio?: string | null;
   sameAs?: string[];
   sampleTitles?: string[];
@@ -259,6 +260,7 @@ export interface JevAuthorDisambiguationResult {
     | "same_as_overlap"
     | "same_domain_name"
     | "name_mismatch"
+    | "strong_identity_conflict"
     | "jev_system_one"
     | "unconfigured_fail_closed"
     | "jev_uncertain_fail_closed";
@@ -316,10 +318,51 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
     const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/^mobile\./, "");
     // Normalize twitter.com -> x.com so identical handles unify cleanly
     const canonicalHost = host === "twitter.com" ? "x.com" : host;
-    const path = parsed.pathname.replace(/\/+$/, "").toLowerCase();
-    return `https://${canonicalHost}${path}`;
+    const rawPath = parsed.pathname.replace(/\/+$/, "");
+    const path = canonicalHost === "x.com" ? rawPath.toLowerCase() : rawPath;
+    const trackingParams = new Set(["fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "source", "spm", "lang", "locale", "hl"]);
+    const semanticParams = new URLSearchParams();
+    Array.from(parsed.searchParams.keys()).sort().forEach((key) => {
+      const lower = key.toLowerCase();
+      if (lower.startsWith("utm_") || trackingParams.has(lower)) return;
+      for (const value of parsed.searchParams.getAll(key)) {
+        semanticParams.append(key, value);
+      }
+    });
+    const query = semanticParams.toString();
+    return `https://${canonicalHost}${path}${query ? `?${query}` : ""}`;
   } catch {
     return null;
+  }
+}
+
+function identityUrlMatchKey(rawUrl: string | null | undefined): string | null {
+  const canonical = canonicalizeIdentityUrl(rawUrl);
+  if (!canonical) return null;
+  try {
+    const parsed = new URL(canonical);
+    if (parsed.hostname.endsWith(".wikipedia.org") && parsed.pathname.startsWith("/wiki/")) {
+      const rawTitle = parsed.pathname.slice("/wiki/".length);
+      let title = rawTitle;
+      try {
+        title = decodeURIComponent(rawTitle);
+      } catch {
+        title = rawTitle;
+      }
+      const first = title.charAt(0);
+      const wikiLanguage = parsed.hostname.split(".")[0].toLowerCase();
+      const usesDotlessI = new Set(["az", "ba", "crh", "gag", "kk", "ky", "sah", "tr", "tt", "tk", "ug"]).has(wikiLanguage);
+      const foldedFirst = usesDotlessI && first === "I"
+        ? "ı"
+        : usesDotlessI && first === "İ"
+          ? "i"
+          : first.toLowerCase();
+      const matchTitle = first && foldedFirst !== first ? `${foldedFirst}${title.slice(1)}` : title;
+      return `${parsed.origin}/wiki/${encodeURIComponent(matchTitle)}${parsed.search}`;
+    }
+    return canonical;
+  } catch {
+    return canonical;
   }
 }
 
@@ -961,13 +1004,72 @@ function filterCanonicalSameAsUrls(
   for (const raw of sameAs) {
     const canon = canonicalizeIdentityUrl(raw);
     if (!canon) continue;
-    // Never treat a multi-author publisher's bare homepage as an individual writer's canonical same_as
-    if (!isPersonalSite && canon === `https://${cleanDomain}`) {
-      continue;
+    // Never treat a multi-author publisher's bare homepage as an individual writer's canonical same_as.
+    // Locale/share query parameters do not turn that homepage into person-specific evidence.
+    if (!isPersonalSite) {
+      try {
+        const parsed = new URL(canon);
+        if (parsed.hostname === cleanDomain && !parsed.pathname.replace(/\/+$/, "")) {
+          continue;
+        }
+      } catch {
+        // canonicalizeIdentityUrl has already validated the URL shape.
+      }
     }
     out.add(canon);
   }
   return Array.from(out).sort();
+}
+
+
+function decodedUrlPathSegments(url: string): string[] {
+  try {
+    return new URL(url).pathname.split("/").filter(Boolean).map((segment) => {
+      try {
+        return decodeURIComponent(segment).toLowerCase().replace(/[._+]+/g, "-").replace(/-+/g, "-");
+      } catch {
+        return segment.toLowerCase().replace(/[._+]+/g, "-").replace(/-+/g, "-");
+      }
+    });
+  } catch {
+    return [];
+  }
+}
+
+function isExactAuthorSlugIdentityUrl(url: string, authorName?: string | null): boolean {
+  const slug = normalizeAuthorKeySlug(authorName);
+  if (!slug) return false;
+  return decodedUrlPathSegments(url).some((segment) => segment === slug || segment === `@${slug}`);
+}
+
+function filterDeterministicIdentitySeedUrls(
+  sameAs: string[] | undefined,
+  domain: string,
+  isPersonalSite: boolean,
+  authorName?: string | null
+): string[] {
+  const cleanDomain = normalizeRegistryDomain(domain);
+  const publisherDomains = new Set(!isPersonalSite && cleanDomain ? [cleanDomain] : []);
+  return filterCanonicalSameAsUrls(sameAs, cleanDomain, isPersonalSite).filter((url) => {
+    if (isStrongPersonalIdentityUrl(url, publisherDomains)) return true;
+    return isExactAuthorSlugIdentityUrl(url, authorName);
+  });
+}
+
+
+function identitySeedPriority(matchKey: string): number {
+  try {
+    const parsed = new URL(matchKey);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const path = parsed.pathname.replace(/\/+$/, "");
+    if (host === "wikidata.org" && /^\/wiki\/Q[1-9]\d*$/i.test(path)) return 0;
+    if (host.endsWith(".wikipedia.org") && path.startsWith("/wiki/")) return 1;
+    if ((host === "x.com" || host === "twitter.com") && /^\/[A-Za-z0-9_]{1,15}$/.test(path)) return 2;
+    if (!path || path === "/") return 3;
+    return 4;
+  } catch {
+    return 4;
+  }
 }
 
 /**
@@ -984,15 +1086,38 @@ export async function computeDeterministicAuthorId(
   const cleanDomain = normalizeRegistryDomain(input.domain) || "unknown.invalid";
   const slugName = normalizeAuthorKeySlug(input.authorName);
   const cleanHandle = (input.handle || "").trim().toLowerCase().replace(/^@+/, "");
-  const canonicalSameAs = filterCanonicalSameAsUrls(
+  const canonicalSameAs = filterDeterministicIdentitySeedUrls(
     input.sameAs,
     cleanDomain,
-    input.isPersonalSite
+    input.isPersonalSite,
+    input.authorName
+  );
+
+  const personSeedKey = tokenMultisetKey(registryNameTokens(input.authorName || ""));
+  const identitySeeds = Array.from(
+    new Map(
+      canonicalSameAs
+        .map((url) => identityUrlMatchKey(url))
+        .filter((url): url is string => Boolean(url))
+        .map((url) => {
+          const priority = identitySeedPriority(url);
+          return [
+            priority === 3 && personSeedKey ? `${url}::writer:${personSeedKey}` : url,
+            { url, priority },
+          ] as const;
+        })
+    ).values()
   );
 
   let seed: string;
-  if (canonicalSameAs.length > 0) {
-    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${canonicalSameAs[0]}`;
+  if (identitySeeds.length > 0) {
+    const stableSeed = identitySeeds
+      .map((entry) => ({
+        ...entry,
+        seedKey: entry.priority === 3 && personSeedKey ? `${entry.url}::writer:${personSeedKey}` : entry.url,
+      }))
+      .sort((a, b) => a.priority - b.priority || a.seedKey.localeCompare(b.seedKey))[0];
+    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${stableSeed.seedKey}`;
   } else if (slugName) {
     seed = `${UUID_V5_NAMESPACE_PREFIX}writer:${cleanDomain}::${slugName}`;
   } else if (cleanHandle) {
@@ -1027,17 +1152,160 @@ export async function computeCompositeAuthorId(
   });
 }
 
-function registryNamesConflict(a: string, b: string): boolean {
-  const normA = normalizeAuthorKeyName(a);
-  const normB = normalizeAuthorKeyName(b);
-  if (!normA || !normB) return false;
-  if (normA === normB || normA.includes(normB) || normB.includes(normA)) return false;
-  const tokensA = new Set(normA.split(/\s+/).filter((t) => t.length >= 2));
-  const tokensB = new Set(normB.split(/\s+/).filter((t) => t.length >= 2));
-  for (const tok of tokensA) {
-    if (tokensB.has(tok)) return false;
+function accentInsensitiveAuthorKeyName(name: string): string {
+  return normalizeAuthorKeyName(name.normalize("NFC"))
+    .normalize("NFKD")
+    .replace(/i̇/g, "i")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+type RegistryNameCompatibility = "equivalent" | "variant" | "conflict";
+
+function registryNameTokens(name: string): string[] {
+  return accentInsensitiveAuthorKeyName(name).split(/\s+/).filter(Boolean);
+}
+
+function tokenMultisetKey(tokens: string[]): string {
+  return [...tokens].sort().join(" ");
+}
+
+function tokenMultisetIsSubset(small: string[], large: string[]): boolean {
+  const remaining = [...large];
+  for (const token of small) {
+    const index = remaining.indexOf(token);
+    if (index < 0) return false;
+    remaining.splice(index, 1);
   }
   return true;
+}
+
+
+function tokensDifferOnlyByPrefixVariant(tokensA: string[], tokensB: string[]): boolean {
+  if (tokensA.length !== tokensB.length || tokensA.length < 2) return false;
+  const remainingB = [...tokensB];
+  const unmatchedA: string[] = [];
+  for (const token of tokensA) {
+    const index = remainingB.indexOf(token);
+    if (index >= 0) {
+      remainingB.splice(index, 1);
+    } else {
+      unmatchedA.push(token);
+    }
+  }
+  if (unmatchedA.length !== 1 || remainingB.length !== 1) return false;
+  const [a, b] = [unmatchedA[0], remainingB[0]].sort((x, y) => x.length - y.length);
+  return a.length >= 3 && b.startsWith(a);
+}
+
+function registryNameCompatibility(a: string, b: string): RegistryNameCompatibility {
+  const normA = normalizeAuthorKeyName(a);
+  const normB = normalizeAuthorKeyName(b);
+  if (!normA || !normB) return "equivalent";
+  const foldedA = accentInsensitiveAuthorKeyName(a);
+  const foldedB = accentInsensitiveAuthorKeyName(b);
+  if (normA === normB || foldedA === foldedB) return "equivalent";
+  const tokensA = registryNameTokens(a);
+  const tokensB = registryNameTokens(b);
+  if (!tokensA.length || !tokensB.length) return "equivalent";
+  if (tokenMultisetKey(tokensA) === tokenMultisetKey(tokensB)) return "equivalent";
+  if (
+    tokenMultisetIsSubset(tokensA, tokensB) ||
+    tokenMultisetIsSubset(tokensB, tokensA) ||
+    tokensDifferOnlyByPrefixVariant(tokensA, tokensB)
+  ) {
+    return "variant";
+  }
+  if (normA.includes(normB) || normB.includes(normA) || foldedA.includes(foldedB) || foldedB.includes(foldedA)) {
+    return "variant";
+  }
+  return "conflict";
+}
+
+function registryNamesConflict(a: string, b: string): boolean {
+  return registryNameCompatibility(a, b) === "conflict";
+}
+
+function canonicalSameAsSet(sameAs: string[] | undefined): Set<string> {
+  return new Set(
+    (sameAs || [])
+      .map((url) => identityUrlMatchKey(url))
+      .filter((url): url is string => Boolean(url))
+  );
+}
+
+function xHandleFromCanonicalIdentityUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname !== "x.com") return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length !== 1) return null;
+    const handle = segments[0].replace(/^@/, "").toLowerCase();
+    return /^[a-z0-9_]{1,15}$/.test(handle) ? handle : null;
+  } catch {
+    return null;
+  }
+}
+
+function wikidataIdFromCanonicalIdentityUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname !== "www.wikidata.org" && parsed.hostname !== "wikidata.org") return null;
+    const match = /^\/wiki\/(Q\d+)$/i.exec(parsed.pathname);
+    return match ? match[1].toUpperCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function strongIdentityValues(urls: ReadonlySet<string>): { wikidata: Set<string>; x: Set<string> } {
+  const wikidata = new Set<string>();
+  const x = new Set<string>();
+  for (const url of urls) {
+    const qid = wikidataIdFromCanonicalIdentityUrl(url);
+    if (qid) wikidata.add(qid);
+    const handle = xHandleFromCanonicalIdentityUrl(url);
+    if (handle) x.add(handle);
+  }
+  return { wikidata, x };
+}
+
+function disjointNonEmptySets(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (!a.size || !b.size) return false;
+  for (const value of a) {
+    if (b.has(value)) return false;
+  }
+  return true;
+}
+
+function strongIdentityConflict(
+  sameAsA: ReadonlySet<string>,
+  sameAsB: ReadonlySet<string>
+): boolean {
+  const a = strongIdentityValues(sameAsA);
+  const b = strongIdentityValues(sameAsB);
+  return disjointNonEmptySets(a.wikidata, b.wikidata);
+}
+
+function isStrongPersonalIdentityUrl(
+  url: string,
+  publisherDomains: ReadonlySet<string> = new Set(),
+  _authorName?: string | null
+): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const path = parsed.pathname.replace(/\/+$/, "");
+    const segments = path.split("/").filter(Boolean);
+    if (xHandleFromCanonicalIdentityUrl(url) || wikidataIdFromCanonicalIdentityUrl(url)) return true;
+    if ((host === "en.wikipedia.org" || host.endsWith(".wikipedia.org")) && path.startsWith("/wiki/")) return true;
+    if (!segments.length) return !publisherDomains.has(host);
+    if (segments[0].startsWith("@") && segments[0].length > 3) return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 // ============================================================================
@@ -1216,7 +1484,7 @@ export async function lookupAuthorRegistry(
   // 3. Canonical same_as lookup
   if (Array.isArray(input.sameAs) && input.sameAs.length > 0) {
     for (const rawUrl of input.sameAs.slice(0, 6)) {
-      const canon = canonicalizeIdentityUrl(rawUrl);
+      const canon = identityUrlMatchKey(rawUrl);
       if (!canon) continue;
       try {
         const idxKey = await authorRegistrySameAsKey(canon);
@@ -1401,7 +1669,8 @@ export async function saveAuthorRegistryRecord(
     record.domain,
     record.is_personal_site
   );
-  for (const canonUrl of canonicalSameAs.slice(0, 8)) {
+  for (const canonicalUrl of canonicalSameAs.slice(0, 8)) {
+    const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
     const idxKey = await authorRegistrySameAsKey(canonUrl);
     const ptr: SameAsIndexPointer = {
       author_id: record.author_id,
@@ -1708,7 +1977,8 @@ export async function disambiguateAuthorIdentityWithJev(
   candidateB: AuthorIdentityCandidate,
   env?: AuthorRegistryEnv
 ): Promise<JevAuthorDisambiguationResult> {
-  if (registryNamesConflict(candidateA.displayName, candidateB.displayName)) {
+  const nameCompatibility = registryNameCompatibility(candidateA.displayName, candidateB.displayName);
+  if (nameCompatibility === "conflict") {
     return {
       decision: "different_person",
       identityConflict: false,
@@ -1717,32 +1987,52 @@ export async function disambiguateAuthorIdentityWithJev(
     };
   }
 
+  const sameAsA = canonicalSameAsSet(candidateA.sameAs);
+  const sameAsB = canonicalSameAsSet(candidateB.sameAs);
+  if (strongIdentityConflict(sameAsA, sameAsB)) {
+    return {
+      decision: "different_person",
+      identityConflict: true,
+      confidence: 1.0,
+      method: "strong_identity_conflict",
+    };
+  }
+
+  const publisherDomains = new Set(
+    [
+      ...(candidateA.isPersonalSite === true ? [] : [candidateA.domain]),
+      ...(candidateB.isPersonalSite === true ? [] : [candidateB.domain]),
+    ]
+      .map((domain) => normalizeRegistryDomain(domain))
+      .filter(Boolean)
+  );
+  let hasOverlappingSameAs = false;
+  let hasStrongOverlappingSameAs = false;
+  for (const canonB of sameAsB) {
+    if (!sameAsA.has(canonB)) continue;
+    hasOverlappingSameAs = true;
+    if (isStrongPersonalIdentityUrl(canonB, publisherDomains)) {
+      hasStrongOverlappingSameAs = true;
+    }
+  }
+  if (hasOverlappingSameAs && hasStrongOverlappingSameAs) {
+    return {
+      decision: "same_person",
+      identityConflict: false,
+      confidence: 1.0,
+      method: "same_as_overlap",
+    };
+  }
+
   const domA = normalizeRegistryDomain(candidateA.domain);
   const domB = normalizeRegistryDomain(candidateB.domain);
-  if (domA && domB && domA === domB) {
+  if (domA && domB && domA === domB && nameCompatibility === "equivalent") {
     return {
       decision: "same_person",
       identityConflict: false,
       confidence: 1.0,
       method: "same_domain_name",
     };
-  }
-
-  const sameAsA = new Set(
-    (candidateA.sameAs || [])
-      .map((u) => canonicalizeIdentityUrl(u))
-      .filter((u): u is string => Boolean(u))
-  );
-  for (const rawB of candidateB.sameAs || []) {
-    const canonB = canonicalizeIdentityUrl(rawB);
-    if (canonB && sameAsA.has(canonB)) {
-      return {
-        decision: "same_person",
-        identityConflict: false,
-        confidence: 1.0,
-        method: "same_as_overlap",
-      };
-    }
   }
 
   // Different domains, matching name, zero overlapping same_as -> consult Jev or fail closed!
@@ -1772,21 +2062,31 @@ export async function disambiguateAuthorIdentityWithJev(
     },
   };
 
-  const outcome = await callJevSystemOne(env, state, {
-    is_same_person: {
-      type: "noul",
-      instructions:
-        "Do `profile_a` and `profile_b` refer to the exact same real-world human writer or author?",
-      criteria: {
-        true: "Clear biographical, topical, institutional, or cross-referenced evidence shows both profiles belong to the same individual writer.",
-        false:
-          "Different individuals who merely share a name, conflicting professions/beats/affiliations, or insufficient evidence to safely merge.",
+  let outcome: Awaited<ReturnType<typeof callJevSystemOne>>;
+  try {
+    outcome = await callJevSystemOne(env, state, {
+      is_same_person: {
+        type: "noul",
+        instructions:
+          "Do `profile_a` and `profile_b` refer to the exact same real-world human writer or author?",
+        criteria: {
+          true: "Clear biographical, topical, institutional, or cross-referenced evidence shows both profiles belong to the same individual writer.",
+          false:
+            "Different individuals who merely share a name, conflicting professions/beats/affiliations, or insufficient evidence to safely merge.",
+        },
       },
-    },
-  }, {
-    action: "authors:jev_identity_resolution",
-    trigger: "system_author_enrichment",
-  });
+    }, {
+      action: "authors:jev_identity_resolution",
+      trigger: "system_author_enrichment",
+    });
+  } catch {
+    outcome = {
+      ok: false,
+      routeMode: "cloudflare_ai_binding",
+      estimatedCostUsd: 0,
+      unavailableReason: "upstream_error",
+    };
+  }
 
   if (!outcome.ok || !outcome.response) {
     return {
