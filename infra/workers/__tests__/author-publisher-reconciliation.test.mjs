@@ -115,3 +115,19 @@ test("a shared name and archive cannot override missing or conflicting evidence"
     assert.equal(env.CONTENT_BUCKET.data.get(byId(publisherId)).author_id, publisherId);
   }
 });
+
+test("structured solo bylines require the exact archive when work evidence is absent", async () => {
+  for (const scenario of ["archive", "wrong-path", "unstructured", "conflict"]) {
+    const records = pair();
+    for (const work of records.writer.articles.slice(0, 2)) {
+      delete work.evidence_url;
+      work.kind_authoritative = scenario !== "unstructured";
+      work.evidence_source_url = scenario === "wrong-path" ? archive + "-other" : archive;
+      if (scenario === "conflict") work.evidence_url = "https://unrelated.example/article";
+    }
+    const env = simultaneous(records);
+    const result = await reconcilePublisherEdgeDuplicateIdentities(env);
+    assert.equal(result.merged_groups, scenario === "archive" ? 1 : 0, scenario);
+    if (scenario === "archive") checkMerged(env.CONTENT_BUCKET.data);
+  }
+});

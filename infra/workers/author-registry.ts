@@ -2165,7 +2165,11 @@ function corroboratesPublisherRecord(
     .filter((article) => article.byline_authors?.length === 1 &&
       normalizeAuthorKeyName(article.byline_authors[0]) === name &&
       normalizeRegistryDomain(article.url) === domain &&
-      normalizeRegistryDomain(article.evidence_url) === domain)
+      // Structured adapters store the exact contributor archive as the
+      // source. An explicit conflicting work URL must never fall back to it.
+      (article.evidence_url
+        ? normalizeRegistryDomain(article.evidence_url) === domain
+        : article.kind_authoritative === true && canonicalizeIdentityUrl(article.evidence_source_url) === archive))
     .map((article) => canonicalizeArticleUrlForDedup(article.url)).filter(Boolean));
   const known = soloWorks(writer);
   let shared = 0;
