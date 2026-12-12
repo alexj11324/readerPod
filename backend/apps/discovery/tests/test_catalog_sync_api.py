@@ -1088,3 +1088,73 @@ def test_openapi_schema_exposes_catalog_sync_route():
 
     schema = api.get_openapi_schema()
     assert "/v1/discover/catalog/upsert-batch" in (schema.get("paths") or {})
+
+
+def test_free_refresh_only_fills_empty_topics_and_preserves_existing_metadata(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/free-refresh"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    path = "/discover/catalog/upsert-batch"
+    payload = _payload(url, cover=None)
+    payload["sync_key"] = "free-refresh:first"
+    payload["items"][0].update(summary="", topics=[], jev_assessed=False)
+    assert catalog_sync_client.post(path, headers=headers, json=payload).json()["items_upserted"] == 1
+    item = CatalogItem.objects.get()
+    assert item.title == payload["items"][0]["title"]
+    assert item.ranking_features["edge_sync_key"] == "free-refresh:first"
+    original = CatalogItem.objects.values().get()
+    article = CanonicalArticle.objects.values().get()
+    source = DiscoverySource.objects.values().get()
+
+    replay = _payload(url + "?utm_source=newsletter")
+    replay["sync_key"] = "free-refresh:retry"
+    replay["items"][0].update(title="Replacement", author_name="Different Author", topics=["science"])
+    replay["sources"][0]["name"] = "Changed"
+    replay["run"] = _edge_run_payload("2026-12-10T05:00:00Z")
+    for topics in (["science"], ["sports"]):
+        replay["items"][0]["topics"] = topics
+        response = catalog_sync_client.post(path, headers=headers, json=replay)
+        assert response.json()["items_upserted"] == 1
+        assert CatalogItem.objects.values().get() == {**original, "topics": ["science"]}
+        assert CanonicalArticle.objects.values().get() == article
+        assert DiscoverySource.objects.values().get() == source
+        assert not DiscoverDailyRunLedger.objects.exists()
+        assert not ArticleDecision.objects.exists()
+
+    replay["sync_key"] = "regular-sync"
+    assert catalog_sync_client.post(path, headers=headers, json=replay).json()["items_upserted"] == 1
+    item.refresh_from_db()
+    assert item.title == "Replacement"
+    assert item.topics == ["sports"]
+
+
+@pytest.mark.parametrize("blocked", ["withdrawn", "dead", "suppressed", "source"])
+def test_free_refresh_skips_unavailable_items(catalog_sync_client, blocked):
+    payload = _payload("https://www.bbc.com/news/articles/withdrawn-refresh")
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    path = "/discover/catalog/upsert-batch"
+    assert catalog_sync_client.post(path, headers=headers, json=payload).status_code == 200
+    CatalogItem.objects.update(
+        topics=[], summary="", is_dead_link=blocked == "dead", is_suppressed=blocked == "suppressed",
+        rights_state=CatalogItem.RightsState.WITHDRAWN if blocked == "withdrawn" else CatalogItem.RightsState.METADATA_ONLY,
+    )
+    if blocked == "source":
+        DiscoverySource.objects.update(is_withdrawn=True)
+    before = CatalogItem.objects.values().get()
+    payload["sync_key"] = "free-refresh:retry"
+    response = catalog_sync_client.post(path, headers=headers, json=payload)
+    assert response.json()["skipped_items"] == 0
+    assert response.json()["blocked_items"] == 1
+    assert response.json()["items_upserted"] == 0
+    assert CatalogItem.objects.values().get() == before
+
+
+def test_free_refresh_keeps_item_errors_retryable(catalog_sync_client):
+    payload = _payload("http://127.0.0.1/private")
+    payload["sync_key"] = "free-refresh:bad-url"
+    response = catalog_sync_client.post(
+        "/discover/catalog/upsert-batch", headers={"X-Worker-Secret": "test-catalog-worker-secret"}, json=payload
+    )
+    assert response.json()["skipped_items"] == 1
+    assert response.json()["blocked_items"] == 0
+    assert response.json()["items_upserted"] == 0
+    assert not CatalogItem.objects.exists()

@@ -103,3 +103,7 @@ infra/
 ## Complexity Tracking
 
 No Constitution violations requiring exception justification. Personalization intentionally uses PlanetScale Postgres TIN BM25 + bounded SQL + TypeSafe Jev + deterministic rule-based reranking (diversity, freshness, topic/author affinity) rather than introducing a bespoke ML training pipeline or unverified third-party ranking vendor at P0.
+
+### Operator refresh (#12)
+
+Use a queue-only trigger. Require the source directory and lifecycle data, isolate fetch bindings and persist a separate R2 snapshot for replay.

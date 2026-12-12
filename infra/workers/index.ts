@@ -1,3 +1,4 @@
+import { runFreeRefresh, type FreeRefreshMessage } from "./free-refresh";
 import { Container, getContainer } from "@cloudflare/containers";
 import {
   handleIngestionQueue,
@@ -3462,6 +3463,7 @@ export default {
   async queue(
     batch: MessageBatch<
       | IngestionQueueMessage
+      | FreeRefreshMessage
       | DiscoverPrewarmQueueMessage
       | AuthorEnrichQueueMessage
       | AuthorColdStartQueueMessage
@@ -3485,7 +3487,14 @@ export default {
 
     for (const message of batch.messages) {
       const body = message.body as { kind?: string } | null;
-      if (body && body.kind === "discover_prewarm") {
+      if (body?.kind === "discover_free_refresh") {
+        try {
+          await runFreeRefresh(env, message.id);
+          message.ack();
+        } catch {
+          message.retry({ delaySeconds: 60 });
+        }
+      } else if (body && body.kind === "discover_prewarm") {
         prewarmMessages.push(message as Message<DiscoverPrewarmQueueMessage>);
       } else if (body && body.kind === "author_enrich") {
         authorEnrichMessages.push(message as Message<AuthorEnrichQueueMessage>);

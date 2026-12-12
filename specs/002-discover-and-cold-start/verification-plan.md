@@ -23,3 +23,7 @@ Run `npm run typecheck` and `npm test` in `infra/`. Exercise these cases for bot
 3. Repeat after a real new item appears. Verify that it is added once, including after redelivery. If no change occurs during observation, report the live update check as pending.
 4. Check request and queue traces for zero Substack historical acquisition, including feed pagination, archive APIs, sitemaps, HTML index traversal and search or paid backfill. Check continuity for the other publisher independently.
 5. Retain earlier deep-archive results for comparison with the former requirement. Exclude historical Substack URL inventories from the current RSS denominator. A feed returning fewer than 20 eligible works may satisfy this requirement. A successful poll proves no historical exhaustion.
+
+### Operator refresh (#12)
+
+Verify rules-only topics with paid bindings available to the parent, no daily snapshot writes, selective sync, redelivery and unavailable directory behavior.

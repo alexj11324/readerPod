@@ -217,3 +217,7 @@ This contract applies only to sources eligible for historical acquisition. The S
 2. **Exact-byline verification before admission**: Sitemap URLs are recall candidates, never proof of authorship. On multi-author or unverified sites each candidate MUST be admitted only after per-article byline verification (JSON-LD/structured byline or Jev when evidence is ambiguous) — unattributed candidates remain `incomplete`, never owner-attributed.
 3. **Bounded incremental cost**: Deep recall MUST be amortized through the existing continuation/pagination ledger (`next_archive_urls` semantics): initial harvest targets the first page batch (~20), subsequent continuation batches advance the ledger; a single enrichment pass MUST NOT fan out unbounded per-article fetches.
 4. **Verification oracle**: acceptance uses the public sitemap count (or platform equivalent) as the independent baseline denominator, with per-URL comparison — matching the Scott/Tim/Cory/Austin/Irenie baseline method already applied to WordPress sites.
+
+### Operator refresh (#12)
+
+An operator can request a free refresh of all active public sources. Apply source topic rules without AI, paid fallback or downstream enrichment. Preserve the daily catalog and submit new URLs to the existing PostgreSQL outbox.
