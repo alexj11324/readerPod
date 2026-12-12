@@ -87,6 +87,7 @@ export interface ParsedFeedDocument {
   articles: Layer1Article[];
   distinctAuthors: string[];
   nextPageUrl?: string | null;
+  isSubstackFeed?: boolean;
   /** Raw entries scanned before editorial-noise filtering; lets pagination distinguish empty feeds from filtered pages. */
   scannedEntryCount?: number;
   /** Explicit entry bylines scanned before editorial-noise filtering; used only for feed ownership validation. */
@@ -793,7 +794,8 @@ export function parseFeedDocument(
   feedUrl: string,
   contentType: string = "",
   maxArticles: number = LAYER1_MAX_ARTICLES,
-  targetAuthor?: { authorName?: string | null; isPersonalSite?: boolean }
+  targetAuthor?: { authorName?: string | null; isPersonalSite?: boolean },
+  requestedFeedUrl: string = feedUrl
 ): ParsedFeedDocument | null {
   // LAYER1_MAX_ARTICLES is the default budget for lightweight feed discovery, not a
   // ceiling on caller-supplied budgets: author bibliography recall callers pass
@@ -804,8 +806,15 @@ export function parseFeedDocument(
   const canonical = parseCanonicalFeed(rawText, feedUrl, {
     contentType,
     maxEntries: scanLimit,
+    includeGenerator: true,
   });
   if (!canonical) return null;
+
+  // A publication can redirect its native feed to a custom domain or vice versa.
+  // Only trust channel-level XML metadata, never references in an entry or a title.
+  const isSubstackFeed =
+    [requestedFeedUrl, feedUrl].some((url) => /(?:^|\.)substack\.com\.?$/.test(hostOfUrl(url))) ||
+    /^(?:substack|https?:\/\/(?:www\.)?substack\.com\/?)$/i.test(canonical.generator || "");
 
   const filterAvatar = (url: string | null): string | null => {
     if (!url) return null;
@@ -875,7 +884,8 @@ export function parseFeedDocument(
     channelIdentityNames,
     articles,
     distinctAuthors: canonical.distinct_authors,
-    nextPageUrl: canonical.next_page_url,
+    ...(isSubstackFeed ? { isSubstackFeed: true } : {}),
+    nextPageUrl: isSubstackFeed ? null : canonical.next_page_url,
     scannedEntryCount: canonical.entries.length,
     authorEvidenceNames,
     authorEvidenceGroups,
@@ -1467,7 +1477,7 @@ export async function fetchAndParseFeed(
       return parseFeedDocument(text, currentUrl, contentType, options.maxArticles, {
         authorName: options.authorName,
         isPersonalSite: options.isPersonalSite,
-      });
+      }, feedUrl);
     }
     return null;
   } catch {
@@ -1552,6 +1562,7 @@ async function paginateParsedFeed(
   const paginationTimeoutMs = options.paginationTimeoutMs ?? PAGINATION_FETCH_TIMEOUT_MS;
 
   if (
+    firstPage.isSubstackFeed ||
     maxPages <= 1 ||
     (firstPage.scannedEntryCount ?? firstPage.articles.length) === 0 ||
     firstPage.articles.length >= maxArticles

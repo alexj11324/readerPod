@@ -5,7 +5,7 @@ import { archiveContinuationDelay } from "../authors.ts";
 import { noteOriginHttpResult } from "../origin-throttle.ts";
 
 it("retires consumed cursors even when the fetched history is full", () => {
-  const url = n => "https://sample.org/api/v1/archive?cursor=" + n;
+  const url = n => "https://sample.org/archive?page=" + n;
   const full = Array.from({ length: MAX_FETCHED_PAGE_URLS }, (_, i) => url(i));
   const result = mergePaginationLedgers({
     existingFetched: full, incomingFetched: [url(700)],
@@ -17,7 +17,7 @@ it("retires consumed cursors even when the fetched history is full", () => {
 
 it("carries the longest pending origin cooldown across queue deliveries", t => {
   t.mock.method(Date, "now", () => 1000);
-  const page = "https://sample.org/api/v1/archive?cursor=next";
+  const page = "https://sample.org/archive?page=next";
   noteOriginHttpResult("https://www.sample.org/", 429, "90");
   noteOriginHttpResult("https://other.org/", 503);
   assert.equal(archiveContinuationDelay(["deepwalk://foo", "https://other.org/", page], 1500), 90);

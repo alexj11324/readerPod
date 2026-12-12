@@ -30,6 +30,7 @@ from apps.discovery.registry import (
     build_unmatched_author_payload,
     get_author_articles_page,
     get_author_registry_payload,
+    is_substack_host,
     merge_identity_overlap_duplicates,
     normalize_domain,
     parse_uuid,
@@ -673,6 +674,8 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     clean_feed_url = (payload.feed_url or "").strip()
 
     norm_domain = normalize_domain(payload.domain or clean_personal_website or clean_profile_url)
+    if clean_platform.lower() == "substack" or is_substack_host(norm_domain):
+        clean_platform = "substack"
     clean_display_name = payload.display_name.strip()
     if not clean_display_name:
         return Status(
@@ -759,7 +762,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
             author.save(update_fields=["identity_conflict", "updated_at"])
 
     if norm_domain and (
-        clean_profile_url or clean_profile_slug or clean_rsshub_route or clean_feed_url
+        clean_profile_url or clean_profile_slug or clean_rsshub_route or clean_feed_url or clean_platform == "substack"
     ):
         try:
             identity_row, _ = upsert_author_identity(
@@ -817,8 +820,11 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
         except ValueError:
             record_identity_conflict()
 
-    # Worker upsert payloads are authoritative full registry snapshots. Identity rows and
-    # bibliography rows absent from the snapshot are stale healed state, not additive hints.
+    # Identity snapshots remain authoritative. Substack bibliographies are
+    # rolling windows, so reconciliation protects their older works separately.
+    if clean_platform == "substack" and norm_domain:
+        # Later same_as/source rows may have supplied a generic web platform.
+        author.identities.filter(domain=norm_domain).update(platform="substack")
     author.identities.exclude(id__in=authoritative_identity_ids).delete()
 
     upsert_author_articles(

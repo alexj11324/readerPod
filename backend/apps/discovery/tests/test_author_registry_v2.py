@@ -2773,3 +2773,98 @@ def test_cold_start_catalog_candidates_bounded_with_many_irrelevant_rows(author_
     )
     assert resp2.status_code == 200
     assert len(resp2.json()["candidates"]) <= 1
+
+
+@pytest.mark.parametrize("domain", ["writer.substack.com", "newsletter.example"])
+def test_substack_refresh_keeps_saved_pages_without_reopening_history(author_api_client, domain):
+    author_id = uuid.uuid4()
+    base = f"https://{domain}"
+    payload = {
+        "author_id": str(author_id),
+        "domain": domain,
+        "display_name": "Lee Writer",
+        "feed_url": base + "/feed",
+        "platform": "substack" if domain == "newsletter.example" else "web",
+    }
+
+    def sync(articles):
+        response = author_api_client.post(
+            "/authors/upsert",
+            headers={"X-Worker-Secret": "test-worker-secret-42"},
+            json={**payload, "articles": articles},
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    old = f"https://www.{domain}/p/older-essay"
+    latest = base + "/p/new-essay"
+    other = "https://other.example/removed"
+    sync([{"url": old, "title": "Older Essay"}, {"url": other, "title": "Removed Essay"}])
+    AuthorProfile.objects.filter(pk=author_id).update(next_archive_urls=[base + "/archive?page=2"])
+    assert sync([{"url": latest, "title": "New Essay"}])["article_count"] == 2
+    empty = sync([])
+    assert empty["article_count"] == 2
+    assert not empty["has_more"] and empty["next_cursor"] is None
+    assert CatalogItem.objects.filter(canonical_url=old).exists()
+    assert not CatalogItem.objects.filter(canonical_url=other).exists()
+    author = AuthorProfile.objects.get(pk=author_id)
+    from apps.discovery.registry import get_author_articles_page
+
+    first = get_author_articles_page(author, cursor=0, limit=1)
+    last = get_author_articles_page(author, cursor=1, limit=1)
+    assert first["next_cursor"] == "1" and last["next_cursor"] is None
+    assert {first["articles"][0]["url"], last["articles"][0]["url"]} == {old, latest}
+    author.next_archive_urls = ["https://other.example/archive?page=2"]
+    assert get_author_articles_page(author, cursor=1, limit=1)["has_more"]
+
+
+@pytest.mark.parametrize("domain", ["writer.substack.com", "newsletter.example", "legacy.example"])
+def test_substack_enrichment_reads_only_current_feed_and_requires_byline(domain):
+    from apps.discovery.author_enrichment import fetch_next_author_archive_pages_via_firecrawl
+
+    base = f"https://{domain}"
+    seen = []
+    if domain == "legacy.example":
+        AuthorProfile.objects.create(
+            display_name="Lee Writer", normalized_name="lee writer", primary_domain=domain,
+            next_archive_urls=[base + "/archive?page=3", base + "/api/v1/archive?offset=20"],
+        )
+    if domain == "newsletter.example":
+        author = AuthorProfile.objects.create(
+            display_name="Lee Writer", normalized_name="lee writer", primary_domain=domain
+        )
+        AuthorIdentity.objects.create(author=author, domain=domain, platform="substack")
+
+    def handler(request):
+        seen.append(str(request.url))
+        items = "".join(
+            f"<item><title>Writing about science {index}</title><link>{base}/p/work-{index}</link>"
+            f"{byline}</item>"
+            for index, byline in enumerate(
+                ["<dc:creator>Lee Writer</dc:creator>", "<dc:creator>Guest Author</dc:creator>", ""]
+            )
+        )
+        return httpx.Response(
+            200,
+            text='<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            f'<channel><title>Essays</title>{items}</channel></rss>',
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        job, result = enrich_author(
+            author_name="Lee Writer", domain=domain, article_url=base + "/p/old",
+            profile_url=base + "/archive", rsshub_base_url="https://rsshub.example",
+            force_refresh=True, http_client=client, firecrawl_client=object(),
+        )
+    assert seen == [base + "/feed"]
+    assert not job.firecrawl_endpoints_used
+    assert [article["url"] for article in result["articles"]] == [base + "/p/work-0"]
+
+    class PaidClient:
+        is_configured = True
+
+    page = fetch_next_author_archive_pages_via_firecrawl(
+        [base + "/archive?page=3", base + "/api/v1/archive?offset=20", "https://writer.substack.com/archive?page=2"],
+        firecrawl_client=PaidClient(),
+    )
+    assert not page["used_firecrawl"]

@@ -18,7 +18,7 @@ import { authorFetch } from "./author-budget";
 
 import { getContainer } from "@cloudflare/containers";
 import { classifyFirecrawlContentKind, isCleanAuthorWorkItem } from "./author-firecrawl";
-import { sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
+import { isRetiredSubstackArchive, sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
 import { callJevSystemOne, isJevConfigured, type JevEnv } from "./jev";
 import {  sha256Hex } from "./r2-cache";
 
@@ -214,6 +214,8 @@ export interface AuthorRegistryRecord {
   article_count: number;
   fetched_page_urls?: string[];
   next_archive_urls?: string[];
+  /** This publication supplies a rolling RSS window, never a completeness proof. */
+  substack_rss_only?: boolean;
   bibliography_exhausted?: boolean;
   bibliography_discovery_version?: number;
   bibliography_precision_version?: number;
@@ -924,12 +926,34 @@ export function healAuthorRegistryRecord(
   // keep deleted X posts visible in clients even though the rows are gone.
   const adjustedCount = cappedArticles.length;
 
+  // Old records may still contain both a Substack API cursor and guessed
+  // archive pages for the same publication (including custom domains).
+  const pending = Array.isArray(record.next_archive_urls) ? record.next_archive_urls : [];
+  const sources = new Set<string>();
+  const native = normalizeRegistryDomain(record.domain).endsWith(".substack.com");
+  if (native || record.substack_rss_only) {
+    sources.add(normalizeRegistryDomain(record.domain));
+    if (record.feed_url && (native || normalizeRegistryDomain(record.feed_url) === normalizeRegistryDomain(record.domain))) {
+      sources.add(normalizeRegistryDomain(record.feed_url));
+    }
+  }
+  for (const entry of pending) {
+    if (isRetiredSubstackArchive(entry)) sources.add(normalizeRegistryDomain(entry));
+  }
+  const rssOnly = native || record.substack_rss_only || sources.has(normalizeRegistryDomain(record.domain));
+  const active = pending.filter(entry =>
+    !/^https?:\/\//i.test(entry) || !sources.has(normalizeRegistryDomain(entry)));
   const didHeal =
+    (rssOnly && (record.substack_rss_only !== true || record.bibliography_exhausted === true || record.enrichment_status === "completed")) ||
+    active.length !== pending.length ||
     droppedCount > 0 || reclassifiedCount > 0 || adjustedCount !== rawArticleCount;
 
   return {
     record: {
       ...record,
+      ...(rssOnly ? { substack_rss_only: true, bibliography_exhausted: false, exhaustion_evidence: undefined,
+        ...(record.enrichment_status === "completed" ? { enrichment_status: "partial" as const } : {}) } : {}),
+      ...(pending.length ? { next_archive_urls: active } : {}),
       articles: cappedArticles,
       article_count: adjustedCount,
     },
@@ -994,7 +1018,7 @@ export function mergePaginationLedgers(input: {
     if (!Array.isArray(list)) continue;
     for (const raw of list) {
       const canon = normalizeArchivePageUrl(raw);
-      if (!canon || fetchedSet.has(canon) || nextSet.has(canon)) continue;
+      if (!canon || fetchedSet.has(canon) || nextSet.has(canon) || isRetiredSubstackArchive(canon)) continue;
       if (nextArchiveUrls.length >= MAX_NEXT_ARCHIVE_URLS) {
         // Never silently drop continuation entries: a truncated tail would let the
         // drain check (next_archive_urls.length === 0) pass on an unfinished deep
@@ -3136,6 +3160,7 @@ export function scheduleDjangoAuthorSync(
   const payload = {
     author_id: healedRecord.author_id,
     domain: healedRecord.domain,
+    ...(healedRecord.substack_rss_only ? { platform: "substack" } : {}),
     display_name: healedRecord.display_name,
     is_personal_site: healedRecord.is_personal_site,
     avatar_url: options.publicAvatarUrl ?? healedRecord.avatar_source_url,

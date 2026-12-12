@@ -269,10 +269,15 @@ All Author & Publisher Registry tables store strictly **Zone A public metadata**
 - `authors/by-key/<domain>::<normalized_name>.json` — Composite writer index record guaranteeing strict multi-author isolation (never keyed by bare domain for multi-author publications).
 - `authors/avatars/<sha256>.<ext>` — R2-mirrored author portraits (permitted licenses only per `ADR-0012`, image magic-byte & `Content-Type` validated, `<= 2 MB` size cap), served via `GET /v1/authors/avatar/{key}` with `Cache-Control: public, max-age=604800, immutable`.
 
+### Substack feed retention (Issue #12)
+
+The current public RSS response is a rolling input window. The existing `AuthorArticle` key and canonical catalog URL remain the deduplication keys. Missing entries in a later response do not imply deletion. Preserve previously stored articles and their attribution even when their original source was a historical archive. A legacy Substack cursor in `next_archive_urls` carries no authority to resume remote acquisition. Ignore it when deciding whether more work is available, without discarding unrelated source cursors or the verified RSS URL.
+
 ### Cloudflare Queue (`IMPORT_QUEUE`) Async Enrichment Message
 - Discriminator: `kind: "author_enrich"`
 - Schema: `{ "kind": "author_enrich", "author_id"?: UUID, "author_name": string, "domain": string, "article_url"?: string, "profile_url"?: string, "force_refresh"?: boolean, "idempotency_key": string, "enqueued_at": ISO8601 }`
-- Scope invariant: Strictly resolves author metadata, avatar mirror, identities, and bibliography via Layer 1 (`RSSHub / Native RSS`) -> Layer 2 (`Firecrawl Cloud`) -> Layer 3 (`R2 + Django POST /v1/authors/upsert`) + optional Jev `is_same_person` disambiguation. Zero translation, summary, TTS, STT, or embedding calls.
+- For Substack bibliography updates, use native RSS and the persistent registry only. Previously queued jobs must honor the current acquisition rules.
+- Scope invariant for other sources: Strictly resolves author metadata, avatar mirror, identities, and bibliography via Layer 1 (`RSSHub / Native RSS`) -> Layer 2 (`Firecrawl Cloud`) -> Layer 3 (`R2 + Django POST /v1/authors/upsert`) + optional Jev `is_same_person` disambiguation. Zero translation, summary, TTS, STT, or embedding calls.
 
 ### Local iOS/iPadOS `GRDB.swift` Snapshot & Author Directory Schema
 - `local_discover_sections` (`section_key` PK, `position`, `title`, `subtitle`, `layout`, `fetched_at`)

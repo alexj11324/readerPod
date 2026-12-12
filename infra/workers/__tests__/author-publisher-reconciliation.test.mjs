@@ -27,7 +27,7 @@ function pair() {
   };
   const writer = {
     ...common, author_id: writerId, domain: "writer.example", profile_url: "https://writer.example/",
-    next_archive_urls: ["https://writer.example/api/v1/archive?cursor=next"],
+    next_archive_urls: ["https://writer.example/archive?page=2"],
     enrichment_status: "partial", bibliography_exhausted: false,
     cross_platform_evidence: [{ ...edge, claim_source: "author_owned_about" }],
     articles: [...works, {
@@ -77,7 +77,7 @@ function checkMerged(data) {
   assert.equal(record.domain, "writer.example");
   assert.equal(record.bibliography_exhausted, false);
   assert.equal(record.enrichment_status, "partial");
-  assert.deepEqual(record.next_archive_urls, ["https://writer.example/api/v1/archive?cursor=next"]);
+  assert.deepEqual(record.next_archive_urls, ["https://writer.example/archive?page=2"]);
   assert.equal(data.get("authors/by-key/publisher.example::test-writer.json").author_id, writerId);
 }
 
