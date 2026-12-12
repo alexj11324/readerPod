@@ -1,0 +1,90 @@
+{
+  "generated_at": "2026-12-11T22:31:22.678Z",
+  "gate": "verifyXArticleCandidates REAL production export",
+  "accounting": "only target-handle rows reaching status200 + no article object count as semantic ordinary-post negatives",
+  "controls": [
+    {
+      "handle": "balajis",
+      "taxonomy": {
+        "target_handle_ordinary_rejected_no_article_object": 5,
+        "target_handle_upstream_error": 0,
+        "target_handle_article_admitted": 0,
+        "handle_mismatch_rows_in_harvest": 4,
+        "harvested_target_deduped": 5,
+        "harvested_total_before_dedupe_filter": 9
+      },
+      "gate_admitted_total": 0,
+      "negative_pass": true,
+      "upstream_rows": [
+        {
+          "url": "https://api.fxtwitter.com/2/status/2123002639168491711",
+          "status": 200,
+          "at": "2026-12-11T22:31:23.090Z",
+          "has_article_object": false
+        },
+        {
+          "url": "https://api.fxtwitter.com/2/status/2125088765962281010",
+          "status": 200,
+          "at": "2026-12-11T22:31:23.088Z",
+          "has_article_object": false
+        },
+        {
+          "url": "https://api.fxtwitter.com/2/status/2125081083004014801",
+          "status": 200,
+          "at": "2026-12-11T22:31:23.089Z",
+          "has_article_object": false
+        },
+        {
+          "url": "https://api.fxtwitter.com/2/status/2128168902454919501",
+          "status": 200,
+          "at": "2026-12-11T22:31:23.087Z",
+          "has_article_object": false
+        },
+        {
+          "url": "https://api.fxtwitter.com/2/status/2125071283352432953",
+          "status": 200,
+          "at": "2026-12-11T22:31:23.089Z",
+          "has_article_object": false
+        }
+      ],
+      "target_candidate_urls": [
+        "https://x.com/balajis/status/2128168902454919501",
+        "https://x.com/balajis/status/2125088765962281010",
+        "https://x.com/balajis/status/2125081083004014801",
+        "https://x.com/balajis/status/2125071283352432953",
+        "https://x.com/balajis/status/2123002639168491711"
+      ]
+    },
+    {
+      "handle": "github",
+      "taxonomy": {
+        "target_handle_ordinary_rejected_no_article_object": 2,
+        "target_handle_upstream_error": 0,
+        "target_handle_article_admitted": 0,
+        "handle_mismatch_rows_in_harvest": 0,
+        "harvested_target_deduped": 2,
+        "harvested_total_before_dedupe_filter": 2
+      },
+      "gate_admitted_total": 0,
+      "negative_pass": true,
+      "upstream_rows": [
+        {
+          "url": "https://api.fxtwitter.com/2/status/2130398686069035060",
+          "status": 200,
+          "at": "2026-12-11T22:31:23.894Z",
+          "has_article_object": false
+        },
+        {
+          "url": "https://api.fxtwitter.com/2/status/2130447357162541490",
+          "status": 200,
+          "at": "2026-12-11T22:31:23.894Z",
+          "has_article_object": false
+        }
+      ],
+      "target_candidate_urls": [
+        "https://x.com/github/status/2130447357162541490",
+        "https://x.com/github/status/2130398686069035060"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+# Issue #12 final matrix seed inventory v3 (2026-12-11) — 34 rows / 31 distinct natural persons
+# format: person:<id> | Name[@handle]@domain  — explicit person ids, namesakes never merge by name
+# cross-platform rows share one person id as evidence rows under the same canonical person
+person:balaji-srinivasan | Balaji Srinivasan (@balajis)@x.com
+person:paul-graham | Paul Graham (@paulg)@x.com
+person:sven-beckert | Sven Beckert (@Sven_Beckert)@x.com
+person:casey-newton | Casey Newton (@CaseyNewton)@x.com
+person:heather-cox-richardson | Heather Cox Richardson@heathercoxrichardson.substack.com
+person:matt-taibbi | Matt Taibbi@taibbi.substack.com
+person:aaron-rupar | Aaron Rupar@aaronrupar.substack.com
+person:scott-alexander | Scott Alexander@astralcodexten.substack.com
+person:freddie-deboer | Freddie deBoer@freddiedeboer.substack.com
+person:aaron-rupar | Aaron Rupar@publicnotice.co
+person:noah-smith | Noah Smith@www.noahpinion.blog
+person:matthew-yglesias | Matthew Yglesias@www.slowboring.com
+person:matt-stoller | Matt Stoller@www.thebignewsletter.com
+person:constance-grady | Constance Grady@vox.com
+person:zack-beauchamp | Zack Beauchamp@vox.com
+person:dylan-matthews | Dylan Matthews@vox.com
+person:kelsey-piper | Kelsey Piper@vox.com
+person:aaron-rupar | Aaron Rupar@vox.com
+person:dylan-scott | Dylan Scott@vox.com
+person:constance-grady | Constance Grady@newyorker.com
+person:jay-caspian-kang | Jay Caspian Kang@newyorker.com
+person:james-wood | James Wood@newyorker.com
+person:jill-lepore | Jill Lepore@newyorker.com
+person:jia-tolentino | Jia Tolentino@newyorker.com
+person:rachel-syme | Rachel Syme@newyorker.com
+person:nigel-warburton | Nigel Warburton@aeon.co
+person:philip-ball | Philip Ball@aeon.co
+person:mark-vernon | Mark Vernon@aeon.co
+person:massimo-pigliucci | Massimo Pigliucci@aeon.co
+person:derek-thompson | Derek Thompson@theatlantic.com
+person:david-frum | David Frum@theatlantic.com
+person:anne-applebaum | Anne Applebaum@theatlantic.com
+person:conor-friedersdorf | Conor Friedersdorf@theatlantic.com
+person:helen-lewis | Helen Lewis@theatlantic.com

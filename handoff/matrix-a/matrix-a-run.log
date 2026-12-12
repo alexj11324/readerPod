@@ -1,0 +1,3 @@
+reconciliation sweep: {"scanned_bindings":257,"duplicate_groups":0,"merged_groups":0,"failed_groups":0,"scan_truncated":false}
+done in 5587s: admitted=547 incomplete=453 missing=0 total=1000
+summary: /tmp/matrix-a-summary.json

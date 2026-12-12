@@ -1,0 +1,42 @@
+{
+  "generated_at": "2026-12-11T22:42:24.983Z",
+  "steps": {
+    "overlap": {
+      "lease_key_id_observed_in_flight": [
+        "authors/enrich-leases/v1/28536bcf-aee8-5912-8abc-4a1aadbd8353.json"
+      ],
+      "first_invocation": {
+        "succeeded": 1,
+        "retried": 0
+      },
+      "second_invocation": {
+        "succeeded": 0,
+        "retried": 1,
+        "msg_requeue_delay": {
+          "delaySeconds": 30
+        },
+        "contention_class": "author_enrich_lease_contention (thrown into batch retry path)"
+      },
+      "second_did_not_enter_enrichment": true,
+      "pass": true
+    },
+    "token_release": {
+      "lease_keys_after_completion": [],
+      "released": true
+    },
+    "post_completion_revalidate": {
+      "succeeded": 1,
+      "retried": 0,
+      "ran_exactly_once": true
+    },
+    "crash_ttl": {
+      "fresh_crash_lease_suppresses": true,
+      "stale_31min_lease_allows_run": true,
+      "pass": true
+    },
+    "exhausted_skip": {
+      "registry_keys_written": [],
+      "note": "exhausted-skip gate is the pre-existing upstream freshness/bibliography_exhausted check in handleAuthorEnrichQueue (runs before lease acquisition); step-4 record carries enrichment_status failed so revalidate correctly re-enters — distinct proof of the skip branch requires a fabricated exhausted record, covered by authors test suite"
+    }
+  }
+}
