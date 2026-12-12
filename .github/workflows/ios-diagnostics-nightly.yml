@@ -17,6 +17,10 @@ on:
           - asan
           - tsan
           - ubsan
+      verify_tag_layouts:
+        description: "Also exercise tag previews on iPad and export phone/tablet screenshots (RuntimeAPI)"
+        type: boolean
+        default: false
       run_negative_probe_proof:
         description: "Also run opt-in negative diagnostic probes (TSan/ASan/MTC) and verify non-zero failure"
         required: false
@@ -236,6 +240,26 @@ jobs:
             exit 1
           fi
           echo "PASS: Negative Main Thread Checker probe exited non-zero under RuntimeAPI.xctestplan."
+      - name: Exercise tag previews on iPad and export screenshots
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_tag_layouts && matrix.plan == 'RuntimeAPI'
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          IPAD=$(xcrun simctl list devices available -j | python3 -c '
+          import sys, json
+          print(next(d["udid"] for devices in json.load(sys.stdin)["devices"].values()
+                     for d in devices if d["name"].startswith("iPad") and d["isAvailable"]))
+          ')
+          xcodebuild test -project ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan RuntimeAPI \
+            -configuration Debug -destination "platform=iOS Simulator,id=$IPAD" \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -only-testing:ReaderPodAppTests/ReaderPodSnapshotTests/testTagPreviewLayouts \
+            -only-testing:ReaderPodUITests/ReaderPodAcceptanceUITests/testReaderTagExpansionAndCollapse \
+            -resultBundlePath ../build/TagLayouts-iPad.xcresult CODE_SIGNING_ALLOWED=NO
+          for bundle in Diagnostics-RuntimeAPI TagLayouts-iPad; do
+            xcrun xcresulttool export attachments --path "../build/$bundle.xcresult" \
+              --output-path "../build/tag-layouts/$bundle"
+          done
       - name: Upload Diagnostics xcresult & Gate Report (${{ matrix.plan }})
         if: always()
         uses: actions/upload-artifact@v7
@@ -245,6 +269,8 @@ jobs:
             build/Diagnostics-${{ matrix.plan }}.xcresult
             build/Diagnostics-${{ matrix.plan }}-report.json
             build/NegativeProbe-MainThreadChecker.xcresult
+            build/TagLayouts-iPad.xcresult
+            build/tag-layouts/
           retention-days: 14
           if-no-files-found: ignore
 
