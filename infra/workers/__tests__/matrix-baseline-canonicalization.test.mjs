@@ -12,6 +12,10 @@ test("matrix comparator resolves canonical www-stripped and punctuation-normaliz
   const storePath = path.join(tmp, "store.json");
   const baselinePath = path.join(tmp, "baseline.json");
   const outputPath = path.join(tmp, "out.json");
+  const manifestPath = path.join(tmp, "manifest.json");
+  fs.writeFileSync(manifestPath, JSON.stringify({
+    "noahpinion.blog::noah-smith": { profileUrl: "https://www.noahpinion.blog/about", homepageUrl: null },
+  }));
 
   const rec = (authorId, domain, name, articles) => ({
     schema_version: 2,
@@ -27,7 +31,7 @@ test("matrix comparator resolves canonical www-stripped and punctuation-normaliz
   const enc = (value) => ({ value: Buffer.from(JSON.stringify(value), "utf8").toString("base64") });
   const noah = { ...rec("11111111-1111-4111-8111-111111111111", "noahpinion.blog", "Noah Smith", [
     { title: "Expected", url: "https://www.noahpinion.blog/p/expected", content_kind: "article" },
-  ]), same_as: ["https://www.noahpinion.blog/"] };
+  ]), same_as: ["https://www.noahpinion.blog/about"] };
   const sven = rec("22222222-2222-4222-8222-222222222222", "svenbeckert.com", "Sven Beckert", []);
   const casey = rec("33333333-3333-4333-8333-333333333333", "platformer.news", "Casey Newton", []);
   fs.writeFileSync(storePath, JSON.stringify({
@@ -62,7 +66,7 @@ test("matrix comparator resolves canonical www-stripped and punctuation-normaliz
   }));
 
   const seeds = [
-    "person:noah-smith | Noah Smith@www.noahpinion.blog | https://www.noahpinion.blog/",
+    "person:noah-smith | Noah Smith@www.noahpinion.blog",
     "person:sven-beckert | Sven Beckert (@Sven_Beckert)@x.com",
     "person:casey-newton | Casey Newton (@CaseyNewton)@x.com",
   ].join("\n");
@@ -74,6 +78,7 @@ test("matrix comparator resolves canonical www-stripped and punctuation-normaliz
       BASELINE_EXTERNAL_PATH: baselinePath,
       BASELINE_R2_STORE_PATH: storePath,
       BASELINE_OUTPUT_PATH: outputPath,
+      BASELINE_OVERLAY_MANIFEST: manifestPath,
     },
     stdio: "pipe",
   });
