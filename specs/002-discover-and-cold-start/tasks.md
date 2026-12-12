@@ -102,3 +102,10 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 - [ ] T019 Verify zero-user cold start, real RSS + HN ingestion, `"Not Interested"` suppression, personalization reset, and offline Discover snapshot on real iPhone & iPad simulators/devices; record baseline freshness, domain diversity, and p50/p95 feed latency (`SC-005`)
 - [ ] T020 Verify accessibility (Dynamic Type, VoiceOver carousel navigation, Dark/Light themes, Reduce Motion) and PostHog telemetry events (`SC-006`)
 - [ ] T021 Run `/speckit-converge` to verify zero spec-to-implementation drift before opening feature PR
+
+## Issue #12 — Substack RSS updates (FR-014)
+
+- [x] T022 [US2] Record the RSS acquisition boundary, retention rules and source-specific acceptance criteria in the specification, implementation plan and data model.
+- [x] T023 [US2] Use the current RSS window for hosted and verified custom-domain publications. Preserve authorship checks, canonical deduplication and stored history across refreshes.
+- [x] T024 [US2] Block historical discovery, pagination, secondary fallback and new archive continuations for Substack. Check previously queued jobs and stored cursors, including mixed-source records and redelivery.
+- [ ] T025 [US2] Verify feed rotation, duplicate delivery, failure recovery, retained local pages and independent progress for other sources. Record results using the [verification plan](verification-plan.md).

@@ -3506,3 +3506,16 @@ describe("Firecrawl continuation watermark semantics", () => {
     }
   });
 });
+
+it("does not spend Firecrawl credits on Substack author backfills", async t => {
+  const transport = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 429 }));
+  const env = { FIRECRAWL_API_KEY: "fixture" };
+  const domain = "writer.substack.com";
+  const outcome = await enrichAuthorViaFirecrawl({ domain, authorName: "Example Writer", forceTrigger: true }, env);
+  assert.equal(outcome.usedFirecrawl, false);
+  await firecrawlScrapeAuthor(env, "https://" + domain + "/archive");
+  await firecrawlMap(env, "https://" + domain);
+  await firecrawlCrawl(env, "https://" + domain + "/");
+  await firecrawlBatchScrape(env, ["https://custom.example/api/v1/archive?cursor=a"]);
+  assert.equal(transport.mock.callCount(), 0);
+});

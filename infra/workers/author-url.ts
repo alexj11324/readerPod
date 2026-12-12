@@ -50,3 +50,12 @@ export function sanitizeArticleUrlForPersistence(rawUrl: string): string | null 
     return null;
   }
 }
+
+// Author history only. Direct reader imports and RSS remain available.
+export function isRetiredSubstackArchive(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return /^https?:$/.test(url.protocol) &&
+      (/(?:^|\.)substack\.com\.?$/i.test(url.hostname) || url.pathname.replace(/\/+$/, "") === "/api/v1/archive");
+  } catch { return false; }
+}

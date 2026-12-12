@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { enrichAuthorAndPersist, substackWalkTelemetryByDomain } from "../authors.ts";
-import { lookupAuthorRegistry, normalizeArchivePageUrl } from "../author-registry.ts";
+import { enrichAuthorAndPersist, handleAuthorArticlesPage } from "../authors.ts";
+import { lookupAuthorRegistry } from "../author-registry.ts";
 
-it("retains shared publication bylines and resumes their archive despite conflicting feed ownership", async (t) => {
+const writer = "Example Writer";
+const guest = "Guest Other";
+
+function registry() {
   const store = new Map();
-  const env = {
+  return {
     CONTENT_BUCKET: {
       async put(key, value) { store.set(key, value); },
       async get(key) {
@@ -14,89 +17,147 @@ it("retains shared publication bylines and resumes their archive despite conflic
       },
     },
   };
-  const origin = "https://www.shared.example";
-  const job = { domain: "shared.example", authorName: "Example Writer", homepageUrl: origin + "/" };
-  const guest = { name: "Guest Other" };
-  const writer = { name: job.authorName, id: 271, handle: "examplewriter" };
-  const post = (slug, publishedBylines) => ({
-    title: "Independent analysis of " + slug, post_date: "2025-01-01T00:00:00Z", canonical_url: origin + "/p/" + slug, type: "post", publishedBylines,
-  });
-  const cursors = [];
+}
+
+function feed(origin, rows) {
+  const items = rows.map(([slug, name]) => `<item>
+    <title>Independent analysis of ${slug}</title>
+    <link>${origin}/p/${slug}</link>
+    <guid>${origin}/p/${slug}</guid>
+    <pubDate>Thu, 16 Jan 2025 12:00:00 GMT</pubDate>
+    ${name ? `<dc:creator><![CDATA[${name}]]></dc:creator>` : ""}
+  </item>`).join("");
+  return new Response(`<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <channel><title>${writer}</title><link>${origin}/</link>${items}</channel>
+  </rss>`, { headers: { "Content-Type": "application/rss+xml" } });
+}
+
+function stubPublication(t, origin, shared, rows) {
+  const requests = [];
   t.mock.method(globalThis, "fetch", async (input) => {
     const url = new URL(input);
+    requests.push(url);
     if (url.origin === origin) {
       if (url.pathname === "/") return new Response(`<html><head>
-        <title>Example Writer | Shared Journal</title>
-        <meta property="og:site_name" content="Example Writer">
+        <title>${writer}</title>
+        <meta property="og:site_name" content="${writer}">
         <script src="https://substackcdn.com/main.js"></script>
-        <script type="application/ld+json">[{"@type":"Person","name":"Example Writer"},{"@type":"Person","name":"Guest Other"}]</script>
+        ${shared ? '<script type="application/ld+json">[{"@type":"Person","name":"Example Writer"},{"@type":"Person","name":"Guest Other"}]</script>' : ""}
         <link rel="alternate" type="application/rss+xml" href="${origin}/feed">
       </head></html>`, { headers: { "Content-Type": "text/html" } });
-      if (url.pathname === "/feed") return new Response(`<rss><channel><title>Shared Journal</title>
-        <item><title>Guest essay</title><link>${origin}/p/guest-essay</link><dc:creator>Guest Other</dc:creator></item>
-      </channel></rss>`);
-      if (url.pathname === "/api/v1/archive") {
-        cursors.push(url.searchParams.get("cursor"));
-        if (cursors.length === 1) return Response.json({
-          posts: [post("joint-essay", [guest, writer]), post("guest-essay", [guest]), post("unsigned", [])],
-          nextCursor: "tail/7",
-        });
-        if (cursors.length === 2) return Response.json({ posts: [], nextCursor: "invalid" });
-        return Response.json({ posts: [post("older-essay", [writer])], nextCursor: null });
-      }
+      if (url.pathname === "/feed") return feed(origin, rows);
     }
     return new Response(null, { status: 404 });
   });
-  const first = await enrichAuthorAndPersist(job, env);
-  const read = async () => (await lookupAuthorRegistry(env, { authorId: first.author_id })).record;
-  const record = await read();
-  assert.equal(record.is_personal_site, false);
-  assert.deepEqual(cursors, [null, "tail/7"]);
-  assert.equal(record.articles.length, 1);
-  assert.ok(record.articles[0].url.endsWith("/p/joint-essay"));
-  assert.equal(record.articles[0].substack_user_id, "271");
-  assert.deepEqual(record.articles[0].byline_authors.sort(), [writer.name, guest.name]);
-  assert.equal(substackWalkTelemetryByDomain.get(job.domain)?.articles_returned, 1);
-  const checkpoint = normalizeArchivePageUrl(origin + "/api/v1/archive?sort=new&limit=20&cursor=tail%2F7");
-  assert.ok(record.next_archive_urls.includes(checkpoint));
-  await enrichAuthorAndPersist({ ...job, existingAuthorId: first.author_id }, env);
-  assert.deepEqual(cursors, [null, "tail/7", "tail/7"]);
-  const resumed = await read();
-  assert.equal(resumed.articles.length, 2);
-  assert.ok(resumed.articles.some((a) => a.url.endsWith("/p/older-essay")));
-  assert.ok(!resumed.next_archive_urls.includes(checkpoint));
-  assert.ok(resumed.fetched_page_urls.includes(checkpoint));
-});
+  return requests;
+}
 
-it("walks a queued Substack tenant before auxiliary probes can exhaust its origin budget", async (t) => {
-  const store = new Map();
-  const env = { CONTENT_BUCKET: {
-    async put(key, value) { store.set(key, value); },
-    async get(key) {
-      const value = store.get(key);
-      return value ? { async json() { return JSON.parse(value); }, async text() { return value; } } : null;
-    },
-  } };
-  const domain = "archivefirst.substack.com";
-  const origin = "https://" + domain;
-  const job = { domain, authorName: "Alice Writer", homepageUrl: origin + "/", deadlineMs: Date.now() + 60000 };
-  const requests = [];
-  t.mock.method(globalThis, "fetch", async (input, init) => {
-    const url = new URL(input);
-    if (url.origin !== origin) return new Response(null, { status: 404 });
-    if (init?.method === "HEAD") return new Response(null);
-    requests.push(url.pathname);
-    if (url.pathname !== "/api/v1/archive") return new Response(null, { status: 429 });
-    return Response.json({ posts: ["Alice Writer", "Other Writer"].map((name, i) => ({
-      title: "The economics of publishing " + i, post_date: "2025-01-01T00:00:00Z",
-      canonical_url: origin + "/p/essay-" + i, type: "post", publishedBylines: [{ name, id: i + 123 }],
-    })), nextCursor: null });
-  });
+function assertRssOnly(requests, origin) {
+  assert.ok(requests.some((url) => url.href === origin + "/feed"));
+  assert.deepEqual(requests.filter((url) => url.pathname === "/api/v1/archive"), []);
+}
+
+it("requires exact item creators on a shared custom Substack even when the channel names the writer", async (t) => {
+  const origin = "https://www.shared.example";
+  const requests = stubPublication(t, origin, true, [
+    ["target-essay", writer], ["guest-essay", guest], ["unsigned", null], ["near-match", "Example Writer Jr"],
+  ]);
+  const env = registry();
+  const job = { domain: "shared.example", authorName: writer, homepageUrl: origin + "/" };
   const result = await enrichAuthorAndPersist(job, env);
   const { record } = await lookupAuthorRegistry(env, { authorId: result.author_id });
-  assert.equal(requests[0], "/api/v1/archive");
-  assert.equal(requests.filter(path => path === "/api/v1/archive").length, 1);
-  assert.deepEqual(record.articles.map(article => article.url), [origin + "/p/essay-0"]);
-  assert.equal(record.articles[0].substack_user_id, "123");
-  assert.ok(!record.next_archive_urls.some(url => url.includes("/wp-json/")));
+  assertRssOnly(requests, origin);
+  assert.equal(record.is_personal_site, false);
+  assert.equal(record.articles.length, 1);
+  const article = record.articles[0];
+  assert.ok(article.url.endsWith("/p/target-essay"));
+  assert.equal(article.evidence_url, origin + "/feed");
+  assert.deepEqual(article.byline_authors, [writer]);
+  assert.equal(record.substack_rss_only, true);
+  assert.equal(record.bibliography_exhausted, false);
+  requests.length = 0;
+  await enrichAuthorAndPersist({ ...job, existingAuthorId: result.author_id }, env);
+  assert.deepEqual(requests.map((url) => url.href), [origin + "/feed"]);
+  assert.ok(!record.next_archive_urls.some((url) => url.includes("/api/v1/archive")));
+});
+
+it("merges overlapping RSS windows without losing prior works or replaying the archive", async (t) => {
+  const origin = "https://examplewriter.substack.com";
+  const rows = [["older-post", writer], ["overlapping-post", writer]];
+  const requests = stubPublication(t, origin, false, rows);
+  const env = registry();
+  const job = { domain: "examplewriter.substack.com", authorName: writer, homepageUrl: origin + "/" };
+  const result = await enrichAuthorAndPersist({ ...job, deadlineMs: Date.now() + 60_000 }, env);
+  const read = async () => (await lookupAuthorRegistry(env, { authorId: result.author_id })).record;
+  assert.equal((await read()).article_count, 2);
+  assert.deepEqual(requests.map((url) => url.href), [origin + "/feed"]);
+  assertRssOnly(requests, origin);
+  rows[0] = ["newer-post", writer];
+  requests.length = 0;
+  await enrichAuthorAndPersist({ ...job, existingAuthorId: result.author_id }, env);
+  assertRssOnly(requests, origin);
+  const record = await read();
+  const queued = [];
+  env.IMPORT_QUEUE = { async send(message) { queued.push(message); } };
+  const request = new Request("https://api.readerpod.app/v1/authors/" + result.author_id + "/articles?cursor=3");
+  requests.length = 0;
+  const response = await handleAuthorArticlesPage(request, result.author_id, undefined, env, {
+    pageFetcher: async () => assert.fail("RSS-only bottom scroll must not trigger an archive walk"),
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).next_cursor, null);
+  assert.deepEqual(queued, []);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(record.articles.map((a) => new URL(a.url).pathname).sort(), [
+    "/p/newer-post", "/p/older-post", "/p/overlapping-post",
+  ]);
+  assert.ok(!record.next_archive_urls.some((url) => url.includes("/api/v1/archive")));
+});
+
+it("imports a corroborated secondary Substack feed during the first enrichment", async (t) => {
+  const env = registry();
+  const origin = "https://writer.substack.com";
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input);
+    requests.push(url);
+    if (url.pathname.endsWith("app.bsky.actor.getProfile")) {
+      return Response.json({ handle: "examplewriter.bsky.social", displayName: writer });
+    }
+    if (url.pathname.endsWith("app.bsky.feed.getAuthorFeed")) {
+      return Response.json({ feed: [{ post: { record: { text: origin + "/p/linked-essay" } } }] });
+    }
+    if (url.href === origin + "/feed") {
+      return feed(origin, [["linked-essay", writer], ["unrelated-essay", guest]]);
+    }
+    return new Response(null, { status: 404 });
+  });
+  const result = await enrichAuthorAndPersist({ domain: "examplewriter.org", authorName: writer }, env);
+  const { record } = await lookupAuthorRegistry(env, { authorId: result.author_id });
+  assertRssOnly(requests, origin);
+  assert.ok(record.source_feeds.some((source) => source.feedUrl === origin + "/feed"));
+  assert.deepEqual(record.articles.map((a) => a.url), [origin + "/p/linked-essay"]);
+});
+
+it("keeps prior RSS works on a feed outage without falling back to archive discovery", async (t) => {
+  const env = registry();
+  const origin = "https://outage.substack.com";
+  const requests = [];
+  let available = true;
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input);
+    requests.push(url.href);
+    if (available && url.href === origin + "/feed") return feed(origin, [["previous-essay", writer]]);
+    return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+  });
+  const job = { domain: "outage.substack.com", authorName: writer };
+  const first = await enrichAuthorAndPersist(job, env);
+  available = false;
+  requests.length = 0;
+  await enrichAuthorAndPersist({ ...job, existingAuthorId: first.author_id }, env);
+  const { record } = await lookupAuthorRegistry(env, { authorId: first.author_id });
+  assert.deepEqual(requests, [origin + "/feed"]);
+  assert.deepEqual(record.articles.map((a) => a.url), [origin + "/p/previous-essay"]);
+  assert.equal(record.bibliography_exhausted, false);
+  assert.deepEqual(record.next_archive_urls, []);
 });

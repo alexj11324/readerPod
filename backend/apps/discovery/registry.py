@@ -15,7 +15,7 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 
 from apps.discovery.models import (
@@ -288,6 +288,23 @@ def normalize_content_kind(
     return "article"
 
 
+def is_substack_host(value: str | None) -> bool:
+    host = normalize_domain(value)
+    return host == "substack.com" or host.endswith(".substack.com")
+
+
+def is_substack_archive(url: str) -> bool:
+    # Custom domains can retain old API cursors from before RSS-only sync.
+    return bool(normalize_domain(url)) and (
+        is_substack_host(url) or urlsplit(url).path.rstrip("/") == "/api/v1/archive"
+    )
+
+
+def substack_archive_domains(urls: Iterable[str]) -> set[str]:
+    """An API cursor also retires guessed HTML pages for its publication."""
+    return {normalize_domain(url) for url in urls if is_substack_archive(url)}
+
+
 def normalize_archive_page_url(url: str | None) -> str:
     """Canonicalize an archive/pagination URL while preserving meaningful pagination params."""
     raw = (url or "").strip()
@@ -336,9 +353,11 @@ def merge_pagination_ledgers(
 
     next_urls: list[str] = []
     next_set: set[str] = set()
-    for raw in (*(existing_next or ()), *(incoming_next or ())):
+    pending = [*(existing_next or ()), *(incoming_next or ())]
+    retired = substack_archive_domains(pending)
+    for raw in pending:
         norm = normalize_archive_page_url(raw)
-        if norm and norm not in fetched_set and norm not in next_set:
+        if norm and normalize_domain(norm) not in retired and norm not in fetched_set and norm not in next_set:
             next_set.add(norm)
             next_urls.append(norm)
             if len(next_urls) >= MAX_NEXT_ARCHIVE_URLS:
@@ -1214,9 +1233,28 @@ def _author_name_matches(entries: Iterable[Any], display_name: str) -> bool:
     )
 
 
+def _substack_domains(author: AuthorProfile) -> set[str]:
+    """Source and native feed hosts can differ for custom publications."""
+    domains = substack_archive_domains(author.next_archive_urls or [])
+    for domain, feed in author.identities.filter(platform="substack").values_list("domain", "feed_url"):
+        domains.add(normalize_domain(domain))
+        if normalize_domain(feed) and urlsplit(feed).path.rstrip("/") == "/feed":
+            domains.add(normalize_domain(feed))
+    domains.discard("")
+    return domains
+
+
 def _reconcile_author_article_snapshot(author: AuthorProfile, seen_hashes: set[str]) -> None:
     """Delete rows absent from an authoritative snapshot and heal their catalog projections."""
-    snapshot_rows = AuthorArticle.objects.filter(author=author)
+    # A rolling Substack feed cannot disprove an older work. Apply the same
+    # source boundary to the catalog sweep, including custom publications.
+    domains = _substack_domains(author)
+    rolling_sources = (
+        Q(source_domain="substack.com")
+        | Q(source_domain__endswith=".substack.com")
+        | Q(source_domain__in=domains | {f"www.{domain}" for domain in domains})
+    )
+    snapshot_rows = AuthorArticle.objects.filter(author=author).exclude(rolling_sources)
     if seen_hashes:
         snapshot_rows = snapshot_rows.exclude(url_hash__in=seen_hashes)
     stale_rows = list(snapshot_rows.values("catalog_item_id", "source_domain"))
@@ -1241,6 +1279,7 @@ def _reconcile_author_article_snapshot(author: AuthorProfile, seen_hashes: set[s
             rights_state=CatalogItem.RightsState.METADATA_ONLY,
             source_domain__in=snapshot_domains,
         )
+        .exclude(rolling_sources)
         .exclude(url_hash__in=seen_hashes)
         .select_related("article")
         .prefetch_related("discovery_evidence__source")
@@ -1336,8 +1375,9 @@ def upsert_author_articles(
     if not normalized_entries:
         if reconcile_snapshot:
             _reconcile_author_article_snapshot(author, seen_hashes)
-            if author.article_count != 0:
-                author.article_count = 0
+            total_count = AuthorArticle.objects.filter(author=author).count()
+            if author.article_count != total_count:
+                author.article_count = total_count
                 author.save(update_fields=["article_count", "updated_at"])
         return []
 
@@ -1871,6 +1911,13 @@ def compute_author_article_facets(author: AuthorProfile) -> tuple[list[str], lis
     return ordered_kinds, domains
 
 
+def _has_archive_work(author: AuthorProfile, urls: list[str]) -> bool:
+    if not urls:
+        return False
+    custom = _substack_domains(author)
+    return any(normalize_domain(url) not in custom for url in urls)
+
+
 def serialize_author_registry_payload(
     author: AuthorProfile,
     *,
@@ -1908,7 +1955,7 @@ def serialize_author_registry_payload(
         existing_fetched=author.fetched_page_urls,
         existing_next=author.next_archive_urls,
     )
-    has_more = (db_article_count > len(serialized_articles)) or (len(unseen_next_archives) > 0)
+    has_more = db_article_count > len(serialized_articles) or _has_archive_work(author, unseen_next_archives)
     next_cursor = str(len(serialized_articles)) if has_more else None
 
     avatar_url = resolve_author_avatar_url(author)
@@ -1997,7 +2044,7 @@ def get_author_articles_page(
         existing_next=author.next_archive_urls,
     )
     has_more_in_db = (offset + len(serialized)) < filtered_total
-    has_unseen_archives = normalized_kind != "podcast" and len(unseen_next_archives) > 0
+    has_unseen_archives = normalized_kind != "podcast" and _has_archive_work(author, unseen_next_archives)
     has_more = has_more_in_db or has_unseen_archives
     next_cursor = str(offset + len(serialized)) if has_more else None
 

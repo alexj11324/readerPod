@@ -3,10 +3,9 @@ import { it } from "node:test";
 import {
   discoverHtmlIndexArticlesWithPagination,
   handleAuthorArticlesPage,
-  enrichAuthorAndPersist,
-  substackCursorForOrigin,
 } from "../authors.ts";
 import {
+  healAuthorRegistryRecord,
   lookupAuthorRegistry,
   mergePaginationLedgers,
   normalizeArchivePageUrl,
@@ -15,43 +14,54 @@ import {
 
 const archive = "https://writer.substack.com/api/v1/archive?sort=new&limit=20";
 const checkpoint = normalizeArchivePageUrl(archive + "&cursor=abc%2B%2F%3D");
-const other = checkpoint.replace("writer.", "another.").replace("abc", "xyz");
+const custom = checkpoint.replace("writer.substack.com", "journal.example");
 
-it("scopes checkpoints to the verified origin and exact archive path", () => {
-  const ledger = [other, checkpoint.replace("/archive", "/archive-old"), checkpoint];
-  assert.equal(substackCursorForOrigin("https://writer.substack.com", ledger), "abc+/=");
-  assert.equal(substackCursorForOrigin("https://another.substack.com", ledger), "xyz+/=");
-  assert.equal(substackCursorForOrigin("https://unrelated.substack.com", ledger), null);
-  assert.equal(substackCursorForOrigin("https://writer.substack.com:8443", ledger), null);
-  assert.equal(substackCursorForOrigin("http://writer.substack.com", ledger), null);
+it("retires legacy Substack tokens without claiming a fetch or losing unrelated pending work", () => {
+  const similar = custom.replace("/archive", "/archive-old");
+  const page = "https://journal.example/archive?page=5";
+  const result = mergePaginationLedgers({
+    existingNext: [checkpoint, similar, page],
+    incomingNext: [custom, archive, page],
+  });
+  assert.deepEqual(result.nextArchiveUrls, [similar, page]);
+  assert.deepEqual(result.fetchedPageUrls, []);
 });
 
-it("keeps an empty Substack page with a live cursor retryable, retiring it only on terminal success", async (t) => {
-  const cursors = [];
-  t.mock.method(globalThis, "fetch", async (input) => {
-    const url = new URL(input);
-    if (url.pathname !== "/api/v1/archive") return new Response(null, { status: 404 });
-    cursors.push(url.searchParams.get("cursor"));
-    return Response.json({ posts: [], nextCursor: cursors.length === 1 ? "unconfirmed" : null });
+it("migrates an old custom publication without erasing other sources or claiming historical closure", () => {
+  const other = "https://separate.example/archive?page=2";
+  const deep = "deepwalk://adapter/journal.example?cursor=abc";
+  const { record, didHeal } = healAuthorRegistryRecord({
+    domain: "journal.example", display_name: "Example Writer", articles: [], article_count: 0,
+    next_archive_urls: [custom, "https://www.journal.example/archive", other, deep],
+    enrichment_status: "completed", bibliography_exhausted: true,
+    exhaustion_evidence: "structured_source_closure",
   });
-  async function resume(ledger) {
-    const result = await discoverHtmlIndexArticlesWithPagination("https://writer.substack.com",
-      null, [], "writer.substack.com", null, { substackCheckpoints: ledger });
-    return mergePaginationLedgers({
-      existingNext: ledger, incomingNext: result.nextArchiveUrls, incomingFetched: result.fetchedUrls,
-    });
+  assert.equal(didHeal, true);
+  assert.equal(record.substack_rss_only, true);
+  assert.equal(record.bibliography_exhausted, false);
+  assert.equal(record.enrichment_status, "partial");
+  assert.equal(record.exhaustion_evidence, undefined);
+  assert.deepEqual(record.next_archive_urls, [other, deep]);
+  assert.deepEqual(healAuthorRegistryRecord(record).record, record);
+});
+
+it("skips archive discovery for both hosted and custom Substack sites even with candidate links", async (t) => {
+  const transport = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 404 }));
+  for (const domain of ["writer.substack.com", "journal.example"]) {
+    const origin = "https://" + domain;
+    const homepage = domain === "journal.example"
+      ? { finalUrl: origin + "/", html: '<script src="https://substackcdn.com/main.js"></script>' }
+      : null;
+    const result = await discoverHtmlIndexArticlesWithPagination(
+      origin, homepage, [origin + "/archive"], domain, "Example Writer"
+    );
+    assert.deepEqual(result, { articles: [], nextArchiveUrls: [], fetchedUrls: [] });
   }
-  const partial = await resume([other, checkpoint]);
-  assert.deepEqual(partial.nextArchiveUrls, [other, checkpoint]);
-  assert.ok(!partial.fetchedPageUrls.includes(checkpoint));
-  const terminal = await resume(partial.nextArchiveUrls);
-  assert.deepEqual(terminal.nextArchiveUrls, [other]);
-  assert.ok(terminal.fetchedPageUrls.includes(checkpoint));
-  assert.deepEqual(cursors, ["abc+/=", "abc+/="]);
+  assert.equal(transport.mock.callCount(), 0);
 });
 
 it("leaves provider JSON checkpoints to queued revalidation and emits a retry cursor on bottom scroll", async () => {
-  const { sent, env } = createRegistry();
+  const { sent, env, store } = createRegistry();
   const authorId = "aaaa1111-bbbb-cccc-dddd-123456789012";
   const pending = [checkpoint, "https://writer.example/ghost/api/content/posts?page=7"];
   const now = new Date().toISOString();
@@ -62,6 +72,9 @@ it("leaves provider JSON checkpoints to queued revalidation and emits a retry cu
     next_archive_urls: pending, fetched_page_urls: [], enrichment_status: "partial",
     bibliography_exhausted: false, cached_at: now, updated_at: now,
   });
+  // Replay a pre-migration registry image, bypassing current write-time normalization.
+  const key = "authors/by-id/" + authorId + ".json";
+  store.set(key, JSON.stringify({ ...JSON.parse(store.get(key)), next_archive_urls: pending }));
   const request = new Request("https://api.readerpod.app/v1/authors/" + authorId + "/articles?cursor=0");
   const response = await handleAuthorArticlesPage(request, authorId, undefined, env, {
     pageFetcher: async () => assert.fail("provider JSON must not enter the HTML fetcher"),
@@ -74,7 +87,7 @@ it("leaves provider JSON checkpoints to queued revalidation and emits a retry cu
   assert.equal(sent[0].trigger, "incomplete_revalidate");
   assert.equal(sent[0].authorId, authorId);
   const { record } = await lookupAuthorRegistry(env, { authorId });
-  assert.deepEqual(record.next_archive_urls, pending);
+  assert.deepEqual(record.next_archive_urls, [pending[1]]);
   assert.deepEqual(record.fetched_page_urls, []);
 });
 
@@ -91,35 +104,5 @@ function createRegistry() {
     },
     IMPORT_QUEUE: { async send(body) { sent.push(body); } },
   };
-  return { sent, env };
+  return { sent, env, store };
 }
-
-it("persists a corroborated secondary publication cursor and resumes without replaying its first page", async (t) => {
-  const { env } = createRegistry();
-  const cursors = [];
-  t.mock.method(globalThis, "fetch", async (input) => {
-    const url = new URL(input);
-    if (url.pathname.endsWith("app.bsky.actor.getProfile")) {
-      return Response.json({ handle: "examplewriter.bsky.social", displayName: "Example Writer" });
-    }
-    if (url.pathname.endsWith("app.bsky.feed.getAuthorFeed")) {
-      return Response.json({ feed: [{ post: { record: { text: "https://writer.substack.com/p/essay" } } }] });
-    }
-    if (url.hostname === "writer.substack.com") {
-      if (url.pathname === "/feed") return new Response("<rss><channel><title>Example Writer</title></channel></rss>");
-      if (url.pathname === "/api/v1/archive") {
-        cursors.push(url.searchParams.get("cursor"));
-        return Response.json({ posts: [], nextCursor: cursors.length < 3 ? "abc+/=" : null });
-      }
-    }
-    return new Response(null, { status: 404 });
-  });
-  const job = { domain: "examplewriter.org", authorName: "Example Writer" };
-  const first = await enrichAuthorAndPersist(job, env);
-  const read = async () => (await lookupAuthorRegistry(env, { authorId: first.author_id })).record;
-  assert.ok((await read()).next_archive_urls.includes(checkpoint));
-  await enrichAuthorAndPersist({ ...job, existingAuthorId: first.author_id }, env);
-  assert.deepEqual(cursors, [null, "abc+/=", "abc+/="]);
-  assert.ok(!(await read()).next_archive_urls.includes(checkpoint));
-  assert.ok((await read()).fetched_page_urls.includes(checkpoint));
-});

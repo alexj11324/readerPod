@@ -1,4 +1,4 @@
-import { archiveStartPage, authorFetch, authorDelay, authorDeadlineReached, withAuthorBudget, currentAuthorDeadline } from "./author-budget";
+import { archiveStartPage, authorFetch, authorDeadlineReached, withAuthorBudget, currentAuthorDeadline } from "./author-budget";
 // Author Registry V2 Edge Worker Orchestrator
 // Three-Layer Architecture (ADR-0020 & AGENTS.md D9):
 //   - Fast Read-Through (<100ms): Layer 3 R2 Author Registry first with 24h TTL + SWR
@@ -14,7 +14,7 @@ import { archiveStartPage, authorFetch, authorDelay, authorDeadlineReached, with
 import { parseHTML } from "linkedom/worker";
 import { parseCanonicalFeed, type CanonicalFeedEntry } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
-import { sanitizeArticleUrlForPersistence } from "./author-url";
+import { isRetiredSubstackArchive, sanitizeArticleUrlForPersistence } from "./author-url";
 import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
 import {
   buildAuthorSlug,
@@ -3134,299 +3134,27 @@ function isDefinitiveArchiveProbeNegative(status: number | undefined): boolean {
   return status === 404 || status === 410;
 }
 
-interface SubstackArchivePost {
-  canonical_url?: string;
-  title?: string;
-  post_date?: string;
-  description?: string;
-  cover_image?: string;
-  type?: string;
-  publishedBylines?: Array<{ name?: string; handle?: string; id?: number | string; is_primary?: boolean }>;
-  evidencePageUrl?: string;
-}
-
-const SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS = 15_000;
-const SUBSTACK_ARCHIVE_MAX_PAGES = Math.max(1, Math.ceil(MAX_PERSISTED_AUTHOR_ARTICLES / 12));
-
 function isSubstackHostedSite(domain: string, homepageHtml: string | null | undefined): boolean {
   const host = normalizeRegistryDomain(domain);
   if (host === "substack.com" || host.endsWith(".substack.com")) return true;
-  return typeof homepageHtml === "string" && homepageHtml.includes("substackcdn.com");
+  // A syndicated image or an outbound link alone does not identify a publisher.
+  return Boolean(homepageHtml && /<script\b[^>]*\bsrc=["'](?:https?:)?\/\/(?:[a-z0-9-]+\.)*substackcdn\.com\//i.test(homepageHtml));
 }
 
-// A resume token is scoped to its verified publication, not to the author.
-// The registry canonicalizes www, but the request must use the actual site origin.
-export function substackCursorForOrigin(origin: string, pending?: readonly string[]): string | null {
-  if (!pending?.length) return null;
-  const site = new URL(origin);
-  for (const token of pending) {
-    try {
-      const url = new URL(token);
-      if (url.protocol !== site.protocol || url.port !== site.port ||
-          normalizeRegistryDomain(url.hostname) !== normalizeRegistryDomain(site.hostname) ||
-          url.pathname.replace(/\/$/, "") !== "/api/v1/archive") continue;
-      const cursor = url.searchParams.get("cursor");
-      if (cursor) return cursor;
-    } catch { /* The same ledger also contains opaque adapter tokens. */ }
-  }
-  return null;
+function rssOnlyPublication(record: AuthorRegistryRecord): boolean {
+  return record.substack_rss_only === true || isSubstackHostedSite(record.domain, null);
 }
 
-function substackArchiveEndpoint(canonicalOrigin: string, cursor: string | null): string | null {
-  try {
-    const url = new URL(`${canonicalOrigin.replace(/\/+$/, "")}/api/v1/archive`);
-    url.searchParams.set("sort", "new");
-    url.searchParams.set("limit", "20");
-    if (cursor) url.searchParams.set("cursor", cursor);
-    return url.toString();
-  } catch {
-    return null;
-  }
-}
-
-function substackPostsToArticles(
-  posts: SubstackArchivePost[],
-  domain: string,
-  sourceName: string | null,
-  options: { isPersonalSite?: boolean; authorName?: string | null } | undefined,
-  evidencePageUrl: string
-): ResolvedAuthorArticle[] {
-  const targetName = normalizedExactPersonName(options?.authorName);
-  const canonicalHost = normalizeRegistryDomain(domain);
-  const articles: ResolvedAuthorArticle[] = [];
-  const seen = new Set<string>();
-  for (const post of posts) {
-    // restack/thread rows are non-original non-editorial entries: restacks republish
-    // another author's work and threads are discussion posts. Neither is a bibliography
-    // work regardless of byline exactness; they belong in the excluded_non_article ledger.
-    const postType = typeof (post as { type?: unknown }).type === "string" ? ((post as { type: string }).type) : "";
-    if (postType === "restack" || postType === "thread") continue;
-    const rawLink = typeof post.canonical_url === "string" ? post.canonical_url.trim() : "";
-    if (!rawLink) continue;
-    const canonical = canonicalizeArticleUrlForDedup(rawLink);
-    if (!canonical || seen.has(canonical.toLowerCase())) continue;
-    try {
-      const postHost = normalizeRegistryDomain(new URL(canonical).hostname);
-      // Custom-domain publications: posts canonicalize to the custom domain
-      // (www.publicnotice.co) while the archive endpoint lives on the substack
-      // subdomain. exactAuthorCanonicalHosts carries every verified host for this
-      // publication (seed host + redirect-resolved custom domain).
-      const acceptedHosts = (options as { exactAuthorCanonicalHosts?: string[] } | undefined)?.exactAuthorCanonicalHosts;
-      if (acceptedHosts && acceptedHosts.length > 0) {
-        if (!acceptedHosts.some((h) => postHost === h || postHost.endsWith(`.${h}`))) continue;
-      } else if (postHost !== canonicalHost && !postHost.endsWith(`.${canonicalHost}`)) continue;
-    } catch {
-      continue;
-    }
-    seen.add(canonical.toLowerCase());
-    // Substack archive responses carry first-party per-post byline objects
-    // (publishedBylines with name/handle/role). Exact normalized matching decides
-    // admission; coauthored posts admit the target but never erase the other bylines.
-    const bylineAuthors = (post.publishedBylines || [])
-      .map((byline) => (byline?.name || "").trim())
-      .filter((name) => name.length > 0);
-
-    if (targetName) {
-      const matched = bylineAuthors.some((name) => normalizedExactPersonName(name) === targetName);
-      if (!matched) continue;
-    }
-    const primaryByline = targetName
-      ? bylineAuthors.find((name) => normalizedExactPersonName(name) === targetName) || bylineAuthors[0] || null
-      : bylineAuthors[0] || null;
-
-    // Namesake-safe platform-person key: the first-party byline HANDLE/ID is person-level
-    // identity on the publication — immune to display-name collisions. Persisted on the row
-    // so publisher-edge reconciliation keys can require it instead of exact-name alone.
-    const targetBylineObj = primaryByline
-      ? (post.publishedBylines || []).find(
-          (byline) => normalizedExactPersonName(String(byline?.name || "")) === normalizedExactPersonName(primaryByline)
-        )
-      : null;
-    const targetBylineHandle = targetBylineObj
-      ? String((targetBylineObj as { handle?: string }).handle || "").trim().toLowerCase() || null
-      : null;
-    // Numeric platform user id is the immutable person key (handles can change) — prefer it
-    // for publisher-edge identity resolution, handle is fallback/corroborating evidence.
-    const rawBylineId = targetBylineObj ? (targetBylineObj as { id?: number | string }).id : null;
-    const targetBylineUserId = rawBylineId !== null && rawBylineId !== undefined && String(rawBylineId).trim()
-      ? String(rawBylineId).trim()
-      : null;
-    articles.push({
-      url: canonical,
-      title: (post.title || "").trim() || canonical,
-      author_name: primaryByline || (options?.authorName || "").trim() || null,
-      ...(targetBylineHandle ? { substack_byline_handle: targetBylineHandle } : {}),
-      ...(targetBylineUserId ? { substack_user_id: targetBylineUserId } : {}),
-      byline_authors: bylineAuthors.length > 0 ? bylineAuthors : undefined,
-      published_at: typeof post.post_date === "string" ? post.post_date : null,
-      summary: typeof post.description === "string" ? post.description.trim().slice(0, 500) : null,
-      cover_image_url: typeof post.cover_image === "string" ? post.cover_image : null,
-      content_kind: post.type === "podcast" ? "podcast" : "newsletter",
-      source_domain: domain,
-      source_name: sourceName,
-      evidence_url: post.evidencePageUrl || evidencePageUrl,
-      evidence_source_url: post.evidencePageUrl || evidencePageUrl,
-    });
-  }
-  return articles;
-}
-
-export const substackWalkTelemetryByDomain = new Map<string, Record<string, unknown>>();
-
-// CSPRNG-backed jitter: retry/pacing jitter must not use Math.random (deploy-gated
-// anti-pattern and non-cryptographic). Uniformly distributed in [0, bound).
-function cryptoJitterMs(bound: number): number {
-  const buf = new Uint32Array(1);
-  crypto.getRandomValues(buf);
-  return Math.floor((buf[0] / 0xffffffff) * bound);
-}
-
-async function discoverSubstackArchiveApiArticles(
-  canonicalOrigin: string,
-  domain: string,
-  sourceName: string | null,
-  options: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null; substackCheckpoints?: readonly string[]; deadlineMs?: number | null } | undefined,
-  homepageHtml: string | null | undefined
-): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[]; walkTelemetry?: Record<string, unknown> }> {
-  const archiveDeadlineMs = typeof options?.deadlineMs === "number" ? options.deadlineMs : null;
-  if (!isSubstackHostedSite(domain, homepageHtml)) {
-    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
-  }
-  const firstUrl = substackArchiveEndpoint(canonicalOrigin, null);
-  if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
-  const resumeCursor = options?.resumeCursor || substackCursorForOrigin(canonicalOrigin, options?.substackCheckpoints);
-  if (authorDeadlineReached(archiveDeadlineMs)) {
-    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [substackArchiveEndpoint(canonicalOrigin, resumeCursor) || firstUrl] };
-  }
-  // Custom-domain resolution: if the seed origin redirects to a different host
-  // (aaronrupar.substack.com -> www.publicnotice.co), posts canonicalize there.
-  // Both hosts are verified identities of the same publication.
-  try {
-    const probe = await authorFetch(canonicalOrigin, { method: "HEAD", redirect: "follow" });
-    const finalHost = normalizeRegistryDomain(new URL(probe.url).hostname);
-    const seedHost = normalizeRegistryDomain(new URL(canonicalOrigin).hostname);
-    if (finalHost && seedHost && finalHost !== seedHost) {
-      const opts = (options ?? {}) as { exactAuthorCanonicalHosts?: string[] };
-      opts.exactAuthorCanonicalHosts = Array.from(new Set([seedHost, finalHost]));
-      options = { ...(options ?? {}), ...opts };
-    }
-  } catch {
-    // resolution failure is non-fatal — single-host fallback applies
-  }
-  const ssStatus: { status?: number } = {};
-  const first = resumeCursor ? null : await fetchJsonWithTimeout(firstUrl, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS, ssStatus);
-  const firstJson = first?.json as { posts?: unknown; nextCursor?: unknown } | null;
-  if (!resumeCursor && (!first || !firstJson || !Array.isArray(firstJson.posts))) {
-    // A failed first probe is not proof of a small archive: fail closed into the
-    // incomplete ledger so continuation waves can retry instead of freezing at the
-    // feed first-page cap.
-    return {
-      articles: [],
-      fetchedUrls: [],
-      incompleteArchiveUrls: isDefinitiveArchiveProbeNegative(ssStatus.status) ? [] : [firstUrl],
-    };
-  }
-
-  const walkStartedMs = Date.now();
-  let walkPagesRequested = resumeCursor ? 0 : 1;
-  let walkStopReason = "unknown";
-  const pages: Array<{ json: { posts?: unknown; nextCursor?: unknown }; finalUrl: string }> =
-    firstJson && first ? [{ json: firstJson, finalUrl: first.finalUrl }] : [];
-  // A redirect must retire the requested checkpoint as well as the final URL.
-  const fetchedUrls: string[] = first && firstUrl !== first.finalUrl ? [firstUrl] : [];
-  const incompleteArchiveUrls: string[] = [];
-  let cursor = resumeCursor
-    ? resumeCursor
-    : firstJson && typeof firstJson.nextCursor === "string" && firstJson.nextCursor
-      ? firstJson.nextCursor
-      : null;
-  while (cursor && pages.length < SUBSTACK_ARCHIVE_MAX_PAGES) {
-    // Wall-clock deadline: stop STARTING new pages here. The current cursor remains
-    // unconsumed, so the incomplete-ledger continuation path below persists it exactly
-    // and the next chunk resumes at this cursor rather than restarting.
-    if (archiveDeadlineMs !== null && Date.now() >= archiveDeadlineMs) {
-      const pending = substackArchiveEndpoint(canonicalOrigin, cursor);
-      if (pending) incompleteArchiveUrls.push(pending);
-      walkStopReason = "deadline_exceeded";
-      break;
-    }
-    const url = substackArchiveEndpoint(canonicalOrigin, cursor);
-    if (!url) break;
-    // Substack rate-limits rapid-fire archive pagination: 40+ pages inside 15 seconds
-    // draws sustained 429s that retry-backoff cannot outrun. Pacing the walk keeps deep
-    // archives reachable; 67 pages at ~350ms costs ~24s, well within enrichment budgets.
-    await authorDelay(700 + cryptoJitterMs(250));
-    // Transient failures (429/timeout/5xx) must not silently truncate deep archives:
-    // retry each page with backoff before breaking the cursor chain. Only sustained
-    // failure breaks — and then the incomplete ledger preserves honest continuation.
-    let page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
-    let pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
-    for (let attempt = 0; attempt < 3 && (!page || !pageJson || !Array.isArray(pageJson.posts)); attempt++) {
-      if (authorDeadlineReached(archiveDeadlineMs) || isOriginThrottleOpen(url)) break;
-      await authorDelay(800 * (attempt + 1) + cryptoJitterMs(400));
-      page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
-      pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
-    }
-    walkPagesRequested += 1;
-    if (!page || !pageJson || !Array.isArray(pageJson.posts)) {
-      // Sustained 429/timeout/network failure mid-pagination: the cursor chain is broken
-      // but NOT exhausted. Recording the failing page URL keeps the ledger honest; a later
-      // wave re-probes the archive rather than treating the partial recall as complete.
-      incompleteArchiveUrls.push(url);
-      walkStopReason = "sustained_page_failure";
-      break;
-    }
-    const nextCursor = typeof pageJson.nextCursor === "string" && pageJson.nextCursor ? pageJson.nextCursor : null;
-    // An anomalous empty page with a live nextCursor must be retried at the
-    // current cursor. Recording it as fetched would evict it during ledger merge.
-    if (pageJson.posts.length === 0 && nextCursor) {
-      incompleteArchiveUrls.push(url);
-      walkStopReason = "empty_page_with_live_cursor";
-      break;
-    }
-    if (url !== page.finalUrl) fetchedUrls.push(url);
-    pages.push({ json: pageJson, finalUrl: page.finalUrl });
-    cursor = nextCursor;
-    if (!cursor) walkStopReason = "terminal_nextcursor_null";
-  }
-  if (walkStopReason === "unknown") {
-    // Hitting the page cap with a live cursor is truncation, never exhaustion: the
-    // continuation URL must enter the retryable incomplete ledger so completed status
-    // can never be claimed from a partial walk.
-    if (cursor) {
-      const continuationUrl = substackArchiveEndpoint(canonicalOrigin, cursor);
-      if (continuationUrl) incompleteArchiveUrls.push(continuationUrl);
-      walkStopReason = "max_pages_cap";
-    } else {
-      walkStopReason = "terminal_nextcursor_null";
-    }
-  }
-  const walkTelemetry = {
-    pages_requested: walkPagesRequested,
-    pages_succeeded: pages.length,
-    terminal: walkStopReason === "terminal_nextcursor_null",
-    stop_reason: walkStopReason,
-    last_cursor: cursor,
-    elapsed_ms: Date.now() - walkStartedMs,
-    max_pages_constant: SUBSTACK_ARCHIVE_MAX_PAGES,
-    request_url_pattern: substackArchiveEndpoint(canonicalOrigin, null),
-    page_size: 20,
-  };
-
-  const posts: SubstackArchivePost[] = [];
-  for (const page of pages) {
-    const pagePosts = page.json.posts;
-    if (!Array.isArray(pagePosts)) continue;
-    fetchedUrls.push(page.finalUrl);
-    posts.push(...(pagePosts as SubstackArchivePost[]).map((post) => ({ ...post, evidencePageUrl: page.finalUrl })));
-  }
-  if (posts.length === 0) return { articles: [], fetchedUrls, incompleteArchiveUrls, walkTelemetry };
-  return {
-    articles: substackPostsToArticles(posts, domain, sourceName, options, canonicalOrigin),
-    fetchedUrls,
-    incompleteArchiveUrls,
-    walkTelemetry,
-  };
+// A publication can contain guest posts. Require explicit per-item attribution
+// even when the title, channel owner or other entries match the requested writer.
+function substackFeedWorks(feed: ParsedFeedDocument, author: string): ResolvedAuthorArticle[] {
+  const target = normalizedExactPersonName(author);
+  return feed.articles.filter(item => target && item.byline_authors?.some(
+    byline => normalizedExactPersonName(byline) === target
+  )).map(item => ({
+    ...item, author_name: author, evidence_url: feed.feedUrl,
+    content_kind: item.content_kind ?? "newsletter",
+  }));
 }
 
 async function discoverGhostApiArticles(
@@ -3564,12 +3292,15 @@ export async function discoverHtmlIndexArticlesWithPagination(
   discoveredIndexUrls: string[],
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null; substackCheckpoints?: readonly string[]; deadlineMs?: number | null }
+  options?: { isPersonalSite?: boolean; authorName?: string | null; deadlineMs?: number | null }
 ): Promise<{
   articles: ResolvedAuthorArticle[];
   fetchedUrls: string[];
   nextArchiveUrls: string[];
 }> {
+  if (isSubstackHostedSite(domain, homepagePage?.html)) {
+    return { articles: [], fetchedUrls: [], nextArchiveUrls: [] };
+  }
   if (options?.deadlineMs == null) options = { ...options, deadlineMs: currentAuthorDeadline() };
   const candidateUrls: string[] = [];
   const seen = new Set<string>();
@@ -3624,15 +3355,12 @@ export async function discoverHtmlIndexArticlesWithPagination(
     );
   };
 
-  const nativeSubstack = domain.endsWith(".substack.com");
-  const wordPressIndex = nativeSubstack
-    ? { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] }
-    : await discoverWordPressApiArticles(canonicalOrigin, domain, sourceName, options);
+  const wordPressIndex = await discoverWordPressApiArticles(canonicalOrigin, domain, sourceName, options);
   fetchedUrls.push(...wordPressIndex.fetchedUrls);
   nextArchiveUrls.push(...wordPressIndex.incompleteArchiveUrls);
   appendUniqueExtracted(wordPressIndex.articles, canonicalOrigin);
 
-  if (!nativeSubstack && wordPressIndex.articles.length === 0) {
+  if (wordPressIndex.articles.length === 0) {
     // Ghost CMS carries the same machine-readable exhaustive archive evidence as WP REST:
     // a public content API key embedded in the site's own pages, paginated posts with
     // first-party byline arrays. Feed-first-page harvesting alone would cap recall at ~20
@@ -3643,26 +3371,6 @@ export async function discoverHtmlIndexArticlesWithPagination(
     fetchedUrls.push(...ghostIndex.fetchedUrls);
     nextArchiveUrls.push(...ghostIndex.incompleteArchiveUrls);
     appendUniqueExtracted(ghostIndex.articles, canonicalOrigin);
-  }
-
-  // Substack carries the same machine-readable exhaustive archive evidence as WP REST
-  // and the Ghost content API: a public cursor-paginated archive endpoint whose posts
-  // embed first-party publishedBylines. Feed-first-page harvesting alone would cap
-  // recall at ~20 posts on exactly the long-running independent publications Issue #12
-  // cares about; mid-pagination failure is ledgered as incomplete, never as exhausted.
-  {
-    const substackIndex = await discoverSubstackArchiveApiArticles(
-      canonicalOrigin, domain, sourceName, options, homepagePage?.html
-    );
-    if (substackIndex.walkTelemetry) {
-      substackWalkTelemetryByDomain.set(domain, {
-        ...substackIndex.walkTelemetry,
-        articles_returned: substackIndex.articles.length,
-      });
-    }
-    fetchedUrls.push(...substackIndex.fetchedUrls);
-    nextArchiveUrls.push(...substackIndex.incompleteArchiveUrls);
-    appendUniqueExtracted(substackIndex.articles, canonicalOrigin);
   }
 
   if (countRelevantEditorialWorks() < MIN_SUFFICIENT_ARTICLES) {
@@ -5729,8 +5437,6 @@ export async function discoverPersonalWebsiteForWriter(
   authorName: string,
   env?: AuthorResolveEnv,
   explicitHomepageUrl?: string | null,
-  resumeCursor?: string | null,
-  substackCheckpoints?: readonly string[]
 ): Promise<{
   domain: string;
   avatarUrl: string | null;
@@ -5881,7 +5587,7 @@ export async function discoverPersonalWebsiteForWriter(
     signals.indexPageUrls,
     candidateDomain,
     authorName,
-    { isPersonalSite: true, authorName, resumeCursor, substackCheckpoints }
+    { isPersonalSite: true, authorName }
   );
   fetchedPageUrls.push(...htmlIndex.fetchedUrls);
   nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
@@ -5918,6 +5624,7 @@ function registryRecordXHandle(record: AuthorRegistryRecord): string | null {
 }
 
 function registryContinuationChannelAvailable(record: AuthorRegistryRecord, env?: AuthorResolveEnv): boolean {
+  if (rssOnlyPublication(record)) return false;
   return Boolean(registryRecordXHandle(record)) || isFirecrawlConfigured(env) || isGoogleNewsRecallEnabled(env);
 }
 
@@ -6082,6 +5789,7 @@ function needsAuthorBibliographyPrecisionHeal(record: AuthorRegistryRecord): boo
 }
 
 function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
+  if (rssOnlyPublication(record)) return false;
   if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
   // Precision healing is independent of the textual-count target: a registry can be inflated
   // to 20+ by false positives and still require one bounded attribution-verification pass.
@@ -7020,7 +6728,6 @@ async function runCrossPlatformEmployerDiscovery(options: {
   seedSourceFeeds: AuthorSourceFeedReference[];
   fetchedPageUrls: string[];
   nextArchiveUrls: string[];
-  substackCheckpoints?: readonly string[];
   // Checkpoint consumption for the cross-platform X pass: uid-keyed cursors recovered
   // from the prior record continuation ledger. Without this the non-X-first path
   // restarts truncated X enumerations from page 0 on every revalidation wave and the
@@ -7029,7 +6736,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
   xPriorCountedIds?: ReadonlySet<string>;
   // Domain-keyed deep-archive resume cursors recovered from the prior continuation
   // ledger: cross-platform employer deepwalks resume at their exact truncation cursor
-  // instead of restarting at page 0 (same acceptance shape as the substack checkpoint).
+  // instead of restarting at page 0.
   deepwalkResumeCursors?: ReadonlyMap<string, string>;
   xTokenByUid?: ReadonlyMap<string, string>;
   deepwalkTokenByDomain?: ReadonlyMap<string, string>;
@@ -7302,25 +7009,11 @@ async function runCrossPlatformEmployerDiscovery(options: {
         // Exact-name corroboration: the linked Substack must actually belong to this
         // author (feed channel title/author exact match) — a shared link alone is never
         // proof of ownership.
-        let corroboratedFeedUrl: string | null = null;
-        if (substackOrigin) {
-          try {
-            const feedResp = await authorFetch(`${substackOrigin}/feed`, {
-              headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)" },
-            });
-            if (feedResp.ok) {
-              const feedXml = await feedResp.text();
-              const normalizedTarget = displayName.trim().toLowerCase().replace(/\s+/g, " ");
-              const names = Array.from(feedXml.matchAll(/<(?:dc:creator|author|managingEditor)>(?:<!\[CDATA\[)?([^<\]]+)/g)).map((m) => m[1].trim().toLowerCase().replace(/\s+/g, " "));
-              const titleMatch = /<title>(?:<!\[CDATA\[)?([^<\]]+)/.exec(feedXml)?.[1]?.toLowerCase() ?? "";
-              if (names.some((n) => n === normalizedTarget) || titleMatch.includes(normalizedTarget)) {
-                corroboratedFeedUrl = `${substackOrigin}/feed`;
-              }
-            }
-          } catch {
-            // fail closed
-          }
-        }
+        const parsedFeed = substackOrigin
+          ? await fetchAndParseFeed(substackOrigin + "/feed", { authorName: displayName, isPersonalSite: false })
+          : null;
+        const feedWorks = parsedFeed ? substackFeedWorks(parsedFeed, displayName) : [];
+        const corroboratedFeedUrl = feedWorks.length ? parsedFeed!.feedUrl : null;
         crossPlatformEvidence.push({
           kind: "social_post_link",
           publication: "Substack",
@@ -7333,40 +7026,18 @@ async function runCrossPlatformEmployerDiscovery(options: {
           verified_at: new Date().toISOString(),
         });
         if (corroboratedFeedUrl) {
-          // Recall seeding: the corroborated Substack feed becomes a native_rss source;
-          // the harvest pipeline's Substack cursor machinery handles deep recall.
           seedSourceFeeds.push({
             layer: "native_rss",
             sourceUrl: substackOrigin!,
             feedUrl: corroboratedFeedUrl,
             rsshubRoute: null,
           });
-          // Direct deep recall: seeding alone misses this enrichment pass (harvest ran
-          // earlier), so walk the Substack archive cursor API now and append works.
-          try {
-            const substackHost = new URL(substackOrigin!).hostname;
-            const deep = await discoverSubstackArchiveApiArticles(
-              substackOrigin!,
-              substackHost,
-              null,
-              { isPersonalSite: true, authorName: displayName, deadlineMs: options.deadlineMs, substackCheckpoints: options.substackCheckpoints },
-              null
-            );
-            for (const article of deep.articles) {
-              appendArticle({
-                ...article,
-                evidence_source_url: article.evidence_source_url || candidate.evidence.postUrl,
-              });
-            }
-            fetchedPageUrls.push(...deep.fetchedUrls);
-            nextArchiveUrls.push(...deep.incompleteArchiveUrls);
-            const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
-            edge.recall_work_count = deep.articles.length;
-            edge.recall_exhausted = deep.incompleteArchiveUrls.length === 0;
-            edge.recall_failure = deep.incompleteArchiveUrls.length === 0 ? "none" : "transient";
-          } catch {
-            // fail closed — seeding still queued for later waves
-          }
+          for (const article of feedWorks) appendArticle(article);
+          fetchedPageUrls.push(corroboratedFeedUrl);
+          const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
+          edge.recall_work_count = feedWorks.length;
+          edge.recall_exhausted = false;
+          edge.incomplete_cause = "structurally_unsupported";
         }
       }
       // First-person publisher-link candidates: author-controlled posts linking
@@ -7647,6 +7318,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
 async function finalizeAndPersistAuthorRecord(
   params: {
     requestedDomain: string;
+    substackRssOnly?: boolean;
     requestedAuthor: string;
     requestedHandle?: string | null;
     domain: string;
@@ -7863,17 +7535,7 @@ async function finalizeAndPersistAuthorRecord(
     // Consumed structured continuation tokens must leave the ledger: a resumed walk that
     // reached terminal or emitted a replacement cursor invalidates the original token.
     // Unioning it back in would keep the ledger permanently undrained.
-    .filter((entry) => !(consumedTokens && typeof entry === "string" && consumedTokens.has(entry)))
-    // Old speculative first-page WP probes are not a second archive on a
-    // confirmed Substack tenant. Preserve cross-site and real paging tokens.
-    .filter((entry) => {
-      if (!params.domain.endsWith(".substack.com")) return true;
-      try {
-        const url = new URL(entry);
-        return normalizeRegistryDomain(url.hostname) !== params.domain ||
-          url.pathname !== "/wp-json/wp/v2/posts" || Number(url.searchParams.get("page")) > 1;
-      } catch { return true; }
-    });
+    .filter((entry) => !(consumedTokens && typeof entry === "string" && consumedTokens.has(entry)));
 
   const cleanOptions = {
     authorName: params.displayName || params.requestedAuthor || null,
@@ -7896,7 +7558,7 @@ async function finalizeAndPersistAuthorRecord(
     .filter((article) => !isUnverifiedXWork(article) && isCleanAuthorWorkItem(article, cleanOptions))
     .map(normalizeRegistryArticle);
   const existingNeedsPrecisionHeal = Boolean(
-    existingRecord &&
+    !params.substackRssOnly && existingRecord &&
       (existingRecord.bibliography_precision_version ?? 0) < AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION
   );
   const legacyAttributionHeal = existingNeedsPrecisionHeal
@@ -7917,7 +7579,9 @@ async function finalizeAndPersistAuthorRecord(
         unevaluatedCount: 0,
       };
   const cleanExistingArticles = legacyAttributionHeal.articles;
-  const bibliographyPrecisionVersion = legacyAttributionHeal.completed
+  const bibliographyPrecisionVersion = params.substackRssOnly && existingRecord
+    ? existingRecord.bibliography_precision_version ?? 0
+    : legacyAttributionHeal.completed
     ? AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION
     : (existingRecord?.bibliography_precision_version ?? 0);
   if (existingNeedsPrecisionHeal && legacyAttributionHeal.uncertainCount > 0) {
@@ -8098,11 +7762,12 @@ async function finalizeAndPersistAuthorRecord(
   );
   const closurePositiveEvidence = primaryDomainEvidence || walkedPrimaryArchiveApi;
   const positiveBibliographicClosure =
-    closureLedgerDrained && !closureHasOpenEdge && closurePositiveEvidence;
+    !params.substackRssOnly && closureLedgerDrained && !closureHasOpenEdge && closurePositiveEvidence;
 
   let record: AuthorRegistryRecord = {
     schema_version: 2,
     author_id: canonicalAuthorId,
+    ...(params.substackRssOnly ? { substack_rss_only: true } : {}),
     domain: params.domain,
     display_name: params.displayName,
     normalized_name: normalizedName,
@@ -8190,7 +7855,7 @@ async function finalizeAndPersistAuthorRecord(
     enrichment_status: (() => {
       // Single-point positive-exhaustion invariant: "completed" is only meaningful when
       // recall carries positive evidence of completeness — a machine-readable archive API
-      // (WP REST, Ghost content, Substack cursor) was actually walked, or deep discovery
+      // (WP REST, Ghost content) was actually walked, or deep discovery
       // completed. A sliding-window feed without pagination can never prove exhaustion no
       // matter how many items it happens to contain, so completed downgrades to partial.
       // Positive exhaustion outranks the shallow-count heuristic: a 0/1/2-work author
@@ -8211,7 +7876,7 @@ async function finalizeAndPersistAuthorRecord(
       const walkedPagination = mergedLedgers.fetchedPageUrls.some((url) =>
         /[?&]paged=[2-9]|\/(?:feed|rss)\/page\/[2-9]/.test(url)
       );
-      const evidence = mergedLedgers.nextArchiveUrls.length === 0
+      const evidence = !params.substackRssOnly && mergedLedgers.nextArchiveUrls.length === 0
         ? closureEdges.some((edge) => edge && edge.recall_exhausted === true)
           ? "structured_source_closure"
           : walkedCursorApi
@@ -8368,7 +8033,6 @@ async function enrichXAuthor(
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
-    substackCheckpoints?: readonly string[];
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -8567,7 +8231,7 @@ async function enrichXAuthor(
       if (xIdentity) {
         // Checkpoint consumption: a persisted x-articles continuation cursor means the
         // prior wave truncated mid-enumeration — resume AT that cursor instead of
-        // restarting from page 0 (same acceptance shape as the substack checkpoint proof).
+        // restarting from page 0 (preserving the stored checkpoint).
         let xResumeCursor: string | null = null;
         let xResumeTokenExact: string | null = null;
         const xPriorCountedIds = new Set<string>();
@@ -8950,7 +8614,7 @@ async function enrichXAuthor(
         siteSignals.indexPageUrls,
         personalDomain,
         displayName,
-        { isPersonalSite: true, authorName: displayName, substackCheckpoints: params.substackCheckpoints }
+        { isPersonalSite: true, authorName: displayName }
       );
       fetchedPageUrls.push(...htmlIndex.fetchedUrls);
       nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
@@ -9256,7 +8920,6 @@ export async function harvestVerifiedNotableWorkSite(
     authorName: string;
     siteUrl: string;
     currentDomain: string;
-    substackCheckpoints?: readonly string[];
   },
   env?: AuthorResolveEnv
 ): Promise<{
@@ -9346,7 +9009,7 @@ export async function harvestVerifiedNotableWorkSite(
     homepageSignals.indexPageUrls,
     siteHost,
     input.authorName,
-    { isPersonalSite: !hasConflictingFeedAuthor, authorName: input.authorName, substackCheckpoints: input.substackCheckpoints }
+    { isPersonalSite: !hasConflictingFeedAuthor, authorName: input.authorName }
   );
   fetchedUrls.push(...htmlIndex.fetchedUrls);
   // Mixed-author archive pages cannot be replayed later with owner-style personal-site
@@ -9425,19 +9088,16 @@ async function fetchVerifiedSeedNativeFeeds(
 
 async function enrichMultiAuthorWriter(
   params: {
-    nativeArchive?: Awaited<ReturnType<typeof discoverSubstackArchiveApiArticles>>;
     domain: string;
     deadlineMs?: number | null;
     rawAuthor: string;
     rawHandle?: string | null;
     rawArticleUrl: string | null;
-    publicationHomepage?: { html: string; finalUrl: string } | null;
     preFetchedArticlePage?: { html: string; finalUrl: string } | null;
     existingAuthorId?: string | null;
     existingProfileUrl?: string | null;
     existingSameAs?: ReadonlyArray<string> | null;
     existingSourceFeeds?: ReadonlyArray<AuthorSourceFeedReference> | null;
-    substackCheckpoints?: readonly string[];
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
     deepwalkResumeCursors?: ReadonlyMap<string, string>;
@@ -9533,23 +9193,9 @@ async function enrichMultiAuthorWriter(
       env
     );
   });
-  // A shared publication's RSS owner cannot vouch for every post. Walk the
-  // archive once, admitting only exact bylines independently of RSS ownership.
-  const publication = params.publicationHomepage;
-  const sharedSubstack = publication && isSubstackHostedSite(domain, publication.html) &&
-    normalizeRegistryDomain(publication.finalUrl) === domain ? publication : null;
-  const publicationArchivePromise = params.nativeArchive ? Promise.resolve(params.nativeArchive) : sharedSubstack
-    ? discoverSubstackArchiveApiArticles(
-        new URL(sharedSubstack.finalUrl).origin, domain, null,
-        { isPersonalSite: false, authorName: rawAuthor, substackCheckpoints: params.substackCheckpoints, deadlineMs: params.deadlineMs },
-        sharedSubstack.html
-      )
-    : Promise.resolve(null);
-  // Wikidata P856 is only a hypothesis until corroborated by publisher evidence.
   const personalSitePromise = wikidataIdentityPromise.then((identity) => {
     const candidate = params.seedHomepageUrl || identity?.officialWebsites?.[0] || null;
-    if (sharedSubstack && normalizeRegistryDomain(candidate) === domain) return null;
-    return discoverPersonalWebsiteForWriter(rawAuthor, env, candidate, null, params.substackCheckpoints);
+    return discoverPersonalWebsiteForWriter(rawAuthor, env, candidate);
   });
   const preProbedLayer1Promise = !hasArticleInput
     ? Promise.all([wikidataIdentityPromise, wikidataIdentityTrustedPromise]).then(([identity, identityTrusted]) =>
@@ -9569,12 +9215,11 @@ async function enrichMultiAuthorWriter(
       )
     : Promise.resolve(null);
 
-  const [articlePage, wikiLookup, personalSite, publicationArchive, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity, initialWikidataIdentityTrusted] =
+  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity, initialWikidataIdentityTrusted] =
     await Promise.all([
       articlePagePromise,
       resolveWikipediaPortrait([rawAuthor]),
       personalSitePromise,
-      publicationArchivePromise,
       fetchR2CatalogArticlesForAuthor(env, { authorName: rawAuthor, domain }),
       fetchFreePodcastEpisodesForAuthor(rawAuthor),
       preProbedLayer1Promise,
@@ -9655,18 +9300,6 @@ async function enrichMultiAuthorWriter(
   });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
-  if (publicationArchive) {
-    // Preserve platform identity on duplicates by appending before shallow feed rows.
-    for (const article of publicationArchive.articles) appendArticle(article);
-    fetchedPageUrls.push(...publicationArchive.fetchedUrls);
-    nextArchiveUrls.push(...publicationArchive.incompleteArchiveUrls);
-    if (publicationArchive.walkTelemetry) {
-      substackWalkTelemetryByDomain.set(domain, {
-        ...publicationArchive.walkTelemetry,
-        articles_returned: publicationArchive.articles.length,
-      });
-    }
-  }
   const archiveSourceFeeds: AuthorSourceFeedReference[] = [];
   let googleNewsCandidates: ResolvedAuthorArticle[] = [];
 
@@ -10695,7 +10328,6 @@ async function enrichMultiAuthorWriter(
     sameAs: Array.from(observedSameAs),
     xResumeCursors: params.xResumeCursors,
     xPriorCountedIds: params.xPriorCountedIds,
-    substackCheckpoints: params.substackCheckpoints,
     deepwalkResumeCursors: params.deepwalkResumeCursors,
     appendArticle: (article) => {
       // finalArticles is already materialized by this point in the multi-author path;
@@ -10852,7 +10484,6 @@ async function enrichMultiAuthorWriter(
 
 async function enrichPersonalSiteAuthor(
   params: {
-    nativeArchive?: Awaited<ReturnType<typeof discoverSubstackArchiveApiArticles>>;
     domain: string;
     deadlineMs?: number | null;
     rawAuthor: string;
@@ -10867,7 +10498,6 @@ async function enrichPersonalSiteAuthor(
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
-    substackCheckpoints?: readonly string[];
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
     deepwalkResumeCursors?: ReadonlyMap<string, string>;
@@ -11126,8 +10756,6 @@ async function enrichPersonalSiteAuthor(
   });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
-  // Keep first-party byline IDs when the RSS feed repeats an archive work.
-  for (const article of params.nativeArchive?.articles || []) appendArticle(article);
   if (homepagePage) {
     fetchedPageUrls.push(homepagePage.finalUrl);
     nextArchiveUrls.push(
@@ -11258,7 +10886,6 @@ async function enrichPersonalSiteAuthor(
       {
         authorName: identityLookupName,
         siteUrl: notableWorkUrl,
-        substackCheckpoints: params.substackCheckpoints,
         currentDomain: domain,
       },
       env
@@ -11276,15 +10903,13 @@ async function enrichPersonalSiteAuthor(
   // first page. Cross-platform migration feeds must not crowd out the original archive: twenty
   // posts on a migrated newsletter do not prove that the prior site archive was covered.
   const htmlArchiveEvidenceUrls = new Set<string>();
-  const htmlIndex = params.nativeArchive ? {
-    ...params.nativeArchive, nextArchiveUrls: params.nativeArchive.incompleteArchiveUrls,
-  } : await discoverHtmlIndexArticlesWithPagination(
+  const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
     canonicalOrigin,
     homepagePage,
     signals.indexPageUrls,
     domain,
     displayName !== domain ? displayName : null,
-    { isPersonalSite: true, authorName: displayName, deadlineMs: params.deadlineMs, substackCheckpoints: params.substackCheckpoints }
+    { isPersonalSite: true, authorName: displayName, deadlineMs: params.deadlineMs }
   );
   fetchedPageUrls.push(...htmlIndex.fetchedUrls);
   nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
@@ -11383,7 +11008,6 @@ async function enrichPersonalSiteAuthor(
     nextArchiveUrls,
     xResumeCursors: params.xResumeCursors,
     xPriorCountedIds: params.xPriorCountedIds,
-    substackCheckpoints: params.substackCheckpoints,
     deepwalkResumeCursors: params.deepwalkResumeCursors,
     xTokenByUid: params.xTokenByUid,
     deepwalkTokenByDomain: params.deepwalkTokenByDomain,
@@ -11547,9 +11171,6 @@ export async function enrichAuthorAndPersist(
   const rawHandle = params.handle ?? null;
   const rawArticleUrl = params.articleUrl ?? null;
 
-  // Checkpoint-driven continuation: the persisted ledger carries the exact substack
-  // cursor where the prior wave truncated. Revalidation must resume AT that cursor —
-  // re-running first-round discovery from page 0 is not continuation, it is a restart.
   const resumeLedgerRecord = env?.CONTENT_BUCKET
     ? (
         await lookupAuthorRegistry(env, {
@@ -11561,8 +11182,6 @@ export async function enrichAuthorAndPersist(
         })
       ).record
     : null;
-  const substackCheckpoints = (resumeLedgerRecord?.next_archive_urls || [])
-    .filter((url) => typeof url === "string" && url.includes("/api/v1/archive"));
   const existingDeepwalkTokenByDomain = new Map<string, string>();
   const existingDeepwalkResumeCursors = (() => {
     const cursors = new Map<string, string>();
@@ -11617,7 +11236,6 @@ export async function enrichAuthorAndPersist(
         rawHandle,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
-        substackCheckpoints,
         consumedLedgerTokens,
         xTokenByUid: existingXTokenByUid,
         xPriorCountedIds: existingXPriorCountedIds,
@@ -11661,7 +11279,6 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
-        substackCheckpoints,
         deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
@@ -11676,32 +11293,7 @@ export async function enrichAuthorAndPersist(
     );
   }
 
-  // A known Substack tenant has a first-party byline archive. In a queue
-  // invocation give it the origin budget before speculative profile and feed
-  // probes can trigger a shared cooldown. Reuse the result after classification.
-  const nativeArchive = enrichmentDeadlineMs !== null && rawAuthor && domain.endsWith(".substack.com")
-    ? await discoverSubstackArchiveApiArticles(
-        `https://${domain}`, domain, null,
-        { authorName: rawAuthor, isPersonalSite: false, substackCheckpoints, deadlineMs: enrichmentDeadlineMs },
-        null
-      )
-    : undefined;
-  if (nativeArchive?.walkTelemetry) {
-    substackWalkTelemetryByDomain.set(domain, {
-      ...nativeArchive.walkTelemetry, articles_returned: nativeArchive.articles.length,
-    });
-  }
-  const existingRegistryRecord = env?.CONTENT_BUCKET
-    ? (
-        await lookupAuthorRegistry(env, {
-          strictRead: enrichmentDeadlineMs !== null,
-          authorId: params.existingAuthorId,
-          domain,
-          authorName: rawAuthor || null,
-          handle: rawHandle,
-        })
-      ).record
-    : null;
+  const existingRegistryRecord = resumeLedgerRecord;
   const existingSameAs = Array.isArray(existingRegistryRecord?.same_as)
     ? existingRegistryRecord.same_as
     : [];
@@ -11714,17 +11306,49 @@ export async function enrichAuthorAndPersist(
     ) ??
     null;
 
-  const catalogStats = await countDistinctCatalogAuthorsForDomain(env, domain);
-  if (catalogStats.distinctCount >= 2) {
-    // Catalog cardinality settles classification, but cannot identify the archive provider.
-    const probePublication = isSubstackHostedSite(domain, null) ||
-      normalizeRegistryDomain(params.homepageUrl) === domain ||
-      substackCheckpoints.some((url) => normalizeRegistryDomain(url) === domain);
+  // Native tenants need one RSS request. Custom domains are identified by
+  // the publication homepage once, then retain the same policy across refreshes.
+  const knownSubstack = isSubstackHostedSite(domain, null) ||
+    (existingRegistryRecord?.domain === domain && rssOnlyPublication(existingRegistryRecord));
+  const catalogStats = knownSubstack ? null : await countDistinctCatalogAuthorsForDomain(env, domain);
+  const probeHome = catalogStats && (catalogStats.distinctCount < 2 || normalizeRegistryDomain(params.homepageUrl) === domain);
+  const homepagePage = probeHome ? await fetchHomepageWithFallback(domain, params.homepageUrl) : null;
+  if (knownSubstack || isSubstackHostedSite(domain, homepagePage?.html)) {
+    const savedFeed = existingRegistryRecord?.feed_url;
+    const origin = homepagePage ? new URL(homepagePage.finalUrl).origin
+      : savedFeed && normalizeRegistryDomain(savedFeed) === domain && savedFeed.startsWith("https://")
+        ? new URL(savedFeed).origin : "https://" + domain;
+    const feed = await fetchAndParseFeed(origin + "/feed", {
+      authorName: rawAuthor, isPersonalSite: false, maxArticles: MAX_PERSISTED_AUTHOR_ARTICLES,
+    });
+    // An unavailable feed cannot advance freshness or replace a good snapshot.
+    if (!feed && existingRegistryRecord && existingRegistryRecord.domain === domain) {
+      return formatRegistryRecordAsPayload(existingRegistryRecord, {
+        requestUrl, env, fromCache: true, staleWhileRevalidate: false,
+      });
+    }
+    const displayName = rawAuthor || existingRegistryRecord?.display_name || feed?.authorName || domain;
+    const articles = feed ? substackFeedWorks(feed, displayName) : [];
+    const feedUrl = feed?.feedUrl || existingRegistryRecord?.feed_url || origin + "/feed";
+    return finalizeAndPersistAuthorRecord({
+      requestedDomain: domain, requestedAuthor: displayName, domain, displayName,
+      existingAuthorId: existingRegistryRecord?.author_id ?? params.existingAuthorId,
+      isPersonalSite: existingRegistryRecord?.is_personal_site ?? false,
+      avatarSourceUrl: null, avatarSource: "none", avatarLicense: null, avatarAttribution: null,
+      feedUrl, profileUrl: existingRegistryRecord?.profile_url || origin + "/", rsshubRoute: null,
+      sourceFeeds: [{ layer: "native_rss", sourceUrl: origin, feedUrl, rsshubRoute: null }],
+      bio: null, sameAs: existingSameAs, articles, fetchedPageUrls: feed ? [feedUrl] : [],
+      enrichmentLayer: "native_rss", enrichmentStatus: "partial", substackRssOnly: true,
+      identityConflict: existingRegistryRecord?.identity_conflict ?? false, persistToRegistry: true,
+      crossPlatformEvidence: existingRegistryRecord?.cross_platform_evidence as CrossPlatformEvidenceEdge[] | undefined,
+    }, env, ctx, requestUrl);
+  }
+
+  if (catalogStats && catalogStats.distinctCount >= 2) {
     return enrichMultiAuthorWriter(
       {
         domain,
         deadlineMs: enrichmentDeadlineMs,
-        publicationHomepage: probePublication ? await fetchHomepageWithFallback(domain, params.homepageUrl) : null,
         rawAuthor,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
@@ -11736,7 +11360,6 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
-        nativeArchive, substackCheckpoints,
         deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
@@ -11755,12 +11378,7 @@ export async function enrichAuthorAndPersist(
   const safeArticleUrl = normalizeSafeArticleUrl(rawArticleUrl, domain);
   const shouldFetchArticle = Boolean(safeArticleUrl && safeArticleUrl !== homepageUrl);
 
-  const [homepagePage, articlePage] = await Promise.all([
-    fetchHomepageWithFallback(domain, params.homepageUrl),
-    shouldFetchArticle && safeArticleUrl
-      ? fetchHtmlWithTimeout(safeArticleUrl)
-      : Promise.resolve(null),
-  ]);
+  const articlePage = shouldFetchArticle && safeArticleUrl ? await fetchHtmlWithTimeout(safeArticleUrl) : null;
 
   if (!homepagePage && !articlePage) {
     capturePostHogEvent(
@@ -11802,7 +11420,7 @@ export async function enrichAuthorAndPersist(
   const classification = classifySiteAsMultiAuthor({
     domain,
     rawAuthor,
-    catalogDistinctAuthors: catalogStats.matchingAuthors,
+    catalogDistinctAuthors: catalogStats?.matchingAuthors || [],
     rssDistinctAuthors,
     rssProbeFailed,
     homepageSignals,
@@ -11816,7 +11434,6 @@ export async function enrichAuthorAndPersist(
         deadlineMs: enrichmentDeadlineMs,
         rawAuthor,
         rawArticleUrl,
-        publicationHomepage: homepagePage,
         preFetchedArticlePage: articlePage,
         existingAuthorId: params.existingAuthorId,
         existingProfileUrl,
@@ -11827,7 +11444,6 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
-        nativeArchive, substackCheckpoints,
         deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
@@ -11858,7 +11474,6 @@ export async function enrichAuthorAndPersist(
       seedFeedUrl: params.feedUrl || null,
       seedFeedUrls: params.seedFeedUrls || [],
       seedArticleUrls: params.seedArticleUrls || [],
-      nativeArchive, substackCheckpoints,
     },
     env,
     ctx,
@@ -11943,7 +11558,7 @@ function needsArchiveAdapter(token: string): boolean {
   if (!/^https?:\/\//i.test(token)) return false;
   try {
     const path = new URL(token).pathname.replace(/\/$/, "");
-    return path === "/api/v1/archive" || path === "/ghost/api/content/posts";
+    return path === "/ghost/api/content/posts";
   } catch {
     return false;
   }
@@ -11966,7 +11581,7 @@ export async function fetchIncrementalArchivePage(
   env?: AuthorResolveEnv
 ): Promise<IncrementalArchiveFetchResult> {
   const cleanUrl = (pageUrl || "").trim();
-  if (needsArchiveAdapter(cleanUrl) || (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://"))) {
+  if (isRetiredSubstackArchive(cleanUrl) || needsArchiveAdapter(cleanUrl) || (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://"))) {
     return {
       pageUrl: cleanUrl,
       finalUrl: cleanUrl,

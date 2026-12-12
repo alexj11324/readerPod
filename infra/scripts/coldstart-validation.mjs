@@ -32,7 +32,7 @@ import {
   processAuthorColdStartQueueMessage,
   enqueueColdStartInitialAndRevalidate,
 } from "../workers/author-cold-start.ts";
-import { handleAuthorEnrichQueue, substackWalkTelemetryByDomain } from "../workers/authors.ts";
+import { handleAuthorEnrichQueue } from "../workers/authors.ts";
 
 function loadStore(path) {
   if (!path || !fs.existsSync(path)) return new Map();
@@ -653,7 +653,6 @@ async function main() {
     by_category: byCategory,
     rows,
   };
-  summary.substack_walk_telemetry = Object.fromEntries(substackWalkTelemetryByDomain.entries());
   // Cost sidecar emission is independent of manifest/report existence: regression mode has no
   // cold-start manifest (report null) but the harness really measured the run — regression
   // overlay is exactly where row-level enrichment timing is needed.

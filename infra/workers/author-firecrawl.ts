@@ -39,7 +39,7 @@ import {
   type JevEnv,
   type JevQuestion,
 } from "./jev";
-import { shouldStripArticleQueryParam } from "./author-url";
+import { isRetiredSubstackArchive, shouldStripArticleQueryParam } from "./author-url";
 import { validateSafePublicHttpUrl } from "./url-safety";
 
 export const FIRECRAWL_CLOUD_BASE_URL = "https://api.firecrawl.dev/v2" as const;
@@ -2587,7 +2587,7 @@ export async function firecrawlSearch(
     const obj = item as Record<string, unknown>;
     const url = sanitizeHttpUrl(obj.url ?? obj.link);
     const title = sanitizeText(obj.title, 200);
-    if (!url || !title) return;
+    if (!url || !title || isRetiredSubstackArchive(url)) return;
     const key = canonicalizeFirecrawlUrl(url) || url.toLowerCase().replace(/\/+$/, "");
     if (seenUrls.has(key)) return;
     seenUrls.add(key);
@@ -2661,7 +2661,7 @@ export async function firecrawlScrapeAuthor(
   options: FirecrawlScrapeAuthorOptions = {}
 ): Promise<FirecrawlScrapeAuthorResult | null> {
   const transport = resolveFirecrawlTransport(env);
-  const cleanUrl = sanitizeHttpUrl(targetUrl);
+  const cleanUrl = isRetiredSubstackArchive(targetUrl) ? null : sanitizeHttpUrl(targetUrl);
   if (transport.mode === "unconfigured" || !cleanUrl) return null;
 
   const fetchedLedger = buildCanonicalUrlSet(options.fetchedPageUrls);
@@ -2749,7 +2749,7 @@ export async function firecrawlMap(
   options: FirecrawlMapOptions = {}
 ): Promise<FirecrawlMapResponse> {
   const transport = resolveFirecrawlTransport(env);
-  const cleanUrl = sanitizeHttpUrl(targetUrl);
+  const cleanUrl = isRetiredSubstackArchive(targetUrl) ? null : sanitizeHttpUrl(targetUrl);
   if (transport.mode === "unconfigured" || !cleanUrl) {
     return {
       ok: false,
@@ -2821,7 +2821,7 @@ export async function firecrawlBatchScrape(
 
   for (const raw of urls) {
     const clean = sanitizeHttpUrl(raw);
-    if (!clean) continue;
+    if (!clean || isRetiredSubstackArchive(clean)) continue;
     const canon = canonicalizeFirecrawlUrl(clean);
     if (!canon || seenInput.has(canon)) continue;
     seenInput.add(canon);
@@ -2985,7 +2985,7 @@ export async function firecrawlCrawl(
   options: FirecrawlCrawlOptions = {}
 ): Promise<FirecrawlCrawlResponse> {
   const transport = resolveFirecrawlTransport(env);
-  const cleanUrl = sanitizeHttpUrl(targetUrl);
+  const cleanUrl = isRetiredSubstackArchive(targetUrl) ? null : sanitizeHttpUrl(targetUrl);
   const fetchedLedger = buildCanonicalUrlSet(options.fetchedPageUrls);
 
   if (transport.mode === "unconfigured" || !cleanUrl) {
@@ -3138,7 +3138,7 @@ export function firecrawlMonitorPayload(
   targetUrl: string,
   options: { authorId?: string; authorName?: string; tag?: string } = {}
 ): FirecrawlMonitorRequestPayload | null {
-  const cleanUrl = sanitizeHttpUrl(targetUrl);
+  const cleanUrl = isRetiredSubstackArchive(targetUrl) ? null : sanitizeHttpUrl(targetUrl);
   if (!cleanUrl) return null;
   const safeTag =
     (options.tag || (options.authorId ? `author:${options.authorId}` : "author:monitor"))
@@ -4384,7 +4384,7 @@ export async function fetchNextAuthorArchivePagesViaFirecrawl(
 
   for (const raw of archiveUrls) {
     const clean = sanitizeHttpUrl(raw);
-    if (!clean) continue;
+    if (!clean || isRetiredSubstackArchive(clean)) continue;
     const canon = canonicalizeFirecrawlUrl(clean);
     if (!canon || seenTargets.has(canon)) continue;
     seenTargets.add(canon);
@@ -4502,7 +4502,7 @@ export async function enrichAuthorViaFirecrawl(
     errors: [],
   };
 
-  if (!isFirecrawlConfigured(env)) {
+  if (!isFirecrawlConfigured(env) || isRetiredSubstackArchive("https://" + input.domain)) {
     return empty;
   }
 
@@ -4568,7 +4568,7 @@ export async function enrichAuthorViaFirecrawl(
   };
 
   const appendArticle = (art: FirecrawlAuthorArticle) => {
-    if (!isArticleOwnedByAuthor(art, input)) return;
+    if (isRetiredSubstackArchive(art.url) || !isArticleOwnedByAuthor(art, input)) return;
     const key = canonicalizeFirecrawlUrl(art.url) || art.url.toLowerCase().replace(/\/+$/, "");
     const existingIdx = seenUrlIndex.get(key);
     if (existingIdx !== undefined) {

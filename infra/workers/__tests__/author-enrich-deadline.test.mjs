@@ -309,12 +309,12 @@ it("resumes exactly at the same-origin WordPress checkpoint and stops before the
   assert.ok(result.nextArchiveUrls.some((url) => url.includes("page=8")));
 });
 
-it("does no network work after deadline and retains the exact Substack cursor", async (t) => {
+it("does no network work or archive scheduling for an expired Substack enrichment", async (t) => {
   const transport = t.mock.method(globalThis, "fetch", async () => assert.fail());
   const result = await discoverHtmlIndexArticlesWithPagination("https://writer.substack.com",
-    null, [], "writer.substack.com", null, { deadlineMs: 0, resumeCursor: "next/7" });
+    null, [], "writer.substack.com", null, { deadlineMs: 0 });
   assert.equal(transport.mock.callCount(), 0);
-  assert.ok(result.nextArchiveUrls.some((url) => new URL(url).searchParams.get("cursor") === "next/7"));
+  assert.deepEqual(result, { articles: [], nextArchiveUrls: [], fetchedUrls: [] });
 });
 
 it("degrades expired harvesting into explicit source and category gaps", async () => {
@@ -352,4 +352,27 @@ it("defers Google News links to a different work even for a matching author", as
     "page_title: Public Notice 5th anniversary special offer\nmeta_author: Aaron Rupar"), true);
   assert.equal(googleNewsTitleConflict("A writer’s essay", "page_title: A Writer's Essay — Journal"), false);
   assert.equal(googleNewsTitleConflict("Title", "meta_author: Writer"), false);
+});
+
+it("acks an already queued Substack continuation without scheduling or fetching any page", async (t) => {
+  const { authorRegistryByIdKey, continuationLedgerFingerprint } = await import("../author-registry.ts");
+  const bucket = createCasMemoryR2();
+  const queue = captureQueue();
+  const domain = "paused.substack.com";
+  const authorId = await computeCompositeAuthorId(domain, baseBody.authorName, false);
+  const ledger = ["https://paused.substack.com/api/v1/archive?cursor=obsolete&sort=new&limit=20"];
+  await bucket.put(authorRegistryByIdKey(authorId), JSON.stringify({
+    author_id: authorId, schema_version: 2, domain, display_name: baseBody.authorName,
+    same_as: [], articles: [], article_count: 0, is_personal_site: false,
+    next_archive_urls: ledger, fetched_page_urls: [], enrichment_status: "partial",
+    cached_at: baseBody.enqueuedAt, updated_at: baseBody.enqueuedAt,
+  }));
+  const transport = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 429 }));
+  const result = await handleAuthorEnrichQueue([mkMsg({
+    ...baseBody, domain, authorId, trigger: "deadline_continuation", continuationDepth: 1,
+    continuationCheckpoint: await continuationLedgerFingerprint(ledger),
+  })], { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }, createWaitUntilCtx());
+  assert.equal(result.succeeded, 1);
+  assert.deepEqual(queue.sent, []);
+  assert.equal(transport.mock.callCount(), 0);
 });

@@ -67,6 +67,7 @@ export interface CanonicalFeedEntry {
 export interface CanonicalFeedDocument {
   parser_version: typeof FEED_PARSER_VERSION;
   format: CanonicalFeedFormat;
+  generator?: string | null;
   feed_url: string;
   base_url: string;
   title: string | null;
@@ -85,6 +86,8 @@ export interface ParseCanonicalFeedOptions {
   contentType?: string;
   maxEntries?: number;
   allowRelativeToBase?: boolean;
+  /** Opt-in XML channel metadata for internal author feed discovery only. */
+  includeGenerator?: boolean;
 }
 
 const TRACKING_IMG_RE =
@@ -733,6 +736,7 @@ export function parseCanonicalFeed(
     return {
       parser_version: FEED_PARSER_VERSION,
       format: "atom",
+      ...(options.includeGenerator ? { generator: extractTextValue((feed.generator as { text?: string } | undefined)?.text) } : {}),
       feed_url: feedUrl,
       base_url: baseUrl,
       title,
@@ -940,6 +944,7 @@ export function parseCanonicalFeed(
   return {
     parser_version: FEED_PARSER_VERSION,
     format,
+    ...(options.includeGenerator ? { generator: extractTextValue(feed.generator) } : {}),
     feed_url: feedUrl,
     base_url: baseUrl,
     title,

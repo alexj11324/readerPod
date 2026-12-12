@@ -44,12 +44,15 @@ from apps.discovery.models import AuthorEnrichmentJob, AuthorIdentity, Publisher
 from apps.discovery.registry import (
     get_author_registry_payload,
     is_domain_multi_author,
+    is_substack_archive,
+    is_substack_host,
     lookup_author_profile,
     normalize_author_name,
     normalize_domain,
     normalize_identity_url,
     normalize_profile_slug,
     resolve_or_upsert_author,
+    substack_archive_domains,
     upsert_author_articles,
     upsert_author_identity,
 )
@@ -543,6 +546,7 @@ class AuthorAcquisitionResult:
     same_as: list[str] = field(default_factory=list)
     articles: list[dict[str, Any]] = field(default_factory=list)
     is_multi_author_signal: bool = False
+    substack_rss_only: bool = False
     layer_used: str = ""
     firecrawl_endpoints_used: list[str] = field(default_factory=list)
     fetched_page_urls: list[str] = field(default_factory=list)
@@ -564,7 +568,7 @@ class AuthorAcquisitionResult:
 
     @property
     def needs_firecrawl_fallback(self) -> bool:
-        return should_trigger_firecrawl_fallback(
+        return not self.substack_rss_only and not is_substack_host(self.domain) and should_trigger_firecrawl_fallback(
             avatar_url=self.avatar_url,
             articles_count=_count_textual_author_articles(self.articles),
         )
@@ -1114,6 +1118,7 @@ def parse_feed_payload(
     feed_url: str,
     requested_author: str = "",
     is_author_scoped_feed: bool = False,
+    require_byline: bool = False,
     acquisition_layer: str = "native_rss",
 ) -> dict[str, Any]:
     """Parse RSS 2.0, Atom, or JSON Feed 1.0/1.1 into author metadata + filtered articles."""
@@ -1162,6 +1167,8 @@ def parse_feed_payload(
                     if isinstance(a, dict) and a.get("name"):
                         item_authors.append(normalize_author_name(str(a["name"])))
                 distinct_authors.update(a for a in item_authors if a)
+                if require_byline and (not norm_requested or norm_requested not in item_authors):
+                    continue
                 if norm_requested and not is_author_scoped_feed and item_authors and norm_requested not in item_authors:
                     continue
                 parsed_articles.append(
@@ -1241,13 +1248,15 @@ def parse_feed_payload(
             continue
 
         # Multi-author feed isolation: never attribute another writer's article to requested_author!
-        if norm_requested and not is_author_scoped_feed:
+        if require_byline or (norm_requested and not is_author_scoped_feed):
             e_authors: set[str] = set()
             if entry.get("author"):
                 e_authors.add(normalize_author_name(str(entry.get("author"))))
             for a in entry.get("authors") or []:
                 if isinstance(a, dict) and a.get("name"):
                     e_authors.add(normalize_author_name(str(a["name"])))
+            if require_byline and (not norm_requested or norm_requested not in e_authors):
+                continue
             if e_authors and norm_requested not in e_authors:
                 continue
             if multi_author_feed and not e_authors:
@@ -1306,6 +1315,28 @@ def _dedupe_article_dicts(articles: list[dict[str, Any]]) -> list[dict[str, Any]
     return deduped
 
 
+def _read_substack_feed(client: httpx.Client, result: AuthorAcquisitionResult) -> AuthorAcquisitionResult:
+    """Read one publication feed, never a profile, archive, or pagination link."""
+    result.substack_rss_only = True
+    result.layer_used = "native_rss"
+    if result.domain == "substack.com":  # A platform profile is not a publication.
+        return result
+    result.feed_url = f"https://{result.domain}/feed"
+    response = _safe_http_get(client, result.feed_url)
+    if response is None:
+        return result
+    feed = parse_feed_payload(
+        response.text, feed_url=str(response.url), requested_author=result.display_name, require_byline=True
+    )
+    result.articles = _dedupe_article_dicts(feed["articles"])
+    result.is_multi_author_signal |= feed["is_multi_author_feed"]
+    if not result.is_multi_author_signal:
+        result.avatar_url = feed["avatar_url"]
+        result.avatar_source = feed["avatar_source"]
+        result.bio = feed["bio"]
+    return result
+
+
 def run_layer1_rsshub_and_native(
     *,
     author_name: str = "",
@@ -1315,6 +1346,7 @@ def run_layer1_rsshub_and_native(
     rsshub_base_url: str | None = None,
     radar_rules: dict[str, Any] | None = None,
     http_client: httpx.Client | None = None,
+    substack_rss_only: bool = False,
 ) -> AuthorAcquisitionResult:
     """Layer 1: RSSHub + RSSHub Radar + Native RSS/Atom/JSON Feed discovery."""
     norm_domain = normalize_domain(domain or profile_url or article_url)
@@ -1336,12 +1368,18 @@ def run_layer1_rsshub_and_native(
     client = http_client or httpx.Client(timeout=DEFAULT_HTTP_TIMEOUT_SECONDS)
 
     try:
+        if substack_rss_only or is_substack_host(norm_domain) or AuthorIdentity.objects.filter(
+            domain=norm_domain, platform="substack"
+        ).exists():
+            return _read_substack_feed(client, result)
         discovered_feeds: list[tuple[str, bool, str]] = []  # (feed_url, is_author_scoped, layer)
 
         # 1A. Extract HTML signals from article_url / profile_url / personal-site homepage
-        if article_url:
+        if article_url and not is_substack_host(article_url):
             resp = _safe_http_get(client, article_url)
             if resp is not None and "html" in (resp.headers.get("content-type", "text/html").lower()):
+                if normalize_domain(str(resp.url)) == norm_domain and "substackcdn.com" in resp.text:
+                    return _read_substack_feed(client, result)
                 sig = _extract_html_signals(resp.text, str(resp.url), requested_author=author_name)
                 if sig["display_name"] and not result.display_name:
                     result.display_name = sig["display_name"]
@@ -1363,9 +1401,11 @@ def run_layer1_rsshub_and_native(
                     discovered_feeds.append((f_url, not result.is_multi_author_signal, "native_rss"))
 
         # Fetch author profile page when discovered or supplied
-        if result.profile_url:
+        if result.profile_url and not is_substack_host(result.profile_url):
             resp = _safe_http_get(client, result.profile_url)
             if resp is not None and "html" in (resp.headers.get("content-type", "text/html").lower()):
+                if normalize_domain(str(resp.url)) == norm_domain and "substackcdn.com" in resp.text:
+                    return _read_substack_feed(client, result)
                 sig = _extract_html_signals(resp.text, str(resp.url), requested_author=author_name)
                 if sig["display_name"] and not result.display_name:
                     result.display_name = sig["display_name"]
@@ -1392,6 +1432,8 @@ def run_layer1_rsshub_and_native(
             homepage_url = f"https://{norm_domain}/"
             resp = _safe_http_get(client, homepage_url)
             if resp is not None and "html" in (resp.headers.get("content-type", "text/html").lower()):
+                if normalize_domain(str(resp.url)) == norm_domain and "substackcdn.com" in resp.text:
+                    return _read_substack_feed(client, result)
                 sig = _extract_html_signals(resp.text, str(resp.url), requested_author=author_name)
                 if sig["is_multi_author"]:
                     result.is_multi_author_signal = True
@@ -1602,7 +1644,8 @@ def _sort_archive_pagination_urls(urls: list[str]) -> list[str]:
         p = _extract_page_num_from_url(u)
         return (0, p) if p is not None else (1, 0)
 
-    return sorted(urls, key=sort_key)
+    retired = substack_archive_domains(urls)
+    return sorted((url for url in urls if normalize_domain(url) not in retired), key=sort_key)
 
 
 def _extract_date_from_url_or_text(url: str, text: str) -> str | None:
@@ -2907,6 +2950,7 @@ def _merge_firecrawl_structured(
         if (
             url.startswith(("http://", "https://"))
             and title
+            and not is_substack_host(url)
             and not _is_chrome_or_helpdesk_host(url)
             and not _is_static_asset_or_document_url(url)
             and not _is_retail_bookstore_catalog_url(url)
@@ -2987,7 +3031,10 @@ def fetch_next_author_archive_pages_via_firecrawl(
     unseen_targets: list[str] = []
     seen_targets: set[str] = set()
     skipped = 0
+    retired = substack_archive_domains(archive_urls)
     for raw_u in archive_urls:
+        if normalize_domain(raw_u) in retired:
+            continue
         canon = canonicalize_firecrawl_url(raw_u)
         if not canon or canon in seen_targets:
             continue
@@ -3037,7 +3084,7 @@ def fetch_next_author_archive_pages_via_firecrawl(
             if not isinstance(art, dict):
                 continue
             c_art = canonicalize_firecrawl_url(str(art.get("url") or ""))
-            if not c_art or c_art in seen_articles:
+            if not c_art or is_substack_host(c_art) or c_art in seen_articles:
                 continue
             seen_articles.add(c_art)
             new_articles.append(art)
@@ -3069,6 +3116,8 @@ def run_layer2_firecrawl(
     firecrawl_client: FirecrawlCloudAuthorClient | None = None,
 ) -> AuthorAcquisitionResult:
     """Layer 2: Firecrawl Cloud v2 Strategy A fallback invoked ONLY when avatar missing OR < 5 works."""
+    if layer1.substack_rss_only or is_substack_host(layer1.domain or domain):
+        return layer1
     client = firecrawl_client or FirecrawlCloudAuthorClient()
     fetched_ledger = {
         canonicalize_firecrawl_url(u)
@@ -3133,7 +3182,7 @@ def run_layer2_firecrawl(
         if effective_domain and is_personal_site
         else ""
     )
-    if initial_scrape_target:
+    if initial_scrape_target and not is_substack_archive(initial_scrape_target):
         c_init = canonicalize_firecrawl_url(initial_scrape_target)
         if c_init and c_init not in fetched_ledger:
             scrape_resp = client.scrape_author(
@@ -3189,7 +3238,8 @@ def run_layer2_firecrawl(
                 if not r_url.startswith(("http://", "https://")):
                     continue
                 if (
-                    _is_chrome_or_helpdesk_host(r_url)
+                    is_substack_host(r_url)
+                    or _is_chrome_or_helpdesk_host(r_url)
                     or _is_static_asset_or_document_url(r_url)
                     or _is_retail_bookstore_catalog_url(r_url)
                 ):
@@ -3293,7 +3343,7 @@ def run_layer2_firecrawl(
                     merged.profile_slug = best_profile_slug
 
     # 2C. Scrape newly discovered profile_url FIRST via 1-credit `/v2/scrape` (`markdown`+`links`)
-    if merged.profile_url:
+    if merged.profile_url and not is_substack_archive(merged.profile_url):
         c_prof = canonicalize_firecrawl_url(merged.profile_url)
         if c_prof and c_prof not in fetched_ledger:
             scrape_resp = client.scrape_author(
@@ -3344,7 +3394,7 @@ def run_layer2_firecrawl(
         if effective_domain and is_personal_site
         else ""
     )
-    if map_base and _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES:
+    if map_base and not is_substack_archive(map_base) and _count_textual_author_articles(merged.articles) < TARGET_INITIAL_ARTICLES:
         if not merged.next_archive_urls:
             mapped_urls = client.map_urls(map_base, search=effective_name, limit=15)
             endpoints_used.append("map")
@@ -3508,6 +3558,8 @@ def enrich_author(
             rsshub_base_url=rsshub_base_url,
             radar_rules=radar_rules,
             http_client=http_client,
+            substack_rss_only=existing_author is not None
+            and norm_domain in substack_archive_domains(existing_author.next_archive_urls or []),
         )
 
         # Layer 2: Firecrawl Cloud v2 fallback ONLY when Layer 1 has missing avatar OR < 5 works
@@ -3560,6 +3612,7 @@ def enrich_author(
             personal_website=final_result.personal_website,
             profile_url=final_result.profile_url,
             profile_slug=final_result.profile_slug,
+            platform="substack" if final_result.substack_rss_only else "web",
             rsshub_route=final_result.rsshub_route,
             same_as_urls=final_result.same_as,
             bio=final_result.bio,
@@ -3581,6 +3634,7 @@ def enrich_author(
                     domain=norm_domain,
                     profile_url=final_result.profile_url,
                     profile_slug=final_result.profile_slug,
+                    platform="substack" if final_result.substack_rss_only else "web",
                     rsshub_route=final_result.rsshub_route,
                     feed_url=final_result.feed_url,
                     verified_at=completed_ts,
