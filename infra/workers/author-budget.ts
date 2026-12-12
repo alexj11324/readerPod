@@ -44,11 +44,13 @@ export function currentAuthorDeadline(): number | undefined {
 // Rebuild the endpoint from the current trusted site and API key. Only take the
 // page number from a checkpoint belonging to this origin and adapter.
 export function archiveStartPage(origin: string, path: string): number {
+  const site = new URL(origin);
   for (const token of budget.getStore()?.ledger || []) {
     try {
       const url = new URL(token);
       const page = Number(url.searchParams.get("page"));
-      if (url.origin === new URL(origin).origin && url.pathname === path &&
+      if (url.protocol === site.protocol && url.host.replace(/^www\./, "") === site.host.replace(/^www\./, "") &&
+          url.pathname.replace(/\/$/, "") === path.replace(/\/$/, "") &&
           Number.isSafeInteger(page) && page > 1) return page;
     } catch { /* Other adapters may persist opaque tokens. */ }
   }

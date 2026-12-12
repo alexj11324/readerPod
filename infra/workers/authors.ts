@@ -2147,11 +2147,16 @@ async function probeStandardCmsAuthorProfilePage(
 }
 
 async function fetchHomepageWithFallback(
-  domain: string
+  domain: string,
+  seedHomepage?: string | null
 ): Promise<{ html: string; finalUrl: string } | null> {
-  const apex = await fetchHtmlWithTimeout(`https://${domain}/`);
-  if (apex) return apex;
-  return fetchHtmlWithTimeout(`https://www.${domain}/`);
+  // Registry identity collapses www, but the two HTTP origins can serve different
+  // sites. Prefer an explicit matching host without trusting arbitrary seed URLs.
+  const apex = `https://${domain}/`;
+  const www = `https://www.${domain}/`;
+  const preferWww = seedHomepage?.toLowerCase().startsWith(www);
+  const first = await fetchHtmlWithTimeout(preferWww ? www : apex);
+  return first || fetchHtmlWithTimeout(preferWww ? apex : www);
 }
 
 async function resolveMastodonAvatar(
@@ -5819,7 +5824,7 @@ export async function discoverPersonalWebsiteForWriter(
   }
 
   const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
-    `https://${candidateDomain}`,
+    homepageUrl.origin,
     page,
     signals.indexPageUrls,
     candidateDomain,
@@ -9360,6 +9365,7 @@ async function enrichMultiAuthorWriter(
     rawAuthor: string;
     rawHandle?: string | null;
     rawArticleUrl: string | null;
+    publicationHomepage?: { html: string; finalUrl: string } | null;
     preFetchedArticlePage?: { html: string; finalUrl: string } | null;
     existingAuthorId?: string | null;
     existingProfileUrl?: string | null;
@@ -10290,6 +10296,23 @@ async function enrichMultiAuthorWriter(
     for (const a of personalSite.articles) appendArticle(a);
     fetchedPageUrls.push(...personalSite.fetchedPageUrls);
     nextArchiveUrls.push(...personalSite.nextArchiveUrls);
+  }
+
+  // Shared publications cannot inherit personal-site ownership. Reuse the same
+  // archive walker, which admits only posts with the requested first-party byline.
+  const publication = params.publicationHomepage;
+  if (publication && isSubstackHostedSite(domain, publication.html) &&
+      normalizeRegistryDomain(publication.finalUrl) === domain &&
+      ![...fetchedPageUrls, ...nextArchiveUrls].some((url) =>
+        normalizeRegistryDomain(url) === domain && url.includes("/api/v1/archive"))) {
+    const archive = await discoverSubstackArchiveApiArticles(
+      new URL(publication.finalUrl).origin, domain, null,
+      { isPersonalSite: false, authorName: rawAuthor, resumeCursor: params.substackResumeCursor, deadlineMs: params.deadlineMs },
+      publication.html
+    );
+    for (const article of archive.articles) appendArticle(article);
+    fetchedPageUrls.push(...archive.fetchedUrls);
+    nextArchiveUrls.push(...archive.incompleteArchiveUrls);
   }
 
   // 6b. Verified free Apple iTunes podcast episodes featuring/hosted by this author
@@ -11642,7 +11665,7 @@ export async function enrichAuthorAndPersist(
   const shouldFetchArticle = Boolean(safeArticleUrl && safeArticleUrl !== homepageUrl);
 
   const [homepagePage, articlePage] = await Promise.all([
-    fetchHomepageWithFallback(domain),
+    fetchHomepageWithFallback(domain, params.homepageUrl),
     shouldFetchArticle && safeArticleUrl
       ? fetchHtmlWithTimeout(safeArticleUrl)
       : Promise.resolve(null),
@@ -11702,6 +11725,7 @@ export async function enrichAuthorAndPersist(
         deadlineMs: enrichmentDeadlineMs,
         rawAuthor,
         rawArticleUrl,
+        publicationHomepage: homepagePage,
         preFetchedArticlePage: articlePage,
         existingAuthorId: params.existingAuthorId,
         existingProfileUrl,

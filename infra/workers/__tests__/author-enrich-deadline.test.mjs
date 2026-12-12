@@ -312,3 +312,16 @@ it("degrades expired harvesting into explicit source and category gaps", async (
   assert.equal(report.queued_count, 0);
   assert.deepEqual(report.quota_gaps, report.quota_targets);
 });
+
+it("resumes Ghost despite registry www and trailing slash normalization", async () => {
+  const { archiveStartPage } = await import("../author-budget.ts");
+  const { normalizeArchivePageUrl } = await import("../author-registry.ts");
+  const origin = "https://www.writer.example";
+  const path = "/ghost/api/content/posts/";
+  const pending = normalizeArchivePageUrl(origin + path + "?page=11");
+  await withAuthorBudget(Date.now() + 1000, async () => {
+    assert.equal(archiveStartPage(origin, path), 11);
+    assert.equal(archiveStartPage(origin, "/wp-json/wp/v2/posts"), 1);
+    assert.equal(archiveStartPage("https://unrelated.example", path), 1);
+  }, [pending]);
+});
