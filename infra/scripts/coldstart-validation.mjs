@@ -30,6 +30,7 @@ import {
   processAuthorColdStartQueueMessage,
 } from "../workers/author-cold-start.ts";
 import { handleAuthorEnrichQueue, substackWalkTelemetryByDomain } from "../workers/authors.ts";
+import { normalizeAuthorKeySlug, normalizeRegistryDomain } from "../workers/author-registry.ts";
 
 function loadStore(path) {
   if (!path || !fs.existsSync(path)) return new Map();
@@ -263,7 +264,7 @@ async function main() {
         if (msg._retry) requeueWithRetryDelay(body, attempts + 1, msg._retryDelaySeconds || 0);
       } else if (body.kind === "author_enrich") {
         const msg = createMessage(body, attempts);
-        const seedKey = `${body.domain || ""}::${(body.handle || body.authorName || "").toLowerCase()}`;
+        const seedKey = `${body.domain || ""}::${(body.handle || body.authorName || "").toLowerCase().replace(/\s+/g, "-")}`;
         const enrichStarted = Date.now();
         await handleAuthorEnrichQueue([msg], env, undefined);
         perSeedEnrichMs.set(seedKey, (perSeedEnrichMs.get(seedKey) || 0) + (Date.now() - enrichStarted));
@@ -295,12 +296,13 @@ async function main() {
     writeProgress();
     const msgs = items.map((item) => createMessage(item.body, item.attempts));
     try {
-      await handleAuthorEnrichQueue(msgs, env, undefined);
+      const batchResult = await handleAuthorEnrichQueue(msgs, env, undefined);
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
         const msg = msgs[i];
-        const seedKey = `${item.body.domain || ""}::${(item.body.handle || item.body.authorName || "").toLowerCase()}`;
-        perSeedEnrichMs.set(seedKey, perSeedEnrichMs.get(seedKey) || 0);
+        const seedKey = `${item.body.domain || ""}::${(item.body.handle || item.body.authorName || "").toLowerCase().replace(/\s+/g, "-")}`;
+        const measuredMs = batchResult?.message_timings?.[i]?.elapsed_ms;
+        perSeedEnrichMs.set(seedKey, (perSeedEnrichMs.get(seedKey) || 0) + (typeof measuredMs === "number" ? measuredMs : 0));
         if (msg._retry) {
           requeueWithRetryDelay(item.body, item.attempts + 1, msg._retryDelaySeconds || 0);
           retried += 1;
@@ -379,6 +381,7 @@ async function main() {
 
   let inputSeedCount = 0;
   const uniqueSeedKeys = new Set();
+  const seedProductionKeys = new Map();
   const workers = Array.from({ length: workerCount }, () => pumpLoop());
 
   let overlayManifestSha = null;
@@ -425,28 +428,49 @@ async function main() {
       }
       const handleMatch = authorName.match(/\((@?[A-Za-z0-9_]{1,15})\)\s*$/);
       const handle = handleMatch ? handleMatch[1].replace(/^@/, "") : undefined;
+      const displayName = authorName.replace(/\s*\((@?[A-Za-z0-9_]{1,15})\)\s*$/, "");
+      // Raw measurement key = exact audited manifest/inventory contract. Canonical
+      // production lookup keys are derived separately below; never collapse the two.
       const seedKey = `${domain}::${(handle || authorName).toLowerCase().replace(/\s+/g, "-")}`;
       inputSeedCount += 1;
       uniqueSeedKeys.add(seedKey);
+      const canonicalDomain = normalizeRegistryDomain(domain);
+      const productionKeys = new Set();
+      if (handle) productionKeys.add(`${canonicalDomain}::${normalizeAuthorKeySlug(handle)}`);
+      productionKeys.add(`${canonicalDomain}::${normalizeAuthorKeySlug(displayName)}`);
+      seedProductionKeys.set(seedKey, [...productionKeys].filter((key) => !key.endsWith("::")));
       const shaped = overlayManifestPath ? overlayManifest[seedKey] : (overlayManifest[seedKey] || {});
       if (overlayManifestPath && !(seedKey in overlayManifest)) {
         console.error(`FATAL: overlay manifest missing exact entry for seed key ${seedKey} — no silent fallback allowed`);
         process.exit(2);
       }
-      queue.push({
-        body: {
-          kind: "author_enrich",
-          domain,
-          authorName: authorName.replace(/\s*\((@?[A-Za-z0-9_]{1,15})\)\s*$/, ""),
-          handle,
-          profileUrl: shaped.profileUrl || (domain === "x.com" && handle ? `https://x.com/${handle}` : undefined),
-          homepageUrl: shaped.homepageUrl === null ? undefined : (shaped.homepageUrl || (domain === "x.com" ? undefined : `https://${domain}/`)),
-          feedUrl: shaped.feedUrl || undefined,
-          trigger,
-          disablePaidFallback: true,
-        },
-        attempts: 1,
-      });
+      const enrichBody = {
+        kind: "author_enrich",
+        domain,
+        authorName: displayName,
+        handle,
+        profileUrl: shaped.profileUrl || (domain === "x.com" && handle ? `https://x.com/${handle}` : undefined),
+        homepageUrl: shaped.homepageUrl === null ? undefined : (shaped.homepageUrl || (domain === "x.com" ? undefined : `https://${domain}/`)),
+        feedUrl: shaped.feedUrl || undefined,
+        trigger,
+        disablePaidFallback: true,
+      };
+      queue.push({ body: enrichBody, attempts: 1 });
+      if (trigger === "cold_start") {
+        // Fixed-sample validation must reproduce the production cold-start contract:
+        // initial enrichment PLUS one delayed incomplete-revalidate wave. Without this,
+        // overlay runs measure only a partial first pass and falsely look like terminal
+        // recall regressions.
+        queue.push({
+          body: {
+            ...enrichBody,
+            trigger: "incomplete_revalidate",
+            forceRefresh: false,
+          },
+          attempts: 1,
+          visibleAt: Date.now() + effectiveDelayMs(1800),
+        });
+      }
     }
   } else if (storePath && trigger === "incomplete_revalidate") {
     // Warm retry wave: do NOT re-run selection. Enumerate existing registry records and
@@ -465,6 +489,12 @@ async function main() {
         const canonicalId = rec.author_id || rec.alias_of || key;
         if (enqueuedAuthorIds.has(canonicalId)) continue;
         enqueuedAuthorIds.add(canonicalId);
+        const warmDomain = normalizeRegistryDomain(rec.domain);
+        const warmSlug = normalizeAuthorKeySlug(rec.display_name);
+        const warmSeedKey = `${warmDomain}::${warmSlug}`;
+        inputSeedCount += 1;
+        uniqueSeedKeys.add(warmSeedKey);
+        seedProductionKeys.set(warmSeedKey, [warmSeedKey]);
         queue.push({
           body: {
             kind: "author_enrich",
@@ -574,87 +604,114 @@ async function main() {
     rows = [];
     const seenAuthorIds = new Set();
     aliasBindings = [];
-    const seedKeyMatches = (compositeKey) => {
-      // Input seeds are domain::slug shaped; a composite key is in-scope when its
-      // domain::name-slug OR domain::handle matches a queued seed key.
-      const bare = compositeKey.replace("authors/by-key/", "").replace(/\.json$/, "");
-      for (const seedKey of uniqueSeedKeys) {
-        const [seedDomain, seedSlug] = seedKey.split("::");
-        if (!bare.startsWith(`${seedDomain}::`)) continue;
-        const keySlug = bare.split("::")[1] || "";
-        if (keySlug === seedSlug) return true;
-        // name-slug derivation: seed slug was derived from the display name or handle —
-        // match either exact or dash-normalized forms.
-        if (keySlug.replace(/-/g, "") === seedSlug.replace(/-/g, "")) return true;
-      }
-      return false;
-    };
+    const productionKeyToSeedKey = new Map();
+    for (const [seedKey, productionKeys] of seedProductionKeys.entries()) {
+      for (const productionKey of productionKeys) productionKeyToSeedKey.set(productionKey, seedKey);
+    }
+    const candidatesBySeed = new Map([...uniqueSeedKeys].map((seedKey) => [seedKey, []]));
     for (const [key, entry] of warmStore) {
       if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
-      if (!seedKeyMatches(key)) {
+      const bare = key.replace("authors/by-key/", "").replace(/\.json$/, "");
+      const seedKey = productionKeyToSeedKey.get(bare);
+      if (!seedKey) {
         // Out-of-scope composite aliases are evidence of correct identity expansion, not
         // input rows — expose them as diagnostics so consolidation is auditable without
         // inflating seed accounting.
-        aliasBindings.push(key.replace("authors/by-key/", "").replace(/\.json$/, ""));
+        aliasBindings.push(bare);
         continue;
       }
       try {
         const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
-        // Dedupe key scoped by platform: same canonical person across DIFFERENT domains is
-        // cross-platform evidence that must remain separate rows (the matrix measures
-        // per-platform recall). Only true same-platform alias duplicates collapse.
-        // Platform scope comes from the composite KEY itself, never rec.domain: alias
-        // composite copies serialize the canonical winner's domain in every copy, so
-        // rec.domain is identical across platforms and would silently collapse the
-        // cross-platform evidence rows the matrix measures.
-        const keyDomain = key.replace("authors/by-key/", "").split("::")[0] || rec.domain || "";
-        const dedupeKey = `${rec.author_id || key}::${keyDomain}`;
-        if (seenAuthorIds.has(dedupeKey)) continue;
-        seenAuthorIds.add(dedupeKey);
-        const articles = Array.isArray(rec.articles) ? rec.articles : [];
-        const editorial = articles.filter((a) => (a.content_kind || "article") !== "podcast" && (a.content_kind || "article") !== "video" && (a.content_kind || "article") !== "book");
-        rows.push({
-          seed_key: key.replace("authors/by-key/", "").replace(/\.json$/, ""),
-          author_name: rec.display_name || rec.normalized_name || "",
-          primary_domain: rec.domain || "",
-          primary_category: "regression",
-          admission_state: articles.length > 0 || rec.enrichment_status === "completed" ? "admitted" : "incomplete",
-          enrichment_status: rec.enrichment_status || "unknown",
-          editorial_work_count: editorial.length,
-          total_work_count: articles.length,
-          incomplete_archive_urls: rec.next_archive_urls || rec.incomplete_archive_urls || [],
-          closure_reason: (() => {
-            const openEdges = (rec.cross_platform_evidence || []).filter((e) => {
-              if (!e || typeof e !== "object") return false;
-              if (e.incomplete_cause === "structurally_unsupported") return false;
-              if (e.disposition === "negative_verified" || e.disposition === "excluded_non_bibliographic") return false;
-              if (e.corroborated === false) return true;
-              if (e.incomplete_cause) return true;
-              return e.recall_exhausted !== true;
-            });
-            if (rec.enrichment_status === "completed") return "positive_closure";
-            const reasons = [];
-            if ((rec.next_archive_urls || []).length > 0) reasons.push("continuation_ledger_open");
-            for (const e of openEdges) {
-              reasons.push(`open_edge:${e.publisher_domain}:${e.incomplete_cause || e.recall_failure || "unexhausted"}`);
-            }
-            if (reasons.length === 0) reasons.push("insufficient_positive_evidence");
-            return reasons.join("; ");
-          })(),
-          next_archive_count: (rec.next_archive_urls || []).length,
-          next_archive_urls: rec.next_archive_urls || [],
-          continuation_states: (rec.cross_platform_evidence || [])
-            .filter((e) => e && (e.recall_incomplete_continuation || (e.recall_exhausted === false && e.recall_cursor)))
-            .map((e) => ({
-              publisher_domain: e.publisher_domain,
-              continuation: e.recall_incomplete_continuation || null,
-              cursor: e.recall_cursor || null,
-              failure: e.recall_failure || null,
-            })),
-        });
+        candidatesBySeed.get(seedKey)?.push({ rec, bare });
       } catch {
         // skip malformed records
       }
+    }
+    for (const seedKey of uniqueSeedKeys) {
+      const candidates = candidatesBySeed.get(seedKey) || [];
+      const productionOrder = new Map((seedProductionKeys.get(seedKey) || []).map((key, index) => [key, index]));
+      candidates.sort((a, b) => {
+        const orderDelta = (productionOrder.get(a.bare) ?? 99) - (productionOrder.get(b.bare) ?? 99);
+        if (orderDelta !== 0) return orderDelta;
+        const aCount = Array.isArray(a.rec.articles) ? a.rec.articles.length : 0;
+        const bCount = Array.isArray(b.rec.articles) ? b.rec.articles.length : 0;
+        return bCount - aCount;
+      });
+      const seenAuthorIds = new Set();
+      const distinct = [];
+      for (const candidate of candidates) {
+        const keyDomain = candidate.bare.split("::")[0] || candidate.rec.domain || "";
+        const dedupeKey = `${candidate.rec.author_id || candidate.bare}::${keyDomain}`;
+        if (seenAuthorIds.has(dedupeKey)) continue;
+        seenAuthorIds.add(dedupeKey);
+        distinct.push(candidate);
+      }
+      if (distinct.length > 1) {
+        aliasBindings.push(`duplicate_live_seed_binding:${seedKey}:${distinct.map((c) => c.rec.author_id || c.bare).join(",")}`);
+      }
+      const chosen = distinct[0] || null;
+      if (!chosen) {
+        rows.push({
+          seed_key: seedKey,
+          matched_composite_key: null,
+          author_name: "",
+          primary_domain: seedKey.split("::")[0] || "",
+          primary_category: "regression",
+          admission_state: "missing_registry_record",
+          enrichment_status: "missing",
+          editorial_work_count: 0,
+          total_work_count: 0,
+          incomplete_archive_urls: [],
+          closure_reason: "missing_registry_record",
+          next_archive_count: 0,
+          next_archive_urls: [],
+          continuation_states: [],
+        });
+        continue;
+      }
+      const rec = chosen.rec;
+      const articles = Array.isArray(rec.articles) ? rec.articles : [];
+      const editorial = articles.filter((a) => (a.content_kind || "article") !== "podcast" && (a.content_kind || "article") !== "video" && (a.content_kind || "article") !== "book");
+      rows.push({
+        seed_key: seedKey,
+        matched_composite_key: chosen.bare,
+        author_name: rec.display_name || rec.normalized_name || "",
+        primary_domain: rec.domain || "",
+        primary_category: "regression",
+        admission_state: articles.length > 0 || rec.enrichment_status === "completed" ? "admitted" : "incomplete",
+        enrichment_status: rec.enrichment_status || "unknown",
+        editorial_work_count: editorial.length,
+        total_work_count: articles.length,
+        incomplete_archive_urls: rec.next_archive_urls || rec.incomplete_archive_urls || [],
+        closure_reason: (() => {
+          const openEdges = (rec.cross_platform_evidence || []).filter((e) => {
+            if (!e || typeof e !== "object") return false;
+            if (e.incomplete_cause === "structurally_unsupported") return false;
+            if (e.disposition === "negative_verified" || e.disposition === "excluded_non_bibliographic") return false;
+            if (e.corroborated === false) return true;
+            if (e.incomplete_cause) return true;
+            return e.recall_exhausted !== true;
+          });
+          if (rec.enrichment_status === "completed") return "positive_closure";
+          const reasons = [];
+          if ((rec.next_archive_urls || []).length > 0) reasons.push("continuation_ledger_open");
+          for (const e of openEdges) {
+            reasons.push(`open_edge:${e.publisher_domain}:${e.incomplete_cause || e.recall_failure || "unexhausted"}`);
+          }
+          if (reasons.length === 0) reasons.push("insufficient_positive_evidence");
+          return reasons.join("; ");
+        })(),
+        next_archive_count: (rec.next_archive_urls || []).length,
+        next_archive_urls: rec.next_archive_urls || [],
+        continuation_states: (rec.cross_platform_evidence || [])
+          .filter((e) => e && (e.recall_incomplete_continuation || (e.recall_exhausted === false && e.recall_cursor)))
+          .map((e) => ({
+            publisher_domain: e.publisher_domain,
+            continuation: e.recall_incomplete_continuation || null,
+            cursor: e.recall_cursor || null,
+            failure: e.recall_failure || null,
+          })),
+      });
     }
   }
   const admitted = rows.filter((row) => row.admission_state === "admitted").length;
