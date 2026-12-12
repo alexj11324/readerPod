@@ -1,4 +1,5 @@
-import { runFreeRefresh, type FreeRefreshMessage } from "./free-refresh";
+import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
+import { runFreeRefresh, type FreeRefreshMessage, runJevRefresh, type JevRefreshMessage } from "./free-refresh";
 import { Container, getContainer } from "@cloudflare/containers";
 import {
   handleIngestionQueue,
@@ -3463,6 +3464,8 @@ export default {
   async queue(
     batch: MessageBatch<
       | IngestionQueueMessage
+      | JevRefreshMessage
+      | AuthorJevMessage
       | FreeRefreshMessage
       | DiscoverPrewarmQueueMessage
       | AuthorEnrichQueueMessage
@@ -3487,9 +3490,12 @@ export default {
 
     for (const message of batch.messages) {
       const body = message.body as { kind?: string } | null;
-      if (body?.kind === "discover_free_refresh") {
+      if (body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
+          body?.kind === "author_catalog_jev") {
         try {
-          await runFreeRefresh(env, message.id);
+          if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);
+          else if (body.kind === "discover_jev_refresh") await runJevRefresh(env, message.id);
+          else await runFreeRefresh(env, message.id);
           message.ack();
         } catch {
           message.retry({ delaySeconds: 60 });

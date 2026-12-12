@@ -3942,6 +3942,81 @@ export function mergeDiscoverSourceDirectories(
   return Array.from(merged.values()).filter((source) => source.feedUrl && source.domain);
 }
 
+export async function assessCatalogBatch(env: DiscoverEnv, boundedCandidates: DiscoverCatalogArticle[]) {
+    let jevEnrichedCount = 0;
+    let jevBatchRequestCount = 0;
+    let jevInputTokens = 0;
+    let jevOutputTokens = 0;
+    let jevEstimatedCostUsd = 0;
+    let jevLastError: string | null = null;
+    assertDiscoverCandidateBudget(boundedCandidates.length);
+    assertDiscoverProviderAllowed(DISCOVER_CONTRACT.soleDefaultPaidSku, {
+      allowJevPaid: true,
+    });
+    const preloadedLedger = await readJevBudgetLedger(env);
+    const batchResult = await classifyDiscoverArticleBatchWithJev(
+      env,
+      boundedCandidates.map((item) => ({
+        title: item.title,
+        summary: item.summary,
+        source_name: item.source_name,
+        source_domain: item.source_domain,
+        content_kind: item.content_kind,
+      })),
+      {
+        batchSize: DEFAULT_JEV_ARTICLE_BATCH_SIZE,
+        concurrency: DEFAULT_JEV_BATCH_CONCURRENCY,
+        preloadedLedger,
+        skipBudgetWrite: true,
+      }
+    );
+
+    jevBatchRequestCount = batchResult.requestCount;
+    jevLastError = batchResult.lastError;
+    jevInputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.input_tokens, 0);
+    jevOutputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.output_tokens, 0);
+    jevEstimatedCostUsd = estimateJevCostUsd(jevInputTokens);
+    for (let idx = 0; idx < boundedCandidates.length; idx += 1) {
+      const item = boundedCandidates[idx];
+      const decision = batchResult.decisions[idx];
+      if (!decision?.ok || decision.triageAction === "unassessed") {
+        continue;
+      }
+      jevEnrichedCount += 1;
+      item.jev_assessed = true;
+      item.jev_intel_version = decision.intelVersion;
+      item.jev_content_format = decision.contentFormat;
+      item.jev_standalone_prob = decision.standaloneProbability ?? null;
+      item.jev_timeliness_type = decision.timelinessType ?? null;
+      item.jev_assessed_at = new Date().toISOString();
+      item.jev_composite_score = decision.compositeScore ?? null;
+      item.jev_triage_action = decision.triageAction;
+      item.jev_evidence_level = decision.evidenceLevel ?? null;
+      item.jev_evidence_hash = decision.evidenceHash ?? null;
+      item.jev_answers = decision.answers ?? null;
+      item.jev_primary_topic = decision.primaryTopic ?? null;
+      item.jev_secondary_topics = decision.secondaryTopics;
+      item.jev_input_tokens = decision.inputTokens;
+      item.jev_output_tokens = decision.outputTokens;
+      item.jev_estimated_cost_usd = decision.estimatedCostUsd;
+      item.jev_request_correlation_id = decision.requestCorrelationId ?? null;
+      item.jev_model_id = decision.modelId ?? null;
+      if (decision.primaryTopic) {
+        const mergedTopics = [
+          decision.primaryTopic,
+          ...decision.secondaryTopics,
+          ...item.topics,
+        ];
+        item.topics = Array.from(new Set(mergedTopics)).slice(0, 5);
+      }
+    }
+
+    if (batchResult.batchUsages.length > 0) {
+      await recordJevUsageBatch(env, batchResult.batchUsages);
+    }
+    return { jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd, jevLastError };
+}
+
 export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
@@ -3970,7 +4045,7 @@ export async function refreshDiscoverCatalog(
       }
       try {
         const stObj = await env.CONTENT_BUCKET.get(SOURCE_STATE_R2_KEY);
-        if (stObj) {
+        if (stObj && !options?.isolated) {
           sourceStates = (await stObj.json()) as Record<string, SourceConditionalState>;
         }
       } catch {
@@ -4050,7 +4125,7 @@ export async function refreshDiscoverCatalog(
         continue;
       }
       priorByUrl.set(oldItem.canonical_url, oldItem);
-      if (!refreshedSourceSlugs.has(oldItem.source_slug)) {
+      if (!options?.isolated && !refreshedSourceSlugs.has(oldItem.source_slug)) {
         byUrl.set(oldItem.canonical_url, oldItem);
       }
     }
@@ -4232,71 +4307,7 @@ export async function refreshDiscoverCatalog(
       if (unassessedAll.length > 0) {
         // Gate D / Issue #11 hard daily candidate ceiling (420-700 daily raw candidates)
         const boundedCandidates = unassessedAll.slice(0, DISCOVER_CONTRACT.dailyCandidateMax);
-        assertDiscoverCandidateBudget(boundedCandidates.length);
-        assertDiscoverProviderAllowed(DISCOVER_CONTRACT.soleDefaultPaidSku, {
-          allowJevPaid: true,
-        });
-        const preloadedLedger = await readJevBudgetLedger(env);
-        const batchResult = await classifyDiscoverArticleBatchWithJev(
-          env,
-          boundedCandidates.map((item) => ({
-            title: item.title,
-            summary: item.summary,
-            source_name: item.source_name,
-            source_domain: item.source_domain,
-            content_kind: item.content_kind,
-          })),
-          {
-            batchSize: DEFAULT_JEV_ARTICLE_BATCH_SIZE,
-            concurrency: DEFAULT_JEV_BATCH_CONCURRENCY,
-            preloadedLedger,
-            skipBudgetWrite: true,
-          }
-        );
-
-        jevBatchRequestCount = batchResult.requestCount;
-        jevLastError = batchResult.lastError;
-        jevInputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.input_tokens, 0);
-        jevOutputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.output_tokens, 0);
-        jevEstimatedCostUsd = estimateJevCostUsd(jevInputTokens);
-        for (let idx = 0; idx < boundedCandidates.length; idx += 1) {
-          const item = boundedCandidates[idx];
-          const decision = batchResult.decisions[idx];
-          if (!decision?.ok || decision.triageAction === "unassessed") {
-            continue;
-          }
-          jevEnrichedCount += 1;
-          item.jev_assessed = true;
-          item.jev_intel_version = decision.intelVersion;
-          item.jev_content_format = decision.contentFormat;
-          item.jev_standalone_prob = decision.standaloneProbability ?? null;
-          item.jev_timeliness_type = decision.timelinessType ?? null;
-          item.jev_assessed_at = new Date().toISOString();
-          item.jev_composite_score = decision.compositeScore ?? null;
-          item.jev_triage_action = decision.triageAction;
-          item.jev_evidence_level = decision.evidenceLevel ?? null;
-          item.jev_evidence_hash = decision.evidenceHash ?? null;
-          item.jev_answers = decision.answers ?? null;
-          item.jev_primary_topic = decision.primaryTopic ?? null;
-          item.jev_secondary_topics = decision.secondaryTopics;
-          item.jev_input_tokens = decision.inputTokens;
-          item.jev_output_tokens = decision.outputTokens;
-          item.jev_estimated_cost_usd = decision.estimatedCostUsd;
-          item.jev_request_correlation_id = decision.requestCorrelationId ?? null;
-          item.jev_model_id = decision.modelId ?? null;
-          if (decision.primaryTopic) {
-            const mergedTopics = [
-              decision.primaryTopic,
-              ...decision.secondaryTopics,
-              ...item.topics,
-            ];
-            item.topics = Array.from(new Set(mergedTopics)).slice(0, 5);
-          }
-        }
-
-        if (batchResult.batchUsages.length > 0) {
-          await recordJevUsageBatch(env, batchResult.batchUsages);
-        }
+        ({ jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd, jevLastError } = await assessCatalogBatch(env, boundedCandidates));
       }
     }
 
@@ -4304,7 +4315,7 @@ export async function refreshDiscoverCatalog(
     // Immediately after Jev triage, collect unique source_domains across Discover-eligible / JEV-vetted
     // items (`jev_triage_action !== "suppress_from_discover"`), hydrate existing R2 brand assets onto
     // catalog items, and enqueue `kind: "publisher_brand_enrich"` for domains missing logo or chromatic color.
-    if (items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
+    if (!options?.isolated && items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
       const vettedDomains = new Map<string, string | null>();
       for (const it of items) {
         if (it.jev_triage_action === "suppress_from_discover") continue;
@@ -4369,7 +4380,7 @@ export async function refreshDiscoverCatalog(
 
     // Author Registry V2 pre-enrichment during Discover refresh (metadata/avatar/bibliography only;
     // preserves Discover V2 zero-background-translation/summary/TTS/STT/paid-search invariants).
-    if (items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
+    if (!options?.isolated && items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
       const uniqueAuthorEntries: Array<{
         mapKey: string;
         domain: string;

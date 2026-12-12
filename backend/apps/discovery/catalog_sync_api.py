@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from django.utils.text import slugify
 from ninja import Router, Schema, Status
@@ -632,7 +633,134 @@ def get_discover_catalog_source_states(request: Any):
     )
 
 
-def _refresh_existing_topics(item: DiscoverCatalogSyncItemSchema, source: DiscoverySource | None) -> bool | None:
+class PendingAuthorItem(Schema):
+    canonical_url: str
+    title: str
+    summary: str
+    source_slug: str = "author-bibliography"
+    source_name: str
+    source_domain: str
+    content_kind: str
+    topics: list[str]
+
+
+class PendingAuthorResponse(Schema):
+    items: list[PendingAuthorItem]
+
+
+def _unassessed_items():
+    decisions = ArticleDecision.objects.filter(catalog_item_id=OuterRef("pk")).filter(
+        Q(status=ArticleDecision.DecisionStatus.COMPLETED) | Q(manually_overridden=True)
+    )
+    return (
+        CatalogItem.objects.filter(~Exists(decisions))
+        .exclude(quality_score_source__startswith="edge_jev_")
+        .exclude(quality_score_source__startswith="jev:")
+        .exclude(ranking_features__has_any_keys=["jev_assessed_at", "jev_intel_version", "jev_qset", "jev_composite_score"])
+    )
+
+
+@router.get(
+    "/catalog/author-pending",
+    auth=worker_secret_auth,
+    response=PendingAuthorResponse,
+    operation_id="getPendingAuthorCatalogItems",
+)
+def get_pending_author_catalog_items(request: Any, since: datetime):
+    """Bounded public metadata for the internal Worker Jev refresh."""
+    rows = (
+        _unassessed_items()
+        .filter(
+            discovered_at__gte=_aware_datetime(since),
+            rights_basis="author_feed_or_archive_metadata_only",
+            rights_state=CatalogItem.RightsState.METADATA_ONLY,
+            article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            article__access_state__in=[
+                CanonicalArticle.AccessState.METADATA_ONLY,
+                CanonicalArticle.AccessState.PUBLIC_FULL,
+                CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+            ],
+            is_suppressed=False,
+            is_dead_link=False,
+        )
+        .filter(Q(source__isnull=True) | Q(source__is_active=True, source__is_withdrawn=False))
+        .exclude(triage_action=CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER)
+        .order_by("-discovered_at", "pk")
+        .values("canonical_url", "title", "summary", "source_name", "source_domain", "content_kind", "topics")[:50]
+    )
+    return {"items": list(rows)}
+
+
+def _apply_edge_assessment(
+    catalog_item: CatalogItem, item_payload: DiscoverCatalogSyncItemSchema, ranking_features: dict[str, Any],
+    incoming_jev_version: datetime | None, incoming_triage_action: str | None, suppression_reactivation_blocked: bool,
+) -> None:
+    if item_payload.jev_composite_score is not None:
+        catalog_item.quality_score = max(0.0, min(1.0, item_payload.jev_composite_score))
+        catalog_item.quality_score_source = (
+            f"edge_jev_{item_payload.jev_intel_version}"
+            if item_payload.jev_intel_version
+            else "edge_jev_article_intel"
+        )
+    if incoming_triage_action and not suppression_reactivation_blocked:
+        catalog_item.triage_action = incoming_triage_action
+    if item_payload.jev_intel_version:
+        ranking_features["jev_intel_version"] = item_payload.jev_intel_version
+    if item_payload.jev_content_format in CONTENT_FORMAT_CRITERIA:
+        ranking_features["content_format"] = item_payload.jev_content_format
+    if item_payload.jev_standalone_prob is not None:
+        ranking_features["standalone_probability"] = max(
+            0.0, min(1.0, item_payload.jev_standalone_prob)
+        )
+    if item_payload.jev_timeliness_type in TIMELINESS_CRITERIA:
+        ranking_features["timeliness_type"] = item_payload.jev_timeliness_type
+    if incoming_jev_version is not None:
+        ranking_features["jev_assessed_at"] = incoming_jev_version.isoformat()
+    if item_payload.jev_composite_score is not None:
+        ranking_features["jev_composite_score"] = max(
+            0.0, min(1.0, item_payload.jev_composite_score)
+        )
+    if incoming_triage_action:
+        if suppression_reactivation_blocked:
+            ranking_features["jev_triage_action"] = catalog_item.triage_action
+            ranking_features["jev_replication_reactivation_blocked"] = incoming_triage_action
+        else:
+            ranking_features["jev_triage_action"] = incoming_triage_action
+            ranking_features.pop("jev_replication_reactivation_blocked", None)
+
+
+def _add_missing_assessment(existing: CatalogItem, item: DiscoverCatalogSyncItemSchema) -> None:
+    if not item.jev_assessed or not _unassessed_items().filter(pk=existing.pk).exists():
+        return
+    decision = _build_edge_article_decision(existing, item)
+    if decision is not None:
+        # Persist together with the assessment marker. A failed write must
+        # leave the work eligible for retry and never overwrite manual review.
+        prior = ArticleDecision.objects.select_for_update().filter(idempotency_key=decision.idempotency_key).first()
+        if prior:
+            if prior.manually_overridden or prior.status == ArticleDecision.DecisionStatus.COMPLETED:
+                return
+            decision.pk = prior.pk
+            decision.created_at = prior.created_at
+        decision.save(force_update=prior is not None)
+    features = {}
+    action = item.jev_triage_action if item.jev_triage_action in CatalogItem.TriageAction.values else None
+    assessed_at = _aware_datetime(item.jev_assessed_at) if item.jev_assessed_at else timezone.now()
+    fields = ["topics", "ranking_features"]
+    if existing.quality_score is None and not existing.quality_score_source:
+        fields.extend(["quality_score", "quality_score_source"])
+    if existing.triage_action == CatalogItem.TriageAction.PASS:
+        fields.append("triage_action")
+    _apply_edge_assessment(existing, item, features, assessed_at, action, False)
+    existing.ranking_features = {**features, **(existing.ranking_features or {})}
+    additions = normalize_topics([*item.topics, item.jev_primary_topic or "", *item.jev_secondary_topics])
+    existing.topics = [*existing.topics, *(topic for topic in additions if topic not in existing.topics)]
+    existing.save(update_fields=fields)
+
+
+def _refresh_existing_topics(
+    item: DiscoverCatalogSyncItemSchema, source: DiscoverySource | None, *, jev_refresh: bool
+) -> bool | None:
     """Return True for an accepted replay, False for a blocked row, None for a new URL."""
     if source is not None and (not source.is_active or source.is_withdrawn):
         return False
@@ -651,7 +779,9 @@ def _refresh_existing_topics(item: DiscoverCatalogSyncItemSchema, source: Discov
         or (existing.source_id and (not existing.source.is_active or existing.source.is_withdrawn))
     ):
         return False
-    if not existing.topics:
+    if jev_refresh:
+        _add_missing_assessment(existing, item)
+    elif not existing.topics:
         topics = normalize_topics(item.topics)
         if topics:
             CatalogItem.objects.filter(pk=existing.pk).update(topics=topics)
@@ -680,7 +810,8 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             ),
         )
 
-    free_refresh = payload.sync_key.startswith("free-refresh:")
+    jev_refresh = payload.sync_key.startswith("jev-refresh:")
+    selective_refresh = jev_refresh or payload.sync_key.startswith("free-refresh:")
     source_by_slug: dict[str, DiscoverySource] = {}
     for source_payload in payload.sources:
         source, created = DiscoverySource.objects.get_or_create(
@@ -700,7 +831,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 "daily_candidate_budget": max(1, source_payload.daily_candidate_budget),
             },
         )
-        if free_refresh:
+        if selective_refresh:
             source_by_slug[source_payload.slug] = source
             continue
         if not created and source.discovery_method == "edge_discover_v2":
@@ -747,8 +878,10 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             preexisting_withdrawn = False
             preexisting_dead_link = False
             with transaction.atomic():
-                if free_refresh:
-                    accepted = _refresh_existing_topics(item_payload, source_by_slug.get(item_payload.source_slug))
+                if selective_refresh:
+                    accepted = _refresh_existing_topics(
+                        item_payload, source_by_slug.get(item_payload.source_slug), jev_refresh=jev_refresh
+                    )
                     if accepted is not None:
                         if accepted:
                             upserted += 1
@@ -883,16 +1016,6 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     and incoming_triage_action != CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER
                 )
                 can_apply_jev = item_payload.jev_assessed and not stale_jev_replay
-                if can_apply_jev:
-                    if item_payload.jev_composite_score is not None:
-                        catalog_item.quality_score = max(0.0, min(1.0, item_payload.jev_composite_score))
-                        catalog_item.quality_score_source = (
-                            f"edge_jev_{item_payload.jev_intel_version}"
-                            if item_payload.jev_intel_version
-                            else "edge_jev_article_intel"
-                        )
-                    if incoming_triage_action and not suppression_reactivation_blocked:
-                        catalog_item.triage_action = incoming_triage_action
                 ranking_features = {
                     **(catalog_item.ranking_features or {}),
                     "edge_sync_key": payload.sync_key,
@@ -929,29 +1052,10 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 else:
                     ranking_features.pop("edge_stale_jev_replay_skipped", None)
                 if can_apply_jev:
-                    if item_payload.jev_intel_version:
-                        ranking_features["jev_intel_version"] = item_payload.jev_intel_version
-                    if item_payload.jev_content_format in CONTENT_FORMAT_CRITERIA:
-                        ranking_features["content_format"] = item_payload.jev_content_format
-                    if item_payload.jev_standalone_prob is not None:
-                        ranking_features["standalone_probability"] = max(
-                            0.0, min(1.0, item_payload.jev_standalone_prob)
-                        )
-                    if item_payload.jev_timeliness_type in TIMELINESS_CRITERIA:
-                        ranking_features["timeliness_type"] = item_payload.jev_timeliness_type
-                    if incoming_jev_version is not None:
-                        ranking_features["jev_assessed_at"] = incoming_jev_version.isoformat()
-                    if item_payload.jev_composite_score is not None:
-                        ranking_features["jev_composite_score"] = max(
-                            0.0, min(1.0, item_payload.jev_composite_score)
-                        )
-                    if incoming_triage_action:
-                        if suppression_reactivation_blocked:
-                            ranking_features["jev_triage_action"] = catalog_item.triage_action
-                            ranking_features["jev_replication_reactivation_blocked"] = incoming_triage_action
-                        else:
-                            ranking_features["jev_triage_action"] = incoming_triage_action
-                            ranking_features.pop("jev_replication_reactivation_blocked", None)
+                    _apply_edge_assessment(
+                        catalog_item, item_payload, ranking_features, incoming_jev_version,
+                        incoming_triage_action, suppression_reactivation_blocked,
+                    )
                 catalog_item.ranking_features = ranking_features
                 catalog_item.save()
             if can_apply_jev:
@@ -1023,7 +1127,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             logger.exception("discover_catalog_sync_decision_bulk_write_failed count=%s", len(decision_rows))
             skipped += len(decision_rows)
 
-    if payload.run is not None and not free_refresh:
+    if payload.run is not None and not selective_refresh:
         _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
 
     return Status(

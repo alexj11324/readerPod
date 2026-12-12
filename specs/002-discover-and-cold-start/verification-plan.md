@@ -27,3 +27,5 @@ Run `npm run typecheck` and `npm test` in `infra/`. Exercise these cases for bot
 ### Operator refresh (#12)
 
 Verify rules-only topics with paid bindings available to the parent, no daily snapshot writes, selective sync, redelivery and unavailable directory behavior.
+
+Test public-only selection, additive decisions, budget cutoff, blocked Firecrawl and partial outbox replay. Check separate media and author receipts after deploy.

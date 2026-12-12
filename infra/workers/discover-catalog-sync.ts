@@ -588,7 +588,7 @@ export function discoverCatalogRunPayload(
   };
 }
 
-function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
+export function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
   return {
     canonical_url: item.canonical_url,
     title: item.title,
@@ -664,7 +664,7 @@ function normalizeSourceStateFeedKey(feedUrl: string): string {
   return feedUrl.trim().replace(/\/+$/, "").toLowerCase();
 }
 
-async function fetchDiscoverCatalogGetJson(
+export async function fetchDiscoverCatalogGetJson(
   env: DiscoverCatalogPgSyncEnv,
   path: string
 ): Promise<unknown | null> {
@@ -725,7 +725,7 @@ export async function fetchDiscoverCatalogSourceDirectory(
   return (payload?.sources || []).filter((source) => Boolean(source?.feed_url && source?.slug && source?.name));
 }
 
-async function postBatchToDjango(
+export async function postBatchToDjango(
   env: DiscoverCatalogPgSyncEnv,
   payload: Record<string, unknown>
 ): Promise<void> {
