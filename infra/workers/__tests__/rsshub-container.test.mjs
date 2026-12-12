@@ -536,7 +536,7 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
         env
       );
       assert.equal(res.layer, "rsshub");
-      assert.equal(res.feedUrl, "https://rsshub.custom.internal/twitter/user/paulg");
+      assert.equal(res.feedUrl, null);
       assert.equal(harness.bindingFetchCalls.length, 0);
       assert.ok(httpCalls.includes("https://rsshub.custom.internal/twitter/user/paulg"));
     } finally {

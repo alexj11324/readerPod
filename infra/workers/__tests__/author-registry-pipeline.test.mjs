@@ -33,6 +33,7 @@ import {
   detectImageMagicBytes,
   disambiguateAuthorIdentityWithJev,
   handleAuthorAvatarServe,
+  healAuthorRegistryRecord,
   lookupAuthorRegistry,
   mirrorAuthorAvatarToR2,
   saveAuthorRegistryRecord,
@@ -375,6 +376,46 @@ describe("Author Registry V2 — Layer 1 (RSSHub / Radar / Native RSS)", () => {
       assert.equal(res.layer, "native_rss");
       assert.equal(res.feedUrl, "https://brandnew-paper.example/writers/claire-wu/rss");
       assert.equal(res.articles.length, 3);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("accepts an author-branded feed beneath a custom author profile path", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://brandnew-paper.example/team/claire-wu/rss") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Claire Wu</title>
+              <item><title>Report 1</title><link>https://brandnew-paper.example/2026/r1</link></item>
+              <item><title>Report 2</title><link>https://brandnew-paper.example/2026/r2</link></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const articleHtml = `<!doctype html><html><head>
+        <script type="application/ld+json">
+          {"@type":"NewsArticle","author":{"@type":"Person","name":"Claire Wu","url":"https://brandnew-paper.example/team/claire-wu"}}
+        </script>
+      </head><body><p>Story body</p></body></html>`;
+
+      const res = await discoverAuthorViaLayer1({
+        domain: "brandnew-paper.example",
+        authorName: "Claire Wu",
+        isPersonalSite: false,
+        articleUrl: "https://brandnew-paper.example/2026/r1",
+        articleHtml,
+      });
+
+      assert.equal(res.layer, "native_rss");
+      assert.equal(res.feedUrl, "https://brandnew-paper.example/team/claire-wu/rss");
+      assert.equal(res.articles.length, 2);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -870,6 +911,28 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
       assert.ok(
         data.avatar_url.startsWith("https://api.readerpod.app/v1/authors/avatar/"),
         `Expected R2 CDN mirrored avatar URL, got: ${data.avatar_url}`
+      );
+
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId: data.author_id });
+      assert.equal(
+        persisted.record?.bibliography_continuation_article_count,
+        4,
+        "a full deep enrichment must persist the catalog watermark used by bottom-scroll continuation"
+      );
+      assert.ok(persisted.record?.bibliography_continuation_attempted_at);
+
+      const callsAfterEnrich = firecrawlCalls;
+      const pageResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${data.author_id}/articles?cursor=0&limit=20`),
+        data.author_id,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-supplement-key" }
+      );
+      assert.equal(pageResp.status, 200);
+      assert.equal(
+        firecrawlCalls,
+        callsAfterEnrich,
+        "bottom scroll immediately after a full deep enrichment must not repeat the same paid discovery round"
       );
     } finally {
       globalThis.fetch = originalFetch;
@@ -1415,8 +1478,8 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       ],
       article_count: 33,
       bibliography_exhausted: true,
-      bibliography_discovery_version: 4,
-      bibliography_precision_version: 2,
+      bibliography_discovery_version: 5,
+      bibliography_precision_version: 3,
       source: "firecrawl_scrape",
       enrichment_layer: "firecrawl",
       enrichment_status: "completed",
@@ -1431,7 +1494,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const firstResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
-    assert.equal(queue.sent.length, 1, "an exhausted v4 registry written before limit-10 author-archive recall facets must revalidate once under v5");
+    assert.equal(queue.sent.length, 1, "an exhausted v5 registry written before validated author-archive recovery must revalidate once under v6");
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, true);
 
@@ -1445,7 +1508,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const currentResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(currentResp.status, 200);
-    assert.equal(queue.sent.length, 1, "a current-v5 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
+    assert.equal(queue.sent.length, 1, "a current-v6 exhausted terminal marker remains terminal even when the truthful textual count is sparse");
   });
 
   it("precision-outdated completed records revalidate even when textual count already reaches 20", async () => {
@@ -1484,7 +1547,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       article_count: 20,
       bibliography_exhausted: true,
       bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
-      bibliography_precision_version: 1,
+      bibliography_precision_version: 3,
       source: "firecrawl_scrape",
       enrichment_layer: "firecrawl",
       enrichment_status: "completed",
@@ -1499,13 +1562,13 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const firstResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
     assert.equal(firstResp.status, 200);
-    assert.equal(queue.sent.length, 1, "legacy v1 precision version must force one attribution-heal revalidation even at count=20");
+    assert.equal(queue.sent.length, 1, "legacy v3 precision version must force one mixed-evidence attribution-heal revalidation even at count=20");
     assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
     assert.equal(queue.sent[0].forceRefresh, true);
 
     await saveAuthorRegistryRecord(
       { CONTENT_BUCKET: bucket },
-      { ...record, bibliography_precision_version: 2 }
+      { ...record, bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION }
     );
     const secondResp = await worker.fetch(new Request(url), env, ctx);
     await ctx.flush();
@@ -1697,7 +1760,17 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
           );
         }
         if (url === "https://api.firecrawl.dev/v2/search") {
-          return Response.json({ success: true, data: [] });
+          return Response.json({
+            success: true,
+            data: [
+              {
+                title: "X Writer editorial article",
+                url: "https://publisher.example/x-writer-editorial",
+                author: "X Writer",
+                publishedDate: "2026-12-01T10:00:00.000Z",
+              },
+            ],
+          });
         }
         if (url === "https://api.firecrawl.dev/v2/scrape") {
           return Response.json({ success: true, data: { markdown: "", links: [] } });
@@ -2901,6 +2974,203 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     }
   });
 
+  it("preserves X endpoint, cursor, and source-post provenance when duplicate works merge", async () => {
+    const url = "https://x.com/xwriter/article/2128880064855204219";
+    const appender = createArticleAppender(10);
+    appender.append({
+      title: "Verified X article",
+      url,
+      content_kind: "x_article",
+      evidence_url: "https://rsshub.test/twitter/user/xwriter",
+      evidence_source_url: "https://x.com/xwriter",
+      x_article_verified: true,
+    });
+    appender.append({
+      title: "Verified X article",
+      url,
+      content_kind: "x_article",
+      evidence_url: "https://api.fxtwitter.com/2/profile/xwriter/articles?cursor=cursor-1",
+      x_article_verified: true,
+      x_article_id: "2128880064855204220",
+      x_source_post_id: "2128880064855204219",
+      x_discovery_endpoint: "https://api.fxtwitter.com/2/profile/xwriter/articles",
+      x_discovery_cursor: "cursor-1",
+    });
+    assert.equal(appender.articles.length, 1);
+    assert.equal(appender.articles[0].evidence_url, "https://rsshub.test/twitter/user/xwriter");
+    assert.equal(appender.articles[0].x_discovery_endpoint, "https://api.fxtwitter.com/2/profile/xwriter/articles");
+    assert.equal(appender.articles[0].x_discovery_cursor, "cursor-1");
+    assert.equal(appender.articles[0].x_source_post_id, "2128880064855204219");
+
+    const registryMerge = await deduplicateAndMergeArticles(
+      [
+        {
+          title: "Verified X article",
+          url,
+          content_kind: "x_article",
+          evidence_url: "https://rsshub.test/twitter/user/xwriter",
+          x_article_verified: true,
+        },
+      ],
+      [appender.articles[0]]
+    );
+    assert.equal(registryMerge.merged.length, 1);
+    assert.equal(registryMerge.merged[0].x_discovery_endpoint, "https://api.fxtwitter.com/2/profile/xwriter/articles");
+    assert.equal(registryMerge.merged[0].x_discovery_cursor, "cursor-1");
+    assert.equal(registryMerge.merged[0].x_source_post_id, "2128880064855204219");
+    assert.equal(registryMerge.merged[0].x_article_id, "2128880064855204220");
+
+    appender.append({
+      title: "Verified X article",
+      url: "https://x.com/xwriter/article/2128880064855204999",
+      content_kind: "x_article",
+      x_article_verified: true,
+      x_article_id: "2128880064855204998",
+      x_source_post_id: "2128880064855204999",
+      x_discovery_endpoint: "https://api.fxtwitter.com/2/profile/xwriter/articles",
+      x_discovery_cursor: "cursor-2",
+    });
+    assert.equal(appender.articles.length, 2, "distinct verified X articles must not merge merely because they share a title");
+    assert.equal(appender.articles[0].x_discovery_cursor, "cursor-1");
+    assert.equal(appender.articles[1].x_discovery_cursor, "cursor-2");
+
+    const registryDistinct = await deduplicateAndMergeArticles([], appender.articles);
+    assert.equal(registryDistinct.merged.length, 2, "registry title fallback must not drop a distinct verified X article");
+  });
+
+  it("does not exhaust an X bibliography while articles-only enumeration is incomplete", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "x.com",
+      authorName: "X Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "x.com",
+        display_name: "X Writer",
+        normalized_name: "x writer",
+        is_personal_site: false,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        feed_url: null,
+        profile_url: "https://x.com/xwriter",
+        bio: null,
+        same_as: ["https://x.com/xwriter"],
+        articles: [
+          {
+            title: "Verified X article",
+            url: "https://x.com/xwriter/article/2128880064855204219",
+            source_domain: "x.com",
+            content_kind: "x_article",
+            x_article_verified: true,
+            x_article_id: "2128880064855204220",
+            x_source_post_id: "2128880064855204219",
+          },
+        ],
+        article_count: 1,
+        source: "fxtwitter",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: [],
+        next_archive_urls: [],
+        bibliography_exhausted: false,
+        x_articles_enumeration_complete: false,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let searchCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          searchCalls += 1;
+          return Response.json({
+            success: true,
+            data: [
+              {
+                title: searchCalls === 1 ? "X Writer editorial article" : "X Writer second editorial article",
+                url: searchCalls === 1 ? "https://publisher.example/x-writer-editorial" : "https://publisher.example/x-writer-editorial-2",
+                author: "X Writer",
+                publishedDate: "2026-12-01T10:00:00.000Z",
+              },
+            ],
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        if (url === "https://api.fxtwitter.com/2/profile/xwriter/articles") {
+          return new Response("upstream unavailable", { status: 502 });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const resp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=1&limit=1`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" }
+      );
+      assert.equal(resp.status, 200);
+      const page = await resp.json();
+      assert.equal(page.articles[0]?.url, "https://publisher.example/x-writer-editorial");
+      assert.equal(page.has_more, true);
+      assert.equal(page.next_cursor, "2", "new continuation works must advance pagination even when the parallel X scan is incomplete");
+      const persisted = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(persisted.record?.x_articles_enumeration_complete, false);
+      assert.equal(
+        persisted.record?.bibliography_exhausted,
+        false,
+        "a failed/incomplete X articles-only scan must not let an empty cross-web continuation terminalize the bibliography"
+      );
+
+      if (persisted.record) {
+        await saveAuthorRegistryRecord(
+          { CONTENT_BUCKET: bucket },
+          { ...persisted.record, bibliography_continuation_article_count: 0 }
+        );
+      }
+      const filteredResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=0&limit=1&kind=book`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" }
+      );
+      assert.equal(filteredResp.status, 200);
+      const filteredPage = await filteredResp.json();
+      assert.equal(filteredPage.articles.length, 0);
+      assert.equal(filteredPage.has_more, true);
+      assert.match(
+        filteredPage.next_cursor,
+        /^v2:0:\d+$/,
+        "a filtered empty continuation page must carry a catalog watermark instead of repeating the same cursor"
+      );
+
+      const repeatedResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=${encodeURIComponent(filteredPage.next_cursor)}&limit=1&kind=book`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" }
+      );
+      assert.equal(repeatedResp.status, 200);
+      const repeatedPage = await repeatedResp.json();
+      assert.equal(repeatedPage.has_more, false, "the same catalog watermark must not rediscover or loop forever");
+      assert.equal(repeatedPage.next_cursor, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("mirrors valid raster portraits to R2 (magic bytes + <=2MB), rejects spoofed/oversized payloads, and serves GET/HEAD /v1/authors/avatar/:key with immutable headers", async () => {
     assert.deepEqual(detectImageMagicBytes(VALID_PNG_BYTES), { ext: "png", contentType: "image/png" });
     assert.deepEqual(detectImageMagicBytes(VALID_JPEG_BYTES), { ext: "jpg", contentType: "image/jpeg" });
@@ -3029,6 +3299,136 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     });
     assert.equal(jevUncertain.decision, "uncertain_keep_separate");
     assert.equal(jevUncertain.identityConflict, true);
+  });
+
+
+  it("deduplicates legacy X status rows when continuation rediscovers the canonical article", async () => {
+    const legacy = {
+      title: "Verified X article",
+      url: "https://x.com/xwriter/status/2128880064855204219",
+      content_kind: "x_article",
+      x_article_verified: true,
+    };
+    const canonical = {
+      title: "Verified X article",
+      url: "https://x.com/xwriter/article/2128880064855204219",
+      content_kind: "x_article",
+      x_article_verified: true,
+      x_article_id: "2128880064855204220",
+      x_source_post_id: "2128880064855204219",
+    };
+
+    const rediscovered = await deduplicateAndMergeArticles([legacy], [canonical]);
+    assert.equal(rediscovered.merged.length, 1);
+    assert.equal(rediscovered.addedCount, 0);
+    assert.equal(rediscovered.merged[0].url, canonical.url);
+    assert.equal(rediscovered.merged[0].x_article_id, canonical.x_article_id);
+
+    const alreadyPersisted = await deduplicateAndMergeArticles([legacy, canonical], []);
+    assert.equal(alreadyPersisted.merged.length, 1);
+    assert.equal(alreadyPersisted.merged[0].url, canonical.url);
+
+    const healed = healAuthorRegistryRecord({
+      schema_version: 2,
+      author_id: "healed-x-author",
+      domain: "x.com",
+      display_name: "X Writer",
+      normalized_name: "x writer",
+      is_personal_site: false,
+      avatar_source_url: null,
+      avatar_r2_key: null,
+      avatar_source: "none",
+      feed_url: null,
+      profile_url: "https://x.com/xwriter",
+      bio: null,
+      same_as: ["https://x.com/xwriter"],
+      articles: [legacy, canonical],
+      article_count: 2,
+      source: "fxtwitter",
+      enrichment_layer: "firecrawl",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    assert.equal(healed.record.articles.length, 1);
+    assert.equal(healed.record.articles[0].url, canonical.url);
+  });
+
+
+  it("does not repeat paid continuation when a watermarked request only drains the archive queue", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "publisher.example",
+      authorName: "Archive Writer",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "publisher.example",
+        display_name: "Archive Writer",
+        normalized_name: "archive writer",
+        is_personal_site: false,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        feed_url: null,
+        profile_url: "https://publisher.example/archive-writer",
+        bio: null,
+        same_as: [],
+        articles: [
+          {
+            title: "Existing article",
+            url: "https://publisher.example/archive-writer/existing",
+            content_kind: "article",
+          },
+        ],
+        article_count: 1,
+        source: "native_rss",
+        enrichment_layer: "native_rss",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+        fetched_page_urls: [],
+        next_archive_urls: ["https://publisher.example/archive-writer?page=2"],
+        bibliography_exhausted: false,
+      }
+    );
+
+    let firecrawlSearchCalls = 0;
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/search") firecrawlSearchCalls += 1;
+        return new Response("Not Found", { status: 404 });
+      };
+      const response = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=${encodeURIComponent("v2:1:1")}&limit=1&kind=book`),
+        authorId,
+        createWaitUntilCtx(),
+        { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-continuation-test" },
+        {
+          pageFetcher: async () => ({
+            finalUrl: "https://publisher.example/archive-writer?page=2",
+            articles: [],
+            discoveredNextUrls: [],
+          }),
+        }
+      );
+      assert.equal(response.status, 200);
+      const page = await response.json();
+      assert.equal(firecrawlSearchCalls, 0, "the watermark must suppress repeated paid discovery for the same catalog");
+      assert.equal(page.has_more, false);
+      assert.equal(page.next_cursor, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("handles POST /v1/authors/enrich (async 202) and worker.queue() kind='author_enrich' consumer + Django upsert sync", async () => {
