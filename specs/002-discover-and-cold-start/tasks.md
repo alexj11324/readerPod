@@ -109,3 +109,7 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 - [x] T023 [US2] Use the current RSS window for hosted and verified custom-domain publications. Preserve authorship checks, canonical deduplication and stored history across refreshes.
 - [x] T024 [US2] Block historical discovery, pagination, secondary fallback and new archive continuations for Substack. Check previously queued jobs and stored cursors, including mixed-source records and redelivery.
 - [ ] T025 [US2] Verify feed rotation, duplicate delivery, failure recovery, retained local pages and independent progress for other sources. Record results using the [verification plan](verification-plan.md).
+
+### Operator refresh (#12)
+
+- [x] Add discover_free_refresh consumer, isolated snapshot, selective catalog sync and regression tests.

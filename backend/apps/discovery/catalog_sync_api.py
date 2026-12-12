@@ -25,9 +25,11 @@ from apps.discovery.models import (
     DiscoverySource,
 )
 from apps.discovery.registry import normalize_domain
-from apps.discovery.service import _upsert_public_catalog_item
+from apps.discovery.service import _upsert_public_catalog_item, normalize_topics
 from apps.discovery.slugs import author_slug
+from apps.extraction.security import assert_safe_public_url, canonicalize_url
 from apps.library.api import ErrorResponseSchema
+from apps.library.models import CanonicalArticle
 
 router = Router(tags=["discovery-catalog-sync"])
 logger = logging.getLogger(__name__)
@@ -133,6 +135,7 @@ class DiscoverCatalogSyncResponseSchema(Schema):
     sources_upserted: int
     items_upserted: int
     skipped_items: int
+    blocked_items: int = 0
 
 
 class DiscoverCatalogSourceStateSchema(Schema):
@@ -629,6 +632,32 @@ def get_discover_catalog_source_states(request: Any):
     )
 
 
+def _refresh_existing_topics(item: DiscoverCatalogSyncItemSchema, source: DiscoverySource | None) -> bool | None:
+    """Return True for an accepted replay, False for a blocked row, None for a new URL."""
+    if source is not None and (not source.is_active or source.is_withdrawn):
+        return False
+    _, url_hash = canonicalize_url(assert_safe_public_url(item.canonical_url))
+    # Check before the general upsert, which can also fill missing summaries,
+    # covers and canonical article metadata. Lock until the caller commits.
+    existing = CatalogItem.objects.select_for_update().filter(url_hash=url_hash).first()
+    if existing is None:
+        return None
+    if (
+        existing.rights_state in {CatalogItem.RightsState.WITHDRAWN, CatalogItem.RightsState.AUTHORIZED_PRIVATE_FULL}
+        or existing.is_dead_link
+        or existing.is_suppressed
+        or existing.triage_action == CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER
+        or existing.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC
+        or (existing.source_id and (not existing.source.is_active or existing.source.is_withdrawn))
+    ):
+        return False
+    if not existing.topics:
+        topics = normalize_topics(item.topics)
+        if topics:
+            CatalogItem.objects.filter(pk=existing.pk).update(topics=topics)
+    return True
+
+
 @router.post(
     "/catalog/upsert-batch",
     auth=worker_secret_auth,
@@ -651,6 +680,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             ),
         )
 
+    free_refresh = payload.sync_key.startswith("free-refresh:")
     source_by_slug: dict[str, DiscoverySource] = {}
     for source_payload in payload.sources:
         source, created = DiscoverySource.objects.get_or_create(
@@ -670,6 +700,9 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 "daily_candidate_budget": max(1, source_payload.daily_candidate_budget),
             },
         )
+        if free_refresh:
+            source_by_slug[source_payload.slug] = source
+            continue
         if not created and source.discovery_method == "edge_discover_v2":
             # Edge metadata refreshes descriptive catalog facts only for rows the Edge projection
             # itself created. Runtime lifecycle and operator-curated directory rows remain
@@ -705,6 +738,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         source_by_slug[source_payload.slug] = source
 
     upserted = 0
+    blocked = 0
     skipped = 0
     now = timezone.now()
     decision_rows: list[ArticleDecision] = []
@@ -712,26 +746,34 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         try:
             preexisting_withdrawn = False
             preexisting_dead_link = False
-            catalog_item = _upsert_public_catalog_item(
-                raw_url=item_payload.canonical_url,
-                title=item_payload.title,
-                summary=item_payload.summary,
-                authors=[item_payload.author_name] if item_payload.author_name else [],
-                source=source_by_slug.get(item_payload.source_slug),
-                source_name=item_payload.source_name,
-                topics=item_payload.topics,
-                detected_language=item_payload.detected_language,
-                published_at=item_payload.published_at,
-                word_count=item_payload.word_count,
-                cover_image_url=item_payload.cover_image_url,
-                quality_score=None,
-                content_kind=item_payload.content_kind
-                if item_payload.content_kind in CatalogItem.ContentKind.values
-                else CatalogItem.ContentKind.ARTICLE,
-                audio_enclosure_url=item_payload.audio_enclosure_url,
-                article_access_state="metadata_only",
-            )
             with transaction.atomic():
+                if free_refresh:
+                    accepted = _refresh_existing_topics(item_payload, source_by_slug.get(item_payload.source_slug))
+                    if accepted is not None:
+                        if accepted:
+                            upserted += 1
+                        else:
+                            blocked += 1
+                        continue
+                catalog_item = _upsert_public_catalog_item(
+                    raw_url=item_payload.canonical_url,
+                    title=item_payload.title,
+                    summary=item_payload.summary,
+                    authors=[item_payload.author_name] if item_payload.author_name else [],
+                    source=source_by_slug.get(item_payload.source_slug),
+                    source_name=item_payload.source_name,
+                    topics=item_payload.topics,
+                    detected_language=item_payload.detected_language,
+                    published_at=item_payload.published_at,
+                    word_count=item_payload.word_count,
+                    cover_image_url=item_payload.cover_image_url,
+                    quality_score=None,
+                    content_kind=item_payload.content_kind
+                    if item_payload.content_kind in CatalogItem.ContentKind.values
+                    else CatalogItem.ContentKind.ARTICLE,
+                    audio_enclosure_url=item_payload.audio_enclosure_url,
+                    article_access_state="metadata_only",
+                )
                 catalog_item = CatalogItem.objects.select_for_update().get(pk=catalog_item.pk)
                 preexisting_withdrawn = catalog_item.rights_state == CatalogItem.RightsState.WITHDRAWN
                 preexisting_dead_link = catalog_item.is_dead_link
@@ -981,7 +1023,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             logger.exception("discover_catalog_sync_decision_bulk_write_failed count=%s", len(decision_rows))
             skipped += len(decision_rows)
 
-    if payload.run is not None:
+    if payload.run is not None and not free_refresh:
         _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
 
     return Status(
@@ -993,5 +1035,6 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             sources_upserted=len(source_by_slug),
             items_upserted=upserted,
             skipped_items=skipped,
+            blocked_items=blocked,
         ),
     )

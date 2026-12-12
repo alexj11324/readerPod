@@ -3946,7 +3946,7 @@ export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
   sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
-  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean }
+  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean }
 ): Promise<DiscoverCatalogSnapshot> {
   const startedAt = Date.now();
     const nowIso = new Date().toISOString();
@@ -3983,6 +3983,9 @@ export async function refreshDiscoverCatalog(
       fetchDiscoverCatalogSourceStates(env),
       shouldReadPostgresDirectory ? fetchDiscoverCatalogSourceDirectory(env) : Promise.resolve([]),
     ]);
+    if (options?.isolated && (!lifecycleStates.size || !postgresDirectory.length)) {
+      throw new Error("free_refresh_directory_unavailable");
+    }
     const directorySources = shouldReadPostgresDirectory
       ? mergeDiscoverSourceDirectories(sources, postgresDirectory)
       : sources;
@@ -4477,6 +4480,7 @@ export async function refreshDiscoverCatalog(
       items,
     };
 
+    if (options?.isolated) return snapshot;
     if (items.length > 0) {
       if (env.CONTENT_BUCKET) {
         const pgSyncMessage = {
