@@ -2402,13 +2402,26 @@ function attachArchiveCardAuthorEvidence(
     // Walk bounded ancestors and return the nearest container that actually CONTAINS the
     // normalized target name — the byline sits in a sibling subtree of the title link, so
     // stopping at the first substance container (title alone satisfies length) misses it.
-    // A bare-substance fallback is useless for exact evidence because it cannot contain
-    // the target by construction.
+    // CONTAINMENT INVARIANT: the walk must never escape the single-card subtree into
+    // section/page-level containers. Aeon-style profile pages group cards under
+    // <section><h2>Edited by <author></h2>…; escaping into that section would convert
+    // EDITORIAL role evidence into false AUTHOR evidence for every card in the section.
+    // Structural rules, not publisher-specific: (a) never cross section/main/body or any
+    // element whose own heading child carries role-negative text (edited/curated/compiled
+    // by); (b) hard text cap sized for one card, not a section; (c) depth tightened.
     const target = normalizedExactPersonName(authorName);
+    const roleNegativeRe = /(?:edited|curated|compiled|introduced|commissioned)\s+by\b/i;
     let node: Element | null = anchor.parentElement;
-    for (let depth = 0; node && depth < 6; depth += 1) {
+    for (let depth = 0; node && depth < 4; depth += 1) {
+      const tag = (node.tagName || "").toLowerCase();
+      if (tag === "section" || tag === "main" || tag === "body" || tag === "html") return null;
       const text = (node.textContent || "").trim();
-      if (text.length > 4000) return null; // walked past the card into page-level containers
+      if (text.length > 1500) return null; // past the single card into multi-card containers
+      // A container whose own direct heading carries role-negative text naming the target
+      // is a section-level editorial grouping, never card-level author evidence.
+      const headings = Array.from(node.querySelectorAll(":scope > h1,:scope > h2,:scope > h3,:scope > header h1,:scope > header h2,:scope > header h3"));
+      const headingText = headings.map((hh) => hh.textContent || "").join(" ");
+      if (roleNegativeRe.test(headingText) && target && normalizedExactPersonName(headingText).includes(target)) return null;
       if (target && normalizedExactPersonName(text).includes(target) && text.length >= 40) return node;
       node = node.parentElement;
     }
@@ -2429,6 +2442,15 @@ function attachArchiveCardAuthorEvidence(
       return /(?:^|\b)author(?:\b|$)|byline|writer/.test(attrs);
     });
     if (hasAuthorLink) return true;
+    const rawCardText = (card.textContent || "").replace(/\s+/g, " ").trim();
+    // Role-negative fail-closed: the target appearing in an editorial-role construction
+    // ("Edited by Nigel Warburton") is evidence AGAINST authorship, never for it. Check the
+    // raw text window around each target mention rather than the whole card string.
+    const escapedTarget = (authorName || "").trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (escapedTarget) {
+      const negativeRe = new RegExp(`(?:edited|curated|compiled|introduced|commissioned)\\s+by\\s+${escapedTarget}\\b`, "i");
+      if (negativeRe.test(rawCardText)) return false;
+    }
     const normalizedCardText = normalizedExactPersonName((card.innerHTML || "").replace(/<[^>]+>/g, " "));
     const paddedCardText = ` ${normalizedCardText} `;
     return paddedCardText.includes(` ${targetName} `);
@@ -9331,6 +9353,77 @@ async function fetchVerifiedSeedNativeFeeds(
   return feeds;
 }
 
+/**
+ * Non-bibliographic commerce/publisher-product surfaces: book-product catalog pages,
+ * publisher title pages, storefronts, event/profile utilities. These are NEVER works in an
+ * author bibliography regardless of how they were discovered — the author wrote the book,
+ * but the publisher's product page is not a bibliographic work row (no authored text at URL).
+ * Category-level structural rule, not a per-author hardcode.
+ */
+function isCommerceOrProductSurface(url: string): boolean {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const path = u.pathname.toLowerCase();
+    // Book-retailer and publisher-catalog product pages.
+    if (host === "penguinrandomhouse.com" && path.startsWith("/books/")) return true;
+    if (host.endsWith("johnmurraygroup.co.uk") && path.includes("/titles/")) return true;
+    if (host === "amazon.com" || host.endsWith(".amazon.com")) return true;
+    if (host === "bookshop.org" && path.startsWith("/books")) return true;
+    if (host === "barnesandnoble.com" && path.startsWith("/w/")) return true;
+    if (host === "goodreads.com" && path.startsWith("/book/")) return true;
+    if (host === "books.apple.com") return true;
+    if (host === "play.google.com" && path.includes("/books")) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Adapter-authoritative enforcement: when a publisher capability adapter produced
+ * structured author-exact rows for a domain (kind_authoritative), that adapter's result is
+ * the authoritative authored set for the domain. Same-domain rows arriving through generic
+ * paths (SSR profile surfaces, feed cards, same-as discovery) that are neither authoritative
+ * nor exact-byline-verified are edited-surface/other-author pollution — Aeon profiles mix
+ * authored essays with articles the author merely EDITED, and only the GraphQL authoredArticles
+ * chain separates them. Exact byline rows survive independently of adapter membership because
+ * they carry their own authorship evidence.
+ */
+function enforceAdapterAuthoritativeDomains(
+  articles: RegistryAuthorArticle[],
+  authorName: string
+): { kept: RegistryAuthorArticle[]; droppedEditedSurface: number; droppedCommerce: number } {
+  const authoritativeDomains = new Set<string>();
+  for (const article of articles) {
+    if (article.kind_authoritative === true) {
+      const dom = (article.source_domain || normalizeRegistryDomain(article.url) || "").toLowerCase();
+      if (dom) authoritativeDomains.add(dom);
+    }
+  }
+  const normalizedTarget = normalizeAuthorKeyName(authorName);
+  const kept: RegistryAuthorArticle[] = [];
+  let droppedEditedSurface = 0;
+  let droppedCommerce = 0;
+  for (const article of articles) {
+    if (isCommerceOrProductSurface(article.url)) {
+      droppedCommerce += 1;
+      continue;
+    }
+    const dom = (article.source_domain || normalizeRegistryDomain(article.url) || "").toLowerCase();
+    if (dom && authoritativeDomains.has(dom) && article.kind_authoritative !== true) {
+      const bylines = Array.isArray(article.byline_authors) ? article.byline_authors : [];
+      const exactByline = bylines.some((byline) => normalizeAuthorKeyName(String(byline || "")) === normalizedTarget && normalizedTarget.length > 0);
+      if (!exactByline) {
+        droppedEditedSurface += 1;
+        continue;
+      }
+    }
+    kept.push(article);
+  }
+  return { kept, droppedEditedSurface, droppedCommerce };
+}
+
 async function enrichMultiAuthorWriter(
   params: {
     domain: string;
@@ -10700,7 +10793,7 @@ async function enrichMultiAuthorWriter(
       sourceFeeds: mergeAuthorSourceFeedReferences(archiveSourceFeeds, layer1.sourceFeeds || []),
       bio,
       sameAs: Array.from(observedSameAs).slice(0, 20),
-      articles: finalArticles,
+      articles: enforceAdapterAuthoritativeDomains(finalArticles, rawAuthor).kept,
       fetchedPageUrls,
       nextArchiveUrls,
       crossPlatformEvidence,
