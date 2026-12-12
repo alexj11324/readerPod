@@ -9434,24 +9434,32 @@ async function fetchVerifiedSeedNativeFeeds(
  * Category-level structural rule, not a per-author hardcode.
  */
 function isCommerceOrProductSurface(url: string): boolean {
+  // Signal-driven structural classification — zero host rules. Publisher-catalog and
+  // book-retailer product pages share a generic URL grammar across vendors:
+  //   1. an ISBN-13 (978/979-prefixed 13-digit) as any path segment or terminal suffix;
+  //   2. explicit commerce verbs/nouns in path segments (/isbn, /product, /shop, /store, /buy, /cart);
+  //   3. catalog grammar: /books or /titles segment combined with a numeric product id segment.
+  // Bibliographic essays/reviews never carry these shapes; when in doubt the classifier
+  // fails open (row survives) and exact-byline/adapter evidence decides instead.
   try {
     const u = new URL(url);
-    const host = u.hostname.toLowerCase().replace(/^www\./, "");
     const path = u.pathname.toLowerCase();
-    // Book-retailer and publisher-catalog product pages.
-    if (host === "penguinrandomhouse.com" && path.startsWith("/books/")) return true;
-    if (host.endsWith("johnmurraygroup.co.uk") && path.includes("/titles/")) return true;
-    if (host === "amazon.com" || host.endsWith(".amazon.com")) return true;
-    if (host === "bookshop.org" && path.startsWith("/books")) return true;
-    if (host === "barnesandnoble.com" && path.startsWith("/w/")) return true;
-    if (host === "goodreads.com" && path.startsWith("/book/")) return true;
-    if (host === "books.apple.com") return true;
-    if (host === "play.google.com" && path.includes("/books")) return true;
+    const segments = path.split("/").filter(Boolean);
+    if (segments.some((seg) => /^97[89]\d{10}$/.test(seg) || /^97[89]-?\d{9,10}-?\d?$/.test(seg.replace(/-/g, "")))) return true;
+    if (/(?:^|\/)isbn[\/=]/i.test(path)) return true;
+    if (segments.some((seg) => seg === "product" || seg === "products" || seg === "shop" || seg === "store" || seg === "buy" || seg === "cart" || seg === "checkout")) return true;
+    const catalogIdx = segments.findIndex((seg) => seg === "books" || seg === "titles");
+    if (catalogIdx !== -1 && segments.slice(catalogIdx + 1).some((seg) => /^\d{4,}$/.test(seg))) return true;
+    // ISBN embedded in a terminal slug (publisher catalogs append it to the title slug).
+    const terminal = segments[segments.length - 1] || "";
+    if (/97[89]\d{10}/.test(terminal.replace(/-/g, ""))) return true;
     return false;
   } catch {
     return false;
   }
 }
+
+export const __test_isCommerceOrProductSurface = isCommerceOrProductSurface;
 
 /**
  * Adapter-authoritative enforcement: when a publisher capability adapter produced
