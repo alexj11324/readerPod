@@ -938,10 +938,16 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   // production key (same display-name slug on the same host, no distinguishing handle), the
   // name-derived composite is diagnostic-only — neither seed may inherit the catalog through
   // slug collision. Strong keyed platform anchors (x.com/<handle>) remain verifying evidence.
+  // Uncorroborated name-derived composite keys are diagnostic-only in ALL cases — a
+  // single-seed retry/shard for person B must never inherit person A's same-host same-name
+  // record through slug collision. Only HANDLE-derived composite keys (platform-person
+  // corroboration at seed level) count as verification evidence. The collision guard stays
+  // as an additional multi-seed mask, but the single-seed case is now closed too.
   const compositeMatches = keyCollisionCount > 1 ? [] : fullRecords.filter((rec) => {
     const ck = String(rec.__composite_key || "").toLowerCase();
+    if (!seedHandleSlug) return false; // name-derived keys never verify
     if (ck === seedKeyExact) return true;
-    if (seedHandleSlug && ck === `${seedDomainCanonical}::${seedHandleSlug}`) return true;
+    if (ck === `${seedDomainCanonical}::${seedHandleSlug}`) return true;
     return false;
   });
   const anchorMatches = fullRecords.filter((rec) => {

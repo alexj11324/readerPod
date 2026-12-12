@@ -1,0 +1,78 @@
+// Regression (Alex): single-seed no-handle name-derived composite keys must stay
+// diagnostic-only even with keyCollisionCount===1 — person B's retry/shard must never
+// verify through person A's same-host same-name record. Handle positive control preserved.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+test("uncorroborated name-derived composite key never verifies, even single-seed", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "matrix-weak-key-"));
+  const infraRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const storePath = path.join(tmp, "store.json");
+  const baselinePath = path.join(tmp, "baseline.json");
+  const outputPath = path.join(tmp, "out.json");
+
+  const rec = (authorId, domain, name, articles, sameAs = []) => ({
+    schema_version: 2,
+    author_id: authorId,
+    domain,
+    display_name: name,
+    normalized_name: name.toLowerCase(),
+    articles,
+    cross_platform_evidence: [],
+    same_as: sameAs,
+    enrichment_status: "completed",
+  });
+  const enc = (value) => ({ value: Buffer.from(JSON.stringify(value), "utf8").toString("base64") });
+  // Person A's existing record at the same host+name.
+  const personA = rec("aaaaaaaa-1111-4111-8111-111111111111", "examplepub.com", "Sam Smith", [
+    { title: "A work", url: "https://examplepub.com/p/a-work", content_kind: "article" },
+  ]);
+  // Handle-corroborated positive control record.
+  const controlled = rec("bbbbbbbb-2222-4222-8222-222222222222", "x.com", "Jo Smith", [
+    { title: "Jo work", url: "https://x.com/josmith/status/1", content_kind: "x_article" },
+  ], ["https://x.com/josmith"]);
+  fs.writeFileSync(storePath, JSON.stringify({
+    objects: {
+      "authors/by-key/examplepub.com::sam-smith.json": enc(personA),
+      "authors/by-key/x.com::josmith.json": enc(controlled),
+    },
+  }));
+  fs.writeFileSync(baselinePath, JSON.stringify({
+    "Sam Smith@examplepub.com": {
+      expected_urls: ["https://examplepub.com/p/a-work"],
+      exhaustive: true, source: "test", baseline_query: "test", crawl_cutoff: "2026-01-01T00:00:00.000Z",
+    },
+    "Jo Smith@x.com": {
+      expected_urls: ["https://x.com/josmith/status/1"],
+      exhaustive: true, source: "test", baseline_query: "test", crawl_cutoff: "2026-01-01T00:00:00.000Z",
+    },
+  }));
+
+  // Single seed per row — collision count is 1 for both. Sam has NO handle: the
+  // name-derived composite must not verify. Jo has a handle: positive control must verify.
+  const seeds = [
+    "person:sam-smith-b | Sam Smith@examplepub.com",
+    "person:jo-smith | Jo Smith (@josmith)@x.com",
+  ].join("\n");
+  execFileSync(process.execPath, [path.join(infraRoot, "scripts/matrix-baseline.mjs")], {
+    cwd: infraRoot,
+    env: {
+      ...process.env,
+      BASELINE_SEEDS: seeds,
+      BASELINE_EXTERNAL_PATH: baselinePath,
+      BASELINE_R2_STORE_PATH: storePath,
+      BASELINE_OUTPUT_PATH: outputPath,
+    },
+    stdio: "pipe",
+  });
+  const artifact = JSON.parse(fs.readFileSync(outputPath, "utf8"));
+  const sam = artifact.rows.find((row) => row.author === "Sam Smith");
+  const jo = artifact.rows.find((row) => row.author === "Jo Smith");
+  assert.equal(sam.match_verified, false, "name-derived key alone must never verify (single-seed namesake)");
+  assert.equal(jo.match_verified, true, "handle-corroborated positive control still verifies");
+});
