@@ -3134,9 +3134,16 @@ export async function enqueueAuthorEnrichJob(
         const withinCooldown =
           typeof parsed.enqueued_at === "number" &&
           Date.now() - parsed.enqueued_at < (job.dedupTtlMs ?? AUTHOR_ENRICH_DEDUP_TTL_MS);
+        // Evidence-scoped suppression: the cost guard exists to collapse REPEATED identical
+        // work, not to suppress semantically different jobs for the same author. A bare
+        // status-queued match must not suppress: the initial enrich job's dedup entry is
+        // still "queued" while its own post-enrichment incomplete-revalidation is being
+        // enqueued inside the same consumer invocation, so unconditional status suppression
+        // would silently kill every first revalidation wave (production bug — the revalidate
+        // carries different evidence precisely because it resumes rather than rediscovers).
         if (
           withinCooldown &&
-          (!parsed.status || parsed.status === "queued" || !parsed.evidence_key || parsed.evidence_key === evidenceKey)
+          (!parsed.evidence_key || parsed.evidence_key === evidenceKey)
         ) {
           return {
             enqueued: false,

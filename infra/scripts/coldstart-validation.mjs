@@ -433,20 +433,26 @@ async function main() {
         console.error(`FATAL: overlay manifest missing exact entry for seed key ${seedKey} — no silent fallback allowed`);
         process.exit(2);
       }
-      queue.push({
-        body: {
-          kind: "author_enrich",
-          domain,
-          authorName: authorName.replace(/\s*\((@?[A-Za-z0-9_]{1,15})\)\s*$/, ""),
-          handle,
-          profileUrl: shaped.profileUrl || (domain === "x.com" && handle ? `https://x.com/${handle}` : undefined),
-          homepageUrl: shaped.homepageUrl === null ? undefined : (shaped.homepageUrl || (domain === "x.com" ? undefined : `https://${domain}/`)),
-          feedUrl: shaped.feedUrl || undefined,
-          trigger,
-          disablePaidFallback: true,
-        },
-        attempts: 1,
-      });
+      const seedBody = {
+        kind: "author_enrich",
+        domain,
+        authorName: authorName.replace(/\s*\((@?[A-Za-z0-9_]{1,15})\)\s*$/, ""),
+        handle,
+        profileUrl: shaped.profileUrl || (domain === "x.com" && handle ? `https://x.com/${handle}` : undefined),
+        homepageUrl: shaped.homepageUrl === null ? undefined : (shaped.homepageUrl || (domain === "x.com" ? undefined : `https://${domain}/`)),
+        feedUrl: shaped.feedUrl || undefined,
+        trigger,
+        disablePaidFallback: true,
+      };
+      queue.push({ body: seedBody, attempts: 1 });
+      // Production-shaped revalidation wave: cold-start selection always pre-enqueues a
+      // delayed incomplete_revalidate per author (30-minute visibility). Regression mode must
+      // reproduce that exactly — without it the overlay never exercises continuation waves
+      // and deep bibliographies silently freeze at first-pass truncation (the pilot defect).
+      enqueueWithDelay(
+        { ...seedBody, profileUrl: undefined, trigger: "incomplete_revalidate", forceRefresh: false },
+        1800
+      );
     }
   } else if (storePath && trigger === "incomplete_revalidate") {
     // Warm retry wave: do NOT re-run selection. Enumerate existing registry records and
