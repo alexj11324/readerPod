@@ -265,6 +265,8 @@ async function baselineSubstack(seed) {
   const host = seed.domain;
   const urls = [];
   const substackTypeCounts = {};
+  const personIds = new Set();
+  const personHandles = new Set();
   let excludedNonText = 0;
   let cursor = null;
   let pages = 0;
@@ -318,7 +320,14 @@ async function baselineSubstack(seed) {
       // type "newsletter", classic posts type "post". Podcast/thread/restack rows are never
       // text articles — exclude by type, never by absence of the field.
       const type = String(row.type || "post").toLowerCase();
-      if (exact) substackTypeCounts[type] = (substackTypeCounts[type] || 0) + 1;
+      if (exact) {
+        substackTypeCounts[type] = (substackTypeCounts[type] || 0) + 1;
+        for (const byline of bylines) {
+          if (String(byline?.name || "").trim().toLowerCase() !== seed.name.trim().toLowerCase()) continue;
+          if (byline?.id !== undefined && byline?.id !== null && String(byline.id).trim()) personIds.add(String(byline.id).trim());
+          if (typeof byline?.handle === "string" && byline.handle.trim()) personHandles.add(byline.handle.trim().toLowerCase());
+        }
+      }
       const isTextWork = type !== "podcast" && type !== "thread" && type !== "restack" && type !== "video";
       if (exact && !isTextWork) excludedNonText += 1;
       if (exact && isTextWork && row.canonical_url) urls.push(row.canonical_url);
@@ -342,6 +351,14 @@ async function baselineSubstack(seed) {
     baseline_partial_reason: failure === null && chainComplete ? null : `incomplete: ${failure || "chain not closed"}`,
     type_counts: substackTypeCounts,
     excluded_non_text_count: excludedNonText,
+    platform_person: personIds.size === 1 || personHandles.size === 1
+      ? {
+          platform: "substack",
+          ...(personIds.size === 1 ? { user_id: [...personIds][0] } : {}),
+          ...(personHandles.size === 1 ? { handle: [...personHandles][0] } : {}),
+          ambiguous: personIds.size > 1 || personHandles.size > 1,
+        }
+      : null,
     expected_count: (failure === null && chainComplete) ? urls.length : null,
     collected_count: urls.length,
     expected_urls: urls,
@@ -444,6 +461,7 @@ function loadExternalBaseline(seed) {
       expected_count: extExhaustive ? entry.expected_urls.length : null,
       collected_count: entry.expected_urls.length,
       expected_urls: entry.expected_urls,
+      platform_person: entry.platform_person && typeof entry.platform_person === "object" ? entry.platform_person : null,
       crawl_cutoff: extCutoff,
       crawl_cutoff_provenance: typeof entry.crawl_cutoff_provenance === "string" ? entry.crawl_cutoff_provenance : (extCutoff ? "collector_recorded_or_unspecified" : null),
       walk_telemetry: entry.walk_telemetry && typeof entry.walk_telemetry === "object" ? entry.walk_telemetry : undefined,
@@ -957,6 +975,15 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
     const urls = [rec.profile_url, ...(rec.same_as || [])].map((u) => normUrl(u));
     return urls.includes(target);
   });
+  const platformPerson = baseline?.platform_person && typeof baseline.platform_person === "object" ? baseline.platform_person : null;
+  const platformPersonMatches = platformPerson && platformPerson.platform === "substack" && platformPerson.ambiguous !== true
+    ? fullRecords.filter((rec) => (rec.articles || []).some((article) => {
+        const uid = article?.substack_user_id !== undefined && article?.substack_user_id !== null ? String(article.substack_user_id) : "";
+        const handle = typeof article?.substack_byline_handle === "string" ? article.substack_byline_handle.trim().toLowerCase() : "";
+        return (platformPerson.user_id && uid === String(platformPerson.user_id)) ||
+          (platformPerson.handle && handle && handle === String(platformPerson.handle).toLowerCase());
+      }))
+    : [];
   const anchorMatches = fullRecords.filter((rec) => {
     if (!seedHandle) return false;
     const urls = [
@@ -983,7 +1010,7 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   // verified pool contains divergent live ids the row is ambiguous and excluded from verified
   // totals; when no verified match exists the row is unverified, never silently scored.
   const verifiedPool = [...new Map(
-    [...compositeMatches, ...profileMatches, ...anchorMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
+    [...compositeMatches, ...profileMatches, ...platformPersonMatches, ...anchorMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
   ).values()];
   const diagnosticPool = [...new Map(
     [...exactDomainMatches, ...sameNameMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
