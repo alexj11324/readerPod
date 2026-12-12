@@ -105,6 +105,57 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     assert.equal(full.hero_video_poster_url, "https://publisher.example/news/images/video-poster.jpg");
   });
 
+  it("bot-challenge shells never become public_full and preserve only evidenced metadata as access-restricted", async () => {
+    const challengeHtml = `<!doctype html><html lang="en"><head>
+      <title>Bloomberg - Are you a robot?</title>
+      <link rel="canonical" href="https://www.bloomberg.com/news/articles/2026-12-09/example-story">
+      <meta property="og:title" content="Real Bloomberg Story Title">
+      <meta property="og:site_name" content="Bloomberg">
+      <meta property="og:image" content="https://assets.bwbx.io/images/story/1200x800.jpg">
+      </head><body><main>
+      <h1>Are you a robot?</h1>
+      <p>We've detected unusual activity from your computer network.</p>
+      <p>To continue, please click the box below to let us know you're not a robot.</p>
+      <p>Please make sure your browser supports JavaScript and cookies and that you are not blocking them from loading.</p>
+      </main></body></html>`;
+
+    const metadata = extractOriginMetadataFromHtml(
+      challengeHtml,
+      "https://www.bloomberg.com/news/articles/2026-12-09/example-story"
+    );
+    assert.equal(metadata.extraction_status, "partial");
+    assert.equal(metadata.access_state, "access_restricted");
+    assert.equal(metadata.failure_reason, "bot_challenge_shell");
+    assert.equal(metadata.title, "Real Bloomberg Story Title");
+    assert.equal(metadata.cover?.url, "https://assets.bwbx.io/images/story/1200x800.jpg");
+    assert.ok(metadata.evidence.includes("bot_challenge_shell"));
+
+    const full = await extractArticleFromHtml(
+      challengeHtml,
+      "https://www.bloomberg.com/news/articles/2026-12-09/example-story"
+    );
+    assert.equal(full.access_state, "fetch_failed");
+    assert.equal(full.fallback_reason, "bot_challenge_shell");
+    assert.equal(full.blocks.length, 0, "bot-wall prose must not be stored as article content");
+
+    const metadataOnlyWall = extractOriginMetadataFromHtml(
+      `<!doctype html><html><head><title>Are you a robot?</title></head><body><p>We've detected unusual activity from your computer network.</p><p>Verify you are human. Please make sure your browser supports JavaScript and cookies.</p></body></html>`,
+      "https://www.bloomberg.com/news/articles/2026-12-09/no-evidence-story"
+    );
+    assert.equal(metadataOnlyWall.extraction_status, "failed");
+    assert.equal(metadataOnlyWall.access_state, "access_restricted");
+    assert.equal(metadataOnlyWall.cover, null);
+  });
+
+  it("thin HTTP-200 dynamic article shells are partial extraction instead of false public_full", async () => {
+    const scriptPayload = `<script type="application/json">${"{\"component\":true}".repeat(700)}</script>`;
+    const thinHtml = `<!doctype html><html><head><title>Dynamic shell</title>${scriptPayload}${scriptPayload}${scriptPayload}</head><body><article><p>Only a tiny visible fragment survived rendering.</p></article></body></html>`;
+    assert.ok(thinHtml.length > 20_000);
+    const full = await extractArticleFromHtml(thinHtml, "https://publisher.example/dynamic-shell");
+    assert.equal(full.access_state, "partial_extraction");
+    assert.equal(full.fallback_reason, "http200_incomplete");
+  });
+
   it("metadata-only fetch reuses URL Resolver's single safe response and blocks SSRF before network access", async () => {
     const html = `<!doctype html><html lang="en"><head>
       <link rel="canonical" href="https://publisher.example/news/real-story">

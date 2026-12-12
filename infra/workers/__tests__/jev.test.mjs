@@ -369,6 +369,12 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     assert.equal(res10.decisions[0].contentFormat, "community_open_thread_or_ama");
     assert.equal(res10.decisions[1].triageAction, "suppress_from_discover");
     assert.equal(res10.decisions[1].contentFormat, "classifieds_or_job_board");
+    assert.equal(res10.decisions[0].evidenceLevel, "excerpt");
+    assert.equal(res10.decisions[0].answers.content_format.type, "choice");
+    assert.equal(res10.decisions[0].inputTokens, 240);
+    assert.equal(res10.decisions[0].modelId, "jev-1.14.0");
+    assert.equal(typeof res10.decisions[0].requestCorrelationId, "string");
+    assert.equal(res10.decisions[1].requestCorrelationId, res10.decisions[0].requestCorrelationId);
     for (let i = 2; i < 10; i += 1) {
       assert.equal(res10.decisions[i].triageAction, "pass");
       assert.equal(res10.decisions[i].contentFormat, "standalone_essay_or_report");
@@ -390,6 +396,40 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
     assert.equal(res35.enrichedCount, 35, "100% of all 35 items must be audited with zero 24-item cap");
     const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket });
     assert.equal(ledger.calls, 5);
+  });
+
+
+  it("marks incomplete batch item answers as unassessed instead of persisting a partial audit", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const mockAiBinding = {
+      async run() {
+        const answers = {};
+        for (const [qName, ans] of Object.entries(makeEssayAnswers())) {
+          if (qName !== "timeliness_type") answers[`a0_${qName}`] = ans;
+        }
+        return {
+          model: "jev-1.14.0",
+          answers,
+          usage: { input_tokens: 1200, output_tokens: 0 },
+        };
+      },
+    };
+
+    const res = await classifyDiscoverArticleBatchWithJev(
+      { AI: mockAiBinding, CONTENT_BUCKET: bucket },
+      [{
+        title: "Incomplete Answer Essay",
+        summary: "A substantive essay summary with enough public metadata context.",
+        source_name: "Example Review",
+        source_domain: "example.org",
+      }],
+      { batchSize: 10 }
+    );
+
+    assert.equal(res.enrichedCount, 0);
+    assert.equal(res.decisions[0].ok, false);
+    assert.equal(res.decisions[0].triageAction, "unassessed");
+    assert.equal(res.decisions[0].errorDetail, "missing_item_answers_in_batch");
   });
 
   it("rerankCandidatesWithJev packs shortlist into 1 request with atomic Nouls and rejects non-standalone threads", async () => {

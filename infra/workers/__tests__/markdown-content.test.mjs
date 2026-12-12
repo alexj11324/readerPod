@@ -104,7 +104,7 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
     const spec = JSON.parse(fs.readFileSync(conformancePath, "utf8"));
     assert.equal(spec.schema_version, 1);
     assert.equal(spec.content_format, "markdown_v1");
-    assert.ok(Array.isArray(spec.cases) && spec.cases.length >= 5);
+    assert.ok(Array.isArray(spec.cases) && spec.cases.length >= 6);
 
     for (const testCase of spec.cases) {
       const parsed = parseMarkdownToCanonicalDocument(testCase.markdown_body, testCase.sidecar ?? null);
@@ -987,6 +987,77 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       assert.equal(roundTripped.blocks[i].locator_id, emptyLegacy[i].locator_id);
       assert.equal(roundTripped.blocks[i].plain_text.includes("\u200b"), false);
     }
+  });
+
+  it("preserves <figure><picture>, multi-image figures, fenced image syntax, preserveLeadingH1 without sentinel leak, and nested list indentation", async () => {
+    // 1. <figure><picture><source srcset>...</picture><figcaption>...</figcaption></figure>
+    const pictureFigHtml = `
+      <article>
+        <figure>
+          <picture>
+            <source srcset="https://cdn.example.com/hi.webp 1200w" type="image/webp" />
+            <img alt="Fallback alt" />
+          </picture>
+          <figcaption>High-res chart caption</figcaption>
+        </figure>
+      </article>`;
+    const picDoc = htmlToCanonicalMarkdown(pictureFigHtml, "https://example.com/post");
+    const picImgs = picDoc.blocks.filter((b) => b.block_type === "image");
+    assert.equal(picImgs.length, 1);
+    assert.equal(picImgs[0].media_ref, "https://cdn.example.com/hi.webp");
+    assert.equal(picImgs[0].plain_text, "High-res chart caption");
+
+    // 2. Multi-image <figure> emits two separate image blocks (never collapsed into one paragraph)
+    const multiFigHtml = `
+      <article>
+        <figure>
+          <img src="https://cdn.example.com/one.jpg" alt="One" />
+          <img src="https://cdn.example.com/two.jpg" alt="Two" />
+        </figure>
+      </article>`;
+    const multiDoc = htmlToCanonicalMarkdown(multiFigHtml, "https://example.com/post");
+    const multiImgs = multiDoc.blocks.filter((b) => b.block_type === "image");
+    assert.equal(multiImgs.length, 2);
+    assert.deepEqual(
+      multiImgs.map((b) => b.media_ref),
+      ["https://cdn.example.com/one.jpg", "https://cdn.example.com/two.jpg"]
+    );
+
+    // 3. Fenced code block containing Markdown image syntax is NEVER corrupted
+    const codeWithImgHtml = `
+      <article>
+        <pre><code class="language-markdown"># Title
+![alt](https://example.com/a.png)
+Done</code></pre>
+      </article>`;
+    const codeDoc = htmlToCanonicalMarkdown(codeWithImgHtml, "https://example.com/post");
+    const codeBlock = codeDoc.blocks.find((b) => b.block_type === "code");
+    assert.ok(codeBlock);
+    assert.equal(codeBlock.plain_text, "# Title\n![alt](https://example.com/a.png)\nDone");
+
+    // 4. preserveLeadingH1 keeps <h1> intact with ZERO sentinel string leaked anywhere
+    const h1Doc = htmlToCanonicalMarkdown(
+      "<article><h1>Leading Dispatch Heading</h1><p>Body prose.</p></article>",
+      "https://example.com/dispatch",
+      { preserveLeadingH1: true }
+    );
+    assert.equal(h1Doc.markdown_body.includes("SENTINEL"), false);
+    assert.equal(h1Doc.blocks.length, 2);
+    assert.equal(h1Doc.blocks[0].block_type, "heading");
+    assert.equal(h1Doc.blocks[0].level, 1);
+    assert.equal(h1Doc.blocks[0].plain_text, "Leading Dispatch Heading");
+
+    // 5. rich-technical-essay.html retains 3-level nested list indentation in markdown_body itself
+    const richHtml = fs.readFileSync(path.join(FIXTURES_DIR, "rich-technical-essay.html"), "utf8");
+    const richExtracted = await extractArticleFromHtml(
+      richHtml,
+      "https://systemscraft.example.org/articles/canonical-markdown"
+    );
+    const reparsedRich = parseMarkdownToCanonicalDocument(richExtracted.markdown_body);
+    const listLevels = reparsedRich.blocks
+      .filter((b) => b.block_type === "list_item")
+      .map((b) => b.level);
+    assert.ok(listLevels.includes(2) && listLevels.includes(3), `Expected nested list levels [2,3] in reparsed markdown_body, got ${JSON.stringify(listLevels)}`);
   });
 });
 

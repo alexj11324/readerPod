@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  DJANGO_CONTAINER_STEP_TIMEOUT,
   IMPORT_JOBS_QUEUE_NAME,
   RssIngestionWorkflow,
   handleIngestionQueue,
@@ -118,8 +119,12 @@ test("due-feed workflow consumes the snake_case internal API contract", async ()
       },
       INGESTION_DLQ: { send: async () => undefined },
     };
+    const stepOptions = new Map();
     const step = {
-      do: async (_name, _options, callback) => callback(),
+      do: async (name, options, callback) => {
+        stepOptions.set(name, options);
+        return callback();
+      },
     };
     const workflow = new RssIngestionWorkflow({}, env);
     const summary = await workflow.run(
@@ -142,6 +147,8 @@ test("due-feed workflow consumes the snake_case internal API contract", async ()
       entriesEnqueued: 1,
     });
     assert.equal(calls.length, 2);
+    assert.equal(stepOptions.get("resolve-due-feeds")?.timeout, DJANGO_CONTAINER_STEP_TIMEOUT);
+    assert.equal(stepOptions.get("poll-feed-feed-1")?.timeout, DJANGO_CONTAINER_STEP_TIMEOUT);
     const pollPayload = JSON.parse(calls[1].init.body);
     assert.deepEqual(pollPayload, {
       feed_id: "feed-1",

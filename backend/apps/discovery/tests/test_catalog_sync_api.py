@@ -12,9 +12,18 @@ from apps.accounts.auth import ClerkBearerAuth
 from apps.discovery.catalog_seed import CURATED_SOURCES_BY_SLUG
 from apps.discovery.catalog_sync_api import router as catalog_sync_router
 from apps.discovery.management.commands.sync_discovery_supply import seed_curated_sources
-from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
+from apps.discovery.models import (
+    ArticleDecision,
+    AuthorIdentity,
+    AuthorProfile,
+    CatalogItem,
+    DiscoverDailyRunLedger,
+    DiscoverySource,
+)
 from apps.discovery.service import _active_discover_base_qs
+from apps.extraction.security import canonicalize_url
 from apps.library.api import ArticleSummarySchema
+from apps.library.models import CanonicalArticle
 
 pytestmark = pytest.mark.django_db
 
@@ -76,6 +85,340 @@ def _payload(canonical_url: str, *, cover: str | None = "https://images.example.
             }
         ],
     }
+
+
+def _edge_run_payload(
+    generated_at: str,
+    *,
+    item_count: int = 1,
+    jev_input_tokens: int = 1200,
+    completion_time_source: str | None = "run_completed_at",
+    item_identity_fingerprint: str | None = "test-catalog-identity",
+) -> dict:
+    payload = {
+        "generated_at": generated_at,
+        "source_count": 7,
+        "synced_sources": 6,
+        "skipped_inactive_sources": 1,
+        "skipped_inactive_source_slugs": ["inactive-source"],
+        "failed_sources": 1,
+        "failed_source_slugs": ["failed-source"],
+        "item_count": item_count,
+        "daily_candidate_count": 42,
+        "xworkmind_item_count": 2,
+        "podcast_item_count": 3,
+        "jev_route_mode": "cloudflare_ai_binding",
+        "jev_enriched_count": 5,
+        "jev_total_assessed_count": 6,
+        "jev_batch_request_count": 2,
+        "jev_input_tokens": jev_input_tokens,
+        "jev_output_tokens": 180,
+        "jev_estimated_cost_usd": 0.000012,
+        "jev_last_error": None,
+        "zero_background_ai": {
+            "translation_calls": 0,
+            "summary_calls": 0,
+            "tts_calls": 0,
+            "stt_calls": 0,
+            "embedding_calls": 0,
+            "google_ranking_calls": 0,
+            "paid_search_calls": 0,
+            "paid_x_api_calls": 0,
+        },
+    }
+    if completion_time_source is not None:
+        payload["completion_time_source"] = completion_time_source
+    if item_identity_fingerprint is not None:
+        payload["item_identity_fingerprint"] = item_identity_fingerprint
+    return payload
+
+
+def test_catalog_sync_replicates_edge_daily_run_ledger_with_stale_replay_protection(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/run-ledger-sync"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    payload["run"] = _edge_run_payload("2026-12-10T05:00:00Z", item_count=11, jev_input_tokens=1200)
+
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert first.status_code == 200, first.content
+
+    ledger = DiscoverDailyRunLedger.objects.get(run_date="2026-12-10")
+    assert ledger.status == "completed"
+    assert ledger.sources_eligible == 7
+    assert ledger.sources_synced == 6
+    assert ledger.sources_skipped_inactive == 1
+    assert ledger.sources_failed == 1
+    assert ledger.raw_candidates == 42
+    assert ledger.items_created == 11
+    assert ledger.jev_calls == 2
+    assert ledger.jev_input_tokens == 1200
+    assert ledger.jev_estimated_cost_usd == pytest.approx(0.000012)
+    assert ledger.translation_calls == 0
+    assert ledger.summary_calls == 0
+    assert ledger.tts_calls == 0
+    assert ledger.stt_calls == 0
+    assert ledger.embedding_calls == 0
+    assert ledger.google_ranking_calls == 0
+    assert ledger.paid_search_calls == 0
+    assert ledger.paid_x_api_calls == 0
+    assert ledger.completed_at == datetime(2026, 12, 10, 5, 0, tzinfo=UTC)
+    assert ledger.per_source_metrics["edge_snapshot"]["failed_source_slugs"] == ["failed-source"]
+    assert ledger.per_source_metrics["edge_snapshot"]["jev_output_tokens"] == 180
+    assert ledger.per_source_metrics["metric_semantics"]["items_created"] == (
+        "edge_snapshot_items_materialized_not_net_new"
+    )
+
+    newer = _payload(url)
+    newer["run"] = _edge_run_payload("2026-12-10T06:00:00Z", item_count=13, jev_input_tokens=1600)
+    newer_response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=newer)
+    assert newer_response.status_code == 200
+    ledger.refresh_from_db()
+    assert ledger.items_created == 13
+    assert ledger.jev_input_tokens == 1600
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 0, tzinfo=UTC)
+
+    stale = _payload(url)
+    stale["run"] = _edge_run_payload("2026-12-10T05:00:00Z", item_count=11, jev_input_tokens=1200)
+    stale_response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=stale)
+    assert stale_response.status_code == 200
+    ledger.refresh_from_db()
+    assert ledger.items_created == 13
+    assert ledger.jev_input_tokens == 1600
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 0, tzinfo=UTC)
+
+
+def test_catalog_sync_trusted_legacy_completion_time_corrects_mutable_patch_time(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/legacy-run-time-correction"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    legacy_patch = _payload(url)
+    legacy_patch["run"] = _edge_run_payload(
+        "2026-12-10T06:30:00Z",
+        item_count=11,
+        jev_input_tokens=1200,
+        completion_time_source=None,
+    )
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=legacy_patch)
+    assert first.status_code == 200, first.content
+    ledger = DiscoverDailyRunLedger.objects.get(run_date="2026-12-10")
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 30, tzinfo=UTC)
+
+    correction = _payload(url)
+    correction["run"] = _edge_run_payload(
+        "2026-12-10T05:00:00Z",
+        item_count=11,
+        jev_input_tokens=1200,
+        completion_time_source="daily_run_marker",
+    )
+    corrected = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=correction)
+    assert corrected.status_code == 200, corrected.content
+    ledger.refresh_from_db()
+    assert ledger.completed_at == datetime(2026, 12, 10, 5, 0, tzinfo=UTC)
+    assert ledger.per_source_metrics["edge_snapshot"]["completion_time_source"] == "daily_run_marker"
+
+    mutable_replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=legacy_patch)
+    assert mutable_replay.status_code == 200, mutable_replay.content
+    ledger.refresh_from_db()
+    assert ledger.completed_at == datetime(2026, 12, 10, 5, 0, tzinfo=UTC), (
+        "mutable legacy serving timestamps must not overwrite a trusted collection completion timestamp"
+    )
+
+
+def test_catalog_sync_older_trusted_run_cannot_erase_newer_different_projection(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/projection-ordering"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    newer_untagged = _payload(url)
+    newer_untagged["run"] = _edge_run_payload(
+        "2026-12-10T06:30:00Z",
+        item_count=13,
+        jev_input_tokens=1600,
+        completion_time_source=None,
+        item_identity_fingerprint="newer-unpublished-projection",
+    )
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=newer_untagged)
+    assert first.status_code == 200, first.content
+    ledger = DiscoverDailyRunLedger.objects.get(run_date="2026-12-10")
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 30, tzinfo=UTC)
+    assert ledger.items_created == 13
+
+    older_trusted = _payload(url)
+    older_trusted["run"] = _edge_run_payload(
+        "2026-12-10T05:00:00Z",
+        item_count=11,
+        jev_input_tokens=1200,
+        completion_time_source="daily_run_marker",
+        item_identity_fingerprint="older-serving-projection",
+    )
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=older_trusted)
+    assert replay.status_code == 200, replay.content
+    ledger.refresh_from_db()
+    assert ledger.completed_at == datetime(2026, 12, 10, 6, 30, tzinfo=UTC)
+    assert ledger.items_created == 13
+    assert ledger.jev_input_tokens == 1600
+
+
+
+def _complete_jev_answers() -> dict:
+    return {
+        "content_format": {
+            "type": "choice",
+            "choice": "standalone_essay_or_report",
+            "confidence": 0.91,
+            "probabilities": {"standalone_essay_or_report": 0.91, "link_roundup_or_stub": 0.09},
+        },
+        "is_standalone_reading": {"type": "noul", "noul": 0.94},
+        "is_promotional_dominant": {"type": "noul", "noul": 0.03},
+        "is_seo_filler_or_repetitive": {"type": "noul", "noul": 0.04},
+        "has_substantive_information": {"type": "noul", "noul": 0.93},
+        "fits_canonical_topic": {"type": "noul", "noul": 0.89},
+        "primary_topic": {
+            "type": "choice",
+            "choice": "science",
+            "confidence": 0.82,
+            "probabilities": {"science": 0.82, "technology": 0.18},
+        },
+        "timeliness_type": {
+            "type": "choice",
+            "choice": "evergreen_deep",
+            "confidence": 0.88,
+            "probabilities": {"evergreen_deep": 0.88, "timely_discussion": 0.12},
+        },
+        "substantive_depth_score": {
+            "type": "score",
+            "score": 2.6,
+            "confidence": 0.84,
+            "probabilities": {"0": 0.01, "1": 0.08, "2": 0.55, "3": 0.36},
+        },
+    }
+
+
+def test_catalog_sync_persists_complete_edge_jev_article_decision_idempotently(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/jev-decision-replication"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    item = payload["items"][0]
+    item["summary"] = "A long enough public metadata summary with concrete substantive context."
+    answers = _complete_jev_answers()
+    item.update(
+        {
+            "jev_evidence_level": "excerpt",
+            "jev_evidence_hash": "b" * 64,
+            "jev_answers": answers,
+            "jev_primary_topic": "science",
+            "jev_secondary_topics": ["technology"],
+            "jev_input_tokens": 1512,
+            "jev_output_tokens": 0,
+            "jev_estimated_cost_usd": 0.0000635,
+            "jev_request_correlation_id": "edge-batch-correlation-1",
+            "jev_model_id": "jev-1.14.0",
+        }
+    )
+
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert first.status_code == 200, first.content
+    second = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert second.status_code == 200, second.content
+
+    catalog_item = CatalogItem.objects.get(canonical_url=url)
+    decisions = ArticleDecision.objects.filter(catalog_item=catalog_item)
+    assert decisions.count() == 1
+    decision = decisions.get()
+    assert decision.question_set_version == "article_intel_v2"
+    assert decision.evidence_level == ArticleDecision.EvidenceLevel.EXCERPT
+    assert decision.answers_json == answers
+    assert decision.content_hash == catalog_item.content_hash
+    assert decision.evidence_hash == "b" * 64
+    assert decision.composite_score == pytest.approx(0.86)
+    assert decision.triage_action == CatalogItem.TriageAction.PASS
+    assert decision.primary_topic == "science"
+    assert decision.secondary_topics == ["technology"]
+    assert decision.content_type == "standalone_essay_or_report"
+    assert decision.timeliness_type == "evergreen_deep"
+    assert decision.input_tokens == 1512
+    assert decision.output_tokens == 0
+    assert decision.estimated_cost_usd == pytest.approx(0.0000635)
+    assert decision.request_correlation_id == "edge-batch-correlation-1"
+    assert decision.model_id == "jev-1.14.0"
+    assert decision.status == ArticleDecision.DecisionStatus.COMPLETED
+
+
+
+def test_catalog_sync_edge_jev_decision_replay_never_overwrites_manual_review(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/jev-decision-manual-review"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    item = payload["items"][0]
+    item.update(
+        {
+            "jev_evidence_hash": "c" * 64,
+            "jev_answers": _complete_jev_answers(),
+            "jev_request_correlation_id": "edge-batch-correlation-manual",
+        }
+    )
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert first.status_code == 200, first.content
+    decision = ArticleDecision.objects.get(catalog_item__canonical_url=url)
+    incomplete_manual = _complete_jev_answers()
+    incomplete_manual.pop("timeliness_type")
+    decision.answers_json = incomplete_manual
+    decision.manually_overridden = True
+    decision.save(update_fields=["answers_json", "manually_overridden"])
+
+    payload["items"][0]["jev_answers"] = _complete_jev_answers()
+    payload["items"][0]["jev_answers"]["is_standalone_reading"]["noul"] = 0.01
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert replay.status_code == 200, replay.content
+    decision.refresh_from_db()
+    assert decision.answers_json["is_standalone_reading"]["noul"] == 0.94
+    assert "timeliness_type" not in decision.answers_json
+    assert decision.manually_overridden is True
+
+
+def test_catalog_sync_rejects_incomplete_edge_jev_answer_envelopes(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/jev-decision-incomplete"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    incomplete = _complete_jev_answers()
+    incomplete.pop("timeliness_type")
+    payload["items"][0].update(
+        {
+            "jev_evidence_hash": "d" * 64,
+            "jev_answers": incomplete,
+            "jev_request_correlation_id": "edge-batch-correlation-incomplete",
+        }
+    )
+
+    response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert response.status_code == 200, response.content
+    assert ArticleDecision.objects.filter(catalog_item__canonical_url=url).count() == 0
+
+
+def test_catalog_sync_repairs_incomplete_decision_with_complete_same_evidence_replay(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/jev-decision-repair"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload(url)
+    complete = _complete_jev_answers()
+    payload["items"][0].update(
+        {
+            "jev_evidence_hash": "e" * 64,
+            "jev_answers": complete,
+            "jev_request_correlation_id": "edge-batch-correlation-repair",
+        }
+    )
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert first.status_code == 200, first.content
+    decision = ArticleDecision.objects.get(catalog_item__canonical_url=url)
+    incomplete = dict(complete)
+    incomplete.pop("timeliness_type")
+    decision.answers_json = incomplete
+    decision.save(update_fields=["answers_json"])
+
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+    assert replay.status_code == 200, replay.content
+    decision.refresh_from_db()
+    assert decision.answers_json == complete
+    assert decision.request_correlation_id == "edge-batch-correlation-repair"
 
 
 def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sync_client, monkeypatch):
@@ -362,6 +705,88 @@ def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog
     )
 
 
+def test_catalog_sync_older_projection_replay_does_not_overwrite_newer_same_day_refresh(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/projection-ordering"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    newer = _payload(url)
+    newer["projection_version"] = "2026-12-10T05:10:00Z"
+    newer["items"][0]["title"] = "Corrected same-day title"
+    newer["items"][0]["quality_weight"] = 0.91
+    newer["items"][0]["external_bookmarks"] = 1000
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=newer)
+    assert first.status_code == 200, first.content
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.title == "Corrected same-day title"
+    assert item.ranking_features["edge_projection_version"] == "2026-12-10T05:10:00+00:00"
+
+    older = _payload(url)
+    older["projection_version"] = "2026-12-10T05:00:00Z"
+    older["items"][0]["title"] = "Outdated pre-refresh title"
+    older["items"][0]["quality_weight"] = 0.01
+    older["items"][0]["external_bookmarks"] = 1
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=older)
+    assert replay.status_code == 200, replay.content
+
+    item.refresh_from_db()
+    assert item.title == "Corrected same-day title"
+    assert item.ranking_features["edge_projection_version"] == "2026-12-10T05:10:00+00:00"
+    assert item.ranking_features["edge_stale_projection_replay_skipped"] is True
+    assert item.ranking_features["source_prior"] == pytest.approx(0.91)
+    assert item.ranking_features["external_bookmarks"] == 1000
+
+
+def test_catalog_sync_newer_completed_metadata_wins_across_older_batch_projection(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/enrichment-race-ordering"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    refresh = _payload(url)
+    refresh["projection_version"] = "2026-12-10T05:10:00Z"
+    refresh["items"][0]["title"] = "Sparse refresh title"
+    refresh["items"][0]["metadata_enrichment_state"] = "queued"
+    refresh["items"][0]["topics"] = ["fresh-feed-topic"]
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=refresh)
+    assert first.status_code == 200, first.content
+
+    completed = _payload(url)
+    completed["projection_version"] = "2026-12-10T05:00:00Z"
+    completed["items"][0]["title"] = "Completed origin metadata title"
+    completed["items"][0]["metadata_enrichment_state"] = "succeeded"
+    completed["items"][0]["metadata_enriched_at"] = "2026-12-10T05:09:30Z"
+    completed["items"][0]["topics"] = ["stale-feed-topic"]
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=completed)
+    assert replay.status_code == 200, replay.content
+
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.title == "Completed origin metadata title"
+    assert item.ranking_features["edge_projection_version"] == "2026-12-10T05:10:00+00:00"
+    assert item.ranking_features["edge_metadata_enriched_at"] == "2026-12-10T05:09:30+00:00"
+    assert item.topics == ["fresh-feed-topic"]
+
+
+def test_catalog_sync_failed_enrichment_attempt_does_not_override_feed_title(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/failed-enrichment-ordering"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    refresh = _payload(url)
+    refresh["projection_version"] = "2026-12-10T05:10:00Z"
+    refresh["items"][0]["title"] = "Corrected feed title"
+    refresh["items"][0]["metadata_enrichment_state"] = "queued"
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=refresh)
+    assert first.status_code == 200, first.content
+
+    failed = _payload(url)
+    failed["projection_version"] = "2026-12-10T05:00:00Z"
+    failed["items"][0]["title"] = "Outdated pre-refresh title"
+    failed["items"][0]["metadata_enrichment_state"] = "retryable_failed"
+    failed["items"][0]["metadata_enriched_at"] = "2026-12-10T05:09:30Z"
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=failed)
+    assert replay.status_code == 200, replay.content
+
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.title == "Corrected feed title"
+
+
 def test_catalog_sync_real_byline_replaces_publisher_placeholder_and_placeholder_replay_is_ignored(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/byline-correction"
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
@@ -386,6 +811,39 @@ def test_catalog_sync_real_byline_replaces_publisher_placeholder_and_placeholder
     assert replay.status_code == 200, replay.content
     item.refresh_from_db()
     assert item.authors == [{"name": "Real Byline", "slug": "real-byline"}]
+
+
+def test_catalog_sync_preserves_podcast_artist_when_it_matches_source_name(catalog_sync_client):
+    url = "https://podcasts.apple.com/us/podcast/example-episode/id123"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    artist_payload = _payload(url)
+    artist_payload["sources"][0]["adapter"] = "apple_podcasts_episodes"
+    artist_payload["sources"][0]["source_category"] = "podcast_episodes"
+    artist_payload["items"][0]["author_name"] = "Actual Artist"
+    artist_payload["items"][0]["source_name"] = "Actual Artist"
+    artist_payload["items"][0]["source_domain"] = "podcasts.apple.com"
+    artist_payload["items"][0]["content_kind"] = "podcast_episode"
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=artist_payload)
+    assert first.status_code == 200, first.content
+    assert CatalogItem.objects.get(canonical_url=url).authors == [
+        {"name": "Actual Artist", "slug": "actual-artist"}
+    ]
+
+    guest_payload = _payload(url)
+    guest_payload["sources"][0]["adapter"] = "apple_podcasts_episodes"
+    guest_payload["sources"][0]["source_category"] = "podcast_episodes"
+    guest_payload["items"][0]["author_name"] = "Guest Host"
+    guest_payload["items"][0]["source_name"] = "Actual Artist"
+    guest_payload["items"][0]["source_domain"] = "podcasts.apple.com"
+    guest_payload["items"][0]["content_kind"] = "podcast_episode"
+    second = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=guest_payload)
+    assert second.status_code == 200, second.content
+
+    assert CatalogItem.objects.get(canonical_url=url).authors == [
+        {"name": "Actual Artist", "slug": "actual-artist"},
+        {"name": "Guest Host", "slug": "guest-host"},
+    ]
 
 
 def test_catalog_sync_replay_preserves_merged_coauthors(catalog_sync_client):
@@ -461,6 +919,71 @@ def test_catalog_sync_stale_replay_does_not_overwrite_newer_enriched_metadata(ca
     assert item.ranking_features["edge_metadata_enriched_at"] == "2026-12-10T01:20:00+00:00"
     assert item.ranking_features["edge_stale_metadata_replay_skipped"] is True
 
+
+
+
+def test_catalog_sync_recovers_fetch_failed_article_as_metadata_only(catalog_sync_client):
+    url = "https://simonwillison.net/2026/Dec/10/donate"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    canonical_url, url_hash = canonicalize_url(url)
+    CanonicalArticle.objects.create(
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="simonwillison.net",
+        title=canonical_url,
+        access_state=CanonicalArticle.AccessState.FETCH_FAILED,
+    )
+    payload = _payload(url)
+    payload["items"][0]["title"] = "PSF Fundraiser campaign for 2026"
+    payload["items"][0]["author_name"] = "Simon Willison"
+
+    response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+
+    assert response.status_code == 200, response.content
+    assert response.json()["skipped_items"] == 0
+    article = CanonicalArticle.objects.get(url_hash=url_hash, visibility_zone="public")
+    assert article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+    assert article.title == "PSF Fundraiser campaign for 2026"
+    assert CatalogItem.objects.get(url_hash=url_hash).title == "PSF Fundraiser campaign for 2026"
+
+
+def test_catalog_sync_cover_blocked_metadata_completion_wins_across_older_projection(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/cover-blocked-completion"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    fresh_sparse = _payload(url)
+    fresh_sparse["projection_version"] = "2026-12-10T02:00:00Z"
+    fresh_sparse["items"][0].update(
+        {
+            "title": "Fresh sparse feed title",
+            "topics": ["fresh-feed-topic"],
+            "metadata_enrichment_state": "queued",
+            "metadata_enriched_at": "2026-12-10T02:00:00Z",
+        }
+    )
+    first = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=fresh_sparse)
+    assert first.status_code == 200, first.content
+
+    older_completed = _payload(url)
+    older_completed["projection_version"] = "2026-12-10T01:00:00Z"
+    older_completed["items"][0].update(
+        {
+            "title": "Recovered article title despite blocked cover",
+            "topics": ["old-feed-topic"],
+            "metadata_enrichment_state": "access_restricted",
+            "metadata_enriched_at": "2026-12-10T02:05:00Z",
+            "metadata_completed_at": "2026-12-10T02:05:00Z",
+            "metadata_failure_reason": "cover_http_403",
+        }
+    )
+    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=older_completed)
+
+    assert replay.status_code == 200, replay.content
+    item = CatalogItem.objects.get(canonical_url=url)
+    assert item.title == "Recovered article title despite blocked cover"
+    assert item.topics == ["fresh-feed-topic"]
+    assert item.ranking_features["edge_metadata_completed_at"] == "2026-12-10T02:05:00+00:00"
 
 def test_catalog_sync_replicates_jev_suppression_for_sql_recall(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/suppressed-sync-test"

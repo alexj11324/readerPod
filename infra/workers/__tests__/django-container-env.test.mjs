@@ -48,6 +48,19 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
       "postgres://user:pass@gcp-us-east4-1.pg.psdb.cloud/postgres?sslmode=require"
     );
     assert.equal(container.envVars.DJANGO_AUTO_MIGRATE, "false");
+    assert.equal(container.envVars.DJANGO_DEBUG, "false");
+  });
+
+  it("DjangoBackendContainer fails closed with DEBUG false unless explicitly overridden", () => {
+    const container = new DjangoBackendContainer({}, {});
+    assert.equal(container.envVars.DJANGO_DEBUG, "false");
+    const debugContainer = new DjangoBackendContainer({}, { DJANGO_DEBUG: "true" });
+    assert.equal(debugContainer.envVars.DJANGO_DEBUG, "true");
+  });
+
+  it("DjangoBackendContainer forwards DJANGO_SECRET_KEY when configured", () => {
+    const container = new DjangoBackendContainer({}, { DJANGO_SECRET_KEY: "test-django-secret" });
+    assert.equal(container.envVars.DJANGO_SECRET_KEY, "test-django-secret");
   });
 
   it("DjangoBackendContainer derives CLOUDFLARE_R2_ENDPOINT from CF_ACCOUNT_ID when omitted", () => {
@@ -90,6 +103,13 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
       /exec "\$\{GUNICORN_BIN\}" readerpod\.wsgi:application/,
       "entrypoint.sh must exec Gunicorn directly"
     );
+  });
+
+  it("deploy-cloudflare.yml stages DJANGO_SECRET_KEY without deploying an ungated Worker version", () => {
+    const workflowPath = path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml");
+    const workflow = fs.readFileSync(workflowPath, "utf8");
+    assert.match(workflow, /wrangler versions secret put DJANGO_SECRET_KEY/);
+    assert.doesNotMatch(workflow, /wrangler secret put DJANGO_SECRET_KEY/);
   });
 
   it("deploy-cloudflare.yml retries /v1/health/deep across container cold start and fails closed", () => {

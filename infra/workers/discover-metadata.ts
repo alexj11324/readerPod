@@ -455,14 +455,18 @@ async function processOneMetadataTask(
   } else {
     coverResolution = await resolveAndProbeCover(metadata);
     state =
-      coverResolution.failureKind === "none"
-        ? "succeeded"
-        : coverResolution.failureKind === "access_restricted"
-          ? "access_restricted"
-          : coverResolution.failureKind === "transient"
-            ? "retryable_failed"
-            : "no_cover";
-    failureReason = coverResolution.reason;
+      metadata.access_state === "access_restricted"
+        ? "access_restricted"
+        : coverResolution.failureKind === "none"
+          ? "succeeded"
+          : coverResolution.failureKind === "access_restricted"
+            ? "access_restricted"
+            : coverResolution.failureKind === "transient"
+              ? "retryable_failed"
+              : "no_cover";
+    failureReason = metadata.access_state === "access_restricted"
+      ? metadata.failure_reason || coverResolution.reason || "origin_access_restricted"
+      : coverResolution.reason;
   }
   const cover = coverResolution.cover;
 
@@ -480,6 +484,7 @@ async function processOneMetadataTask(
   const patched = await patchCatalogItem(env, task.canonical_url, (item) => {
     if (metadata.extraction_status !== "failed") {
       applyMetadataToItem(item, metadata);
+      item.metadata_completed_at = nowIso;
     }
     if (cover) {
       item.cover_image_url = cover.url;
@@ -555,7 +560,7 @@ export async function handleDiscoverMetadataEnrichQueue(
     // Replicate the latest metadata projection into PostgreSQL through the same idempotent queue.
     // This covers asynchronous completions that happen after the daily full-catalog sync.
     await enqueueDiscoverCatalogPgSync(env, {
-      sync_key: `metadata:${body.batch_key}`,
+      sync_key: `metadata:${body.batch_key}:attempt:${message.attempts || 1}`,
       run_date: body.run_date,
       canonical_urls: body.items.map((item) => item.canonical_url),
     });

@@ -440,6 +440,11 @@ RGB: 226, 18, 33
         const hdrs = new Headers(init?.headers);
         assert.equal(hdrs.get("cf-aig-authorization"), "Bearer test-aig-token");
         assert.equal(hdrs.get("Authorization"), null, "BYOK must omit Authorization header");
+        assert.deepEqual(JSON.parse(hdrs.get("cf-aig-metadata") || "{}"), {
+          action: "publishers:firecrawl_brandfetch_scrape",
+          trigger: "system_publisher_brand_enrichment",
+          surface: "edge_worker",
+        });
         const reqBody = JSON.parse(String(init?.body || "{}"));
         assert.equal(reqBody.url, "https://brandfetch.com/theverge.com");
         assert.deepEqual(reqBody.formats, ["markdown"]);

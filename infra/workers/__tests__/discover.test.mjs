@@ -2328,6 +2328,12 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       );
       assert.equal(jevBatchCalls, 0, "Persisted article_intel_v2 items must not be re-scored on next sync");
       assert.equal(snap2.jev_total_assessed_count, 33);
+      const reusedDecisionItem = snap2.items.find((i) => i.jev_assessed === true);
+      assert.ok(reusedDecisionItem);
+      assert.equal(typeof reusedDecisionItem.jev_evidence_hash, "string");
+      assert.equal(reusedDecisionItem.jev_evidence_hash.length, 64);
+      assert.equal(reusedDecisionItem.jev_answers?.content_format?.type, "choice");
+      assert.equal(typeof reusedDecisionItem.jev_request_correlation_id, "string");
 
       // Fail-closed gating: inject an unaudited high-weight item into a catalog with >=10 Jev-audited items;
       // Discover sections MUST hold back the unaudited item rather than letting it leak fail-open.

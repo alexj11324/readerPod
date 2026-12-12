@@ -153,6 +153,8 @@ export interface Env
   CLOUDFLARE_R2_ACCESS_KEY_ID?: string;
   CLOUDFLARE_R2_SECRET_ACCESS_KEY?: string;
   DJANGO_AUTO_MIGRATE?: string;
+  DJANGO_DEBUG?: string;
+  DJANGO_SECRET_KEY?: string;
   DATABASE_URL?: string;
   POSTHOG_PROJECT_TOKEN?: string;
   POSTHOG_HOST?: string;
@@ -2826,6 +2828,10 @@ export class DjangoBackendContainer extends Container<Env> {
         ? { CLOUDFLARE_R2_SECRET_ACCESS_KEY: env.CLOUDFLARE_R2_SECRET_ACCESS_KEY }
         : {}),
       ...(env.DJANGO_AUTO_MIGRATE ? { DJANGO_AUTO_MIGRATE: env.DJANGO_AUTO_MIGRATE } : {}),
+      // Production containers must fail closed: Django debug pages expose URLconf,
+      // settings and request internals. Local/dev debug remains opt-in through env.
+      DJANGO_DEBUG: env.DJANGO_DEBUG ?? "false",
+      ...(env.DJANGO_SECRET_KEY ? { DJANGO_SECRET_KEY: env.DJANGO_SECRET_KEY } : {}),
       ...(workerSharedSecret
         ? {
             WORKER_SHARED_SECRET: workerSharedSecret,

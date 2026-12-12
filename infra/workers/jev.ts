@@ -24,6 +24,7 @@ import {
   type CostGuardEnv,
 } from "./cost-budget-guard";
 import { edgeAIGatewayMetadataFields, type EdgeAIGatewayTrigger } from "./ai/gateway-metadata";
+import { sha256Hex } from "./r2-cache";
 
 export const DEFAULT_JEV_BASE_URL = "https://api.typesafe.ai";
 export const DEFAULT_CF_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace";
@@ -740,6 +741,24 @@ export interface JevArticleIntelDecision {
   estimatedCostUsd: number;
   httpStatus?: number;
   errorDetail?: string;
+  evidenceLevel?: "metadata_only" | "excerpt";
+  evidenceHash?: string;
+  answers?: Record<string, JevAnswer>;
+  requestCorrelationId?: string;
+  modelId?: string;
+}
+
+
+function canonicalEvidenceStateJson(state: Record<string, unknown>): string {
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(state).sort(([left], [right]) => left.localeCompare(right))
+    )
+  );
+}
+
+async function evidenceStateHash(state: Record<string, unknown>): Promise<string> {
+  return sha256Hex(canonicalEvidenceStateJson(state));
 }
 
 export const JEV_CONTENT_FORMAT_CRITERIA: Record<JevContentFormat, string> = {
@@ -1008,16 +1027,18 @@ export async function classifyDiscoverArticleWithJev(
   const cleanSummary = item.summary.trim();
   const hasSummary = cleanSummary.length >= 40;
   const evidenceLevel = hasSummary ? "excerpt" : "metadata_only";
+  const requestCorrelationId = crypto.randomUUID();
+  const evidenceState = {
+    title: item.title.slice(0, 280),
+    source: item.source_name.slice(0, 120),
+    domain: item.source_domain.slice(0, 120),
+    content_kind: item.content_kind || "article",
+    evidence_level: evidenceLevel,
+    ...(hasSummary ? { excerpt: cleanSummary.slice(0, 650) } : {}),
+  };
   const outcome = await callJevSystemOne(
     env,
-    {
-      title: item.title.slice(0, 280),
-      source: item.source_name.slice(0, 120),
-      domain: item.source_domain.slice(0, 120),
-      content_kind: item.content_kind || "article",
-      evidence_level: evidenceLevel,
-      ...(hasSummary ? { excerpt: cleanSummary.slice(0, 650) } : {}),
-    },
+    evidenceState,
     buildDiscoverArticleIntelQuestions(),
     {
       timeoutMs: 8_000,
@@ -1061,6 +1082,11 @@ export async function classifyDiscoverArticleWithJev(
     outputTokens: outcome.response.usage.output_tokens,
     estimatedCostUsd: outcome.estimatedCostUsd,
     httpStatus: outcome.httpStatus,
+    evidenceLevel,
+    evidenceHash: await evidenceStateHash(evidenceState),
+    answers: outcome.response.answers,
+    requestCorrelationId,
+    modelId: outcome.response.model,
   };
 }
 
@@ -1200,6 +1226,7 @@ export async function classifyDiscoverArticleBatchWithJev(
         }
 
         const estimatedInputTokens = 400 + chunk.slice.length * 1_500;
+        const requestCorrelationId = crypto.randomUUID();
         const outcome = await callJevSystemOne(
           env,
           { articles: articlesState },
@@ -1213,12 +1240,12 @@ export async function classifyDiscoverArticleBatchWithJev(
             action: "discover:jev_article_intel_batch",
           }
         );
-        return { chunk, hasSummaryFlags, outcome };
+        return { chunk, hasSummaryFlags, outcome, requestCorrelationId, articlesState };
       })
     );
 
     let waveAllHardFailed = true;
-    for (const { chunk, hasSummaryFlags, outcome } of waveOutcomes) {
+    for (const { chunk, hasSummaryFlags, outcome, requestCorrelationId, articlesState } of waveOutcomes) {
       requestCount += 1;
       if (!outcome.ok || !outcome.response) {
         const errCode = `http_${outcome.httpStatus ?? 0}:${outcome.errorDetail || outcome.unavailableReason || "unavailable"}`;
@@ -1253,15 +1280,16 @@ export async function classifyDiscoverArticleBatchWithJev(
       for (let i = 0; i < chunk.slice.length; i += 1) {
         const key = `a${i}`;
         const itemAnswers: Record<string, JevAnswer> = {};
-        let foundAnyAnswer = false;
+        let foundAllAnswers = true;
         for (const qKey of ARTICLE_INTEL_QUESTION_KEYS) {
           const ans = rawAnswers[`${key}_${qKey}`];
           if (ans) {
             itemAnswers[qKey] = ans;
-            foundAnyAnswer = true;
+          } else {
+            foundAllAnswers = false;
           }
         }
-        if (!foundAnyAnswer) {
+        if (!foundAllAnswers) {
           decisions[chunk.startIdx + i] = makeUnassessed(
             outcome.httpStatus,
             "missing_item_answers_in_batch"
@@ -1287,6 +1315,11 @@ export async function classifyDiscoverArticleBatchWithJev(
           outputTokens: perItemOutputTokens,
           estimatedCostUsd: perItemCost,
           httpStatus: outcome.httpStatus,
+          evidenceLevel: hasSummaryFlags[i] ? "excerpt" : "metadata_only",
+          evidenceHash: await evidenceStateHash(articlesState[key]),
+          answers: itemAnswers,
+          requestCorrelationId,
+          modelId: outcome.response.model,
         };
       }
     }
