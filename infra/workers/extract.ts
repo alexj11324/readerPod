@@ -3267,11 +3267,17 @@ export function parseXStatusUrl(rawUrl: string): { screenName: string; statusId:
     const host = parsed.hostname.toLowerCase();
     if (!X_STATUS_HOSTS.has(host)) return null;
     const parts = parsed.pathname.split("/").filter(Boolean);
-    const statusIdx = parts.findIndex((p) => {
+    const explicitStatusIdx = parts.findIndex((p) => {
       const lower = p.toLowerCase();
       return lower === "status" || lower === "statuses";
     });
+    const statusIdx =
+      explicitStatusIdx !== -1
+        ? explicitStatusIdx
+        : parts.findIndex((p) => p.toLowerCase() === "article");
     if (statusIdx === -1 || statusIdx + 1 >= parts.length) return null;
+    const marker = parts[statusIdx].toLowerCase();
+    if (marker === "article" && (statusIdx === 0 || parts[statusIdx - 1].toLowerCase() === "i")) return null;
     const statusId = parts[statusIdx + 1];
     if (!/^\d+$/.test(statusId)) return null;
     const screenName = statusIdx > 0 ? parts[statusIdx - 1] : "i";
@@ -3563,7 +3569,7 @@ export async function extractXPostOrArticleViaFxTwitter(
         quality_signals: qualitySignals,
         extractor_provider: "fxtwitter",
         access_state: "public_full",
-        canonical_url: canonicalStatusUrl,
+        canonical_url: `https://x.com/${screenName}/article/${tweet.id || parsedRef.statusId}`,
         x_content_kind: "x_article",
         x_identity: xIdentity,
       };

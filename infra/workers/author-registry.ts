@@ -52,13 +52,14 @@ const ARTICLE_ACCESS_OR_PAGINATION_QUERY_PARAMS = new Set<string>([
   "redirectedfrom",
 ]);
 
-// v5 revalidates terminal exhaustion stamped before targeted bibliographic discovery used
-// the live-matrix limit-10 editorial genre facets; v4 covered selective evidence scraping
-// and exact per-item byline evidence.
-export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 5 as const;
-// v3 revalidates rows admitted before structured wrong-author evidence failed closed;
-// v2 revalidated registries healed by the fail-open v1 attribution pass.
-export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 3 as const;
+// v6 revalidates discovery state stamped before author-archive HTML recovery required
+// exact per-card author context and rejected invalid recovery evidence; v5 covered the
+// live-matrix limit-10 editorial genre facets, and v4 covered selective evidence scraping.
+export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 6 as const;
+// v4 revalidates rows admitted before mixed weak-positive/wrong-metadata evidence stopped
+// counting as deterministic acceptance or destructive rejection; v3 covered fail-closed
+// structured wrong-author evidence, and v2 revalidated the fail-open v1 attribution pass.
+export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 4 as const;
 
 export type AuthorContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
@@ -102,12 +103,22 @@ export interface RegistryAuthorArticle {
   audio_url?: string | null;
   /** Exact public feed/archive entrance that surfaced this work; internal catalog provenance. */
   evidence_url?: string | null;
+  /** Identity/profile/source page that led to the evidence feed or route. */
+  evidence_source_url?: string | null;
   /**
    * True only when an X/Twitter work was positively verified as a long-form X Article.
    * Legacy registry rows do not carry this marker; ordinary `/status/` posts, replies,
    * reposts, and event notices must be purged instead of being treated as bibliography.
    */
   x_article_verified?: boolean;
+  /** Internal X Article entity id (`tweet.article.id`), distinct from the public seed post id. */
+  x_article_id?: string;
+  /** Public X seed post id used to hydrate and canonicalize the article. */
+  x_source_post_id?: string;
+  /** Articles-only endpoint that enumerated this X article, when applicable. */
+  x_discovery_endpoint?: string;
+  /** Pagination cursor used for the endpoint request that first enumerated this X article. */
+  x_discovery_cursor?: string;
   /** Precision-strategy version at which this work's attribution was positively verified. */
   author_attribution_precision_version?: number;
   /** Precision-strategy version whose evidence pass last failed to fetch this work's page. */
@@ -142,6 +153,8 @@ export interface AuthorRegistryRecord {
   bibliography_continuation_article_count?: number;
   /** Cost guard for bottom-scroll cross-web continuation: last paid attempt start time. */
   bibliography_continuation_attempted_at?: string;
+  /** Whether the current X articles-only enumeration reached a successful terminal page. */
+  x_articles_enumeration_complete?: boolean;
   source: string;
   enrichment_layer: AuthorEnrichmentLayer;
   enrichment_status: AuthorEnrichmentStatus;
@@ -506,6 +519,16 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     (article.evidence_url.trim().startsWith("http://") || article.evidence_url.trim().startsWith("https://"))
       ? article.evidence_url.trim()
       : null;
+  const cleanEvidenceSourceUrl =
+    typeof article.evidence_source_url === "string" &&
+    (article.evidence_source_url.trim().startsWith("http://") || article.evidence_source_url.trim().startsWith("https://"))
+      ? article.evidence_source_url.trim()
+      : null;
+  const cleanXDiscoveryEndpoint =
+    typeof article.x_discovery_endpoint === "string" &&
+    (article.x_discovery_endpoint.trim().startsWith("http://") || article.x_discovery_endpoint.trim().startsWith("https://"))
+      ? article.x_discovery_endpoint.trim()
+      : null;
 
   return {
     title: article.title.trim(),
@@ -523,7 +546,18 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     }),
     audio_url: cleanAudioUrl,
     ...(cleanEvidenceUrl ? { evidence_url: cleanEvidenceUrl } : {}),
+    ...(cleanEvidenceSourceUrl ? { evidence_source_url: cleanEvidenceSourceUrl } : {}),
     ...(article.x_article_verified === true ? { x_article_verified: true } : {}),
+    ...(typeof article.x_article_id === "string" && /^\d{10,25}$/.test(article.x_article_id)
+      ? { x_article_id: article.x_article_id }
+      : {}),
+    ...(typeof article.x_source_post_id === "string" && /^\d{10,25}$/.test(article.x_source_post_id)
+      ? { x_source_post_id: article.x_source_post_id }
+      : {}),
+    ...(cleanXDiscoveryEndpoint ? { x_discovery_endpoint: cleanXDiscoveryEndpoint } : {}),
+    ...(typeof article.x_discovery_cursor === "string" && article.x_discovery_cursor.trim()
+      ? { x_discovery_cursor: article.x_discovery_cursor.trim() }
+      : {}),
     ...(typeof article.author_attribution_precision_version === "number"
       ? { author_attribution_precision_version: article.author_attribution_precision_version }
       : {}),
@@ -545,11 +579,20 @@ function isLegacyUnverifiedXRegistryWork(article: RegistryAuthorArticle): boolea
     title: article.title,
     audioUrl: article.audio_url,
   });
-  if (kind !== "x_article" || article.x_article_verified === true) return false;
+  if (kind !== "x_article") return false;
+  if (article.x_article_verified === true && article.x_article_id) return false;
   try {
-    return !/\/article\//.test(new URL(article.url).pathname.toLowerCase());
+    const parsed = new URL(article.url);
+    // Legacy rows that already carried positive verification remain rehydratable when
+    // their URL contains the source post id. Re-enrichment resolves the internal article
+    // entity id before deciding whether the row survives; malformed/share-only legacy
+    // URLs and rows never positively verified have no safe free resolution path and are purged.
+    const rehydratableLegacyVerified =
+      article.x_article_verified === true &&
+      /^\/[A-Za-z0-9_]{1,15}\/(?:status|article)\/\d{10,25}(?:\/|$)/i.test(parsed.pathname);
+    return !rehydratableLegacyVerified;
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -579,8 +622,8 @@ function isXWorkMismatchedToRecordIdentity(
     audioUrl: article.audio_url,
   });
   if (kind !== "x_article") return false;
-  // X bibliography entries must be attributable to this exact author identity. A structural
-  // `/article/` URL proves long-form type, but not authorship unless its embedded handle matches.
+  // X bibliography entries must be attributable to this exact author identity; the URL path
+  // alone is never positive authorship or long-form evidence.
   return !expectedHandle || urlHandle.toLowerCase() !== expectedHandle.toLowerCase();
 }
 
@@ -604,6 +647,8 @@ export function healAuthorRegistryRecord(
 
   const healedArticles: RegistryAuthorArticle[] = [];
   const healedCanonicalKeys = new Set<string>();
+  const healedXArticleIds = new Set<string>();
+  const healedXSourcePostIds = new Map<string, number>();
   let droppedCount = 0;
   let reclassifiedCount = 0;
 
@@ -639,7 +684,20 @@ export function healAuthorRegistryRecord(
       droppedCount += 1;
       continue;
     }
+    if (normalized.x_article_id && healedXArticleIds.has(normalized.x_article_id)) {
+      droppedCount += 1;
+      continue;
+    }
+    const xSourcePostId = registryArticleXSourcePostId(normalized);
+    const xDuplicateIdx = xSourcePostId ? healedXSourcePostIds.get(xSourcePostId) : undefined;
+    if (xDuplicateIdx !== undefined) {
+      healedArticles[xDuplicateIdx] = mergeRegistryArticlePair(healedArticles[xDuplicateIdx], normalized);
+      droppedCount += 1;
+      continue;
+    }
     if (canonicalKey) healedCanonicalKeys.add(canonicalKey);
+    if (normalized.x_article_id) healedXArticleIds.add(normalized.x_article_id);
+    if (xSourcePostId) healedXSourcePostIds.set(xSourcePostId, healedArticles.length);
     healedArticles.push(normalized);
   }
 
@@ -739,6 +797,68 @@ export function mergePaginationLedgers(input: {
  * (and normalized title), preserving existing item indices for cursor pagination stability
  * and appending genuinely new works up to `maxCount` (default 200).
  */
+function xSourcePostIdFromRegistryUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return null;
+    const match = /^\/[^/]+\/(?:status|article)\/(\d{6,25})\/?$/i.exec(parsed.pathname);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function registryArticleXSourcePostId(article: RegistryAuthorArticle): string | null {
+  return article.x_source_post_id || xSourcePostIdFromRegistryUrl(article.url);
+}
+
+function mergeRegistryArticlePair(
+  prev: RegistryAuthorArticle,
+  norm: RegistryAuthorArticle
+): RegistryAuthorArticle {
+  const mergedAudioUrl = prev.audio_url ?? norm.audio_url;
+  const mergedKind = normalizeAuthorContentKind(
+    prev.content_kind === "article" && norm.content_kind && norm.content_kind !== "article"
+      ? norm.content_kind
+      : prev.content_kind,
+    {
+      url: prev.url,
+      title: prev.title,
+      audioUrl: mergedAudioUrl,
+    }
+  );
+  const preferIncomingUrl =
+    norm.x_article_verified === true &&
+    /\/status\//i.test(prev.url) &&
+    /\/article\//i.test(norm.url);
+  return {
+    ...prev,
+    url: preferIncomingUrl ? norm.url : prev.url,
+    published_at: prev.published_at ?? norm.published_at,
+    summary: prev.summary ?? norm.summary,
+    cover_image_url: prev.cover_image_url ?? norm.cover_image_url,
+    reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
+    audio_url: mergedAudioUrl,
+    content_kind: mergedKind,
+    evidence_url: prev.evidence_url ?? norm.evidence_url,
+    evidence_source_url: prev.evidence_source_url ?? norm.evidence_source_url,
+    x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
+    x_article_id: prev.x_article_id ?? norm.x_article_id,
+    x_source_post_id: prev.x_source_post_id ?? norm.x_source_post_id,
+    x_discovery_endpoint: prev.x_discovery_endpoint ?? norm.x_discovery_endpoint,
+    x_discovery_cursor: prev.x_discovery_cursor ?? norm.x_discovery_cursor,
+    author_attribution_precision_version:
+      Math.max(prev.author_attribution_precision_version ?? 0, norm.author_attribution_precision_version ?? 0) || undefined,
+    author_attribution_evidence_attempted_version:
+      Math.max(
+        prev.author_attribution_evidence_attempted_version ?? 0,
+        norm.author_attribution_evidence_attempted_version ?? 0
+      ) || undefined,
+  };
+}
+
 export async function deduplicateAndMergeArticles(
   existing: ReadonlyArray<RegistryAuthorArticle>,
   incoming: ReadonlyArray<RegistryAuthorArticle>,
@@ -747,6 +867,7 @@ export async function deduplicateAndMergeArticles(
   const cap = Math.max(1, Math.min(MAX_PERSISTED_AUTHOR_ARTICLES, maxCount));
   const merged: RegistryAuthorArticle[] = [];
   const indexByHash = new Map<string, number>();
+  const indexByXSourcePostId = new Map<string, number>();
   const seenTitleKeys = new Set<string>();
 
   for (const raw of existing) {
@@ -755,9 +876,15 @@ export async function deduplicateAndMergeArticles(
     const canonUrl = canonicalizeArticleUrlForDedup(norm.url);
     if (!canonUrl || !norm.title) continue;
     const urlHash = await sha256Hex(canonUrl);
-    if (indexByHash.has(urlHash)) continue;
+    const xSourcePostId = registryArticleXSourcePostId(norm);
+    const duplicateIdx = indexByHash.get(urlHash) ?? (xSourcePostId ? indexByXSourcePostId.get(xSourcePostId) : undefined);
+    if (duplicateIdx !== undefined) {
+      merged[duplicateIdx] = mergeRegistryArticlePair(merged[duplicateIdx], norm);
+      continue;
+    }
     indexByHash.set(urlHash, merged.length);
-    seenTitleKeys.add(`${norm.content_kind}:${norm.title.toLowerCase()}`);
+    if (xSourcePostId) indexByXSourcePostId.set(xSourcePostId, merged.length);
+    if (norm.x_article_verified !== true) seenTitleKeys.add(`${norm.content_kind}:${norm.title.toLowerCase()}`);
     merged.push(norm);
   }
 
@@ -767,46 +894,20 @@ export async function deduplicateAndMergeArticles(
     const canonUrl = canonicalizeArticleUrlForDedup(norm.url);
     if (!canonUrl || !norm.title) continue;
     const urlHash = await sha256Hex(canonUrl);
-    const existingIdx = indexByHash.get(urlHash);
+    const xSourcePostId = registryArticleXSourcePostId(norm);
+    const existingIdx = indexByHash.get(urlHash) ?? (xSourcePostId ? indexByXSourcePostId.get(xSourcePostId) : undefined);
     if (existingIdx !== undefined) {
-      const prev = merged[existingIdx];
-      const mergedAudioUrl = prev.audio_url ?? norm.audio_url;
-      const mergedKind = normalizeAuthorContentKind(
-        prev.content_kind === "article" && norm.content_kind && norm.content_kind !== "article"
-          ? norm.content_kind
-          : prev.content_kind,
-        {
-          url: prev.url,
-          title: prev.title,
-          audioUrl: mergedAudioUrl,
-        }
-      );
-      merged[existingIdx] = {
-        ...prev,
-        published_at: prev.published_at ?? norm.published_at,
-        summary: prev.summary ?? norm.summary,
-        cover_image_url: prev.cover_image_url ?? norm.cover_image_url,
-        reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
-        audio_url: mergedAudioUrl,
-        content_kind: mergedKind,
-        x_article_verified: prev.x_article_verified === true || norm.x_article_verified === true || undefined,
-        author_attribution_precision_version:
-          Math.max(prev.author_attribution_precision_version ?? 0, norm.author_attribution_precision_version ?? 0) || undefined,
-        author_attribution_evidence_attempted_version:
-          Math.max(
-            prev.author_attribution_evidence_attempted_version ?? 0,
-            norm.author_attribution_evidence_attempted_version ?? 0
-          ) || undefined,
-      };
+      merged[existingIdx] = mergeRegistryArticlePair(merged[existingIdx], norm);
       continue;
     }
 
     const titleKey = `${norm.content_kind}:${norm.title.toLowerCase()}`;
-    if (seenTitleKeys.has(titleKey)) continue;
+    if (norm.x_article_verified !== true && seenTitleKeys.has(titleKey)) continue;
     if (merged.length >= cap) break;
 
     indexByHash.set(urlHash, merged.length);
-    seenTitleKeys.add(titleKey);
+    if (xSourcePostId) indexByXSourcePostId.set(xSourcePostId, merged.length);
+    if (norm.x_article_verified !== true) seenTitleKeys.add(titleKey);
     merged.push(norm);
     addedCount += 1;
   }
