@@ -3266,7 +3266,7 @@ function cryptoJitterMs(bound: number): number {
   return Math.floor((buf[0] / 0xffffffff) * bound);
 }
 
-async function discoverSubstackArchiveApiArticles(
+export async function discoverSubstackArchiveApiArticles(
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
