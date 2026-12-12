@@ -81,6 +81,7 @@ import {
   normalizeAuthorContentKind,
   normalizeAuthorKeyName,
   normalizeRegistryArticle,
+  registryArticleXSourcePostId,
   normalizeRegistryDomain,
   parseAuthorContentKindFilter,
   processAuthorEnrichQueueBatch,
@@ -12788,13 +12789,17 @@ export async function handleAuthorArticlesPage(
   );
   // Deduplication prioritizes verified X works for capacity. Restore the
   // pagination order so a newly admitted work cannot jump behind the cursor.
+  const pageKey = (item: ResolvedAuthorArticle): string => {
+    const postId = registryArticleXSourcePostId(item);
+    return postId ? "x-post:" + postId : canonicalizeArticleUrlForDedup(item.url) || item.url;
+  };
   const pageOrder = new Map<string, number>();
   for (const item of [...existingArticles, ...incomingArchiveArticles, ...continuationIncomingArticles]) {
-    const key = canonicalizeArticleUrlForDedup(item.url) || item.url;
+    const key = pageKey(item);
     if (!pageOrder.has(key)) pageOrder.set(key, pageOrder.size);
   }
   const mergedArticles = continuationMerge.merged
-    .map(article => ({ article, order: pageOrder.get(canonicalizeArticleUrlForDedup(article.url) || article.url) ?? pageOrder.size }))
+    .map(article => ({ article, order: pageOrder.get(pageKey(article)) ?? pageOrder.size }))
     .sort((a, b) => a.order - b.order)
     .map(({ article }) => article);
   const continuationAddedCount = continuationMerge.addedCount;
@@ -12854,7 +12859,18 @@ export async function handleAuthorArticlesPage(
   });
 
   const updatedFiltered = filterByKind(updatedRecord.articles);
-  const slice = updatedFiltered.slice(offset, offset + limit);
+  // A canonical merge can prepend another profile's works. Resume at the
+  // first unread item and advance over the previously served prefix even
+  // when it now appears in the middle of the canonical bibliography.
+  const served = new Set(cachedFiltered.slice(0, offset).map(pageKey));
+  const slice: ResolvedAuthorArticle[] = [];
+  let nextIndex = 0;
+  for (; nextIndex < updatedFiltered.length; nextIndex++) {
+    const item = updatedFiltered[nextIndex];
+    if (served.has(pageKey(item))) continue;
+    if (slice.length === limit) break;
+    slice.push(item);
+  }
   const catalogAdvanced = updatedRecord.articles.length > existingArticles.length;
   const continuationHasMore =
     shouldRunContinuationDiscovery &&
@@ -12879,11 +12895,11 @@ export async function handleAuthorArticlesPage(
   const xTerminalClosure =
     xInlinePositiveClosure &&
     (updatedRecord.next_archive_urls ?? []).length === 0 &&
-    updatedFiltered.length <= offset + slice.length;
+    updatedFiltered.length <= nextIndex;
   const exactFrontierAfterFetch =
     !xTerminalClosure &&
     slice.length > 0 &&
-    updatedFiltered.length === offset + slice.length &&
+    updatedFiltered.length === nextIndex &&
     continuationKindAllowed &&
     continuationChannelAvailable &&
     updatedRecord.bibliography_exhausted !== true &&
@@ -12892,18 +12908,18 @@ export async function handleAuthorArticlesPage(
     canRunContinuationDiscovery(updatedRecord.articles.length);
   const hasMore =
     !xTerminalClosure &&
-    (updatedFiltered.length > offset + slice.length ||
+    (updatedFiltered.length > nextIndex ||
       continuationHasMore ||
       continuationRetryable ||
       exactFrontierAfterFetch ||
       ((updatedRecord.next_archive_urls ?? []).length > 0 &&
         updatedRecord.articles.length < MAX_PERSISTED_AUTHOR_ARTICLES));
-  const advancedFilteredCursor = String(offset + slice.length);
+  const advancedFilteredCursor = String(nextIndex);
   const nextCursor = hasMore
-    ? continuationRetryable && slice.length === 0 && updatedFiltered.length <= offset
-      ? `v2:${offset}:${updatedRecord.articles.length}`
-      : slice.length === 0 && continuationHasMore && updatedFiltered.length <= offset
-        ? `v2:${offset}:${updatedRecord.articles.length}`
+    ? continuationRetryable && slice.length === 0 && updatedFiltered.length <= nextIndex
+      ? `v2:${nextIndex}:${updatedRecord.articles.length}`
+      : slice.length === 0 && continuationHasMore && updatedFiltered.length <= nextIndex
+        ? `v2:${nextIndex}:${updatedRecord.articles.length}`
         : advancedFilteredCursor
     : null;
   const { contentKinds, sourceDomains } = computeAuthorArticleFacets(updatedRecord.articles);

@@ -1034,7 +1034,7 @@ function xSourcePostIdFromRegistryUrl(rawUrl: string | null | undefined): string
   }
 }
 
-function registryArticleXSourcePostId(article: RegistryAuthorArticle): string | null {
+export function registryArticleXSourcePostId(article: RegistryAuthorArticle): string | null {
   return article.x_source_post_id || xSourcePostIdFromRegistryUrl(article.url);
 }
 

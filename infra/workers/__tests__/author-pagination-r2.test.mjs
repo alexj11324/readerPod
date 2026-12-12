@@ -2145,9 +2145,41 @@ it("uses the canonical bibliography for both pagination and Django after a save-
   assert.equal(page.author_id, winner.author_id);
   assert.equal(page.article_count, 3);
   assert.equal(page.works_snapshot_hash, saved.works_snapshot_hash);
-  assert.equal(page.articles[0].url, saved.articles[1].url);
+  assert.equal(page.articles[0].url, winner.articles[0].url);
   assert.equal(page.next_cursor, "2");
   assert.equal(upserts.length, 1);
   assert.equal(upserts[0].author_id, winner.author_id);
   assert.deepEqual(upserts[0].articles.map(a => a.url), saved.articles.map(a => a.url));
+});
+
+it("keeps the read position when a verified X status is upgraded to an article URL", async () => {
+  const bucket = createMemoryR2();
+  const env = { CONTENT_BUCKET: bucket };
+  const id = "cccccccc-1111-2222-3333-000000000000";
+  const now = new Date().toISOString();
+  const post = "1900000000000000123";
+  const work = makeSampleArticle(1, {
+    url: "https://x.com/ada_writer/status/" + post, content_kind: "x_article",
+    x_article_verified: true, x_source_post_id: post, x_article_id: "1900000000000000456",
+  });
+  const upgraded = { ...work, url: "https://x.com/ada_writer/article/" + post };
+  const fresh = makeSampleArticle(2);
+  await saveAuthorRegistryRecord(env, {
+    schema_version: 2, author_id: id, domain: "outlet-a.example", display_name: "Ada Writer",
+    normalized_name: "ada writer", same_as: ["https://x.com/ada_writer"], is_personal_site: false,
+    articles: [work], article_count: 1, fetched_page_urls: [],
+    next_archive_urls: ["https://outlet-a.example/author/ada-writer?page=2"],
+    cached_at: now, updated_at: now, enrichment_status: "partial",
+  });
+  const response = await handleAuthorArticlesPage(
+    new Request("https://api.readerpod.app/v1/authors/" + id + "/articles?cursor=1&limit=1&kind=all"),
+    id, undefined, env, {
+      pageFetcher: async pageUrl => ({
+        pageUrl, finalUrl: pageUrl, articles: [fresh, upgraded], discoveredNextUrls: [], method: "custom_hook",
+      }),
+    });
+  const page = await response.json();
+  const saved = await (await bucket.get(authorRegistryByIdKey(id))).json();
+  assert.deepEqual(saved.articles.map(a => a.url), [upgraded.url, fresh.url]);
+  assert.deepEqual(page.articles.map(a => a.url), [fresh.url]);
 });
