@@ -113,3 +113,5 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 ### Operator refresh (#12)
 
 - [x] Add discover_free_refresh consumer, isolated snapshot, selective catalog sync and regression tests.
+
+- [x] Verify Jev-only refresh and incremental public author decisions.

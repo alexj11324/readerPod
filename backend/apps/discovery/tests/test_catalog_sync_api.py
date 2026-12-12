@@ -1158,3 +1158,103 @@ def test_free_refresh_keeps_item_errors_retryable(catalog_sync_client):
     assert response.json()["blocked_items"] == 0
     assert response.json()["items_upserted"] == 0
     assert not CatalogItem.objects.exists()
+
+
+_PENDING = "/discover/catalog/author-pending?since=2026-12-10T01:05:00Z"
+_AUTH = {"X-Worker-Secret": "test-catalog-worker-secret"}
+_BATCH = "/discover/catalog/upsert-batch"
+
+
+def _unassessed_catalog_payload(url):
+    payload = _payload(url, cover=None)
+    payload["items"][0] = {
+        key: value for key, value in payload["items"][0].items() if not key.startswith("jev_")
+    }
+    return payload
+
+
+def test_author_pending_scope_auth_and_limit(catalog_sync_client):
+    assert catalog_sync_client.get(_PENDING).status_code == 401
+    assert catalog_sync_client.get("/discover/catalog/author-pending", headers=_AUTH).status_code == 422
+    payload = _unassessed_catalog_payload("https://www.bbc.com/news/articles/pending")
+    payload["items"] = [
+        dict(payload["items"][0], canonical_url=f"https://www.bbc.com/news/articles/pending-{i}",
+             discovered_at=f"2026-12-10T01:05:{i:02d}Z", title=str(i))
+        for i in range(59)
+    ]
+    assert catalog_sync_client.post(_BATCH, headers=_AUTH, json=payload).json()["items_upserted"] == 59
+    assert catalog_sync_client.get(_PENDING, headers=_AUTH).json() == {"items": []}
+    rows = CatalogItem.objects
+    rows.update(rights_basis="author_feed_or_archive_metadata_only")
+    rows.filter(title="58").update(is_dead_link=True)
+    rows.filter(title="57").update(is_suppressed=True)
+    rows.filter(title="56").update(rights_state=CatalogItem.RightsState.WITHDRAWN)
+    rows.filter(title="55").update(ranking_features={"jev_assessed_at": "2026-12-10T01:06:00Z"})
+    rows.filter(title="54").update(quality_score_source="jev:v1")
+    rows.filter(title="53").update(discovered_at=datetime(2026, 12, 9, tzinfo=UTC))
+    CanonicalArticle.objects.filter(title="52").update(visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
+    ArticleDecision.objects.create(catalog_item=rows.get(title="51"), idempotency_key="already-done")
+    items = catalog_sync_client.get(_PENDING, headers=_AUTH).json()["items"]
+    assert [item["title"] for item in items] == [str(i) for i in range(50, 0, -1)]
+    assert set(items[0]) == {
+        "canonical_url", "title", "summary", "source_slug", "source_name", "source_domain", "content_kind", "topics",
+    }
+    assert items[0]["source_slug"] == "author-bibliography"
+    DiscoverySource.objects.update(is_withdrawn=True)
+    assert catalog_sync_client.get(_PENDING, headers=_AUTH).json() == {"items": []}
+
+
+@pytest.mark.parametrize("author_work", [True, False])
+def test_jev_refresh_is_additive_and_immutable_on_retry(catalog_sync_client, author_work):
+    url = "https://www.bbc.com/news/articles/add-assessment"
+    seed = _unassessed_catalog_payload(url)
+    seed["items"][0].update(summary="", topics=["curated"])
+    assert catalog_sync_client.post(_BATCH, headers=_AUTH, json=seed).json()["items_upserted"] == 1
+    if author_work:
+        CatalogItem.objects.update(rights_basis="author_feed_or_archive_metadata_only")
+        assert len(catalog_sync_client.get(_PENDING, headers=_AUTH).json()["items"]) == 1
+    before = CatalogItem.objects.values().get()
+    source = DiscoverySource.objects.values().get()
+    payload = _payload(url)
+    payload["sync_key"] = "jev-refresh:1"
+    payload["run"] = _edge_run_payload("2026-12-10T05:00:00Z")
+    if author_work:
+        payload["sources"] = []
+    else:
+        payload["sources"][0]["name"] = "Overwrite"
+    item = payload["items"][0]
+    item.update(
+        source_slug="author-bibliography" if author_work else item["source_slug"],
+        title="Overwrite", author_name="Another Writer", source_name="Other", summary="Overwrite",
+        topics=["curated", "science"], jev_primary_topic="science", jev_secondary_topics=["tech"],
+        jev_evidence_hash="b" * 64, jev_answers=_complete_jev_answers(),
+    )
+    assert catalog_sync_client.post(_BATCH, headers=_AUTH, json=payload).json()["items_upserted"] == 1
+    after = CatalogItem.objects.values().get()
+    assert after["topics"] == ["curated", "science", "tech"]
+    assert after["quality_score"] == pytest.approx(0.86)
+    assert after["ranking_features"]["jev_intel_version"] == "article_intel_v2"
+    for key, value in before.items():
+        if key not in {"topics", "quality_score", "quality_score_source", "ranking_features"}:
+            assert after[key] == value, key
+    assert before["ranking_features"].items() <= after["ranking_features"].items()
+    assert DiscoverySource.objects.values().get() == source
+    assert not DiscoverDailyRunLedger.objects.exists()
+    assert catalog_sync_client.get(_PENDING, headers=_AUTH).json() == {"items": []}
+    decision = ArticleDecision.objects.values().get()
+    assert decision["primary_topic"] == "science"
+    item.update(jev_composite_score=0.01, jev_evidence_hash="a" * 64, topics=["unrelated"])
+    assert catalog_sync_client.post(_BATCH, headers=_AUTH, json=payload).json()["items_upserted"] == 1
+    assert CatalogItem.objects.values().get() == after
+    assert ArticleDecision.objects.values().get() == decision
+
+
+def test_jev_refresh_new_item_keeps_regular_projection_and_skips_daily_ledger(catalog_sync_client):
+    payload = _payload("https://www.bbc.com/news/articles/jev-new")
+    payload["sync_key"] = "jev-refresh:new"
+    payload["run"] = _edge_run_payload("2026-12-10T05:00:00Z")
+    payload["items"][0].update(jev_answers=_complete_jev_answers(), jev_evidence_hash="c" * 64)
+    assert catalog_sync_client.post(_BATCH, headers=_AUTH, json=payload).json()["items_upserted"] == 1
+    assert CatalogItem.objects.get().ranking_features["edge_sync_key"] == payload["sync_key"]
+    assert ArticleDecision.objects.count() == 1
+    assert not DiscoverDailyRunLedger.objects.exists()

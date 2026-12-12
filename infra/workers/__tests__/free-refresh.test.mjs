@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runFreeRefresh } from "../free-refresh.ts";
+import { runFreeRefresh, runJevRefresh } from "../free-refresh.ts";
 
 test("free refresh requires directory, isolates bindings, resumes selective outbox and preserves daily catalog", async t => {
   const store = new Map(), sent = [];
@@ -42,4 +42,99 @@ test("free refresh requires directory, isolates bindings, resumes selective outb
   assert.equal(JSON.parse(store.get("discover/free-refresh/job/complete.json")).tagged, 1);
   assert.equal(store.has("discover/catalog_v1.json"), false);
   assert.equal([...store.keys()].some(k => k.startsWith("discover/daily-run/")), false);
+});
+
+function jevFixture(t) {
+  const store = new Map(), sent = [], calls = [], forbidden = [];
+  const env = {
+    WORKER_SHARED_SECRET: "test", BACKEND_ORIGIN: "https://backend.example",
+    CF_AIG_GATEWAY_ID: "test-gateway", CF_AIG_TOKEN: "gateway",
+    FIRECRAWL_API_KEY: "forbidden", CF_AIG_FIRECRAWL_PROVIDER: "firecrawl",
+    PUBLISHER_BRAND_FIRECRAWL_ENABLED: "true",
+    IMPORT_QUEUE: { async send(message) { sent.push(message); } },
+    CONTENT_BUCKET: {
+      async put(key, value) { store.set(key, value); },
+      async get(key) { return store.has(key) ? { json: async () => JSON.parse(store.get(key)) } : null; },
+    },
+    AI: { async run(model, { state }, options) {
+      calls.push([model, options.gateway.id]);
+      const answers = {};
+      for (const key of Object.keys(state.articles)) {
+        for (const [field, choice] of Object.entries({
+          content_format: "standalone_essay_or_report", primary_topic: "science", timeliness_type: "evergreen_deep",
+        })) {
+          answers[key + "_" + field] = { type: "choice", choice, confidence: 0.95, probabilities: { [choice]: 0.95 } };
+        }
+        for (const field of ["is_standalone_reading", "has_substantive_information", "fits_canonical_topic",
+          "is_promotional_dominant", "is_seo_filler_or_repetitive"]) {
+          answers[key + "_" + field] = { type: "noul", noul: /promotional|seo/.test(field) ? 0.01 : 0.96 };
+        }
+        answers[key + "_substantive_depth_score"] = { type: "score", score: 2.8, confidence: 0.95 };
+      }
+      return { model: "jev-1.14.0", answers, usage: { input_tokens: 1500, output_tokens: 0 } };
+    } },
+  };
+  t.mock.method(globalThis, "fetch", async input => {
+    const url = String(input.url || input);
+    if (/firecrawl|gateway\.ai\.cloudflare|typesafe\.ai/i.test(url)) forbidden.push(url);
+    if (url.startsWith(env.BACKEND_ORIGIN)) return Response.json({ sources: [{
+      slug: "fixture", name: "Fixture", domain: "fixture.example",
+      feed_url: "https://fixture.example/feed", topics: ["history"], is_active: true,
+    }] });
+    if (url !== "https://fixture.example/feed") return new Response(null, { status: 304 });
+    return new Response("<rss><channel><item><title>The deep history of early stars and the origin of the universe</title><link>https://fixture.example/p/stars</link><author>Angela Smith</author></item></channel></rss>");
+  });
+  return { env, store, sent, calls, forbidden };
+}
+
+test("Jev refresh isolates paid calls, accounts once, and replays only its own selective outbox", async t => {
+  const { env, store, sent, calls, forbidden } = jevFixture(t);
+  store.set("discover/free-refresh/job/complete.json", "{}");
+  const offline = { ...env, IMPORT_QUEUE: { async send() { throw new Error("offline"); } } };
+  await assert.rejects(runJevRefresh(offline, "job"), /jev_refresh_outbox_failed/);
+  const prefix = "discover/jev-refresh/job/";
+  const snapshot = JSON.parse(store.get(prefix + "snapshot.json"));
+  assert.equal(snapshot.jev_enriched_count, 1);
+  assert.equal(snapshot.items[0].jev_primary_topic, "science");
+  assert.deepEqual(calls, [["typesafe/jev-1.14.0", "test-gateway"]]);
+  const budget = [...store.keys()].find(key => key.startsWith("discover/jev-budget/"));
+  assert.equal(JSON.parse(store.get(budget)).calls, 1);
+  await runJevRefresh({ ...env, AI: undefined }, "job");
+  await runJevRefresh(env, "job");
+  assert.deepEqual(sent.map(m => [m.kind, m.sync_key]), [["discover_catalog_pg_sync", "jev-refresh:job:0"]]);
+  assert.deepEqual(JSON.parse(store.get(prefix + "complete.json")).keys, ["jev-refresh:job:0"]);
+  assert.equal(store.has("discover/catalog_v1.json"), false);
+  assert.deepEqual(forbidden, []);
+  assert.equal(calls.length, 1);
+});
+
+test("Jev refresh enforces configuration and operator spending limits", async t => {
+  const { env, store, calls, forbidden } = jevFixture(t);
+  await assert.rejects(runJevRefresh({ ...env, AI: undefined }, "missing"), /jev_refresh_unconfigured/);
+  for (const [id, limits] of Object.entries({
+    kill: { COST_KILL_SWITCH: "true" },
+    month: { JEV_MONTHLY_BUDGET_USD: "0" },
+    action: { EDGE_ACTION_BUDGET_CAP_MICROUSD: "0" },
+  })) {
+    await runJevRefresh({ ...env, ...limits }, id);
+    const report = JSON.parse(store.get("discover/jev-refresh/" + id + "/complete.json"));
+    assert.equal(report.jev_enriched_count, 0);
+    assert.match(report.jev_last_error, /budget|kill_switch|cap/);
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(forbidden, []);
+});
+
+test("Jev refresh reuses current assessments without replacing the daily catalog", async t => {
+  const { env, store, calls, forbidden } = jevFixture(t);
+  await runJevRefresh(env, "prior");
+  const prior = store.get("discover/jev-refresh/prior/snapshot.json");
+  store.set("discover/catalog_v1.json", prior);
+  await runJevRefresh(env, "next");
+  const report = JSON.parse(store.get("discover/jev-refresh/next/complete.json"));
+  assert.equal(report.jev_total_assessed_count, 1);
+  assert.equal(report.jev_enriched_count, 0);
+  assert.equal(store.get("discover/catalog_v1.json"), prior);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(forbidden, []);
 });

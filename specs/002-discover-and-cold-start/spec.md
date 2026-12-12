@@ -221,3 +221,7 @@ This contract applies only to sources eligible for historical acquisition. The S
 ### Operator refresh (#12)
 
 An operator can request a free refresh of all active public sources. Apply source topic rules without AI, paid fallback or downstream enrichment. Preserve the daily catalog and submit new URLs to the existing PostgreSQL outbox.
+
+### Jev-only operator analysis (#12)
+
+Permit Jev within its shared budget for operator media and recent public author catalog candidates. Never use Firecrawl. Skip already assessed works, preserve prior metadata and honor withdrawals.

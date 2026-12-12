@@ -107,3 +107,5 @@ No Constitution violations requiring exception justification. Personalization in
 ### Operator refresh (#12)
 
 Use a queue-only trigger. Require the source directory and lifecycle data, isolate fetch bindings and persist a separate R2 snapshot for replay.
+
+Use the existing Jev batch classifier, isolated queue bindings and internal catalog sync for incremental decisions.

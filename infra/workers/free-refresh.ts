@@ -1,19 +1,35 @@
 import { refreshDiscoverCatalog, type DiscoverEnv, type DiscoverCatalogSnapshot } from "./discover";
+import { isJevConfigured } from "./jev";
 import { enqueueDiscoverCatalogPgSync, isDiscoverCatalogPgSyncConfigured } from "./discover-catalog-sync";
 
 export interface FreeRefreshMessage {
   kind: "discover_free_refresh";
 }
 
+export interface JevRefreshMessage {
+  kind: "discover_jev_refresh";
+}
+
 // Operator-only queue. Never accept URLs, credentials or provider flags from the message.
 export async function runFreeRefresh(env: DiscoverEnv, id: string): Promise<void> {
+  return runIsolatedRefresh(env, id, "free");
+}
+
+export async function runJevRefresh(env: DiscoverEnv, id: string): Promise<void> {
+  return runIsolatedRefresh(env, id, "jev");
+}
+
+async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "jev"): Promise<void> {
   const bucket = env.CONTENT_BUCKET;
-  if (!bucket || !isDiscoverCatalogPgSyncConfigured(env) || !id) throw new Error("free_refresh_unconfigured");
-  const prefix = "discover/free-refresh/" + encodeURIComponent(id);
+  if (!bucket || !isDiscoverCatalogPgSyncConfigured(env) || !id) throw new Error(`${mode}_refresh_unconfigured`);
+  const prefix = `discover/${mode}-refresh/${encodeURIComponent(id)}`;
   if (await bucket.get(prefix + "/complete.json")) return;
   const key = prefix + "/snapshot.json";
   const saved = await bucket.get(key);
-  // Allowlist bindings. No provider keys, queue, bucket or AI binding during collection.
+  // Replay a persisted result without new paid calls, even if the binding has since been removed.
+  if (!saved && mode === "jev" && !isJevConfigured(env)) throw new Error("jev_refresh_unconfigured");
+  // Never pass queues, Firecrawl credentials or shared AI Gateway tokens to collection.
+  // Jev uses its approved default model/endpoint and the same budget controls as daily discovery.
   const snapshot = saved ? await saved.json<DiscoverCatalogSnapshot>() : await refreshDiscoverCatalog({
     DJANGO_BACKEND: env.DJANGO_BACKEND,
     BACKEND_ORIGIN: env.BACKEND_ORIGIN,
@@ -21,14 +37,27 @@ export async function runFreeRefresh(env: DiscoverEnv, id: string): Promise<void
     INTERNAL_WORKER_SECRET: env.INTERNAL_WORKER_SECRET,
     EXTRACTION_DOMAIN_BLOCKLIST: env.EXTRACTION_DOMAIN_BLOCKLIST,
     EXTRACTION_BLOCKLIST_EXTRA: env.EXTRACTION_BLOCKLIST_EXTRA,
+    ...(mode === "jev" ? {
+      CONTENT_BUCKET: bucket,
+      AI: env.AI,
+      TYPESAFE_API_KEY: env.TYPESAFE_API_KEY,
+      CF_AIG_GATEWAY_ID: env.CF_AIG_GATEWAY_ID,
+      CF_AI_GATEWAY_ID: env.CF_AI_GATEWAY_ID,
+      JEV_MONTHLY_BUDGET_USD: env.JEV_MONTHLY_BUDGET_USD,
+      COST_KILL_SWITCH: env.COST_KILL_SWITCH,
+      EDGE_ACTION_BUDGET_CAP_MICROUSD: env.EDGE_ACTION_BUDGET_CAP_MICROUSD,
+    } : {}),
   }, undefined, undefined, { isolated: true, enrichCovers: false });
-  if (!snapshot.items.length || snapshot.jev_route_mode !== "unconfigured") throw new Error("invalid_free_snapshot");
+  const routeValid = mode === "free"
+    ? snapshot.jev_route_mode === "unconfigured"
+    : snapshot.jev_route_mode === "cloudflare_ai_binding" || snapshot.jev_route_mode === "direct";
+  if (!snapshot.items.length || !routeValid) throw new Error(`invalid_${mode}_snapshot`);
   if (!saved) await bucket.put(key, JSON.stringify(snapshot));
   // Selective outboxes avoid replacing the daily ledger. Bound canonical URL lists for Queues.
   const keys: string[] = [];
   for (let i = 0; i < snapshot.items.length; i += 25) {
     const items = snapshot.items.slice(i, i + 25);
-    const sync_key = "free-refresh:" + id + ":" + i;
+    const sync_key = `${mode}-refresh:${id}:${i}`;
     keys.push(sync_key);
     const marker = prefix + "/queued-" + i + ".json";
     if (await bucket.get(marker)) continue;
@@ -36,7 +65,7 @@ export async function runFreeRefresh(env: DiscoverEnv, id: string): Promise<void
       sync_key, run_date: snapshot.generated_at.slice(0, 10),
       canonical_urls: items.map(item => item.canonical_url),
     }, { capturedItems: items });
-    if (!sent) throw new Error("free_refresh_outbox_failed");
+    if (!sent) throw new Error(`${mode}_refresh_outbox_failed`);
     await bucket.put(marker, JSON.stringify({ sync_key }));
   }
   const { items, ...stats } = snapshot;
