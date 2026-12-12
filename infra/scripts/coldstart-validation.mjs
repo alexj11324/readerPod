@@ -1,0 +1,708 @@
+import { createHash } from "node:crypto";
+// Local cold-start validation driver for Issue #12.
+//
+// Runs the REAL cold-start selection + enrichment pipeline end-to-end against live
+// sources (no mocks): discovery channels -> selection -> per-author enrichment ->
+// admission report. Cloudflare R2/Queue bindings are emulated in-process; a
+// file-backed R2 store reproduces warm/cold cache behavior honestly.
+//
+// Usage (from infra/):
+//   node --import ./workers/__tests__/ts-loader.mjs scripts/coldstart-validation.mjs
+//
+// Environment knobs:
+//   COLD_START_R2_STORE_PATH   file-backed R2 store to load before the run (warm mode);
+//                              omit for a fresh cold-start.
+//   COLD_START_R2_PATH         where to dump the resulting R2 store after the run.
+//   COLD_START_SUMMARY_PATH    where to write the final summary JSON.
+//   COLD_START_PROGRESS_PATH   where to write periodic progress JSON.
+//   COLD_START_VALIDATION_WORKERS  enrichment concurrency (default 4).
+//   COLD_START_VALIDATION_NAMES    pipe-separated entries, each "Name@domain" or
+//                                  "Display Name (@handle)@x.com"; when set,
+//                              skips selection and enriches just those authors
+//                              (single-author regression mode).
+//   COLD_START_TRIGGER         trigger label recorded on enrich jobs
+//                              (default "cold_start"; use "incomplete_revalidate" for retry waves).
+
+import fs from "node:fs";
+import { beginDelivery, enrichmentTimingKey, MAX_QUEUE_RETRIES, queuedMessage } from "./validation-queue.mjs";
+import { authorRegistryByCompositeKey } from "../workers/author-registry.ts";
+import {
+  AUTHOR_COLD_START_MANIFEST_PREFIX,
+  buildColdStartAdmissionReport,
+  processAuthorColdStartQueueMessage,
+  enqueueColdStartInitialAndRevalidate,
+} from "../workers/author-cold-start.ts";
+import { handleAuthorEnrichQueue, substackWalkTelemetryByDomain } from "../workers/authors.ts";
+
+function loadStore(path) {
+  if (!path || !fs.existsSync(path)) return new Map();
+  const raw = JSON.parse(fs.readFileSync(path, "utf8"));
+  return new Map(Object.entries(raw.objects || {}));
+}
+
+function dumpStore(store, path) {
+  fs.writeFileSync(path, JSON.stringify({ objects: Object.fromEntries(store) }));
+}
+
+function createFileBackedR2Bucket(store) {
+  const encode = async (value) => {
+    if (typeof value === "string") return Buffer.from(value, "utf8").toString("base64");
+    if (value instanceof ArrayBuffer) return Buffer.from(value).toString("base64");
+    if (value instanceof Uint8Array) return Buffer.from(value).toString("base64");
+    if (value && typeof value.getReader === "function") {
+      const chunks = [];
+      const reader = value.getReader();
+      for (;;) {
+        const { done, value: chunk } = await reader.read();
+        if (done) break;
+        chunks.push(Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks).toString("base64");
+    }
+    return Buffer.from(String(value), "utf8").toString("base64");
+  };
+  const makeObject = (key, entry) => ({
+    key,
+    size: Buffer.from(entry.value, "base64").length,
+    etag: entry.etag || "",
+    uploaded: new Date(entry.uploaded || Date.now()),
+    httpMetadata: entry.httpMetadata || {},
+    customMetadata: entry.customMetadata || {},
+    async text() {
+      return Buffer.from(entry.value, "base64").toString("utf8");
+    },
+    async json() {
+      return JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+    },
+    async arrayBuffer() {
+      const buf = Buffer.from(entry.value, "base64");
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  });
+  let etagCounter = 0;
+  const nextEtag = () => `etag-${Date.now().toString(36)}-${(etagCounter += 1)}`;
+  return {
+    async put(key, value, options = {}) {
+      // Real R2 conditional-write semantics, ATOMIC emulation: encode FIRST, then the
+      // condition check + store.set run synchronously in one continuation — no await
+      // between read-check and write, or two concurrent writers both pass CAS before
+      // either writes and the harness false-passes exactly the race it must prove.
+      const encoded = await encode(value);
+      const existing = store.get(key);
+      const onlyIf = options.onlyIf || null;
+      if (onlyIf) {
+        const conditions = Array.isArray(onlyIf) ? onlyIf : [onlyIf];
+        for (const cond of conditions) {
+          if (!cond || typeof cond !== "object") continue;
+          if (typeof cond.etagMatches === "string") {
+            if (!existing || existing.etag !== cond.etagMatches) return null;
+          }
+          if (cond.etagDoesNotMatch === "*" || (typeof cond.ifNoneMatch === "string" && cond.ifNoneMatch === "*")) {
+            if (existing) return null;
+          }
+        }
+      }
+      // Headers form: new Headers({"if-none-match":"*"}) — Workers accepts Headers instances.
+      if (onlyIf instanceof Object && typeof onlyIf.get === "function") {
+        if (onlyIf.get("if-none-match") === "*" && existing) return null;
+      }
+      store.set(key, {
+        value: encoded,
+        uploaded: new Date().toISOString(),
+        etag: nextEtag(),
+        httpMetadata: options.httpMetadata || {},
+        customMetadata: options.customMetadata || {},
+      });
+      return makeObject(key, store.get(key));
+    },
+    async get(key) {
+      const entry = store.get(key);
+      return entry ? makeObject(key, entry) : null;
+    },
+    async head(key) {
+      const entry = store.get(key);
+      return entry ? makeObject(key, entry) : null;
+    },
+    async delete(keys) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) store.delete(key);
+    },
+    async list(options = {}) {
+      const prefix = options.prefix || "";
+      // Honest key-based cursor pagination: production R2 paginates, and any consumer that
+      // follows cursors (the reconciliation sweep included) must see ALL pages in the harness
+      // — otherwise >1000-key matrices silently measure only the first page.
+      const allKeys = [...store.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const limit = options.limit || 1000;
+      const startIdx = options.cursor ? allKeys.findIndex((k) => k > options.cursor) : 0;
+      const start = startIdx === -1 ? allKeys.length : startIdx;
+      const limited = allKeys.slice(start, start + limit);
+      const hasMore = start + limit < allKeys.length;
+      return {
+        objects: limited.map((key) => makeObject(key, store.get(key))),
+        truncated: hasMore,
+        cursor: hasMore && limited.length > 0 ? limited[limited.length - 1] : "",
+      };
+    },
+  };
+}
+
+// --- Cost/latency instrumentation ---------------------------------------------------------
+// Harness-level global fetch wrap: the worker-side cold-start/enrichment chain is the system
+// under test — zeros in matrix cost rows must mean the instrumented chain really made zero
+// provider calls, never that the overlay script didn't make them.
+const fetchStats = {
+  active: true,
+  requests_total: 0,
+  by_host: {},
+  by_status_class: { "2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, error: 0 },
+  elapsed_ms_total: 0,
+};
+const perSeedEnrichMs = new Map(); // seedKey -> elapsed wall-clock ms (last attempt)
+const _origFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const started = Date.now();
+  const host = (() => { try { return new URL(typeof input === "string" ? input : input.url).host; } catch { return "unknown"; } })();
+  try {
+    const resp = await _origFetch(input, init);
+    const cls = `${Math.floor(resp.status / 100)}xx`;
+    fetchStats.requests_total += 1;
+    fetchStats.by_host[host] = (fetchStats.by_host[host] || 0) + 1;
+    fetchStats.by_status_class[cls] = (fetchStats.by_status_class[cls] || 0) + 1;
+    fetchStats.elapsed_ms_total += Date.now() - started;
+    return resp;
+  } catch (err) {
+    fetchStats.requests_total += 1;
+    fetchStats.by_host[host] = (fetchStats.by_host[host] || 0) + 1;
+    fetchStats.by_status_class.error = (fetchStats.by_status_class.error || 0) + 1;
+    fetchStats.elapsed_ms_total += Date.now() - started;
+    throw err;
+  }
+};
+
+async function main() {
+  const startedAt = Date.now();
+  const { execSync } = await import("node:child_process");
+  const gitHead = (() => { try { return execSync("git rev-parse HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
+  const gitBranch = (() => { try { return execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
+  const gitDirty = gitHead ? !!execSync("git status --porcelain", { encoding: "utf8" }).trim() : null;
+  const seedBindings = new Map();
+  const deliveries = {};
+  const deliveryEvents = [];
+  const firstDeliveries = {};
+  const redeliveries = {};
+  let deadLettered = 0;
+  let batchErrors = 0;
+
+  const storePath = process.env.COLD_START_R2_STORE_PATH || "";
+  const outR2Path = process.env.COLD_START_R2_PATH || "/tmp/coldstart-validation-r2.json";
+  const summaryPath = process.env.COLD_START_SUMMARY_PATH || "/tmp/coldstart-validation-summary.json";
+  const progressPath = process.env.COLD_START_PROGRESS_PATH || "/tmp/coldstart-validation-progress.json";
+  const workerCount = Math.max(1, Number(process.env.COLD_START_VALIDATION_WORKERS || 4));
+  const namesSpec = (process.env.COLD_START_VALIDATION_NAMES || "").trim();
+  const trigger = process.env.COLD_START_TRIGGER || "cold_start";
+  const warmStore = loadStore(storePath);
+  const freeOnly = Boolean(namesSpec || (storePath && trigger === "incomplete_revalidate"));
+  const jevKeyPresent = Boolean(process.env.TYPESAFE_API_KEY?.trim());
+
+  const env = {
+    CONTENT_BUCKET: createFileBackedR2Bucket(warmStore),
+    WORKER_SHARED_SECRET: process.env.WORKER_SHARED_SECRET || "local-validation-secret",
+    // Jev transport propagation: the healing chain reads isJevConfigured(env) — without these
+    // the harness silently exercises the no-model deterministic path even when a real key exists.
+    // transparency: the run summary records which mode actually executed.
+    ...(process.env.TYPESAFE_API_KEY ? { TYPESAFE_API_KEY: process.env.TYPESAFE_API_KEY } : {}),
+    ...(process.env.JEV_BASE_URL ? { JEV_BASE_URL: process.env.JEV_BASE_URL } : {}),
+  };
+
+  const queue = [];
+  let inFlight = 0;
+  let processed = 0;
+  let coldStartMessages = 0;
+  let enrichMessages = 0;
+  let retried = 0;
+  let failed = 0;
+  let done = false;
+
+  const writeProgress = () => {
+    try {
+      fs.writeFileSync(
+        progressPath,
+        JSON.stringify({
+          elapsed_seconds: Math.round((Date.now() - startedAt) / 1000),
+          queued: queue.length,
+          in_flight: inFlight,
+          processed,
+          retried,
+          failed,
+          warm_start: Boolean(storePath),
+        })
+      );
+    } catch {
+      // progress is best-effort
+    }
+  };
+
+  const MAX_BATCH_SIZE = Math.max(1, Number(process.env.COLD_START_BATCH_SIZE || 10));
+  const pumpBatch = async (items) => {
+    const batchId = crypto.randomUUID();
+    const deliveredAt = Date.now();
+    const pending = items.map((item) => beginDelivery(item, batchId, deliveredAt));
+    const messages = pending.map((entry) => entry.message);
+    inFlight += items.length;
+    writeProgress();
+    let batchFailed = false;
+    try {
+      if (messages[0].body.kind === "author_cold_start") {
+        const discoveryStarted = Date.now();
+        await processAuthorColdStartQueueMessage(messages[0], env);
+        fetchStats.discovery_elapsed_ms = (fetchStats.discovery_elapsed_ms || 0) + Date.now() - discoveryStarted;
+      } else {
+        const result = await handleAuthorEnrichQueue(messages, env, undefined, {
+          onMessageElapsed(body, ms) {
+            const key = enrichmentTimingKey(body.domain, body.authorName, body.handle);
+            perSeedEnrichMs.set(key, (perSeedEnrichMs.get(key) || 0) + ms);
+          },
+        });
+        failed += result.dropped;
+      }
+    } catch (error) {
+      batchFailed = true;
+      batchErrors += 1;
+      console.error("batch delivery failed", batchId, error instanceof Error ? error.message : error);
+    } finally {
+      for (const { event, finish } of pending) {
+        const retry = finish(batchFailed);
+        if (retry) {
+          queue.push(retry);
+          retried += 1;
+        }
+        if (event.disposition === "dead_letter") {
+          deadLettered += 1;
+          failed += 1;
+        }
+        deliveryEvents.push(event);
+        deliveries[event.trigger] = (deliveries[event.trigger] || 0) + 1;
+        const counts = event.attempt === 1 ? firstDeliveries : redeliveries;
+        counts[event.trigger] = (counts[event.trigger] || 0) + 1;
+        processed += 1;
+        if (event.kind === "author_cold_start") coldStartMessages += 1;
+        else enrichMessages += 1;
+      }
+      inFlight -= items.length;
+      writeProgress();
+    }
+  };
+
+  const pumpLoop = async () => {
+    while (!done) {
+      const now = Date.now();
+      // Batch composition: gather up to MAX_BATCH_SIZE visible author_enrich messages in
+      // one consumer invocation; cold_start messages process singly (separate production
+      // consumer semantics). Batching is greedy-but-fair in queue order.
+      const visibleEnrich = [];
+      let coldStartIdx = -1;
+      for (let i = 0; i < queue.length; i += 1) {
+        const item = queue[i];
+        if ((item.visibleAt || 0) > now) continue;
+        if (item.body.kind === "author_enrich" && visibleEnrich.length < MAX_BATCH_SIZE) {
+          visibleEnrich.push(i);
+        } else if (item.body.kind !== "author_enrich" && coldStartIdx === -1) {
+          coldStartIdx = i;
+        }
+      }
+      if (visibleEnrich.length === 0 && coldStartIdx === -1) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        continue;
+      }
+      if (visibleEnrich.length > 0) {
+        const items = [];
+        for (let i = visibleEnrich.length - 1; i >= 0; i -= 1) {
+          items.unshift(queue.splice(visibleEnrich[i], 1)[0]);
+        }
+        await pumpBatch(items);
+      } else {
+        const item = queue.splice(coldStartIdx, 1)[0];
+        await pumpBatch([item]);
+      }
+    }
+  };
+
+  // Delayed visibility semantics: production queue send({delaySeconds}) means the message is
+  // invisible until the delay elapses — the 30-minute incomplete_revalidate wave must not fire
+  // immediately. COLD_START_REVALIDATE_DELAY_SECONDS compresses ONLY revalidation delays for
+  // matrix practicality, and the artifact labels compressed-time validation honestly.
+  const revalidateDelayOverride = process.env.COLD_START_REVALIDATE_DELAY_SECONDS;
+  const delayScale = revalidateDelayOverride !== undefined && revalidateDelayOverride !== ""
+    ? Math.max(0, Number(revalidateDelayOverride) / 1800)
+    : 1;
+
+  const enqueueWithDelay = (body, delaySeconds) => {
+    queue.push(queuedMessage(body, delaySeconds, body.trigger === "incomplete_revalidate" ? delayScale : 1));
+  };
+  env.IMPORT_QUEUE = {
+    async send(body, options) {
+      enqueueWithDelay(body, options?.delaySeconds || 0);
+    },
+    async sendBatch(batch) {
+      for (const entry of batch) enqueueWithDelay(entry.body, entry.options?.delaySeconds || 0);
+    },
+  };
+
+  let inputSeedCount = 0;
+  const uniqueSeedKeys = new Set();
+  const workers = Array.from({ length: workerCount }, () => pumpLoop());
+
+  let overlayManifestSha = null;
+  if (namesSpec) {
+    // Fixed-sample overlay regression mode: same newline/person-prefix parser contract as
+    // matrix-baseline.mjs. personId is measurement metadata only — never enrichment identity
+    // evidence. Production-shaped seed payloads come from the overlay manifest
+    // (COLD_START_OVERLAY_MANIFEST JSON keyed domain::slug-or-handle); X rows carry profile_url
+    // only, publisher rows real archive surfaces, no invented feeds. Bare-name rediscovery is
+    // not what fixed overlay validates.
+    const overlayManifestPath = process.env.COLD_START_OVERLAY_MANIFEST || "";
+    // Fail closed: a missing/unreadable manifest must never silently degrade to root-homepage
+    // seeding — that invalidates the fixed-overlay methodology.
+    let overlayManifest = {};
+    if (overlayManifestPath) {
+      if (!fs.existsSync(overlayManifestPath)) {
+        console.error(`FATAL: COLD_START_OVERLAY_MANIFEST not found: ${overlayManifestPath}`);
+        process.exit(2);
+      }
+      try {
+        const rawManifest = fs.readFileSync(overlayManifestPath, "utf8");
+        overlayManifest = JSON.parse(rawManifest);
+        overlayManifestSha = createHash("sha256").update(rawManifest, "utf8").digest("hex");
+      } catch (err) {
+        console.error(`FATAL: COLD_START_OVERLAY_MANIFEST malformed JSON: ${err instanceof Error ? err.message : err}`);
+        process.exit(2);
+      }
+    }
+    const entries = namesSpec.includes("\n")
+      ? namesSpec.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))
+      : [namesSpec.trim()].filter(Boolean);
+    for (const entryRaw of entries) {
+      let entry = entryRaw;
+      // Strip explicit person id prefix — measurement metadata, never enrichment evidence.
+      const pm = /^person:[a-z0-9-]+\s*\|\s*(.+)$/i.exec(entry);
+      if (pm) entry = pm[1];
+      // Split on the LAST @ so handle-bearing seeds like "Balaji Srinivasan (@balajis)@x.com" parse.
+      const at = entry.lastIndexOf("@");
+      const authorName = at > 0 ? entry.slice(0, at).trim() : "";
+      const domain = at > 0 ? entry.slice(at + 1).trim() : "";
+      if (!authorName || !domain) {
+        console.error(`FATAL: invalid overlay seed entry ${JSON.stringify(entryRaw)} — expected "person:<id> | Name@domain" or "Name@domain"`);
+        process.exit(2);
+      }
+      const handleMatch = authorName.match(/\((@?[A-Za-z0-9_]{1,15})\)\s*$/);
+      const handle = handleMatch ? handleMatch[1].replace(/^@/, "") : undefined;
+      const seedKey = `${domain}::${(handle || authorName).toLowerCase().replace(/\s+/g, "-")}`;
+      inputSeedCount += 1;
+      uniqueSeedKeys.add(seedKey);
+      const shaped = overlayManifestPath ? overlayManifest[seedKey] : (overlayManifest[seedKey] || {});
+      if (overlayManifestPath && !(seedKey in overlayManifest)) {
+        console.error(`FATAL: overlay manifest missing exact entry for seed key ${seedKey} — no silent fallback allowed`);
+        process.exit(2);
+      }
+      const body = {
+        kind: "author_enrich",
+        domain,
+        authorName: authorName.replace(/\s*\((@?[A-Za-z0-9_]{1,15})\)\s*$/, ""),
+        handle,
+        profileUrl: shaped.profileUrl || (domain === "x.com" && handle ? `https://x.com/${handle}` : undefined),
+        homepageUrl: shaped.homepageUrl === null ? undefined : (shaped.homepageUrl || (domain === "x.com" ? undefined : `https://${domain}/`)),
+        feedUrl: shaped.feedUrl || undefined,
+        trigger,
+        disablePaidFallback: true,
+      };
+      seedBindings.set(seedKey, {
+        exact: authorRegistryByCompositeKey(domain, handle || body.authorName),
+        name: authorRegistryByCompositeKey(domain, body.authorName),
+      });
+      if (overlayManifestPath && trigger === "cold_start") {
+        const queued = await enqueueColdStartInitialAndRevalidate(env, body);
+        if (!queued.enqueued || queued.revalidationFailed) throw new Error(seedKey + ": " + queued.reason);
+      } else queue.push(queuedMessage(body));
+    }
+  } else if (storePath && trigger === "incomplete_revalidate") {
+    // Warm retry wave: do NOT re-run selection. Enumerate existing registry records and
+    // re-enqueue the incomplete ones for revalidation — the queue consumer's own
+    // freshness/terminal checks decide per-record whether work is needed.
+    let enqueued = 0;
+    const enqueuedAuthorIds = new Set();
+    for (const [key, entry] of warmStore) {
+      if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
+      try {
+        const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+        if (!rec.domain || !rec.display_name) continue;
+        // Alias composite keys replicate the same canonical record across every
+        // corroborated edge domain: enqueueing per key would revalidate the same natural
+        // person concurrently once per alias. Dedupe by canonical author_id — first key wins.
+        const canonicalId = rec.author_id || rec.alias_of || key;
+        if (enqueuedAuthorIds.has(canonicalId)) continue;
+        enqueuedAuthorIds.add(canonicalId);
+        queue.push(queuedMessage({
+          kind: "author_enrich",
+          domain: rec.domain,
+          authorName: rec.display_name,
+          authorId: rec.author_id || null,
+          // Production-shaped queue semantics: homepageUrl is the site ROOT or candidate
+          // homepage, NEVER rec.profile_url — a publisher author-archive URL must never be
+          // probed as a personal homepage (real wrong-author contamination vector).
+          homepageUrl: `https://${rec.domain}/`,
+          feedUrl: rec.feed_url || null,
+          trigger: "incomplete_revalidate",
+          disablePaidFallback: true,
+          forceRefresh: false,
+        }));
+        enqueued += 1;
+      } catch {
+        // skip malformed records
+      }
+    }
+    console.log(`warm retry wave: enqueued ${enqueued} records for revalidation`);
+  } else {
+    queue.push(queuedMessage({
+      kind: "author_cold_start",
+      runId: `local-${Date.now()}-validation`,
+      requestedAt: new Date().toISOString(),
+      options: { trigger },
+    }));
+  }
+
+  // Wait until queue drains: no queued items, no in-flight work, and a quiet period
+  // to let downstream enqueues (continuation waves) surface.
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (queue.length === 0 && inFlight === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 8000));
+      if (queue.length === 0 && inFlight === 0) break;
+    }
+  }
+  done = true;
+  await Promise.allSettled(workers);
+
+  // Bounded reconciliation sweep: converges any duplicate-live identities left by truly
+  // simultaneous distributed first-seed writes before measurement. Metrics go into the report.
+  const { reconcilePublisherEdgeDuplicateIdentities } = await import("../workers/author-registry.ts");
+  const sweepMetrics = await reconcilePublisherEdgeDuplicateIdentities(env);
+  console.log(`reconciliation sweep: ${JSON.stringify(sweepMetrics)}`);
+
+  const report = await buildColdStartAdmissionReport(env);
+  if (report && typeof report === "object") {
+    report.reconciliation_sweep = sweepMetrics;
+    report.cost_instrumentation = {
+      active: fetchStats.active,
+      requests_total: fetchStats.requests_total,
+      http_requests_by_host: fetchStats.by_host,
+      by_status_class: fetchStats.by_status_class,
+      transport_elapsed_ms_total: fetchStats.elapsed_ms_total,
+      per_seed_enrich_ms: Object.fromEntries(perSeedEnrichMs),
+      // Same semantics as isJevConfigured: direct mode needs only TYPESAFE_API_KEY
+      // (JEV_BASE_URL has a default); env.AI binding is another valid mode (absent locally).
+      discovery_elapsed_ms: fetchStats.discovery_elapsed_ms ?? null,
+      jev_configured: !freeOnly && jevKeyPresent, jev_key_present: jevKeyPresent,
+      // EFFECTIVE pipeline truth: harness seed messages always carry disablePaidFallback:true,
+      // so Firecrawl is effectively OFF for matrix runs even when a key exists. Report both
+      // key presence and effective use — never let a stripped key look like an active provider.
+      firecrawl_key_present: Boolean((process.env.FIRECRAWL_API_KEY || "").trim()),
+      firecrawl_configured: false,
+    };
+  }
+  const elapsed = Math.round((Date.now() - startedAt) / 1000);
+  let rows = report?.rows || [];
+  // Scope rows to the selected (state=queued) manifest entries only. The run manifest
+  // entries also carry rejected candidates, and admission accounting must cover exactly
+  // the 1000 selected seeds — otherwise row counts inflate beyond the sample size.
+  var droppedNonSeedRows = 0;
+  if (!namesSpec) {
+    const manifestKey = [...warmStore.keys()].find(
+      (k) => /^authors\/cold-start\/v1\/runs\/.+\.json$/.test(k) && !k.endsWith(".status.json")
+    );
+    if (manifestKey) {
+      try {
+        const manifest = JSON.parse(Buffer.from(warmStore.get(manifestKey).value, "base64").toString("utf8"));
+        const queuedSeedKeys = new Set(
+          (manifest.entries || []).filter((e) => e.state === "queued").map((e) => e.seed_key)
+        );
+        if (queuedSeedKeys.size > 0) {
+          const scoped = rows.filter((row) => queuedSeedKeys.has(row.seed_key));
+          droppedNonSeedRows = rows.length - scoped.length;
+          rows = scoped;
+        }
+      } catch {
+        // manifest unreadable — fall back to unscoped rows
+      }
+    }
+  }
+  let aliasBindings = [];
+  if ((namesSpec || trigger === "incomplete_revalidate") && rows.length === 0) {
+    // Regression mode and warm retry waves have no cold-start manifest; report directly
+    // from registry records — otherwise revalidated rows are invisible in acceptance evidence.
+    // Alias composite keys (x.com::name vs x.com::handle) point at the same canonical
+    // record — dedupe by author_id or the matrix double-counts one author as several.
+    rows = [];
+    // Iterate the inventory, preserving missing rows and handle-only identity boundaries.
+    const scopedKeys = new Set();
+    const bindings = seedBindings.size ? seedBindings : new Map([...warmStore.keys()]
+      .filter((key) => key.startsWith("authors/by-key/") && !key.endsWith("::__site__.json"))
+      .map((key) => [key.slice(15, -5), { exact: key }]));
+    for (const [seedKey, binding] of bindings) {
+      const key = warmStore.has(binding.exact) ? binding.exact : binding.name;
+      const entry = warmStore.get(key);
+      try {
+        if (!entry) throw new Error("missing");
+        const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+        scopedKeys.add(key);
+        const diagnostic = key !== binding.exact;
+        const articles = Array.isArray(rec.articles) ? rec.articles : [];
+        const editorial = articles.filter((a) => (a.content_kind || "article") !== "podcast" && (a.content_kind || "article") !== "video" && (a.content_kind || "article") !== "book");
+        rows.push({
+          seed_key: seedKey,
+          registry_key: key,
+          binding: diagnostic ? "name_only" : "exact",
+          author_name: rec.display_name || rec.normalized_name || "",
+          primary_domain: rec.domain || "",
+          primary_category: "regression",
+          admission_state: !diagnostic && (articles.length > 0 || rec.enrichment_status === "completed") ? "admitted" : "incomplete",
+          enrichment_status: rec.enrichment_status || "unknown",
+          editorial_work_count: editorial.length,
+          total_work_count: articles.length,
+          incomplete_archive_urls: rec.next_archive_urls || rec.incomplete_archive_urls || [],
+          closure_reason: (() => {
+            const openEdges = (rec.cross_platform_evidence || []).filter((e) => {
+              if (!e || typeof e !== "object") return false;
+              if (e.incomplete_cause === "structurally_unsupported") return false;
+              if (e.disposition === "negative_verified" || e.disposition === "excluded_non_bibliographic") return false;
+              if (e.corroborated === false) return true;
+              if (e.incomplete_cause) return true;
+              return e.recall_exhausted !== true;
+            });
+            if (rec.enrichment_status === "completed") return "positive_closure";
+            const reasons = [];
+            if ((rec.next_archive_urls || []).length > 0) reasons.push("continuation_ledger_open");
+            for (const e of openEdges) {
+              reasons.push(`open_edge:${e.publisher_domain}:${e.incomplete_cause || e.recall_failure || "unexhausted"}`);
+            }
+            if (reasons.length === 0) reasons.push("insufficient_positive_evidence");
+            return reasons.join("; ");
+          })(),
+          next_archive_count: (rec.next_archive_urls || []).length,
+          next_archive_urls: rec.next_archive_urls || [],
+          continuation_states: (rec.cross_platform_evidence || [])
+            .filter((e) => e && (e.recall_incomplete_continuation || (e.recall_exhausted === false && e.recall_cursor)))
+            .map((e) => ({
+              publisher_domain: e.publisher_domain,
+              continuation: e.recall_incomplete_continuation || null,
+              cursor: e.recall_cursor || null,
+              failure: e.recall_failure || null,
+            })),
+        });
+      } catch {
+        rows.push({ seed_key: seedKey, primary_category: "regression", admission_state: "missing_registry_record" });
+      }
+    }
+    aliasBindings = [...warmStore.keys()].filter((key) => key.startsWith("authors/by-key/") &&
+      !key.endsWith("::__site__.json") && !scopedKeys.has(key)).map((key) => key.slice(15, -5));
+  }
+  const admitted = rows.filter((row) => row.admission_state === "admitted").length;
+  const incomplete = rows.filter((row) => row.admission_state === "incomplete").length;
+  const missing = rows.filter((row) => row.admission_state === "missing_registry_record").length;
+  const byStatus = {};
+  for (const row of rows) {
+    if (row.admission_state !== "admitted") continue;
+    byStatus[row.enrichment_status || "unknown"] = (byStatus[row.enrichment_status || "unknown"] || 0) + 1;
+  }
+  const byCategory = {};
+  for (const row of rows) {
+    const cat = row.primary_category || "unknown";
+    byCategory[cat] ||= { admitted: 0, incomplete: 0, missing: 0, total: 0 };
+    byCategory[cat].total += 1;
+    if (row.admission_state === "admitted") byCategory[cat].admitted += 1;
+    else if (row.admission_state === "incomplete") byCategory[cat].incomplete += 1;
+    else byCategory[cat].missing += 1;
+  }
+  const summary = {
+    elapsed_seconds: elapsed,
+    elapsed_minutes: Math.round((elapsed / 60) * 10) / 10,
+    warm_start: Boolean(storePath),
+    store_path_used: storePath || null,
+    processed,
+    retried,
+    failed,
+    input_seed_count: inputSeedCount || rows.length,
+    alias_bindings: aliasBindings,
+    deliveries,
+    first_deliveries: firstDeliveries,
+    redeliveries,
+    batch_errors: batchErrors,
+    dead_lettered: deadLettered,
+    delivery_events: deliveryEvents,
+    unique_seed_keys: uniqueSeedKeys.size || rows.length,
+    queue_messages_processed: processed,
+    cold_start_messages: coldStartMessages,
+    enrich_messages: enrichMessages,
+    author_records_scoped: rows.length + droppedNonSeedRows,
+    total_rows: rows.length,
+    dropped_non_seed_rows: droppedNonSeedRows,
+    admitted,
+    incomplete,
+    missing_registry_record: missing,
+    reconciliation_exact: admitted + incomplete + missing === rows.length && (!inputSeedCount || rows.length === inputSeedCount),
+    admitted_by_enrichment_status: byStatus,
+    by_category: byCategory,
+    rows,
+  };
+  summary.substack_walk_telemetry = Object.fromEntries(substackWalkTelemetryByDomain.entries());
+  // Cost sidecar emission is independent of manifest/report existence: regression mode has no
+  // cold-start manifest (report null) but the harness really measured the run — regression
+  // overlay is exactly where row-level enrichment timing is needed.
+  // Artifact provenance: exact runtime SHA + config — matrix artifacts must state precisely
+  // what code and knobs produced them.
+  summary.provenance = {
+    git_head_sha: gitHead,
+    git_dirty: gitDirty,
+    git_branch: gitBranch,
+    matrix_started_at: new Date(startedAt).toISOString(),
+    matrix_ended_at: new Date().toISOString(),
+    harness_config: {
+      worker_count: workerCount,
+      max_batch_size: MAX_BATCH_SIZE,
+      max_retries: MAX_QUEUE_RETRIES,
+      compression_disabled: delayScale === 1,
+      revalidate_delay_scale: delayScale,
+      trigger,
+      warm_start: Boolean(storePath),
+      store_path_used: storePath || null,
+      names_mode: Boolean(namesSpec),
+      overlay_manifest_path: process.env.COLD_START_OVERLAY_MANIFEST || null,
+    },
+  };
+  if (typeof overlayManifestSha === "string" && overlayManifestSha) {
+    summary.provenance.harness_config.overlay_manifest_sha256 = overlayManifestSha;
+  }
+  summary.time_compression = delayScale < 1
+    ? { compressed: true, revalidate_delay_scale: delayScale, note: "compressed-time validation — retry wave timing shortened, NOT full-fidelity 1800s" }
+    : { compressed: false };
+  summary.cost_instrumentation = {
+    active: fetchStats.active,
+    requests_total: fetchStats.requests_total,
+    http_requests_by_host: fetchStats.by_host,
+    by_status_class: fetchStats.by_status_class,
+    transport_elapsed_ms_total: fetchStats.elapsed_ms_total,
+    per_seed_enrich_ms: Object.fromEntries(perSeedEnrichMs),
+    discovery_elapsed_ms: fetchStats.discovery_elapsed_ms ?? null,
+    jev_configured: !freeOnly && jevKeyPresent, jev_key_present: jevKeyPresent,
+    firecrawl_key_present: Boolean((process.env.FIRECRAWL_API_KEY || "").trim()),
+    firecrawl_configured: false,
+  };
+  fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2));
+  if (outR2Path) dumpStore(warmStore, outR2Path);
+  console.log(`done in ${elapsed}s: admitted=${admitted} incomplete=${incomplete} missing=${missing} total=${rows.length}`);
+  console.log(`summary: ${summaryPath}`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

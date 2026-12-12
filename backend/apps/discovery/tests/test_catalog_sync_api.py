@@ -9,9 +9,13 @@ from ninja import NinjaAPI
 from ninja.testing import TestClient
 
 from apps.accounts.auth import ClerkBearerAuth
+from apps.discovery.catalog_seed import CURATED_SOURCES_BY_SLUG
 from apps.discovery.catalog_sync_api import router as catalog_sync_router
+from apps.discovery.management.commands.sync_discovery_supply import seed_curated_sources
 from apps.discovery.models import (
     ArticleDecision,
+    AuthorIdentity,
+    AuthorProfile,
     CatalogItem,
     DiscoverDailyRunLedger,
     DiscoverySource,
@@ -453,6 +457,183 @@ def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sy
     )
     assert response.status_code == 400
     assert response.json()["code"] == "batch_too_large"
+
+
+def test_catalog_sync_preserves_source_lifecycle_and_exposes_it_to_edge(catalog_sync_client):
+    url = "https://www.bbc.com/news/articles/sync-test"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=_payload(url))
+    assert response.status_code == 200
+    source = DiscoverySource.objects.get(feed_url="https://feeds.bbci.co.uk/news/rss.xml")
+    source.is_active = False
+    source.is_withdrawn = True
+    source.save(update_fields=["is_active", "is_withdrawn", "updated_at"])
+
+    repeat = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=_payload(url))
+    assert repeat.status_code == 200
+    source.refresh_from_db()
+    assert source.is_active is False
+    assert source.is_withdrawn is True
+
+    states = catalog_sync_client.get("/discover/catalog/source-states", headers=headers)
+    assert states.status_code == 200
+    rows = states.json()["sources"]
+    row = next(row for row in rows if row["feed_url"] == source.feed_url)
+    assert row == {"feed_url": source.feed_url, "is_active": False, "is_withdrawn": True}
+
+
+def test_catalog_source_directory_projects_postgres_sources_with_author_metadata(catalog_sync_client):
+    source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.SUBSTACK,
+        name="Example Newsletter",
+        feed_url="https://newsletter.example.com/feed",
+        site_domain="newsletter.example.com",
+        default_topics=["technology"],
+        daily_candidate_budget=12,
+        is_active=False,
+        is_withdrawn=True,
+    )
+    AuthorProfile.objects.create(
+        display_name="Example Writer",
+        normalized_name="example writer",
+        primary_domain="newsletter.example.com",
+        feed_url="https://newsletter.example.com/feed",
+    )
+
+    response = catalog_sync_client.get(
+        "/discover/catalog/source-directory",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+
+    assert response.status_code == 200
+    row = next(row for row in response.json()["sources"] if row["feed_url"] == source.feed_url)
+    assert row["domain"] == "newsletter.example.com"
+    assert row["default_author"] == "Example Writer"
+    assert row["kind"] == "newsletter"
+    assert row["source_category"] == "substack"
+    assert row["topics"] == ["technology"]
+    assert row["daily_candidate_budget"] == 12
+    assert row["is_active"] is False
+    assert row["is_withdrawn"] is True
+
+
+def test_catalog_source_directory_does_not_invent_publisher_default_bylines(catalog_sync_client):
+    source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.TRADITIONAL_MEDIA,
+        name="WIRED",
+        feed_url="https://www.wired.com/feed/rss",
+        site_domain="wired.com",
+    )
+    AuthorProfile.objects.create(
+        display_name="First Writer",
+        normalized_name="first writer",
+        primary_domain="wired.com",
+    )
+
+    response = catalog_sync_client.get(
+        "/discover/catalog/source-directory",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+
+    assert response.status_code == 200
+    row = next(row for row in response.json()["sources"] if row["feed_url"] == source.feed_url)
+    assert row["default_author"] is None
+    assert row["kind"] == "publisher"
+
+
+def test_catalog_source_directory_reseeded_publication_does_not_restore_legacy_default_byline(catalog_sync_client):
+    roots = CURATED_SOURCES_BY_SLUG["rootsofprogress"]
+    author = AuthorProfile.objects.create(
+        display_name="Jason Crawford",
+        normalized_name="jason crawford",
+        primary_domain="rootsofprogress.org",
+        feed_url=roots.feed_url,
+    )
+    AuthorIdentity.objects.create(
+        author=author,
+        domain="rootsofprogress.org",
+        platform="web",
+        profile_url="https://rootsofprogress.org/",
+        feed_url=roots.feed_url,
+    )
+
+    seed_curated_sources([roots])
+
+    response = catalog_sync_client.get(
+        "/discover/catalog/source-directory",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+
+    assert response.status_code == 200
+    row = next(row for row in response.json()["sources"] if row["feed_url"] == roots.feed_url)
+    assert row["default_author"] is None
+    assert row["kind"] == "publisher"
+    assert row["source_category"] == "independent_blog"
+
+
+def test_catalog_source_directory_preserves_hn_algolia_adapter_and_hides_urn_feeds(catalog_sync_client):
+    DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.HN_API,
+        source_category=DiscoverySource.SourceCategory.TECH_COMMUNITY,
+        name="Hacker News Historical Best",
+        feed_url="https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=25",
+        site_domain="news.ycombinator.com",
+    )
+    DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Author Bibliography Provenance",
+        feed_url="urn:readerpod:author-bibliography:example",
+        site_domain="example.com",
+    )
+
+    response = catalog_sync_client.get(
+        "/discover/catalog/source-directory",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+
+    assert response.status_code == 200
+    rows = response.json()["sources"]
+    hn = next(row for row in rows if row["name"] == "Hacker News Historical Best")
+    assert hn["adapter"] == "hn_algolia"
+    assert all(not row["feed_url"].startswith("urn:") for row in rows)
+
+    states = catalog_sync_client.get(
+        "/discover/catalog/source-states",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+    assert states.status_code == 200
+    assert all(not row["feed_url"].startswith("urn:") for row in states.json()["sources"])
+
+
+def test_catalog_sync_does_not_overwrite_operator_curated_source_metadata(catalog_sync_client):
+    source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Operator Curated Name",
+        feed_url="https://feeds.bbci.co.uk/news/rss.xml",
+        site_domain="bbc.com",
+        default_topics=["operator"],
+        discovery_method="curated_directory",
+        daily_candidate_budget=7,
+    )
+
+    response = catalog_sync_client.post(
+        "/discover/catalog/upsert-batch",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+        json=_payload("https://www.bbc.com/news/articles/sync-test"),
+    )
+
+    assert response.status_code == 200
+    source.refresh_from_db()
+    assert source.name == "Operator Curated Name"
+    assert source.source_category == DiscoverySource.SourceCategory.INDEPENDENT_BLOG
+    assert source.default_topics == ["operator"]
+    assert source.daily_candidate_budget == 7
+    assert source.discovery_method == "curated_directory"
+    assert source.feed_verified_at is not None
 
 
 def test_catalog_sync_is_idempotent_updates_metadata_and_retains_history(catalog_sync_client):

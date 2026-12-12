@@ -26,6 +26,7 @@ import {
   parseImageDimensionsFromBytes,
   parseRssOrAtomFeed,
   parseXWorkMindRankingsHtml,
+  mergeDiscoverSourceDirectories,
   rankRelatedArticles,
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
@@ -220,6 +221,28 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   });
 
 
+  it("includes the Issue 12 Matter regression sources in the Worker source directory", () => {
+    const slugs = new Set(CURATED_DISCOVER_SOURCES.map((source) => source.slug));
+    for (const slug of [
+      "wait-but-why",
+      "slate-star-codex",
+      "astral-codex-ten",
+      "after-babel",
+      "wired",
+      "lesswrong",
+      "rootsofprogress",
+      "the-substack-post",
+    ]) {
+      assert.ok(slugs.has(slug), `Missing Issue 12 regression source ${slug}`);
+    }
+
+    const bySlug = new Map(CURATED_DISCOVER_SOURCES.map((source) => [source.slug, source]));
+    assert.equal(bySlug.get("rootsofprogress")?.kind, "publisher");
+    assert.equal(bySlug.get("rootsofprogress")?.defaultAuthor, undefined);
+    assert.equal(bySlug.get("lesswrong")?.kind, "publisher");
+    assert.equal(bySlug.get("after-babel")?.kind, "newsletter");
+  });
+
   it("registers every active free entrance and explicitly excludes paid/unverified discovery paths", () => {
     const registry = buildCompleteDiscoverSourceAccessRegistry(CURATED_DISCOVER_SOURCES);
     const bySlug = new Map(registry.map((entry) => [entry.slug, entry]));
@@ -348,6 +371,94 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     );
   });
 
+  it("merges PostgreSQL source-directory rows over the embedded fallback catalog", () => {
+    const fallback = [{
+      slug: "fallback-newsletter",
+      name: "Fallback Newsletter",
+      domain: "newsletter.example.com",
+      feedUrl: "https://newsletter.example.com/feed",
+      topics: ["fallback"],
+      kind: "publisher",
+      qualityWeight: 0.97,
+      typicalReadMinutes: 25,
+      adapter: "rss",
+      sourceCategory: "independent_blog",
+    }];
+    const merged = mergeDiscoverSourceDirectories(fallback, [
+      {
+        slug: "postgres-newsletter",
+        name: "PostgreSQL Newsletter",
+        domain: "newsletter.example.com",
+        feed_url: "https://newsletter.example.com/feed",
+        adapter: "rss",
+        source_category: "substack",
+        topics: ["technology"],
+        default_author: "Example Writer",
+        kind: "newsletter",
+        daily_candidate_budget: 12,
+        is_active: true,
+        is_withdrawn: false,
+      },
+      {
+        slug: "backend-only-author",
+        name: "Backend Only Author",
+        domain: "author.example.com",
+        feed_url: "https://author.example.com/feed",
+        adapter: "rss",
+        source_category: "independent_blog",
+        topics: ["essays"],
+        default_author: "Backend Author",
+        kind: "author",
+        is_active: false,
+        is_withdrawn: true,
+      },
+    ]);
+
+    assert.equal(merged.length, 2);
+    const overlapping = merged.find((source) => source.feedUrl === "https://newsletter.example.com/feed");
+    assert.equal(overlapping.slug, "fallback-newsletter", "feed identity must remain stable for conditional source state");
+    assert.equal(overlapping.name, "PostgreSQL Newsletter");
+    assert.equal(overlapping.defaultAuthor, "Example Writer");
+    assert.equal(overlapping.kind, "newsletter");
+    assert.equal(overlapping.sourceCategory, "substack");
+    assert.deepEqual(overlapping.topics, ["technology"]);
+    assert.equal(overlapping.qualityWeight, 0.97, "fallback supplies metadata PostgreSQL does not model yet");
+    const backendOnly = merged.find((source) => source.feedUrl === "https://author.example.com/feed");
+    assert.equal(backendOnly.slug, "backend-only-author");
+    assert.equal(backendOnly.isActive, false);
+  });
+
+  it("does not let an Edge-created PostgreSQL row reactivate an embedded invalidated source", () => {
+    const fallback = [{
+      slug: "blocked-personal-feed",
+      name: "Blocked Personal Feed",
+      domain: "blocked.example.com",
+      feedUrl: "https://blocked.example.com/feed",
+      topics: ["essays"],
+      kind: "author",
+      qualityWeight: 0.9,
+      typicalReadMinutes: 12,
+      adapter: "rss",
+      sourceCategory: "independent_blog",
+      isActive: false,
+    }];
+    const merged = mergeDiscoverSourceDirectories(fallback, [{
+      slug: "blocked-personal-feed-db",
+      name: "Blocked Personal Feed",
+      domain: "blocked.example.com",
+      feed_url: "https://blocked.example.com/feed",
+      adapter: "rss",
+      source_category: "independent_blog",
+      topics: ["essays"],
+      kind: "author",
+      is_active: true,
+      is_withdrawn: false,
+    }]);
+
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].isActive, false);
+  });
+
   it("refreshDiscoverCatalog hydrates from mocked RSS/Atom feeds and persists snapshot into R2", async () => {
     const bucket = makeMemoryR2Bucket();
     const originalFetch = globalThis.fetch;
@@ -375,6 +486,48 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
+
+  it("does not poll Edge sources whose PostgreSQL lifecycle state is paused or withdrawn", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const originalFetch = globalThis.fetch;
+    let quantaFeedFetches = 0;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === "https://django.example.internal/v1/discover/catalog/source-states") {
+        return Response.json({ ok: true, sources: [{
+          feed_url: CURATED_DISCOVER_SOURCES.find((source) => source.slug === "quanta-magazine").feedUrl,
+          is_active: false,
+          is_withdrawn: false,
+        }] });
+      }
+      if (target.includes("quantamagazine")) {
+        quantaFeedFetches += 1;
+        return new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml" } });
+      }
+      if (target.includes("simonwillison")) {
+        return new Response(SAMPLE_ATOM_XML, { status: 200, headers: { "Content-Type": "application/atom+xml" } });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const subset = CURATED_DISCOVER_SOURCES.filter(
+        (source) => source.slug === "quanta-magazine" || source.slug === "simon-willison"
+      );
+      const snapshot = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test-secret" },
+        undefined,
+        subset
+      );
+      assert.equal(quantaFeedFetches, 0);
+      assert.equal(snapshot.synced_sources, 1);
+      assert.equal(snapshot.item_count, 2);
+      assert.deepEqual(snapshot.skipped_inactive_sources, ["quanta-magazine"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
 
   it("fails the daily refresh before publication when the PostgreSQL outbox cannot be written", async () => {
     const bucket = makeMemoryR2Bucket();

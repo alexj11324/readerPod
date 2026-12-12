@@ -1,3 +1,4 @@
+import { authorFetch, authorDelay } from "./author-budget";
 /**
  * Author Registry V2 — Layer 2: Firecrawl Cloud v2 Unified Acquisition Provider (Strategy A)
  *
@@ -38,6 +39,7 @@ import {
   type JevEnv,
   type JevQuestion,
 } from "./jev";
+import { shouldStripArticleQueryParam } from "./author-url";
 import { validateSafePublicHttpUrl } from "./url-safety";
 
 export const FIRECRAWL_CLOUD_BASE_URL = "https://api.firecrawl.dev/v2" as const;
@@ -59,7 +61,7 @@ export type FirecrawlEndpointName =
 
 export type FirecrawlTransportMode = "cf_ai_gateway_byok" | "direct" | "unconfigured";
 
-export type FirecrawlContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video";
+export type FirecrawlContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video" | "discussion" | "qanda" | "excluded_non_article";
 
 export interface FirecrawlResolvedTransport {
   mode: FirecrawlTransportMode;
@@ -402,28 +404,16 @@ const MAX_INITIAL_ARCHIVE_EXTRA_PAGES = 2;
 const MAX_JEV_BATCH_CANDIDATES = 10;
 const JEV_ATTRIBUTION_THRESHOLD = 0.7;
 
-const TRACKING_QUERY_PARAMS = new Set<string>([
-  "utm_source",
-  "utm_medium",
-  "utm_campaign",
-  "utm_term",
-  "utm_content",
-  "fbclid",
-  "gclid",
-  "mc_cid",
-  "mc_eid",
-  "ref",
-  "ref_src",
-  "ref_url",
-  "s",
-]);
-
 const PROFILE_URL_SEGMENT_RE =
   /\/(?:profile|profiles|author|authors|writer|writers|contributor|contributors|columnist|columnists|staff|people|journalist|journalists|by|user|users)\/[^/?#]+/i;
 const NON_ARTICLE_DIRECTORY_PATH_RE =
   /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|account|myaccount|privacy|terms|legal|cookies|help|helpdesk|support|order-support|careers|jobs|advertise|press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|checkout|orders|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|catalog|membership|accessibility|events?|faculty|departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|research-areas?|people|staff|sitemap|faqs?|register|landing-pages?|undergraduate-studies|graduate-studies|code-of-ethics|leadership|our-leadership|honors-program|honours-program|prospective-majors|change-of-major|change-major|change-major-procedures|academic-programs|degree-programs)(?:\/|$)/i;
 const ACCOUNT_OR_SUBSCRIPTION_UTILITY_PATH_RE =
-  /(?:^|\/)(?:account|myaccount|subscriptions?|subscribe|signin|sign-in|signup|sign-up|login|logout|order-support)(?:\/|$)/i;
+  /(?:^|\/)(?:account|myaccount|subscriptions?|subscribe|signin|sign-in|signup|sign-up|login|logout|order-support|opt-out|unsubscribe)(?:\/|\.(?:html?)?$|$)|[\/-](?:opt-out|unsubscribe)\.html?$/i;
+const SUBSCRIPTION_CONFIRMATION_TITLE_RE =
+  /^(?:you['’]re all set|subscription confirmed|confirm(?:ed)? your subscription|thanks for subscribing)[.!\s]*$/i;
+const DATE_ARCHIVE_INDEX_PATH_RE = /^\/\d{4}(?:\/\d{2}){0,2}$/i;
+const CURATED_ARCHIVE_INDEX_PATH_RE = /^\/(?:top|popular|best)(?:-posts|-articles)?$/i;
 const ACADEMIC_RESEARCH_AREA_PATH_RE = /(?:^|\/)research\/[a-z0-9-]+$/i;
 const ACADEMIC_WORK_URL_PATH_RE = /(?:^|\/)(?:article|doi|stable|pii)\/[^/]+/i;
 const ACADEMIC_PAPER_SEGMENT_RE = /(?:^|\/)(?:article|articles|doi|papers?|stable|pii)(?:\/|$)/i;
@@ -715,7 +705,7 @@ function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
+export function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
   const cleanTitle = title.trim();
   const cleanAuthor = authorName.trim();
   if (!cleanTitle || !cleanAuthor || cleanAuthor.length < 3) return false;
@@ -863,7 +853,7 @@ export function canonicalizeFirecrawlUrl(raw: unknown, baseUrl?: string): string
     const keptParams: Array<[string, string]> = [];
     for (const [k, v] of parsed.searchParams.entries()) {
       const lowerKey = k.toLowerCase();
-      if (TRACKING_QUERY_PARAMS.has(lowerKey) || lowerKey === "seq" || lowerKey === "redirectedfrom") continue;
+      if (shouldStripArticleQueryParam(lowerKey, parsed.hostname) || lowerKey === "seq" || lowerKey === "redirectedfrom") continue;
       keptParams.push([k, v]);
     }
     keptParams.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
@@ -1663,10 +1653,13 @@ export function isCleanAuthorWorkItem(
   if (isChromeOrHelpdeskHost(parsed.hostname)) return false;
 
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  if (!cleanPath || cleanPath === "/") return false;
+  const hasWordPressPostIdQuery = /[?&](?:p|post_id|page_id)=\d+(?:&|$)/i.test(parsed.search);
+  const isWordPressPostPermalink = hasWordPressPostIdQuery && (!cleanPath || cleanPath === "/");
+  if ((!cleanPath || cleanPath === "/") && !hasWordPressPostIdQuery) return false;
   if (hasStaticAssetExtension(parsed.pathname)) return false;
   if (isRetailOrBookstoreCatalogUrl(parsed)) return false;
-  if (STRICT_PAGINATION_URL_RE.test(rawUrl)) return false;
+  if (STRICT_PAGINATION_URL_RE.test(rawUrl) && !isWordPressPostPermalink) return false;
+
   // Account/subscription utility routes are never works, even when their path happens
   // to contain the word "podcast" (for example podcast subscription handoff URLs).
   // Keep this deliberately narrower than the generic directory regex: legitimate
@@ -1705,10 +1698,13 @@ export function isCleanAuthorWorkItem(
     effectiveKind !== "x_article"
   ) {
     if (BARE_SECTION_INDEX_PATH_RE.test(cleanPath)) return false;
+    if (DATE_ARCHIVE_INDEX_PATH_RE.test(cleanPath)) return false;
+    if (CURATED_ARCHIVE_INDEX_PATH_RE.test(cleanPath)) return false;
     if (NON_ARTICLE_DIRECTORY_PATH_RE.test(cleanPath)) return false;
     if (isUndatedAcademicResearchAreaPath(cleanPath, rawUrl, cleanPublishedAt)) return false;
   }
 
+  if (SUBSCRIPTION_CONFIRMATION_TITLE_RE.test(rawTitle)) return false;
   if (isChromeOrBoilerplateTitle(rawTitle, { url: rawUrl, publishedAt: cleanPublishedAt })) {
     return false;
   }
@@ -2913,7 +2909,7 @@ export async function firecrawlBatchScrape(
   const pollIntervalMs = Math.max(50, Math.min(1500, options.pollIntervalMs ?? 400));
   if (rawPages.length === 0 && jobId && maxPolls > 0) {
     for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await authorDelay(pollIntervalMs);
       const statusRes = await firecrawlFetchJson(
         transport,
         `/batch/scrape/${encodeURIComponent(jobId)}`,
@@ -3078,7 +3074,7 @@ export async function firecrawlCrawl(
   const pollIntervalMs = Math.max(50, Math.min(1500, options.pollIntervalMs ?? 500));
   if (rawPages.length === 0 && jobId && maxPolls > 0) {
     for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await authorDelay(pollIntervalMs);
       const statusRes = await firecrawlFetchJson(transport, `/crawl/${encodeURIComponent(jobId)}`, {
         method: "GET",
         timeoutMs: 4_000,
@@ -3444,20 +3440,9 @@ export function hasExplicitAuthorAttribution(
   const guestBeforeName = new RegExp(`\\bguest\\b[^.\\n]{0,30}\\b${escapedName}\\b`, "i");
   if (roleBeforeName.test(rawEvidence) || episodeContextBeforeName.test(rawEvidence) || guestBeforeName.test(rawEvidence)) return true;
 
-  // Publisher/book URLs often encode `by-<full-name>` even when no structured byline is available.
-  try {
-    const path = new URL(article.url).pathname.toLowerCase();
-    const hyphenSlug = normalizedName.replace(/\s+/g, "-");
-    const compactSlug = normalizedName.replace(/\s+/g, "");
-    if (
-      (hyphenSlug.length >= 6 && (path.includes(`/by-${hyphenSlug}`) || path.includes(`-by-${hyphenSlug}`))) ||
-      (compactSlug.length >= 6 && (path.includes(`/by-${compactSlug}`) || path.includes(`-by-${compactSlug}`)))
-    ) {
-      return true;
-    }
-  } catch {
-    // ignore malformed candidate URL
-  }
+  // URL slugs are only weak retrieval hints. In particular, publisher review URLs such as
+  // `empire-of-cotton-by-sven-beckert` encode the reviewed book's author, not the article
+  // byline, so a path match must never be deterministic authorship evidence.
   return false;
 }
 
@@ -3956,7 +3941,7 @@ async function fetchAttributionPageEvidenceDetailed(
     for (let hop = 0; hop < 4; hop += 1) {
       const validated = validateSafePublicHttpUrl(currentUrl);
       if (!validated.ok) return unavailable(false);
-      const res = await fetch(validated.url.toString(), {
+      const res = await authorFetch(validated.url.toString(), {
         signal: controller.signal,
         redirect: "manual",
         headers: {
@@ -4220,6 +4205,7 @@ export async function verifyCrossWebCandidatesWithJev(
 
   const fallbackFor = (items: FirecrawlAuthorArticle[]): JevCrossWebVerificationResult => {
     const kept: FirecrawlAuthorArticle[] = [];
+    const fallbackUnevaluated: FirecrawlAuthorArticle[] = [];
     let rejected = 0;
     for (const c of items) {
       if (
@@ -4231,22 +4217,24 @@ export async function verifyCrossWebCandidatesWithJev(
       }
       if (hasMixedStructuredAuthorEvidence(c, context.authorName)) {
         unevaluated.push(c);
+        fallbackUnevaluated.push(c);
         continue;
       }
-      if (
-        options?.unattributedFallback === "reject" &&
-        !hasExplicitAuthorAttribution(c, context.authorName)
-      ) {
-        rejected += 1;
-        continue;
-      }
+      // `unattributedFallback: "reject"` is not permission to invent a negative verdict when
+      // Jev is unavailable. Only deterministic conflicts above may reject without the model;
+      // missing/blocked evidence remains unevaluated so a later configured Jev pass can decide.
       if (options?.unattributedFallback !== "keep" && !hasExplicitAuthorAttribution(c, context.authorName)) {
         unevaluated.push(c);
+        fallbackUnevaluated.push(c);
         continue;
       }
       kept.push(c);
     }
-    return { usedJev: false, verifiedCount: 0, accepted: kept, rejectedCount: rejected, unevaluated: [], incomplete: false };
+    // Unresolved candidates are returned as unevaluated with incomplete=true: the caller's
+    // healed-set union (explicit ∪ accepted ∪ unevaluated) preserves them for a later
+    // configured pass. Returning unevaluated:[] here silently DROPPED rows when the model
+    // was unavailable — a destructive false-negative, exactly what the invariant forbids.
+    return { usedJev: false, verifiedCount: 0, accepted: kept, rejectedCount: rejected, unevaluated: fallbackUnevaluated, incomplete: fallbackUnevaluated.length > 0 };
   };
 
   const finish = (

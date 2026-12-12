@@ -87,6 +87,39 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.ok(result.wrapperMeta?.imageUrl?.startsWith("https://c.apple.news/"));
   });
 
+  it("resolves Google News RSS wrappers through the deterministic batchexecute adapter", async () => {
+    const wrapperUrl = "https://news.google.com/rss/articles/testarticleid?oc=5";
+    const publisherUrl = "https://aeon.co/essays/we-need-to-rethink-global-capitalism-to-see-asias-role";
+    let decodeCalls = 0;
+    const dataP = '%.@.&quot;en-US&quot;,&quot;US&quot;,null,null,1,1,&quot;testarticleid&quot;,1,&quot;signature&quot;]';
+    const wrapperHtml = `<!doctype html><html><body><c-wiz data-p="${dataP}"></c-wiz></body></html>`;
+    const mockFetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === wrapperUrl) {
+        return new Response(wrapperHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+      }
+      if (target === "https://news.google.com/_/DotsSplashUi/data/batchexecute") {
+        decodeCalls += 1;
+        assert.equal(init?.method, "POST");
+        assert.ok(String(init?.body || "").startsWith("f.req="));
+        const inner = JSON.stringify(["garturlres", publisherUrl]);
+        return new Response(`')]}'\n${JSON.stringify([["wrb.fr", "Fbv4je", inner, null, null, "generic"]])}`, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    const result = await resolveCanonicalUrl(wrapperUrl, undefined, undefined, { fetchFn: mockFetch });
+    assert.equal(result.status, "resolved");
+    assert.equal(result.resolvedUrl, publisherUrl);
+    assert.equal(result.provider, "domain_adapter_google_news");
+    assert.equal(result.adapterName, "google_news");
+    assert.equal(result.creditsUsed, 0);
+    assert.equal(decodeCalls, 1);
+  });
+
   it("handleWebExtract on Apple News WSJ returns wsj.com paywall_preview with real cover/title, 0 interstitial blocks, and 0 Firecrawl calls even when WSJ returns 401 DataDome", async () => {
     const originalFetch = globalThis.fetch;
     let firecrawlCalls = 0;

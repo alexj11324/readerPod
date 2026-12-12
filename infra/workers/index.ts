@@ -23,6 +23,7 @@ import {
   handleAuthorResolve,
   type AuthorEnrichQueueMessage,
 } from "./authors";
+import { handleAuthorColdStartQueue, handleAuthorColdStartRun, type AuthorColdStartQueueMessage } from "./author-cold-start";
 import { normalizeRssHubBaseUrl } from "./author-rsshub";
 import { RssHubContainer, stopRssHubContainer } from "./rsshub-container";
 import {
@@ -78,6 +79,7 @@ import {
   normalizeBackendDiscoverSectionPayload,
   CURATED_DISCOVER_SOURCES,
   isDailyDiscoverRunDue,
+  mergeDiscoverSourceDirectories,
   refreshDiscoverCatalog,
 } from "./discover";
 import {
@@ -91,6 +93,7 @@ import {
 } from "./discover-metadata";
 import {
   enqueueDiscoverUserSignal,
+  fetchDiscoverCatalogSourceDirectory,
   handleDiscoverCatalogPgSyncQueue,
   handleDiscoverUserSignalQueue,
   reconcileDiscoverCatalogPgSync,
@@ -3060,6 +3063,15 @@ export default {
       if (limited) return limited;
       return handleAuthorBatchLookup(request, env);
     }
+    if ((request.method === "POST" || request.method === "GET") && url.pathname === "/v1/authors/cold-start/run") {
+      if (!hasValidWorkerSecret(request, env)) {
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Valid worker secret required" },
+          { status: 401, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      return handleAuthorColdStartRun(request, ctx, env);
+    }
     if (request.method === "POST" && url.pathname === "/v1/authors/enrich") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
@@ -3452,6 +3464,7 @@ export default {
       | IngestionQueueMessage
       | DiscoverPrewarmQueueMessage
       | AuthorEnrichQueueMessage
+      | AuthorColdStartQueueMessage
       | PublisherBrandEnrichQueueMessage
       | DiscoverMetadataEnrichQueueMessage
       | DiscoverCatalogPgSyncQueueMessage
@@ -3460,8 +3473,10 @@ export default {
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
+    const authorDeadline = Date.now() + 900_000;
     const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
     const authorEnrichMessages: Message<AuthorEnrichQueueMessage>[] = [];
+    const authorColdStartMessages: Message<AuthorColdStartQueueMessage>[] = [];
     const publisherBrandEnrichMessages: Message<PublisherBrandEnrichQueueMessage>[] = [];
     const discoverMetadataMessages: Message<DiscoverMetadataEnrichQueueMessage>[] = [];
     const discoverCatalogSyncMessages: Message<DiscoverCatalogPgSyncQueueMessage>[] = [];
@@ -3474,6 +3489,8 @@ export default {
         prewarmMessages.push(message as Message<DiscoverPrewarmQueueMessage>);
       } else if (body && body.kind === "author_enrich") {
         authorEnrichMessages.push(message as Message<AuthorEnrichQueueMessage>);
+      } else if (body && body.kind === "author_cold_start") {
+        authorColdStartMessages.push(message as Message<AuthorColdStartQueueMessage>);
       } else if (body && body.kind === "publisher_brand_enrich") {
         publisherBrandEnrichMessages.push(message as Message<PublisherBrandEnrichQueueMessage>);
       } else if (body && body.kind === "discover_metadata_enrich") {
@@ -3493,6 +3510,13 @@ export default {
       drainLegacyPrewarmMessages(prewarmMessages);
     }
 
+
+    // First-1,000-author cold-start orchestration is itself queue-backed because source
+    // harvesting is a long-running operator job; it fans out author_enrich messages.
+    if (authorColdStartMessages.length > 0) {
+      await handleAuthorColdStartQueue(authorColdStartMessages, env, authorDeadline);
+    }
+
     // Author Registry V2 async metadata/avatar/bibliography enrichment (`kind: "author_enrich"`).
     if (authorEnrichMessages.length > 0) {
       const useRssHubContainerBatch =
@@ -3501,7 +3525,7 @@ export default {
         ? { ...env, RSSHUB_KEEP_WARM: true }
         : env;
       try {
-        await handleAuthorEnrichQueue(authorEnrichMessages, authorBatchEnv, ctx);
+        await handleAuthorEnrichQueue(authorEnrichMessages, authorBatchEnv, ctx, { wallClockBudgetMs: authorDeadline - Date.now() });
       } finally {
         if (useRssHubContainerBatch) {
           await stopRssHubContainer(env).catch(() => {});
@@ -3528,7 +3552,12 @@ export default {
     }
 
     if (discoverCatalogSyncMessages.length > 0) {
-      await handleDiscoverCatalogPgSyncQueue(discoverCatalogSyncMessages, env, CURATED_DISCOVER_SOURCES);
+      // Database-only sources are part of the polling directory, so PostgreSQL replication must use
+      // the same merged source set. Passing only embedded fallback rows would erase feed provenance
+      // for operator/backend-only sources during catalog upsert.
+      const postgresDirectory = await fetchDiscoverCatalogSourceDirectory(env);
+      const syncSources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, postgresDirectory);
+      await handleDiscoverCatalogPgSyncQueue(discoverCatalogSyncMessages, env, syncSources);
     }
 
     if (ingestionMessages.length > 0) {

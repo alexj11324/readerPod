@@ -22,6 +22,7 @@ from apps.discovery.models import (
     AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDiscoveryEvidence,
     AuthorArticle,
+    AuthorEnrichmentJob,
     AuthorIdentity,
     AuthorProfile,
     CatalogItem,
@@ -35,7 +36,7 @@ from apps.extraction.security import (
     canonicalize_url,
     detect_source_type,
 )
-from apps.library.models import CanonicalArticle
+from apps.library.models import CanonicalArticle, LibraryItem
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
@@ -45,7 +46,7 @@ _DOMAIN_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
 DEFAULT_STALE_AFTER_HOURS = 24
 DEFAULT_AUTHOR_PAGE_SIZE = 20
 MAX_AUTHOR_PAGE_SIZE = 50
-MAX_PERSISTED_AUTHOR_ARTICLES = 200
+MAX_PERSISTED_AUTHOR_ARTICLES = 5000
 MAX_FETCHED_PAGE_URLS = 500
 MAX_NEXT_ARCHIVE_URLS = 100
 CANONICAL_CONTENT_KIND_ORDER = ("article", "book", "podcast", "newsletter", "x_article", "video")
@@ -532,6 +533,109 @@ def _find_by_author_identity(
     return None
 
 
+def _identity_overlap_with_winner(candidate: AuthorProfile, winner_same_as: set[str]) -> bool:
+    """True when the candidate carries first-party identity URLs the winner claims as its own.
+
+    A bare same-name match is never enough: namesakes must stay separate. Only exact
+    identity-URL evidence counts — same_as intersection, the candidate's profile/personal
+    URL appearing in the winner's same_as, or the candidate's feed base URL (first-party
+    byline evidence) appearing there.
+    """
+    candidate_same_as = {
+        normalize_identity_url(u) for u in (candidate.same_as_urls or []) if u
+    }
+    if winner_same_as & candidate_same_as:
+        return True
+    candidate_urls: list[str] = []
+    personal = normalize_identity_url(candidate.personal_website)
+    if personal:
+        candidate_urls.append(personal)
+    feed = (candidate.feed_url or "").strip()
+    if feed:
+        normalized_feed = normalize_identity_url(feed)
+        if normalized_feed:
+            candidate_urls.append(normalized_feed)
+        base = re.sub(r"/(feed|rss|atom|feed\.xml|rss\.xml|index\.xml)/?$", "", normalized_feed)
+        if base and base != normalized_feed:
+            base_host = normalize_domain(base)
+            # A whole-site feed base is only person-scoped identity evidence when the host
+            # is not a multi-author publication; otherwise two namesakes on that publication
+            # could be merged merely because one claims the site in same_as.
+            if not base_host or not is_domain_multi_author(base_host):
+                candidate_urls.append(base)
+    if any(url in winner_same_as for url in candidate_urls):
+        return True
+    # Only an empty seed on a single-writer site can be identified by the site
+    # itself. A profile path or query on that host says nothing about a namesake.
+    domain = normalize_domain(candidate.primary_domain)
+    if not domain or candidate_same_as or personal or feed or candidate.social_handles:
+        return False
+    return (
+        bool(winner_same_as & {f"https://{domain}", f"http://{domain}"})
+        and not candidate.identities.exists()
+        and not is_domain_multi_author(domain)
+    )
+
+
+@transaction.atomic
+def merge_identity_overlap_duplicates(winner: AuthorProfile) -> list[UUID]:
+    """Merge stale duplicate same-name profiles into the authoritative winner.
+
+    The Edge registry treats overlapping sameAs identity as the same person and keeps a
+    single canonical record. PostgreSQL rows synced before that identity evidence existed
+    (empty same_as placeholders, per-domain seeds) never matched again and lingered as
+    duplicates. When an authoritative upsert now proves the overlap, the loser rows must be
+    merged away: works/identities reassigned, then the row deleted — new truth replaces the
+    old representation instead of both surviving.
+    """
+    if not winner.pk:
+        return []
+    winner_same_as = {
+        normalize_identity_url(u) for u in (winner.same_as_urls or []) if u
+    }
+    if not winner_same_as:
+        return []
+    merged_ids: list[UUID] = []
+    duplicates = (
+        AuthorProfile.objects.filter(normalized_name=winner.normalized_name)
+        .exclude(id=winner.id)
+        .order_by("created_at")
+    )
+    for candidate in duplicates:
+        if not _identity_overlap_with_winner(candidate, winner_same_as):
+            continue
+        for identity in AuthorIdentity.objects.filter(author=candidate):
+            clash = (
+                AuthorIdentity.objects.filter(
+                    author=winner,
+                    domain=identity.domain,
+                    profile_url_hash=identity.profile_url_hash,
+                ).exists()
+                if identity.profile_url_hash
+                else False
+            )
+            if clash:
+                identity.delete()
+            else:
+                identity.author = winner
+                identity.save(update_fields=["author", "updated_at"])
+        for article in AuthorArticle.objects.filter(author=candidate):
+            if AuthorArticle.objects.filter(author=winner, url_hash=article.url_hash).exists():
+                article.delete()
+            else:
+                article.author = winner
+                article.save(update_fields=["author"])
+        AuthorEnrichmentJob.objects.filter(author=candidate).update(author=winner)
+        merged_ids.append(candidate.id)
+        candidate.delete()
+    if merged_ids:
+        total_count = AuthorArticle.objects.filter(author=winner).count()
+        if winner.article_count != total_count:
+            winner.article_count = total_count
+            winner.save(update_fields=["article_count", "updated_at"])
+    return merged_ids
+
+
 def lookup_author_profile(
     *,
     author_id: UUID | str | None = None,
@@ -741,6 +845,7 @@ def upsert_author_identity(
     rsshub_route: str = "",
     feed_url: str = "",
     verified_at: datetime | None = None,
+    authoritative_snapshot: bool = False,
 ) -> tuple[AuthorIdentity, bool]:
     """Create or update an AuthorIdentity row with unique (domain, profile_url_hash) safety."""
     norm_domain = normalize_domain(domain or profile_url)
@@ -801,7 +906,7 @@ def upsert_author_identity(
         ("rsshub_route", clean_route),
         ("feed_url", clean_feed),
     ):
-        if incoming_val and getattr(existing, field_name) != incoming_val:
+        if (incoming_val or (authoritative_snapshot and field_name in {"feed_url", "rsshub_route"})) and getattr(existing, field_name) != incoming_val:
             setattr(existing, field_name, incoming_val)
             changed = True
     if verified_at is not None and existing.verified_at != verified_at:
@@ -1034,6 +1139,120 @@ def _upsert_author_article_catalog_entry(
     return item, article
 
 
+def _remove_author_attribution(item: CatalogItem, article: CanonicalArticle, display_name: str) -> bool:
+    """Drop one author's attribution, returning True when no authors remain on the item."""
+    clean_name = display_name.strip().casefold()
+    remaining_item_authors = [
+        entry
+        for entry in item.authors or []
+        if str(entry.get("name", "") if isinstance(entry, dict) else entry).strip().casefold() != clean_name
+    ]
+    remaining_article_authors = [
+        entry for entry in article.authors or [] if str(entry).strip().casefold() != clean_name
+    ]
+    if len(remaining_item_authors) != len(item.authors or []):
+        item.authors = remaining_item_authors
+        item.save(update_fields=["authors", "updated_at"])
+    if len(remaining_article_authors) != len(article.authors or []):
+        article.authors = remaining_article_authors
+        article.save(update_fields=["authors", "updated_at"])
+    return not remaining_item_authors
+
+
+def _heal_stale_author_bibliography_catalog_items(author: AuthorProfile, catalog_item_ids: list[Any]) -> None:
+    """Remove catalog pollution superseded by an authoritative author bibliography snapshot.
+
+    Rows created solely by the author-bibliography backfill channel are reproducible metadata-only
+    projections of the author registry, not independent editorial evidence. When a healed snapshot
+    drops them (for example date-archive index pages or wrong-author noise), the long-term catalog
+    copy must be deleted or de-attributed as well — otherwise the catalog permanently contradicts
+    the registry it mirrors. Independently corroborated rows and full-content rows retain their
+    bylines. For bibliography-only projections, remove only the stale author's attribution and
+    preserve the row when any coauthor remains.
+    """
+    if not catalog_item_ids:
+        return
+    items = (
+        CatalogItem.objects.filter(pk__in=catalog_item_ids)
+        .select_related("article")
+        .prefetch_related("discovery_evidence__source")
+    )
+    for item in items:
+        if item.rights_state != CatalogItem.RightsState.METADATA_ONLY:
+            continue
+        evidence_rows = list(item.discovery_evidence.all())
+        externally_corroborated = any(
+            row.curator_id is not None
+            or row.source is None
+            or row.source.discovery_method != AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+            for row in evidence_rows
+        )
+        if not evidence_rows:
+            externally_corroborated = True
+        article = item.article
+        if externally_corroborated:
+            # Independently sourced entries keep their byline and row: the stale-snapshot
+            # prune must not strip attribution from evidence it does not own.
+            continue
+        attribution_empty = _remove_author_attribution(item, article, author.display_name)
+        if not attribution_empty:
+            continue
+        article_id = article.pk
+        item.delete()
+        if not CatalogItem.objects.filter(article_id=article_id).exists():
+            # Never delete an article a reader has saved: LibraryItem cascades on article
+            # deletion, which would silently destroy library saves.
+            if not LibraryItem.objects.filter(article_id=article_id).exists():
+                CanonicalArticle.objects.filter(pk=article_id).delete()
+
+
+def _author_name_matches(entries: Iterable[Any], display_name: str) -> bool:
+    clean_name = display_name.strip().casefold()
+    return any(
+        str(entry.get("name", "") if isinstance(entry, dict) else entry).strip().casefold() == clean_name
+        for entry in entries or []
+    )
+
+
+def _reconcile_author_article_snapshot(author: AuthorProfile, seen_hashes: set[str]) -> None:
+    """Delete rows absent from an authoritative snapshot and heal their catalog projections."""
+    snapshot_rows = AuthorArticle.objects.filter(author=author)
+    if seen_hashes:
+        snapshot_rows = snapshot_rows.exclude(url_hash__in=seen_hashes)
+    stale_rows = list(snapshot_rows.values("catalog_item_id", "source_domain"))
+    stale_catalog_item_ids = [row["catalog_item_id"] for row in stale_rows if row["catalog_item_id"]]
+    stale_domains = {row["source_domain"] for row in stale_rows if row["source_domain"]}
+    snapshot_rows.delete()
+    _heal_stale_author_bibliography_catalog_items(author, stale_catalog_item_ids)
+
+    # Orphan sweep: catalog rows orphaned by earlier pre-healing reconciles no longer have any
+    # AuthorArticle link, but they remain metadata-only projections attributed to this author on
+    # domains the authoritative snapshot covers. Anything the snapshot no longer contains on those
+    # domains is superseded noise and must lose this author's attribution or be deleted.
+    snapshot_domains = set(stale_domains)
+    if seen_hashes:
+        snapshot_domains.update(
+            AuthorArticle.objects.filter(author=author).values_list("source_domain", flat=True).distinct()
+        )
+    if not snapshot_domains:
+        return
+    candidates = (
+        CatalogItem.objects.filter(
+            rights_state=CatalogItem.RightsState.METADATA_ONLY,
+            source_domain__in=snapshot_domains,
+        )
+        .exclude(url_hash__in=seen_hashes)
+        .select_related("article")
+        .prefetch_related("discovery_evidence__source")
+    )
+    orphan_ids: list[Any] = []
+    for item in candidates:
+        if not _author_name_matches(item.authors, author.display_name):
+            continue
+        orphan_ids.append(item.pk)
+    _heal_stale_author_bibliography_catalog_items(author, orphan_ids)
+
+
 @transaction.atomic
 def upsert_author_articles(
     author: AuthorProfile,
@@ -1041,6 +1260,7 @@ def upsert_author_articles(
     *,
     acquisition_layer: str = "rsshub",
     max_articles: int = MAX_PERSISTED_AUTHOR_ARTICLES,
+    reconcile_snapshot: bool = False,
 ) -> list[AuthorArticle]:
     """Deduplicate, SSRF-validate, and persist AuthorArticle rows for an author.
 
@@ -1114,6 +1334,11 @@ def upsert_author_articles(
         )
 
     if not normalized_entries:
+        if reconcile_snapshot:
+            _reconcile_author_article_snapshot(author, seen_hashes)
+            if author.article_count != 0:
+                author.article_count = 0
+                author.save(update_fields=["article_count", "updated_at"])
         return []
 
     url_hashes = [e["url_hash"] for e in normalized_entries]
@@ -1188,12 +1413,45 @@ def upsert_author_articles(
             if existing is not None:
                 persisted.append(existing)
 
+    if reconcile_snapshot:
+        # Edge/backend enrichment sends an authoritative bibliography snapshot, not a
+        # pagination slice. Rows absent from that snapshot are stale healed noise and must not
+        # survive forever in PostgreSQL. Incremental callers leave reconcile_snapshot=False.
+        _reconcile_author_article_snapshot(author, seen_hashes)
+
     total_count = AuthorArticle.objects.filter(author=author).count()
     if author.article_count != total_count:
         author.article_count = total_count
         author.save(update_fields=["article_count", "updated_at"])
 
     return persisted
+
+
+def _multi_author_merge_allowed(
+    *,
+    candidate: "AuthorProfile",
+    norm_domain: str,
+    personal_website: str,
+    profile_slug: str,
+    norm_same_as: list[str],
+) -> bool:
+    """Person-level merge gate for multi-author hosts.
+
+    Same name + same multi-author host is never proof of same person. Merging is
+    allowed only with person-level verifiable evidence: a matching stable identity
+    (profile slug on this domain), an overlapping verified cross-platform link —
+    and never when the two sides carry conflicting personal pages.
+    """
+    incoming_personal = normalize_identity_url(personal_website)
+    existing_personal = normalize_identity_url(candidate.personal_website)
+    if incoming_personal and existing_personal and incoming_personal != existing_personal:
+        return False
+    incoming_slug = normalize_profile_slug(profile_slug)
+    if incoming_slug and AuthorIdentity.objects.filter(
+        author=candidate, domain=norm_domain, profile_slug=incoming_slug
+    ).exists():
+        return True
+    return bool(norm_same_as and set(norm_same_as) & set(candidate.same_as_urls or []))
 
 
 @transaction.atomic
@@ -1320,7 +1578,11 @@ def resolve_or_upsert_author(
             identity_conflict=updated.identity_conflict,
         )
 
-    # 3. Strongest cross-domain signal: overlapping same_as_urls
+    # 3. Strongest cross-domain signal: overlapping same_as_urls.
+    # Do not treat an incoming claimed alias as proof that it points at another
+    # same-named profile's canonical domain; unverified publisher metadata could
+    # otherwise overwrite that profile. Curated seed migration aliases are handled
+    # only inside the trusted seeder path.
     same_as_match = _find_by_same_as_urls(norm_same_as)
     if same_as_match is not None:
         updated = _apply_author_updates(same_as_match, **update_kwargs)
@@ -1344,8 +1606,21 @@ def resolve_or_upsert_author(
 
     # 4. Match by primary_domain (+ normalized_name) or existing AuthorIdentity on norm_domain
     if norm_domain:
+        multi_author_host = is_domain_multi_author(norm_domain)
+        rejected_same_domain: list[Any] = []
         for candidate in same_name_qs:
             if candidate.primary_domain == norm_domain:
+                if multi_author_host and not _multi_author_merge_allowed(
+                    candidate=candidate,
+                    norm_domain=norm_domain,
+                    personal_website=personal_website,
+                    profile_slug=profile_slug,
+                    norm_same_as=norm_same_as,
+                ):
+                    # No person-level evidence (or active conflict): do not merge —
+                    # fall through to the conflict-aware creation path below.
+                    rejected_same_domain.append(candidate)
+                    continue
                 updated = _apply_author_updates(candidate, **update_kwargs)
                 _maybe_attach_identity(updated)
                 conflicting_ids = tuple(
@@ -1369,7 +1644,9 @@ def resolve_or_upsert_author(
             .order_by("created_at")
             .first()
         )
-        if via_domain_identity is not None:
+        # Exact URL/slug matches were handled in step 2. A domain-only
+        # identity must not bypass the shared-host gate above.
+        if via_domain_identity is not None and not multi_author_host:
             updated = _apply_author_updates(via_domain_identity.author, **update_kwargs)
             _maybe_attach_identity(updated)
             return AuthorResolutionResult(
@@ -1379,12 +1656,17 @@ def resolve_or_upsert_author(
                 identity_conflict=updated.identity_conflict,
             )
 
-        # Check for identity conflict: same normalized_name on a different non-empty domain
+        # Check for identity conflict: same normalized_name on a different non-empty domain,
+        # plus same-domain candidates rejected by the multi-author person-level gate —
+        # a namesake on the same host IS a conflict pair that must stay two people.
         conflicting = [
             candidate
             for candidate in same_name_qs
             if candidate.primary_domain and candidate.primary_domain != norm_domain
         ]
+        for rejected in rejected_same_domain:
+            if rejected not in conflicting:
+                conflicting.append(rejected)
         if conflicting:
             conflicting_ids = tuple(c.id for c in conflicting)
             AuthorProfile.objects.filter(id__in=conflicting_ids).update(identity_conflict=True)
@@ -1426,8 +1708,22 @@ def resolve_or_upsert_author(
                 conflicting_author_ids=conflicting_ids,
             )
 
-    # 5. Fallback to normalized_name when unambiguous
-    if len(same_name_qs) == 1:
+    # 5. Fallback to normalized_name when unambiguous — but never into a candidate the
+    # multi-author person-level gate rejects: that merge is exactly the namesake mistake.
+    name_fallback_blocked = bool(
+        norm_domain
+        and len(same_name_qs) == 1
+        and same_name_qs[0].primary_domain == norm_domain
+        and is_domain_multi_author(norm_domain)
+        and not _multi_author_merge_allowed(
+            candidate=same_name_qs[0],
+            norm_domain=norm_domain,
+            personal_website=personal_website,
+            profile_slug=profile_slug,
+            norm_same_as=norm_same_as,
+        )
+    )
+    if len(same_name_qs) == 1 and not name_fallback_blocked:
         updated = _apply_author_updates(same_name_qs[0], **update_kwargs)
         _maybe_attach_identity(updated)
         return AuthorResolutionResult(

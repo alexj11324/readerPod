@@ -636,6 +636,95 @@ function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
   };
 }
 
+
+export interface DiscoverCatalogSourceDirectoryEntry {
+  slug: string;
+  name: string;
+  domain: string;
+  feed_url: string;
+  adapter?: string;
+  source_category?: string;
+  topics?: string[];
+  default_author?: string | null;
+  kind?: "publisher" | "author" | "newsletter" | "podcast" | "curator";
+  quality_weight?: number;
+  typical_read_minutes?: number;
+  daily_candidate_budget?: number;
+  is_active?: boolean;
+  is_withdrawn?: boolean;
+}
+
+export interface DiscoverCatalogSourceLifecycleState {
+  feed_url: string;
+  is_active: boolean;
+  is_withdrawn: boolean;
+}
+
+function normalizeSourceStateFeedKey(feedUrl: string): string {
+  return feedUrl.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+async function fetchDiscoverCatalogGetJson(
+  env: DiscoverCatalogPgSyncEnv,
+  path: string
+): Promise<unknown | null> {
+  if (!backendConfigured(env)) return null;
+  const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (!workerSecret) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DJANGO_SIGNAL_SYNC_TIMEOUT_MS);
+  try {
+    const headers = { Accept: "application/json", "X-Worker-Secret": workerSecret };
+    let resp: Response;
+    const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
+    if (backendOrigin) {
+      resp = await fetch(`${backendOrigin}/v1/discover${path}`, {
+        method: "GET",
+        signal: controller.signal,
+        headers,
+      });
+    } else if (env.DJANGO_BACKEND) {
+      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+      resp = await container.fetch(
+        new Request(`https://django.readerpod.internal/v1/discover${path}`, {
+          method: "GET",
+          signal: controller.signal,
+          headers,
+        })
+      );
+    } else {
+      return null;
+    }
+    if (!resp.ok) return null;
+    return await resp.json().catch(() => null);
+  } catch {
+    // Directory/lifecycle lookup must not turn a backend outage into a catalog outage. The next
+    // refresh re-reads PostgreSQL; failed lookups simply retain the embedded fallback directory.
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchDiscoverCatalogSourceStates(
+  env: DiscoverCatalogPgSyncEnv
+): Promise<Map<string, DiscoverCatalogSourceLifecycleState>> {
+  const states = new Map<string, DiscoverCatalogSourceLifecycleState>();
+  const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-states")) as { sources?: DiscoverCatalogSourceLifecycleState[] } | null;
+  for (const state of payload?.sources || []) {
+    if (!state?.feed_url) continue;
+    states.set(normalizeSourceStateFeedKey(state.feed_url), state);
+  }
+  return states;
+}
+
+export async function fetchDiscoverCatalogSourceDirectory(
+  env: DiscoverCatalogPgSyncEnv
+): Promise<DiscoverCatalogSourceDirectoryEntry[]> {
+  const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-directory")) as { sources?: DiscoverCatalogSourceDirectoryEntry[] } | null;
+  return (payload?.sources || []).filter((source) => Boolean(source?.feed_url && source?.slug && source?.name));
+}
+
 async function postBatchToDjango(
   env: DiscoverCatalogPgSyncEnv,
   payload: Record<string, unknown>

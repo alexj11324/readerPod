@@ -17,7 +17,12 @@ from apps.accounts.auth import ClerkBearerAuth, _extract_header, _get_worker_sha
 from apps.accounts.models import UserProfile
 from apps.discovery.api import optional_clerk_auth
 from apps.discovery.author_enrichment import enrich_author
-from apps.discovery.models import AuthorProfile
+from apps.discovery.models import (
+    ArticleDiscoveryEvidence,
+    AuthorProfile,
+    CatalogItem,
+    DiscoverySource,
+)
 from apps.discovery.registry import (
     DEFAULT_AUTHOR_PAGE_SIZE,
     MAX_AUTHOR_PAGE_SIZE,
@@ -25,6 +30,7 @@ from apps.discovery.registry import (
     build_unmatched_author_payload,
     get_author_articles_page,
     get_author_registry_payload,
+    merge_identity_overlap_duplicates,
     normalize_domain,
     parse_uuid,
     resolve_or_upsert_author,
@@ -32,6 +38,7 @@ from apps.discovery.registry import (
     upsert_author_articles,
     upsert_author_identity,
 )
+from apps.discovery.slugs import author_slug
 from apps.library.api import ErrorResponseSchema
 
 router = Router(tags=["authors"])
@@ -148,6 +155,39 @@ class AuthorArticlesPageResponseSchema(Schema):
     source_domains: list[str] = Field(default_factory=list)
 
 
+class AuthorColdStartEvidenceSchema(Schema):
+    canonical_url: str
+    title: str
+    source_feed_url: str | None = None
+    source_category: str | None = None
+    content_kind: str | None = None
+    source_name: str | None = None
+    published_at: datetime | None = None
+    curation_at: datetime | None = None
+    discovered_at: datetime | None = None
+
+
+class AuthorColdStartCatalogCandidateSchema(Schema):
+    seed_key: str
+    author_name: str
+    author_slug: str
+    primary_domain: str
+    categories: list[str] = Field(default_factory=list)
+    distinct_article_count: int
+    independent_source_count: int
+    latest_published_at: datetime | None = None
+    evidence: list[AuthorColdStartEvidenceSchema] = Field(default_factory=list)
+
+
+class AuthorColdStartCatalogCandidatesResponseSchema(Schema):
+    generated_at: datetime
+    candidate_count: int
+    category_counts: dict[str, int]
+    candidates: list[AuthorColdStartCatalogCandidateSchema]
+    source_category_by_domain: dict[str, str] = Field(default_factory=dict)
+
+
+
 class AuthorArticleUpsertSchema(Schema):
     title: str = Field(min_length=1, max_length=500)
     url: str = Field(min_length=1, max_length=2000)
@@ -161,6 +201,14 @@ class AuthorArticleUpsertSchema(Schema):
     reading_time_minutes: int | None = Field(default=5, ge=1, le=240)
     acquisition_layer: str | None = None
     evidence_url: str | None = Field(default=None, max_length=2000)
+
+
+class AuthorSourceFeedUpsertSchema(Schema):
+    source_url: str = Field(min_length=1, max_length=2000)
+    feed_url: str | None = Field(default=None, max_length=2000)
+    rsshub_route: str | None = Field(default=None, max_length=512)
+    rsshub_route_source_url: str | None = Field(default=None, max_length=2000)
+    platform: str | None = Field(default=None, max_length=32)
 
 
 class AuthorUpsertRequestSchema(Schema):
@@ -184,6 +232,7 @@ class AuthorUpsertRequestSchema(Schema):
     avatar_cache_allowed: bool | None = None
     feed_url: str | None = None
     same_as: list[str] = Field(default_factory=list)
+    source_feeds: list[AuthorSourceFeedUpsertSchema] = Field(default_factory=list)
     social_handles: dict[str, str] = Field(default_factory=dict)
     articles: list[AuthorArticleUpsertSchema] = Field(default_factory=list)
     fetched_page_urls: list[str] = Field(default_factory=list)
@@ -229,6 +278,10 @@ def _identity_platform_and_slug(profile_url: str) -> tuple[str, str]:
         return "x", slug
     if host == "wikidata.org":
         return "wikidata", slug
+    if host == "medium.com":
+        return "medium", slug
+    if host == "substack.com" or host.endswith(".substack.com"):
+        return "substack", slug
     if host.endswith(".wikipedia.org"):
         return "wikipedia", slug
     return "web", slug
@@ -239,6 +292,295 @@ def _parse_bool_query(value: str | bool | None) -> bool:
         return value
     raw = str(value or "").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+
+def _normalized_author_name_key(name: str) -> str:
+    return " ".join(name.casefold().split())
+
+
+def _canonical_url_host(raw_url: str) -> str:
+    try:
+        return (urlsplit(raw_url).hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return ""
+
+
+def _is_probable_natural_person_byline(name: str, *, source_name: str, source_domain: str) -> bool:
+    clean = " ".join((name or "").split()).strip()
+    if len(clean) < 2 or not any(ch.isalpha() for ch in clean):
+        return False
+    lowered = clean.casefold()
+    organization_markers = (
+        "editorial board",
+        "staff writer",
+        "staff writers",
+        "newsroom",
+        "editorial team",
+        "the editors",
+        "magazine",
+        "review of books",
+        "new york times",
+        "wall street journal",
+        "financial times",
+        "associated press",
+        "reuters",
+        "bbc news",
+        "guardian",
+    )
+    if any(marker in lowered for marker in organization_markers):
+        return False
+    if source_name and lowered == _normalized_author_name_key(source_name):
+        return False
+    return True
+
+
+def _catalog_item_author_entries(raw_authors: Any) -> list[str]:
+    names: list[str] = []
+    for entry in raw_authors or []:
+        raw = entry.get("name") if isinstance(entry, dict) else entry
+        name = " ".join(str(raw or "").split()).strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _candidate_sort_key(candidate: dict[str, Any]) -> tuple[Any, ...]:
+    latest = candidate.get("latest_published_at")
+    latest_ts = latest.timestamp() if isinstance(latest, datetime) else 0.0
+    return (
+        -int(candidate["independent_source_count"]),
+        -int(candidate["distinct_article_count"]),
+        -latest_ts,
+        str(candidate["seed_key"]),
+    )
+
+
+
+@router.get(
+    "/cold-start/catalog-candidates",
+    auth=worker_secret_auth,
+    response={200: AuthorColdStartCatalogCandidatesResponseSchema},
+    operation_id="listAuthorColdStartCatalogCandidates",
+)
+def list_author_cold_start_catalog_candidates(request: Any, limit: int = Query(default=2000)):
+    """Worker-only aggregated long-term catalog byline evidence for cold-start author selection.
+
+    This endpoint intentionally returns evidence, not admissions: the Edge selector must still
+    verify identity/source validity through the canonical Author Registry before counting an
+    author toward the 1,000-author target.
+    """
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    rows = (
+        CatalogItem.objects.filter(
+            is_dead_link=False,
+            is_suppressed=False,
+            content_kind__in=[CatalogItem.ContentKind.ARTICLE, CatalogItem.ContentKind.X_ARTICLE],
+        )
+        .select_related("source")
+        .order_by("-published_at", "-discovered_at", "canonical_url")
+        .values(
+            "canonical_url",
+            "title",
+            "authors",
+            "content_kind",
+            "source_name",
+            "source_domain",
+            "published_at",
+            "discovered_at",
+            "created_at",
+            "source__feed_url",
+            "source__source_category",
+            "source__name",
+        )
+    )
+    # Budget before I/O: the scan is bounded regardless of how large the catalog grows.
+    # Rows arrive recency-first, so the freshest evidence wins the budget; a limit=1
+    # preview never scans the whole catalog plus every source record.
+    CATALOG_SCAN_BUDGET = 30000
+    article_candidate_keys: dict[str, set[tuple[str, str]]] = {}
+    scanned_rows = 0
+    for row in rows.iterator():
+        scanned_rows += 1
+        if scanned_rows > CATALOG_SCAN_BUDGET:
+            break
+        host = _canonical_url_host(str(row["canonical_url"] or "")) or str(row["source_domain"] or "")
+        if not host:
+            continue
+        names = _catalog_item_author_entries(row["authors"])
+        for name in names:
+            if not _is_probable_natural_person_byline(
+                name,
+                source_name=str(row["source_name"] or row["source__name"] or ""),
+                source_domain=host,
+            ):
+                continue
+            key = (_normalized_author_name_key(name), host)
+            candidate = grouped.setdefault(
+                key,
+                {
+                    "seed_key": f"catalog:{host}:{author_slug(name)}",
+                    "author_name": name,
+                    "author_slug": author_slug(name),
+                    "primary_domain": host,
+                    "categories": set(),
+                    "article_urls": set(),
+                    "source_feed_urls": set(),
+                    "latest_published_at": None,
+                    "evidence": [],
+                    "evidence_urls": set(),
+                },
+            )
+            category = str(row["source__source_category"] or "")
+            if category:
+                candidate["categories"].add(category)
+            if row["source__feed_url"]:
+                candidate["source_feed_urls"].add(str(row["source__feed_url"]))
+            canonical_url_key = str(row["canonical_url"])
+            candidate["article_urls"].add(canonical_url_key)
+            article_candidate_keys.setdefault(canonical_url_key, set()).add(key)
+            observed_at = row["published_at"] or row["discovered_at"] or row["created_at"]
+            if observed_at and (
+                candidate["latest_published_at"] is None or observed_at > candidate["latest_published_at"]
+            ):
+                candidate["latest_published_at"] = observed_at
+            canonical_url = str(row["canonical_url"])
+            if canonical_url not in candidate["evidence_urls"] and len(candidate["evidence"]) < 6:
+                candidate["evidence_urls"].add(canonical_url)
+                candidate["evidence"].append(
+                    {
+                        "canonical_url": canonical_url,
+                        "title": str(row["title"] or ""),
+                        "source_feed_url": row["source__feed_url"],
+                        "source_category": category or None,
+                        "content_kind": row["content_kind"],
+                        "source_name": row["source_name"] or row["source__name"],
+                        "published_at": row["published_at"],
+                        "curation_at": None,
+                        "discovered_at": row["discovered_at"],
+                    }
+                )
+
+    host_author_counts: dict[str, int] = {}
+    for _author_key, host in grouped.keys():
+        host_author_counts[host] = host_author_counts.get(host, 0) + 1
+
+    candidates: list[dict[str, Any]] = []
+    for candidate in grouped.values():
+        host = str(candidate["primary_domain"] or "")
+        if (
+            host
+            and host not in {"medium.com", "substack.com", "x.com", "twitter.com"}
+            and not host.endswith(".medium.com")
+            and not host.endswith(".substack.com")
+            and host_author_counts.get(host, 0) >= 3
+        ):
+            candidate["categories"].add("traditional_media")
+        serialized = {
+            "seed_key": candidate["seed_key"],
+            "author_name": candidate["author_name"],
+            "author_slug": candidate["author_slug"],
+            "primary_domain": candidate["primary_domain"],
+            "categories": sorted(candidate["categories"]),
+            "distinct_article_count": len(candidate["article_urls"]),
+            "independent_source_count": len(candidate["source_feed_urls"]),
+            "latest_published_at": candidate["latest_published_at"],
+            "evidence": candidate["evidence"],
+        }
+        candidates.append(serialized)
+    candidates.sort(key=_candidate_sort_key)
+    page_limit = max(1, min(5000, int(limit)))
+    shortlisted = candidates[:page_limit]
+
+    # Budget before I/O, phase 2: evidence/source records are fetched ONLY for urls that
+    # belong to shortlisted candidates — never the full evidence table. The serialized
+    # candidate dicts no longer carry the grouping sets, so re-derive url membership
+    # from article_candidate_keys filtered to shortlisted keys.
+    shortlisted_keys = {
+        ( _normalized_author_name_key(c["author_name"]), str(c["primary_domain"] or "") )
+        for c in shortlisted
+    }
+    shortlisted_urls = [
+        url
+        for url, keys in article_candidate_keys.items()
+        if keys & shortlisted_keys
+    ]
+    if shortlisted_urls:
+        for chunk_start in range(0, len(shortlisted_urls), 500):
+            url_chunk = shortlisted_urls[chunk_start : chunk_start + 500]
+            evidence_rows = (
+                ArticleDiscoveryEvidence.objects.filter(catalog_item__canonical_url__in=url_chunk)
+                .select_related("source")
+                .order_by("-captured_at")[:2000]
+                .values(
+                    "catalog_item__canonical_url",
+                    "source__feed_url",
+                    "source__source_category",
+                )
+            )
+            for evidence_row in evidence_rows.iterator():
+                keys = article_candidate_keys.get(str(evidence_row["catalog_item__canonical_url"] or ""))
+                if not keys:
+                    continue
+                feed_url = str(evidence_row["source__feed_url"] or "")
+                category = str(evidence_row["source__source_category"] or "")
+                for key in keys:
+                    candidate = grouped.get(key)
+                    if not candidate:
+                        continue
+                    if feed_url:
+                        candidate["source_feed_urls"].add(feed_url)
+                    if category:
+                        candidate["categories"].add(category)
+
+        # Apply the combined evidence once, after the final batch.
+        for candidate in shortlisted:
+            key = (_normalized_author_name_key(candidate["author_name"]), candidate["primary_domain"])
+            group = grouped[key]
+            candidate["categories"] = sorted(group["categories"])
+            candidate["independent_source_count"] = len(group["source_feed_urls"])
+
+    # Keep the same population as candidate_count, including candidates outside
+    # the page, and count each candidate once per category after enrichment.
+    category_counts: dict[str, int] = {}
+    for candidate in candidates:
+        for category in candidate["categories"] or ["uncategorized"]:
+            category_counts[category] = category_counts.get(category, 0) + 1
+
+    category_priority = {
+        DiscoverySource.SourceCategory.X_ARTICLES: 60,
+        DiscoverySource.SourceCategory.SUBSTACK: 50,
+        DiscoverySource.SourceCategory.MEDIUM: 50,
+        DiscoverySource.SourceCategory.TRADITIONAL_MEDIA: 40,
+        DiscoverySource.SourceCategory.CROSS_MEDIA_CURATED: 30,
+        DiscoverySource.SourceCategory.TECH_COMMUNITY: 20,
+        DiscoverySource.SourceCategory.PODCAST_EPISODES: 10,
+        DiscoverySource.SourceCategory.INDEPENDENT_BLOG: 0,
+    }
+    source_category_by_domain: dict[str, str] = {}
+    source_category_rank: dict[str, int] = {}
+    for source in DiscoverySource.objects.filter(is_withdrawn=False).only("feed_url", "site_domain", "source_category"):
+        # Author-bibliography URNs are provenance channels, not publication-category truth.
+        if urlsplit(source.feed_url).scheme not in {"http", "https"}:
+            continue
+        host = normalize_domain(source.site_domain) or normalize_domain(source.feed_url)
+        if not host:
+            continue
+        rank = category_priority.get(source.source_category, 0)
+        if host not in source_category_by_domain or rank >= source_category_rank.get(host, -1):
+            source_category_by_domain[host] = source.source_category
+            source_category_rank[host] = rank
+
+    return Status(
+        200,
+        AuthorColdStartCatalogCandidatesResponseSchema(
+            generated_at=timezone.now(),
+            candidate_count=len(candidates),
+            category_counts=dict(sorted(category_counts.items())),
+            candidates=candidates[:page_limit],
+            source_category_by_domain=dict(sorted(source_category_by_domain.items())),
+        ),
+    )
 
 
 @router.get(
@@ -383,6 +725,34 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     )
     author = resolution.author
 
+    authoritative_same_as: list[str] = []
+    seen_same_as: set[str] = set()
+    for identity_url in payload.same_as:
+        clean_identity_url = (identity_url or "").strip()
+        if clean_identity_url and clean_identity_url not in seen_same_as:
+            seen_same_as.add(clean_identity_url)
+            authoritative_same_as.append(clean_identity_url)
+
+    snapshot_update_fields: list[str] = []
+    if (author.same_as_urls or []) != authoritative_same_as:
+        author.same_as_urls = authoritative_same_as
+        snapshot_update_fields.append("same_as_urls")
+    if (author.feed_url or "") != clean_feed_url:
+        author.feed_url = clean_feed_url
+        snapshot_update_fields.append("feed_url")
+    if (author.personal_website or "") != clean_personal_website:
+        author.personal_website = clean_personal_website
+        snapshot_update_fields.append("personal_website")
+    if snapshot_update_fields:
+        author.save(update_fields=[*snapshot_update_fields, "updated_at"])
+
+    # The authoritative same_as snapshot is now in place: any stale same-name profile whose
+    # first-party identity URLs overlap it is the same person under an older representation
+    # and must be merged away rather than survive as a duplicate in the unified directory.
+    merge_identity_overlap_duplicates(author)
+
+    authoritative_identity_ids: set[UUID] = set()
+
     def record_identity_conflict() -> None:
         if not author.identity_conflict:
             author.identity_conflict = True
@@ -392,7 +762,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
         clean_profile_url or clean_profile_slug or clean_rsshub_route or clean_feed_url
     ):
         try:
-            upsert_author_identity(
+            identity_row, _ = upsert_author_identity(
                 author=author,
                 domain=norm_domain,
                 profile_url=clean_profile_url,
@@ -401,7 +771,9 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 rsshub_route=clean_rsshub_route,
                 feed_url=clean_feed_url,
                 verified_at=payload.verified_at,
+                authoritative_snapshot=True,
             )
+            authoritative_identity_ids.add(identity_row.id)
         except ValueError:
             record_identity_conflict()
 
@@ -411,23 +783,50 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
             continue
         identity_platform, identity_slug = _identity_platform_and_slug(clean_identity_url)
         try:
-            upsert_author_identity(
+            identity_row, _ = upsert_author_identity(
                 author=author,
                 domain=clean_identity_url,
                 profile_url=clean_identity_url,
                 profile_slug=identity_slug,
                 platform=identity_platform,
                 verified_at=payload.verified_at,
+                authoritative_snapshot=True,
             )
+            authoritative_identity_ids.add(identity_row.id)
         except ValueError:
             record_identity_conflict()
 
-    if payload.articles:
-        upsert_author_articles(
-            author,
-            [a.model_dump() for a in payload.articles],
-            acquisition_layer=payload.enrichment_layer.strip() or "edge_sync",
-        )
+    for source_feed in payload.source_feeds[:25]:
+        clean_source_url = (source_feed.source_url or "").strip()
+        if not clean_source_url.startswith(("http://", "https://")):
+            continue
+        source_platform, source_slug = _identity_platform_and_slug(clean_source_url)
+        try:
+            identity_row, _ = upsert_author_identity(
+                author=author,
+                domain=clean_source_url,
+                profile_url=clean_source_url,
+                profile_slug=source_slug,
+                platform=(source_feed.platform or source_platform).strip()[:32] or source_platform,
+                rsshub_route=(source_feed.rsshub_route or "").strip(),
+                feed_url=(source_feed.feed_url or "").strip(),
+                verified_at=payload.verified_at,
+                authoritative_snapshot=True,
+            )
+            authoritative_identity_ids.add(identity_row.id)
+        except ValueError:
+            record_identity_conflict()
+
+    # Worker upsert payloads are authoritative full registry snapshots. Identity rows and
+    # bibliography rows absent from the snapshot are stale healed state, not additive hints.
+    author.identities.exclude(id__in=authoritative_identity_ids).delete()
+
+    upsert_author_articles(
+        author,
+        [a.model_dump() for a in payload.articles],
+        acquisition_layer=payload.enrichment_layer.strip() or "edge_sync",
+        reconcile_snapshot=True,
+    )
 
     response_payload = get_author_registry_payload(author, domain=norm_domain)
     assert response_payload is not None

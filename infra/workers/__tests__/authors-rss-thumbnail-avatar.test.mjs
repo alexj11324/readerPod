@@ -7,7 +7,9 @@ import {
   deriveProfileUrlFromAuthorFeedUrl,
   discoverAuthorViaLayer1,
   extractFeedItemCoverImage,
+  feedChannelMetadataBelongsToAuthor,
   fetchAndParseFeedWithPagination,
+  filterParsedFeedArticlesForTargetByline,
   isFeedAuthoredByTarget,
   parseFeedDocument,
 } from "../author-rsshub.ts";
@@ -305,7 +307,7 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
 
       assert.equal(firecrawlCalls, 0, "Firecrawl must be skipped when Layer 1 + profile HTML succeed");
       assert.equal(data.enrichment_layer, "native_rss");
-      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.enrichment_status, "partial", "strict invariant: paginated-feed exhaustion evidence is not yet tracked in the fetched-url ledger");
       assert.equal(
         data.feed_url,
         "https://www.science-journal.example/authors/erica-klarreich/feed/"
@@ -518,6 +520,27 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
   });
 
 
+  it("filters explicit coauthors even when the primary identity is a personal site", async () => {
+    const parsed = parseFeedDocument(
+      buildRssPageXml({
+        channelTitle: "Shared External Feed",
+        items: [
+          { title: "Bob's external essay", url: "https://shared.example/p/bob-essay", author: "Bob Smith" },
+          { title: "Alice's external essay", url: "https://shared.example/p/alice-essay", author: "Alice Chen" },
+        ],
+      }),
+      "https://shared.example/feed",
+      "application/rss+xml",
+      30,
+      { authorName: "Alice Chen", isPersonalSite: true }
+    );
+    assert.deepEqual(
+      parsed?.articles.map((article) => article.url),
+      ["https://shared.example/p/alice-essay"],
+      "a personal-site identity must not turn a shared external feed into unfiltered bibliography ownership"
+    );
+  });
+
   it("validates feed ownership by target-bearing entries, not raw collaborator mention counts", async () => {
     const rss = buildRssPageXml({
       channelTitle: "Collaborative Essays",
@@ -560,6 +583,102 @@ describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", 
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("accepts exact minority bylines in a mixed publisher feed without admitting guest rows", () => {
+    const rss = buildRssPageXml({
+      channelTitle: "Roots-like Publisher",
+      items: [
+        ...Array.from({ length: 7 }, (_, index) => ({
+          title: `Guest essay ${index}`,
+          url: `https://publisher.example/guest-${index}`,
+          author: index % 2 ? "Guest Writer" : "Other Writer",
+        })),
+        { title: "Target essay", url: "https://publisher.example/target-essay", author: "Target Author" },
+      ],
+    });
+    const parsed = parseFeedDocument(
+      rss,
+      "https://publisher.example/feed.xml",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.deepEqual(parsed?.articles.map((article) => article.title), ["Target essay"]);
+    assert.equal(isFeedAuthoredByTarget(parsed, "Target Author"), true);
+  });
+
+  it("does not treat mixed publisher channel metadata as the minority writer's profile metadata", () => {
+    const mixedRss = buildRssPageXml({
+      channelTitle: "Roots-like Publisher",
+      items: [
+        { title: "Guest essay", url: "https://publisher.example/guest", author: "Guest Writer" },
+        { title: "Target essay", url: "https://publisher.example/target-essay", author: "Target Author" },
+      ],
+    });
+    const mixedParsed = parseFeedDocument(
+      mixedRss,
+      "https://publisher.example/feed.xml",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(mixedParsed, "Target Author"), true);
+    assert.equal(feedChannelMetadataBelongsToAuthor(mixedParsed, "Target Author"), false);
+
+    const ownedRss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Stories by Target Author - Medium</title>
+      <item><title>Owned essay</title><link>https://medium.com/@targetauthor/owned-essay</link><dc:creator>Target Author</dc:creator></item>
+    </channel></rss>`;
+    const ownedParsed = parseFeedDocument(
+      ownedRss,
+      "https://medium.com/feed/@targetauthor",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: false }
+    );
+    assert.equal(isFeedAuthoredByTarget(ownedParsed, "Target Author"), true);
+    assert.equal(feedChannelMetadataBelongsToAuthor(ownedParsed, "Target Author"), true);
+  });
+
+  it("does not let exact channel copyright override conflicting signed writers or attribute unsigned rows", () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Owner Newsletter</title><copyright>Target Author</copyright>
+      <item><title>Guest signed essay</title><link>https://newsletter.example/p/guest</link><dc:creator>Guest Writer</dc:creator></item>
+      <item><title>Unsigned essay</title><link>https://newsletter.example/p/unsigned</link></item>
+    </channel></rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://newsletter.example/feed",
+      "application/rss+xml",
+      30,
+      { authorName: "Target Author", isPersonalSite: true }
+    );
+    assert.equal(parsed?.articles.length, 0, "unsigned rows in a mixed signed feed must not be attributed to the copyright holder");
+    assert.equal(isFeedAuthoredByTarget(parsed, "Target Author"), false);
+  });
+
+  it("keeps exact-channel first-name newsletter items through parsed-feed refiltering", () => {
+    const rss = `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+      <title>Newsletter</title><copyright>Gwern Branwen</copyright>
+      <item><title>Newsletter issue</title><link>https://newsletter.example/p/issue</link><dc:creator>gwern</dc:creator></item>
+    </channel></rss>`;
+    const parsed = parseFeedDocument(
+      rss,
+      "https://newsletter.example/feed",
+      "application/rss+xml",
+      30,
+      { authorName: "Gwern Branwen", isPersonalSite: true }
+    );
+    assert.equal(parsed?.articles.length, 1);
+    assert.equal(
+      filterParsedFeedArticlesForTargetByline(parsed, parsed?.articles || [], {
+        authorName: "Gwern Branwen",
+        isPersonalSite: true,
+      }).length,
+      1,
+      "the second discovery filter must retain the same channel identity context"
+    );
   });
 
   it("does not treat an RSS channel managing editor as per-entry authorship evidence", () => {

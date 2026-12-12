@@ -9,12 +9,13 @@ import {
 } from "./author-firecrawl";
 import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-guard";
 import { validateSafePublicHttpUrl } from "./url-safety";
+import { decodeGoogleNewsTargetFromHtml } from "./google-news";
 export { isPrivateOrBlockedHost, validateSafePublicHttpUrl } from "./url-safety";
 
 export const URL_RESOLVER_MAX_HOPS = 6;
 export const URL_RESOLVER_HOP_TIMEOUT_MS = 8_000;
 export const URL_RESOLVER_TOTAL_TIMEOUT_MS = 12_000;
-export const URL_RESOLVER_MAX_HTML_BYTES = 512 * 1024;
+export const URL_RESOLVER_MAX_HTML_BYTES = 768 * 1024;
 export const URL_RESOLVER_POSITIVE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const URL_RESOLVER_NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -36,6 +37,7 @@ export type UrlResolutionProvider =
   | "html_rewriter"
   | "domain_adapter_apple_news"
   | "domain_adapter_techmeme"
+  | "domain_adapter_google_news"
   | "firecrawl_fallback"
   | "none";
 
@@ -111,7 +113,7 @@ export interface UrlResolverAdapter {
   /** Optional pre-fetch resolution (e.g. Techmeme RSS feed lookup). */
   resolveBeforeFetch?(url: URL, fetchFn: typeof fetch): Promise<AdapterMatch | null>;
   /** Deterministic extraction from HTTP 200 interstitial HTML (no script execution, no title guessing). */
-  extractFromHtml?(html: string, url: URL): Promise<AdapterMatch | null>;
+  extractFromHtml?(html: string, url: URL, fetchFn?: typeof fetch): Promise<AdapterMatch | null>;
 }
 
 interface CachedUrlResolution {
@@ -650,14 +652,32 @@ export const techmemeAdapter: UrlResolverAdapter = {
   },
 };
 
+
+export const googleNewsAdapter: UrlResolverAdapter = {
+  name: "google_news",
+  providerLabel: "domain_adapter_google_news",
+
+  matches(url: URL): boolean {
+    const host = url.hostname.toLowerCase();
+    return host === "news.google.com" && /^\/(?:rss\/)?(?:articles|read)\/[^/]+/i.test(url.pathname);
+  },
+
+  async extractFromHtml(html: string, url: URL, fetchFn: typeof fetch = globalThis.fetch): Promise<AdapterMatch | null> {
+    const decoded = await decodeGoogleNewsTargetFromHtml(html, url.toString(), fetchFn);
+    if (!decoded.targetUrl) {
+      return { targetUrl: null, interstitialDetected: true, reason: decoded.reason || "google_news_decode_failed" };
+    }
+    return { targetUrl: decoded.targetUrl, interstitialDetected: true };
+  },
+};
+
 /**
  * Extensible registry of URL Resolver domain adapters.
- * Future adapters (Google News, URL shorteners, newsletter trackers) register here
- * once verified with real response fixtures.
  */
 export const URL_RESOLVER_ADAPTERS: readonly UrlResolverAdapter[] = [
   appleNewsAdapter,
   techmemeAdapter,
+  googleNewsAdapter,
 ];
 
 export function matchUrlResolverAdapter(url: URL): UrlResolverAdapter | null {
@@ -1124,7 +1144,7 @@ export async function resolveCanonicalUrl(
 
     // 3a. Domain adapter deterministic extraction (e.g. Apple News 200 interstitial)
     if (hopAdapter?.extractFromHtml) {
-      const match = await hopAdapter.extractFromHtml(html, currentUrl);
+      const match = await hopAdapter.extractFromHtml(html, currentUrl, fetchFn);
       if (match) {
         interstitialDetected = interstitialDetected || match.interstitialDetected;
         if (match.wrapperMeta) {

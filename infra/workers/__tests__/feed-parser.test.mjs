@@ -8,6 +8,7 @@ import {
   FEED_PARSER_VERSION,
   MAX_FEED_INPUT_CHARS,
   parseCanonicalFeed,
+  truncateXmlFeedAtCompleteEntry,
 } from "../feed-parser.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,6 +48,7 @@ describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
               <enclosure url="https://cdn.example.com/ep42.mp3" type="audio/mpeg" length="48123456"/>
               <itunes:duration>42:15</itunes:duration>
               <podcast:transcript url="https://cdn.example.com/ep42.vtt" type="text/vtt"/>
+              <source url="https://www.nytimes.com">The New York Times</source>
               <category>Systems</category>
             </item>
           </channel>
@@ -68,6 +70,8 @@ describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
       assert.equal(entry.has_full_content, true);
       assert.equal(entry.body_completeness, "full");
       assert.equal(entry.cover_image_url, "https://cdn.example.com/ep42-thumb.jpg");
+      assert.equal(entry.source_name, "The New York Times");
+      assert.equal(entry.source_url, "https://www.nytimes.com");
       assert.equal(entry.podcast?.audio_url, "https://cdn.example.com/ep42.mp3");
       assert.equal(entry.podcast?.duration, "2535");
       assert.equal(entry.podcast?.transcript_url, "https://cdn.example.com/ep42.vtt");
@@ -185,6 +189,31 @@ describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
     // Reject oversized payloads
     const oversized = "x".repeat(MAX_FEED_INPUT_CHARS + 10);
     assert.equal(parseCanonicalFeed(oversized, "https://ex.com/feed"), null);
+  });
+
+  it("parses a bounded complete prefix of oversized XML feeds instead of malformed truncation", () => {
+    const smallRss = `<?xml version="1.0"?><rss version="2.0"><channel><title>Large feed</title><item><title>First</title><link>https://example.com/first</link></item><item><title>Second ${"x".repeat(1000)}</title><link>https://example.com/second</link></item></channel></rss>`;
+    const bounded = truncateXmlFeedAtCompleteEntry(smallRss, smallRss.indexOf("<item><title>Second"));
+    assert.ok(bounded?.endsWith("</rss>"));
+    const boundedDoc = parseCanonicalFeed(bounded || "", "https://example.com/feed");
+    assert.deepEqual(boundedDoc?.entries.map((entry) => entry.title), ["First"]);
+
+    const padding = "x".repeat(MAX_FEED_INPUT_CHARS);
+    const oversizedRss = `<?xml version="1.0"?><rss version="2.0"><channel><title>Large feed</title><item><title>First</title><link>https://example.com/first</link></item><item><title>Second</title><link>https://example.com/second</link><description>${padding}</description></item></channel></rss>`;
+    const doc = parseCanonicalFeed(oversizedRss, "https://example.com/feed");
+    assert.ok(doc);
+    assert.deepEqual(doc.entries.map((entry) => entry.title), ["First"]);
+
+    const styledRss = `<?xml version="1.0"?><?xml-stylesheet type="text/xsl" href="/feed.xsl"?><rss version="2.0"><channel><title>Styled feed</title><item><title>First</title><link>https://example.com/first</link></item><item><title>Second ${"x".repeat(1000)}</title><link>https://example.com/second</link></item></channel></rss>`;
+    const styledBounded = truncateXmlFeedAtCompleteEntry(styledRss, styledRss.indexOf("<item><title>Second"));
+    assert.ok(styledBounded?.endsWith("</rss>"));
+    assert.deepEqual(parseCanonicalFeed(styledBounded || "", "https://example.com/feed")?.entries.map((entry) => entry.title), ["First"]);
+
+    const rss10 = `<?xml version="1.0"?><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/"><channel rdf:about="https://example.com/feed"><title>RDF feed</title><link>https://example.com/</link><description>RDF</description><items><rdf:Seq><rdf:li rdf:resource="https://example.com/first"/></rdf:Seq></items></channel><item rdf:about="https://example.com/first"><title>First</title><link>https://example.com/first</link></item><item rdf:about="https://example.com/second"><title>Second ${"x".repeat(1000)}</title><link>https://example.com/second</link></item></rdf:RDF>`;
+    const rdfBounded = truncateXmlFeedAtCompleteEntry(rss10, rss10.indexOf("<item rdf:about=\"https://example.com/second"));
+    assert.ok(rdfBounded?.endsWith("</rdf:RDF>"));
+    assert.equal((rdfBounded?.match(/<\/channel\s*>/g) || []).length, 1);
+    assert.deepEqual(parseCanonicalFeed(rdfBounded || "", "https://example.com/feed")?.entries.map((entry) => entry.title), ["First"]);
   });
 
   it("passes all cross-language conformance fixtures in evals/feed-newsletter-conformance.json", () => {

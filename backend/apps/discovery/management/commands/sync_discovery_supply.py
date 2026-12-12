@@ -21,11 +21,13 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.discovery.catalog_seed import CURATED_SOURCES, CuratedSource
-from apps.discovery.models import CatalogItem, DiscoverySource
+from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.registry import (
+    normalize_author_name,
     normalize_domain,
     resolve_or_upsert_author,
     resolve_or_upsert_publisher,
+    upsert_author_identity,
 )
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import (
@@ -61,6 +63,7 @@ class SyncSupplySummary:
     feeds_fetched: int = 0
     feeds_failed: int = 0
     feeds_skipped_policy: int = 0
+    feeds_skipped_inactive: int = 0
     items_ingested: int = 0
     items_created: int = 0
     items_updated: int = 0
@@ -81,6 +84,81 @@ def _strip_html(raw: str) -> str:
     return _WHITESPACE_RE.sub(" ", without_tags).strip()
 
 
+_NAME_TOKEN_RE = re.compile(r"^[^\W\d_](?:[^\W\d_]|['’\-.])*$", re.UNICODE)
+_ROLE_OR_INSTITUTION_RE = re.compile(
+    r"\b(?:phd|dr|professor|researcher|research|associate|assistant|fellow|director|editor|manager|"
+    r"university|institute|center|centre|department|school|consumer|reports|illustrations?|produced|producer|production|read)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_byline_person_segment(segment: str) -> str:
+    clean = " ".join((segment or "").split()).strip()
+    clean = re.sub(r"^written\s+by\s+", "", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r"^read\s+by\s+", "", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r"^for\s+[A-Z][\w.&'’ -]+$", "", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r"\s+for\s+[A-Z][\w.&'’ -]+$", "", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r"\((?:[A-Z]\.)+\)\s*", "", clean).strip()
+    return clean.strip(".; ")
+
+
+def _looks_like_role_or_institution(segment: str) -> bool:
+    return bool(_ROLE_OR_INSTITUTION_RE.search(segment or ""))
+
+
+def _looks_like_natural_person_name(name: str) -> bool:
+    clean = " ".join((name or "").split()).strip()
+    if len(clean) < 3 or re.search(r"[|@#*_+=\[\]{}<>]", clean):
+        return False
+    tokens = clean.split(" ")
+    return 2 <= len(tokens) <= 5 and all(_NAME_TOKEN_RE.match(token) for token in tokens)
+
+
+def _split_compound_byline_people(name: str) -> list[str]:
+    clean = " ".join((name or "").split()).strip()
+    if not clean:
+        return []
+    written_by = re.match(r"^written\s+by\s+(.+?)(?:\s+and\s+read\s+by\s+|(?<=[a-z])and\s+read\s+by\s+).+$", clean, flags=re.IGNORECASE)
+    if written_by:
+        clean = written_by.group(1)
+    written_and_read = re.match(
+        r"^written\s+and\s+read\s+by\s+(.+?)(?:\.\s*produced\b|\s+produced\b|$)",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    if written_and_read:
+        clean = written_and_read.group(1)
+
+    rough_parts: list[str] = []
+    for part in re.split(r"[;,]", re.sub(r"\s*,\s*and\s+", ", ", clean)):
+        if _looks_like_role_or_institution(part):
+            rough_parts.append(part)
+        else:
+            rough_parts.extend(re.split(r"\s+\band\s+", part, flags=re.IGNORECASE))
+
+    people: list[str] = []
+    seen: set[str] = set()
+    for part in rough_parts:
+        person = _clean_byline_person_segment(part)
+        if not person or person.lower().startswith("the ") or _looks_like_role_or_institution(person):
+            continue
+        if not _looks_like_natural_person_name(person):
+            continue
+        key = normalize_author_name(person)
+        if key and key not in seen:
+            seen.add(key)
+            people.append(person)
+    return people
+
+
+def _expand_compound_byline_name(name: str) -> list[str]:
+    """Split publisher compound bylines without treating organizations as people."""
+    clean = " ".join((name or "").split()).strip()
+    if not clean:
+        return []
+    return _split_compound_byline_people(clean) or [clean]
+
+
 def _normalize_entry_authors(entry: Any, fallback_author: str = "") -> list[dict[str, str]]:
     raw_names: list[str] = []
     entry_authors = entry.get("authors")
@@ -98,9 +176,15 @@ def _normalize_entry_authors(entry: Any, fallback_author: str = "") -> list[dict
     if not raw_names and fallback_author.strip():
         raw_names.append(fallback_author.strip())
 
+    expanded_names: list[str] = []
+    for raw_name in raw_names:
+        for expanded in _expand_compound_byline_name(raw_name):
+            if expanded and expanded not in expanded_names:
+                expanded_names.append(expanded)
+
     result: list[dict[str, str]] = []
     seen_slugs: set[str] = set()
-    for name in raw_names:
+    for name in expanded_names:
         slug = _slugify(name)
         if slug not in seen_slugs:
             seen_slugs.add(slug)
@@ -181,6 +265,23 @@ def default_fetch_feed(url: str, timeout: float = MAX_FEED_TIMEOUT_SECONDS) -> s
     return response.text
 
 
+def _curated_discovery_source_category(curated: CuratedSource) -> str:
+    if curated.source_category:
+        return curated.source_category
+    host = normalize_domain(curated.domain)
+    feed_host = normalize_domain(urlsplit(curated.feed_url).hostname or "")
+    hosts = {host, feed_host}
+    if any(candidate == "medium.com" or candidate.endswith(".medium.com") for candidate in hosts):
+        return DiscoverySource.SourceCategory.MEDIUM
+    if any(candidate == "x.com" or candidate == "twitter.com" for candidate in hosts):
+        return DiscoverySource.SourceCategory.X_ARTICLES
+    if curated.kind == "newsletter" or any(candidate == "substack.com" or candidate.endswith(".substack.com") for candidate in hosts):
+        return DiscoverySource.SourceCategory.SUBSTACK
+    if curated.kind == "publisher":
+        return DiscoverySource.SourceCategory.TRADITIONAL_MEDIA
+    return DiscoverySource.SourceCategory.INDEPENDENT_BLOG
+
+
 def seed_curated_sources(
     sources: Sequence[CuratedSource] = CURATED_SOURCES,
     *,
@@ -193,26 +294,69 @@ def seed_curated_sources(
 
     for curated in selected:
         norm_domain = normalize_domain(curated.domain)
-        discovery_source, src_created = DiscoverySource.objects.update_or_create(
+        replacement_inherits_operator_pause = DiscoverySource.objects.filter(
+            feed_url__in=curated.replaces_feed_urls,
+            is_active=False,
+            is_withdrawn=False,
+        ).exists()
+        discovery_source, src_created = DiscoverySource.objects.get_or_create(
             feed_url=curated.feed_url,
             defaults={
                 "source_kind": DiscoverySource.SourceKind.RSS,
+                "source_category": _curated_discovery_source_category(curated),
                 "name": curated.name,
                 "site_domain": norm_domain,
                 "default_topics": list(curated.topics),
                 "language_hint": curated.language,
-                "is_active": True,
+                "is_active": curated.is_active and not replacement_inherits_operator_pause,
             },
         )
+        if not src_created and curated.is_active is False and discovery_source.is_active:
+            # An embedded validation block is stronger than an accidental earlier active seed.
+            # Operators can re-enable the feed only by refreshing the validated curated contract.
+            discovery_source.is_active = False
+            discovery_source.save(update_fields=["is_active", "updated_at"])
+        if not src_created:
+            # Curated seed data is startup input, not authority over runtime lifecycle.
+            # Refresh descriptive metadata without reactivating withdrawn/paused sources
+            # or overwriting operator-controlled polling/license state.
+            discovery_source.source_kind = DiscoverySource.SourceKind.RSS
+            discovery_source.source_category = _curated_discovery_source_category(curated)
+            discovery_source.name = curated.name
+            discovery_source.site_domain = norm_domain
+            discovery_source.default_topics = list(curated.topics)
+            discovery_source.language_hint = curated.language
+            discovery_source.save(
+                update_fields=[
+                    "source_kind",
+                    "source_category",
+                    "name",
+                    "site_domain",
+                    "default_topics",
+                    "language_hint",
+                    "updated_at",
+                ]
+            )
+        for replaced_feed_url in curated.replaces_feed_urls:
+            if replaced_feed_url == curated.feed_url:
+                continue
+            DiscoverySource.objects.filter(feed_url=replaced_feed_url).exclude(pk=discovery_source.pk).update(
+                is_active=False,
+                is_withdrawn=True,
+                updated_at=timezone.now(),
+            )
+
         summary.sources_seeded += 1
         if src_created:
             summary.sources_created += 1
 
-        _, pub_created = resolve_or_upsert_publisher(
+        publisher, pub_created = resolve_or_upsert_publisher(
             domain=norm_domain,
             display_name=curated.name,
-            feed_url=curated.feed_url,
         )
+        if not publisher.feed_url:
+            publisher.feed_url = curated.feed_url
+            publisher.save(update_fields=["feed_url", "updated_at"])
         summary.publishers_upserted += 1
         if pub_created:
             summary.publishers_created += 1
@@ -221,19 +365,96 @@ def seed_curated_sources(
             curated.name if curated.kind == "author" else ""
         )
         if author_display_name:
+            trusted_migration_author = find_trusted_curated_migration_author(
+                display_name=author_display_name,
+                same_as_urls=curated.author_same_as_urls,
+            )
             author_result = resolve_or_upsert_author(
+                author_id=trusted_migration_author.id if trusted_migration_author else None,
                 display_name=author_display_name,
                 primary_domain=norm_domain,
                 personal_website=f"https://{norm_domain}",
+                same_as_urls=curated.author_same_as_urls,
+            )
+            existing_author_feed = (author_result.author.feed_url or "").strip()
+            migration_hosts = {
+                host for host in (normalize_domain(url) for url in curated.author_same_as_urls) if host
+            }
+            existing_feed_is_migration_alias = normalize_domain(existing_author_feed) in migration_hosts
+            existing_author_feed_priority = curated_author_feed_priority(existing_author_feed)
+            should_replace_migration_feed = (
+                existing_feed_is_migration_alias
+                and existing_author_feed_priority > 0
+                and existing_author_feed_priority < curated.author_feed_priority
+            )
+            if not existing_author_feed or should_replace_migration_feed:
+                author_result.author.feed_url = curated.feed_url
+                author_result.author.save(update_fields=["feed_url", "updated_at"])
+            upsert_author_identity(
+                author=author_result.author,
+                domain=norm_domain,
+                platform="web",
                 feed_url=curated.feed_url,
+                verified_at=timezone.now(),
             )
             summary.authors_upserted += 1
             if author_result.created:
                 summary.authors_created += 1
+        else:
+            # A publication-level feed is not a personal subscription feed merely because a
+            # legacy seed once attributed the whole site to one writer. Detach that exact
+            # transport while preserving the writer identity itself and any other feeds.
+            publication_feed_key = curated_feed_url_key(curated.feed_url)
+            for author in AuthorProfile.objects.exclude(feed_url=""):
+                if curated_feed_url_key(author.feed_url) == publication_feed_key:
+                    author.feed_url = ""
+                    author.save(update_fields=["feed_url", "updated_at"])
+            for identity in AuthorIdentity.objects.exclude(feed_url=""):
+                if curated_feed_url_key(identity.feed_url) == publication_feed_key:
+                    identity.feed_url = ""
+                    identity.save(update_fields=["feed_url", "updated_at"])
 
         seeded_pairs.append((curated, discovery_source))
 
     return seeded_pairs, summary
+
+
+def curated_feed_url_key(feed_url: str) -> str:
+    return (feed_url or "").strip().rstrip("/").lower()
+
+
+def curated_author_feed_priority(feed_url: str) -> int:
+    target = curated_feed_url_key(feed_url)
+    for source in CURATED_SOURCES:
+        if curated_feed_url_key(source.feed_url) == target:
+            return source.author_feed_priority
+    return 0
+
+
+def find_trusted_curated_migration_author(
+    *, display_name: str, same_as_urls: Sequence[str]
+) -> AuthorProfile | None:
+    """Find a same-name profile explicitly targeted by trusted curated migration aliases.
+
+    This scoped seeder rule must not be generalized into author resolution: curated seed
+    aliases are reviewed startup input, whereas runtime publisher metadata is untrusted.
+    """
+    normalized_name = normalize_author_name(display_name)
+    alias_hosts = {host for host in (normalize_domain(url) for url in same_as_urls) if host}
+    if not normalized_name or not alias_hosts:
+        return None
+    for candidate in AuthorProfile.objects.filter(normalized_name=normalized_name).order_by("created_at"):
+        candidate_hosts = {
+            host
+            for host in (
+                normalize_domain(candidate.primary_domain),
+                normalize_domain(candidate.personal_website),
+            )
+            if host
+        }
+        if alias_hosts & candidate_hosts:
+            return candidate
+    return None
 
 
 def ingest_curated_feed(
@@ -250,13 +471,22 @@ def ingest_curated_feed(
     fetcher = http_get or default_fetch_feed
     safe_timeout = min(max(float(timeout), 0.5), MAX_FEED_TIMEOUT_SECONDS)
 
-    # 1. Source-level Paywall Allowlist / Blocklist check (ADR 0004)
+    # 1. Lifecycle state is authoritative before any network polling. A seed row that has
+    # been validated inactive/withdrawn must remain visible in the directory, but live sync
+    # must not fetch or republish its feed entries.
+    if not discovery_source.is_active or discovery_source.is_withdrawn:
+        stats.feeds_skipped_inactive += 1
+        return []
+
+    # 2. Explicit admin blocklists suppress even public feed metadata. Known-paywalled
+    # sources are still ingestible as Zone A metadata/preview rows: reading the publisher's
+    # public RSS feed is not article-body extraction or paywall bypassing.
     source_policy = evaluate_extraction_policy(curated.domain)
-    if not source_policy.should_scrape:
+    if source_policy.decision == "blocklisted":
         stats.feeds_skipped_policy += 1
         return []
 
-    # 2. SSRF guard & bounded-timeout HTTP fetch
+    # 3. SSRF guard & bounded-timeout HTTP fetch
     try:
         assert_safe_public_url(discovery_source.feed_url)
         raw_xml = fetcher(discovery_source.feed_url, safe_timeout)
@@ -292,9 +522,10 @@ def ingest_curated_feed(
             continue
         seen_hashes_in_feed.add(url_hash)
 
-        # Entry-level Paywall Allowlist / Blocklist enforcement
+        # Entry-level explicit blocklist enforcement. Paywall-handoff publishers remain
+        # catalogable as metadata/preview evidence; only full-text extraction is handed off.
         entry_policy = evaluate_extraction_policy(canonical_url)
-        if not entry_policy.should_scrape:
+        if entry_policy.decision == "blocklisted":
             stats.items_skipped_policy += 1
             continue
 
@@ -307,6 +538,11 @@ def ingest_curated_feed(
         authors = _normalize_entry_authors(entry, fallback_author=curated.author_name)
         published_at = _extract_entry_published_at(entry)
         cover_image_url = _extract_entry_cover_image(entry)
+        article_access_state = (
+            CanonicalArticle.AccessState.PAYWALL_PREVIEW
+            if entry_policy.decision == "paywall_handoff"
+            else CanonicalArticle.AccessState.PUBLIC_FULL
+        )
 
         with transaction.atomic():
             article, _ = CanonicalArticle.objects.get_or_create(
@@ -320,11 +556,15 @@ def ingest_curated_feed(
                     "authors": [a["name"] for a in authors],
                     "published_at": published_at,
                     "detected_language": curated.language or "en",
-                    "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
+                    "access_state": article_access_state,
                     "word_count": estimated_words,
                 },
             )
-            if article.access_state != CanonicalArticle.AccessState.PUBLIC_FULL:
+            if article.access_state not in {
+                CanonicalArticle.AccessState.PUBLIC_FULL,
+                CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+                CanonicalArticle.AccessState.METADATA_ONLY,
+            }:
                 stats.items_skipped_policy += 1
                 continue
 
@@ -365,7 +605,7 @@ def ingest_curated_feed(
                 if cover_image_url and not item.cover_image_url:
                     item.cover_image_url = cover_image_url
                     updated_fields.append("cover_image_url")
-                if authors and not item.authors:
+                if authors and item.authors != authors:
                     item.authors = authors
                     updated_fields.append("authors")
                 if normalized_topics and not item.topics:
@@ -489,6 +729,7 @@ class Command(BaseCommand):
                 f"authors={summary.authors_upserted}, "
                 f"feeds_fetched={summary.feeds_fetched}, "
                 f"feeds_skipped_policy={summary.feeds_skipped_policy}, "
+                f"feeds_skipped_inactive={summary.feeds_skipped_inactive}, "
                 f"feeds_failed={summary.feeds_failed}, "
                 f"items_ingested={summary.items_ingested} "
                 f"(created={summary.items_created}, updated={summary.items_updated}, "

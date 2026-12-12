@@ -16,15 +16,20 @@ from apps.discovery.catalog_seed import (
 )
 from apps.discovery.management.commands.sync_discovery_supply import (
     MAX_FEED_TIMEOUT_SECONDS,
+    _normalize_entry_authors,
+    seed_curated_sources,
     sync_discovery_supply,
 )
 from apps.discovery.models import (
+    AuthorIdentity,
     AuthorProfile,
     CatalogItem,
     DiscoverySource,
     PublisherProfile,
 )
+from apps.discovery.registry import normalize_author_name
 from apps.extraction.policy import evaluate_extraction_policy
+from apps.extraction.security import canonicalize_url
 from apps.library.models import CanonicalArticle
 
 pytestmark = pytest.mark.django_db
@@ -101,6 +106,23 @@ SAMPLE_SIMON_ATOM = """<?xml version="1.0" encoding="utf-8"?>
 </feed>
 """
 
+
+SAMPLE_STRATECHERY_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Stratechery</title>
+    <link>https://stratechery.com</link>
+    <item>
+      <title>Platforms and AI Distribution</title>
+      <link>https://stratechery.com/2026/platforms-ai-distribution/</link>
+      <author>Ben Thompson</author>
+      <pubDate>Thu, 04 Dec 2026 09:00:00 GMT</pubDate>
+      <description>Public feed excerpt for a paywalled analysis article.</description>
+    </item>
+  </channel>
+</rss>
+"""
+
 SAMPLE_NYTIMES_RSS = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
   <channel>
@@ -151,6 +173,70 @@ def test_required_issue_11_flagship_sources_present():
     assert missing == [], f"Missing required flagship sources: {missing}"
 
 
+def test_multi_author_regression_sources_are_not_single_person_seeds():
+    roots = CURATED_SOURCES_BY_SLUG["rootsofprogress"]
+    assert roots.kind == "publisher"
+    assert not roots.author_name
+    assert roots.source_category == "independent_blog"
+
+    after_babel = CURATED_SOURCES_BY_SLUG["after-babel"]
+    assert after_babel.kind == "newsletter"
+    assert not after_babel.author_name
+
+    lesswrong = CURATED_SOURCES_BY_SLUG["lesswrong"]
+    assert lesswrong.kind == "publisher"
+    assert not lesswrong.author_name
+    assert lesswrong.source_category == "independent_blog"
+
+
+def test_reseeding_multi_author_publication_detaches_legacy_default_feed():
+    roots = CURATED_SOURCES_BY_SLUG["rootsofprogress"]
+    author = AuthorProfile.objects.create(
+        display_name="Jason Crawford",
+        normalized_name=normalize_author_name("Jason Crawford"),
+        primary_domain="rootsofprogress.org",
+        feed_url=roots.feed_url,
+    )
+    identity = AuthorIdentity.objects.create(
+        author=author,
+        domain="rootsofprogress.org",
+        platform="web",
+        profile_url="https://rootsofprogress.org/",
+        feed_url=roots.feed_url,
+    )
+
+    seed_curated_sources([roots])
+
+    author.refresh_from_db()
+    identity.refresh_from_db()
+    source = DiscoverySource.objects.get(feed_url=roots.feed_url)
+    assert author.feed_url == ""
+    assert identity.feed_url == ""
+    assert source.source_category == DiscoverySource.SourceCategory.INDEPENDENT_BLOG
+
+
+def test_reseeding_multi_author_publication_detaches_cross_platform_identity_feed():
+    after_babel = CURATED_SOURCES_BY_SLUG["after-babel"]
+    author = AuthorProfile.objects.create(
+        display_name="Jon Haidt",
+        normalized_name=normalize_author_name("Jon Haidt"),
+        primary_domain="afterbabel.com",
+    )
+    identity = AuthorIdentity.objects.create(
+        author=author,
+        domain="substack.com",
+        platform="substack",
+        profile_url="https://substack.com/@jonathanhaidt",
+        feed_url=after_babel.feed_url,
+    )
+
+    seed_curated_sources([after_babel])
+
+    identity.refresh_from_db()
+    assert identity.feed_url == ""
+    assert identity.profile_url == "https://substack.com/@jonathanhaidt"
+
+
 def test_curated_paywall_tiers_match_extraction_policy():
     for src in CURATED_SOURCES:
         decision = evaluate_extraction_policy(src.domain)
@@ -176,9 +262,11 @@ def test_seed_only_command_is_idempotent():
     call_command("sync_discovery_supply", "--seed-only", stdout=out_first)
 
     expected_sources = len(CURATED_SOURCES)
-    expected_authors = sum(
-        1 for s in CURATED_SOURCES if s.author_name.strip() or s.kind == "author"
-    )
+    expected_authors = len({
+        normalize_author_name(s.author_name.strip() or s.name)
+        for s in CURATED_SOURCES
+        if s.author_name.strip() or s.kind == "author"
+    })
 
     assert DiscoverySource.objects.count() == expected_sources
     assert PublisherProfile.objects.count() == expected_sources
@@ -203,6 +291,104 @@ def test_seed_only_command_is_idempotent():
     assert "created=0" in out_second.getvalue()
 
 
+def test_seed_only_preserves_runtime_lifecycle_state():
+    curated = CURATED_SOURCES_BY_SLUG["aeon"]
+    DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Aeon",
+        feed_url=curated.feed_url,
+        site_domain="aeon.co",
+        default_topics=[],
+        language_hint="en",
+        is_active=False,
+        is_withdrawn=True,
+        consecutive_failures=7,
+    )
+
+    seed_curated_sources(sources=[curated])
+
+    source = DiscoverySource.objects.get(feed_url=curated.feed_url)
+    assert source.is_active is False
+    assert source.is_withdrawn is True
+    assert source.consecutive_failures == 7
+    assert source.default_topics == list(curated.topics)
+    assert PublisherProfile.objects.get(domain="aeon.co").feed_url == curated.feed_url
+
+
+def test_seed_only_does_not_overwrite_verified_author_feed():
+    curated = CURATED_SOURCES_BY_SLUG["wait-but-why"]
+    existing = AuthorProfile.objects.create(
+        display_name="Tim Urban",
+        normalized_name="tim urban",
+        primary_domain="waitbutwhy.com",
+        personal_website="https://waitbutwhy.com",
+        feed_url="https://waitbutwhy.com/verified-custom-feed.xml",
+    )
+
+    seed_curated_sources(sources=[curated])
+
+    existing.refresh_from_db()
+    assert existing.feed_url == "https://waitbutwhy.com/verified-custom-feed.xml"
+
+
+def test_scott_alexander_migration_sources_share_one_author():
+    seed_curated_sources(sources=[
+        CURATED_SOURCES_BY_SLUG["slate-star-codex"],
+        CURATED_SOURCES_BY_SLUG["astral-codex-ten"],
+    ])
+
+    authors = list(AuthorProfile.objects.filter(normalized_name="scott alexander"))
+    assert len(authors) == 1
+    assert "https://slatestarcodex.com" in authors[0].same_as_urls
+    assert "https://astralcodexten.com" in authors[0].same_as_urls
+    assert authors[0].feed_url == "https://www.astralcodexten.com/feed"
+    identity_feeds = set(authors[0].identities.values_list("feed_url", flat=True))
+    assert "https://slatestarcodex.com/feed/" in identity_feeds
+    assert "https://www.astralcodexten.com/feed" in identity_feeds
+
+
+def test_scott_migration_seed_does_not_overwrite_unlisted_verified_feed():
+    custom_feed = "https://slatestarcodex.com/verified-custom-feed.xml"
+    existing = AuthorProfile.objects.create(
+        display_name="Scott Alexander",
+        normalized_name="scott alexander",
+        primary_domain="slatestarcodex.com",
+        personal_website="https://slatestarcodex.com/",
+        same_as_urls=[],
+        feed_url=custom_feed,
+    )
+
+    seed_curated_sources(sources=[
+        CURATED_SOURCES_BY_SLUG["slate-star-codex"],
+        CURATED_SOURCES_BY_SLUG["astral-codex-ten"],
+    ])
+
+    existing.refresh_from_db()
+    assert existing.feed_url == custom_feed
+
+
+def test_scott_migration_aliases_attach_to_preexisting_astral_profile_before_slate_seed():
+    existing = AuthorProfile.objects.create(
+        display_name="Scott Alexander",
+        normalized_name="scott alexander",
+        primary_domain="astralcodexten.com",
+        personal_website="https://www.astralcodexten.com/",
+        same_as_urls=[],
+    )
+
+    seed_curated_sources(sources=[
+        CURATED_SOURCES_BY_SLUG["slate-star-codex"],
+        CURATED_SOURCES_BY_SLUG["astral-codex-ten"],
+    ])
+
+    authors = list(AuthorProfile.objects.filter(normalized_name="scott alexander"))
+    assert len(authors) == 1
+    assert authors[0].id == existing.id
+    assert authors[0].identity_conflict is False
+    assert "https://slatestarcodex.com" in authors[0].same_as_urls
+    assert "https://astralcodexten.com" in authors[0].same_as_urls
+
+
 def test_seed_only_respects_limit():
     out = StringIO()
     call_command("sync_discovery_supply", "--seed-only", "--limit", "5", stdout=out)
@@ -214,13 +400,14 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
     selected_sources = [
         CURATED_SOURCES_BY_SLUG["aeon"],
         CURATED_SOURCES_BY_SLUG["simon-willison"],
-        CURATED_SOURCES_BY_SLUG["stratechery"],  # handoff_paywall -> must skip
+        CURATED_SOURCES_BY_SLUG["stratechery"],  # handoff_paywall -> metadata/preview catalog row
         CURATED_SOURCES_BY_SLUG["the-new-york-times"],  # allowlisted_paywall -> allowed
     ]
     feed_map = {
         CURATED_SOURCES_BY_SLUG["aeon"].feed_url: SAMPLE_AEON_RSS,
         CURATED_SOURCES_BY_SLUG["simon-willison"].feed_url: SAMPLE_SIMON_ATOM,
         CURATED_SOURCES_BY_SLUG["the-new-york-times"].feed_url: SAMPLE_NYTIMES_RSS,
+        CURATED_SOURCES_BY_SLUG["stratechery"].feed_url: SAMPLE_STRATECHERY_RSS,
     }
     recorded_calls: list[tuple[str, float]] = []
 
@@ -238,26 +425,32 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
         http_get=fake_fetch,
     )
 
-    # Stratechery must never be fetched (handoff_paywall)
+    # Paywall-handoff feeds are fetched only for public RSS metadata/preview rows; no article body
+    # extraction or managed scraping provider is invoked here.
     fetched_urls = [url for url, _ in recorded_calls]
-    assert CURATED_SOURCES_BY_SLUG["stratechery"].feed_url not in fetched_urls
-    assert len(recorded_calls) == 3
+    assert CURATED_SOURCES_BY_SLUG["stratechery"].feed_url in fetched_urls
+    assert len(recorded_calls) == 4
     assert all(timeout <= MAX_FEED_TIMEOUT_SECONDS for _, timeout in recorded_calls)
 
     assert summary.sources_seeded == 4
-    assert summary.feeds_fetched == 3
-    assert summary.feeds_skipped_policy == 1
+    assert summary.feeds_fetched == 4
+    assert summary.feeds_skipped_policy == 0
     assert summary.feeds_failed == 0
-    # 1 from Aeon (1 dup deduped, 1 WSJ link skipped by policy) + 1 from Simon + 1 from NYT
-    assert summary.items_ingested == 3
-    assert summary.items_created == 3
+    # 2 from Aeon (1 duplicate deduped; the WSJ outbound item is a paywall preview) +
+    # 1 Simon + 1 NYT + 1 Stratechery preview.
+    assert summary.items_ingested == 5
+    assert summary.items_created == 5
     assert summary.items_deduplicated == 1
-    assert summary.items_skipped_policy == 1
-    assert CatalogItem.objects.count() == 3
+    assert summary.items_skipped_policy == 0
+    assert CatalogItem.objects.count() == 5
     assert CanonicalArticle.objects.filter(
         visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
         access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
     ).count() == 3
+    assert CanonicalArticle.objects.filter(
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+    ).count() == 2
 
     aeon_item = CatalogItem.objects.get(source_domain="aeon.co")
     assert aeon_item.title == "How Deep Reading Shapes Attention"
@@ -281,8 +474,8 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
         http_get=fake_fetch,
     )
     assert second_summary.items_created == 0
-    assert second_summary.items_updated == 3
-    assert CatalogItem.objects.count() == 3
+    assert second_summary.items_updated == 5
+    assert CatalogItem.objects.count() == 5
 
 
 def test_feed_fetch_failure_is_isolated_and_increments_failures():
@@ -325,5 +518,186 @@ def test_management_command_live_mode_with_mocked_fetcher():
         call_command("sync_discovery_supply", "--limit", "1", stdout=out)
 
     assert mock_fetch.call_count == 1
-    assert CatalogItem.objects.count() == 1
-    assert "items_ingested=1" in out.getvalue()
+    assert CatalogItem.objects.count() == 2
+    assert "items_ingested=2" in out.getvalue()
+
+
+def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
+    curated = CURATED_SOURCES_BY_SLUG["dan-luu"]
+    seed_curated_sources(sources=[curated])
+
+    source = DiscoverySource.objects.get(feed_url=curated.feed_url)
+    assert source.is_active is False
+
+    source.is_active = True
+    source.save(update_fields=["is_active", "updated_at"])
+    seed_curated_sources(sources=[curated])
+    source.refresh_from_db()
+    assert source.is_active is False
+
+
+def test_curated_seed_assigns_category_from_publication_model():
+    seed_curated_sources(sources=[
+        CURATED_SOURCES_BY_SLUG["aeon"],
+        CURATED_SOURCES_BY_SLUG["wait-but-why"],
+        CURATED_SOURCES_BY_SLUG["after-babel"],
+    ])
+
+    assert DiscoverySource.objects.get(feed_url=CURATED_SOURCES_BY_SLUG["aeon"].feed_url).source_category == DiscoverySource.SourceCategory.TRADITIONAL_MEDIA
+    assert DiscoverySource.objects.get(feed_url=CURATED_SOURCES_BY_SLUG["wait-but-why"].feed_url).source_category == DiscoverySource.SourceCategory.INDEPENDENT_BLOG
+    assert DiscoverySource.objects.get(feed_url=CURATED_SOURCES_BY_SLUG["after-babel"].feed_url).source_category == DiscoverySource.SourceCategory.SUBSTACK
+
+
+def test_verified_replacement_feed_withdraws_deprecated_transport():
+    curated = CURATED_SOURCES_BY_SLUG["asimov-press"]
+    deprecated = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Asimov Press",
+        site_domain="press.asimov.com",
+        feed_url="https://press.asimov.com/feed",
+        is_active=True,
+    )
+
+    seed_curated_sources(sources=[curated])
+
+    deprecated.refresh_from_db()
+    replacement = DiscoverySource.objects.get(feed_url="https://www.asimov.press/feed")
+    assert replacement.site_domain == "asimov.press"
+    assert replacement.is_active is True
+    assert deprecated.is_active is False
+    assert deprecated.is_withdrawn is True
+
+    conversation = CURATED_SOURCES_BY_SLUG["the-conversation"]
+    us_edition = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="The Conversation",
+        site_domain="theconversation.com",
+        feed_url="https://theconversation.com/us/articles.atom",
+        is_active=True,
+    )
+    seed_curated_sources(sources=[conversation])
+    us_edition.refresh_from_db()
+    assert DiscoverySource.objects.get(feed_url="https://theconversation.com/global/articles.atom").is_active is True
+    assert us_edition.is_active is False
+    assert us_edition.is_withdrawn is True
+
+
+def test_relive_sync_replaces_stale_compound_authors_with_clean_feed_authors():
+    curated = CURATED_SOURCES_BY_SLUG["aeon"]
+    seed_curated_sources(sources=[curated])
+    source = DiscoverySource.objects.get(feed_url=curated.feed_url)
+    _, existing_url_hash = canonicalize_url("https://aeon.co/essays/example")
+    article = CanonicalArticle.objects.create(
+        url_hash=existing_url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_type="article",
+        canonical_url="https://aeon.co/essays/example",
+        source_domain="aeon.co",
+        title="Example",
+        authors=["Written by Samira Shackle and read by Seyan Sarvan"],
+    )
+    CatalogItem.objects.create(
+        article=article,
+        source=source,
+        url_hash=existing_url_hash,
+        canonical_url="https://aeon.co/essays/example",
+        title="Example",
+        authors=[{"name": "Written by Samira Shackle and read by Seyan Sarvan", "slug": "dirty"}],
+        source_name=curated.name,
+        source_domain="aeon.co",
+    )
+
+    def fetcher(url: str, timeout: float) -> str:
+        return """<?xml version='1.0'?><rss version='2.0'><channel><title>Aeon</title><item><title>Example</title><link>https://aeon.co/essays/example</link><author>Written by Samira Shackle and read by Seyan Sarvan. Produced by Nicola Alexandrou.</author></item></channel></rss>"""
+
+    sync_discovery_supply(sources=[curated], http_get=fetcher)
+
+    item = CatalogItem.objects.get(url_hash=existing_url_hash)
+    assert item.authors == [{"name": "Samira Shackle", "slug": "samira-shackle"}]
+
+
+def test_replacement_feed_inherits_operator_pause_from_deprecated_transport():
+    curated = CURATED_SOURCES_BY_SLUG["asimov-press"]
+    deprecated = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Asimov Press",
+        site_domain="press.asimov.com",
+        feed_url="https://press.asimov.com/feed",
+        is_active=False,
+        is_withdrawn=False,
+    )
+
+    seed_curated_sources(sources=[curated])
+
+    replacement = DiscoverySource.objects.get(feed_url="https://www.asimov.press/feed")
+    deprecated.refresh_from_db()
+    assert replacement.is_active is False
+    assert deprecated.is_active is False
+    assert deprecated.is_withdrawn is True
+
+
+def test_live_sync_never_fetches_inactive_or_withdrawn_sources():
+    curated = CURATED_SOURCES_BY_SLUG["dan-luu"]
+    fetched_urls: list[str] = []
+
+    def fetcher(url: str, timeout: float) -> str:
+        fetched_urls.append(url)
+        return SAMPLE_AEON_RSS
+
+    summary = sync_discovery_supply(sources=[curated], http_get=fetcher)
+
+    assert fetched_urls == []
+    assert summary.feeds_fetched == 0
+    assert summary.feeds_skipped_inactive == 1
+    assert CatalogItem.objects.count() == 0
+
+
+def test_compound_feed_bylines_are_preserved_as_multiple_authors():
+    entry = {"author": "Brian Barrett, Zoë Schiffer, Manisha Krishnan"}
+
+    assert _normalize_entry_authors(entry) == [
+        {"name": "Brian Barrett", "slug": "brian-barrett"},
+        {"name": "Zoë Schiffer", "slug": "zo-schiffer"},
+        {"name": "Manisha Krishnan", "slug": "manisha-krishnan"},
+    ]
+    assert _normalize_entry_authors({"author": "WSJ Staff"}) == [
+        {"name": "WSJ Staff", "slug": "wsj-staff"}
+    ]
+
+
+def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
+    assert _normalize_entry_authors({"author": "Sebastian Raschka, PhD"}) == [
+        {"name": "Sebastian Raschka", "slug": "sebastian-raschka"}
+    ]
+    assert _normalize_entry_authors({"author": "Chris Ray, Research Associate, University of Colorado Boulder"}) == [
+        {"name": "Chris Ray", "slug": "chris-ray"}
+    ]
+    assert _normalize_entry_authors({"author": "Paresh Dave, WIRED.com"}) == [
+        {"name": "Paresh Dave", "slug": "paresh-dave"}
+    ]
+    assert _normalize_entry_authors({"author": "Beth Daley, Executive Editor and General Manager, The Conversation"}) == [
+        {"name": "Beth Daley", "slug": "beth-daley"}
+    ]
+    assert _normalize_entry_authors({
+        "author": "Written by Samira Shackle and read by Seyan Sarvan. Produced by Nicola Alexandrou."
+    }) == [
+        {"name": "Samira Shackle", "slug": "samira-shackle"}
+    ]
+    assert _normalize_entry_authors({"author": "Jan van Eijck, Rineke (L.C.) Verbrugge, and Dominik Klein"}) == [
+        {"name": "Jan van Eijck", "slug": "jan-van-eijck"},
+        {"name": "Rineke Verbrugge", "slug": "rineke-verbrugge"},
+        {"name": "Dominik Klein", "slug": "dominik-klein"},
+    ]
+    assert _normalize_entry_authors({
+        "author": "Written by Imogen West-Knights and read by Nikki Patel. Produced by Nicola Alexandrou."
+    }) == [
+        {"name": "Imogen West-Knights", "slug": "imogen-west-knights"}
+    ]
+    assert _normalize_entry_authors({"author": "Adam G. Arian, Senior Lecturer Accounting & Finance, Australian Catholic University"}) == [
+        {"name": "Adam G. Arian", "slug": "adam-g-arian"}
+    ]
+    assert _normalize_entry_authors({
+        "author": "Written by Imogen West-Knightsand read by Avena Mansergh-Wallace. Produced by Nicola Alexandrou."
+    }) == [
+        {"name": "Imogen West-Knights", "slug": "imogen-west-knights"}
+    ]

@@ -6,9 +6,11 @@ import hashlib
 import logging
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from django.db import transaction
 from django.utils import timezone
+from django.utils.text import slugify
 from ninja import Router, Schema, Status
 from pydantic import Field
 
@@ -16,10 +18,13 @@ from apps.discovery.author_api import worker_secret_auth
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
 from apps.discovery.models import (
     ArticleDecision,
+    AuthorIdentity,
+    AuthorProfile,
     CatalogItem,
     DiscoverDailyRunLedger,
     DiscoverySource,
 )
+from apps.discovery.registry import normalize_domain
 from apps.discovery.service import _upsert_public_catalog_item
 from apps.discovery.slugs import author_slug
 from apps.library.api import ErrorResponseSchema
@@ -128,6 +133,39 @@ class DiscoverCatalogSyncResponseSchema(Schema):
     sources_upserted: int
     items_upserted: int
     skipped_items: int
+
+
+class DiscoverCatalogSourceStateSchema(Schema):
+    feed_url: str
+    is_active: bool
+    is_withdrawn: bool
+
+
+class DiscoverCatalogSourceStatesResponseSchema(Schema):
+    ok: bool
+    sources: list[DiscoverCatalogSourceStateSchema]
+
+
+class DiscoverCatalogSourceDirectoryEntrySchema(Schema):
+    slug: str
+    name: str
+    domain: str
+    feed_url: str
+    adapter: str = "rss"
+    source_category: str = "independent_blog"
+    topics: list[str] = Field(default_factory=list)
+    default_author: str | None = None
+    kind: str = "publisher"
+    quality_weight: float = 0.85
+    typical_read_minutes: int = 10
+    daily_candidate_budget: int = 35
+    is_active: bool = True
+    is_withdrawn: bool = False
+
+
+class DiscoverCatalogSourceDirectoryResponseSchema(Schema):
+    ok: bool
+    sources: list[DiscoverCatalogSourceDirectoryEntrySchema]
 
 
 def _aware_datetime(value: datetime) -> datetime:
@@ -455,6 +493,142 @@ def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
     return DiscoverySource.SourceKind.RSS
 
 
+def _adapter_for_source(source: DiscoverySource) -> str:
+    if source.source_kind == DiscoverySource.SourceKind.HN_API:
+        host = urlsplit(source.feed_url).hostname or ""
+        return "hn_algolia" if host.lower() == "hn.algolia.com" else "hn_api"
+    if source.source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
+        return "apple_podcasts_episodes"
+    if source.source_kind == DiscoverySource.SourceKind.X_RANKING_FEED:
+        return "xworkmind_ranking"
+    return "rss"
+
+
+def _feed_identity_key(raw_url: str) -> str:
+    try:
+        parsed = urlsplit((raw_url or "").strip())
+    except ValueError:
+        return ""
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return ""
+    host = parsed.hostname.lower().removeprefix("www.")
+    path = parsed.path.rstrip("/").lower()
+    return f"{host}{path}"
+
+
+def _is_pollable_feed_url(raw_url: str) -> bool:
+    try:
+        parsed = urlsplit((raw_url or "").strip())
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+
+
+@router.get(
+    "/catalog/source-directory",
+    auth=worker_secret_auth,
+    response={200: DiscoverCatalogSourceDirectoryResponseSchema},
+    operation_id="getDiscoverCatalogSourceDirectory",
+)
+def get_discover_catalog_source_directory(request: Any):
+    """Expose PostgreSQL's operator-controlled source directory as the Edge polling projection."""
+    authors_by_domain_feed: dict[str, dict[str, AuthorProfile]] = {}
+
+    def remember_author_feed(author: AuthorProfile, feed_url: str) -> None:
+        domain = normalize_domain(author.primary_domain)
+        feed_key = _feed_identity_key(feed_url)
+        if domain and feed_key:
+            authors_by_domain_feed.setdefault(domain, {}).setdefault(feed_key, author)
+
+    authors = list(AuthorProfile.objects.exclude(primary_domain="").only("id", "display_name", "primary_domain", "feed_url"))
+    for author in authors:
+        remember_author_feed(author, author.feed_url)
+    author_ids = [author.id for author in authors]
+    for identity in AuthorIdentity.objects.filter(author_id__in=author_ids).exclude(feed_url="").only("author_id", "feed_url"):
+        author = next((candidate for candidate in authors if candidate.id == identity.author_id), None)
+        if author:
+            remember_author_feed(author, identity.feed_url)
+
+    entries: list[DiscoverCatalogSourceDirectoryEntrySchema] = []
+    used_slugs: set[str] = set()
+    grouped_sources: dict[str, list[DiscoverySource]] = {}
+    for row in DiscoverySource.objects.all().order_by("feed_url", "created_at"):
+        grouped_sources.setdefault(row.feed_url, []).append(row)
+
+    for feed_url, duplicates in grouped_sources.items():
+        if not _is_pollable_feed_url(feed_url):
+            continue
+        edge_projection = next(
+            (row for row in duplicates if row.discovery_method == "edge_discover_v2"), None
+        )
+        source = edge_projection or duplicates[0]
+        lifecycle_is_active = all(row.is_active for row in duplicates)
+        lifecycle_is_withdrawn = any(row.is_withdrawn for row in duplicates)
+        domain = normalize_domain(source.site_domain)
+        author = authors_by_domain_feed.get(domain, {}).get(_feed_identity_key(source.feed_url))
+        base_slug = slugify(f"{source.name}-{domain}") or slugify(domain) or "source"
+        slug = base_slug
+        if slug in used_slugs:
+            digest = hashlib.sha256(source.feed_url.encode("utf-8")).hexdigest()[:8]
+            slug = f"{base_slug}-{digest}"
+        used_slugs.add(slug)
+        if source.source_kind == DiscoverySource.SourceKind.CURATED_LIST:
+            kind = "curator"
+        elif source.source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
+            kind = "podcast"
+        elif author:
+            kind = "newsletter" if source.source_category == DiscoverySource.SourceCategory.SUBSTACK else "author"
+        else:
+            kind = "publisher"
+        entries.append(
+            DiscoverCatalogSourceDirectoryEntrySchema(
+                slug=slug,
+                name=source.name,
+                domain=domain,
+                feed_url=source.feed_url,
+                adapter=_adapter_for_source(source),
+                source_category=source.source_category,
+                topics=list(source.default_topics or []),
+                default_author=author.display_name if author else None,
+                kind=kind,
+                quality_weight=0.85,
+                typical_read_minutes=10,
+                daily_candidate_budget=max(1, source.daily_candidate_budget),
+                is_active=lifecycle_is_active,
+                is_withdrawn=lifecycle_is_withdrawn,
+            )
+        )
+    return DiscoverCatalogSourceDirectoryResponseSchema(ok=True, sources=entries)
+
+
+@router.get(
+    "/catalog/source-states",
+    auth=worker_secret_auth,
+    response={200: DiscoverCatalogSourceStatesResponseSchema},
+    operation_id="getDiscoverCatalogSourceStates",
+)
+def get_discover_catalog_source_states(request: Any):
+    """Expose runtime source lifecycle state to the Edge poller without making R2 authoritative."""
+    return DiscoverCatalogSourceStatesResponseSchema(
+        ok=True,
+        sources=[
+            DiscoverCatalogSourceStateSchema(
+                feed_url=source.feed_url,
+                is_active=source.is_active,
+                is_withdrawn=source.is_withdrawn,
+            )
+            for source in sorted(
+                (
+                    row
+                    for row in DiscoverySource.objects.only("feed_url", "is_active", "is_withdrawn", "created_at")
+                    if _is_pollable_feed_url(row.feed_url)
+                ),
+                key=lambda row: (row.feed_url, row.created_at),
+            )
+        ],
+    )
+
+
 @router.post(
     "/catalog/upsert-batch",
     auth=worker_secret_auth,
@@ -479,7 +653,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
 
     source_by_slug: dict[str, DiscoverySource] = {}
     for source_payload in payload.sources:
-        source, _ = DiscoverySource.objects.update_or_create(
+        source, created = DiscoverySource.objects.get_or_create(
             feed_url=source_payload.feed_url,
             defaults={
                 "source_kind": _source_kind_for_adapter(source_payload.adapter, source_payload.source_category),
@@ -496,6 +670,38 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 "daily_candidate_budget": max(1, source_payload.daily_candidate_budget),
             },
         )
+        if not created and source.discovery_method == "edge_discover_v2":
+            # Edge metadata refreshes descriptive catalog facts only for rows the Edge projection
+            # itself created. Runtime lifecycle and operator-curated directory rows remain
+            # authoritative in PostgreSQL and must not be overwritten by the next poll batch.
+            source.source_kind = _source_kind_for_adapter(source_payload.adapter, source_payload.source_category)
+            source.source_category = (
+                source_payload.source_category
+                if source_payload.source_category in DiscoverySource.SourceCategory.values
+                else DiscoverySource.SourceCategory.INDEPENDENT_BLOG
+            )
+            source.name = source_payload.name
+            source.site_domain = source_payload.domain
+            source.default_topics = source_payload.topics
+            source.display_scope = DiscoverySource.DisplayScope.METADATA_AND_EXCERPT
+            source.feed_verified_at = timezone.now()
+            source.daily_candidate_budget = max(1, source_payload.daily_candidate_budget)
+            source.save(
+                update_fields=[
+                    "source_kind",
+                    "source_category",
+                    "name",
+                    "site_domain",
+                    "default_topics",
+                    "display_scope",
+                    "feed_verified_at",
+                    "daily_candidate_budget",
+                    "updated_at",
+                ]
+            )
+        elif not created:
+            source.feed_verified_at = timezone.now()
+            source.save(update_fields=["feed_verified_at", "updated_at"])
         source_by_slug[source_payload.slug] = source
 
     upserted = 0

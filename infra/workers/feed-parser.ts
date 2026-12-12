@@ -56,6 +56,8 @@ export interface CanonicalFeedEntry {
   has_full_content: boolean;
   body_completeness: FeedBodyCompleteness;
   source_name: string | null;
+  /** Publisher root URL carried by RSS 2.0 `<source url="...">` when present. */
+  source_url?: string | null;
   cover_image_url: string | null;
   enclosures: CanonicalFeedEnclosure[];
   podcast: CanonicalPodcastMeta | null;
@@ -72,6 +74,8 @@ export interface CanonicalFeedDocument {
   site_url: string | null;
   avatar_url: string | null;
   author_name: string | null;
+  /** Feed-channel identity metadata (copyright/owner/feed author) used only for source ownership verification, never as per-item byline truth. */
+  channel_identity_names?: string[];
   next_page_url: string | null;
   distinct_authors: string[];
   entries: CanonicalFeedEntry[];
@@ -391,6 +395,36 @@ export function classifyBodyCompleteness(
   return { hasFullContent: false, completeness: "empty" };
 }
 
+
+/**
+ * Returns a well-formed XML prefix ending at the latest complete RSS/Atom entry before
+ * `maxChars`. Feeds are reverse-chronological recall inputs: a bounded complete prefix is
+ * useful evidence, whereas slicing bytes mid-tag produces a malformed document and falsely
+ * looks like an empty/unparseable source.
+ */
+export function truncateXmlFeedAtCompleteEntry(rawText: string, maxChars: number): string | null {
+  if (!rawText || rawText.length <= maxChars) return rawText;
+  const limit = Math.max(0, Math.min(maxChars, rawText.length));
+  let endIndex = -1;
+  for (const closeTag of ["</item>", "</entry>"]) {
+    const closeIndex = rawText.lastIndexOf(closeTag, limit);
+    if (closeIndex >= 0) endIndex = Math.max(endIndex, closeIndex + closeTag.length);
+  }
+  if (endIndex <= 0) return null;
+  const rootMatch = rawText.match(/^\s*(?:<\?[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*)*<([A-Za-z_][\w:.-]*)(?:\s|>)/);
+  if (!rootMatch) return null;
+  const rootName = rootMatch[1];
+  let prefix = rawText.slice(0, endIndex);
+  const channelOpenMatches = Array.from(prefix.matchAll(/<channel(?:\s|>)/gi));
+  const channelCloseMatches = Array.from(prefix.matchAll(/<\/channel\s*>/gi));
+  const lastChannelOpen = channelOpenMatches.length ? channelOpenMatches[channelOpenMatches.length - 1].index ?? -1 : -1;
+  const lastChannelClose = channelCloseMatches.length ? channelCloseMatches[channelCloseMatches.length - 1].index ?? -1 : -1;
+  if (lastChannelOpen > lastChannelClose) {
+    prefix += "\n</channel>";
+  }
+  return `${prefix}\n</${rootName}>`;
+}
+
 /**
  * Parse any RSS 2.0, RDF (RSS 1.0), Atom 1.0, or JSON Feed 1.0/1.1 document into
  * ReaderPod's canonical feed contract using `feedsmith`.
@@ -401,7 +435,11 @@ export function parseCanonicalFeed(
   options: ParseCanonicalFeedOptions = {}
 ): CanonicalFeedDocument | null {
   if (!rawText || typeof rawText !== "string") return null;
-  if (rawText.length > MAX_FEED_INPUT_CHARS) return null;
+  if (rawText.length > MAX_FEED_INPUT_CHARS) {
+    const bounded = truncateXmlFeedAtCompleteEntry(rawText, MAX_FEED_INPUT_CHARS);
+    if (!bounded) return null;
+    rawText = bounded;
+  }
 
   const trimmed = rawText.trimStart();
   if (!trimmed) return null;
@@ -411,7 +449,7 @@ export function parseCanonicalFeed(
     return null;
   }
 
-  const maxEntries = Math.max(1, Math.min(500, options.maxEntries ?? DEFAULT_MAX_ENTRIES));
+  const maxEntries = Math.max(1, Math.min(1000, options.maxEntries ?? DEFAULT_MAX_ENTRIES));
   const sanitizedInput = trimmed.startsWith("{") ? trimmed : stripUnsafeXmlDeclarations(trimmed);
 
   // If JSON input, ensure it's actually a JSON Feed (not an arbitrary API JSON response)
@@ -734,6 +772,14 @@ export function parseCanonicalFeed(
     normalizeAuthorLabel(itunesFeed?.author) ||
     normalizeAuthorLabel(dcFeed?.creators?.[0]) ||
     null;
+  const copyrightName = normalizeAuthorLabel(
+    (extractTextValue(feed.copyright) || "")
+      .replace(/[©℗]/g, " ")
+      .replace(/\bcopyright\b/gi, " ")
+      .replace(/\b(?:19|20)\d{2}\b/g, " ")
+      .replace(/\s+/g, " ")
+  );
+  const channelIdentityNames = dedupeStrings([authorName, copyrightName]);
 
   const atomFeedLinks = (feed.atom as { links?: Array<Record<string, unknown>> } | undefined)?.links || [];
   const nextAtomLink = atomFeedLinks.find((l) => String(l.rel || "").toLowerCase() === "next");
@@ -842,11 +888,15 @@ export function parseCanonicalFeed(
           }
         : null;
 
-    const sourceObj = item.source as { title?: string; value?: string } | string | undefined;
+    const sourceObj = item.source as { title?: string; value?: string; url?: string } | string | undefined;
     const sourceName =
       stripHtmlToPlainText(
         typeof sourceObj === "string" ? sourceObj : sourceObj?.title || sourceObj?.value || ""
       ) || title;
+    const sourceUrl =
+      typeof sourceObj === "object" && typeof sourceObj?.url === "string" && sourceObj.url.startsWith("http")
+        ? sourceObj.url
+        : null;
 
     const categories = Array.isArray(item.categories)
       ? dedupeStrings(
@@ -879,6 +929,7 @@ export function parseCanonicalFeed(
       has_full_content: hasFullContent,
       body_completeness: completeness,
       source_name: sourceName,
+      source_url: sourceUrl,
       cover_image_url: coverImageUrl,
       enclosures,
       podcast,
@@ -896,6 +947,7 @@ export function parseCanonicalFeed(
     site_url: siteUrl,
     avatar_url: avatarUrl,
     author_name: authorName,
+    channel_identity_names: channelIdentityNames,
     next_page_url: nextPageUrl,
     distinct_authors: Array.from(distinctAuthorSet),
     entries,

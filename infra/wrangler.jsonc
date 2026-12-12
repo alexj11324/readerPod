@@ -3,6 +3,7 @@
   "name": "readerpod-edge-gateway",
   "main": "workers/index.ts",
   "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_als"],
   "vars": {
     "CLERK_ISSUER": "https://relaxed-oriole-2742.clerk.accounts.dev",
     "CLERK_JWKS_URL": "https://relaxed-oriole-2742.clerk.accounts.dev/.well-known/jwks.json",

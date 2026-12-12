@@ -17,6 +17,16 @@ from typing import Literal
 
 SourceKind = Literal["publisher", "author", "newsletter"]
 PaywallTier = Literal["open", "allowlisted_paywall", "handoff_paywall"]
+CuratedSourceCategory = Literal[
+    "x_articles",
+    "substack",
+    "medium",
+    "cross_media_curated",
+    "traditional_media",
+    "independent_blog",
+    "tech_community",
+    "podcast_episodes",
+]
 
 CURATED_CATEGORIES: tuple[str, ...] = (
     "ai",
@@ -47,6 +57,19 @@ class CuratedSource:
     paywall_tier: PaywallTier = "open"
     quality_weight: float = 0.85
     author_name: str = ""
+    author_same_as_urls: tuple[str, ...] = ()
+    # Larger values win only inside an explicit trusted migration-alias set; this
+    # never authorizes overwriting an unrelated verified author feed.
+    author_feed_priority: int = 0
+    # False means the feed is retained as a documented candidate but failed current supply
+    # validation; startup seeding may record it as inactive, never as pollable supply.
+    is_active: bool = True
+    # Deprecated feed transport URLs superseded by this curated source. They remain visible
+    # as withdrawn lifecycle rows instead of competing with the verified replacement.
+    replaces_feed_urls: tuple[str, ...] = ()
+    # Explicit platform/category override for independent publications whose ``kind``
+    # alone would incorrectly imply traditional-media quota classification.
+    source_category: CuratedSourceCategory | None = None
 
 
 CURATED_SOURCES: tuple[CuratedSource, ...] = (
@@ -290,8 +313,9 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
     CuratedSource(
         slug="asimov-press",
         name="Asimov Press",
-        domain="press.asimov.com",
-        feed_url="https://press.asimov.com/feed",
+        domain="asimov.press",
+        feed_url="https://www.asimov.press/feed",
+        replaces_feed_urls=("https://press.asimov.com/feed",),
         kind="publisher",
         topics=("science", "tech", "classic-longform"),
         paywall_tier="open",
@@ -373,11 +397,11 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         name="The Roots of Progress",
         domain="rootsofprogress.org",
         feed_url="https://rootsofprogress.org/feed.xml",
-        kind="author",
+        kind="publisher",
         topics=("science", "economics", "philosophy"),
         paywall_tier="open",
         quality_weight=0.93,
-        author_name="Jason Crawford",
+        source_category="independent_blog",
     ),
     CuratedSource(
         slug="experimental-history",
@@ -426,7 +450,8 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         slug="the-conversation",
         name="The Conversation",
         domain="theconversation.com",
-        feed_url="https://theconversation.com/us/articles.atom",
+        feed_url="https://theconversation.com/global/articles.atom",
+        replaces_feed_urls=("https://theconversation.com/us/articles.atom",),
         kind="publisher",
         topics=("science", "economics", "philosophy", "psychology"),
         paywall_tier="open",
@@ -820,6 +845,7 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         paywall_tier="open",
         quality_weight=0.95,
         author_name="Dan Luu",
+        is_active=False,
     ),
     CuratedSource(
         slug="rachel-by-the-bay",
@@ -1105,7 +1131,7 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         slug="paul-graham",
         name="Paul Graham",
         domain="paulgraham.com",
-        feed_url="http://www.aaronsw.com/2002/feeds/pgessays.rss",
+        feed_url="https://feeds.feedburner.com/PaulGrahamEssays",
         kind="author",
         topics=("startups", "tech", "philosophy", "classic-longform"),
         paywall_tier="open",
@@ -1500,6 +1526,21 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         topics=("psychology", "philosophy", "business"),
         paywall_tier="open",
         quality_weight=0.94,
+        source_category="independent_blog",
+    ),
+    CuratedSource(
+        slug="slate-star-codex",
+        name="Slate Star Codex",
+        domain="slatestarcodex.com",
+        feed_url="https://slatestarcodex.com/feed/",
+        kind="author",
+        topics=("philosophy", "psychology", "science", "classic-longform"),
+        paywall_tier="open",
+        quality_weight=0.95,
+        author_name="Scott Alexander",
+        # Official 2021 migration evidence: SSC links forward to Astral Codex Ten.
+        author_same_as_urls=("https://slatestarcodex.com/", "https://www.astralcodexten.com/"),
+        author_feed_priority=10,
     ),
     CuratedSource(
         slug="astral-codex-ten",
@@ -1511,6 +1552,9 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         paywall_tier="open",
         quality_weight=0.96,
         author_name="Scott Alexander",
+        # Official 2021 migration evidence: SSC links forward to Astral Codex Ten.
+        author_same_as_urls=("https://slatestarcodex.com/", "https://www.astralcodexten.com/"),
+        author_feed_priority=20,
     ),
     CuratedSource(
         slug="wait-but-why",
@@ -1634,6 +1678,26 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         author_name="James Clear",
     ),
     CuratedSource(
+        slug="after-babel",
+        name="After Babel",
+        domain="afterbabel.com",
+        feed_url="https://www.afterbabel.com/feed",
+        kind="newsletter",
+        topics=("psychology", "culture", "tech"),
+        paywall_tier="open",
+        quality_weight=0.88,
+    ),
+    CuratedSource(
+        slug="the-substack-post",
+        name="The Substack Post",
+        domain="post.substack.com",
+        feed_url="https://post.substack.com/feed",
+        kind="newsletter",
+        topics=("culture", "classic-longform"),
+        paywall_tier="open",
+        quality_weight=0.86,
+    ),
+    CuratedSource(
         slug="lesswrong",
         name="LessWrong",
         domain="lesswrong.com",
@@ -1642,6 +1706,7 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         topics=("philosophy", "ai", "psychology"),
         paywall_tier="open",
         quality_weight=0.90,
+        source_category="independent_blog",
     ),
     CuratedSource(
         slug="daily-stoic",

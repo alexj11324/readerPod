@@ -6,6 +6,7 @@ import {
   MAX_PERSISTED_AUTHOR_ARTICLES,
   authorRegistryByCompositeKey,
   authorRegistryByIdKey,
+  canonicalizeArticleUrlForDedup,
   computeDeterministicAuthorId,
   deduplicateAndMergeArticles,
   fetchFreePodcastEpisodesForAuthor,
@@ -54,6 +55,9 @@ function createMemoryR2() {
   const store = new Map();
   return {
     store,
+    async list({ prefix = "" } = {}) {
+      return { objects: [...store.keys()].filter(key => key.startsWith(prefix)).map(key => ({ key })), truncated: false };
+    },
     async get(key) {
       const entry = store.get(key);
       if (!entry) return null;
@@ -293,8 +297,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       assert.equal(page3Resp.status, 200);
       const page3 = await page3Resp.json();
       assert.equal(page3.returned_count, 5);
-      assert.equal(page3.has_more, false);
-      assert.equal(page3.next_cursor, null);
+      assert.equal(page3.has_more, true, "the exact cached frontier must expose one continuation probe");
+      assert.equal(page3.next_cursor, "45");
       assert.equal(page3.served_from_cache, true);
       assert.ok(page3.articles.every((a) => a.content_kind === "podcast" && a.audio_url));
 
@@ -402,7 +406,13 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
           djangoUpserts.push(JSON.parse(String(init?.body || "{}")));
           return Response.json({ ok: true });
         }
-        fetchedArchiveUrls.push(url);
+        if (url.startsWith("https://news.google.com/rss/search")) {
+          return new Response(`<?xml version="1.0"?><rss version="2.0"><channel><title>Google News</title></channel></rss>`, {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        if (url.startsWith("https://archive-pub.example/")) fetchedArchiveUrls.push(url);
 
         if (url === "https://archive-pub.example/profile/maya-chen?page=2") {
           // Includes 2 duplicates of Page 1 (with utm_source tracking param!) + 10 brand new essays + rel="next" to page=3 + backlink to page=2
@@ -535,8 +545,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       assert.equal(p3.fetched_new_count, 6);
       assert.equal(p3.returned_count, 6);
       assert.equal(p3.article_count, 36);
-      assert.equal(p3.has_more, false);
-      assert.equal(p3.next_cursor, null);
+      assert.equal(p3.has_more, true, "archive exhaustion must expose one cross-web continuation probe at the exact frontier");
+      assert.equal(p3.next_cursor, "36");
 
       const storedAfterP3 = await lookupAuthorRegistry(env, { authorId });
       assert.deepEqual(storedAfterP3.record?.next_archive_urls, []);
@@ -546,7 +556,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
         )
       );
 
-      // 4. Requesting beyond exhausted cursor=36 makes 0 external fetches
+      // 4. The exact-frontier cursor runs one bounded cross-web probe; a repeated cursor is negative-cached.
       const exhaustedResp = await handleAuthorArticlesPage(
         new Request(
           `https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=36&limit=20&kind=all`
@@ -557,11 +567,27 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       );
       assert.equal(exhaustedResp.status, 200);
       const exhausted = await exhaustedResp.json();
-      assert.equal(exhausted.served_from_cache, true);
+      assert.equal(exhausted.served_from_cache, false);
       assert.equal(exhausted.returned_count, 0);
       assert.equal(exhausted.has_more, false);
       assert.equal(exhausted.next_cursor, null);
-      assert.equal(fetchedArchiveUrls.length, 2, "Exhausted pagination must trigger 0 extra fetches");
+      assert.equal(fetchedArchiveUrls.length, 2, "Cross-web continuation must never re-fetch stored archive pages");
+
+      const repeatedResp = await handleAuthorArticlesPage(
+        new Request(
+          `https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=36&limit=20&kind=all`
+        ),
+        authorId,
+        ctx,
+        env
+      );
+      assert.equal(repeatedResp.status, 200);
+      const repeated = await repeatedResp.json();
+      assert.equal(repeated.served_from_cache, true);
+      assert.equal(repeated.returned_count, 0);
+      assert.equal(repeated.has_more, false);
+      assert.equal(repeated.next_cursor, null);
+      assert.equal(fetchedArchiveUrls.length, 2, "Negative-cached continuation must not re-fetch archive pages");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -595,7 +621,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
         profile_url: "https://primary-outlet.example/author/tariq",
         rsshub_route: null,
         bio: "Foreign correspondent.",
-        same_as: [],
+        same_as: ["https://x.com/tariqreports"],
         articles: [
           makeSampleArticle(1, {
             title: "Dispatches from Amman",
@@ -643,6 +669,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
               {
                 title: "Thread on Regional Trade",
                 url: "https://x.com/tariqreports/status/1900000000000000123",
+                x_article_verified: true,
+                x_article_id: "1900000000000000456",
                 published_at: "2026-10-01T00:00:00Z",
                 source_name: "X",
               },
@@ -668,6 +696,101 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       "intl-review.example",
       "x.com",
     ]);
+  });
+
+
+
+  it("requeues transient archive page failures instead of marking them fetched", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "retry-archive.example",
+      authorName: "Nora Shah",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        bibliography_precision_version: 2,
+        author_id: authorId,
+        domain: "retry-archive.example",
+        display_name: "Nora Shah",
+        normalized_name: "nora shah",
+        is_personal_site: false,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "none",
+        avatar_license: null,
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://retry-archive.example/author/nora",
+        rsshub_route: null,
+        bio: "Reporter.",
+        same_as: [],
+        articles: [makeSampleArticle(1, {
+          title: "First reported essay",
+          url: "https://retry-archive.example/2026/first-essay",
+          source_name: "Retry Archive",
+        })],
+        article_count: 1,
+        fetched_page_urls: ["https://retry-archive.example/author/nora"],
+        next_archive_urls: ["https://retry-archive.example/author/nora?page=2"],
+        source: "none",
+        enrichment_layer: "native_signals",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    let shouldFail = true;
+    const calls = [];
+    const pageFetcher = async (pageUrl) => {
+      calls.push(pageUrl);
+      if (shouldFail) {
+        return { pageUrl, finalUrl: pageUrl, articles: [], discoveredNextUrls: [], method: "failed" };
+      }
+      return {
+        pageUrl,
+        finalUrl: pageUrl,
+        articles: [{
+          title: "Recovered second page essay",
+          url: "https://retry-archive.example/2026/recovered-second-page-essay",
+          published_at: "2026-10-05T00:00:00Z",
+          source_domain: "retry-archive.example",
+          source_name: "Retry Archive",
+          content_kind: "article",
+          audio_url: null,
+        }],
+        discoveredNextUrls: [],
+        method: "html",
+      };
+    };
+    const makeRequest = () => new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=1&limit=20&kind=all`);
+
+    const firstResp = await handleAuthorArticlesPage(makeRequest(), authorId, undefined, { CONTENT_BUCKET: bucket }, { pageFetcher });
+    assert.equal(firstResp.status, 200);
+    const firstPayload = await firstResp.json();
+    assert.equal(firstPayload.fetched_new_count, 0);
+    assert.equal(firstPayload.has_more, true);
+    let stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+    assert.deepEqual(stored.record?.next_archive_urls, ["https://retry-archive.example/author/nora?page=2"]);
+    assert.equal(stored.record?.fetched_page_urls?.includes("https://retry-archive.example/author/nora?page=2"), false);
+
+    shouldFail = false;
+    const secondResp = await handleAuthorArticlesPage(makeRequest(), authorId, undefined, { CONTENT_BUCKET: bucket }, { pageFetcher });
+    assert.equal(secondResp.status, 200);
+    const secondPayload = await secondResp.json();
+    assert.equal(secondPayload.fetched_new_count, 1);
+    assert.equal(secondPayload.articles[0]?.url, "https://retry-archive.example/2026/recovered-second-page-essay");
+    assert.deepEqual(calls, [
+      "https://retry-archive.example/author/nora?page=2",
+      "https://retry-archive.example/author/nora?page=2",
+    ]);
+    stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+    assert.equal(stored.record?.fetched_page_urls?.includes("https://retry-archive.example/author/nora?page=2"), true);
   });
 
   it("extracts rel='next' and ?page=N pagination links automatically during handleAuthorResolve", async () => {
@@ -901,7 +1024,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     }
   });
 
-  it("fetchFreePodcastEpisodesForAuthor queries free iTunes API with strict exact-author matching and zero API key", async () => {
+  it("fetchFreePodcastEpisodesForAuthor keeps host ownership evidence and rejects guest-only podcast matches", async () => {
     const originalFetch = globalThis.fetch;
     let calledUrl = "";
     try {
@@ -912,8 +1035,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
           results: [
             {
               trackName: "Moneyland and Kleptocracy with Oliver Bullough",
-              collectionName: "Longform Podcast",
-              artistName: "Longform",
+              collectionName: "The Oliver Bullough Show",
+              artistName: "Oliver Bullough",
               shortDescription: "Journalist Oliver Bullough joins the show.",
               releaseDate: "2026-10-12T10:00:00Z",
               trackViewUrl: "https://podcasts.apple.com/us/podcast/longform/id100?i=5001",
@@ -956,15 +1079,13 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
           "https://itunes.apple.com/search?media=podcast&entity=podcastEpisode&term=Oliver%20Bullough&limit=10"
         )
       );
-      assert.equal(episodes.length, 2, "Must strictly keep only exact full-name author matches");
+      assert.equal(episodes.length, 1, "Guest mentions in episode titles/descriptions are not author-work evidence");
       assert.equal(episodes[0].content_kind, "podcast");
       assert.equal(episodes[0].audio_url, "https://media.longform.example/ep-5001.mp3");
       assert.equal(episodes[0].cover_image_url, "https://is1-ssl.mzstatic.com/image/thumb/longform600.jpg");
       assert.equal(episodes[0].reading_time_minutes, 52);
       assert.equal(episodes[0].source_domain, "podcasts.apple.com");
-      assert.equal(episodes[0].source_name, "Longform Podcast");
-      assert.equal(episodes[1].content_kind, "podcast");
-      assert.equal(episodes[1].audio_url, "https://media.fcw.example/ep-5002.mp3");
+      assert.equal(episodes[0].source_name, "The Oliver Bullough Show");
 
       // Single-word name skips network call cleanly
       calledUrl = "";
@@ -982,6 +1103,10 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       normalizeArchivePageUrl("https://www.Example.org/author/ada/?utm_source=x&page=2#top"),
       "https://example.org/author/ada?page=2"
     );
+    assert.equal(
+      canonicalizeArticleUrlForDedup("https://theweek.com/health/example-work?lrh=abc&refid=%7EREFERENCE_ID%7E"),
+      "https://theweek.com/health/example-work"
+    );
     const ledgers = mergePaginationLedgers({
       existingFetched: ["https://www.example.org/author/ada?page=2&utm_medium=email"],
       existingNext: [
@@ -996,7 +1121,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       "https://example.org/author/ada?page=4",
     ]);
 
-    // 2. 200-article cap + URL hash dedup + in-place metadata enrichment
+    // 2. Bounded article cap + URL hash dedup + in-place metadata enrichment
     const existing = [
       makeSampleArticle(1, { cover_image_url: null, summary: null }),
     ];
@@ -1006,7 +1131,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
         cover_image_url: "https://cdn.outlet-a.example/enriched-1.jpg",
         summary: "Enriched summary.",
       }),
-      ...Array.from({ length: 220 }, (_, i) => makeSampleArticle(i + 2)),
+      ...Array.from({ length: MAX_PERSISTED_AUTHOR_ARTICLES + 20 }, (_, i) => makeSampleArticle(i + 2)),
     ];
     const { merged, addedCount } = await deduplicateAndMergeArticles(existing, incoming);
     assert.equal(merged.length, MAX_PERSISTED_AUTHOR_ARTICLES);
@@ -1315,7 +1440,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     const resolveResp = await handleAuthorResolve(
       new Request("https://api.readerpod.app/v1/authors/resolve?domain=daily-paper.example&author=Oliver%20Bullough"),
       undefined,
-      { CONTENT_BUCKET: bucket }
+      { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" }
     );
     assert.equal(resolveResp.status, 200);
     assert.equal(resolveResp.headers.get("X-ReaderPod-Author-Cache"), "HIT");
@@ -1345,7 +1470,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20&kind=all`),
       authorId,
       undefined,
-      { CONTENT_BUCKET: bucket }
+      { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" }
     );
     assert.equal(page2Resp.status, 200);
     const page2Data = await page2Resp.json();
@@ -1495,7 +1620,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
       assert.equal(p2Resp.status, 200);
       const p2 = await p2Resp.json();
       assert.equal(p2.returned_count, 2);
-      assert.equal(p2.has_more, false);
+      assert.equal(p2.has_more, true, "the exact post-heal frontier must expose one continuation probe");
+      assert.equal(p2.next_cursor, "22");
       assert.deepEqual(
         p2.articles.map((a) => ({ title: a.title, content_kind: a.content_kind })),
         [
@@ -1751,4 +1877,309 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     assert.equal(data.article_count, 19);
     assert.equal(data.articles[0].title, "How Collectors Decide What Counts as Contemporary Art");
   });
+
+  it("shallow-first + rich-second rows converge to full unioned byline list", async () => {
+    const shallow = [
+      {
+        title: "The Trick No. 2",
+        url: "https://constancegrady.substack.com/p/the-trick-no-2",
+        source_domain: "constancegrady.substack.com",
+        content_kind: "newsletter",
+        published_at: "2024-01-01T00:00:00.000Z",
+      },
+    ];
+    const rich = [
+      {
+        title: "The Trick No. 2",
+        url: "https://constancegrady.substack.com/p/the-trick-no-2",
+        source_domain: "constancegrady.substack.com",
+        content_kind: "newsletter",
+        published_at: "2024-01-01T00:00:00.000Z",
+        byline_authors: ["Constance Grady", "Coauthor One"],
+      },
+    ];
+    const forward = await deduplicateAndMergeArticles(shallow, rich);
+    assert.deepEqual(forward.merged[0].byline_authors, ["Constance Grady", "Coauthor One"]);
+    // reverse order must converge identically — merge precedence must not be order-dependent
+    const reverse = await deduplicateAndMergeArticles(rich, shallow);
+    assert.deepEqual(reverse.merged[0].byline_authors, ["Constance Grady", "Coauthor One"]);
+    // epoch dates never survive when either side carries a real timestamp
+    const epochy = [{ ...shallow[0], published_at: "1970-01-01T00:00:00.000Z" }];
+    const dated = await deduplicateAndMergeArticles(epochy, rich);
+    assert.equal(dated.merged[0].published_at, "2024-01-01T00:00:00.000Z");
+    // neither side valid -> cleared, not epoch
+    const bothBad = await deduplicateAndMergeArticles(epochy, [{ ...rich[0], published_at: null }]);
+    assert.equal(bothBad.merged[0].published_at, null);
+  });
+});
+
+
+describe("structured x-articles continuation token — bottom-scroll inline consumption", () => {
+  it("seeded 12/17 + valid cursor token resumes inline: rows merge, token drains, never same-cursor empty page", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = new Date().toISOString();
+    const authorId = await computeDeterministicAuthorId({ domain: "x.com", authorName: "GitHub", handle: "github" });
+    // Seed 12 already-verified X articles (entity ids a1..a12) + exact continuation token.
+    const cached = [];
+    for (let i = 1; i <= 12; i++) {
+      cached.push({
+        title: `Article ${i}`,
+        url: `https://x.com/github/article/${1000 + i}`,
+        published_at: "2025-06-01T00:00:00.000Z",
+        byline_authors: ["GitHub"],
+        content_kind: "x_article",
+        source_domain: "x.com",
+        source_name: "X",
+        x_article_id: `9000000000000${100 + i}`,
+        x_source_post_id: `${1000 + i}`,
+        x_article_verified: true,
+      });
+    }
+    const token = "x-articles://id:13334762/articles?cursor=CURSOR_BOTTOM_A";
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        author_id: authorId,
+        domain: "x.com",
+        display_name: "GitHub",
+        handle: "github",
+        is_personal_site: false,
+        profile_url: "https://x.com/github",
+        same_as: [],
+        articles: cached,
+        article_count: cached.length,
+        fetched_page_urls: [],
+        next_archive_urls: [token],
+        source: "x_profile",
+        enrichment_layer: "native_signals",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = String(input);
+        // x.com SSR profile: embeds rest_id + user_seed_tweet_count=17
+        if (url.startsWith("https://x.com/github")) {
+          const ssr = '\\"screen_name\\":\\"github\\"' + "x".repeat(100) + '\\"rest_id\\":\\"13334762\\"' + "x".repeat(100) + '\\"user_seed_tweet_count\\":17';
+          return new Response(ssr, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        // FxTwitter articles endpoint: tail page returns the remaining 5 rows then null cursor
+        if (url.includes("/profile/id:13334762/articles")) {
+          if (!url.includes("cursor=CURSOR_BOTTOM_A")) {
+            return new Response(JSON.stringify({ code: 200, results: [], cursor: {} }), { status: 200 });
+          }
+          const results = [];
+          for (let i = 13; i <= 17; i++) {
+            results.push({
+              id: `${1000 + i}`,
+              created_at: "Tue Jul 01 12:00:00 +0000 2025",
+              author: { id: "13334762", screen_name: "github" },
+              url: `https://x.com/github/status/${1000 + i}`,
+              article: { id: `9000000000000${100 + i}`, title: `Article ${i}`, created_at: `2025-07-0${i - 12}T00:00:00.000Z` },
+            });
+          }
+          return new Response(JSON.stringify({ code: 200, results, cursor: {} }), { status: 200 });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      };
+
+      // Bottom-scroll past the cached frontier: cursor=12 with only 12 cached rows.
+      const resp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=12&limit=20&kind=all`),
+        authorId,
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp.status, 200);
+      const page = await resp.json();
+      // Inline consumption merged the tail rows: the page must serve them, never an
+      // empty same-cursor loop.
+      assert.ok(page.articles.length > 0, "inline consumption must produce rows, not an empty page");
+      assert.notEqual(page.next_cursor, "12", "must never echo the same numeric cursor on this path");
+
+      // Persisted record: 17 rows total, token drained, positive closure durable.
+      const stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(stored.record.articles.length, 17);
+      assert.deepEqual(stored.record.next_archive_urls, [], "terminal proof must drain the token");
+      assert.equal(stored.record.x_articles_enumeration_complete, true, "positive closure must persist on the record");
+
+      // Terminal durability: the follow-up request past the frontier must never overwrite
+      // the closure state back to false nor erase the catalog.
+      const terminalResp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=17&limit=20&kind=all`),
+        authorId,
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(terminalResp.status, 200);
+      const terminalPage = await terminalResp.json();
+      assert.notEqual(terminalPage.next_cursor, "17", "never echoes the same numeric cursor");
+      const storedAfter = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.equal(storedAfter.record.x_articles_enumeration_complete, true, "closure is monotonic — later probes never unprove it");
+      assert.equal(storedAfter.record.articles.length, 17, "continuation passes never erase the catalog");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("transient failure without cursor advancement keeps the token and emits v2 retry cursor", async () => {
+    const bucket = createMemoryR2();
+    const nowIso = new Date().toISOString();
+    const authorId = await computeDeterministicAuthorId({ domain: "x.com", authorName: "GitHub", handle: "github" });
+    const cached = [];
+    for (let i = 1; i <= 12; i++) {
+      cached.push({
+        title: `Article ${i}`,
+        url: `https://x.com/github/article/${1000 + i}`,
+        published_at: "2025-06-01T00:00:00.000Z",
+        byline_authors: ["GitHub"],
+        content_kind: "x_article",
+        source_domain: "x.com",
+        source_name: "X",
+        x_article_id: `9000000000000${100 + i}`,
+        x_source_post_id: `${1000 + i}`,
+        x_article_verified: true,
+      });
+    }
+    const token = "x-articles://id:13334762/articles?cursor=CURSOR_BOTTOM_A";
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        author_id: authorId,
+        domain: "x.com",
+        display_name: "GitHub",
+        handle: "github",
+        is_personal_site: false,
+        profile_url: "https://x.com/github",
+        same_as: [],
+        articles: cached,
+        article_count: cached.length,
+        fetched_page_urls: [],
+        next_archive_urls: [token],
+        source: "x_profile",
+        enrichment_layer: "native_signals",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = String(input);
+        if (url.startsWith("https://x.com/github")) {
+          return new Response('\\"screen_name\\":\\"github\\"x\\"rest_id\\":\\"13334762\\"x\\"user_seed_tweet_count\\":17', { status: 200 });
+        }
+        if (url.includes("/profile/id:13334762/articles")) {
+          return new Response("upstream meltdown", { status: 500 });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      };
+
+      const resp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=12&limit=20&kind=all`),
+        authorId,
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp.status, 200);
+      const page = await resp.json();
+      // Deadlock invariant: never the same numeric cursor on an empty page — the v2
+      // watermark retry cursor carries the continuation instead.
+      assert.notEqual(page.next_cursor, "12");
+      if (page.articles.length === 0) {
+        assert.ok(String(page.next_cursor || "").startsWith("v2:"), `expected v2 retry cursor, got ${page.next_cursor}`);
+      }
+      const stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId });
+      assert.ok(
+        stored.record.next_archive_urls.includes(token),
+        "transient failure without advancement must KEEP the original token"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+it("uses the canonical bibliography for both pagination and Django after a save-time merge", async (t) => {
+  const bucket = createMemoryR2();
+  const ctx = createWaitUntilCtx();
+  const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django-sync.internal", WORKER_SHARED_SECRET: "test-only" };
+  const now = new Date().toISOString();
+  const record = (author_id, domain, index) => ({
+    schema_version: 2, author_id, domain, display_name: "Ada Writer", normalized_name: "ada writer",
+    is_personal_site: false, same_as: ["https://x.com/ada_writer"], source_feeds: [],
+    articles: [makeSampleArticle(index)], article_count: 1, fetched_page_urls: [], next_archive_urls: [],
+    cached_at: now, updated_at: now, enrichment_status: "partial",
+  });
+  const winner = record("aaaaaaaa-1111-2222-3333-000000000000", "writer.example", 1);
+  const incoming = record("bbbbbbbb-1111-2222-3333-000000000000", "outlet-a.example", 2);
+  incoming.next_archive_urls = ["https://outlet-a.example/author/ada-writer?page=2"];
+  await bucket.put(authorRegistryByIdKey(incoming.author_id), JSON.stringify(incoming));
+  const upserts = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url) === "https://django-sync.internal/v1/authors/upsert") {
+      upserts.push(JSON.parse(init.body));
+      return Response.json({ ok: true });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const response = await handleAuthorArticlesPage(
+    new Request("https://api.readerpod.app/v1/authors/" + incoming.author_id + "/articles?cursor=1&limit=1&kind=all"),
+    incoming.author_id, ctx, env, {
+      pageFetcher: async () => {
+        await saveAuthorRegistryRecord(env, winner);
+        return { articles: [makeSampleArticle(3)], discoveredNextUrls: [], method: "html" };
+      },
+    });
+  await ctx.flush();
+  const page = await response.json();
+  const saved = await (await bucket.get(authorRegistryByIdKey(winner.author_id))).json();
+  assert.equal(page.author_id, winner.author_id);
+  assert.equal(page.article_count, 3);
+  assert.equal(page.works_snapshot_hash, saved.works_snapshot_hash);
+  assert.equal(page.articles[0].url, winner.articles[0].url);
+  assert.equal(page.next_cursor, "2");
+  assert.equal(upserts.length, 1);
+  assert.equal(upserts[0].author_id, winner.author_id);
+  assert.deepEqual(upserts[0].articles.map(a => a.url), saved.articles.map(a => a.url));
+});
+
+it("keeps the read position when a verified X status is upgraded to an article URL", async () => {
+  const bucket = createMemoryR2();
+  const env = { CONTENT_BUCKET: bucket };
+  const id = "cccccccc-1111-2222-3333-000000000000";
+  const now = new Date().toISOString();
+  const post = "1900000000000000123";
+  const work = makeSampleArticle(1, {
+    url: "https://x.com/ada_writer/status/" + post, content_kind: "x_article",
+    x_article_verified: true, x_source_post_id: post, x_article_id: "1900000000000000456",
+  });
+  const upgraded = { ...work, url: "https://x.com/ada_writer/article/" + post };
+  const fresh = makeSampleArticle(2);
+  await saveAuthorRegistryRecord(env, {
+    schema_version: 2, author_id: id, domain: "outlet-a.example", display_name: "Ada Writer",
+    normalized_name: "ada writer", same_as: ["https://x.com/ada_writer"], is_personal_site: false,
+    articles: [work], article_count: 1, fetched_page_urls: [],
+    next_archive_urls: ["https://outlet-a.example/author/ada-writer?page=2"],
+    cached_at: now, updated_at: now, enrichment_status: "partial",
+  });
+  const response = await handleAuthorArticlesPage(
+    new Request("https://api.readerpod.app/v1/authors/" + id + "/articles?cursor=1&limit=1&kind=all"),
+    id, undefined, env, {
+      pageFetcher: async pageUrl => ({
+        pageUrl, finalUrl: pageUrl, articles: [fresh, upgraded], discoveredNextUrls: [], method: "custom_hook",
+      }),
+    });
+  const page = await response.json();
+  const saved = await (await bucket.get(authorRegistryByIdKey(id))).json();
+  assert.deepEqual(saved.articles.map(a => a.url), [upgraded.url, fresh.url]);
+  assert.deepEqual(page.articles.map(a => a.url), [fresh.url]);
 });

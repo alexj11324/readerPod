@@ -694,6 +694,27 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     assert.equal(verified.rejectedCount, 1);
   });
 
+  it("does not treat publisher URL slugs about a reviewed book as article authorship", () => {
+    for (const candidate of [
+      {
+        title: "‘Empire of Cotton,’ by Sven Beckert",
+        url: "https://www.nytimes.com/2015/01/04/books/review/empire-of-cotton-by-sven-beckert.html",
+        summary: null,
+      },
+      {
+        title: "Capitalism, as Woven Through Cotton",
+        url: "https://www.nytimes.com/2014/12/30/books/empire-of-cotton-by-sven-beckert.html",
+        summary: null,
+      },
+    ]) {
+      assert.equal(
+        hasExplicitAuthorAttribution(candidate, "Sven Beckert"),
+        false,
+        `${candidate.url} describes the reviewed book's author, not the review article byline`
+      );
+    }
+  });
+
   it("does not preaccept or destructively reject a false-positive byline contradicted by wrong-author metadata", async () => {
     const candidate = {
       title: "This 1300-page anticapitalist history gets a few things wrong",
@@ -999,6 +1020,35 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
         false,
         "redirect validation must happen before following each attribution-evidence hop"
       );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps blocked ambiguous evidence unevaluated when Jev is absent even in reject-fallback mode", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("Forbidden", { status: 403 });
+      const result = await verifyCrossWebCandidatesWithJev(
+        {},
+        [
+          {
+            title: "Ambiguous capitalism essay",
+            url: "https://publisher.example/ambiguous-capitalism-essay",
+            published_at: null,
+            summary: null,
+            source_name: null,
+            cover_image_url: null,
+          },
+        ],
+        { authorName: "Sven Beckert", primaryDomain: "aeon.co" },
+        { unattributedFallback: "reject", fetchPageEvidence: true }
+      );
+      assert.equal(result.accepted.length, 0);
+      assert.equal(result.rejectedCount, 0, "Jev absence plus blocked evidence must not become a negative verdict");
+      assert.equal(result.unevaluated.length, 1);
+      assert.equal(result.unevaluated[0]?.page_evidence_fetch_failed, true);
+      assert.equal(result.incomplete, true);
     } finally {
       globalThis.fetch = originalFetch;
     }
