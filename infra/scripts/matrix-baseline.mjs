@@ -47,17 +47,6 @@ function parseSeeds(raw) {
       personId = pm[1].toLowerCase().replace(/^person:/, "");
       rest = pm[2];
     }
-    // Optional third pipe segment carries the exact author archive/profile URL from the
-    // seed manifest — person-level corroboration evidence for the comparator.
-    let profileUrl = null;
-    const pipeIdx = rest.indexOf(" | ");
-    if (pipeIdx !== -1) {
-      const tail = rest.slice(pipeIdx + 3).trim();
-      if (/^https?:\/\//i.test(tail)) {
-        profileUrl = tail;
-        rest = rest.slice(0, pipeIdx).trim();
-      }
-    }
     const at = rest.lastIndexOf("@");
     if (at <= 0) continue;
     const namePart = rest.slice(0, at).trim();
@@ -65,7 +54,7 @@ function parseSeeds(raw) {
     const handleMatch = /\(@?([A-Za-z0-9_]+)\)\s*$/.exec(namePart);
     const handle = handleMatch ? handleMatch[1] : null;
     const name = handleMatch ? namePart.replace(/\s*\(@?[A-Za-z0-9_]+\)\s*$/, "").trim() : namePart;
-    out.push({ name, domain, handle, personId, profileUrl });
+    out.push({ name, domain, handle, personId });
   }
   return out;
 }
@@ -961,21 +950,13 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
     if (ck === `${seedDomainCanonical}::${seedHandleSlug}`) return true;
     return false;
   });
-  const profileUrlMatches = (() => {
-    if (!seed.profileUrl) return [];
+  const profileMatches = fullRecords.filter((rec) => {
+    if (!seed.profileUrl) return false;
     const target = normUrl(seed.profileUrl);
-    if (!target) return [];
-    return fullRecords.filter((rec) => {
-      const urls = [
-        ...(rec.same_as || []),
-        ...(rec.cross_platform_evidence || []).map((e) => e?.claim_source || ""),
-        ...(rec.source_feeds || []).map((f) => f?.sourceUrl || ""),
-        rec.profile_url || "",
-        rec.homepage_url || "",
-      ];
-      return urls.some((u) => u && normUrl(u) === target);
-    });
-  })();
+    if (!target) return false;
+    const urls = [rec.profile_url, ...(rec.same_as || [])].map((u) => normUrl(u));
+    return urls.includes(target);
+  });
   const anchorMatches = fullRecords.filter((rec) => {
     if (!seedHandle) return false;
     const urls = [
@@ -1002,7 +983,7 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   // verified pool contains divergent live ids the row is ambiguous and excluded from verified
   // totals; when no verified match exists the row is unverified, never silently scored.
   const verifiedPool = [...new Map(
-    [...compositeMatches, ...anchorMatches, ...profileUrlMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
+    [...compositeMatches, ...profileMatches, ...anchorMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
   ).values()];
   const diagnosticPool = [...new Map(
     [...exactDomainMatches, ...sameNameMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
@@ -1141,22 +1122,6 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
 
 const matrixStartedAt = new Date().toISOString();
 const seeds = parseSeeds(seedsRaw);
-// Manifest-driven profile corroboration: when the audited overlay manifest is present,
-// merge exact per-seed profile/homepage URLs into seeds that lack an explicit third
-// segment. Keyed by canonical domain::slug exactly like harness shaping — no fuzzy match.
-if (process.env.COLD_START_OVERLAY_MANIFEST && fs.existsSync(process.env.COLD_START_OVERLAY_MANIFEST)) {
-  try {
-    const manifestRows = (JSON.parse(fs.readFileSync(process.env.COLD_START_OVERLAY_MANIFEST, "utf8"))).rows || {};
-    for (const seed of seeds) {
-      if (seed.profileUrl) continue;
-      const canonicalDomain = normalizeRegistryDomainIndependent(seed.domain);
-      const slug = normalizeAuthorKeySlugIndependent(seed.handle || seed.name);
-      const row = manifestRows[`${canonicalDomain}::${slug}`] || manifestRows[`${seed.domain}::${slug}`];
-      if (row && typeof row.profileUrl === "string" && row.profileUrl) seed.profileUrl = row.profileUrl;
-      else if (row && typeof row.homepageUrl === "string" && row.homepageUrl) seed.profileUrl = row.homepageUrl;
-    }
-  } catch { /* manifest already fail-closed validated upstream */ }
-}
 // X mechanism controls: exact-account recall proofs (official-total closure) and negative
 // controls. These rows are mechanism evidence, NEVER natural-person sample slots.
 const X_CONTROL_HANDLES = new Set(["x", "github", "balajis", "sven_beckert"]);
@@ -1214,6 +1179,36 @@ const googleNewsCountsFor = (name) => {
     return { candidates: candidates.length, decode_failures: decodeFails, decode_not_attempted: decodeNotAttempted };
   } catch { return null; }
 };
+// Optional fixed-overlay seed evidence manifest (the same audited manifest used by the
+// enrichment harness). Exact author-archive/profile URLs are seed-level corroboration;
+// bare publication roots are intentionally NOT person-scoped and cannot verify identity.
+const seedEvidenceByKey = (() => {
+  const path = process.env.BASELINE_OVERLAY_MANIFEST || process.env.COLD_START_OVERLAY_MANIFEST || "";
+  if (!path || !fs.existsSync(path)) return new Map();
+  try {
+    const raw = JSON.parse(fs.readFileSync(path, "utf8"));
+    const out = new Map();
+    for (const [key, entry] of Object.entries(raw)) {
+      const profileUrl = typeof entry?.profileUrl === "string" ? entry.profileUrl.trim() : "";
+      if (!profileUrl) continue;
+      try {
+        const parsed = new URL(profileUrl);
+        if (parsed.pathname.replace(/\/+$/, "") === "") continue; // publication root is not person evidence
+        out.set(key.toLowerCase(), profileUrl);
+      } catch { /* malformed manifest entries carry no evidence */ }
+    }
+    return out;
+  } catch {
+    return new Map();
+  }
+})();
+for (const seed of seeds) {
+  const rawMeasurementKey = `${seed.domain.trim().toLowerCase()}::${(seed.handle || seed.name).toLowerCase().replace(/\s+/g, "-")}`;
+  const evidenceUrl = seedEvidenceByKey.get(rawMeasurementKey)
+    || seedEvidenceByKey.get(productionCompositeKeyOfSeed(seed).toLowerCase());
+  if (evidenceUrl) seed.profileUrl = evidenceUrl;
+}
+
 // Harness cost-instrumentation sidecar: written by coldstart-validation next to the R2 dump.
 const costInstr = (() => {
   try {
