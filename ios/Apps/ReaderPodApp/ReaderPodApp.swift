@@ -1264,7 +1264,7 @@ private struct AdaptiveRootView: View {
             queueOrder: 1.0,
             isPinned: false,
             isFavorite: false,
-            tags: ["ai", "tech"],
+            tags: ["ai", "tech", "markets", "open models"],
             note: "",
             accessState: .paywallPreview,
             fallbackReason: "paywall_allowlist_handoff",

@@ -208,6 +208,25 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
     // MARK: - Page 6: Reader -> Bilingual -> Audio Enhance Dialogue -> Folio
 
     @MainActor
+    func testReaderTagExpansionAndCollapse() throws {
+        app.launchArguments = ["--acceptance-screen", "reader_paywall_wsj_preview_light"]
+        app.launch()
+        let toggle = app.buttons["reader.tagPreview.toggle"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10))
+        let collapsed = toggle.label
+        XCTAssertTrue(collapsed.contains("more tag"))
+        XCTAssertFalse(collapsed.contains("open models"))
+        snap("reader_tags_collapsed")
+        toggle.tap()
+        let expanded = app.buttons.matching(NSPredicate(format: "label CONTAINS 'open models'")).firstMatch
+        XCTAssertTrue(expanded.waitForExistence(timeout: 4))
+        snap("reader_tags_expanded")
+        toggle.tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", collapsed))
+            .firstMatch.waitForExistence(timeout: 4))
+    }
+
+    @MainActor
     func testPage06_Reader_Bilingual_Audio_Folio() throws {
         app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
         app.launch()

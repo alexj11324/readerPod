@@ -246,7 +246,6 @@ public struct DiscoverEditorialCardView: View {
             return nil
         }
         let parts = String(trimmed.dropFirst(prefix.count)).components(separatedBy: " & ")
-        guard parts.count > 1 else { return trimmed }
         guard let match = parts.first(where: { part in
             topics.contains { $0.caseInsensitiveCompare(part) == .orderedSame }
         }) else { return nil }

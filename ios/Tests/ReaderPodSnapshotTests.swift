@@ -109,6 +109,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertEqual(reason("Matches AI & Trade", ["AI", "Trade"]), "Matches AI")
         XCTAssertNil(reason("Matches AI & Trade", ["History"]))
         XCTAssertEqual(reason("In Trade", ["Trade"]), "In Trade")
+        XCTAssertNil(reason("Matches AI", ["History"]))
         XCTAssertNil(reason("Fresh Pick", ["Trade"]))
     }
 

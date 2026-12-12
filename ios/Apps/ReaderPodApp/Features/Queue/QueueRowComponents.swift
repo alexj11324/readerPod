@@ -437,7 +437,7 @@ public struct LibraryRowView: View {
             parts.append("\(max(1, item.estimatedMinutes)) minutes")
         }
         if !item.tags.isEmpty {
-            parts.append(TagPreview(tags: item.tags, limit: 2).spokenLabel)
+            parts.append(item.tags.joined(separator: ", "))
         }
         if item.isPinned { parts.insert("Pinned", at: 0) }
         if item.isFavorite { parts.append("Favorited") }

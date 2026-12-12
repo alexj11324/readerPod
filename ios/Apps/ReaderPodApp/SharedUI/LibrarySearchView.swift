@@ -736,6 +736,7 @@ struct TagPreview {
 
     var spokenLabel: String {
         let names = visible.joined(separator: ", ")
+        if remaining == 1 { return names + ", 1 more tag" }
         return remaining > 0 ? "\(names), \(remaining) more tags" : names
     }
 }
@@ -759,8 +760,8 @@ struct LibraryTagPreview: View {
     private func row(limit: Int) -> some View {
         let preview = TagPreview(tags: tags, limit: limit)
         return HStack(spacing: 6) {
-            ForEach(preview.visible.indices, id: \.self) { index in
-                ColoredTagPill(tag: preview.visible[index])
+            ForEach(preview.visible, id: \.self) { tag in
+                ColoredTagPill(tag: tag)
             }
             if preview.remaining > 0 {
                 TagOverflowBadge(count: preview.remaining)
