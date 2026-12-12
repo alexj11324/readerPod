@@ -11381,24 +11381,37 @@ async function enrichPersonalSiteAuthor(
     appendArticle(a);
   }
 
-  // Transactional adapter-ledger consumption (queue-side exact resume): plain WP REST /
-  // Ghost Content API / Substack archive continuation tokens are consumed HERE during
-  // enrichment — not deferred to bottom-scroll — so deadline/incomplete chains actually
-  // drain the ledger instead of hot-looping identical work. Token invalidation is
-  // state-replacement: consume only when the fetch produced terminal proof or a
-  // replacement continuation; transient failure keeps the original token.
+  // Transactional adapter-ledger consumption (queue-side exact resume). Single owner per
+  // token, domain-keyed by the token's own host: WP/Ghost/Substack continuation tokens are
+  // consumed HERE during enrichment — never deferred to bottom-scroll, never re-driven by
+  // discovery-time resume cursors. Invalidation is state-replacement: the original token
+  // leaves the ledger exactly once when the fetch produces terminal proof (exhaustion),
+  // a replacement continuation, or a definitive negative (404/410 — dead endpoints must not
+  // retry forever); transient failure (429/5xx/timeout) preserves the original token.
   if (Array.isArray(params.adapterLedgerUrls) && params.adapterLedgerUrls.length > 0) {
     const consumptionDeadlineMs = typeof params.deadlineMs === "number" ? params.deadlineMs : null;
     for (const token of params.adapterLedgerUrls.slice(0, 8)) {
       if (consumptionDeadlineMs !== null && Date.now() >= consumptionDeadlineMs) break;
+      let tokenHost = domain;
+      try {
+        tokenHost = normalizeRegistryDomain(new URL(token).hostname) || domain;
+      } catch {
+        // malformed tokens fall back to the primary domain context
+      }
       try {
         const consumed = await fetchIncrementalArchivePage(token, {
           authorId: params.existingAuthorId || "",
           authorName: displayName,
-          domain,
+          domain: tokenHost,
           isPersonalSite: true,
+          ...(consumptionDeadlineMs !== null ? { deadlineMs: consumptionDeadlineMs } : {}),
         }, env);
-        if (!consumed || consumed.method === "failed") continue;
+        if (!consumed) continue;
+        if (classifyAdapterTokenConsumption(consumed) === "keep") continue;
+        if (classifyAdapterTokenConsumption(consumed) === "consume_terminal") {
+          params.consumedLedgerTokens?.add(token);
+          continue;
+        }
         for (const row of consumed.articles || []) {
           appendArticle(row as ResolvedAuthorArticle);
         }
@@ -11415,6 +11428,47 @@ async function enrichPersonalSiteAuthor(
     }
   }
 
+  // Transactional adapter-ledger consumption — same single-owner/state-replacement
+  // semantics as the personal-site path: multi-author UGC surfaces (e.g. Substack-hosted
+  // publication domains) must drain their own continuation tokens transactionally too.
+  if (Array.isArray(params.adapterLedgerUrls) && params.adapterLedgerUrls.length > 0) {
+    const consumptionDeadlineMs = typeof params.deadlineMs === "number" ? params.deadlineMs : null;
+    for (const token of params.adapterLedgerUrls.slice(0, 8)) {
+      if (consumptionDeadlineMs !== null && Date.now() >= consumptionDeadlineMs) break;
+      let tokenHost = domain;
+      try {
+        tokenHost = normalizeRegistryDomain(new URL(token).hostname) || domain;
+      } catch {
+        // malformed tokens fall back to the primary domain context
+      }
+      try {
+        const consumed = await fetchIncrementalArchivePage(token, {
+          authorId: params.existingAuthorId || "",
+          authorName: displayName,
+          domain: tokenHost,
+          isPersonalSite: false,
+          ...(consumptionDeadlineMs !== null ? { deadlineMs: consumptionDeadlineMs } : {}),
+        }, env);
+        if (!consumed) continue;
+        if (classifyAdapterTokenConsumption(consumed) === "keep") continue;
+        if (classifyAdapterTokenConsumption(consumed) === "consume_terminal") {
+          params.consumedLedgerTokens?.add(token);
+          continue;
+        }
+        for (const row of consumed.articles || []) {
+          appendArticle(row as ResolvedAuthorArticle);
+        }
+        const replacements = Array.isArray(consumed.discoveredNextUrls) ? consumed.discoveredNextUrls.filter((u) => u && u !== token) : [];
+        params.consumedLedgerTokens?.add(token);
+        for (const replacement of replacements) {
+          if (!nextArchiveUrls.includes(replacement)) nextArchiveUrls.push(replacement);
+        }
+        if (Array.isArray(consumed.articles) && consumed.articles.length > 0) fetchedPageUrls.push(token);
+      } catch {
+        // consumption failure keeps the token — fail closed, no evidence invented
+      }
+    }
+  }
 
   for (const verifiedSeedArticle of await verifySeedXArticleUrls(params.seedArticleUrls)) {
     appendArticle(verifiedSeedArticle);
@@ -11681,35 +11735,27 @@ export async function enrichAuthorAndPersist(
         })
       ).record
     : null;
-  const existingSubstackTokenByHost = new Map<string, string>();
-  const existingSubstackResumeCursor = (() => {
-    const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
-      ? resumeLedgerRecord.next_archive_urls
-      : [];
-    for (const url of ledger) {
-      if (typeof url !== "string") continue;
-      if (!/\/api\/v1\/archive/.test(url)) continue;
-      try {
-        const cursor = new URL(url).searchParams.get("cursor");
-        if (cursor) {
-          existingSubstackTokenByHost.set(normalizeRegistryDomain(new URL(url).hostname), url);
-          return cursor;
-        }
-      } catch {
-        // non-URL ledger entries are ignored here
-      }
-    }
-    return null;
-  })();
+  // Substack archive ledger tokens are owned by the adapter consumption pass below —
+  // extracting an independent resume cursor here would double-drive the same continuation.
+  const existingSubstackResumeCursor: string | null = null;
   // Plain adapter HTTP ledger tokens (WP REST / Ghost Content API / Substack archive):
   // structurally consumable continuation state that queue enrichment MUST drain
   // transactionally — leaving them for bottom-scroll alone hot-chains identical
   // enrichment up to the depth cap without draining anything.
+  // Single-owner rule: every plain adapter token (WP/Ghost/Substack archive) is consumed
+  // exclusively by the transactional consumption pass, keyed by the token's OWN host —
+  // never re-driven by discovery-time resume cursors (which would double-consume) and never
+  // fetched under the enrichment's primary domain (which would drop foreign-host rows).
   const existingAdapterLedgerUrls: string[] = [];
+  const existingAdapterTokenHost = new Map<string, string>();
   for (const entry of (Array.isArray(resumeLedgerRecord?.next_archive_urls) ? resumeLedgerRecord.next_archive_urls : [])) {
     if (typeof entry !== "string") continue;
-    if (/\/wp-json\/wp\/v2\/posts(?:\?|$)|\/ghost\/api\/content\/posts(?:\?|$)|\/api\/v1\/archive(?:\?|$)/.test(entry)) {
+    if (!/\/wp-json\/wp\/v2\/posts(?:\?|$)|\/ghost\/api\/content\/posts(?:\?|$)|\/api\/v1\/archive(?:\?|$)/.test(entry)) continue;
+    try {
+      existingAdapterTokenHost.set(entry, normalizeRegistryDomain(new URL(entry).hostname));
       existingAdapterLedgerUrls.push(entry);
+    } catch {
+      // malformed tokens are not consumable continuations
     }
   }
   const existingDeepwalkTokenByDomain = new Map<string, string>();
@@ -12070,6 +12116,19 @@ export async function handleAuthorById(
  * pages (with automatic `rel="next"` / `?page=N+1` pagination discovery).
  * Designed as a clean plug-in seam for Firecrawl v2 incremental archive scraping.
  */
+
+// Single-owner adapter-ledger consumption decision, exported for regression tests:
+// - definitive negatives (404/410) consume the token terminally with no replacement
+// - successful fetch consumes exactly once; replacements re-enter the ledger
+// - transient failure (429/5xx/timeout/network) preserves the original token
+export function classifyAdapterTokenConsumption(result: { method: string; failureStatus?: number } | null): "consume" | "consume_terminal" | "keep" {
+  if (!result) return "keep";
+  if (result.method === "failed") {
+    return (result.failureStatus === 404 || result.failureStatus === 410) ? "consume_terminal" : "keep";
+  }
+  return "consume";
+}
+
 export async function fetchIncrementalArchivePage(
   pageUrl: string,
   context: {
@@ -12077,6 +12136,7 @@ export async function fetchIncrementalArchivePage(
     authorName: string;
     domain: string;
     isPersonalSite: boolean;
+    deadlineMs?: number | null;
   },
   env?: AuthorResolveEnv
 ): Promise<IncrementalArchiveFetchResult> {
@@ -12111,7 +12171,7 @@ export async function fetchIncrementalArchivePage(
       canonicalOrigin,
       normalizeRegistryDomain(canonicalOrigin),
       null,
-      { isPersonalSite: context.isPersonalSite, authorName: context.authorName, resumeCursor },
+      { isPersonalSite: context.isPersonalSite, authorName: context.authorName, resumeCursor, ...(typeof context.deadlineMs === "number" ? { deadlineMs: context.deadlineMs } : {}) },
       null
     );
     return {
