@@ -40,6 +40,11 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
     objects: {
       "authors/by-key/examplepub.com::sam-smith.json": enc(personA),
       "authors/by-key/x.com::josmith.json": enc(controlled),
+      "authors/by-key/aeon.co::nigel-warburton.json": enc(rec(
+        "cccccccc-3333-4333-8333-333333333333", "aeon.co", "Nigel Warburton",
+        [{ title: "Talk with me", url: "https://aeon.co/essays/without-conversation-philosophy-is-just-dogma", content_kind: "article" }],
+        ["https://aeon.co/users/nigel-warburton"]
+      )),
     },
   }));
   fs.writeFileSync(baselinePath, JSON.stringify({
@@ -51,6 +56,10 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
       expected_urls: ["https://x.com/josmith/status/1"],
       exhaustive: true, source: "test", baseline_query: "test", crawl_cutoff: "2026-01-01T00:00:00.000Z",
     },
+    "Nigel Warburton@aeon.co": {
+      expected_urls: ["https://aeon.co/essays/without-conversation-philosophy-is-just-dogma"],
+      exhaustive: true, source: "test", baseline_query: "test", crawl_cutoff: "2026-01-01T00:00:00.000Z",
+    },
   }));
 
   // Single seed per row — collision count is 1 for both. Sam has NO handle: the
@@ -58,6 +67,7 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
   const seeds = [
     "person:sam-smith-b | Sam Smith@examplepub.com",
     "person:jo-smith | Jo Smith (@josmith)@x.com",
+    "person:nigel-warburton | Nigel Warburton@aeon.co | https://aeon.co/users/nigel-warburton",
   ].join("\n");
   execFileSync(process.execPath, [path.join(infraRoot, "scripts/matrix-baseline.mjs")], {
     cwd: infraRoot,
@@ -75,4 +85,6 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
   const jo = artifact.rows.find((row) => row.author === "Jo Smith");
   assert.equal(sam.match_verified, false, "name-derived key alone must never verify (single-seed namesake)");
   assert.equal(jo.match_verified, true, "handle-corroborated positive control still verifies");
+  const nigel = artifact.rows.find((row) => row.author === "Nigel Warburton");
+  assert.equal(nigel.match_verified, true, "exact profile-url corroboration verifies publisher rows");
 });
