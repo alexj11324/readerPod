@@ -1,7 +1,8 @@
+import ReaderPodCore
 import SwiftUI
 
-/// Single source of truth unifying Settings' global Auto-Translate toggle, per-source-language
-/// Reader overrides (including explicit opt-outs), and the user's preferred translation layout
+/// Single source of truth unifying Settings' global saved-translation display toggle, per-source-language
+/// cache-display overrides (including explicit opt-outs), and the user's preferred translation layout
 /// (`"bilingual"` vs `"fullTranslation"`).
 @MainActor
 public enum ReaderTranslationPolicy {
@@ -101,6 +102,59 @@ public enum ReaderTranslationPolicy {
         }
     }
 
+    /// Network translation generation is valid only as the continuation of an explicit user
+    /// translation action. Cache-display mode alone must never be enough to start generation.
+    public static func allowsTranslationGenerationRequest(
+        translationGenerationApproved: Bool,
+        languageMode: ReaderLanguageMode,
+        needsTranslation: Bool
+    ) -> Bool {
+        translationGenerationApproved
+            && (languageMode == .bilingual || languageMode == .fullTranslation)
+            && needsTranslation
+    }
+
+    /// Cache-only result of an external target-language change. Preference/sync changes are not
+    /// translation-generation commands, so uncached targets return to Original rather than showing
+    /// untranslated plain text inside a translated layout.
+    public static func cacheOnlyDisplayModeAfterTargetLanguageChange(
+        currentMode: ReaderLanguageMode,
+        needsTranslation: Bool,
+        hasCompleteCachedTranslation: Bool
+    ) -> ReaderLanguageMode {
+        guard needsTranslation else { return .original }
+        guard currentMode == .bilingual || currentMode == .fullTranslation, hasCompleteCachedTranslation else { return .original }
+        return currentMode
+    }
+
+    /// Whether automatic translation mode can be shown entirely from finalized cached/offline
+    /// translations. Opening an article must never use this preference to trigger a network
+    /// generation request; cache misses remain in original mode until an explicit Translate action.
+    public static func hasCompleteCachedTranslation(
+        articleID: String,
+        title: String,
+        blocks: [ContentBlock],
+        targetLanguage: SupportedLanguage
+    ) -> Bool {
+        let cache = LiveTranslationCache.shared
+        let translatableBlocks = blocks.filter { LiveTranslationCache.isTranslatableBlock($0) }
+        guard !translatableBlocks.isEmpty else { return false }
+        let allBlocksCached = translatableBlocks.allSatisfy { block in
+            cache.committedTranslatedText(for: block, targetLanguage: targetLanguage) != nil
+                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+        }
+        guard allBlocksCached else { return false }
+
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return true }
+        return cache.translatedTitle(
+            for: articleID,
+            originalTitle: trimmedTitle,
+            targetLanguage: targetLanguage
+        ) != nil
+            || ArticleTranslationHelper.translatedTitle(trimmedTitle, targetLanguage: targetLanguage) != trimmedTitle
+    }
+
     public static func initialDisplayMode(
         articleLanguage: ArticleLanguageCode,
         targetLanguage: SupportedLanguage,
@@ -117,7 +171,7 @@ public enum ReaderTranslationPolicy {
 }
 
 /// Native iOS 26 toolbar button for 1-tap translation (`Original <-> Preferred Layout`) with
-/// long-press menu for Display Mode, per-source-language Auto-Translate, and Target Language.
+/// long-press menu for Display Mode, per-source-language saved-translation display, and Target Language.
 ///
 /// Smart-hides (`EmptyView`) when the article is already in the user's preferred reading language.
 public struct ReaderTranslateToolbarButton: View {
@@ -177,14 +231,11 @@ public struct ReaderTranslateToolbarButton: View {
                 Button {
                     let nextEnabled = !isAutoTranslateActiveForArticle
                     ReaderTranslationPolicy.setAutoTranslate(nextEnabled, for: articleLanguage)
-                    if nextEnabled && displayMode == .original {
-                        onSelectMode(ReaderTranslationPolicy.preferredTranslationLayout)
-                    }
                 } label: {
                     if isAutoTranslateActiveForArticle {
-                        Label("Stop Auto-Translating \(langName)", systemImage: "xmark.circle")
+                        Label("Stop Auto-Showing \(langName) Translations", systemImage: "xmark.circle")
                     } else {
-                        Label("Always Translate \(langName)", systemImage: "wand.and.stars")
+                        Label("Always Show \(langName) Translations", systemImage: "wand.and.stars")
                     }
                 }
 

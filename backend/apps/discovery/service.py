@@ -40,7 +40,7 @@ from apps.discovery.registry import (
     resolve_author_avatar_url,
 )
 from apps.discovery.reranker import apply_publisher_diversity_cap
-from apps.discovery.slugs import author_slug
+from apps.discovery.slugs import author_slug, author_slug_aliases
 from apps.discovery.supply import is_non_essay_discover_candidate
 from apps.extraction.security import (
     UnsafeURLError,
@@ -190,7 +190,35 @@ def _upsert_public_catalog_item(
                 "word_count": word_count,
             },
         )
-        if article.access_state not in {
+        metadata_recoverable_states = {
+            CanonicalArticle.AccessState.FETCH_FAILED,
+            CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+        }
+        if (
+            article.access_state in metadata_recoverable_states
+            and article_access_state == CanonicalArticle.AccessState.METADATA_ONLY
+        ):
+            article.access_state = CanonicalArticle.AccessState.METADATA_ONLY
+            if title.strip():
+                article.title = title.strip()[:500]
+            if norm_authors:
+                article.authors = [a["name"] for a in norm_authors]
+            if published_at is not None:
+                article.published_at = published_at
+            article.detected_language = detected_language or "en"
+            article.word_count = word_count
+            article.save(
+                update_fields=[
+                    "access_state",
+                    "title",
+                    "authors",
+                    "published_at",
+                    "detected_language",
+                    "word_count",
+                    "updated_at",
+                ]
+            )
+        elif article.access_state not in {
             CanonicalArticle.AccessState.PUBLIC_FULL,
             CanonicalArticle.AccessState.PAYWALL_PREVIEW,
             CanonicalArticle.AccessState.METADATA_ONLY,
@@ -746,7 +774,7 @@ class _SuppressionFilter:
         if item.source_domain.lower() in self.sources:
             return True
         for author in normalize_authors(item.authors):
-            if author["slug"] in self.authors:
+            if author_slug_aliases(author["name"]) & self.authors:
                 return True
         for topic in item.topics or []:
             if slugify_token(str(topic)) in self.topics:

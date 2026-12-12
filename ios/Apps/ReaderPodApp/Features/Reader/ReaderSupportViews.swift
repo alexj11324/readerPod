@@ -1018,3 +1018,47 @@ public struct SafariFallbackView: UIViewControllerRepresentable {
         )
     }
 }
+
+// MARK: - Article Reader Next-Article Navigation
+
+extension ArticleReaderView {
+    var nextQueueArticle: LibraryItemViewModel? {
+        let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }
+        if let idx = unreadQueue.firstIndex(where: { $0.id == liveItem.id }) {
+            let nextIdx = unreadQueue.index(after: idx)
+            if nextIdx < unreadQueue.endIndex { return unreadQueue[nextIdx] }
+            if let first = unreadQueue.first, first.id != liveItem.id { return first }
+        }
+        return unreadQueue.first(where: { $0.id != liveItem.id })
+    }
+
+    func openNextArticle() {
+        if let nextItem = nextQueueArticle {
+            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedSimilarArticle = nextItem }
+        } else if let firstSimilar = similarCandidates.first {
+            pushedSimilarArticle = store.makePreviewItem(from: firstSimilar)
+        } else {
+            activeSheet = .similar
+        }
+    }
+
+    var similarCandidates: [DiscoverCardItem] {
+        store.localSimilarDiscoverCards(excluding: liveItem)
+    }
+    func annotationsForBlock(itemID: String, locatorID: String) -> [ReaderAnnotation] {
+        let aliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: liveItem.articleID)
+        return store.annotations(for: itemID).filter {
+            LocatorBuilder.resolveLocator($0.locatorID, aliases: aliases) == locatorID
+        }
+    }
+
+    var formattedPublishDate: String { (liveItem.publishedAt ?? liveItem.savedAt).formatted(date: .abbreviated, time: .omitted) }
+
+    var appearanceLayoutKey: String {
+        "\(store.appearance.fontFamily.rawValue)-\(store.appearance.chineseFontFamily.rawValue)-\(store.appearance.fontSize)-\(store.appearance.lineSpacing)-\(store.appearance.marginWidth.rawValue)"
+    }
+    var readerArticleTaskKey: String { liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID }
+    var isBookmarked: Bool { store.isItemSavedInQueue(liveItem) }
+    var theme: ReaderTheme { store.appearance.theme }
+    var targetLanguage: SupportedLanguage { store.languagePreferences.preferredReadLanguage }
+}

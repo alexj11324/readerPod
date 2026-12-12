@@ -169,7 +169,7 @@ jobs:
     name: Pre-Deploy Production Schema Migration Gate (PlanetScale Postgres)
     needs: [edge-pre-deploy-gate, django-pre-deploy-gate]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -227,6 +227,21 @@ jobs:
           npm ci --no-audit --no-fund
           npm install --no-save --no-audit --no-fund wrangler
 
+      - name: Sync Django production secret into Worker bindings
+        working-directory: infra
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID || 'd8f6630c7869111a5139bc5ed4d24ace' }}
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DJANGO_SECRET_KEY}" ]; then
+            echo "::error::Missing repository secret DJANGO_SECRET_KEY. Refusing production deploy because Django would otherwise fall back to the public development key."
+            exit 1
+          fi
+          printf '%s' "${DJANGO_SECRET_KEY}" | npx wrangler versions secret put DJANGO_SECRET_KEY >/dev/null
+          echo "PASS: DJANGO_SECRET_KEY is staged as a Cloudflare Worker version secret without deploying a pre-gate version (value not printed)."
+
       - name: Verify required Worker secrets before production deploy
         working-directory: infra
         env:
@@ -234,11 +249,11 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID || 'd8f6630c7869111a5139bc5ed4d24ace' }}
         run: |
           set -euo pipefail
-          if ! npx wrangler secret list --format json 2>/dev/null | node -e 'let input=""; process.stdin.on("data", (chunk) => input += chunk); process.stdin.on("end", () => { const secrets = JSON.parse(input); if (!secrets.some((entry) => entry.name === "WORKER_SHARED_SECRET")) process.exit(1); });'; then
-            echo "::error::Missing Cloudflare Worker secret WORKER_SHARED_SECRET. Configure it with 'npx wrangler secret put WORKER_SHARED_SECRET' before deploying; it is required for authenticated Worker -> Django catalog/signal replication."
+          if ! npx wrangler secret list --format json 2>/dev/null | node -e 'let input=""; process.stdin.on("data", (chunk) => input += chunk); process.stdin.on("end", () => { const secrets = JSON.parse(input); const names = new Set(secrets.map((entry) => entry.name)); if (!names.has("WORKER_SHARED_SECRET") || !names.has("DJANGO_SECRET_KEY")) process.exit(1); });'; then
+            echo "::error::Missing required Cloudflare Worker secret WORKER_SHARED_SECRET or DJANGO_SECRET_KEY. Refusing production deploy."
             exit 1
           fi
-          echo "PASS: required Worker replication secret is configured."
+          echo "PASS: required Worker replication and Django production secrets are configured."
 
       - name: Deploy Worker & Django Container via Cloudflare Wrangler
         working-directory: infra
@@ -305,6 +320,14 @@ jobs:
           FEED_STATUS="$(curl -s -o /dev/null -w '%{http_code}' https://api.getreaderpod.app/v1/discover/feed)"
           if [ "${FEED_STATUS}" != "200" ]; then
             echo "::error::Expected HTTP 200 from /v1/discover/feed, got ${FEED_STATUS}"
+            exit 1
+          fi
+          echo "==> Checking Django production DEBUG is disabled on an unknown backend route"
+          DEBUG_BODY="$(mktemp)"
+          trap 'rm -f "${DEEP_BODY}" "${DEBUG_BODY}"' EXIT
+          curl -sS --max-time 30 -o "${DEBUG_BODY}" "https://api.getreaderpod.app/v1/deploy-debug-check-not-a-route" || true
+          if grep -qiE 'DEBUG = True|Using the URLconf|Exception Type|Traceback \(most recent call last\)' "${DEBUG_BODY}"; then
+            echo "::error::Django debug/error internals are exposed in production. Refusing to pass post-deploy smoke."
             exit 1
           fi
           echo "==> Running L3 Live Synthetic Canary Gate against production"

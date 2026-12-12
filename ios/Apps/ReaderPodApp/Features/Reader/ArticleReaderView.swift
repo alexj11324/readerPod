@@ -20,14 +20,15 @@ public struct ArticleReaderView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.dismiss) private var dismiss
 
-    @State private var activeSheet: ReaderActiveSheet? = nil
+    @State var activeSheet: ReaderActiveSheet? = nil
     @State private var activeFullScreenMedia: ReaderFullScreenMedia? = nil
     @State private var isShowingAuthorDetail: Bool = false
     @State private var isSummaryExpanded: Bool = false
     @State private var previewItem: LibraryItemViewModel? = nil
-    @State private var pushedSimilarArticle: LibraryItemViewModel? = nil
+    @State var pushedSimilarArticle: LibraryItemViewModel? = nil
 
     @State private var languageMode: ReaderLanguageMode = .original
+    @State private var translationGenerationApprovedTargetLanguage: SupportedLanguage? = nil
     @State private var hasUserDisabledTranslation: Bool = false
     @State private var detectedArticleLanguage: ArticleLanguageCode = "en"
     @State private var activeLocatorID: String?
@@ -57,26 +58,6 @@ public struct ArticleReaderView: View {
     @State private var cachedAuthorProfile: AuthorEntityProfile? = nil
     @State private var cachedAuthorAvatarURL: URL? = nil
     @State private var openTracker = ReaderOpenTelemetryTracker()
-
-    private var nextQueueArticle: LibraryItemViewModel? {
-        let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }
-        if let idx = unreadQueue.firstIndex(where: { $0.id == liveItem.id }) {
-            let nextIdx = unreadQueue.index(after: idx)
-            if nextIdx < unreadQueue.endIndex { return unreadQueue[nextIdx] }
-            if let first = unreadQueue.first, first.id != liveItem.id { return first }
-        }
-        return unreadQueue.first(where: { $0.id != liveItem.id })
-    }
-
-    private func openNextArticle() {
-        if let nextItem = nextQueueArticle {
-            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedSimilarArticle = nextItem }
-        } else if let firstSimilar = similarCandidates.first {
-            pushedSimilarArticle = store.makePreviewItem(from: firstSimilar)
-        } else {
-            activeSheet = .similar
-        }
-    }
 
     public init(
         item: LibraryItemViewModel,
@@ -169,20 +150,7 @@ public struct ArticleReaderView: View {
         }
     }
 
-    private func annotationsForBlock(itemID: String, locatorID: String) -> [ReaderAnnotation] {
-        let aliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: liveItem.articleID)
-        return store.annotations(for: itemID).filter {
-            LocatorBuilder.resolveLocator($0.locatorID, aliases: aliases) == locatorID
-        }
-    }
-
-    private var appearanceLayoutKey: String {
-        "\(store.appearance.fontFamily.rawValue)-\(store.appearance.chineseFontFamily.rawValue)-\(store.appearance.fontSize)-\(store.appearance.lineSpacing)-\(store.appearance.marginWidth.rawValue)"
-    }
-    private var liveItem: LibraryItemViewModel { store.resolvedLibraryItem(for: previewItem ?? item) }
-    private var readerArticleTaskKey: String { liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID }
-    private var isBookmarked: Bool { store.isItemSavedInQueue(liveItem) }
-    private var theme: ReaderTheme { store.appearance.theme }
+    var liveItem: LibraryItemViewModel { store.resolvedLibraryItem(for: previewItem ?? item) }
     private var effectiveThemeColorScheme: ColorScheme { theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light) }
     private var hasQueuedPlaceholderBlock: Bool { liveItem.importStatus == "queued" || liveItem.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") } }
     private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
@@ -208,7 +176,6 @@ public struct ArticleReaderView: View {
         return enriched
     }
 
-    private var targetLanguage: SupportedLanguage { store.languagePreferences.preferredReadLanguage }
     private func activeDisplayText(for block: ContentBlock) -> String {
         let translated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
             ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
@@ -229,11 +196,6 @@ public struct ArticleReaderView: View {
     private func refreshFindSnapshot() {
         findController.updateArticleSnapshot(signature: findSnapshotKey, blocks: displayBlocks, languageMode: languageMode, targetLanguage: targetLanguage)
     }
-
-    private var similarCandidates: [DiscoverCardItem] {
-        store.localSimilarDiscoverCards(excluding: liveItem)
-    }
-    private var formattedPublishDate: String { (liveItem.publishedAt ?? liveItem.savedAt).formatted(date: .abbreviated, time: .omitted) }
 
     public var body: some View {
         ScrollViewReader { proxy in
@@ -341,7 +303,10 @@ public struct ArticleReaderView: View {
                                         targetLanguage: targetLanguage,
                                         isOfflineMode: store.isOfflineMode,
                                         theme: theme,
-                                        onRetry: { Task { await requestLiveTranslationsIfNeeded() } }
+                                        onRetry: { Task {
+                                            translationGenerationApprovedTargetLanguage = targetLanguage
+                                            await requestLiveTranslationsIfNeeded()
+                                        } }
                                     )
                                 }
 
@@ -616,6 +581,7 @@ public struct ArticleReaderView: View {
                 previewItem = nil
                 completedExtractionTaskKey = nil
                 hasUserDisabledTranslation = false
+                translationGenerationApprovedTargetLanguage = nil
                 findController.requestDismissFindNavigator()
                 findController.clearResults()
                 scrollMetrics.blockFrames.removeAll()
@@ -664,7 +630,20 @@ public struct ArticleReaderView: View {
                 if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: newLang) {
                     languageMode = .original
                 } else if languageMode == .bilingual || languageMode == .fullTranslation {
-                    Task { await requestLiveTranslationsIfNeeded() }
+                    if translationGenerationApprovedTargetLanguage == newLang {
+                        Task { await requestLiveTranslationsIfNeeded() }
+                    } else {
+                        languageMode = ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                            currentMode: languageMode,
+                            needsTranslation: true,
+                            hasCompleteCachedTranslation: ReaderTranslationPolicy.hasCompleteCachedTranslation(
+                                articleID: liveItem.articleID,
+                                title: liveItem.title,
+                                blocks: displayBlocks,
+                                targetLanguage: newLang
+                            )
+                        )
+                    }
                 }
                 if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
                     store.audioPlayer.syncReadingLanguage(isTranslated: languageMode != .original, targetLanguage: newLang)
@@ -825,6 +804,7 @@ public struct ArticleReaderView: View {
             withAnimation(.snappy(duration: 0.2)) { languageMode = .original }
         } else {
             hasUserDisabledTranslation = false
+            translationGenerationApprovedTargetLanguage = targetLanguage
             withAnimation(.snappy(duration: 0.2)) { languageMode = ReaderTranslationPolicy.preferredTranslationLayout }
         }
     }
@@ -863,6 +843,7 @@ public struct ArticleReaderView: View {
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: targetLanguage)
                 } else {
                     hasUserDisabledTranslation = false
+                    translationGenerationApprovedTargetLanguage = targetLanguage
                     ReaderTranslationPolicy.setPreferredTranslationLayout(mode)
                 }
                 withAnimation(.snappy(duration: 0.2)) { languageMode = mode }
@@ -874,7 +855,10 @@ public struct ArticleReaderView: View {
                     withAnimation(.snappy(duration: 0.2)) { languageMode = .original }
                 } else if languageMode == .original {
                     hasUserDisabledTranslation = false
+                    translationGenerationApprovedTargetLanguage = lang
                     withAnimation(.snappy(duration: 0.2)) { languageMode = ReaderTranslationPolicy.preferredTranslationLayout }
+                } else {
+                    translationGenerationApprovedTargetLanguage = lang
                 }
             }
         )
@@ -998,11 +982,20 @@ public struct ArticleReaderView: View {
         if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
             languageMode = .original
         } else if languageMode == .original && !hasUserDisabledTranslation {
-            languageMode = ReaderTranslationPolicy.initialDisplayMode(
+            let automaticMode = ReaderTranslationPolicy.initialDisplayMode(
                 articleLanguage: detectedArticleLanguage,
                 targetLanguage: targetLanguage,
                 globalAutoTranslate: store.languagePreferences.autoTranslateArticles
             )
+            // Auto-translate preferences may display only a complete authorized cache. Opening an
+            // article is never a generation trigger; a miss stays original until the user taps Translate.
+            let hasCompleteCachedTranslation = ReaderTranslationPolicy.hasCompleteCachedTranslation(
+                articleID: liveItem.articleID,
+                title: liveItem.title,
+                blocks: displayBlocks,
+                targetLanguage: targetLanguage
+            )
+            languageMode = automaticMode != .original && hasCompleteCachedTranslation ? automaticMode : .original
         }
     }
 
@@ -1047,7 +1040,12 @@ public struct ArticleReaderView: View {
         liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText) }
     }
     private func requestLiveTranslationsIfNeeded() async {
-        guard canRunProseFeature, !(hasPlaceholderOnlyBlocks && !hasCompletedExtractionCheck), languageMode == .bilingual || languageMode == .fullTranslation, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) else { return }
+        guard ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+            translationGenerationApproved: translationGenerationApprovedTargetLanguage == targetLanguage,
+            languageMode: languageMode,
+            needsTranslation: LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
+        ) else { return }
+        guard canRunProseFeature, !(hasPlaceholderOnlyBlocks && !hasCompletedExtractionCheck) else { return }
         let anchorIdx = scrollMetrics.translationAnchorIndex(
             blocks: displayBlocks,
             fallbackLocatorID: firstVisibleBlockLocatorID ?? activeLocatorID

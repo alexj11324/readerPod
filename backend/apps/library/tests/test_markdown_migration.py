@@ -18,6 +18,8 @@ from apps.ai_companion.service import (
     create_thread,
     send_co_reader_message,
 )
+from apps.audio.models import AnnotationNote
+from apps.audio.models import Highlight as AudioHighlight
 from apps.audio.service import (
     DeterministicMockTTSProvider,
     TTSSynthesisBlock,
@@ -47,6 +49,7 @@ from apps.library.storage import (
     build_r2_content_key,
     content_store,
 )
+from apps.sync.models import ListeningProgress
 from apps.sync.service import initiate_and_execute_erasure, search_user_library
 from apps.translation.models import TranslationArtifact, TranslationSegment
 from apps.translation.service import (
@@ -902,3 +905,307 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
     assert failed_row.status == ContentMigrationLedger.Status.FAILED
     assert failed_row.locator_parity_ok is False
     assert failed_row.loss_report_json["mismatches"][0]["kind"] == "simulated_locator_drift"
+
+
+@pytest.mark.django_db
+def test_orphaned_translation_artifact_emits_explicit_exception_and_ledger_audit_row(users):
+    """Issue #34 permanent guard: missing-R2 legacy TranslationArtifact must never silently skip."""
+    alice = users["alice"]
+    article = CanonicalArticle.objects.create(
+        source_type=CanonicalArticle.SourceType.WEB,
+        canonical_url="https://paulgraham.example.org/read.html",
+        url_hash=uuid.uuid4().hex,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="paulgraham.example.org",
+        title="The Need to Read",
+        detected_language="en",
+        content_version=1,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    article_content_repo.write_article_content(
+        article,
+        markdown_body="# The Need to Read\n\nReading sharpens thinking.",
+        save_article=True,
+    )
+    # Create an orphaned legacy translation pointing to an R2 key that returns 404 (0 segments)
+    orphan_r2_key = build_r2_translation_key(
+        article_id=article.id,
+        content_version=1,
+        target_lang="zh-Hans",
+        prompt_version="v1",
+        visibility_zone="public",
+    )
+    orphan_tr = TranslationArtifact.objects.create(
+        article=article,
+        content_version=1,
+        source_lang="en",
+        target_lang="zh-Hans",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        prompt_version="v1",
+        status=TranslationArtifact.Status.COMPLETED,
+        r2_translation_key=orphan_r2_key,
+    )
+
+    # Also seed dependent Highlight, AnnotationNote, and ListeningProgress to verify inventory coverage
+    item = LibraryItem.objects.create(
+        user=alice,
+        article=article,
+        progress_locator_id="blk_v1_0000_00000001",
+    )
+    hl = AudioHighlight.objects.create(
+        user=alice,
+        library_item=item,
+        article=article,
+        start_locator_id="blk_v1_0000_00000001",
+        end_locator_id="blk_v1_0000_00000001",
+        start_offset=0,
+        end_offset=16,
+        quoted_text="The Need to Read",
+    )
+    AnnotationNote.objects.create(
+        highlight=hl,
+        user=alice,
+        library_item=item,
+        body="Important essay anchor",
+    )
+    ListeningProgress.objects.create(
+        user=alice,
+        library_item=item,
+        locator_id="blk_v1_0000_00000001",
+        audio_position_ms=12_500,
+    )
+
+    # 1) --inventory-only surfaces dependent locators AND explicit orphaned translation exception
+    out = io.StringIO()
+    call_command("migrate_content_markdown", "--inventory-only", stdout=out)
+    inv = json.loads(out.getvalue())
+    assert inv["dependent_locators"]["audio_highlights"] == 1
+    assert inv["dependent_locators"]["audio_annotation_notes"] == 1
+    assert inv["dependent_locators"]["listening_progress"] == 1
+    assert len(inv["exceptions"]) == 1
+    assert inv["exceptions"][0]["entity_kind"] == "translation"
+    assert inv["exceptions"][0]["entity_id"] == str(orphan_tr.id)
+    assert inv["exceptions"][0]["reason"] == "missing_v1_translation_source"
+    assert inv["exceptions"][0]["source_r2_key"] == orphan_r2_key
+
+    # 2) --dry-run reports exception with zero DB writes and zero outbound re-translation
+    out = io.StringIO()
+    call_command("migrate_content_markdown", "--dry-run", stdout=out)
+    dry = json.loads(out.getvalue())
+    assert dry["translations_skipped_metadata_only"] == 1
+    assert len(dry["exceptions"]) == 1
+    assert dry["exceptions"][0]["reason"] == "missing_v1_translation_source"
+    assert ContentMigrationLedger.objects.count() == 0
+
+    # 3) --apply writes explicit ContentMigrationLedger audit row and leaves content_format on json_v1
+    out = io.StringIO()
+    call_command(
+        "migrate_content_markdown",
+        "--apply",
+        "--allow-local-r2",
+        "--run-id",
+        "orphan-audit-001",
+        stdout=out,
+    )
+    applied = json.loads(out.getvalue())
+    assert applied["translations_skipped_metadata_only"] == 1
+    assert len(applied["exceptions"]) == 1
+    orphan_tr.refresh_from_db()
+    assert orphan_tr.content_format == CONTENT_FORMAT_JSON_V1  # Never silently flipped without source
+    ledger = ContentMigrationLedger.objects.get(
+        run_id="orphan-audit-001",
+        entity_kind=ContentMigrationLedger.EntityKind.TRANSLATION,
+        entity_id=orphan_tr.id,
+    )
+    assert ledger.status == ContentMigrationLedger.Status.SKIPPED_METADATA_ONLY
+    assert ledger.locator_parity_ok is False
+    assert ledger.error_code == "missing_v1_translation_source"
+    assert ledger.loss_report_json["reason"] == "missing_v1_translation_source"
+    assert ledger.rollback_pointer_json["r2_translation_key"] == orphan_r2_key
+
+
+@pytest.mark.django_db
+def test_native_markdown_v1_entities_never_overwritten_or_misclassified_by_migrate():
+    """Issue #34 P0 guard: natively-imported markdown_v1 rows without ledger rows must never be overwritten."""
+    # Case A: Native markdown_v1 WITH v1.json fallback + custom sidecar locator_aliases
+    art_with_v1 = CanonicalArticle.objects.create(
+        source_type=CanonicalArticle.SourceType.WEB,
+        canonical_url="https://example.org/native-md-with-v1",
+        url_hash=uuid.uuid4().hex,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="example.org",
+        title="Native Markdown With Fallback",
+        detected_language="en",
+        content_version=1,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    native_md = "# Native Heading\n\n**Rich bold** prose with [link](https://example.org)."
+    parsed = parse_markdown_to_canonical_document(native_md)
+    sidecar = parsed["sidecar"]
+    sidecar["locator_aliases"] = {"blk_v1_0001_alias01": sidecar["blocks"][1]["locator_id"]}
+    article_content_repo.write_article_content(
+        art_with_v1,
+        markdown_body=native_md,
+        sidecar=sidecar,
+        save_article=True,
+        write_v1_fallback=True,
+    )
+
+    # Case B: Native markdown_v1 WITHOUT v1.json fallback (post-retirement / write_v1_fallback=False)
+    art_md_only = CanonicalArticle.objects.create(
+        source_type=CanonicalArticle.SourceType.WEB,
+        canonical_url="https://example.org/native-md-only",
+        url_hash=uuid.uuid4().hex,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="example.org",
+        title="Native Markdown Only",
+        detected_language="en",
+        content_version=1,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    article_content_repo.write_article_content(
+        art_md_only,
+        markdown_body="# Markdown Only\n\nZero v1.json required.",
+        save_article=True,
+        write_v1_fallback=False,
+    )
+
+    out = io.StringIO()
+    call_command(
+        "migrate_content_markdown",
+        "--apply",
+        "--allow-local-r2",
+        "--run-id",
+        "native-preserve-001",
+        stdout=out,
+    )
+    res = json.loads(out.getvalue())
+    assert res["articles_already_verified"] == 2
+    assert res["articles_migrated"] == 0
+    assert res["articles_skipped_metadata_only"] == 0
+    assert res["exceptions"] == []
+
+    # Verify native .md & sidecar locator_aliases were NOT overwritten by v1 conversion!
+    assert content_store.get_text(art_with_v1.r2_markdown_key) == native_md
+    preserved_sc = content_store.get_json(art_with_v1.r2_sidecar_key)
+    assert preserved_sc is not None
+    assert preserved_sc["locator_aliases"]["blk_v1_0001_alias01"] == sidecar["blocks"][1]["locator_id"]
+
+
+@pytest.mark.django_db
+def test_rollback_and_reapply_preserves_annotations_and_mixed_client_compat(library_client, users):
+    """Issue #34 matrix: v1 -> markdown_v1 -> rollback -> re-apply preserves highlights & mixed clients."""
+    alice = users["alice"]
+    article = CanonicalArticle.objects.create(
+        source_type=CanonicalArticle.SourceType.WEB,
+        canonical_url="https://example.org/rollback-matrix",
+        url_hash=uuid.uuid4().hex,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="example.org",
+        title="Rollback Matrix Essay",
+        detected_language="en",
+        content_version=1,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    v1_blocks = [
+        b.to_dict()
+        for b in build_content_blocks(
+            [
+                {"block_type": "heading", "level": 1, "plain_text": "Rollback Matrix Essay"},
+                {"block_type": "paragraph", "plain_text": "Stable locators protect user highlights."},
+            ]
+        )
+    ]
+    v1_key = build_r2_content_key(article_id=article.id, content_version=1, visibility_zone="public")
+    content_store.put_json(
+        v1_key,
+        {"schema_version": 1, "content_version": 1, "detected_language": "en", "blocks": v1_blocks},
+    )
+    article.r2_content_key = v1_key
+    article.save(update_fields=["r2_content_key"])
+
+    item = LibraryItem.objects.create(
+        user=alice,
+        article=article,
+        progress_locator_id=v1_blocks[1]["locator_id"],
+    )
+    hl = AudioHighlight.objects.create(
+        user=alice,
+        library_item=item,
+        article=article,
+        start_locator_id=v1_blocks[1]["locator_id"],
+        end_locator_id=v1_blocks[1]["locator_id"],
+        start_offset=0,
+        end_offset=15,
+        quoted_text="Stable locators",
+    )
+    note = AnnotationNote.objects.create(
+        highlight=hl, user=alice, library_item=item, body="Verified across rollback"
+    )
+
+    # 1) Migrate v1 -> markdown_v1
+    out = io.StringIO()
+    call_command(
+        "migrate_content_markdown",
+        "--apply",
+        "--allow-local-r2",
+        "--run-id",
+        "matrix-apply-1",
+        "--article-id",
+        str(article.id),
+        stdout=out,
+    )
+    assert json.loads(out.getvalue())["articles_migrated"] == 1
+
+    # Verify new & old clients both see identical highlight locator_id
+    new_resp = library_client.get(
+        f"/library/items/{item.id}/content",
+        headers=_headers("tok-alice", **{"X-ReaderPod-Content-Format": "markdown_v1"}),
+    ).json()
+    old_resp = library_client.get(
+        f"/library/items/{item.id}/content?format=json",
+        headers=_headers("tok-alice"),
+    ).json()
+    assert new_resp["content_format"] == CONTENT_FORMAT_MARKDOWN_V1
+    assert old_resp["content_format"] == CONTENT_FORMAT_JSON_V1
+    assert [b["locator_id"] for b in new_resp["blocks"]] == [b["locator_id"] for b in v1_blocks]
+    assert [b["locator_id"] for b in old_resp["blocks"]] == [b["locator_id"] for b in v1_blocks]
+
+    # 2) Rollback -> json_v1 (zero asset deletion, annotations untouched)
+    out = io.StringIO()
+    call_command("migrate_content_markdown", "--rollback", "--run-id", "matrix-apply-1", stdout=out)
+    rb = json.loads(out.getvalue())
+    assert rb["rolled_back_articles"] == 1
+    assert rb["assets_deleted"] == 0
+    article.refresh_from_db()
+    assert article.content_format == CONTENT_FORMAT_JSON_V1
+
+    rb_resp = library_client.get(
+        f"/library/items/{item.id}/content",
+        headers=_headers("tok-alice"),
+    ).json()
+    assert rb_resp["content_format"] == CONTENT_FORMAT_JSON_V1
+    assert rb_resp["blocks"][1]["locator_id"] == hl.start_locator_id
+
+    # 3) Re-apply -> markdown_v1 & --verify confirms 100% parity; highlight + note intact
+    out = io.StringIO()
+    call_command(
+        "migrate_content_markdown",
+        "--apply",
+        "--allow-local-r2",
+        "--run-id",
+        "matrix-apply-2",
+        "--article-id",
+        str(article.id),
+        stdout=out,
+    )
+    assert json.loads(out.getvalue())["articles_migrated"] == 1
+    out = io.StringIO()
+    call_command("migrate_content_markdown", "--verify", "--article-id", str(article.id), stdout=out)
+    ver = json.loads(out.getvalue())
+    assert ver["verified"] == 1
+    assert ver["failed"] == 0
+    hl.refresh_from_db()
+    note.refresh_from_db()
+    assert hl.start_locator_id == v1_blocks[1]["locator_id"]
+    assert note.body == "Verified across rollback"

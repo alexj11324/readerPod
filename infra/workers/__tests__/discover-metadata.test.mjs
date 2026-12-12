@@ -156,6 +156,7 @@ describe("Discover persistent metadata enrichment queue", () => {
 
   it("consumer uses shared origin metadata extraction, CAS-patches the catalog, and duplicate delivery is idempotent", async () => {
     const bucket = makeCasMemoryR2Bucket();
+    const queue = makeMemoryQueue();
     const canonicalUrl = "https://publisher.example/articles/deep-dive";
     const item = catalogItem(canonicalUrl);
     const snapshot = {
@@ -214,7 +215,11 @@ describe("Discover persistent metadata enrichment queue", () => {
 
     try {
       const first = makeMessage();
-      await handleDiscoverMetadataEnrichQueue([first], { CONTENT_BUCKET: bucket }, undefined);
+      await handleDiscoverMetadataEnrichQueue(
+        [first],
+        { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://backend.example" },
+        undefined
+      );
       assert.equal(first.acked, true);
       assert.equal(first.retried, false);
       const patched = JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items[0];
@@ -226,13 +231,88 @@ describe("Discover persistent metadata enrichment queue", () => {
       assert.equal(patched.cover_image_height, 360);
       assert.equal(patched.cover_image_probed, true);
       assert.equal(patched.metadata_enrichment_state, "succeeded");
+      assert.equal(typeof patched.metadata_completed_at, "string");
       assert.equal(articleFetches, 1);
 
       const second = makeMessage();
-      await handleDiscoverMetadataEnrichQueue([second], { CONTENT_BUCKET: bucket }, undefined);
+      second.attempts = 2;
+      await handleDiscoverMetadataEnrichQueue(
+        [second],
+        { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://backend.example" },
+        undefined
+      );
       assert.equal(second.acked, true);
       assert.equal(second.retried, false);
       assert.equal(articleFetches, 1, "at-least-once duplicate must hit the terminal task ledger, not refetch");
+      const syncKeys = queue
+        .messages()
+        .filter((message) => message.kind === "discover_catalog_pg_sync")
+        .map((message) => message.sync_key);
+      assert.deepEqual(syncKeys, ["metadata:batch-1:attempt:1", "metadata:batch-1:attempt:2"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("bot-challenge metadata remains access-restricted while preserving evidenced title and reachable cover", async () => {
+    const bucket = makeCasMemoryR2Bucket();
+    const canonicalUrl = "https://www.bloomberg.com/news/articles/2026-12-09/example-story";
+    await bucket.put(
+      DISCOVER_CATALOG_R2_KEY,
+      JSON.stringify({ version: 1, generated_at: "2026-12-09T05:00:00.000Z", items: [catalogItem(canonicalUrl)], item_count: 1 })
+    );
+    const articleHtml = `<!doctype html><html lang="en"><head>
+      <title>Bloomberg - Are you a robot?</title>
+      <link rel="canonical" href="${canonicalUrl}" />
+      <meta property="og:title" content="Real Bloomberg Story Title" />
+      <meta name="author" content="Jane Bloomberg" />
+      <meta property="og:description" content="Publisher supplied story description." />
+      <meta property="article:published_time" content="2026-12-09T10:00:00Z" />
+      <meta property="og:image" content="https://images.example/bloomberg-cover.png" />
+      </head><body><main>
+      <h1>Are you a robot?</h1>
+      <p>We've detected unusual activity from your computer network.</p>
+      <p>To continue, please click the box below to let us know you're not a robot.</p>
+      <p>Please make sure your browser supports JavaScript and cookies.</p>
+      </main></body></html>`;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === canonicalUrl) return new Response(articleHtml, { status: 200, headers: { "content-type": "text/html" } });
+      if (target === "https://images.example/bloomberg-cover.png") {
+        return new Response(makePng(1200, 800), { status: 200, headers: { "content-type": "image/png" } });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+    const taskKey = await sha256Hex(`discover-metadata-v1:${canonicalUrl}`);
+    const message = {
+      id: "msg-botwall",
+      timestamp: new Date(),
+      attempts: 1,
+      body: {
+        kind: "discover_metadata_enrich",
+        batch_key: "batch-botwall",
+        run_date: "2026-12-09",
+        queued_at: "2026-12-09T05:00:00.000Z",
+        items: [{ task_key: taskKey, canonical_url: canonicalUrl, source_slug: "example-source" }],
+      },
+      acked: false,
+      retried: false,
+      ack() { this.acked = true; },
+      retry() { this.retried = true; },
+    };
+
+    try {
+      await handleDiscoverMetadataEnrichQueue([message], { CONTENT_BUCKET: bucket }, undefined);
+      assert.equal(message.acked, true);
+      assert.equal(message.retried, false);
+      const patched = JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items[0];
+      assert.equal(patched.metadata_enrichment_state, "access_restricted");
+      assert.equal(patched.metadata_failure_reason, "bot_challenge_shell");
+      assert.equal(patched.title, "Real Bloomberg Story Title");
+      assert.equal(patched.author_name, "Jane Bloomberg");
+      assert.equal(patched.cover_image_url, "https://images.example/bloomberg-cover.png");
+      assert.equal(patched.cover_image_probed, true);
     } finally {
       globalThis.fetch = originalFetch;
     }

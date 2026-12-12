@@ -184,9 +184,11 @@ def _build_inventory_report(article_id: UUID | None = None) -> dict[str, Any]:
 
     optional_counts: list[tuple[str, str, str]] = [
         ("audio_highlights", "apps.audio.models", "Highlight"),
+        ("audio_annotation_notes", "apps.audio.models", "AnnotationNote"),
         ("audio_segments", "apps.audio.models", "AudioSegment"),
         ("sync_highlights", "apps.sync.models", "Highlight"),
         ("sync_notes", "apps.sync.models", "Note"),
+        ("listening_progress", "apps.sync.models", "ListeningProgress"),
         ("co_reader_messages", "apps.ai_companion.models", "CoReaderMessage"),
         ("extended_documents", "apps.extended.models", "ExtendedDocument"),
     ]
@@ -204,6 +206,50 @@ def _build_inventory_report(article_id: UUID | None = None) -> dict[str, Any]:
         "public-translations/": len(content_store.list_prefix("public-translations/")),
         "private/": len(content_store.list_prefix("private/")),
     }
+
+    exceptions: list[dict[str, Any]] = []
+    for article in (
+        article_qs.exclude(content_format=CONTENT_FORMAT_MARKDOWN_V1)
+        .exclude(r2_content_key__isnull=True)
+        .exclude(r2_content_key="")
+        .order_by("id")
+    ):
+        src_blocks, _, _ = _load_v1_article_source(article)
+        if src_blocks is None:
+            exceptions.append(
+                {
+                    "entity_kind": "article",
+                    "entity_id": str(article.id),
+                    "visibility_zone": article.visibility_zone,
+                    "source_r2_key": article.r2_content_key or "",
+                    "reason": "missing_v1_article_source",
+                }
+            )
+
+    for artifact in (
+        translation_qs.exclude(content_format=CONTENT_FORMAT_MARKDOWN_V1)
+        .select_related("article")
+        .order_by("id")
+    ):
+        tr_blocks, _, _ = _load_v1_translation_source(artifact)
+        if tr_blocks is None:
+            exceptions.append(
+                {
+                    "entity_kind": "translation",
+                    "entity_id": str(artifact.id),
+                    "article_id": str(artifact.article_id),
+                    "visibility_zone": artifact.visibility_zone,
+                    "target_lang": artifact.target_lang,
+                    "prompt_version": artifact.prompt_version,
+                    "status": artifact.status,
+                    "source_r2_key": artifact.r2_translation_key or "",
+                    "reason": (
+                        "missing_v1_translation_source"
+                        if (artifact.r2_translation_key or artifact.status == TranslationArtifact.Status.COMPLETED)
+                        else "metadata_only_translation"
+                    ),
+                }
+            )
 
     return {
         "mode": "inventory_only",
@@ -225,6 +271,7 @@ def _build_inventory_report(article_id: UUID | None = None) -> dict[str, Any]:
         "translation_breakdown": translation_breakdown,
         "dependent_locators": dependent_locators,
         "r2_object_counts": r2_prefixes,
+        "exceptions": exceptions,
     }
 
 
@@ -447,6 +494,38 @@ class Command(BaseCommand):
             yield from batch
             last_id = batch[-1].id
 
+    def _is_native_article_markdown_valid(self, article: CanonicalArticle) -> bool:
+        """Return True if an article already stored as `markdown_v1` has intact R2 artifacts & SHA-256."""
+        if (
+            article.content_format != CONTENT_FORMAT_MARKDOWN_V1
+            or not article.r2_markdown_key
+            or not article.r2_sidecar_key
+        ):
+            return False
+        md_text = content_store.get_text(article.r2_markdown_key)
+        sc_json = content_store.get_json(article.r2_sidecar_key)
+        if md_text is None or not isinstance(sc_json, dict):
+            return False
+        if article.content_sha256 and compute_sha256_text(md_text) != article.content_sha256:
+            return False
+        return True
+
+    def _is_native_translation_markdown_valid(self, artifact: TranslationArtifact) -> bool:
+        """Return True if a translation already stored as `markdown_v1` has intact R2 artifacts & SHA-256."""
+        if (
+            artifact.content_format != CONTENT_FORMAT_MARKDOWN_V1
+            or not artifact.r2_markdown_key
+            or not artifact.r2_sidecar_key
+        ):
+            return False
+        md_text = content_store.get_text(artifact.r2_markdown_key)
+        sc_json = content_store.get_json(artifact.r2_sidecar_key)
+        if md_text is None or not isinstance(sc_json, dict):
+            return False
+        if artifact.translation_sha256 and compute_sha256_text(md_text) != artifact.translation_sha256:
+            return False
+        return True
+
     def _is_article_already_verified(self, article: CanonicalArticle, source_sha: str) -> bool:
         if (
             article.content_format != CONTENT_FORMAT_MARKDOWN_V1
@@ -526,6 +605,7 @@ class Command(BaseCommand):
             "translations_failed": 0,
         }
         failures: list[dict[str, Any]] = []
+        exceptions: list[dict[str, Any]] = []
 
         for article in self._iter_articles(
             article_id=article_id,
@@ -533,9 +613,24 @@ class Command(BaseCommand):
             batch_size=batch_size,
         ):
             self._pace(rate_limit_rps)
+            if self._is_native_article_markdown_valid(article):
+                counts["articles_already_verified"] += 1
+                continue
             source_blocks, source_key, source_sha = _load_v1_article_source(article)
             if source_blocks is None:
                 counts["articles_skipped_metadata_only"] += 1
+                missing_pointer = bool(article.r2_content_key)
+                skip_reason = "missing_v1_article_source" if missing_pointer else ""
+                if missing_pointer:
+                    exceptions.append(
+                        {
+                            "entity_kind": "article",
+                            "entity_id": str(article.id),
+                            "visibility_zone": article.visibility_zone,
+                            "source_r2_key": article.r2_content_key or "",
+                            "reason": skip_reason,
+                        }
+                    )
                 if apply:
                     ContentMigrationLedger.objects.update_or_create(
                         run_id=run_id,
@@ -550,13 +645,15 @@ class Command(BaseCommand):
                             "status": ContentMigrationLedger.Status.SKIPPED_METADATA_ONLY,
                             "locator_count_before": 0,
                             "locator_count_after": 0,
-                            "locator_parity_ok": True,
-                            "loss_report_json": {},
+                            "locator_parity_ok": not bool(skip_reason),
+                            "loss_report_json": (
+                                {"reason": skip_reason} if skip_reason else {}
+                            ),
                             "rollback_pointer_json": {
                                 "content_format": article.content_format,
                                 "r2_content_key": article.r2_content_key or "",
                             },
-                            "error_code": "",
+                            "error_code": skip_reason[:64],
                         },
                     )
                 continue
@@ -710,9 +807,61 @@ class Command(BaseCommand):
             batch_size=batch_size,
         ):
             self._pace(rate_limit_rps)
+            if self._is_native_translation_markdown_valid(artifact):
+                counts["translations_already_verified"] += 1
+                continue
             tr_blocks, source_key, source_sha = _load_v1_translation_source(artifact)
             if tr_blocks is None:
                 counts["translations_skipped_metadata_only"] += 1
+                skip_reason = (
+                    "missing_v1_translation_source"
+                    if (
+                        artifact.r2_translation_key
+                        or artifact.status == TranslationArtifact.Status.COMPLETED
+                    )
+                    else "metadata_only_translation"
+                )
+                exceptions.append(
+                    {
+                        "entity_kind": "translation",
+                        "entity_id": str(artifact.id),
+                        "article_id": str(artifact.article_id),
+                        "visibility_zone": artifact.visibility_zone,
+                        "target_lang": artifact.target_lang,
+                        "prompt_version": artifact.prompt_version,
+                        "status": artifact.status,
+                        "source_r2_key": artifact.r2_translation_key or "",
+                        "reason": skip_reason,
+                    }
+                )
+                if apply:
+                    ContentMigrationLedger.objects.update_or_create(
+                        run_id=run_id,
+                        entity_kind=ContentMigrationLedger.EntityKind.TRANSLATION,
+                        entity_id=artifact.id,
+                        defaults={
+                            "visibility_zone": artifact.visibility_zone,
+                            "owner_user_id": artifact.owner_user_id,
+                            "content_version": artifact.content_version,
+                            "source_r2_key": artifact.r2_translation_key or "",
+                            "source_sha256": "",
+                            "status": ContentMigrationLedger.Status.SKIPPED_METADATA_ONLY,
+                            "locator_count_before": 0,
+                            "locator_count_after": 0,
+                            "locator_parity_ok": skip_reason != "missing_v1_translation_source",
+                            "loss_report_json": {
+                                "reason": skip_reason,
+                                "article_id": str(artifact.article_id),
+                                "target_lang": artifact.target_lang,
+                                "prompt_version": artifact.prompt_version,
+                            },
+                            "rollback_pointer_json": {
+                                "content_format": artifact.content_format,
+                                "r2_translation_key": artifact.r2_translation_key or "",
+                            },
+                            "error_code": skip_reason[:64],
+                        },
+                    )
                 continue
 
             if self._is_translation_already_verified(artifact, source_sha):
@@ -877,6 +1026,7 @@ class Command(BaseCommand):
             "r2_enabled": content_store.is_r2_enabled,
             "run_id": run_id,
             **counts,
+            "exceptions": exceptions,
             "failures": failures,
         }
 
@@ -1024,15 +1174,22 @@ class Command(BaseCommand):
 
         with transaction.atomic():
             for entry in entries:
+                pointer = entry.rollback_pointer_json if isinstance(entry.rollback_pointer_json, dict) else {}
                 if entry.entity_kind == ContentMigrationLedger.EntityKind.ARTICLE:
+                    update_kwargs: dict[str, Any] = {"content_format": CONTENT_FORMAT_JSON_V1}
+                    if "content_sha256" in pointer:
+                        update_kwargs["content_sha256"] = pointer.get("content_sha256") or ""
                     updated = CanonicalArticle.objects.filter(id=entry.entity_id).update(
-                        content_format=CONTENT_FORMAT_JSON_V1
+                        **update_kwargs
                     )
                     if updated:
                         rolled_back_articles += 1
                 elif entry.entity_kind == ContentMigrationLedger.EntityKind.TRANSLATION:
+                    update_kwargs = {"content_format": CONTENT_FORMAT_JSON_V1}
+                    if "translation_sha256" in pointer:
+                        update_kwargs["translation_sha256"] = pointer.get("translation_sha256") or ""
                     updated = TranslationArtifact.objects.filter(id=entry.entity_id).update(
-                        content_format=CONTENT_FORMAT_JSON_V1
+                        **update_kwargs
                     )
                     if updated:
                         rolled_back_translations += 1

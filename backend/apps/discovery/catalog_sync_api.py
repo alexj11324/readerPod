@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -13,7 +14,12 @@ from pydantic import Field
 
 from apps.discovery.author_api import worker_secret_auth
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
-from apps.discovery.models import CatalogItem, DiscoverySource
+from apps.discovery.models import (
+    ArticleDecision,
+    CatalogItem,
+    DiscoverDailyRunLedger,
+    DiscoverySource,
+)
 from apps.discovery.service import _upsert_public_catalog_item
 from apps.discovery.slugs import author_slug
 from apps.library.api import ErrorResponseSchema
@@ -57,6 +63,7 @@ class DiscoverCatalogSyncItemSchema(Schema):
     duration_seconds: int | None = None
     metadata_enrichment_state: str | None = None
     metadata_enriched_at: datetime | None = None
+    metadata_completed_at: datetime | None = None
     metadata_failure_reason: str | None = None
     quality_weight: float | None = None
     external_bookmarks: int | None = None
@@ -68,13 +75,50 @@ class DiscoverCatalogSyncItemSchema(Schema):
     jev_assessed_at: datetime | None = None
     jev_composite_score: float | None = None
     jev_triage_action: str | None = None
+    jev_evidence_level: str | None = None
+    jev_evidence_hash: str | None = None
+    jev_answers: dict[str, Any] | None = None
+    jev_primary_topic: str | None = None
+    jev_secondary_topics: list[str] = Field(default_factory=list)
+    jev_input_tokens: int | None = None
+    jev_output_tokens: int | None = None
+    jev_estimated_cost_usd: float | None = None
+    jev_request_correlation_id: str | None = None
+    jev_model_id: str | None = None
+
+
+class DiscoverCatalogSyncRunSchema(Schema):
+    generated_at: datetime
+    completion_time_source: str | None = None
+    item_identity_fingerprint: str | None = None
+    source_count: int = 0
+    synced_sources: int = 0
+    skipped_inactive_sources: int = 0
+    skipped_inactive_source_slugs: list[str] = Field(default_factory=list)
+    failed_sources: int = 0
+    failed_source_slugs: list[str] = Field(default_factory=list)
+    item_count: int = 0
+    daily_candidate_count: int = 0
+    xworkmind_item_count: int = 0
+    podcast_item_count: int = 0
+    jev_route_mode: str | None = None
+    jev_enriched_count: int = 0
+    jev_total_assessed_count: int = 0
+    jev_batch_request_count: int = 0
+    jev_input_tokens: int = 0
+    jev_output_tokens: int = 0
+    jev_estimated_cost_usd: float = 0.0
+    jev_last_error: str | None = None
+    zero_background_ai: dict[str, int] = Field(default_factory=dict)
 
 
 class DiscoverCatalogSyncBatchSchema(Schema):
     run_date: str
     sync_key: str
+    projection_version: datetime | None = None
     sources: list[DiscoverCatalogSyncSourceSchema] = Field(default_factory=list)
     items: list[DiscoverCatalogSyncItemSchema] = Field(default_factory=list)
+    run: DiscoverCatalogSyncRunSchema | None = None
 
 
 class DiscoverCatalogSyncResponseSchema(Schema):
@@ -88,6 +132,188 @@ class DiscoverCatalogSyncResponseSchema(Schema):
 
 def _aware_datetime(value: datetime) -> datetime:
     return timezone.make_aware(value, UTC) if timezone.is_naive(value) else value
+
+
+def _parse_edge_generated_at(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return _aware_datetime(parsed)
+
+
+def _pydantic_json_dict(value: Any) -> dict[str, Any]:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    return value.dict()
+
+
+def _completion_time_source_rank(value: Any) -> int:
+    return 1 if value in {"run_completed_at", "daily_run_marker"} else 0
+
+
+def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSchema) -> None:
+    """Replicate the Edge-owned daily collection run into the durable PostgreSQL audit ledger.
+
+    Queue delivery is at-least-once and same-day force refreshes are legal. Trusted collection
+    completion timestamps win over mutable legacy serving timestamps only when both revisions are
+    known to describe the same item projection. Different or unknown projections use timestamp
+    ordering so an older reconciled snapshot cannot erase a newer run. Within the same trust level
+    the newest `generated_at` wins while equal/older replay remains idempotent. Exact Edge-native metrics are
+    preserved in JSON because several legacy numeric columns predate the Edge-owned pipeline.
+    """
+    incoming_generated_at = _aware_datetime(run.generated_at)
+    exact_metrics = _pydantic_json_dict(run)
+    zero_ai = run.zero_background_ai or {}
+    values = {
+        "status": "completed",
+        "sources_eligible": max(0, run.source_count),
+        "sources_synced": max(0, run.synced_sources),
+        "sources_skipped_inactive": max(0, run.skipped_inactive_sources),
+        "sources_not_modified": 0,
+        "sources_failed": max(0, run.failed_sources),
+        "raw_candidates": max(0, run.daily_candidate_count),
+        # For Edge-replicated rows this is the number of catalog entries materialized in that run's
+        # serving snapshot, not necessarily net-new PostgreSQL rows. The exact semantics are recorded
+        # in per_source_metrics rather than silently treating the Edge snapshot as the legacy Django pipeline.
+        "items_created": max(0, run.item_count),
+        "items_deduplicated_exact": 0,
+        "items_deduplicated_semantic": 0,
+        "jev_calls": max(0, run.jev_batch_request_count),
+        "jev_skipped_duplicate": 0,
+        "jev_input_tokens": max(0, run.jev_input_tokens),
+        "jev_estimated_cost_usd": max(0.0, run.jev_estimated_cost_usd),
+        "translation_calls": max(0, int(zero_ai.get("translation_calls", 0))),
+        "summary_calls": max(0, int(zero_ai.get("summary_calls", 0))),
+        "tts_calls": max(0, int(zero_ai.get("tts_calls", 0))),
+        "stt_calls": max(0, int(zero_ai.get("stt_calls", 0))),
+        "embedding_calls": max(0, int(zero_ai.get("embedding_calls", 0))),
+        "google_ranking_calls": max(0, int(zero_ai.get("google_ranking_calls", 0))),
+        "paid_search_calls": max(0, int(zero_ai.get("paid_search_calls", 0))),
+        "paid_x_api_calls": max(0, int(zero_ai.get("paid_x_api_calls", 0))),
+        "per_source_metrics": {
+            "edge_snapshot": exact_metrics,
+            "metric_semantics": {
+                "items_created": "edge_snapshot_items_materialized_not_net_new",
+                "sources_not_modified": "not_reported_by_edge_pipeline",
+                "dedupe_counters": "not_reported_by_edge_pipeline",
+            },
+        },
+        "completed_at": incoming_generated_at,
+    }
+
+    with transaction.atomic():
+        ledger = (
+            DiscoverDailyRunLedger.objects.select_for_update()
+            .filter(run_date=run_date)
+            .first()
+        )
+        if ledger is None:
+            DiscoverDailyRunLedger.objects.create(
+                run_date=run_date,
+                started_at=incoming_generated_at,
+                **values,
+            )
+            return
+
+        metrics = ledger.per_source_metrics or {}
+        edge_snapshot = metrics.get("edge_snapshot") or {}
+        stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at")) or ledger.completed_at
+        incoming_source_rank = _completion_time_source_rank(run.completion_time_source)
+        stored_source_rank = _completion_time_source_rank(edge_snapshot.get("completion_time_source"))
+        same_projection = bool(
+            run.item_identity_fingerprint
+            and edge_snapshot.get("item_identity_fingerprint")
+            and run.item_identity_fingerprint == edge_snapshot.get("item_identity_fingerprint")
+        )
+        if same_projection and incoming_source_rank < stored_source_rank:
+            return
+        if (
+            (not same_projection or incoming_source_rank == stored_source_rank)
+            and stored_generated_at is not None
+            and incoming_generated_at < stored_generated_at
+        ):
+            return
+        for field, value in values.items():
+            setattr(ledger, field, value)
+        if ledger.started_at is None or incoming_generated_at < ledger.started_at:
+            ledger.started_at = incoming_generated_at
+        ledger.save()
+
+
+
+EDGE_ARTICLE_INTEL_REQUIRED_ANSWER_KEYS = (
+    "content_format",
+    "is_standalone_reading",
+    "is_promotional_dominant",
+    "is_seo_filler_or_repetitive",
+    "has_substantive_information",
+    "fits_canonical_topic",
+    "primary_topic",
+    "timeliness_type",
+    "substantive_depth_score",
+)
+
+
+def _complete_edge_article_intel_answers(answers: dict[str, Any]) -> bool:
+    return all(answers.get(key) is not None for key in EDGE_ARTICLE_INTEL_REQUIRED_ANSWER_KEYS)
+
+def _build_edge_article_decision(
+    catalog_item: CatalogItem,
+    item_payload: DiscoverCatalogSyncItemSchema,
+) -> ArticleDecision | None:
+    """Build the immutable Edge Jev decision row for one exact replicated evidence version."""
+    answers = item_payload.jev_answers or {}
+    question_set_version = item_payload.jev_intel_version or ""
+    if (
+        not item_payload.jev_assessed
+        or not question_set_version
+        or not _complete_edge_article_intel_answers(answers)
+        or item_payload.jev_triage_action not in CatalogItem.TriageAction.values
+    ):
+        return None
+    evidence_level = (
+        item_payload.jev_evidence_level
+        if item_payload.jev_evidence_level in ArticleDecision.EvidenceLevel.values
+        else (
+            ArticleDecision.EvidenceLevel.EXCERPT
+            if len((item_payload.summary or "").strip()) >= 40
+            else ArticleDecision.EvidenceLevel.METADATA_ONLY
+        )
+    )
+    evidence_hash = (item_payload.jev_evidence_hash or "").strip().lower()
+    if len(evidence_hash) != 64 or any(c not in "0123456789abcdef" for c in evidence_hash):
+        return None
+    content_hash = catalog_item.content_hash or catalog_item.url_hash
+    idempotency_key = hashlib.sha256(
+        f"{catalog_item.id}|v{catalog_item.content_version}|{evidence_level}|{evidence_hash[:16]}|{question_set_version}".encode()
+    ).hexdigest()[:64]
+    return ArticleDecision(
+        catalog_item=catalog_item,
+        idempotency_key=idempotency_key,
+        content_hash=content_hash,
+        content_version=catalog_item.content_version,
+        visibility_scope="zone_a_public",
+        evidence_level=evidence_level,
+        evidence_hash=evidence_hash,
+        model_id=(item_payload.jev_model_id or "jev-1.14.0")[:64],
+        question_set_version=question_set_version,
+        answers_json=answers,
+        composite_score=item_payload.jev_composite_score,
+        triage_action=item_payload.jev_triage_action,
+        primary_topic=(item_payload.jev_primary_topic or "")[:64],
+        secondary_topics=item_payload.jev_secondary_topics or [],
+        content_type=item_payload.jev_content_format or "",
+        audience_depth="",
+        timeliness_type=item_payload.jev_timeliness_type or "",
+        input_tokens=max(0, item_payload.jev_input_tokens or 0),
+        output_tokens=max(0, item_payload.jev_output_tokens or 0),
+        estimated_cost_usd=max(0.0, item_payload.jev_estimated_cost_usd or 0.0),
+        status=ArticleDecision.DecisionStatus.COMPLETED,
+        request_correlation_id=(item_payload.jev_request_correlation_id or "")[:64],
+    )
 
 
 def _author_name_key(name: str) -> str:
@@ -152,8 +378,46 @@ def _merge_author_entries(
     return merged
 
 
+def _publisher_placeholder_names(source: DiscoverySource | None, *names: str) -> list[str]:
+    """Treat source-named bylines as placeholders only for publisher/aggregator sources.
+
+    Podcast and independent-blog sources often use the actual creator as the show/site name;
+    dropping that credit merely because it matches `source_name` would erase a real byline.
+    """
+    if source is None or source.source_category in {
+        DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        DiscoverySource.SourceCategory.PODCAST_EPISODES,
+    }:
+        return []
+    return [name for name in names if name]
+
+
 def _stored_edge_metadata_version(catalog_item: CatalogItem) -> datetime | None:
     raw = (catalog_item.ranking_features or {}).get("edge_metadata_enriched_at")
+    if not raw:
+        return None
+    try:
+        return _aware_datetime(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+    except (TypeError, ValueError):
+        return None
+
+
+def _stored_edge_metadata_completion_version(catalog_item: CatalogItem) -> datetime | None:
+    features = catalog_item.ranking_features or {}
+    raw = features.get("edge_metadata_completed_at")
+    if not raw and features.get("edge_metadata_enrichment_state") in {"succeeded", "no_cover"}:
+        # Pre-completion-marker rows only stamped one terminal time for successful/no-cover states.
+        raw = features.get("edge_metadata_enriched_at")
+    if not raw:
+        return None
+    try:
+        return _aware_datetime(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+    except (TypeError, ValueError):
+        return None
+
+
+def _stored_edge_projection_version(catalog_item: CatalogItem) -> datetime | None:
+    raw = (catalog_item.ranking_features or {}).get("edge_projection_version")
     if not raw:
         return None
     try:
@@ -237,6 +501,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     upserted = 0
     skipped = 0
     now = timezone.now()
+    decision_rows: list[ArticleDecision] = []
     for item_payload in payload.items:
         try:
             preexisting_withdrawn = False
@@ -265,44 +530,78 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 preexisting_withdrawn = catalog_item.rights_state == CatalogItem.RightsState.WITHDRAWN
                 preexisting_dead_link = catalog_item.is_dead_link
                 stored_metadata_version = _stored_edge_metadata_version(catalog_item)
+                stored_metadata_completion_version = _stored_edge_metadata_completion_version(catalog_item)
                 incoming_metadata_version = (
                     _aware_datetime(item_payload.metadata_enriched_at)
                     if item_payload.metadata_enriched_at is not None
                     else None
                 )
+                incoming_metadata_completion_version = (
+                    _aware_datetime(item_payload.metadata_completed_at)
+                    if item_payload.metadata_completed_at is not None
+                    else None
+                )
+                if incoming_metadata_completion_version is None and item_payload.metadata_enrichment_state in {
+                    "succeeded",
+                    "no_cover",
+                }:
+                    # Older Edge replicas only stamped the terminal success/no-cover time.
+                    incoming_metadata_completion_version = incoming_metadata_version
                 stale_metadata_replay = stored_metadata_version is not None and (
                     incoming_metadata_version is None or incoming_metadata_version < stored_metadata_version
                 )
+                stored_projection_version = _stored_edge_projection_version(catalog_item)
+                incoming_projection_version = (
+                    _aware_datetime(payload.projection_version) if payload.projection_version is not None else None
+                )
+                stale_projection_replay = (
+                    stored_projection_version is not None
+                    and incoming_projection_version is not None
+                    and incoming_projection_version < stored_projection_version
+                )
+                metadata_completion_is_newer = incoming_metadata_completion_version is not None and (
+                    stored_metadata_completion_version is None
+                    or incoming_metadata_completion_version > stored_metadata_completion_version
+                )
+                metadata_projection_stale = stale_projection_replay and not metadata_completion_is_newer
                 # The Edge snapshot is normally the freshest Zone A metadata projection, but queue/outbox
-                # replay is at-least-once and can arrive after selective metadata enrichment. Compare the
-                # per-item enrichment version before allowing replayed sparse metadata to overwrite it.
+                # replay is at-least-once and can arrive after selective metadata enrichment or a newer
+                # same-day refresh. Batch projection ordering guards feed-owned fields, while an explicitly
+                # newer per-item metadata completion still wins because refresh capture can race enrichment.
                 if not stale_metadata_replay:
-                    if item_payload.title.strip():
-                        catalog_item.title = item_payload.title.strip()[:500]
-                    if item_payload.summary.strip():
-                        catalog_item.summary = item_payload.summary[:320]
-                    # PostgreSQL is the long-term catalog: never erase an already recovered truthful cover or
-                    # metadata field merely because a later Edge serving snapshot has not completed enrichment yet.
-                    if item_payload.cover_image_url:
-                        catalog_item.cover_image_url = item_payload.cover_image_url
-                    if item_payload.author_name:
-                        catalog_item.authors = _merge_author_entries(
-                            catalog_item.authors,
-                            [{"name": item_payload.author_name, "slug": author_slug(item_payload.author_name)}],
-                            placeholder_names=[item_payload.source_name, catalog_item.source_name],
-                        )
-                    catalog_item.source = source_by_slug.get(item_payload.source_slug)
-                    catalog_item.source_name = item_payload.source_name[:255]
-                    catalog_item.source_domain = item_payload.source_domain[:255]
-                    catalog_item.detected_language = item_payload.detected_language or "en"
-                    catalog_item.topics = item_payload.topics
-                    catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
-                    if item_payload.published_at is not None:
-                        catalog_item.published_at = item_payload.published_at
-                    catalog_item.discovered_at = item_payload.discovered_at or now
-                    catalog_item.external_guid = item_payload.external_guid or ""
-                    catalog_item.duration_seconds = item_payload.duration_seconds
-                    catalog_item.audio_enclosure_url = item_payload.audio_enclosure_url or ""
+                    if not stale_projection_replay or metadata_completion_is_newer:
+                        if item_payload.title.strip():
+                            catalog_item.title = item_payload.title.strip()[:500]
+                        if item_payload.summary.strip():
+                            catalog_item.summary = item_payload.summary[:320]
+                        # PostgreSQL is the long-term catalog: never erase an already recovered truthful cover or
+                        # metadata field merely because a later Edge serving snapshot has not completed enrichment yet.
+                        if item_payload.cover_image_url:
+                            catalog_item.cover_image_url = item_payload.cover_image_url
+                        if item_payload.author_name:
+                            source = source_by_slug.get(item_payload.source_slug)
+                            catalog_item.authors = _merge_author_entries(
+                                catalog_item.authors,
+                                [{"name": item_payload.author_name, "slug": author_slug(item_payload.author_name)}],
+                                placeholder_names=_publisher_placeholder_names(
+                                    source,
+                                    item_payload.source_name,
+                                    catalog_item.source_name,
+                                ),
+                            )
+                        catalog_item.detected_language = item_payload.detected_language or "en"
+                        if item_payload.published_at is not None:
+                            catalog_item.published_at = item_payload.published_at
+                    if not stale_projection_replay:
+                        catalog_item.source = source_by_slug.get(item_payload.source_slug)
+                        catalog_item.source_name = item_payload.source_name[:255]
+                        catalog_item.source_domain = item_payload.source_domain[:255]
+                        catalog_item.topics = item_payload.topics
+                        catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
+                        catalog_item.discovered_at = item_payload.discovered_at or now
+                        catalog_item.external_guid = item_payload.external_guid or ""
+                        catalog_item.duration_seconds = item_payload.duration_seconds
+                        catalog_item.audio_enclosure_url = item_payload.audio_enclosure_url or ""
                 if not preexisting_withdrawn:
                     catalog_item.rights_state = CatalogItem.RightsState.METADATA_ONLY
                     catalog_item.rights_basis = "edge_discover_metadata_only"
@@ -315,8 +614,12 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     else None
                 )
                 stored_jev_version = _stored_edge_jev_version(catalog_item)
-                stale_jev_replay = item_payload.jev_assessed and stored_jev_version is not None and (
-                    incoming_jev_version is None or incoming_jev_version < stored_jev_version
+                stale_jev_replay = item_payload.jev_assessed and (
+                    stale_projection_replay
+                    or (
+                        stored_jev_version is not None
+                        and (incoming_jev_version is None or incoming_jev_version < stored_jev_version)
+                    )
                 )
                 incoming_triage_action = (
                     item_payload.jev_triage_action
@@ -347,7 +650,13 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     "edge_sync_key": payload.sync_key,
                     "edge_run_date": payload.run_date,
                 }
-                if stale_metadata_replay:
+                if incoming_projection_version is not None and not stale_projection_replay:
+                    ranking_features["edge_projection_version"] = incoming_projection_version.isoformat()
+                if stale_projection_replay:
+                    ranking_features["edge_stale_projection_replay_skipped"] = True
+                else:
+                    ranking_features.pop("edge_stale_projection_replay_skipped", None)
+                if stale_metadata_replay or metadata_projection_stale:
                     ranking_features["edge_stale_metadata_replay_skipped"] = True
                 else:
                     ranking_features.update(
@@ -359,11 +668,14 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     )
                     if incoming_metadata_version is not None:
                         ranking_features["edge_metadata_enriched_at"] = incoming_metadata_version.isoformat()
+                    if incoming_metadata_completion_version is not None:
+                        ranking_features["edge_metadata_completed_at"] = incoming_metadata_completion_version.isoformat()
                     ranking_features.pop("edge_stale_metadata_replay_skipped", None)
-                if item_payload.quality_weight is not None:
-                    ranking_features["source_prior"] = max(0.0, min(1.0, item_payload.quality_weight))
-                if item_payload.external_bookmarks is not None:
-                    ranking_features["external_bookmarks"] = max(0, item_payload.external_bookmarks)
+                if not stale_projection_replay:
+                    if item_payload.quality_weight is not None:
+                        ranking_features["source_prior"] = max(0.0, min(1.0, item_payload.quality_weight))
+                    if item_payload.external_bookmarks is not None:
+                        ranking_features["external_bookmarks"] = max(0, item_payload.external_bookmarks)
                 if stale_jev_replay:
                     ranking_features["edge_stale_jev_replay_skipped"] = True
                 else:
@@ -394,10 +706,77 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                             ranking_features.pop("jev_replication_reactivation_blocked", None)
                 catalog_item.ranking_features = ranking_features
                 catalog_item.save()
+            if can_apply_jev:
+                decision = _build_edge_article_decision(catalog_item, item_payload)
+                if decision is not None:
+                    decision_rows.append(decision)
             upserted += 1
         except Exception:
             logger.exception("discover_catalog_sync_item_failed url=%s", item_payload.canonical_url)
             skipped += 1
+
+    if decision_rows:
+        try:
+            # A complete decision row is immutable for one article/content/evidence/question-set version.
+            # Incomplete rows are repairable audit artifacts: replace them with a complete re-evaluation
+            # of the same evidence, but never overwrite manual review rows.
+            incoming_by_key = {row.idempotency_key: row for row in decision_rows}
+            existing_by_key = {
+                row.idempotency_key: row
+                for row in ArticleDecision.objects.filter(idempotency_key__in=incoming_by_key.keys())
+            }
+            new_rows: list[ArticleDecision] = []
+            repaired_rows: list[ArticleDecision] = []
+            for incoming in decision_rows:
+                existing = existing_by_key.get(incoming.idempotency_key)
+                if existing is None:
+                    new_rows.append(incoming)
+                    continue
+                if (
+                    not existing.manually_overridden
+                    and not _complete_edge_article_intel_answers(existing.answers_json or {})
+                    and _complete_edge_article_intel_answers(incoming.answers_json or {})
+                ):
+                    incoming.pk = existing.pk
+                    incoming.created_at = existing.created_at
+                    repaired_rows.append(incoming)
+            with transaction.atomic():
+                ArticleDecision.objects.bulk_create(new_rows, ignore_conflicts=True)
+                for incoming in repaired_rows:
+                    # Manual review may be saved after the initial read. Recheck the flag in the
+                    # database predicate so the conditional write itself cannot overwrite it.
+                    ArticleDecision.objects.filter(
+                        pk=incoming.pk,
+                        manually_overridden=False,
+                    ).update(
+                        catalog_item=incoming.catalog_item,
+                        content_hash=incoming.content_hash,
+                        content_version=incoming.content_version,
+                        visibility_scope=incoming.visibility_scope,
+                        evidence_level=incoming.evidence_level,
+                        evidence_hash=incoming.evidence_hash,
+                        model_id=incoming.model_id,
+                        question_set_version=incoming.question_set_version,
+                        answers_json=incoming.answers_json,
+                        composite_score=incoming.composite_score,
+                        triage_action=incoming.triage_action,
+                        primary_topic=incoming.primary_topic,
+                        secondary_topics=incoming.secondary_topics,
+                        content_type=incoming.content_type,
+                        audience_depth=incoming.audience_depth,
+                        timeliness_type=incoming.timeliness_type,
+                        input_tokens=incoming.input_tokens,
+                        output_tokens=incoming.output_tokens,
+                        estimated_cost_usd=incoming.estimated_cost_usd,
+                        status=incoming.status,
+                        request_correlation_id=incoming.request_correlation_id,
+                    )
+        except Exception:
+            logger.exception("discover_catalog_sync_decision_bulk_write_failed count=%s", len(decision_rows))
+            skipped += len(decision_rows)
+
+    if payload.run is not None:
+        _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
 
     return Status(
         200,

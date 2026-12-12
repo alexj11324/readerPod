@@ -39,6 +39,7 @@ import {
   type DiscoverMetadataEnrichmentState,
 } from "./discover-metadata";
 import {
+  discoverCatalogRunPayload,
   drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
   isDiscoverCatalogPgSyncConfigured,
@@ -54,11 +55,13 @@ import {
   DEFAULT_JEV_BATCH_CONCURRENCY,
   JEV_ARTICLE_INTEL_VERSION,
   classifyDiscoverArticleBatchWithJev,
+  estimateJevCostUsd,
   isJevConfigured,
   readJevBudgetLedger,
   recordJevUsageBatch,
   rerankCandidatesWithJev,
   resolveJevTransport,
+  type JevAnswer,
   type JevContentFormat,
   type JevEnv,
   type JevRouteMode,
@@ -169,6 +172,7 @@ export interface DiscoverCatalogArticle {
   cover_image_probed?: boolean;
   metadata_enrichment_state?: DiscoverMetadataEnrichmentState;
   metadata_enriched_at?: string;
+  metadata_completed_at?: string;
   metadata_next_retry_at?: string | null;
   metadata_failure_reason?: string | null;
   detected_language: string;
@@ -195,11 +199,22 @@ export interface DiscoverCatalogArticle {
   jev_assessed_at?: string | null;
   jev_composite_score?: number | null;
   jev_triage_action?: JevTriageAction;
+  jev_evidence_level?: "metadata_only" | "excerpt" | null;
+  jev_evidence_hash?: string | null;
+  jev_answers?: Record<string, JevAnswer> | null;
+  jev_primary_topic?: string | null;
+  jev_secondary_topics?: string[] | null;
+  jev_input_tokens?: number | null;
+  jev_output_tokens?: number | null;
+  jev_estimated_cost_usd?: number | null;
+  jev_request_correlation_id?: string | null;
+  jev_model_id?: string | null;
 }
 
 export interface DiscoverCatalogSnapshot {
   version: 1;
   generated_at: string;
+  run_completed_at?: string;
   daily_run_date?: string;
   cadence_hours?: 24;
   source_count: number;
@@ -215,6 +230,9 @@ export interface DiscoverCatalogSnapshot {
   jev_enriched_count?: number;
   jev_total_assessed_count?: number;
   jev_batch_request_count?: number;
+  jev_input_tokens?: number;
+  jev_output_tokens?: number;
+  jev_estimated_cost_usd?: number;
   jev_last_error?: string | null;
   items: DiscoverCatalogArticle[];
 }
@@ -3933,6 +3951,7 @@ export async function refreshDiscoverCatalog(
           ? {
               metadata_enrichment_state: priorAssessed.metadata_enrichment_state,
               metadata_enriched_at: priorAssessed.metadata_enriched_at,
+              metadata_completed_at: priorAssessed.metadata_completed_at,
               metadata_next_retry_at: priorAssessed.metadata_next_retry_at ?? null,
               metadata_failure_reason: priorAssessed.metadata_failure_reason ?? null,
             }
@@ -3970,6 +3989,16 @@ export async function refreshDiscoverCatalog(
               jev_assessed_at: priorAssessed.jev_assessed_at ?? null,
               jev_composite_score: priorAssessed.jev_composite_score,
               jev_triage_action: priorAssessed.jev_triage_action,
+              jev_evidence_level: priorAssessed.jev_evidence_level ?? null,
+              jev_evidence_hash: priorAssessed.jev_evidence_hash ?? null,
+              jev_answers: priorAssessed.jev_answers ?? null,
+              jev_primary_topic: priorAssessed.jev_primary_topic ?? null,
+              jev_secondary_topics: priorAssessed.jev_secondary_topics ?? null,
+              jev_input_tokens: priorAssessed.jev_input_tokens ?? null,
+              jev_output_tokens: priorAssessed.jev_output_tokens ?? null,
+              jev_estimated_cost_usd: priorAssessed.jev_estimated_cost_usd ?? null,
+              jev_request_correlation_id: priorAssessed.jev_request_correlation_id ?? null,
+              jev_model_id: priorAssessed.jev_model_id ?? null,
             }
           : {
               ...item,
@@ -4015,6 +4044,9 @@ export async function refreshDiscoverCatalog(
     const jevRouteMode = resolveJevTransport(env).mode;
     let jevEnrichedCount = 0;
     let jevBatchRequestCount = 0;
+    let jevInputTokens = 0;
+    let jevOutputTokens = 0;
+    let jevEstimatedCostUsd = 0;
     let jevLastError: string | null = null;
     if (isJevConfigured(env) && items.length > 0) {
       const nowMsForPriority = Date.now();
@@ -4066,6 +4098,9 @@ export async function refreshDiscoverCatalog(
 
         jevBatchRequestCount = batchResult.requestCount;
         jevLastError = batchResult.lastError;
+        jevInputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.input_tokens, 0);
+        jevOutputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.output_tokens, 0);
+        jevEstimatedCostUsd = estimateJevCostUsd(jevInputTokens);
         for (let idx = 0; idx < boundedCandidates.length; idx += 1) {
           const item = boundedCandidates[idx];
           const decision = batchResult.decisions[idx];
@@ -4081,6 +4116,16 @@ export async function refreshDiscoverCatalog(
           item.jev_assessed_at = new Date().toISOString();
           item.jev_composite_score = decision.compositeScore ?? null;
           item.jev_triage_action = decision.triageAction;
+          item.jev_evidence_level = decision.evidenceLevel ?? null;
+          item.jev_evidence_hash = decision.evidenceHash ?? null;
+          item.jev_answers = decision.answers ?? null;
+          item.jev_primary_topic = decision.primaryTopic ?? null;
+          item.jev_secondary_topics = decision.secondaryTopics;
+          item.jev_input_tokens = decision.inputTokens;
+          item.jev_output_tokens = decision.outputTokens;
+          item.jev_estimated_cost_usd = decision.estimatedCostUsd;
+          item.jev_request_correlation_id = decision.requestCorrelationId ?? null;
+          item.jev_model_id = decision.modelId ?? null;
           if (decision.primaryTopic) {
             const mergedTopics = [
               decision.primaryTopic,
@@ -4254,6 +4299,7 @@ export async function refreshDiscoverCatalog(
     const snapshot: DiscoverCatalogSnapshot = {
       version: 1,
       generated_at: nowIso,
+      run_completed_at: nowIso,
       daily_run_date: runDateUtc,
       cadence_hours: DISCOVER_CADENCE_HOURS,
       source_count: activeSources.length,
@@ -4269,6 +4315,9 @@ export async function refreshDiscoverCatalog(
       jev_enriched_count: jevEnrichedCount,
       jev_total_assessed_count: jevTotalAssessedCount,
       jev_batch_request_count: jevBatchRequestCount,
+      jev_input_tokens: jevInputTokens,
+      jev_output_tokens: jevOutputTokens,
+      jev_estimated_cost_usd: jevEstimatedCostUsd,
       jev_last_error: jevLastError,
       items,
     };
@@ -4278,6 +4327,7 @@ export async function refreshDiscoverCatalog(
         const pgSyncMessage = {
           sync_key: `full:${runDateUtc}`,
           run_date: runDateUtc,
+          run: discoverCatalogRunPayload(snapshot),
         };
         // Prepare the durable PostgreSQL outbox before publishing the serving snapshot or daily-run
         // marker. If this write fails, the run must fail visibly instead of silently losing articles
@@ -4311,6 +4361,9 @@ export async function refreshDiscoverCatalog(
               jev_enriched_count: jevEnrichedCount,
               jev_total_assessed_count: jevTotalAssessedCount,
               jev_batch_request_count: jevBatchRequestCount,
+              jev_input_tokens: jevInputTokens,
+              jev_output_tokens: jevOutputTokens,
+              jev_estimated_cost_usd: jevEstimatedCostUsd,
               jev_last_error: jevLastError,
               zero_background_ai: {
                 translation_calls: 0,

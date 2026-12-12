@@ -39,7 +39,7 @@ def test_shared_markdown_v1_conformance_suite_byte_for_byte():
     suite = _load_conformance_suite()
     assert suite["content_format"] == CONTENT_FORMAT_MARKDOWN_V1
     assert suite["offset_encoding"] == "utf16"
-    assert len(suite["cases"]) >= 5
+    assert len(suite["cases"]) >= 6
 
     for case in suite["cases"]:
         doc = parse_markdown_to_canonical_document(

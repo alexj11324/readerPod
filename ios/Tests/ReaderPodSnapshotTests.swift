@@ -1020,3 +1020,131 @@ final class DiscoverBylineSemanticsTests: XCTestCase {
         XCTAssertEqual(DiscoverEditorialCardView.compactSourceLabel(for: card), "Hacker News")
     }
 }
+
+@MainActor
+final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
+    func testTranslationGenerationRequiresExplicitApprovalEvenInTranslatedDisplayMode() {
+        XCTAssertFalse(
+            ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                translationGenerationApproved: false,
+                languageMode: .fullTranslation,
+                needsTranslation: true
+            ),
+            "Cache-displayed translation mode must never start network generation on open/refresh/sync."
+        )
+        XCTAssertFalse(
+            ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                translationGenerationApproved: true,
+                languageMode: .original,
+                needsTranslation: true
+            )
+        )
+        XCTAssertFalse(
+            ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                translationGenerationApproved: true,
+                languageMode: .bilingual,
+                needsTranslation: false
+            )
+        )
+        XCTAssertTrue(
+            ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                translationGenerationApproved: true,
+                languageMode: .bilingual,
+                needsTranslation: true
+            ),
+            "After an explicit Translate action, lazy continuation in the same translation session remains allowed."
+        )
+    }
+
+    func testCacheOnlyTargetLanguageChangeFallsBackToOriginalWhenUncached() {
+        XCTAssertEqual(
+            ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                currentMode: .fullTranslation,
+                needsTranslation: true,
+                hasCompleteCachedTranslation: false
+            ),
+            .original,
+            "A preference/sync target-language change must not leave uncached original text inside translated layout."
+        )
+        XCTAssertEqual(
+            ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                currentMode: .bilingual,
+                needsTranslation: true,
+                hasCompleteCachedTranslation: true
+            ),
+            .bilingual,
+            "A complete saved translation may continue to be displayed after the target changes."
+        )
+        XCTAssertEqual(
+            ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
+                currentMode: .fullTranslation,
+                needsTranslation: false,
+                hasCompleteCachedTranslation: true
+            ),
+            .original
+        )
+    }
+
+    func testAutomaticTranslationModeRequiresCompleteCachedTitleAndEveryBlock() {
+        let blocks = [
+            ContentBlock(
+                locatorID: "blk_test_cached_1",
+                position: 0,
+                blockType: "paragraph",
+                plainText: "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones."
+            ),
+            ContentBlock(
+                locatorID: "blk_test_cached_2",
+                position: 1,
+                blockType: "paragraph",
+                plainText: "Curiosity is the best guide. Your curiosity never lies, and it knows more than you do about what's worth paying attention to."
+            ),
+        ]
+
+        XCTAssertTrue(
+            ReaderTranslationPolicy.hasCompleteCachedTranslation(
+                articleID: "article-cache-complete",
+                title: "How to Do Great Work",
+                blocks: blocks,
+                targetLanguage: .zhHans
+            ),
+            "A fully cached/offline translation may be shown automatically without any network generation."
+        )
+        XCTAssertFalse(
+            ReaderTranslationPolicy.hasCompleteCachedTranslation(
+                articleID: "article-cache-miss-title",
+                title: "A title with no cached translation",
+                blocks: blocks,
+                targetLanguage: .zhHans
+            ),
+            "A missing title translation must keep automatic mode in original instead of triggering generation on open."
+        )
+    }
+
+    func testAutomaticTranslationModeRejectsAnyUncachedBodyBlock() {
+        let blocks = [
+            ContentBlock(
+                locatorID: "blk_test_cached_3",
+                position: 0,
+                blockType: "paragraph",
+                plainText: "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones."
+            ),
+            ContentBlock(
+                locatorID: "blk_test_uncached_4",
+                position: 1,
+                blockType: "paragraph",
+                plainText: "This paragraph has no authorized cached translation."
+            ),
+        ]
+
+        XCTAssertFalse(
+            ReaderTranslationPolicy.hasCompleteCachedTranslation(
+                articleID: "article-cache-miss-block",
+                title: "How to Do Great Work",
+                blocks: blocks,
+                targetLanguage: .zhHans
+            ),
+            "Even one uncached body block must prevent open-triggered automatic translation display."
+        )
+    }
+}
