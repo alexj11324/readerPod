@@ -1,3 +1,4 @@
+import { authorFetch, authorDelay } from "./author-budget";
 // X Articles enumeration via FxTwitter public mirror API (Issue #12 v1).
 //
 // Acceptance-locked rules (independently verified):
@@ -49,7 +50,7 @@ export async function walkXArticles(options: {
   failure: string | null;
   pagesWalked: number;
 }> {
-  const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const maxPages = options.maxPages ?? 50;
   const seen = new Set<string>();
   const countedKeys = new Set<string>();
@@ -69,7 +70,7 @@ export async function walkXArticles(options: {
   };
 
   while (pages < maxPages) {
-    if (pages > 0) await new Promise((r) => setTimeout(r, PAGE_DELAY_MS));
+    if (pages > 0) await authorDelay(PAGE_DELAY_MS);
     const url = `${FX_API}/profile/id:${encodeURIComponent(options.numericUserId)}/articles?count=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -216,7 +217,7 @@ export async function resolveXNumericUserId(
   statusUrl: string,
   fetchImpl?: FetchLike
 ): Promise<{ userId: string; screenName: string } | null> {
-  const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const idMatch = /(?:status|article)\/(\d+)/.exec(statusUrl);
   if (!idMatch) return null;
   const controller = new AbortController();
@@ -244,7 +245,7 @@ export async function resolveXNumericUserIdFromProfile(
   screenName: string,
   fetchImpl?: FetchLike
 ): Promise<{ userId: string; screenName: string; seedTweetCount: number | null; bioWebsiteUrl: string | null } | null> {
-  const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {

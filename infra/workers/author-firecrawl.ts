@@ -1,3 +1,4 @@
+import { authorFetch, authorDelay } from "./author-budget";
 /**
  * Author Registry V2 — Layer 2: Firecrawl Cloud v2 Unified Acquisition Provider (Strategy A)
  *
@@ -2908,7 +2909,7 @@ export async function firecrawlBatchScrape(
   const pollIntervalMs = Math.max(50, Math.min(1500, options.pollIntervalMs ?? 400));
   if (rawPages.length === 0 && jobId && maxPolls > 0) {
     for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await authorDelay(pollIntervalMs);
       const statusRes = await firecrawlFetchJson(
         transport,
         `/batch/scrape/${encodeURIComponent(jobId)}`,
@@ -3073,7 +3074,7 @@ export async function firecrawlCrawl(
   const pollIntervalMs = Math.max(50, Math.min(1500, options.pollIntervalMs ?? 500));
   if (rawPages.length === 0 && jobId && maxPolls > 0) {
     for (let attempt = 0; attempt < maxPolls; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await authorDelay(pollIntervalMs);
       const statusRes = await firecrawlFetchJson(transport, `/crawl/${encodeURIComponent(jobId)}`, {
         method: "GET",
         timeoutMs: 4_000,
@@ -3940,7 +3941,7 @@ async function fetchAttributionPageEvidenceDetailed(
     for (let hop = 0; hop < 4; hop += 1) {
       const validated = validateSafePublicHttpUrl(currentUrl);
       if (!validated.ok) return unavailable(false);
-      const res = await fetch(validated.url.toString(), {
+      const res = await authorFetch(validated.url.toString(), {
         signal: controller.signal,
         redirect: "manual",
         headers: {

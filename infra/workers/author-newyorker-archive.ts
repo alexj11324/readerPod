@@ -1,3 +1,4 @@
+import { authorFetch } from "./author-budget";
 // New Yorker / Verso contributor archive adapter (Issue #12 v1).
 //
 // SSR window.__PRELOADED_STATE__.transformed.recentWork exposes official total,
@@ -63,7 +64,7 @@ export async function walkNewYorkerContributorArchive(options: {
   failure: string | null;
   officialTotal: number | null;
 }> {
-  const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const maxPages = options.maxPages ?? 150;
   const seen = new Set<string>();
   const works: NewYorkerWork[] = [];

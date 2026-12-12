@@ -1,3 +1,4 @@
+import { authorFetch } from "./author-budget";
 // Bluesky public-API identity evidence provider (Issue #12 v1).
 //
 // Bluesky profiles and author feeds are fully public structured APIs — no auth,
@@ -51,7 +52,7 @@ export async function fetchBlueskyProfile(
   handle: string,
   fetchImpl?: FetchLike
 ): Promise<BlueskyProfile | null> {
-  const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const data = (await bskyGet(`/app.bsky.actor.getProfile?actor=${encodeURIComponent(handle)}`, impl)) as Record<string, unknown> | null;
   if (!data || typeof data.handle !== "string") return null;
   return {
@@ -70,7 +71,7 @@ export async function fetchBlueskyAuthorExternalLinks(
   fetchImpl?: FetchLike,
   limit = 50
 ): Promise<BlueskyExternalLink[]> {
-  const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const data = (await bskyGet(
     `/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(handle)}&filter=posts_with_links&limit=${limit}`,
     impl

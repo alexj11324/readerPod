@@ -1,3 +1,4 @@
+import { archiveStartPage, authorFetch, authorDelay, authorDeadlineReached, withAuthorBudget, currentAuthorDeadline } from "./author-budget";
 // Author Registry V2 Edge Worker Orchestrator
 // Three-Layer Architecture (ADR-0020 & AGENTS.md D9):
 //   - Fast Read-Through (<100ms): Layer 3 R2 Author Registry first with 24h TTL + SWR
@@ -343,7 +344,7 @@ export function capturePostHogEvent(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), POSTHOG_CAPTURE_TIMEOUT_MS);
     try {
-      const resp = await fetch(endpoint, {
+      const resp = await authorFetch(endpoint, {
         method: "POST",
         signal: controller.signal,
         headers: {
@@ -1045,7 +1046,7 @@ async function probeArticleHeadCover(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs);
   try {
-    const resp = await fetch(articleUrl, {
+    const resp = await authorFetch(articleUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -2052,7 +2053,7 @@ async function fetchHtmlWithTimeout(
       if (!validated.ok) return null;
       currentUrl = validated.url.toString();
       if (isOriginThrottleOpen(currentUrl)) return null;
-      const resp = await withOriginConcurrency(currentUrl, () => fetch(currentUrl, {
+      const resp = await withOriginConcurrency(currentUrl, () => authorFetch(currentUrl, {
         method: "GET",
         redirect: "manual",
         signal: controller.signal,
@@ -2160,7 +2161,7 @@ async function resolveMastodonAvatar(
   const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
   try {
     const lookupUrl = `${profile.origin}/api/v1/accounts/lookup?acct=${encodeURIComponent(profile.username)}`;
-    const resp = await fetch(lookupUrl, {
+    const resp = await authorFetch(lookupUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -2190,7 +2191,7 @@ async function headCheckImageUrl(imageUrl: string, timeoutMs: number): Promise<b
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(imageUrl, {
+    const resp = await authorFetch(imageUrl, {
       method: "HEAD",
       redirect: "follow",
       signal: controller.signal,
@@ -2204,7 +2205,7 @@ async function headCheckImageUrl(imageUrl: string, timeoutMs: number): Promise<b
       return contentType.startsWith("image/");
     }
     if (resp.status === 405) {
-      const getResp = await fetch(imageUrl, {
+      const getResp = await authorFetch(imageUrl, {
         method: "GET",
         redirect: "follow",
         signal: controller.signal,
@@ -2788,7 +2789,7 @@ async function fetchJsonWithTimeout(
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-          return await fetch(currentUrl, {
+          return await authorFetch(currentUrl, {
             method: "GET",
             redirect: "manual",
             signal: controller.signal,
@@ -3257,11 +3258,14 @@ async function discoverSubstackArchiveApiArticles(
   }
   const firstUrl = substackArchiveEndpoint(canonicalOrigin, null);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  if (authorDeadlineReached(archiveDeadlineMs)) {
+    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [substackArchiveEndpoint(canonicalOrigin, options?.resumeCursor || null) || firstUrl] };
+  }
   // Custom-domain resolution: if the seed origin redirects to a different host
   // (aaronrupar.substack.com -> www.publicnotice.co), posts canonicalize there.
   // Both hosts are verified identities of the same publication.
   try {
-    const probe = await fetch(canonicalOrigin, { method: "HEAD", redirect: "follow" });
+    const probe = await authorFetch(canonicalOrigin, { method: "HEAD", redirect: "follow" });
     const finalHost = normalizeRegistryDomain(new URL(probe.url).hostname);
     const seedHost = normalizeRegistryDomain(new URL(canonicalOrigin).hostname);
     if (finalHost && seedHost && finalHost !== seedHost) {
@@ -3304,6 +3308,8 @@ async function discoverSubstackArchiveApiArticles(
     // unconsumed, so the incomplete-ledger continuation path below persists it exactly
     // and the next chunk resumes at this cursor rather than restarting.
     if (archiveDeadlineMs !== null && Date.now() >= archiveDeadlineMs) {
+      const pending = substackArchiveEndpoint(canonicalOrigin, cursor);
+      if (pending) incompleteArchiveUrls.push(pending);
       walkStopReason = "deadline_exceeded";
       break;
     }
@@ -3312,14 +3318,14 @@ async function discoverSubstackArchiveApiArticles(
     // Substack rate-limits rapid-fire archive pagination: 40+ pages inside 15 seconds
     // draws sustained 429s that retry-backoff cannot outrun. Pacing the walk keeps deep
     // archives reachable; 67 pages at ~350ms costs ~24s, well within enrichment budgets.
-    await new Promise((resolve) => setTimeout(resolve, 700 + cryptoJitterMs(250)));
+    await authorDelay(700 + cryptoJitterMs(250));
     // Transient failures (429/timeout/5xx) must not silently truncate deep archives:
     // retry each page with backoff before breaking the cursor chain. Only sustained
     // failure breaks — and then the incomplete ledger preserves honest continuation.
     let page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
     let pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
     for (let attempt = 0; attempt < 3 && (!page || !pageJson || !Array.isArray(pageJson.posts)); attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1) + cryptoJitterMs(400)));
+      await authorDelay(800 * (attempt + 1) + cryptoJitterMs(400));
       page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
       pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
     }
@@ -3392,14 +3398,16 @@ async function discoverGhostApiArticles(
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
-  options: { isPersonalSite?: boolean; authorName?: string | null } | undefined,
+  options: { isPersonalSite?: boolean; authorName?: string | null; deadlineMs?: number | null } | undefined,
   homepageHtml: string | null | undefined
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[] }> {
   const apiKey = extractGhostContentApiKey(homepageHtml);
   if (!apiKey) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
-  const firstUrl = ghostApiPostsEndpoint(canonicalOrigin, apiKey, 1);
+  const startPage = archiveStartPage(canonicalOrigin, "/ghost/api/content/posts/");
+  const firstUrl = ghostApiPostsEndpoint(canonicalOrigin, apiKey, startPage);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
   const ghostStatus: { status?: number } = {};
+  if (authorDeadlineReached(options?.deadlineMs)) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [firstUrl] };
   const first = await fetchJsonWithTimeout(firstUrl, GHOST_ARCHIVE_PAGE_TIMEOUT_MS, ghostStatus);
   const firstJson = first?.json as { posts?: unknown; meta?: { pagination?: { pages?: unknown } } } | null;
   if (!first || !firstJson || !Array.isArray(firstJson.posts)) {
@@ -3417,9 +3425,13 @@ async function discoverGhostApiArticles(
   );
   const pages: Array<{ json: unknown; finalUrl: string }> = [first];
   const incompleteArchiveUrls: string[] = [];
-  for (let pageNumber = 2; pageNumber <= maxPages; pageNumber += 1) {
+  for (let pageNumber = startPage + 1; pageNumber <= maxPages; pageNumber += 1) {
     const url = ghostApiPostsEndpoint(canonicalOrigin, apiKey, pageNumber);
     if (!url) continue;
+    if (authorDeadlineReached(options?.deadlineMs)) {
+      incompleteArchiveUrls.push(url);
+      break;
+    }
     const page = await fetchJsonWithTimeout(url, GHOST_ARCHIVE_PAGE_TIMEOUT_MS);
     if (!page || !Array.isArray((page.json as { posts?: unknown })?.posts)) {
       incompleteArchiveUrls.push(url);
@@ -3448,11 +3460,13 @@ async function discoverWordPressApiArticles(
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean; authorName?: string | null }
+  options?: { isPersonalSite?: boolean; authorName?: string | null; deadlineMs?: number | null }
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[] }> {
-  const firstUrl = wordPressPostsEndpoint(canonicalOrigin, 1);
+  const startPage = archiveStartPage(canonicalOrigin, "/wp-json/wp/v2/posts");
+  const firstUrl = wordPressPostsEndpoint(canonicalOrigin, startPage);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
   const wpStatus: { status?: number } = {};
+  if (authorDeadlineReached(options?.deadlineMs)) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [firstUrl] };
   const first = await fetchJsonWithTimeout(firstUrl, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS, wpStatus);
   if (!first || !Array.isArray(first.json)) {
     return {
@@ -3466,9 +3480,13 @@ async function discoverWordPressApiArticles(
   const maxPages = Math.max(1, Math.min(Math.ceil(MAX_PERSISTED_AUTHOR_ARTICLES / 100), Number.isFinite(totalPagesHeader) ? totalPagesHeader : 1));
   const pages: Array<{ json: unknown; finalUrl: string; headers: Headers }> = [first];
   const incompleteArchiveUrls: string[] = [];
-  for (let pageNumber = 2; pageNumber <= maxPages; pageNumber += 1) {
+  for (let pageNumber = startPage + 1; pageNumber <= maxPages; pageNumber += 1) {
     const url = wordPressPostsEndpoint(canonicalOrigin, pageNumber);
     if (!url) continue;
+    if (authorDeadlineReached(options?.deadlineMs)) {
+      incompleteArchiveUrls.push(url);
+      break;
+    }
     const page = await fetchJsonWithTimeout(url, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
     if (!page) {
       incompleteArchiveUrls.push(url);
@@ -3517,6 +3535,7 @@ export async function discoverHtmlIndexArticlesWithPagination(
   fetchedUrls: string[];
   nextArchiveUrls: string[];
 }> {
+  if (options?.deadlineMs == null) options = { ...options, deadlineMs: currentAuthorDeadline() };
   const candidateUrls: string[] = [];
   const seen = new Set<string>();
   for (const url of discoveredIndexUrls) {
@@ -3609,6 +3628,9 @@ export async function discoverHtmlIndexArticlesWithPagination(
   }
 
   if (countRelevantEditorialWorks() < MIN_SUFFICIENT_ARTICLES) {
+    if (authorDeadlineReached(options?.deadlineMs)) {
+      return { articles: collectedArticles, fetchedUrls, nextArchiveUrls: [...nextArchiveUrls, ...targetUrls] };
+    }
     const pages = await Promise.all(targetUrls.map((url) => fetchHtmlWithTimeout(url, PAGE_FETCH_TIMEOUT_MS, MAX_AUTHOR_ARCHIVE_HTML_CHARS)));
     for (let i = 0; i < pages.length; i += 1) {
       const page = pages[i];
@@ -4349,7 +4371,7 @@ async function fetchGoogleNewsRssArticlesDetailed(
     const baseQuery = `"${trimmed}"${queryModifier ? ` ${queryModifier}` : ""}`;
     const query = cleanPublisherDomain ? `${baseQuery} site:${cleanPublisherDomain}` : baseQuery;
     const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-US&gl=US&ceid=US:en`;
-    const resp = await fetch(rssUrl, {
+    const resp = await authorFetch(rssUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -4515,7 +4537,7 @@ async function fetchWikimediaAttribution(imageUrl: string): Promise<WikimediaLic
     const apiUrl =
       `https://commons.wikimedia.org/w/api.php?action=query&titles=${encodeURIComponent(fileTitle)}` +
       `&prop=imageinfo&iiprop=extmetadata&format=json`;
-    const resp = await fetch(apiUrl, {
+    const resp = await authorFetch(apiUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -4579,7 +4601,7 @@ async function resolveWikipediaPortrait(
     const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
     try {
       const slug = encodeURIComponent(name.replace(/\s+/g, "_"));
-      const resp = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, {
+      const resp = await authorFetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, {
         method: "GET",
         redirect: "follow",
         signal: controller.signal,
@@ -4746,7 +4768,7 @@ async function fetchFxTwitterUser(handle: string): Promise<FxTwitterUser | null>
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 4_000);
   try {
-    const resp = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(cleanHandle)}`, {
+    const resp = await authorFetch(`https://api.fxtwitter.com/${encodeURIComponent(cleanHandle)}`, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -4902,7 +4924,7 @@ async function fetchFxTwitterStatusById(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3_500);
   try {
-    const resp = await fetch(`https://api.fxtwitter.com/2/status/${sourcePostId}`, {
+    const resp = await authorFetch(`https://api.fxtwitter.com/2/status/${sourcePostId}`, {
       method: "GET",
       signal: controller.signal,
       headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
@@ -4936,7 +4958,7 @@ async function fetchPublicXExternalLinkCandidates(
       const endpoint = `https://api.fxtwitter.com/2/profile/${encodeURIComponent(cleanHandle)}/statuses`;
       const url = new URL(endpoint);
       if (cursor) url.searchParams.set("cursor", cursor);
-      const resp = await fetch(url.toString(), {
+      const resp = await authorFetch(url.toString(), {
         method: "GET",
         redirect: "follow",
         signal: controller.signal,
@@ -5026,7 +5048,7 @@ export async function fetchPublicXAuthorArticles(
       if (cursor) url.searchParams.set("cursor", cursor);
       const requestUrl = url.toString();
       const requestCursor = cursor;
-      const resp = await fetch(requestUrl, {
+      const resp = await authorFetch(requestUrl, {
         method: "GET",
         redirect: "follow",
         signal: controller.signal,
@@ -5491,7 +5513,7 @@ async function probeRssFeedAuthorCardinality(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
   try {
-    const resp = await fetch(feedUrl, {
+    const resp = await authorFetch(feedUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -6964,7 +6986,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
     try {
-      return await fetch(url, { ...init, signal: controller.signal } as RequestInit);
+      return await authorFetch(url, { ...init, signal: controller.signal } as RequestInit);
     } catch {
       return null;
     } finally {
@@ -7225,7 +7247,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
         let corroboratedFeedUrl: string | null = null;
         if (substackOrigin) {
           try {
-            const feedResp = await fetch(`${substackOrigin}/feed`, {
+            const feedResp = await authorFetch(`${substackOrigin}/feed`, {
               headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)" },
             });
             if (feedResp.ok) {
@@ -7297,7 +7319,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
         let corroborated = false;
         let failureStatus: number | null = null;
         try {
-          const resp = await fetch(pub.url, {
+          const resp = await authorFetch(pub.url, {
             headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
           });
           failureStatus = resp.ok ? null : resp.status;
@@ -7378,7 +7400,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
           // Deep recall: the corroborated article page may expose the author's publisher
           // contributor archive (JSON-LD sameAs) — walk it via capability dispatch.
           try {
-            const resp2 = await fetch(pub.url, {
+            const resp2 = await authorFetch(pub.url, {
               headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
             });
             if (resp2.ok) {
@@ -10572,6 +10594,7 @@ async function enrichMultiAuthorWriter(
     displayName: rawAuthor,
     domain,
     homepageFinalUrl: null,
+    deadlineMs: params.deadlineMs,
     sameAs: Array.from(observedSameAs),
     xResumeCursors: params.xResumeCursors,
     xPriorCountedIds: params.xPriorCountedIds,
@@ -11157,7 +11180,7 @@ async function enrichPersonalSiteAuthor(
     signals.indexPageUrls,
     domain,
     displayName !== domain ? displayName : null,
-    { isPersonalSite: true, authorName: displayName, resumeCursor: params.substackResumeCursor ?? null }
+    { isPersonalSite: true, authorName: displayName, deadlineMs: params.deadlineMs, resumeCursor: params.substackResumeCursor ?? null }
   );
   fetchedPageUrls.push(...htmlIndex.fetchedUrls);
   nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
@@ -11440,6 +11463,7 @@ export async function enrichAuthorAndPersist(
       if (typeof url !== "string") continue;
       if (!/\/api\/v1\/archive/.test(url)) continue;
       try {
+        if (normalizeRegistryDomain(new URL(url).hostname) !== domain) continue;
         const cursor = new URL(url).searchParams.get("cursor");
         if (cursor) return cursor;
       } catch {
@@ -11919,7 +11943,7 @@ export async function fetchIncrementalArchivePage(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PAGE_FETCH_TIMEOUT_MS);
   try {
-    const resp = await fetch(cleanUrl, {
+    const resp = await authorFetch(cleanUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -13022,7 +13046,7 @@ export async function handleAuthorEnrichQueue(
   messages: ReadonlyArray<Message<AuthorEnrichQueueMessage>>,
   env: AuthorResolveEnv,
   ctx?: ExecutionContext,
-  options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number }
+  options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number; onMessageElapsed?: (body: AuthorEnrichQueueMessage, ms: number) => void }
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
   return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx, deadlineMs) => {
     const resolveEnv = authorResolveEnvironmentForQueueTrigger(regEnv as AuthorResolveEnv, msg.trigger, {
@@ -13034,25 +13058,6 @@ export async function handleAuthorEnrichQueue(
     // become reschedule, never duplicate concurrent read-merge-write enrichment. Contention
     // throws into the batch retry path (production-shaped requeue). Freshness (30min) bounds
     // crash residue so a dead worker never permanently suppresses revalidation.
-    // Checkpoint idempotency: at-least-once delivery can surface stale or duplicate
-    // deadline-continuation messages after the ledger has advanced or drained. Compare the
-    // message fingerprint against the CURRENT exact ledger fingerprint; mismatch (or a
-    // drained ledger) means this delivery is obsolete — return without enriching, before
-    // any lease acquisition or upstream work. A matching fingerprint falls through to the
-    // normal lease/enrichment path, so exactly one live continuation runs per checkpoint.
-    if (msg.trigger === "deadline_continuation" && typeof msg.continuationCheckpoint === "string" && resolveEnv.CONTENT_BUCKET) {
-      const preLookup = await lookupAuthorRegistry(resolveEnv, {
-        authorId: msg.authorId,
-        domain: msg.domain,
-        authorName: msg.authorName,
-        handle: msg.handle,
-      }).catch(() => null);
-      const currentLedger = Array.isArray(preLookup?.record?.next_archive_urls) ? preLookup.record.next_archive_urls : [];
-      const currentFingerprint = currentLedger.length > 0 ? await continuationLedgerFingerprint(currentLedger) : null;
-      if (!currentFingerprint || currentFingerprint !== msg.continuationCheckpoint) {
-        return;
-      }
-    }
     const leaseToken = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
     const leaseKeyId = msg.authorId ?? (await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null));
     const leaseKey = `authors/enrich-leases/v1/${leaseKeyId}.json`;
@@ -13086,16 +13091,32 @@ export async function handleAuthorEnrichQueue(
       if (rb && rb.token === leaseToken) await leaseBucket.delete(leaseKey).catch(() => {});
     };
     try {
+    let currentLedger: string[] = [];
+    // Recheck under the lease so a concurrent advance cannot race admission.
+    if (msg.trigger === "deadline_continuation" && typeof msg.continuationCheckpoint === "string" && resolveEnv.CONTENT_BUCKET) {
+      const preLookup = await lookupAuthorRegistry(resolveEnv, {
+        authorId: msg.authorId,
+        domain: msg.domain,
+        authorName: msg.authorName,
+        handle: msg.handle,
+      });
+      currentLedger = Array.isArray(preLookup?.record?.next_archive_urls) ? preLookup.record.next_archive_urls : [];
+      const currentFingerprint = currentLedger.length > 0 ? await continuationLedgerFingerprint(currentLedger) : null;
+      if (!currentFingerprint || currentFingerprint !== msg.continuationCheckpoint) {
+        return;
+      }
+    }
     // Skip redundant re-enrichment when a fresh (<24h) Registry record already exists.
     // Manual force-refresh jobs bypass this check, but strategy-upgrade incomplete revalidation
     // must still stop if a concurrent run has already written a current-version terminal record.
-    if ((!msg.forceRefresh || msg.trigger === "incomplete_revalidate") && resolveEnv.CONTENT_BUCKET) {
+    if (msg.trigger !== "deadline_continuation" && (!msg.forceRefresh || msg.trigger === "incomplete_revalidate") && resolveEnv.CONTENT_BUCKET) {
       const existing = await lookupAuthorRegistry(resolveEnv, {
         authorId: msg.authorId,
         domain: msg.domain,
         authorName: msg.authorName,
         handle: msg.handle,
       });
+      currentLedger = existing.record?.next_archive_urls || [];
       if (existing.hit && existing.isFresh && existing.record) {
         const needsIncompleteBackfill = shouldRevalidateIncompleteAuthorRecord(existing.record);
         if (msg.trigger === "incomplete_revalidate") {
@@ -13113,7 +13134,7 @@ export async function handleAuthorEnrichQueue(
       }
     }
 
-    await enrichAuthorAndPersist(
+    await withAuthorBudget(deadlineMs!, () => enrichAuthorAndPersist(
       {
         domain: msg.domain,
         authorName: msg.authorName,
@@ -13130,16 +13151,8 @@ export async function handleAuthorEnrichQueue(
       resolveEnv,
       execCtx,
       resolveEnv.PUBLIC_API_ORIGIN || null
-    );
+    ), currentLedger);
 
-    // Deadline-continuation chaining: if this chunk hit the invocation wall clock and
-    // the persisted ledger still carries resumable continuation state, enqueue the exact
-    // continuation NOW (small delay) rather than waiting for the 30-minute incomplete
-    // revalidation wave. Terminal exhaustion leaves an empty ledger and chains nothing.
-    // Loop safety: the checkpoint fingerprint is the drained ledger state itself — a chunk
-    // that makes no progress persists an identical ledger, but page/transport-level retry
-    // budgets inside the walk eventually convert stuck cursors into terminal or
-    // transport-incomplete states rather than infinite identical continuation.
     // Semantic chaining: whenever the persisted record still carries an open continuation
     // ledger, the work is definitionally unfinished — chain the next chunk immediately
     // instead of waiting for the 30-minute revalidation fallback. This is not gated on
@@ -13153,7 +13166,7 @@ export async function handleAuthorEnrichQueue(
         domain: msg.domain,
         authorName: msg.authorName,
         handle: msg.handle,
-      }).catch(() => null);
+      });
       const ledger = Array.isArray(ledgerLookup?.record?.next_archive_urls) ? ledgerLookup.record.next_archive_urls : [];
       if (ledgerLookup?.record && ledger.length > 0) {
         const checkpointFingerprint = await continuationLedgerFingerprint(ledger);
@@ -13162,23 +13175,24 @@ export async function handleAuthorEnrichQueue(
         // chain stops and the 30-minute incomplete revalidation wave resumes cadence —
         // the ledger is still open, so work is never lost, only slowed.
         const nextDepth = (typeof msg.continuationDepth === "number" ? msg.continuationDepth : 0) + 1;
-        if (nextDepth <= 50) {
-        await enqueueAuthorDeadlineContinuation(resolveEnv, {
-          continuationDepth: nextDepth,
-          authorId: ledgerLookup.record.author_id,
-          domain: msg.domain,
-          authorName: msg.authorName,
-          articleUrl: msg.articleUrl ?? null,
-          handle: msg.handle ?? null,
-          profileUrl: msg.profileUrl ?? null,
-          homepageUrl: msg.homepageUrl ?? null,
-          feedUrl: msg.feedUrl ?? null,
-          seedFeedUrls: msg.seedFeedUrls ?? null,
-          seedArticleUrls: msg.seedArticleUrls ?? null,
-          disablePaidFallback: msg.disablePaidFallback === true,
-          checkpointFingerprint,
-          delaySeconds: 5,
-        }).catch(() => null);
+        if (nextDepth <= 50 && checkpointFingerprint !== msg.continuationCheckpoint) {
+          const sent = await enqueueAuthorDeadlineContinuation(resolveEnv, {
+            continuationDepth: nextDepth,
+            authorId: ledgerLookup.record.author_id,
+            domain: msg.domain,
+            authorName: msg.authorName,
+            articleUrl: msg.articleUrl ?? null,
+            handle: msg.handle ?? null,
+            profileUrl: msg.profileUrl ?? null,
+            homepageUrl: msg.homepageUrl ?? null,
+            feedUrl: msg.feedUrl ?? null,
+            seedFeedUrls: msg.seedFeedUrls ?? null,
+            seedArticleUrls: msg.seedArticleUrls ?? null,
+            disablePaidFallback: msg.trigger === "cold_start" || msg.disablePaidFallback === true,
+            checkpointFingerprint,
+            delaySeconds: 5,
+          });
+          if (!sent.enqueued && resolveEnv.IMPORT_QUEUE) throw new Error(sent.reason);
         }
       }
     }

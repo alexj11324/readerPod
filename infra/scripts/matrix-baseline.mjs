@@ -459,6 +459,7 @@ async function collectBaseline(seed) {
   {
     const external = loadExternalBaseline(seed);
     if (external) return external;
+    if (process.env.BASELINE_EXTERNAL_PATH) throw new Error("Missing pinned inventory for " + seed.name + "@" + seed.domain);
   }
   if (seed.domain === "x.com") return baselineX(seed);
   if (seed.domain.endsWith(".substack.com") || seed.domain === "substack.com") return baselineSubstack(seed);
@@ -898,8 +899,8 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   // normalized display-name slug. Explicit person id outranks display name only for
   // comparator-mechanics probes (synthetic keys, labeled comparator-only).
   const seedHandle = (seed.handle || "").toLowerCase();
-  const seedSlug = seedName.replace(/\s+/g, "-");
-  const seedKeyExact = `${seed.domain}::${seedHandle || seedSlug}`;
+
+  const seedKeyExact = keyOfSeed(seed);
   // Namesake collision guard: when multiple seeds in the same run resolve to the same
   // production key (same display-name slug on the same host, no distinguishing handle), the
   // name-derived composite is diagnostic-only — neither seed may inherit the catalog through
@@ -1146,7 +1147,7 @@ const costInstr = (() => {
 })();
 const cutoff = new Date().toISOString();
 const rows = [];
-const keyOfSeed = (s) => `${s.domain}::${(s.handle || "").toLowerCase() || s.name.trim().toLowerCase().replace(/\s+/g, "-")}`;
+const keyOfSeed = (s) => `${s.domain.replace(/^www\./, "")}::${(s.handle || "").toLowerCase() || s.name.trim().toLowerCase().replace(/\s+/g, "-")}`;
 const keyCollisionCounts = new Map();
 for (const s of seeds) {
   const k = keyOfSeed(s);
@@ -1159,7 +1160,8 @@ for (const seed of seeds) {
     const row = compare(seed, baseline, persisted, keyCollisionCounts.get(keyOfSeed(seed)) || 1);
     // Failure taxonomy + wall-clock per author row: diagnosable rather than numeric silence.
     const wf = baseline.walk_failure || null;
-    row.failure_class = wf === null ? "none"
+    row.failure_class = process.env.BASELINE_DYNAMIC === "1" && !row.match_verified && !row.match_ambiguous ? "discovery-miss"
+      : wf === null ? "none"
       : /429/.test(wf) ? "http_429"
       : /http_5\d\d/.test(wf) ? "http_5xx"
       : /cursor|chain/.test(wf) ? "chain_integrity"

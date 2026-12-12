@@ -163,10 +163,16 @@ describe("deadline-continuation chaining", () => {
         last_validated_at: nowIso,
         enrichment_status: "partial",
       });
-      // Negative wall-clock budget: chunk deadline is already in the past, so the
-      // post-enrichment deadline check fires exactly as it would at a real 15-minute exit.
+      // Deliver immediately while the producer still owns the lease.
+      const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, GOOGLE_NEWS_RECALL_ENABLED: "false" };
+      const seedFeedUrls = ["https://" + baseBody.domain + "/feed"];
+      let contention;
+      queue.send = async (body) => {
+        queue.sent.push(body);
+        contention = await handleAuthorEnrichQueue([mkMsg(body)], env);
+      };
       const result = await handleAuthorEnrichQueue(
-        [mkMsg({ ...baseBody, trigger: "cold_start", authorId })],
+        [mkMsg({ ...baseBody, trigger: "cold_start", authorId, seedFeedUrls })],
         { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, GOOGLE_NEWS_RECALL_ENABLED: "false" },
         createWaitUntilCtx(),
         { wallClockBudgetMs: 500, startReserveMs: 50, chunkStopReserveMs: 100 }
@@ -179,7 +185,22 @@ describe("deadline-continuation chaining", () => {
       assert.equal(continuations.length, 1, "exactly one continuation enqueued for the open ledger");
       assert.equal(typeof continuations[0].continuationCheckpoint, "string");
       assert.ok(continuations[0].continuationCheckpoint.length >= 16, "checkpoint fingerprint present");
-      assert.equal(continuations[0].domain, baseBody.domain);
+      const next = continuations[0];
+      assert.equal(next.domain, baseBody.domain);
+      assert.equal(next.disablePaidFallback, true);
+      assert.deepEqual(next.seedFeedUrls, seedFeedUrls);
+      assert.equal(contention.retried, 1);
+      let requests = 0;
+      globalThis.fetch = async () => { requests++; return new Response(null, { status: 404 }); };
+      const resumed = await handleAuthorEnrichQueue([mkMsg(next)], env);
+      assert.equal(resumed.succeeded, 1);
+      assert.ok(requests > 0);
+      assert.equal(queue.sent.length, 1, "unchanged checkpoint cannot hot-loop");
+      requests = 0;
+      const stale = { ...next, continuationCheckpoint: "0".repeat(32) };
+      const duplicate = await handleAuthorEnrichQueue([mkMsg(stale), mkMsg(stale)], env);
+      assert.equal(duplicate.succeeded, 2);
+      assert.equal(requests, 0);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -236,4 +257,58 @@ describe("deadline-continuation chaining", () => {
       globalThis.fetch = origFetch;
     }
   });
+});
+
+import { discoverHtmlIndexArticlesWithPagination } from "../authors.ts";
+import { withAuthorBudget } from "../author-budget.ts";
+import { runColdStartAuthorSelection } from "../author-cold-start.ts";
+
+it("drops poison before admission and retries only valid work", async () => {
+  const result = await processAuthorEnrichQueueBatch([
+    mkMsg({ ...baseBody, domain: 7 }),
+    mkMsg({ ...baseBody, trigger: "deadline_continuation" }),
+    mkMsg({ ...baseBody, seedFeedUrls: [7] }),
+    mkMsg(baseBody),
+  ], {}, undefined, async () => assert.fail(), { wallClockBudgetMs: 0 });
+  assert.deepEqual(result, { processed: 4, dropped: 3, succeeded: 0, retried: 1 });
+});
+
+it("resumes exactly at the same-origin WordPress checkpoint and stops before the next page", async (t) => {
+  const origin = "https://writer.example";
+  const pages = [];
+  const options = { deadlineMs: Date.now() + 5000 };
+  t.mock.method(globalThis, "fetch", async (input) => {
+    pages.push(new URL(input).searchParams.get("page"));
+    options.deadlineMs = 0;
+    return Response.json([], { headers: { "x-wp-totalpages": "12" } });
+  });
+  const result = await withAuthorBudget(Date.now() + 5000, () =>
+    discoverHtmlIndexArticlesWithPagination(origin, null, [], "writer.example", null, options),
+    ["https://other.example/wp-json/wp/v2/posts?page=2", origin + "/wp-json/wp/v2/posts?page=7"]);
+  assert.deepEqual(pages, ["7"]);
+  assert.ok(result.nextArchiveUrls.some((url) => url.includes("page=8")));
+});
+
+it("does no network work after deadline and retains the exact Substack cursor", async (t) => {
+  const transport = t.mock.method(globalThis, "fetch", async () => assert.fail());
+  const result = await discoverHtmlIndexArticlesWithPagination("https://writer.substack.com",
+    null, [], "writer.substack.com", null, { deadlineMs: 0, resumeCursor: "next/7" });
+  assert.equal(transport.mock.callCount(), 0);
+  assert.ok(result.nextArchiveUrls.some((url) => new URL(url).searchParams.get("cursor") === "next/7"));
+});
+
+it("degrades expired harvesting into explicit source and category gaps", async () => {
+  let requests = 0;
+  const report = await runColdStartAuthorSelection({ CONTENT_BUCKET: createCasMemoryR2() }, {
+    invocationDeadlineMs: Date.now(),
+    fetchImpl: async () => { requests++; throw new Error("outside budget"); },
+    includeTraditionalSitemaps: false, includeBlueskyStarterPacks: false,
+    includeXWorkMind: false, includeSubstack: false, includeSubstackReads: false,
+    includeHackerBlogPosts: false, includeBlogroll: false, includeLongreads: false,
+    includeAlDaily: false, includeMedium: false, includeFlipboard: false,
+  });
+  assert.equal(requests, 0);
+  assert.ok(report.input_errors.includes("kagi_small_web:harvest_deadline"));
+  assert.equal(report.queued_count, 0);
+  assert.deepEqual(report.quota_gaps, report.quota_targets);
 });

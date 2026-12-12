@@ -1,3 +1,4 @@
+import { authorFetch } from "./author-budget";
 /**
  * Author Registry V2 — Layer 3: Persistent Author Registry, R2 Avatar Mirror/CDN,
  * Deterministic UUID v5 author_id, Jev Identity Disambiguation, Django Postgres Sync,
@@ -2615,7 +2616,7 @@ export async function mirrorAuthorAvatarToR2(
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? AVATAR_FETCH_TIMEOUT_MS);
 
   try {
-    const resp = await fetch(cleanUrl, {
+    const resp = await authorFetch(cleanUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -3024,7 +3025,7 @@ export function scheduleDjangoAuthorSync(
       }
 
       if (backendOrigin) {
-        const resp = await fetch(`${backendOrigin}/v1/authors/upsert`, {
+        const resp = await authorFetch(`${backendOrigin}/v1/authors/upsert`, {
           method: "POST",
           signal: controller.signal,
           headers,
@@ -3297,7 +3298,7 @@ export async function processAuthorEnrichQueueBatch(
     ctx?: ExecutionContext,
     deadlineMs?: number
   ) => Promise<void>,
-  options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number }
+  options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number; onMessageElapsed?: (body: AuthorEnrichQueueMessage, ms: number) => void }
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
   let processed = 0;
   let succeeded = 0;
@@ -3314,7 +3315,16 @@ export async function processAuthorEnrichQueueBatch(
     // Malformed/poison messages must be validated BEFORE admission control: a poison
     // message is never resumable work, so it is acked/dropped regardless of budget state
     // rather than retried forever near the invocation deadline.
-    if (!body || body.kind !== "author_enrich" || !body.domain) {
+    if (!body || body.kind !== "author_enrich" ||
+        typeof body.domain !== "string" || !normalizeRegistryDomain(body.domain) ||
+        typeof body.authorName !== "string" || (!body.authorName.trim() && !body.handle) ||
+        [body.authorId, body.handle, body.articleUrl, body.profileUrl, body.homepageUrl, body.feedUrl]
+          .some((value) => value != null && typeof value !== "string") ||
+        [body.seedFeedUrls, body.seedArticleUrls].some((urls) =>
+          urls != null && (!Array.isArray(urls) || urls.some((url) => typeof url !== "string"))) ||
+        (body.trigger === "deadline_continuation" &&
+          (typeof body.continuationCheckpoint !== "string" || !/^[a-f0-9]{32}$/.test(body.continuationCheckpoint) ||
+           !Number.isInteger(body.continuationDepth) || body.continuationDepth! < 1 || body.continuationDepth! > 50))) {
       message.ack();
       dropped += 1;
       continue;
@@ -3327,6 +3337,7 @@ export async function processAuthorEnrichQueueBatch(
       retried += 1;
       continue;
     }
+    const messageStart = Date.now();
     const chunkDeadlineMs = invocationDeadlineMs - chunkStopReserveMs;
 
     try {
@@ -3344,6 +3355,8 @@ export async function processAuthorEnrichQueueBatch(
         message.retry({ delaySeconds: Math.min(300, 30 * attempts) });
         retried += 1;
       }
+    } finally {
+      options?.onMessageElapsed?.(body, Date.now() - messageStart);
     }
   }
 
@@ -3421,7 +3434,7 @@ export async function fetchFreePodcastEpisodesForAuthor(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(endpoint, {
+    const resp = await authorFetch(endpoint, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,

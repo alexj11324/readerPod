@@ -1,3 +1,4 @@
+import { authorFetch } from "./author-budget";
 /**
  * Author Registry V2 — Layer 1: Open-Source RSSHub / RSSHub Radar / Native RSS Discovery
  *
@@ -1310,7 +1311,7 @@ export async function loadRssHubRadarRules(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), RADAR_FETCH_TIMEOUT_MS);
   try {
-    const resp = await fetch(`${transport.baseUrl}/api/radar/rules`, {
+    const resp = await authorFetch(`${transport.baseUrl}/api/radar/rules`, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -1425,7 +1426,7 @@ export async function fetchAndParseFeed(
       if (isOriginThrottleOpen(currentUrl)) return null;
       const resp = await withOriginConcurrency(currentUrl, () => {
         armTimeout();
-        return fetch(currentUrl, {
+        return authorFetch(currentUrl, {
           method: "GET",
           redirect: "manual",
           signal: controller.signal,
@@ -2211,7 +2212,7 @@ async function resolveSubstackPublicationHomepage(sourceUrl: string): Promise<st
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROFILE_PROBE_TIMEOUT_MS);
   try {
-    const response = await fetch(sourceUrl, {
+    const response = await authorFetch(sourceUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,

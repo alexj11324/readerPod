@@ -3467,6 +3467,7 @@ export default {
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
+    const authorDeadline = Date.now() + 900_000;
     const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
     const authorEnrichMessages: Message<AuthorEnrichQueueMessage>[] = [];
     const authorColdStartMessages: Message<AuthorColdStartQueueMessage>[] = [];
@@ -3507,7 +3508,7 @@ export default {
     // First-1,000-author cold-start orchestration is itself queue-backed because source
     // harvesting is a long-running operator job; it fans out author_enrich messages.
     if (authorColdStartMessages.length > 0) {
-      await handleAuthorColdStartQueue(authorColdStartMessages, env);
+      await handleAuthorColdStartQueue(authorColdStartMessages, env, authorDeadline);
     }
 
     // Author Registry V2 async metadata/avatar/bibliography enrichment (`kind: "author_enrich"`).
@@ -3518,7 +3519,7 @@ export default {
         ? { ...env, RSSHUB_KEEP_WARM: true }
         : env;
       try {
-        await handleAuthorEnrichQueue(authorEnrichMessages, authorBatchEnv, ctx);
+        await handleAuthorEnrichQueue(authorEnrichMessages, authorBatchEnv, ctx, { wallClockBudgetMs: authorDeadline - Date.now() });
       } finally {
         if (useRssHubContainerBatch) {
           await stopRssHubContainer(env).catch(() => {});

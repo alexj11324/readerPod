@@ -1,3 +1,4 @@
+import { authorDelay, boundedAuthorFetch, withAuthorBudget } from "./author-budget";
 import { getContainer } from "@cloudflare/containers";
 import { parseHTML } from "linkedom/worker";
 
@@ -40,7 +41,7 @@ const COLD_START_INCOMPLETE_REVALIDATE_DELAY_SECONDS = 30 * 60;
 
 type ColdStartEnrichJob = Parameters<typeof enqueueAuthorEnrichJob>[1];
 
-async function enqueueColdStartInitialAndRevalidate(
+export async function enqueueColdStartInitialAndRevalidate(
   env: AuthorRegistryEnv | undefined,
   job: ColdStartEnrichJob
 ): Promise<Awaited<ReturnType<typeof enqueueAuthorEnrichJob>>> {
@@ -955,7 +956,7 @@ async function fetchSubstackJson(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (throttleState && throttleState.minIntervalMs > 0) {
       const waitMs = Math.max(0, throttleState.nextAt - Date.now());
-      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      if (waitMs > 0) await authorDelay(waitMs);
       throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
     }
     requestCounts.substack_api = (requestCounts.substack_api || 0) + 1;
@@ -1545,7 +1546,7 @@ async function fetchTextWithThrottle(
 ): Promise<{ status: number; text: string }> {
   if (throttleState.minIntervalMs > 0) {
     const waitMs = Math.max(0, throttleState.nextAt - Date.now());
-    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    if (waitMs > 0) await authorDelay(waitMs);
     throttleState.nextAt = Date.now() + throttleState.minIntervalMs;
   }
   const resp = await fetchImpl(url, {
@@ -3115,7 +3116,7 @@ async function fetchMediumOriginText(
       if (throttleState.deadlineAtMs && Date.now() + waitMs >= throttleState.deadlineAtMs) {
         throw new Error("medium_time_budget_exhausted");
       }
-      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      if (waitMs > 0) await authorDelay(waitMs);
       if (throttleState.serverDirectedCooldown) {
         throttleState.minIntervalMs = throttleState.baseIntervalMs || throttleState.minIntervalMs;
         throttleState.serverDirectedCooldown = false;
@@ -4009,6 +4010,7 @@ export async function runColdStartAuthorSelection(
     fetchImpl?: FetchLike;
     nowIso?: string;
     runId?: string;
+    invocationDeadlineMs?: number;
   } = {}
 ): Promise<ColdStartManifest> {
   const nowIso = options.nowIso || new Date().toISOString();
@@ -4019,12 +4021,30 @@ export async function runColdStartAuthorSelection(
   const rawCandidates: ColdStartCandidate[] = [];
   const rejectedInputs: ColdStartCandidateRejection[] = [];
   const sourceDurationMs: Record<string, number> = {};
+  const deadline = options.invocationDeadlineMs ?? Date.now() + 900_000;
+  const harvestEnd = deadline - 180_000;
+  const selectionEnd = deadline - 60_000;
   const timedHarvest = async <T>(name: string, promise: Promise<T>): Promise<T> => {
     const startedAt = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await promise;
+      // Only read-only source tasks may be abandoned. Registry and queue writes
+      // below always settle before manifest publication.
+      return await Promise.race([promise, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("harvest_deadline")), Math.max(0, harvestEnd - startedAt));
+      })]);
     } finally {
+      clearTimeout(timer);
       sourceDurationMs[name] = Date.now() - startedAt;
+      if (Date.now() >= harvestEnd) inputErrors.push(name + ":harvest_deadline");
+    }
+  };
+  const timedSource = async <T>(name: string, promise: Promise<T>) => {
+    try {
+      return await timedHarvest(name, promise);
+    } catch (error) {
+      if (Date.now() < harvestEnd && !(error instanceof Error && error.message === "harvest_deadline")) throw error;
+      return { candidates: [], errors: ["harvest_deadline"], rejected: [] };
     }
   };
 
@@ -4037,153 +4057,156 @@ export async function runColdStartAuthorSelection(
     includeChannel === false
       ? { candidates: [...candidates], ledger_reuse_count: 0 }
       : recallColdStartSourceWithLedger(env, sourceName, candidates, nowIso);
-  const catalogTask = backendConfigured(env)
-    ? timedHarvest("existing_catalog", fetchCatalogColdStartCandidates(env, options.catalogLimit ?? 2000, requestCounts))
-        .then((value) => ({ value, error: null as unknown }))
-        .catch((error: unknown) => ({ value: null, error }))
-    : Promise.resolve({ value: null, error: new Error("missing_django_backend") });
-  const sourceDirectoryTask = backendConfigured(env)
-    ? timedHarvest("curated_source_directory", (async () => {
-        requestCounts.django_source_directory = (requestCounts.django_source_directory || 0) + 1;
-        return fetchDiscoverCatalogSourceDirectory(env);
-      })())
-        .then((value) => ({ value, error: null as unknown }))
-        .catch((error: unknown) => ({ value: null, error }))
-    : Promise.resolve({ value: null, error: new Error("missing_django_backend") });
-  const traditionalTask = options.includeTraditionalSitemaps !== false
-    ? timedHarvest("traditional_media_sitemaps", fetchTraditionalMediaSitemapCandidates({
-        maxProfilesPerSource: options.traditionalMaxProfilesPerSource,
-        minIntervalMs: options.traditionalMinIntervalMs,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const flipboardTask = options.includeFlipboard !== false
-    ? timedHarvest("flipboard", fetchFlipboardCandidates({
-        maxArticles: options.flipboardMaxArticles,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const blueskyTask = options.includeBlueskyStarterPacks !== false
-    ? timedHarvest("bluesky_starter_packs", fetchBlueskyStarterPackCandidates({
-        maxEntries: options.blueskyMaxEntries,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const xworkmindTask = options.includeXWorkMind !== false
-    ? timedHarvest("xworkmind", fetchXWorkMindArticleCandidates({
-        maxEntriesPerSort: options.xworkmindMaxEntriesPerSort,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const substackTask = options.includeSubstack !== false
-    ? timedHarvest("substack_leaderboard", fetchSubstackLeaderboardCandidates({
-        maxCategories: options.substackMaxCategories,
-        maxPagesPerCategory: options.substackMaxPagesPerCategory,
-        minIntervalMs: options.substackMinIntervalMs,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const substackReadsTask = options.includeSubstackReads !== false
-    ? timedHarvest("substack_reads", fetchSubstackReadsCandidates({
-        maxEntries: options.substackReadsMaxEntries,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const hackerBlogPostsTask = options.includeHackerBlogPosts !== false
-    ? timedHarvest("hacker_blog_posts", fetchHackerBlogPostsCandidates({
-        maxEntries: options.hackerBlogPostsMaxEntries,
-        minIntervalMs: options.hackerBlogPostsMinIntervalMs,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const blogrollTask = options.includeBlogroll !== false
-    ? timedHarvest("blogroll", fetchBlogrollCandidates({
-        maxEntries: options.blogrollMaxEntries,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const longreadsTask = options.includeLongreads !== false
-    ? timedHarvest("longreads", fetchLongreadsCandidates({
-        maxArticles: options.longreadsMaxArticles,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const alDailyTask = options.includeAlDaily !== false
-    ? timedHarvest("al_daily", fetchAlDailyCandidates({
-        maxArticles: options.alDailyMaxArticles,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const kagiTask = options.includeKagiSmallWeb !== false
-    ? timedHarvest("kagi_small_web", fetchKagiSmallWebCandidates({
-        maxEntries: options.kagiMaxEntries,
-        maxAuthors: options.kagiMaxAuthors,
-        fetchImpl: options.fetchImpl,
-        requestCounts,
-        nowIso,
-      }))
-    : Promise.resolve(emptyHarvest);
-  const mediumTask = options.includeMedium !== false
-    ? (async () => {
-        // Medium topic HTML and tag RSS are the same rate-limited origin, so harvest them
-        // sequentially inside one logical source task rather than racing two origin throttlers.
-        const editorial = options.includeMediumEditorial !== false
-          ? await timedHarvest("medium_editorial_curation", fetchMediumEditorialCandidates({
-              maxTags: options.mediumEditorialMaxTags,
-              minIntervalMs: options.mediumMinIntervalMs,
-              fetchImpl: options.fetchImpl,
-              requestCounts,
-              nowIso,
-            }))
-          : emptyHarvest;
-        const tagRss = await timedHarvest("medium_tag_rss", fetchMediumTagCandidates({
-          maxTags: options.mediumMaxTags,
-          minIntervalMs: options.mediumMinIntervalMs,
-          maxDurationMs: options.mediumMaxDurationMs,
-          fetchImpl: options.fetchImpl,
+  const [catalogResult, sourceDirectoryResult, traditional, flipboard, bluesky, xworkmind, substack, substackReads, hackerBlogPosts, blogroll, longreads, alDaily, kagi, medium] = await withAuthorBudget(harvestEnd, async () => {
+    const fetchImpl = boundedAuthorFetch(options.fetchImpl || fetch);
+    const catalogTask = backendConfigured(env)
+      ? timedHarvest("existing_catalog", fetchCatalogColdStartCandidates(env, options.catalogLimit ?? 2000, requestCounts))
+          .then((value) => ({ value, error: null as unknown }))
+          .catch((error: unknown) => ({ value: null, error }))
+      : Promise.resolve({ value: null, error: new Error("missing_django_backend") });
+    const sourceDirectoryTask = backendConfigured(env)
+      ? timedHarvest("curated_source_directory", (async () => {
+          requestCounts.django_source_directory = (requestCounts.django_source_directory || 0) + 1;
+          return fetchDiscoverCatalogSourceDirectory(env);
+        })())
+          .then((value) => ({ value, error: null as unknown }))
+          .catch((error: unknown) => ({ value: null, error }))
+      : Promise.resolve({ value: null, error: new Error("missing_django_backend") });
+    const traditionalTask = options.includeTraditionalSitemaps !== false
+      ? timedSource("traditional_media_sitemaps", fetchTraditionalMediaSitemapCandidates({
+          maxProfilesPerSource: options.traditionalMaxProfilesPerSource,
+          minIntervalMs: options.traditionalMinIntervalMs,
+          fetchImpl,
           requestCounts,
           nowIso,
-        }));
-        return { editorial, tagRss };
-      })()
-    : Promise.resolve({ editorial: emptyHarvest, tagRss: emptyHarvest });
+        }))
+      : Promise.resolve(emptyHarvest);
+    const flipboardTask = options.includeFlipboard !== false
+      ? timedSource("flipboard", fetchFlipboardCandidates({
+          maxArticles: options.flipboardMaxArticles,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const blueskyTask = options.includeBlueskyStarterPacks !== false
+      ? timedSource("bluesky_starter_packs", fetchBlueskyStarterPackCandidates({
+          maxEntries: options.blueskyMaxEntries,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const xworkmindTask = options.includeXWorkMind !== false
+      ? timedSource("xworkmind", fetchXWorkMindArticleCandidates({
+          maxEntriesPerSort: options.xworkmindMaxEntriesPerSort,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const substackTask = options.includeSubstack !== false
+      ? timedSource("substack_leaderboard", fetchSubstackLeaderboardCandidates({
+          maxCategories: options.substackMaxCategories,
+          maxPagesPerCategory: options.substackMaxPagesPerCategory,
+          minIntervalMs: options.substackMinIntervalMs,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const substackReadsTask = options.includeSubstackReads !== false
+      ? timedSource("substack_reads", fetchSubstackReadsCandidates({
+          maxEntries: options.substackReadsMaxEntries,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const hackerBlogPostsTask = options.includeHackerBlogPosts !== false
+      ? timedSource("hacker_blog_posts", fetchHackerBlogPostsCandidates({
+          maxEntries: options.hackerBlogPostsMaxEntries,
+          minIntervalMs: options.hackerBlogPostsMinIntervalMs,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const blogrollTask = options.includeBlogroll !== false
+      ? timedSource("blogroll", fetchBlogrollCandidates({
+          maxEntries: options.blogrollMaxEntries,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const longreadsTask = options.includeLongreads !== false
+      ? timedSource("longreads", fetchLongreadsCandidates({
+          maxArticles: options.longreadsMaxArticles,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const alDailyTask = options.includeAlDaily !== false
+      ? timedSource("al_daily", fetchAlDailyCandidates({
+          maxArticles: options.alDailyMaxArticles,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const kagiTask = options.includeKagiSmallWeb !== false
+      ? timedSource("kagi_small_web", fetchKagiSmallWebCandidates({
+          maxEntries: options.kagiMaxEntries,
+          maxAuthors: options.kagiMaxAuthors,
+          fetchImpl,
+          requestCounts,
+          nowIso,
+        }))
+      : Promise.resolve(emptyHarvest);
+    const mediumTask = options.includeMedium !== false
+      ? (async () => {
+          // Medium topic HTML and tag RSS are the same rate-limited origin, so harvest them
+          // sequentially inside one logical source task rather than racing two origin throttlers.
+          const editorial = options.includeMediumEditorial !== false
+            ? await timedSource("medium_editorial_curation", fetchMediumEditorialCandidates({
+                maxTags: options.mediumEditorialMaxTags,
+                minIntervalMs: options.mediumMinIntervalMs,
+                fetchImpl,
+                requestCounts,
+                nowIso,
+              }))
+            : emptyHarvest;
+          const tagRss = await timedSource("medium_tag_rss", fetchMediumTagCandidates({
+            maxTags: options.mediumMaxTags,
+            minIntervalMs: options.mediumMinIntervalMs,
+            maxDurationMs: options.mediumMaxDurationMs,
+            fetchImpl,
+            requestCounts,
+            nowIso,
+          }));
+          return { editorial, tagRss };
+        })()
+      : Promise.resolve({ editorial: emptyHarvest, tagRss: emptyHarvest });
 
-  const [catalogResult, sourceDirectoryResult, traditional, flipboard, bluesky, xworkmind, substack, substackReads, hackerBlogPosts, blogroll, longreads, alDaily, kagi, medium] = await Promise.all([
-    catalogTask,
-    sourceDirectoryTask,
-    traditionalTask,
-    flipboardTask,
-    blueskyTask,
-    xworkmindTask,
-    substackTask,
-    substackReadsTask,
-    hackerBlogPostsTask,
-    blogrollTask,
-    longreadsTask,
-    alDailyTask,
-    kagiTask,
-    mediumTask,
-  ]);
+    return Promise.all([
+      catalogTask,
+      sourceDirectoryTask,
+      traditionalTask,
+      flipboardTask,
+      blueskyTask,
+      xworkmindTask,
+      substackTask,
+      substackReadsTask,
+      hackerBlogPostsTask,
+      blogrollTask,
+      longreadsTask,
+      alDailyTask,
+      kagiTask,
+      mediumTask,
+    ]);
+  });
   for (const name of ["existing_catalog", "curated_source_directory", "traditional_media_sitemaps", "flipboard", "bluesky_starter_packs", "xworkmind", "substack_leaderboard", "substack_reads", "hacker_blog_posts", "blogroll", "longreads", "al_daily", "kagi_small_web", "medium_editorial_curation", "medium_tag_rss"]) {
     sourceDurationMs[name] = sourceDurationMs[name] || 0;
   }
@@ -4324,6 +4347,7 @@ export async function runColdStartAuthorSelection(
     .sort((a, b) => a.input_priority - b.input_priority || a.seed_key.localeCompare(b.seed_key));
   const registryLookups = new Map<string, Awaited<ReturnType<typeof lookupAuthorRegistry>>>();
   await mapWithConcurrency(candidatePool, 8, async (candidate) => {
+    if (Date.now() >= selectionEnd - 60_000) return;
     const lookup = await lookupAuthorRegistry(env, {
       domain: candidate.primary_domain,
       authorName: candidate.author_name,
@@ -4385,6 +4409,10 @@ export async function runColdStartAuthorSelection(
   const categoryCounts: Record<string, number> = {};
 
   while (candidatePool.length > 0 && effectiveSelections < maxSelections) {
+    if (Date.now() >= selectionEnd) {
+      inputErrors.push("selection:deadline_remaining_candidates=" + candidatePool.length);
+      break;
+    }
     const preferredCategory = CATEGORY_ORDER.find(
       (category) =>
         (categoryCounts[category] || 0) < (selection.quota_targets[category] || 0) &&
@@ -4648,11 +4676,16 @@ function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL)
 
 export async function processAuthorColdStartQueueMessage(
   message: Message<AuthorColdStartQueueMessage>,
-  env: AuthorRegistryEnv
+  env: AuthorRegistryEnv,
+  invocationDeadlineMs = Date.now() + 900_000
 ): Promise<void> {
   const body = message.body;
   if (!body || body.kind !== "author_cold_start" || !body.runId) {
     message.ack();
+    return;
+  }
+  if (Date.now() + 180_000 >= invocationDeadlineMs) {
+    message.retry({ delaySeconds: 30 });
     return;
   }
   const bucket = env.CONTENT_BUCKET;
@@ -4666,6 +4699,7 @@ export async function processAuthorColdStartQueueMessage(
   try {
     const manifest = await runColdStartAuthorSelection(env, {
       ...(body.options || {}),
+      invocationDeadlineMs,
       runId: body.runId,
     });
     const completedAt = new Date().toISOString();
@@ -4700,10 +4734,11 @@ export async function processAuthorColdStartQueueMessage(
 
 export async function handleAuthorColdStartQueue(
   messages: ReadonlyArray<Message<AuthorColdStartQueueMessage>>,
-  env: AuthorRegistryEnv
+  env: AuthorRegistryEnv,
+  invocationDeadlineMs = Date.now() + 900_000
 ): Promise<void> {
   for (const message of messages) {
-    await processAuthorColdStartQueueMessage(message, env);
+    await processAuthorColdStartQueueMessage(message, env, invocationDeadlineMs);
   }
 }
 

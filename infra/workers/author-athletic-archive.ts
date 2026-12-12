@@ -1,3 +1,4 @@
+import { authorFetch } from "./author-budget";
 // The Athletic internal GraphQL deep archive adapter (Issue #12 v1).
 //
 // Public internal GraphQL — no login/cookie/api key. feedMulligan pagination:
@@ -73,7 +74,7 @@ export async function walkAthleticAuthorArchive(options: {
   failure: string | null;
   totalCount: number | null;
 }> {
-  const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const target = normName(options.authorDisplayName);
   const maxPages = options.maxPages ?? 120;
   const seen = new Set<string>();

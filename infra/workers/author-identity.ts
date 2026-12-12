@@ -1,3 +1,4 @@
+import { authorFetch } from "./author-budget";
 export interface WikidataAuthorIdentity {
   qid: string;
   label: string;
@@ -130,7 +131,7 @@ async function fetchWikidataJson(params: Record<string, string>): Promise<unknow
   const timer = setTimeout(() => controller.abort(), WIKIDATA_TIMEOUT_MS);
   try {
     const url = `${WIKIDATA_API_URL}?${new URLSearchParams({ format: "json", ...params }).toString()}`;
-    const response = await fetch(url, {
+    const response = await authorFetch(url, {
       headers: {
         accept: "application/json",
         "user-agent": WIKIDATA_USER_AGENT,

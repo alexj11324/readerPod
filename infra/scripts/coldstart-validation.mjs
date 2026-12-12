@@ -24,10 +24,12 @@ import { createHash } from "node:crypto";
 //                              (default "cold_start"; use "incomplete_revalidate" for retry waves).
 
 import fs from "node:fs";
+import { authorRegistryByCompositeKey } from "../workers/author-registry.ts";
 import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
   buildColdStartAdmissionReport,
   processAuthorColdStartQueueMessage,
+  enqueueColdStartInitialAndRevalidate,
 } from "../workers/author-cold-start.ts";
 import { handleAuthorEnrichQueue, substackWalkTelemetryByDomain } from "../workers/authors.ts";
 
@@ -155,7 +157,6 @@ const fetchStats = {
   elapsed_ms_total: 0,
 };
 const perSeedEnrichMs = new Map(); // seedKey -> elapsed wall-clock ms (last attempt)
-let activeSeedKey = null; // attribution scope for per-seed fetch time (single-threaded await chain)
 const _origFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const started = Date.now();
@@ -181,7 +182,7 @@ function createMessage(body, attempts = 1) {
   return {
     body,
     attempts,
-    id: `local-${Math.random().toString(36).slice(2)}`,
+    id: `local-${crypto.randomUUID()}`,
     timestamp: new Date(),
     ack() {
       this._acked = true;
@@ -197,6 +198,13 @@ function createMessage(body, attempts = 1) {
 
 async function main() {
   const startedAt = Date.now();
+  const { execSync } = await import("node:child_process");
+  const gitHead = (() => { try { return execSync("git rev-parse HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
+  const gitBranch = (() => { try { return execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
+  const gitDirty = gitHead ? !!execSync("git status --porcelain", { encoding: "utf8" }).trim() : null;
+  const seedBindings = new Map();
+  const deliveries = {};
+
   const storePath = process.env.COLD_START_R2_STORE_PATH || "";
   const outR2Path = process.env.COLD_START_R2_PATH || "/tmp/coldstart-validation-r2.json";
   const summaryPath = process.env.COLD_START_SUMMARY_PATH || "/tmp/coldstart-validation-summary.json";
@@ -295,12 +303,17 @@ async function main() {
     writeProgress();
     const msgs = items.map((item) => createMessage(item.body, item.attempts));
     try {
-      await handleAuthorEnrichQueue(msgs, env, undefined);
+      const result = await handleAuthorEnrichQueue(msgs, env, undefined, {
+        onMessageElapsed(body, ms) {
+          const key = body.domain + "::" + (body.handle || body.authorName).toLowerCase();
+          perSeedEnrichMs.set(key, (perSeedEnrichMs.get(key) || 0) + ms);
+        },
+      });
+      failed += result.dropped;
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
         const msg = msgs[i];
-        const seedKey = `${item.body.domain || ""}::${(item.body.handle || item.body.authorName || "").toLowerCase()}`;
-        perSeedEnrichMs.set(seedKey, perSeedEnrichMs.get(seedKey) || 0);
+        deliveries[item.body.trigger] = (deliveries[item.body.trigger] || 0) + 1;
         if (msg._retry) {
           requeueWithRetryDelay(item.body, item.attempts + 1, msg._retryDelaySeconds || 0);
           retried += 1;
@@ -364,9 +377,9 @@ async function main() {
   const delayScale = revalidateDelayOverride !== undefined && revalidateDelayOverride !== ""
     ? Math.max(0, Number(revalidateDelayOverride) / 1800)
     : 1;
-  const effectiveDelayMs = (delaySeconds) => Math.max(0, (delaySeconds || 0) * 1000 * delayScale);
+
   const enqueueWithDelay = (body, delaySeconds) => {
-    queue.push({ body, attempts: 1, visibleAt: Date.now() + effectiveDelayMs(delaySeconds) });
+    queue.push({ body, attempts: 1, visibleAt: Date.now() + delaySeconds * 1000 * (body.trigger === "incomplete_revalidate" ? delayScale : 1) });
   };
   env.IMPORT_QUEUE = {
     async send(body, options) {
@@ -433,20 +446,25 @@ async function main() {
         console.error(`FATAL: overlay manifest missing exact entry for seed key ${seedKey} — no silent fallback allowed`);
         process.exit(2);
       }
-      queue.push({
-        body: {
-          kind: "author_enrich",
-          domain,
-          authorName: authorName.replace(/\s*\((@?[A-Za-z0-9_]{1,15})\)\s*$/, ""),
-          handle,
-          profileUrl: shaped.profileUrl || (domain === "x.com" && handle ? `https://x.com/${handle}` : undefined),
-          homepageUrl: shaped.homepageUrl === null ? undefined : (shaped.homepageUrl || (domain === "x.com" ? undefined : `https://${domain}/`)),
-          feedUrl: shaped.feedUrl || undefined,
-          trigger,
-          disablePaidFallback: true,
-        },
-        attempts: 1,
+      const body = {
+        kind: "author_enrich",
+        domain,
+        authorName: authorName.replace(/\s*\((@?[A-Za-z0-9_]{1,15})\)\s*$/, ""),
+        handle,
+        profileUrl: shaped.profileUrl || (domain === "x.com" && handle ? `https://x.com/${handle}` : undefined),
+        homepageUrl: shaped.homepageUrl === null ? undefined : (shaped.homepageUrl || (domain === "x.com" ? undefined : `https://${domain}/`)),
+        feedUrl: shaped.feedUrl || undefined,
+        trigger,
+        disablePaidFallback: true,
+      };
+      seedBindings.set(seedKey, {
+        exact: authorRegistryByCompositeKey(domain, handle || body.authorName),
+        name: authorRegistryByCompositeKey(domain, body.authorName),
       });
+      if (overlayManifestPath && trigger === "cold_start") {
+        const queued = await enqueueColdStartInitialAndRevalidate(env, body);
+        if (!queued.enqueued) throw new Error(seedKey + ": " + queued.reason);
+      } else queue.push({ body, attempts: 1 });
     }
   } else if (storePath && trigger === "incomplete_revalidate") {
     // Warm retry wave: do NOT re-run selection. Enumerate existing registry records and
@@ -572,53 +590,29 @@ async function main() {
     // Alias composite keys (x.com::name vs x.com::handle) point at the same canonical
     // record — dedupe by author_id or the matrix double-counts one author as several.
     rows = [];
-    const seenAuthorIds = new Set();
-    aliasBindings = [];
-    const seedKeyMatches = (compositeKey) => {
-      // Input seeds are domain::slug shaped; a composite key is in-scope when its
-      // domain::name-slug OR domain::handle matches a queued seed key.
-      const bare = compositeKey.replace("authors/by-key/", "").replace(/\.json$/, "");
-      for (const seedKey of uniqueSeedKeys) {
-        const [seedDomain, seedSlug] = seedKey.split("::");
-        if (!bare.startsWith(`${seedDomain}::`)) continue;
-        const keySlug = bare.split("::")[1] || "";
-        if (keySlug === seedSlug) return true;
-        // name-slug derivation: seed slug was derived from the display name or handle —
-        // match either exact or dash-normalized forms.
-        if (keySlug.replace(/-/g, "") === seedSlug.replace(/-/g, "")) return true;
-      }
-      return false;
-    };
-    for (const [key, entry] of warmStore) {
-      if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
-      if (!seedKeyMatches(key)) {
-        // Out-of-scope composite aliases are evidence of correct identity expansion, not
-        // input rows — expose them as diagnostics so consolidation is auditable without
-        // inflating seed accounting.
-        aliasBindings.push(key.replace("authors/by-key/", "").replace(/\.json$/, ""));
-        continue;
-      }
+    // Iterate the inventory, preserving missing rows and handle-only identity boundaries.
+    const scopedKeys = new Set();
+    const bindings = seedBindings.size ? seedBindings : new Map([...warmStore.keys()]
+      .filter((key) => key.startsWith("authors/by-key/") && !key.endsWith("::__site__.json"))
+      .map((key) => [key.slice(15, -5), { exact: key }]));
+    for (const [seedKey, binding] of bindings) {
+      const key = warmStore.has(binding.exact) ? binding.exact : binding.name;
+      const entry = warmStore.get(key);
       try {
+        if (!entry) throw new Error("missing");
         const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
-        // Dedupe key scoped by platform: same canonical person across DIFFERENT domains is
-        // cross-platform evidence that must remain separate rows (the matrix measures
-        // per-platform recall). Only true same-platform alias duplicates collapse.
-        // Platform scope comes from the composite KEY itself, never rec.domain: alias
-        // composite copies serialize the canonical winner's domain in every copy, so
-        // rec.domain is identical across platforms and would silently collapse the
-        // cross-platform evidence rows the matrix measures.
-        const keyDomain = key.replace("authors/by-key/", "").split("::")[0] || rec.domain || "";
-        const dedupeKey = `${rec.author_id || key}::${keyDomain}`;
-        if (seenAuthorIds.has(dedupeKey)) continue;
-        seenAuthorIds.add(dedupeKey);
+        scopedKeys.add(key);
+        const diagnostic = key !== binding.exact;
         const articles = Array.isArray(rec.articles) ? rec.articles : [];
         const editorial = articles.filter((a) => (a.content_kind || "article") !== "podcast" && (a.content_kind || "article") !== "video" && (a.content_kind || "article") !== "book");
         rows.push({
-          seed_key: key.replace("authors/by-key/", "").replace(/\.json$/, ""),
+          seed_key: seedKey,
+          registry_key: key,
+          binding: diagnostic ? "name_only" : "exact",
           author_name: rec.display_name || rec.normalized_name || "",
           primary_domain: rec.domain || "",
           primary_category: "regression",
-          admission_state: articles.length > 0 || rec.enrichment_status === "completed" ? "admitted" : "incomplete",
+          admission_state: !diagnostic && (articles.length > 0 || rec.enrichment_status === "completed") ? "admitted" : "incomplete",
           enrichment_status: rec.enrichment_status || "unknown",
           editorial_work_count: editorial.length,
           total_work_count: articles.length,
@@ -653,9 +647,11 @@ async function main() {
             })),
         });
       } catch {
-        // skip malformed records
+        rows.push({ seed_key: seedKey, primary_category: "regression", admission_state: "missing_registry_record" });
       }
     }
+    aliasBindings = [...warmStore.keys()].filter((key) => key.startsWith("authors/by-key/") &&
+      !key.endsWith("::__site__.json") && !scopedKeys.has(key)).map((key) => key.slice(15, -5));
   }
   const admitted = rows.filter((row) => row.admission_state === "admitted").length;
   const incomplete = rows.filter((row) => row.admission_state === "incomplete").length;
@@ -683,7 +679,8 @@ async function main() {
     retried,
     failed,
     input_seed_count: inputSeedCount || rows.length,
-  alias_bindings: aliasBindings,
+    alias_bindings: aliasBindings,
+    deliveries,
     unique_seed_keys: uniqueSeedKeys.size || rows.length,
     queue_messages_processed: processed,
     cold_start_messages: coldStartMessages,
@@ -694,7 +691,7 @@ async function main() {
     admitted,
     incomplete,
     missing_registry_record: missing,
-    reconciliation_exact: admitted + incomplete + missing === rows.length,
+    reconciliation_exact: admitted + incomplete + missing === rows.length && (!inputSeedCount || rows.length === inputSeedCount),
     admitted_by_enrichment_status: byStatus,
     by_category: byCategory,
     rows,
@@ -705,11 +702,9 @@ async function main() {
   // overlay is exactly where row-level enrichment timing is needed.
   // Artifact provenance: exact runtime SHA + config — matrix artifacts must state precisely
   // what code and knobs produced them.
-  const { execSync } = await import("node:child_process");
-  const gitHead = (() => { try { return execSync("git rev-parse HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
-  const gitBranch = (() => { try { return execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
   summary.provenance = {
     git_head_sha: gitHead,
+    git_dirty: gitDirty,
     git_branch: gitBranch,
     matrix_started_at: new Date(startedAt).toISOString(),
     matrix_ended_at: new Date().toISOString(),

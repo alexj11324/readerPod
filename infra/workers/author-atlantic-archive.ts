@@ -1,3 +1,4 @@
+import { authorFetch } from "./author-budget";
 // The Atlantic author deep-archive adapter (Tier-2 cursor exhaustion).
 //
 // The Atlantic author pages are client-rendered rivers backed by an official
@@ -168,7 +169,7 @@ export async function walkAtlanticAuthorArchive(options: {
 }): Promise<AtlanticArchiveResult> {
   const fetchImpl: FetchLike =
     options.fetchImpl ??
-    ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+    ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const maxPages = options.maxPages ?? MAX_PAGES_PER_WALK;
   const authorPageUrl = `https://www.theatlantic.com/author/${options.authorSlug}/`;
 
@@ -402,7 +403,7 @@ export async function walkPublisherDeepArchive(options: {
     (options.publisherDomain === "nytimes.com" && /\/athletic\//.test(options.archiveUrl))
   ) {
     try {
-      const pageResp = await fetch(options.archiveUrl, {
+      const pageResp = await authorFetch(options.archiveUrl, {
         headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)" },
       });
       if (!pageResp.ok) return null;

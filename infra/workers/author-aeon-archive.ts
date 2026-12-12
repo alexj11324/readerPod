@@ -1,3 +1,4 @@
+import { authorFetch } from "./author-budget";
 // Aeon author archive adapter (Issue #12 v1).
 //
 // Primary archive = the official public GraphQL API (api.aeonmedia.co/graphql)
@@ -47,7 +48,7 @@ export async function walkAeonAuthorArchive(options: {
   exhausted: boolean;
   failure: string | null;
 }> {
-  const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+  const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const works: AeonWork[] = [];
   const seenSlugs = new Set<string>();
   let afterCursor: string | null = null;

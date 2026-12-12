@@ -1,3 +1,4 @@
+import { authorFetch } from "./author-budget";
 // Vox (Chorus/WordPress) author deep-archive adapter (Tier-1 official-total exhaustion).
 //
 // Vox author archive pages server-render the posts connection into
@@ -113,7 +114,7 @@ export async function walkVoxAuthorArchive(options: {
 }): Promise<VoxArchiveResult> {
   const fetchImpl: FetchLike =
     options.fetchImpl ??
-    ((url: string, init?: Record<string, unknown>) => fetch(url, init as RequestInit) as never);
+    ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const maxPages = options.maxPages ?? VOX_MAX_PAGES_PER_WALK;
   const result: VoxArchiveResult = {
     works: [],
