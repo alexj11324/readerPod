@@ -278,6 +278,9 @@ export interface AuthorEnrichQueueMessage {
     | "deadline_continuation";
   /** Exact resumable checkpoint fingerprint for internally generated deadline-continuation messages. */
   continuationCheckpoint?: string;
+  /** Chain depth for deadline continuation: bounds hot-chain cadence for permanently
+   *  transport-incomplete cursors. Beyond the cap the 30-minute revalidation wave takes over. */
+  continuationDepth?: number;
   forceRefresh?: boolean;
   idempotencyKey: string;
   enqueuedAt: string;
@@ -3098,6 +3101,7 @@ export async function enqueueAuthorEnrichJob(
     seedArticleUrls?: string[] | null;
     trigger: AuthorEnrichQueueMessage["trigger"];
     continuationCheckpoint?: string;
+    continuationDepth?: number;
     forceRefresh?: boolean;
     dedupTtlMs?: number;
     /** Explicit user-initiated refresh may bypass dedup; automatic force refreshes may not. */
@@ -3163,6 +3167,7 @@ export async function enqueueAuthorEnrichJob(
     ...(Array.isArray(job.seedArticleUrls) && job.seedArticleUrls.length > 0 ? { seedArticleUrls: Array.from(new Set(job.seedArticleUrls.map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5) } : {}),
     trigger: job.trigger,
     ...(job.continuationCheckpoint ? { continuationCheckpoint: job.continuationCheckpoint } : {}),
+    ...(typeof job.continuationDepth === "number" ? { continuationDepth: job.continuationDepth } : {}),
     ...(job.disablePaidFallback ? { disablePaidFallback: true } : {}),
     ...(job.forceRefresh ? { forceRefresh: true } : {}),
     idempotencyKey,
@@ -3236,29 +3241,50 @@ export async function enqueueAuthorDeadlineContinuation(
     domain: string;
     authorName: string;
     handle?: string | null;
+    articleUrl?: string | null;
     profileUrl?: string | null;
     homepageUrl?: string | null;
     feedUrl?: string | null;
+    seedFeedUrls?: string[] | null;
+    seedArticleUrls?: string[] | null;
+    disablePaidFallback?: boolean;
     checkpointFingerprint: string;
+    continuationDepth?: number;
     delaySeconds?: number;
   }
 ): Promise<{ enqueued: boolean; reason: string }> {
   const checkpoint = job.checkpointFingerprint.trim();
   if (!checkpoint) return { enqueued: false, reason: "missing_checkpoint" };
+  // Original job shaping is preserved EXACTLY: a free-validation/cold-start chunk must
+  // continuation-chain into the same free-source contract, never into a paid fallback run.
   const result = await enqueueAuthorEnrichJob(env, {
     authorId: job.authorId,
     domain: job.domain,
     authorName: job.authorName,
+    articleUrl: job.articleUrl ?? null,
     handle: job.handle ?? null,
     profileUrl: job.profileUrl ?? null,
     homepageUrl: job.homepageUrl ?? null,
     feedUrl: job.feedUrl ?? null,
+    seedFeedUrls: job.seedFeedUrls ?? null,
+    seedArticleUrls: job.seedArticleUrls ?? null,
+    ...(job.disablePaidFallback ? { disablePaidFallback: true } : {}),
     trigger: "deadline_continuation",
     continuationCheckpoint: checkpoint,
+    continuationDepth: job.continuationDepth ?? 1,
     bypassDedup: true,
     delaySeconds: job.delaySeconds ?? 5,
   });
   return { enqueued: result.enqueued, reason: result.reason };
+}
+
+/** Exact fingerprint of the open continuation ledger — the idempotency key for
+ *  deadline-continuation messages. Stale/duplicate deliveries whose fingerprint no
+ *  longer matches the persisted ledger are acked without rerunning enrichment. */
+export async function continuationLedgerFingerprint(nextArchiveUrls: ReadonlyArray<string>): Promise<string> {
+  const fingerprintSource = nextArchiveUrls.slice().sort().join("\n");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fingerprintSource));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
 }
 
 export async function processAuthorEnrichQueueBatch(
@@ -3284,6 +3310,15 @@ export async function processAuthorEnrichQueueBatch(
 
   for (const message of messages) {
     processed += 1;
+    const body = message.body;
+    // Malformed/poison messages must be validated BEFORE admission control: a poison
+    // message is never resumable work, so it is acked/dropped regardless of budget state
+    // rather than retried forever near the invocation deadline.
+    if (!body || body.kind !== "author_enrich" || !body.domain) {
+      message.ack();
+      dropped += 1;
+      continue;
+    }
     // Wall-clock admission control: never begin a chunk that cannot reach its own
     // checkpoint/persist exit inside the invocation budget. Unstarted messages are
     // retried (redelivered) rather than dropped — no work is lost.
@@ -3293,12 +3328,6 @@ export async function processAuthorEnrichQueueBatch(
       continue;
     }
     const chunkDeadlineMs = invocationDeadlineMs - chunkStopReserveMs;
-    const body = message.body;
-    if (!body || body.kind !== "author_enrich" || !body.domain) {
-      message.ack();
-      dropped += 1;
-      continue;
-    }
 
     try {
       await enricher(body, env, ctx, chunkDeadlineMs);

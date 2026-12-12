@@ -84,6 +84,7 @@ import {
   parseAuthorContentKindFilter,
   processAuthorEnrichQueueBatch,
   enqueueAuthorDeadlineContinuation,
+  continuationLedgerFingerprint,
   authorResolveEnvironmentForQueueTrigger,
   resolvePublicAvatarUrl,
   saveAuthorRegistryRecord,
@@ -13033,6 +13034,25 @@ export async function handleAuthorEnrichQueue(
     // become reschedule, never duplicate concurrent read-merge-write enrichment. Contention
     // throws into the batch retry path (production-shaped requeue). Freshness (30min) bounds
     // crash residue so a dead worker never permanently suppresses revalidation.
+    // Checkpoint idempotency: at-least-once delivery can surface stale or duplicate
+    // deadline-continuation messages after the ledger has advanced or drained. Compare the
+    // message fingerprint against the CURRENT exact ledger fingerprint; mismatch (or a
+    // drained ledger) means this delivery is obsolete — return without enriching, before
+    // any lease acquisition or upstream work. A matching fingerprint falls through to the
+    // normal lease/enrichment path, so exactly one live continuation runs per checkpoint.
+    if (msg.trigger === "deadline_continuation" && typeof msg.continuationCheckpoint === "string" && resolveEnv.CONTENT_BUCKET) {
+      const preLookup = await lookupAuthorRegistry(resolveEnv, {
+        authorId: msg.authorId,
+        domain: msg.domain,
+        authorName: msg.authorName,
+        handle: msg.handle,
+      }).catch(() => null);
+      const currentLedger = Array.isArray(preLookup?.record?.next_archive_urls) ? preLookup.record.next_archive_urls : [];
+      const currentFingerprint = currentLedger.length > 0 ? await continuationLedgerFingerprint(currentLedger) : null;
+      if (!currentFingerprint || currentFingerprint !== msg.continuationCheckpoint) {
+        return;
+      }
+    }
     const leaseToken = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
     const leaseKeyId = msg.authorId ?? (await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null));
     const leaseKey = `authors/enrich-leases/v1/${leaseKeyId}.json`;
@@ -13120,7 +13140,14 @@ export async function handleAuthorEnrichQueue(
     // that makes no progress persists an identical ledger, but page/transport-level retry
     // budgets inside the walk eventually convert stuck cursors into terminal or
     // transport-incomplete states rather than infinite identical continuation.
-    if (typeof deadlineMs === "number" && resolveEnv.CONTENT_BUCKET && Date.now() >= deadlineMs - 30_000) {
+    // Semantic chaining: whenever the persisted record still carries an open continuation
+    // ledger, the work is definitionally unfinished — chain the next chunk immediately
+    // instead of waiting for the 30-minute revalidation fallback. This is not gated on
+    // wall-clock proximity: a short final chunk that exits quickly with open state chains
+    // exactly the same way. Loop safety comes from terminal exhaustion (empty ledger chains
+    // nothing), checkpoint fingerprint staleness (obsolete deliveries ack without work),
+    // and walk-level retry budgets converting stuck cursors into terminal states.
+    if (resolveEnv.CONTENT_BUCKET) {
       const ledgerLookup = await lookupAuthorRegistry(resolveEnv, {
         authorId: msg.authorId,
         domain: msg.domain,
@@ -13129,21 +13156,30 @@ export async function handleAuthorEnrichQueue(
       }).catch(() => null);
       const ledger = Array.isArray(ledgerLookup?.record?.next_archive_urls) ? ledgerLookup.record.next_archive_urls : [];
       if (ledgerLookup?.record && ledger.length > 0) {
-        const fingerprintSource = ledger.slice().sort().join("\n");
-        const fingerprintBytes = new TextEncoder().encode(fingerprintSource);
-        const digest = await crypto.subtle.digest("SHA-256", fingerprintBytes);
-        const checkpointFingerprint = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+        const checkpointFingerprint = await continuationLedgerFingerprint(ledger);
+        // Hot-chain depth cap: a permanently transport-incomplete cursor (e.g. a source
+        // stuck at 429) must not chain at 5-second cadence forever. Beyond the cap the
+        // chain stops and the 30-minute incomplete revalidation wave resumes cadence —
+        // the ledger is still open, so work is never lost, only slowed.
+        const nextDepth = (typeof msg.continuationDepth === "number" ? msg.continuationDepth : 0) + 1;
+        if (nextDepth <= 50) {
         await enqueueAuthorDeadlineContinuation(resolveEnv, {
+          continuationDepth: nextDepth,
           authorId: ledgerLookup.record.author_id,
           domain: msg.domain,
           authorName: msg.authorName,
+          articleUrl: msg.articleUrl ?? null,
           handle: msg.handle ?? null,
           profileUrl: msg.profileUrl ?? null,
           homepageUrl: msg.homepageUrl ?? null,
           feedUrl: msg.feedUrl ?? null,
+          seedFeedUrls: msg.seedFeedUrls ?? null,
+          seedArticleUrls: msg.seedArticleUrls ?? null,
+          disablePaidFallback: msg.disablePaidFallback === true,
           checkpointFingerprint,
           delaySeconds: 5,
         }).catch(() => null);
+        }
       }
     }
 
