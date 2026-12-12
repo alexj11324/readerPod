@@ -47,7 +47,7 @@ import {
   type FirecrawlAuthorArticle,
   type FirecrawlEnv,
 } from "./author-firecrawl";
-import { isOriginThrottleOpen, noteOriginHttpResult, withOriginConcurrency } from "./origin-throttle";
+import { originCooldownMs, isOriginThrottleOpen, noteOriginHttpResult, withOriginConcurrency } from "./origin-throttle";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   decodeGoogleNewsArticleUrlDirect,
@@ -2780,6 +2780,12 @@ export function extractArticlesFromHtml(
   return fallbackArticles;
 }
 
+// A continuation can land in a different isolate. Carry the observed origin
+// cooldown in queue visibility while preserving unchanged-checkpoint suppression.
+export function archiveContinuationDelay(ledger: readonly string[], nowMs = Date.now()): number {
+  return ledger.reduce((delay, url) => Math.max(delay, Math.ceil(originCooldownMs(url, nowMs) / 1000)), 5);
+}
+
 async function fetchJsonWithTimeout(
   targetUrl: string,
   timeoutMs: number = PAGE_FETCH_TIMEOUT_MS,
@@ -2792,23 +2798,16 @@ async function fetchJsonWithTimeout(
       if (!validated.ok) return null;
       currentUrl = validated.url.toString();
       if (isOriginThrottleOpen(currentUrl)) return null;
-      const resp = await withOriginConcurrency(currentUrl, async () => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-          return await authorFetch(currentUrl, {
-            method: "GET",
-            redirect: "manual",
-            signal: controller.signal,
-            headers: {
-              "User-Agent": USER_AGENT,
-              Accept: "application/json;q=0.9,*/*;q=0.1",
-            },
-          });
-        } finally {
-          clearTimeout(timer);
-        }
-      });
+      // Keep cancellation active through body consumption, including stalled JSON.
+      const resp = await withOriginConcurrency(currentUrl, () => authorFetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          "User-Agent": USER_AGENT,
+          Accept: "application/json;q=0.9,*/*;q=0.1",
+        },
+      }));
       if (resp.status >= 300 && resp.status < 400) {
         const location = resp.headers.get("location");
         await resp.body?.cancel().catch(() => {});
@@ -3351,6 +3350,7 @@ async function discoverSubstackArchiveApiArticles(
     let page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
     let pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
     for (let attempt = 0; attempt < 3 && (!page || !pageJson || !Array.isArray(pageJson.posts)); attempt++) {
+      if (authorDeadlineReached(archiveDeadlineMs) || isOriginThrottleOpen(url)) break;
       await authorDelay(800 * (attempt + 1) + cryptoJitterMs(400));
       page = await fetchJsonWithTimeout(url, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS);
       pageJson = page?.json as { posts?: unknown; nextCursor?: unknown } | null;
@@ -4827,6 +4827,7 @@ async function fetchFxTwitterUser(handle: string): Promise<FxTwitterUser | null>
       };
     };
     if (data.code !== 200 || !data.user) return null;
+    if (data.user.screen_name != null && normalizeTwitterHandle(data.user.screen_name)?.toLowerCase() !== cleanHandle.toLowerCase()) return null;
     const websiteRaw = data.user.website?.url?.trim() || null;
     const websiteUrl =
       websiteRaw && (websiteRaw.startsWith("http://") || websiteRaw.startsWith("https://"))
@@ -4838,7 +4839,7 @@ async function fetchFxTwitterUser(handle: string): Promise<FxTwitterUser | null>
       description: data.user.description?.trim() || null,
       avatarUrl: upgradeTwitterAvatarUrl(data.user.avatar_url),
       websiteUrl,
-      numericUserId: data.user.id !== undefined && data.user.id !== null ? String(data.user.id) : null,
+      numericUserId: /^[1-9]\d*$/.test(String(data.user.id)) && (typeof data.user.id === "string" || Number.isSafeInteger(data.user.id)) ? String(data.user.id) : null,
     };
   } catch {
     return null;
@@ -8509,7 +8510,7 @@ async function enrichXAuthor(
           if (!personalDomain && ssrBio.isPersonalHomepage) personalDomain = ssrBio.domain;
         }
       }
-      const resolvedUid = fxUser?.numericUserId || ssrIdentity?.userId || null;
+      const resolvedUid = ssrIdentity?.userId || fxUser?.numericUserId || null;
       const officialSeedCount = ssrIdentity?.seedTweetCount ?? null;
       const xIdentity = resolvedUid
         ? { userId: resolvedUid, screenName: ssrIdentity?.screenName || fxUser?.screenName || handle, seedTweetCount: officialSeedCount }
@@ -9506,12 +9507,24 @@ async function enrichMultiAuthorWriter(
       env
     );
   });
-  // Wikidata P856 is only a hypothesis for publisher writers. Probe it in parallel for
-  // latency, but do not use the resulting homepage as identity evidence unless independent
-  // publisher evidence later trusts that Wikidata identity.
-  const personalSitePromise = wikidataIdentityPromise.then((identity) =>
-    discoverPersonalWebsiteForWriter(rawAuthor, env, params.seedHomepageUrl || identity?.officialWebsites?.[0] || null, null, params.substackCheckpoints)
-  );
+  // A shared publication's RSS owner cannot vouch for every post. Walk the
+  // archive once, admitting only exact bylines independently of RSS ownership.
+  const publication = params.publicationHomepage;
+  const sharedSubstack = publication && isSubstackHostedSite(domain, publication.html) &&
+    normalizeRegistryDomain(publication.finalUrl) === domain ? publication : null;
+  const publicationArchivePromise = sharedSubstack
+    ? discoverSubstackArchiveApiArticles(
+        new URL(sharedSubstack.finalUrl).origin, domain, null,
+        { isPersonalSite: false, authorName: rawAuthor, substackCheckpoints: params.substackCheckpoints, deadlineMs: params.deadlineMs },
+        sharedSubstack.html
+      )
+    : Promise.resolve(null);
+  // Wikidata P856 is only a hypothesis until corroborated by publisher evidence.
+  const personalSitePromise = wikidataIdentityPromise.then((identity) => {
+    const candidate = params.seedHomepageUrl || identity?.officialWebsites?.[0] || null;
+    if (sharedSubstack && normalizeRegistryDomain(candidate) === domain) return null;
+    return discoverPersonalWebsiteForWriter(rawAuthor, env, candidate, null, params.substackCheckpoints);
+  });
   const preProbedLayer1Promise = !hasArticleInput
     ? Promise.all([wikidataIdentityPromise, wikidataIdentityTrustedPromise]).then(([identity, identityTrusted]) =>
         discoverAuthorViaLayer1(
@@ -9530,11 +9543,12 @@ async function enrichMultiAuthorWriter(
       )
     : Promise.resolve(null);
 
-  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity, initialWikidataIdentityTrusted] =
+  const [articlePage, wikiLookup, personalSite, publicationArchive, catalogArticles, podcastEpisodes, preProbedLayer1, wikidataIdentity, initialWikidataIdentityTrusted] =
     await Promise.all([
       articlePagePromise,
       resolveWikipediaPortrait([rawAuthor]),
       personalSitePromise,
+      publicationArchivePromise,
       fetchR2CatalogArticlesForAuthor(env, { authorName: rawAuthor, domain }),
       fetchFreePodcastEpisodesForAuthor(rawAuthor),
       preProbedLayer1Promise,
@@ -9615,6 +9629,18 @@ async function enrichMultiAuthorWriter(
   });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
+  if (publicationArchive) {
+    // Preserve platform identity on duplicates by appending before shallow feed rows.
+    for (const article of publicationArchive.articles) appendArticle(article);
+    fetchedPageUrls.push(...publicationArchive.fetchedUrls);
+    nextArchiveUrls.push(...publicationArchive.incompleteArchiveUrls);
+    if (publicationArchive.walkTelemetry) {
+      substackWalkTelemetryByDomain.set(domain, {
+        ...publicationArchive.walkTelemetry,
+        articles_returned: publicationArchive.articles.length,
+      });
+    }
+  }
   const archiveSourceFeeds: AuthorSourceFeedReference[] = [];
   let googleNewsCandidates: ResolvedAuthorArticle[] = [];
 
@@ -10335,23 +10361,6 @@ async function enrichMultiAuthorWriter(
     for (const a of personalSite.articles) appendArticle(a);
     fetchedPageUrls.push(...personalSite.fetchedPageUrls);
     nextArchiveUrls.push(...personalSite.nextArchiveUrls);
-  }
-
-  // Shared publications cannot inherit personal-site ownership. Reuse the same
-  // archive walker, which admits only posts with the requested first-party byline.
-  const publication = params.publicationHomepage;
-  if (publication && isSubstackHostedSite(domain, publication.html) &&
-      normalizeRegistryDomain(publication.finalUrl) === domain &&
-      ![...fetchedPageUrls, ...nextArchiveUrls].some((url) =>
-        normalizeRegistryDomain(url) === domain && url.includes("/api/v1/archive"))) {
-    const archive = await discoverSubstackArchiveApiArticles(
-      new URL(publication.finalUrl).origin, domain, null,
-      { isPersonalSite: false, authorName: rawAuthor, substackCheckpoints: params.substackCheckpoints, deadlineMs: params.deadlineMs },
-      publication.html
-    );
-    for (const article of archive.articles) appendArticle(article);
-    fetchedPageUrls.push(...archive.fetchedUrls);
-    nextArchiveUrls.push(...archive.incompleteArchiveUrls);
   }
 
   // 6b. Verified free Apple iTunes podcast episodes featuring/hosted by this author
@@ -11661,10 +11670,15 @@ export async function enrichAuthorAndPersist(
 
   const catalogStats = await countDistinctCatalogAuthorsForDomain(env, domain);
   if (catalogStats.distinctCount >= 2) {
+    // Catalog cardinality settles classification, but cannot identify the archive provider.
+    const probePublication = isSubstackHostedSite(domain, null) ||
+      normalizeRegistryDomain(params.homepageUrl) === domain ||
+      substackCheckpoints.some((url) => normalizeRegistryDomain(url) === domain);
     return enrichMultiAuthorWriter(
       {
         domain,
         deadlineMs: enrichmentDeadlineMs,
+        publicationHomepage: probePublication ? await fetchHomepageWithFallback(domain, params.homepageUrl) : null,
         rawAuthor,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
@@ -13144,7 +13158,7 @@ export async function handleAuthorEnrichQueue(
       authorId: msg.authorId, domain: msg.domain, authorName: msg.authorName, handle: msg.handle,
     });
     const nextDepth = (msg.continuationDepth ?? 0) + 1;
-    const dispatch = async (authorId: string, checkpointFingerprint: string) => {
+    const dispatch = async (authorId: string, checkpointFingerprint: string, ledger: readonly string[]) => {
       if (!resolveEnv.IMPORT_QUEUE || nextDepth > 50) return;
       const sent = await enqueueAuthorDeadlineContinuation(resolveEnv, {
         continuationDepth: nextDepth,
@@ -13160,7 +13174,7 @@ export async function handleAuthorEnrichQueue(
         seedArticleUrls: msg.seedArticleUrls ?? null,
         disablePaidFallback: msg.trigger === "cold_start" || msg.disablePaidFallback === true,
         checkpointFingerprint,
-        delaySeconds: 5,
+        delaySeconds: archiveContinuationDelay(ledger),
       });
       if (!sent.enqueued) throw new Error("author_continuation_delivery:" + sent.reason);
     };
@@ -13188,7 +13202,7 @@ export async function handleAuthorEnrichQueue(
         if (prior) {
           const intent = await prior.json<{ before: string | null }>();
           if (intent.before !== fingerprint) {
-            if (fingerprint && existing?.record) await dispatch(existing.record.author_id, fingerprint);
+            if (fingerprint && existing?.record) await dispatch(existing.record.author_id, fingerprint, currentLedger);
             await leaseBucket.delete(intentKey);
             return;
           }
@@ -13236,7 +13250,7 @@ export async function handleAuthorEnrichQueue(
         const record = (await lookup()).record;
         if (record?.next_archive_urls?.length) {
           const checkpoint = await continuationLedgerFingerprint(record.next_archive_urls);
-          if (checkpoint !== msg.continuationCheckpoint) await dispatch(record.author_id, checkpoint);
+          if (checkpoint !== msg.continuationCheckpoint) await dispatch(record.author_id, checkpoint, record.next_archive_urls);
         }
         if (intentKey) await leaseBucket.delete(intentKey);
       }

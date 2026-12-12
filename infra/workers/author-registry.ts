@@ -975,19 +975,17 @@ export function mergePaginationLedgers(input: {
   existingNext?: ReadonlyArray<string> | null;
   incomingNext?: ReadonlyArray<string> | null;
 }): { fetchedPageUrls: string[]; nextArchiveUrls: string[] } {
-  const fetchedPageUrls: string[] = [];
+  // Evict completed checkpoints against the whole batch before bounding
+  // persisted history. A full history must never hide newly consumed cursors.
   const fetchedSet = new Set<string>();
   for (const list of [input.existingFetched, input.incomingFetched]) {
     if (!Array.isArray(list)) continue;
     for (const raw of list) {
       const canon = normalizeArchivePageUrl(raw);
-      if (!canon || fetchedSet.has(canon)) continue;
-      fetchedSet.add(canon);
-      fetchedPageUrls.push(canon);
-      if (fetchedPageUrls.length >= MAX_FETCHED_PAGE_URLS) break;
+      if (canon) fetchedSet.add(canon);
     }
-    if (fetchedPageUrls.length >= MAX_FETCHED_PAGE_URLS) break;
   }
+  const fetchedPageUrls = [...fetchedSet].slice(-MAX_FETCHED_PAGE_URLS);
 
   const nextArchiveUrls: string[] = [];
   const nextSet = new Set<string>();
@@ -2009,7 +2007,7 @@ function mergeAuthorRecordsForReconciliation(
     statusRank(a) >= statusRank(b) ? a : b;
   const revA = typeof winnerRecord.works_reconcile_revision === "number" ? winnerRecord.works_reconcile_revision : 0;
   const revB = typeof loserRecord.works_reconcile_revision === "number" ? loserRecord.works_reconcile_revision : 0;
-  return {
+  const mergedRecord: AuthorRegistryRecord = {
     ...winnerRecord,
     ...loserRecord,
     author_id: winnerRecord.author_id,
@@ -2100,6 +2098,13 @@ function mergeAuthorRecordsForReconciliation(
     exhaustion_evidence: pickRicher(loserRecord.exhaustion_evidence, winnerRecord.exhaustion_evidence) ?? undefined,
     is_personal_site: loserRecord.is_personal_site === true || winnerRecord.is_personal_site === true,
   };
+  // Exhausting one publication cannot close a different publication's cursor.
+  if (mergedRecord.next_archive_urls?.length) {
+    mergedRecord.bibliography_exhausted = false;
+    mergedRecord.enrichment_status = "partial";
+    delete mergedRecord.exhaustion_evidence;
+  }
+  return mergedRecord;
 }
 
 
@@ -2121,6 +2126,53 @@ function derivePlatformPersonKey(record: Partial<AuthorRegistryRecord>): string 
   if (uids.size > 1) return null;
   if (handles.size === 1) return `substack:handle:${[...handles][0]}`;
   return null;
+}
+
+// A publication can lack a platform UID even though its own author archive was
+// independently corroborated from the writer's About page. Neither the slug nor
+// a publisher binding alone proves identity. Require agreement on the exact
+// archive, a unique immutable writer UID and multiple solo-byline works.
+function corroboratesPublisherRecord(
+  writer: AuthorRegistryRecord,
+  publisher: AuthorRegistryRecord,
+  personKey: string
+): boolean {
+  if (writer.identity_conflict || publisher.identity_conflict ||
+      !/^substack:uid:\d+$/.test(personKey) || derivePlatformPersonKey(writer) !== personKey ||
+      publisher.articles.some((a) => a.substack_user_id || a.substack_byline_handle)) return false;
+  const domain = normalizeRegistryDomain(publisher.domain);
+  const name = normalizeAuthorKeyName(publisher.display_name);
+  if (!domain || domain === normalizeRegistryDomain(writer.domain) || !name ||
+      normalizeAuthorKeyName(writer.display_name) !== name) return false;
+  if (!writer.articles.some((article) =>
+    `substack:uid:${article.substack_user_id}` === personKey &&
+    normalizeAuthorKeyName(article.author_name) === name &&
+    normalizeRegistryDomain(article.evidence_url) === normalizeRegistryDomain(writer.domain))) return false;
+  const a = strongIdentityValues(canonicalSameAsSet(writer.same_as));
+  const b = strongIdentityValues(canonicalSameAsSet(publisher.same_as));
+  if (disjointNonEmptySets(a.wikidata, b.wikidata) || disjointNonEmptySets(a.x, b.x)) return false;
+  const archive = canonicalizeIdentityUrl(publisher.profile_url);
+  if (!archive || normalizeRegistryDomain(archive) !== domain ||
+      !isExactAuthorSlugIdentityUrl(archive, publisher.display_name)) return false;
+  const hasEdge = (record: AuthorRegistryRecord, source: string) =>
+    record.cross_platform_evidence?.some((edge) =>
+      edge.corroborated === true && edge.claim_source === source &&
+      normalizeRegistryDomain(edge.publisher_domain) === domain &&
+      canonicalizeIdentityUrl(edge.corroboration_url) === archive);
+  if (!hasEdge(writer, "author_owned_about") || !hasEdge(publisher, "primary_publisher_adapter")) return false;
+
+  const soloWorks = (record: AuthorRegistryRecord) => new Set(record.articles
+    .filter((article) => article.byline_authors?.length === 1 &&
+      normalizeAuthorKeyName(article.byline_authors[0]) === name &&
+      normalizeRegistryDomain(article.url) === domain &&
+      normalizeRegistryDomain(article.evidence_url) === domain)
+    .map((article) => canonicalizeArticleUrlForDedup(article.url)).filter(Boolean));
+  const known = soloWorks(writer);
+  let shared = 0;
+  for (const url of soloWorks(publisher)) {
+    if (known.has(url) && ++shared >= 2) return true;
+  }
+  return false;
 }
 
 function canonicalWorkKey(article: { content_kind?: string | null; url?: string | null; title?: string | null }): string {
@@ -2187,6 +2239,7 @@ export async function saveAuthorRegistryRecord(
   // race — the later save always reconciles the loser.
   let reconciledRecord = normalizedRecord;
   const loserAliasIds: string[] = [...(options.aliasAuthorIds || [])];
+  const publisherKeys: Array<{ domain: string; authorName: string }> = [];
   const incomingWinnerIds = new Set<string>();
   try {
     // Person-level evidence only: reconciliation triggers exclusively on strong social
@@ -2236,12 +2289,20 @@ export async function saveAuthorRegistryRecord(
             }
           }
         } else {
-          // Unkeyed incoming: merge only when the bare binding is the sole binding — any keyed
-          // per-person entries at this name prove namesake territory.
+          // Multiple keyed bindings are ambiguous. A unique keyed writer must
+          // still independently corroborate this exact publisher record.
           const keyedList = await bucket.list({ prefix: `${edgeKey.replace(/\.json$/, "")}__pk_` });
-          if ((keyedList?.objects || []).length > 0) {
-            edgeWinnerId = "";
-          } else {
+          if (!keyedList.truncated && keyedList.objects.length === 1) {
+            const binding = await bucket.get(keyedList.objects[0].key);
+            const ptr = await binding?.json() as { author_id?: string; platform_person_key?: string } | undefined;
+            if (ptr?.author_id && ptr.platform_person_key) {
+              const writer = await readRecordOrAliasById(bucket, ptr.author_id);
+              if (writer && corroboratesPublisherRecord(writer, normalizedRecord, ptr.platform_person_key)) {
+                edgeWinnerId = writer.author_id;
+                publisherKeys.push({ domain: edgeDomain, authorName: normalizedRecord.display_name });
+              }
+            }
+          } else if (!keyedList.truncated && keyedList.objects.length === 0) {
             edgeWinnerId = edgePtr && typeof edgePtr.author_id === "string" ? edgePtr.author_id.trim().toLowerCase() : "";
           }
         }
@@ -2279,6 +2340,7 @@ export async function saveAuthorRegistryRecord(
       if (await tryMergeIntoWinner(edgeWinnerId)) break;
     }
     for (const canonicalUrl of incomingSameAs.slice(0, 8)) {
+      if (reconciledRecord !== normalizedRecord) break;
       const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
       const idxKey = await authorRegistrySameAsKey(canonUrl);
       const ptrObj = await bucket.get(idxKey);
@@ -2287,6 +2349,29 @@ export async function saveAuthorRegistryRecord(
       const hitId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "";
       if (!hitId || hitId === normalizedRecord.author_id.toLowerCase()) continue;
       if (await tryMergeIntoWinner(hitId)) break;
+    }
+    // Reverse arrival order: the publisher profile was saved before the
+    // independent writer. Preserve the UID-bearing home record in both orders.
+    const writerKey = derivePlatformPersonKey(normalizedRecord);
+    if (reconciledRecord === normalizedRecord && writerKey?.startsWith("substack:uid:")) {
+      for (const claim of (normalizedRecord.cross_platform_evidence || []).slice(0, 8)) {
+        if (!claim.corroborated || claim.claim_source !== "author_owned_about") continue;
+        const domain = normalizeRegistryDomain(claim.publisher_domain);
+        const prefix = `authors/by-publisher-edge/${domain}/${edgeSlug}`;
+        const object = await bucket.get(`${prefix}.json`);
+        const pointer = await object?.json() as { author_id?: string } | undefined;
+        if (!pointer?.author_id || pointer.author_id === normalizedRecord.author_id) continue;
+        const existing = await bucket.list({ prefix: `${prefix}__pk_`, limit: 2 });
+        if (existing.truncated || existing.objects.some(({ key }) =>
+          !key.endsWith(`__pk_${writerKey}__aid_${normalizedRecord.author_id}.json`))) continue;
+        const publisher = await readRecordOrAliasById(bucket, pointer.author_id);
+        if (!publisher || publisher.author_id !== pointer.author_id ||
+            normalizeRegistryDomain(publisher.domain) !== domain ||
+            !corroboratesPublisherRecord(normalizedRecord, publisher, writerKey)) continue;
+        reconciledRecord = mergeAuthorRecordsForReconciliation(reconciledRecord, publisher);
+        loserAliasIds.push(publisher.author_id);
+        publisherKeys.push({ domain, authorName: publisher.display_name });
+      }
     }
   } catch {
     // Reconciliation failure must never block persistence; the record writes under its own
@@ -2353,7 +2438,7 @@ export async function saveAuthorRegistryRecord(
   writes.push(bucket.put(primaryCompositeKey, serialized, jsonMeta));
 
   // 3. Extra composite keys (e.g. caller requested domain/name alias or X handle)
-  for (const extra of options.extraCompositeKeys || []) {
+  for (const extra of [...(options.extraCompositeKeys || []), ...publisherKeys]) {
     const extraDomain = normalizeRegistryDomain(extra.domain);
     const extraSlug = normalizeAuthorKeySlug(extra.authorName);
     if (!extraDomain || !extraSlug) continue;
@@ -3656,7 +3741,9 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
 
   // 2. Group keyed bindings by (domain, slug, person key). Key shape:
   //    authors/by-publisher-edge/<domain>/<slug>__pk_<encoded>__aid_<aid>.json
-  const groups = new Map<string, Array<{ key: string; authorId: string }>>();
+  type Binding = { key: string; authorId: string };
+  const groups = new Map<string, Binding[]>();
+  const byArchive = new Map<string, Array<Binding & { personKey: string }>>();
   for (const key of bindingKeys) {
     const m = /^authors\/by-publisher-edge\/.+__pk_(.+)__aid_([a-z0-9_\-]+)\.json$/i.exec(key);
     if (!m) continue;
@@ -3673,15 +3760,39 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
     const list = groups.get(groupKey) || [];
     list.push({ key, authorId: aid });
     groups.set(groupKey, list);
+    const archiveKey = key.slice(0, key.lastIndexOf("__pk_")) + ".json";
+    const matches = byArchive.get(archiveKey) || [];
+    matches.push({ key, authorId: aid, personKey: groupKey });
+    byArchive.set(archiveKey, matches);
+  }
+
+  // A simultaneous first write may leave both the UID binding and a separate
+  // primary publisher pointer. Only a complete scan can establish uniqueness.
+  // The bindings are just candidates. Check the live records before merging.
+  const publisherPairs = new Map<string, string>();
+  if (!metrics.scan_truncated) {
+    let checked = 0;
+    for (const key of bindingKeys) {
+      const matches = byArchive.get(key);
+      if (matches?.length !== 1 || !matches[0].personKey.startsWith("substack:uid:")) continue;
+      if (checked++ >= groupLimit) { metrics.scan_truncated = true; break; }
+      try {
+        const object = await bucket.get(key);
+        const pointer = await object?.json() as { author_id?: string } | undefined;
+        const publisherId = pointer?.author_id?.trim().toLowerCase();
+        if (!publisherId || publisherId === matches[0].authorId) continue;
+        groups.set(key, [matches[0], { key, authorId: publisherId }]);
+        publisherPairs.set(key, matches[0].personKey);
+      } catch { metrics.failed_groups += 1; }
+    }
   }
 
   // 3. Resolve divergent live ids per group.
   let processed = 0;
-  for (const [, bindings] of groups) {
+  for (const [key, bindings] of groups) {
     if (processed >= groupLimit) break;
     const distinctIds = [...new Set(bindings.map((b) => b.authorId))];
     if (distinctIds.length < 2) continue;
-    metrics.duplicate_groups += 1;
     processed += 1;
     try {
       // Load records; resolve alias tombstones to their canonical targets.
@@ -3705,6 +3816,13 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
         if (typeof parsed.author_id === "string") live.set(parsed.author_id.toLowerCase(), parsed as AuthorRegistryRecord);
       }
       const liveIds = [...live.keys()];
+      const personKey = publisherPairs.get(key);
+      if (personKey) {
+        const writer = live.get(bindings[0].authorId);
+        const publisher = live.get(bindings[1].authorId);
+        if (!writer || !publisher || !corroboratesPublisherRecord(writer, publisher, personKey)) continue;
+      }
+      metrics.duplicate_groups += 1;
       if (liveIds.length < 2) {
         // Already converged (or records missing) — nothing to merge, but count as resolved.
         metrics.merged_groups += 1;
@@ -3712,7 +3830,8 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
       }
       // 4. Deterministic winner: lowest canonical author id — identical outcome regardless of
       //    scan order or which isolate runs the sweep.
-      liveIds.sort();
+      // Keep the UID-bearing record's home domain and open archive cursors.
+      if (!personKey) liveIds.sort();
       const winnerId = liveIds[0];
       let mergedWinner = live.get(winnerId)!;
       const loserIds = liveIds.slice(1);
@@ -3774,7 +3893,7 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
       // so scan the by-key namespace (bounded) and rewrite any object that concretely embeds
       // a loser author id as its own generation.
       try {
-        const loserIdSet = new Set(loserIds);
+        const mergedIds = new Set(liveIds);
         let bkCursor: string | undefined;
         let scanned = 0;
         const scanCap = 2000;
@@ -3788,7 +3907,7 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
             const objBody = await bucket.get(obj.key);
             if (!objBody) continue;
             const parsed = (await objBody.json()) as { author_id?: string };
-            if (typeof parsed.author_id === "string" && loserIdSet.has(parsed.author_id.toLowerCase())) {
+            if (typeof parsed.author_id === "string" && mergedIds.has(parsed.author_id.toLowerCase())) {
               writes.push(bucket.put(obj.key, winnerSerialized, jsonMeta));
             }
           }

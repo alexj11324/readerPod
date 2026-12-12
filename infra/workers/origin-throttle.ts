@@ -35,15 +35,19 @@ function parseRetryAfterMs(value: string | null): number | null {
 }
 
 export function isOriginThrottleOpen(rawUrl: string, nowMs = Date.now()): boolean {
+  return originCooldownMs(rawUrl, nowMs) > 0;
+}
+
+export function originCooldownMs(rawUrl: string, nowMs = Date.now()): number {
   const key = originKey(rawUrl);
-  if (!key) return false;
+  if (!key) return 0;
   const state = originStates.get(key);
-  if (!state) return false;
+  if (!state) return 0;
   if (state.retryUntilMs <= nowMs) {
     originStates.delete(key);
-    return false;
+    return 0;
   }
-  return true;
+  return state.retryUntilMs - nowMs;
 }
 
 export function noteOriginHttpResult(rawUrl: string, status: number, retryAfterHeader?: string | null): void {

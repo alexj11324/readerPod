@@ -41,27 +41,42 @@ const COLD_START_INCOMPLETE_REVALIDATE_DELAY_SECONDS = 30 * 60;
 
 type ColdStartEnrichJob = Parameters<typeof enqueueAuthorEnrichJob>[1];
 
-export async function enqueueColdStartInitialAndRevalidate(
-  env: AuthorRegistryEnv | undefined,
-  job: ColdStartEnrichJob
-): Promise<Awaited<ReturnType<typeof enqueueAuthorEnrichJob>> & { revalidationFailed?: boolean }> {
-  const queued = await enqueueAuthorEnrichJob(env, job);
-  if (!queued.enqueued) return queued;
-  // Cold-start harvesting must not treat a 429/timeout-ridden first pass as terminal. Queue
-  // one bounded delayed revalidation wave; the consumer skips it if the record is terminal or complete.
-  const revalidation = await enqueueAuthorEnrichJob(env, {
-    ...job,
+interface PendingRevalidation {
+  job: ColdStartEnrichJob;
+  due_ms: number;
+}
+
+async function sendRevalidation(env: AuthorRegistryEnv | undefined, pending: PendingRevalidation) {
+  // Only the original dispatch owns the initial cost-dedup key. A delayed
+  // send must not overwrite it or retry an accepted send on a dedup write fault.
+  const delaySeconds = Math.max(0, Math.ceil((pending.due_ms - Date.now()) / 1000));
+  return enqueueAuthorEnrichJob({ IMPORT_QUEUE: env?.IMPORT_QUEUE }, {
+    ...pending.job,
     trigger: "incomplete_revalidate",
     disablePaidFallback: true,
     forceRefresh: false,
     bypassDedup: true,
-    delaySeconds: COLD_START_INCOMPLETE_REVALIDATE_DELAY_SECONDS,
+    delaySeconds,
   });
-  // Count the already-dispatched seed exactly once, while exposing partial
-  // delivery to the manifest and validation runner. Never resend the first job.
+}
+
+export async function enqueueColdStartInitialAndRevalidate(
+  env: AuthorRegistryEnv | undefined,
+  job: ColdStartEnrichJob
+): Promise<Awaited<ReturnType<typeof enqueueAuthorEnrichJob>> & {
+  revalidationFailed?: boolean;
+  pendingRevalidation?: PendingRevalidation;
+}> {
+  const queued = await enqueueAuthorEnrichJob(env, job);
+  if (!queued.enqueued) return queued;
+  const pending = { job, due_ms: Date.now() + COLD_START_INCOMPLETE_REVALIDATE_DELAY_SECONDS * 1000 };
+  let revalidation = await sendRevalidation(env, pending);
+  if (!revalidation.enqueued && env?.CONTENT_BUCKET) {
+    revalidation = await sendRevalidation(env, pending);
+  }
   return revalidation.enqueued
     ? queued
-    : { ...queued, revalidationFailed: true, reason: "incomplete_revalidate_enqueue_failed" };
+    : { ...queued, revalidationFailed: true, pendingRevalidation: pending, reason: "incomplete_revalidate_enqueue_failed" };
 }
 
 type FetchLike = typeof fetch;
@@ -124,6 +139,7 @@ interface ColdStartRunStatus {
   selected_count?: number;
   queued_count?: number;
   manifest_key?: string;
+  revalidations_recovered?: number;
 }
 
 function coldStartRunStatusKey(runId: string): string {
@@ -328,6 +344,7 @@ export interface ColdStartManifestEntry extends ColdStartCandidate {
   canonical_author_id?: string | null;
   matched_by?: string | null;
   queue_reason?: string | null;
+  pending_revalidation?: PendingRevalidation;
   idempotency_key?: string | null;
   rejection_reason?: string | null;
   identity_verification_state?: "verified_existing" | "incomplete_existing" | "queued_for_verification" | "rejected" | "queue_failed" | null;
@@ -4487,6 +4504,7 @@ export async function runColdStartAuthorSelection(
         canonical_author_id: record.author_id,
         matched_by: lookup.matchedBy,
         queue_reason: queued.reason,
+        pending_revalidation: queued.pendingRevalidation,
         idempotency_key: queued.idempotencyKey || null,
         identity_verification_state: queuedOrInProgress ? "queued_for_verification" : "incomplete_existing",
       });
@@ -4521,6 +4539,7 @@ export async function runColdStartAuthorSelection(
       state: queuedOrInProgress ? "queued" : "queue_failed",
       canonical_author_id: authorId,
       queue_reason: queued.reason,
+      pending_revalidation: queued.pendingRevalidation,
       idempotency_key: queued.idempotencyKey || null,
       identity_verification_state: queuedOrInProgress ? "queued_for_verification" : "queue_failed",
     });
@@ -4669,6 +4688,34 @@ function coldStartRunOptionsFromRequest(body: Record<string, unknown>, url: URL)
   };
 }
 
+// A claimed run has one writer. Preserve the immutable manifest and record
+// per-seed completion separately, so redelivery never restarts discovery or
+// requeues a successful first wave. Queue sends remain at-least-once.
+async function resumeRevalidations(
+  env: AuthorRegistryEnv, manifest: ColdStartManifest, deadlineMs: number
+): Promise<number> {
+  const bucket = env.CONTENT_BUCKET;
+  if (!bucket) throw new Error("missing_revalidation_bucket");
+  let recovered = 0;
+  let failed = false;
+  for (const entry of manifest.entries) {
+    if (!entry.pending_revalidation) continue;
+    if (Date.now() >= deadlineMs - 60_000) throw new Error("revalidation_deadline");
+    const key = `${AUTHOR_COLD_START_MANIFEST_PREFIX}revalidations/${manifest.run_id}/${await sha256Hex(entry.seed_key)}.json`;
+    if (!(await bucket.get(key))) {
+      const result = await sendRevalidation(env, entry.pending_revalidation);
+      if (!result.enqueued) {
+        failed = true;
+        continue;
+      }
+      await bucket.put(key, JSON.stringify({ enqueued_at: new Date().toISOString() }));
+    }
+    recovered++;
+  }
+  if (failed) throw new Error("incomplete_revalidate_enqueue_failed");
+  return recovered;
+}
+
 export async function processAuthorColdStartQueueMessage(
   message: Message<AuthorColdStartQueueMessage>,
   env: AuthorRegistryEnv,
@@ -4700,11 +4747,18 @@ export async function processAuthorColdStartQueueMessage(
   }
   const startedAt = new Date().toISOString();
   try {
-    const manifest = await runColdStartAuthorSelection(env, {
+    const previous = bucket ? await readColdStartManifest(bucket, body.runId) : null;
+    const manifest = previous ?? await runColdStartAuthorSelection(env, {
       ...(body.options || {}),
       invocationDeadlineMs,
       runId: body.runId,
     });
+    // Back off through the original queue message after local send retries.
+    // The first redelivery resumes only the failed delayed jobs.
+    if (!previous && manifest.entries.some((entry) => entry.pending_revalidation)) {
+      throw new Error("incomplete_revalidate_enqueue_failed");
+    }
+    const recovered = await resumeRevalidations(env, manifest, invocationDeadlineMs);
     const completedAt = new Date().toISOString();
     await writeColdStartRunStatus(bucket, {
       schema_version: 1,
@@ -4715,6 +4769,7 @@ export async function processAuthorColdStartQueueMessage(
       completed_at: completedAt,
       selected_count: manifest.selected_count,
       queued_count: manifest.queued_count,
+      revalidations_recovered: recovered,
       manifest_key: `${AUTHOR_COLD_START_MANIFEST_PREFIX}runs/${manifest.run_id}.json`,
     });
     message.ack();
@@ -4730,8 +4785,8 @@ export async function processAuthorColdStartQueueMessage(
       error: err instanceof Error ? err.message : "cold_start_run_failed",
     });
     const attempts = typeof message.attempts === "number" ? message.attempts : 1;
-    if (attempts >= 2) message.ack();
-    else message.retry({ delaySeconds: 60 });
+    // Keep the delivery eligible for the configured retry limit and DLQ.
+    message.retry({ delaySeconds: Math.min(300, 60 * attempts) });
   }
 }
 
