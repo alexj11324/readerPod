@@ -1312,7 +1312,7 @@ for (const row of rows) {
       ? row.recall_vs_baseline
       : Math.min(person.person_recall_min, row.recall_vs_baseline);
   }
-  if (row.missing_urls.length > 0) person.failed_platforms.push(row.domain);
+  if ((row.missing_urls.length > 0 || row.match_verified !== true) && !person.failed_platforms.includes(row.domain)) person.failed_platforms.push(row.domain);
   if (!row.baseline_exhaustive) {
     person.partial_platforms.push(row.domain);
     person.all_platforms_exhaustive = false;
@@ -1443,6 +1443,7 @@ const artifact = {
     distinct_persons: persons.length,
     persons_duplicate_live: persons.filter((p) => p.canonical_consolidation_status === "duplicate_live").length,
     persons_all_platforms_exhaustive: persons.filter((p) => p.all_platforms_exhaustive).length,
+    persons_all_platforms_baseline_exhaustive: persons.filter((p) => p.all_platforms_exhaustive).length,
     persons_with_failed_platform: persons.filter((p) => p.failed_platforms.length > 0).length,
     persons_with_partial_platform: persons.filter((p) => p.partial_platforms.length > 0).length,
     positive_zero_precision_failures: rows.filter((r) => r.precision_positive_zero === false).length,
