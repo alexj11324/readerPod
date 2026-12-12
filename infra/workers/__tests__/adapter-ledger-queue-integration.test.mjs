@@ -156,4 +156,45 @@ describe("adapter ledger queue-level consumption", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("multi-author path consumes its own adapter tokens exactly once", async () => {
+    const bucket = createCasMemoryR2();
+    const origFetch = globalThis.fetch;
+    const requested = [];
+    const ugcDomain = "substack.com";
+    const wpTokenUgc = `https://${ugcDomain}/wp-json/wp/v2/posts?per_page=100&page=2`;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      requested.push(u);
+      if (u.includes("/wp-json/wp/v2/posts")) {
+        return jsonResponse([], { "x-wp-totalpages": "2" });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+    try {
+      const authorId = await computeCompositeAuthorId(ugcDomain, "Multi Testperson", false, null);
+      const nowIso = new Date().toISOString();
+      await saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, {
+        schema_version: 2, author_id: authorId, domain: ugcDomain,
+        display_name: "Multi Testperson", normalized_name: "multi testperson",
+        is_personal_site: false, avatar_source_url: null, avatar_r2_key: null,
+        avatar_source: "none", avatar_license: null, avatar_attribution: null,
+        feed_url: null, profile_url: null, rsshub_route: null, source_feeds: [],
+        bio: null, same_as: [], articles: [], article_count: 0, fetched_page_urls: [],
+        next_archive_urls: [wpTokenUgc], source: "test",
+        discovered_at: nowIso, enriched_at: nowIso, last_validated_at: nowIso,
+        enrichment_status: "partial",
+      });
+      await handleAuthorEnrichQueue(
+        [mkMsg({ kind: "author_enrich", domain: ugcDomain, authorName: "Multi Testperson", handle: null, enqueuedAt: new Date().toISOString(), trigger: "cold_start", authorId })],
+        { CONTENT_BUCKET: bucket, GOOGLE_NEWS_RECALL_ENABLED: "false" },
+        createWaitUntilCtx()
+      );
+      const wpReqs = requested.filter((u) => u.includes("/wp-json/wp/v2/posts"));
+      assert.ok(wpReqs.some((u) => u.includes("page=2")), "multi-author wp page-2 token fetched exactly");
+      assert.equal(wpReqs.filter((u) => u.includes("page=2")).length, 1, "exactly once — no duplicate consumption");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
