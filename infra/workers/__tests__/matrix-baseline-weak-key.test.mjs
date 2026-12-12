@@ -47,6 +47,8 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
   const correctSubstack = rec("dddddddd-4444-4444-8444-444444444444", "thebignewsletter.com", "Matt Stoller", [
     { title: "Matt work", url: "https://thebignewsletter.com/p/matt-work", content_kind: "newsletter", substack_user_id: "759128", substack_byline_handle: "mattstoller" },
   ]);
+  correctSubstack.bibliography_exhausted = true;
+  correctSubstack.next_archive_urls = [];
   const wrongSubstack = rec("eeeeeeee-5555-4555-8555-555555555555", "thebignewsletter.com", "Matt Stoller", [
     { title: "Wrong matt work", url: "https://thebignewsletter.com/p/wrong-matt-work", content_kind: "newsletter", substack_user_id: "999999", substack_byline_handle: "wrongmatt" },
   ]);
@@ -114,4 +116,8 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
   const matt = artifact.rows.find((row) => row.author === "Matt Stoller");
   assert.equal(matt.match_verified, true, "independent substack uid/handle oracle verifies correct person");
   assert.equal(matt.persisted_author_id, "dddddddd-4444-4444-8444-444444444444", "wrong-uid same-name record must not win");
+  assert.equal(matt.pipeline_closure, "positive_exhausted", "record-level positive closure is reported separately");
+  assert.equal(artifact.summary.persons_all_platform_baselines_exhaustive, 4, "baseline exhaustiveness is explicit");
+  assert.equal(artifact.summary.persons_all_platforms_pipeline_exhausted, 1, "only the positively closed record counts as pipeline-exhausted");
+  assert.equal(artifact.summary.persons_all_platforms_exhaustive, undefined, "misleading legacy field removed");
 });

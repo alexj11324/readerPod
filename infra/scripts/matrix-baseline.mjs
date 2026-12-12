@@ -1144,6 +1144,17 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
     },
     observed_not_in_partial_baseline: baseline.exhaustive === true ? [] : extra,
     baseline_exhaustive: baseline.exhaustive,
+    pipeline_closure: !match
+      ? "missing_registry_record"
+      : matchVerified !== true
+        ? "unverified_or_ambiguous"
+        : match.bibliography_exhausted === true && (Array.isArray(match.next_archive_urls) ? match.next_archive_urls.length : 0) === 0
+          ? "positive_exhausted"
+          : Array.isArray(match.next_archive_urls) && match.next_archive_urls.length > 0
+            ? "open_continuation"
+            : "not_proven",
+    pipeline_open_continuation_count: match && Array.isArray(match.next_archive_urls) ? match.next_archive_urls.length : null,
+    pipeline_enrichment_status: match?.enrichment_status || null,
   };
 }
 
@@ -1354,7 +1365,7 @@ for (const row of rows) {
       person_precision_positive_zero_failures: 0,
       failed_platforms: [],
       partial_platforms: [],
-      all_platforms_exhaustive: true,
+      all_platform_baselines_exhaustive: true,
     });
   }
   const person = personMap.get(key);
@@ -1376,6 +1387,9 @@ for (const row of rows) {
     matching_author_ids: row.matching_author_ids,
     match_verified: row.match_verified,
     verified_author_ids: row.verified_author_ids || [],
+    pipeline_closure: row.pipeline_closure,
+    pipeline_open_continuation_count: row.pipeline_open_continuation_count,
+    pipeline_enrichment_status: row.pipeline_enrichment_status,
   });
   if (!person.distinct_platforms.includes(row.domain)) person.distinct_platforms.push(row.domain);
   if (row.recall_vs_baseline !== null) {
@@ -1386,7 +1400,7 @@ for (const row of rows) {
   if ((row.missing_urls.length > 0 || row.match_verified !== true) && !person.failed_platforms.includes(row.domain)) person.failed_platforms.push(row.domain);
   if (!row.baseline_exhaustive) {
     person.partial_platforms.push(row.domain);
-    person.all_platforms_exhaustive = false;
+    person.all_platform_baselines_exhaustive = false;
   }
   if (row.precision_positive_zero === false) person.person_precision_positive_zero_failures += 1;
 }
@@ -1444,6 +1458,19 @@ const googleAgg = rows.reduce((acc, r) => ({
 }), { candidates: 0, decode_failures: 0, decode_not_attempted: 0, invoked_rows: 0, uninvoked_rows: 0 });
 const { execSync: provExec } = await import("node:child_process");
 const { createHash: provHash } = await import("node:crypto");
+for (const person of personMap.values()) {
+  // Pipeline closure is distinct from baseline exhaustiveness. A baseline can be perfectly
+  // exhaustive while the system under test remains open/incomplete; never conflate them.
+  person.pipeline_closure_states = person.platform_rows.map((prow) => ({
+    domain: prow.domain,
+    closure: prow.pipeline_closure,
+    open_continuation_count: prow.pipeline_open_continuation_count,
+    enrichment_status: prow.pipeline_enrichment_status,
+  }));
+  person.all_platforms_pipeline_exhausted = person.platform_rows.length > 0 &&
+    person.platform_rows.every((prow) => prow.pipeline_closure === "positive_exhausted");
+}
+
 const artifact = {
   generated_at: cutoff,
   provenance: {
@@ -1513,8 +1540,9 @@ const artifact = {
   summary: {
     distinct_persons: persons.length,
     persons_duplicate_live: persons.filter((p) => p.canonical_consolidation_status === "duplicate_live").length,
-    persons_all_platforms_exhaustive: persons.filter((p) => p.all_platforms_exhaustive).length,
-    persons_all_platforms_baseline_exhaustive: persons.filter((p) => p.all_platforms_exhaustive).length,
+    persons_all_platform_baselines_exhaustive: persons.filter((p) => p.all_platform_baselines_exhaustive).length,
+    persons_all_platforms_pipeline_exhausted: persons.filter((p) => p.all_platforms_pipeline_exhausted).length,
+    persons_pipeline_closure_not_positive: persons.filter((p) => !p.all_platforms_pipeline_exhausted).length,
     persons_with_failed_platform: persons.filter((p) => p.failed_platforms.length > 0).length,
     persons_with_partial_platform: persons.filter((p) => p.partial_platforms.length > 0).length,
     positive_zero_precision_failures: rows.filter((r) => r.precision_positive_zero === false).length,
