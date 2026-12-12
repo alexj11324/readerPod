@@ -1,3 +1,4 @@
+import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registry";
 import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
 import { runFreeRefresh, type FreeRefreshMessage, runJevRefresh, type JevRefreshMessage } from "./free-refresh";
 import { Container, getContainer } from "@cloudflare/containers";
@@ -3465,6 +3466,7 @@ export default {
     batch: MessageBatch<
       | IngestionQueueMessage
       | JevRefreshMessage
+      | AuthorSyncMessage
       | AuthorJevMessage
       | FreeRefreshMessage
       | DiscoverPrewarmQueueMessage
@@ -3490,7 +3492,14 @@ export default {
 
     for (const message of batch.messages) {
       const body = message.body as { kind?: string } | null;
-      if (body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
+      if (body?.kind === "author_registry_sync") {
+        try {
+          await replayDjangoAuthorSync(env, (message.body as AuthorSyncMessage).authorId);
+          message.ack();
+        } catch {
+          message.retry({ delaySeconds: Math.min(900, 60 * message.attempts) });
+        }
+      } else if (body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
           body?.kind === "author_catalog_jev") {
         try {
           if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);

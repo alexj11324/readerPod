@@ -3137,7 +3137,7 @@ export async function disambiguateAuthorIdentityWithJev(
 }
 
 // ============================================================================
-// Best-Effort Django Postgres Sync (`POST /v1/authors/upsert`)
+// Django Postgres Sync with queue recovery (`POST /v1/authors/upsert`)
 // ============================================================================
 
 export function scheduleDjangoAuthorSync(
@@ -3147,8 +3147,38 @@ export function scheduleDjangoAuthorSync(
 ): void {
   const hasContainer = Boolean(env?.DJANGO_BACKEND);
   const backendOrigin = (env?.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
-  if (!hasContainer && !backendOrigin) return;
+  if (!env || (!hasContainer && !backendOrigin)) return;
 
+  const task = postDjangoAuthorSync(env, record, options.publicAvatarUrl).catch(async () => {
+    // Retry by id only. Replaying an old pagination slice could delete newer works.
+    if (env?.IMPORT_QUEUE && env.CONTENT_BUCKET) {
+      await env.IMPORT_QUEUE.send({ kind: "author_registry_sync", authorId: record.author_id },
+        { delaySeconds: 120 });
+    }
+  });
+  options.ctx?.waitUntil(task);
+}
+
+export interface AuthorSyncMessage {
+  kind: "author_registry_sync";
+  authorId: string;
+}
+
+export async function replayDjangoAuthorSync(env: AuthorRegistryEnv, authorId: string) {
+  if (!env.CONTENT_BUCKET || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(authorId)) {
+    throw new Error("invalid_author_sync");
+  }
+  const record = await readRecordOrAliasById(env.CONTENT_BUCKET, authorId, true);
+  if (!record || !Array.isArray(record.articles) || record.articles.length !== record.article_count) {
+    throw new Error("author_snapshot_unavailable");
+  }
+  await postDjangoAuthorSync(env, record, resolvePublicAvatarUrl(record, null, env));
+  await env.CONTENT_BUCKET.put("authors/sync-receipts/" + record.author_id + ".json",
+    JSON.stringify({ updated_at: record.updated_at, synced_at: new Date().toISOString(), submitted: record.article_count }));
+}
+
+async function postDjangoAuthorSync(env: AuthorRegistryEnv, record: AuthorRegistryRecord, publicAvatarUrl?: string | null) {
+  const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
   const { record: healedRecord } = healAuthorRegistryRecord(record);
   const normalizedArticles = healedRecord.articles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES);
   const { fetchedPageUrls, nextArchiveUrls } = mergePaginationLedgers({
@@ -3163,7 +3193,7 @@ export function scheduleDjangoAuthorSync(
     ...(healedRecord.substack_rss_only ? { platform: "substack" } : {}),
     display_name: healedRecord.display_name,
     is_personal_site: healedRecord.is_personal_site,
-    avatar_url: options.publicAvatarUrl ?? healedRecord.avatar_source_url,
+    avatar_url: publicAvatarUrl ?? healedRecord.avatar_source_url,
     avatar_source_url: healedRecord.avatar_source_url,
     avatar_r2_key: healedRecord.avatar_r2_key,
     avatar_source: healedRecord.avatar_source,
@@ -3192,50 +3222,23 @@ export function scheduleDjangoAuthorSync(
     cached_at: healedRecord.cached_at,
   };
 
-  const task = (async () => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DJANGO_SYNC_TIMEOUT_MS);
-    try {
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      };
-      if (workerSecret) {
-        headers["X-Worker-Secret"] = workerSecret;
-      }
-
-      if (backendOrigin) {
-        const resp = await authorFetch(`${backendOrigin}/v1/authors/upsert`, {
-          method: "POST",
-          signal: controller.signal,
-          headers,
-          body: JSON.stringify(payload),
-        });
-        await resp.body?.cancel().catch(() => {});
-        return;
-      }
-
-      if (env?.DJANGO_BACKEND) {
-        // Bulk author transactions must never exhaust the interactive Django thread pool.
-        const container = getContainer(env.DJANGO_BACKEND as never, "author-sync");
-        const req = new Request("https://django.readerpod.internal/v1/authors/upsert", {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-        });
-        const resp = await container.fetch(req);
-        await resp.body?.cancel().catch(() => {});
-      }
-    } catch {
-      // Best-effort sync only; never fail or stall Edge Worker responses
-    } finally {
-      clearTimeout(timer);
-    }
-  })();
-
-  if (options.ctx && typeof options.ctx.waitUntil === "function") {
-    options.ctx.waitUntil(task);
+  const headers = { "Content-Type": "application/json", Accept: "application/json", "X-Worker-Secret": workerSecret };
+  const body = JSON.stringify(payload);
+  let response: Response;
+  if (backendOrigin) {
+    response = await authorFetch(backendOrigin + "/v1/authors/upsert", {
+      method: "POST", headers, body, signal: AbortSignal.timeout(DJANGO_SYNC_TIMEOUT_MS),
+    });
+  } else if (env.DJANGO_BACKEND) {
+    const container = getContainer(env.DJANGO_BACKEND as never, "author-sync");
+    response = await container.fetch(new Request("https://django.readerpod.internal/v1/authors/upsert", {
+      method: "POST", headers, body,
+    }));
+  } else {
+    throw new Error("author_sync_unconfigured");
   }
+  await response.body?.cancel().catch(() => {});
+  if (!response.ok) throw new Error("author_sync_http_" + response.status);
 }
 
 // ============================================================================

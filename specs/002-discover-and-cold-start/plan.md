@@ -109,3 +109,5 @@ No Constitution violations requiring exception justification. Personalization in
 Use a queue-only trigger. Require the source directory and lifecycle data, isolate fetch bindings and persist a separate R2 snapshot for replay.
 
 Use the existing Jev batch classifier, isolated queue bindings and internal catalog sync for incremental decisions.
+
+Use the current R2 record on sync retry, isolate author writes and group Django inserts by unique key.
