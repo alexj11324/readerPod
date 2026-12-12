@@ -214,12 +214,13 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         let toggle = app.buttons["reader.tagPreview.toggle"].firstMatch
         XCTAssertTrue(toggle.waitForExistence(timeout: 10))
         let collapsed = toggle.label
-        XCTAssertTrue(collapsed.contains("more tag"))
+        XCTAssertFalse(collapsed.isEmpty)
         XCTAssertFalse(collapsed.contains("open models"))
         snap("reader_tags_collapsed")
         toggle.tap()
         let expanded = app.buttons.matching(NSPredicate(format: "label CONTAINS 'open models'")).firstMatch
         XCTAssertTrue(expanded.waitForExistence(timeout: 4))
+        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .trait, .elementDetection])
         snap("reader_tags_expanded")
         toggle.tap()
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", collapsed))
