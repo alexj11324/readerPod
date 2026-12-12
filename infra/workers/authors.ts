@@ -9798,7 +9798,13 @@ async function enrichMultiAuthorWriter(
         for (const row of consumed.articles || []) {
           appendArticle(row as ResolvedAuthorArticle);
         }
-        const replacements = Array.isArray(consumed.discoveredNextUrls) ? consumed.discoveredNextUrls.filter((u) => u && u !== token) : [];
+        const rawNext = Array.isArray(consumed.discoveredNextUrls) ? consumed.discoveredNextUrls : [];
+        // No-forward-progress preservation: identical re-ledgered token means transient
+        // failure at the resume cursor — the original must survive byte-identically.
+        if (rawNext.includes(token)) {
+          continue;
+        }
+        const replacements = rawNext.filter((u) => u && u !== token);
         params.consumedLedgerTokens?.add(token);
         for (const replacement of replacements) {
           if (!nextArchiveUrls.includes(replacement)) nextArchiveUrls.push(replacement);
@@ -11446,7 +11452,14 @@ async function enrichPersonalSiteAuthor(
         for (const row of consumed.articles || []) {
           appendArticle(row as ResolvedAuthorArticle);
         }
-        const replacements = Array.isArray(consumed.discoveredNextUrls) ? consumed.discoveredNextUrls.filter((u) => u && u !== token) : [];
+        const rawNext = Array.isArray(consumed.discoveredNextUrls) ? consumed.discoveredNextUrls : [];
+        // No-forward-progress preservation: if the walk re-ledgered the SAME token (sustained
+        // failure at the resume cursor), the original token must survive byte-identically —
+        // consuming it here would silently lose transient continuation state.
+        if (rawNext.includes(token)) {
+          continue;
+        }
+        const replacements = rawNext.filter((u) => u && u !== token);
         // Terminal drain or replacement — either way the original token leaves the ledger exactly once.
         params.consumedLedgerTokens?.add(token);
         for (const replacement of replacements) {
@@ -11464,7 +11477,16 @@ async function enrichPersonalSiteAuthor(
   // tokens, the continuation chain owns deep pagination state exactly — restarting a page-1
   // WP/Ghost/Substack walk would duplicate already-fetched pages and churn the ledger. Fresh
   // shallow discovery resumes naturally once the chain is exhausted.
-  const adapterChainActive = Array.isArray(params.adapterLedgerUrls) && params.adapterLedgerUrls.length > 0;
+  // Host-scoped suppression: deep restart is suppressed only when an active adapter
+  // token belongs to THIS host — foreign-host tokens never suppress the primary host's
+  // own discovery.
+  const adapterChainActive = (Array.isArray(params.adapterLedgerUrls) ? params.adapterLedgerUrls : []).some((token) => {
+    try {
+      return normalizeRegistryDomain(new URL(token).hostname) === normalizeRegistryDomain(domain);
+    } catch {
+      return false;
+    }
+  });
   const htmlArchiveEvidenceUrls = new Set<string>();
   const htmlIndex = adapterChainActive
     ? { articles: [], fetchedUrls: [], nextArchiveUrls: [] }
@@ -11930,6 +11952,7 @@ export async function enrichAuthorAndPersist(
         xTokenByUid: existingXTokenByUid,
         deepwalkTokenByDomain: existingDeepwalkTokenByDomain,
         consumedLedgerTokens,
+        adapterLedgerUrls: existingAdapterLedgerUrls,
         xPriorCountedIds: existingXPriorCountedIds,
       },
       env,
@@ -12020,6 +12043,7 @@ export async function enrichAuthorAndPersist(
         xTokenByUid: existingXTokenByUid,
         deepwalkTokenByDomain: existingDeepwalkTokenByDomain,
         consumedLedgerTokens,
+        adapterLedgerUrls: existingAdapterLedgerUrls,
         xPriorCountedIds: existingXPriorCountedIds,
       },
       env,
