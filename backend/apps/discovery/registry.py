@@ -15,11 +15,13 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
+from apps.discovery.editorial_taxonomy import build_facets
 from apps.discovery.models import (
     AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+    ArticleDecision,
     ArticleDiscoveryEvidence,
     AuthorArticle,
     AuthorEnrichmentJob,
@@ -995,6 +997,61 @@ def _author_bibliography_source_key(evidence_url: str) -> str:
 _BIBLIOGRAPHY_BATCH_SIZE = 250
 
 
+def editorial_candidates():
+    # The service imports registry helpers for ordinary Discover reads.
+    from apps.discovery.service import _active_discover_base_qs
+
+    manual = ArticleDecision.objects.filter(catalog_item_id=OuterRef("pk"), manually_overridden=True)
+    return (
+        _active_discover_base_qs()
+        .select_related(None)
+        .filter(~Exists(manual))
+        .filter(Q(source__isnull=True) | Q(source__is_active=True, source__is_withdrawn=False))
+        .filter(rights_state__in=[
+            CatalogItem.RightsState.METADATA_ONLY,
+            CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL,
+            CatalogItem.RightsState.PARTIAL_PREVIEW,
+        ])
+    )
+
+
+@transaction.atomic
+def refresh_editorial_facets(ids: list[UUID]) -> dict[str, int]:
+    # Re-read the latest metadata under lock in the same order as author
+    # ingestion. Only lock the catalog, never the nullable source join.
+    rows = (
+        editorial_candidates()
+        .filter(pk__in=ids)
+        .only("title", "summary", "ranking_features")
+        .order_by("url_hash")
+        .select_for_update(of=("self",))
+    )
+    changed = []
+    with_subtopics = with_entities = 0
+    for row in rows:
+        features = row.ranking_features or {}
+        previous = features.get("editorial_facets")
+        if previous and (
+            not isinstance(previous, dict)
+            or previous.get("manual")
+            or previous.get("manually_overridden")
+            or previous.get("source") == "manual"
+            or previous.get("version") == "manual"
+        ):
+            continue
+        facets = build_facets(row.title, row.summary)
+        with_subtopics += bool(facets["subtopics"])
+        with_entities += bool(facets["entities"])
+        if previous != facets:
+            row.ranking_features = {**features, "editorial_facets": facets}
+            changed.append(row)
+    CatalogItem.objects.bulk_update(changed, ["ranking_features"], batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
+    return {
+        "scanned": len(ids), "updated": len(changed),
+        "with_subtopics": with_subtopics, "with_entities": with_entities,
+    }
+
+
 def _bibliography_sources(author: AuthorProfile, entries: list[dict[str, Any]]) -> dict[str, DiscoverySource]:
     """Keep independent provenance channels, even when many feeds share a publisher."""
     identities = list(author.identities.all())
@@ -1017,7 +1074,9 @@ def _bibliography_sources(author: AuthorProfile, entries: list[dict[str, Any]]) 
     DiscoverySource.objects.bulk_create(
         [pending[key] for key in sorted(pending)], ignore_conflicts=True, batch_size=_BIBLIOGRAPHY_BATCH_SIZE
     )
-    return DiscoverySource.objects.only("pk", "feed_url").in_bulk(pending, field_name="feed_url")
+    return DiscoverySource.objects.only("pk", "feed_url", "is_active", "is_withdrawn").in_bulk(
+        pending, field_name="feed_url"
+    )
 
 
 def _catalog_content_kind_for_author_work(content_kind: str) -> str | None:
@@ -1109,6 +1168,8 @@ def _bulk_catalog_entries(
         )
         # bulk_create/update bypass CatalogItem.save's Zone A checks.
         item.clean()
+        if item.source.is_active and not item.source.is_withdrawn:
+            item.ranking_features = {"editorial_facets": build_facets(item.title, item.summary)}
         missing_items.append(item)
     if missing_items:
         CatalogItem.objects.bulk_create(missing_items, ignore_conflicts=True, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
@@ -1118,6 +1179,7 @@ def _bulk_catalog_entries(
     now = timezone.now()
     changed_items = []
     changed_articles = []
+    revised_summaries = []
     evidence = []
     name = author.display_name.strip()
     for key in eligible:
@@ -1135,6 +1197,8 @@ def _bulk_catalog_entries(
         ):
             if value and not getattr(item, field):
                 setattr(item, field, value)
+                if field == "summary":
+                    revised_summaries.append(item.pk)
                 changed = True
         if name and not _author_name_matches(item.authors, name):
             item.authors = [*(item.authors or []), {"name": name, "slug": author_slug(name)}]
@@ -1159,6 +1223,8 @@ def _bulk_catalog_entries(
     CanonicalArticle.objects.bulk_update(
         changed_articles, ["authors", "updated_at"], batch_size=_BIBLIOGRAPHY_BATCH_SIZE,
     )
+    if revised_summaries:
+        refresh_editorial_facets(revised_summaries)
     ArticleDiscoveryEvidence.objects.bulk_create(evidence, ignore_conflicts=True, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
     return items, articles
 

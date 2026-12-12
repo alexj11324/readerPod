@@ -111,3 +111,5 @@ Use a queue-only trigger. Require the source directory and lifecycle data, isola
 Use the existing Jev batch classifier, isolated queue bindings and internal catalog sync for incremental decisions.
 
 Use the current R2 record on sync retry, isolate author writes and group Django inserts by unique key.
+
+Maintain shared bilingual topic definitions, version Jev decisions, and store deterministic facets in catalog ranking features. Limit enrichment to public title and summary.

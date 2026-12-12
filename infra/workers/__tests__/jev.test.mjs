@@ -123,9 +123,9 @@ function makeEssayAnswers(overrides = {}) {
   };
 }
 
-describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank_v2)", () => {
+describe("TypeSafe Jev System One Edge Client (article_intel_v3 & batched rerank_v2)", () => {
   it("defines atomic content_format and is_standalone_reading questions with concrete criteria", () => {
-    assert.equal(JEV_ARTICLE_INTEL_VERSION, "article_intel_v2");
+    assert.equal(JEV_ARTICLE_INTEL_VERSION, "article_intel_v3");
     const questions = buildDiscoverArticleIntelQuestions("`articles.a0`");
     assert.ok(questions.content_format && questions.content_format.type === "choice");
     assert.ok(questions.is_standalone_reading && questions.is_standalone_reading.type === "noul");
@@ -704,4 +704,19 @@ describe("TypeSafe Jev System One Edge Client (article_intel_v2 & batched rerank
       /jev_budget_ledger_corrupt/
     );
   });
+});
+
+it("offers 24 subjects and keeps the most probable two supported secondary topics", async () => {
+  const { JEV_DISCOVER_TOPIC_CRITERIA: definitions } = await import("../jev.ts");
+  assert.equal(Object.keys(definitions).length, 24);
+  assert.ok(definitions.politics && definitions.world && definitions.finance && definitions.health);
+  const classify = noul => evaluateDiscoverArticleJevAnswers({
+    fits_canonical_topic: { type: "noul", noul },
+    primary_topic: { type: "choice", choice: "economics", probabilities:
+      { economics: 0.37, politics: 0.25, world: 0.27, finance: 0.11 } },
+  }, { hasSummary:true });
+  assert.equal(classify(.93).primaryTopic, "economics");
+  assert.deepEqual(classify(.93).secondaryTopics, ["world", "politics"]);
+  assert.deepEqual(classify(.2).secondaryTopics, []);
+  assert.equal(classify(.2).primaryTopic, undefined);
 });

@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import logging
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
@@ -25,8 +26,16 @@ from apps.discovery.models import (
     DiscoverDailyRunLedger,
     DiscoverySource,
 )
-from apps.discovery.registry import normalize_domain
-from apps.discovery.service import _upsert_public_catalog_item, normalize_topics
+from apps.discovery.registry import (
+    editorial_candidates,
+    normalize_domain,
+    parse_uuid,
+    refresh_editorial_facets,
+)
+from apps.discovery.service import (
+    _upsert_public_catalog_item,
+    normalize_topics,
+)
 from apps.discovery.slugs import author_slug
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
 from apps.library.api import ErrorResponseSchema
@@ -633,6 +642,41 @@ def get_discover_catalog_source_states(request: Any):
     )
 
 
+class EditorialBackfillRequest(Schema):
+    cursor: str = Field(default="", max_length=36)
+
+
+class EditorialBackfillResponse(Schema):
+    next_cursor: str
+    scanned: int
+    updated: int
+    with_subtopics: int
+    with_entities: int
+
+
+_EDITORIAL_PAGE_SIZE = 250
+
+
+@router.post(
+    "/catalog/editorial-backfill",
+    auth=worker_secret_auth,
+    response={200: EditorialBackfillResponse, 400: ErrorResponseSchema},
+    operation_id="backfillDiscoverEditorialFacets",
+)
+def backfill_editorial_facets(request: Any, payload: EditorialBackfillRequest):
+    candidates = editorial_candidates().order_by("pk")
+    if payload.cursor:
+        cursor = parse_uuid(payload.cursor)
+        if cursor is None:
+            return Status(400, ErrorResponseSchema(code="invalid_cursor", message="Expected a UUID cursor."))
+        candidates = candidates.filter(pk__gt=cursor)
+    ids = list(candidates.values_list("pk", flat=True)[:_EDITORIAL_PAGE_SIZE])
+    result = EditorialBackfillResponse(next_cursor="", **refresh_editorial_facets(ids))
+    if len(ids) == _EDITORIAL_PAGE_SIZE and candidates.filter(pk__gt=ids[-1]).exists():
+        result.next_cursor = str(ids[-1])
+    return Status(200, result)
+
+
 class PendingAuthorItem(Schema):
     canonical_url: str
     title: str
@@ -760,8 +804,8 @@ def _add_missing_assessment(existing: CatalogItem, item: DiscoverCatalogSyncItem
 
 def _refresh_existing_topics(
     item: DiscoverCatalogSyncItemSchema, source: DiscoverySource | None, *, jev_refresh: bool
-) -> bool | None:
-    """Return True for an accepted replay, False for a blocked row, None for a new URL."""
+) -> CatalogItem | Literal[False] | None:
+    """Return the accepted row, False for a blocked row, None for a new URL."""
     if source is not None and (not source.is_active or source.is_withdrawn):
         return False
     _, url_hash = canonicalize_url(assert_safe_public_url(item.canonical_url))
@@ -785,7 +829,7 @@ def _refresh_existing_topics(
         topics = normalize_topics(item.topics)
         if topics:
             CatalogItem.objects.filter(pk=existing.pk).update(topics=topics)
-    return True
+    return existing
 
 
 @router.post(
@@ -872,6 +916,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     blocked = 0
     skipped = 0
     now = timezone.now()
+    facet_ids: list[UUID] = []
     decision_rows: list[ArticleDecision] = []
     for item_payload in payload.items:
         try:
@@ -884,6 +929,8 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     )
                     if accepted is not None:
                         if accepted:
+                            if jev_refresh:
+                                facet_ids.append(accepted.pk)
                             upserted += 1
                         else:
                             blocked += 1
@@ -1058,6 +1105,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     )
                 catalog_item.ranking_features = ranking_features
                 catalog_item.save()
+            facet_ids.append(catalog_item.pk)
             if can_apply_jev:
                 decision = _build_edge_article_decision(catalog_item, item_payload)
                 if decision is not None:
@@ -1126,6 +1174,9 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         except Exception:
             logger.exception("discover_catalog_sync_decision_bulk_write_failed count=%s", len(decision_rows))
             skipped += len(decision_rows)
+
+    if facet_ids:
+        refresh_editorial_facets(facet_ids)
 
     if payload.run is not None and not selective_refresh:
         _upsert_edge_daily_run_ledger(payload.run_date, payload.run)

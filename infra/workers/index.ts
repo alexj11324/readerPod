@@ -1,3 +1,4 @@
+import { runEditorialBackfill, type EditorialBackfillMessage } from "./editorial-backfill";
 import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registry";
 import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
 import { runFreeRefresh, type FreeRefreshMessage, runJevRefresh, type JevRefreshMessage } from "./free-refresh";
@@ -134,6 +135,7 @@ export interface Env
     CostGuardEnv {
   IMPORT_QUEUE: Queue<
     | ImportJobQueueMessage
+    | EditorialBackfillMessage
     | AuthorEnrichQueueMessage
     | PublisherBrandEnrichQueueMessage
     | DiscoverMetadataEnrichQueueMessage
@@ -3466,6 +3468,7 @@ export default {
     batch: MessageBatch<
       | IngestionQueueMessage
       | JevRefreshMessage
+      | EditorialBackfillMessage
       | AuthorSyncMessage
       | AuthorJevMessage
       | FreeRefreshMessage
@@ -3500,9 +3503,10 @@ export default {
           message.retry({ delaySeconds: Math.min(900, 60 * message.attempts) });
         }
       } else if (body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
-          body?.kind === "author_catalog_jev") {
+          body?.kind === "author_catalog_jev" || body?.kind === "editorial_backfill") {
         try {
-          if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);
+          if (body.kind === "editorial_backfill") await runEditorialBackfill(env, message.body as EditorialBackfillMessage);
+          else if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);
           else if (body.kind === "discover_jev_refresh") await runJevRefresh(env, message.id);
           else await runFreeRefresh(env, message.id);
           message.ack();

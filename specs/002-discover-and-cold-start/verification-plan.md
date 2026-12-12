@@ -31,3 +31,5 @@ Verify rules-only topics with paid bindings available to the parent, no daily sn
 Test public-only selection, additive decisions, budget cutoff, blocked Firecrawl and partial outbox replay. Check separate media and author receipts after deploy.
 
 Check backend failure, deduplication, sparse updates and coauthors.
+
+Verify cross-runtime parity, old ID compatibility, topic and entity evidence, private exclusions and production counts.

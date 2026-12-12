@@ -1,3 +1,4 @@
+import editorial from "../../backend/apps/discovery/editorial_topics.json" with { type: "json" };
 /**
  * TypeSafe Jev (System One API) Edge Client for Discover V2 (Issue #11, ADR-0011).
  *
@@ -33,7 +34,7 @@ export const DEFAULT_JEV_MODEL = "jev-1.14.0";
 export const JEV_INPUT_PRICE_PER_MILLION_USD = 0.042;
 export const DEFAULT_JEV_MONTHLY_BUDGET_USD = 5.0;
 export const DEFAULT_JEV_TIMEOUT_MS = 10_000;
-export const JEV_ARTICLE_INTEL_VERSION = "article_intel_v2";
+export const JEV_ARTICLE_INTEL_VERSION = editorial.version;
 export const JEV_RERANK_VERSION = "rerank_v2";
 export const DEFAULT_JEV_ARTICLE_BATCH_SIZE = 10;
 export const DEFAULT_JEV_BATCH_CONCURRENCY = 8;
@@ -783,19 +784,9 @@ export const JEV_TIMELINESS_CRITERIA: Record<JevTimelinessType, string> = {
   evergreen_deep: "Enduring concepts, history, science, tutorials, or essays valuable months or years later.",
 };
 
-export const JEV_DISCOVER_TOPIC_CRITERIA: Record<string, string> = {
-  ai: "Artificial intelligence, LLMs, machine learning, AI agents, robotics, or AI policy.",
-  tech: "Consumer technology, hardware, platforms, semiconductors, cybersecurity, or internet infrastructure.",
-  engineering: "Programming, distributed systems, databases, software architecture, or developer tools.",
-  business: "Corporate strategy, startups, finance, markets, leadership, or industry analysis.",
-  economics: "Macroeconomics, trade, fiscal/monetary policy, labor markets, or economic research.",
-  science: "Physics, biology, medicine, climate, space, neuroscience, or empirical research.",
-  philosophy: "Ethics, epistemology, logic, political philosophy, or history of ideas.",
-  psychology: "Cognitive science, behavioral psychology, decision-making, or human behavior.",
-  history: "Historical narratives, biographies, or archival/societal history.",
-  culture: "Literature, media, arts, design, journalism, or cultural criticism.",
-  "classic-longform": "Enduring literary essays, investigative features, or timeless memoirs.",
-};
+export const JEV_DISCOVER_TOPIC_CRITERIA: Record<string, string> = Object.fromEntries(
+  editorial.topics.map(({ id, criteria }) => [id, criteria])
+);
 
 /**
  * Centralized TypeSafe Jev Article Intelligence v2 question definitions.
@@ -856,7 +847,7 @@ export function buildDiscoverArticleIntelQuestions(
       criteria: {
         true: "Clearly fits one or more canonical editorial topics.",
         false:
-          "Outside editorial scope (such as general housekeeping, open-ended community chatter, or sports waivers) or too vague to categorize.",
+          "Outside editorial scope (such as general housekeeping, open-ended community chatter, or advertising) or too vague to categorize.",
       },
     },
     primary_topic: {
@@ -939,14 +930,14 @@ export function evaluateDiscoverArticleJevAnswers(
   const secondaryTopics: string[] = [];
   if (pFits >= 0.55 && ans.primary_topic?.type === "choice") {
     const winner = ans.primary_topic.choice;
-    if (winner in JEV_DISCOVER_TOPIC_CRITERIA) {
+    if (Object.hasOwn(JEV_DISCOVER_TOPIC_CRITERIA, winner)) {
       primaryTopic = winner;
       for (const [k, prob] of Object.entries(ans.primary_topic.probabilities || {}).sort(
         (a, b) => b[1] - a[1]
       )) {
         if (
           k !== winner &&
-          k in JEV_DISCOVER_TOPIC_CRITERIA &&
+          Object.hasOwn(JEV_DISCOVER_TOPIC_CRITERIA, k) &&
           prob >= 0.22 &&
           secondaryTopics.length < 2
         ) {
