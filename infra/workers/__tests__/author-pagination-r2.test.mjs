@@ -55,6 +55,9 @@ function createMemoryR2() {
   const store = new Map();
   return {
     store,
+    async list({ prefix = "" } = {}) {
+      return { objects: [...store.keys()].filter(key => key.startsWith(prefix)).map(key => ({ key })), truncated: false };
+    },
     async get(key) {
       const entry = store.get(key);
       if (!entry) return null;
@@ -618,7 +621,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
         profile_url: "https://primary-outlet.example/author/tariq",
         rsshub_route: null,
         bio: "Foreign correspondent.",
-        same_as: [],
+        same_as: ["https://x.com/tariqreports"],
         articles: [
           makeSampleArticle(1, {
             title: "Dispatches from Amman",
@@ -666,6 +669,8 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
               {
                 title: "Thread on Regional Trade",
                 url: "https://x.com/tariqreports/status/1900000000000000123",
+                x_article_verified: true,
+                x_article_id: "1900000000000000456",
                 published_at: "2026-10-01T00:00:00Z",
                 source_name: "X",
               },
@@ -2101,4 +2106,48 @@ describe("structured x-articles continuation token — bottom-scroll inline cons
       globalThis.fetch = originalFetch;
     }
   });
+});
+
+it("uses the canonical bibliography for both pagination and Django after a save-time merge", async (t) => {
+  const bucket = createMemoryR2();
+  const ctx = createWaitUntilCtx();
+  const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django-sync.internal", WORKER_SHARED_SECRET: "test-only" };
+  const now = new Date().toISOString();
+  const record = (author_id, domain, index) => ({
+    schema_version: 2, author_id, domain, display_name: "Ada Writer", normalized_name: "ada writer",
+    is_personal_site: false, same_as: ["https://x.com/ada_writer"], source_feeds: [],
+    articles: [makeSampleArticle(index)], article_count: 1, fetched_page_urls: [], next_archive_urls: [],
+    cached_at: now, updated_at: now, enrichment_status: "partial",
+  });
+  const winner = record("aaaaaaaa-1111-2222-3333-000000000000", "writer.example", 1);
+  const incoming = record("bbbbbbbb-1111-2222-3333-000000000000", "outlet-a.example", 2);
+  incoming.next_archive_urls = ["https://outlet-a.example/author/ada-writer?page=2"];
+  await bucket.put(authorRegistryByIdKey(incoming.author_id), JSON.stringify(incoming));
+  const upserts = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url) === "https://django-sync.internal/v1/authors/upsert") {
+      upserts.push(JSON.parse(init.body));
+      return Response.json({ ok: true });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const response = await handleAuthorArticlesPage(
+    new Request("https://api.readerpod.app/v1/authors/" + incoming.author_id + "/articles?cursor=1&limit=1&kind=all"),
+    incoming.author_id, ctx, env, {
+      pageFetcher: async () => {
+        await saveAuthorRegistryRecord(env, winner);
+        return { articles: [makeSampleArticle(3)], discoveredNextUrls: [], method: "html" };
+      },
+    });
+  await ctx.flush();
+  const page = await response.json();
+  const saved = await (await bucket.get(authorRegistryByIdKey(winner.author_id))).json();
+  assert.equal(page.author_id, winner.author_id);
+  assert.equal(page.article_count, 3);
+  assert.equal(page.works_snapshot_hash, saved.works_snapshot_hash);
+  assert.equal(page.articles[0].url, saved.articles[1].url);
+  assert.equal(page.next_cursor, "2");
+  assert.equal(upserts.length, 1);
+  assert.equal(upserts[0].author_id, winner.author_id);
+  assert.deepEqual(upserts[0].articles.map(a => a.url), saved.articles.map(a => a.url));
 });

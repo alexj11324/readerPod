@@ -8086,7 +8086,7 @@ async function finalizeAndPersistAuthorRecord(
   const positiveBibliographicClosure =
     closureLedgerDrained && !closureHasOpenEdge && closurePositiveEvidence;
 
-  const record: AuthorRegistryRecord = {
+  let record: AuthorRegistryRecord = {
     schema_version: 2,
     author_id: canonicalAuthorId,
     domain: params.domain,
@@ -8243,7 +8243,7 @@ async function finalizeAndPersistAuthorRecord(
         extraCompositeKeys.push({ domain: edgeDomain, authorName: normalizedCanonicalName });
       }
     }
-    await saveAuthorRegistryRecord(env, record, {
+    record = await saveAuthorRegistryRecord(env, record, {
       ctx,
       extraCompositeKeys,
       aliasAuthorIds: aliasIds,
@@ -11861,7 +11861,7 @@ export async function handleAuthorById(
   }
 
   if (lookup.didAutoHeal && env?.CONTENT_BUCKET) {
-    await saveAuthorRegistryRecord(env, lookup.record, { ctx });
+    lookup.record = await saveAuthorRegistryRecord(env, lookup.record, { ctx });
   }
 
   if (lookup.isStale) {
@@ -12264,7 +12264,7 @@ export async function handleAuthorArticlesPage(
   }
 
   if (lookup.didAutoHeal && env?.CONTENT_BUCKET) {
-    await saveAuthorRegistryRecord(env, lookup.record, { ctx });
+    lookup.record = await saveAuthorRegistryRecord(env, lookup.record, { ctx });
   }
 
   const record = lookup.record;
@@ -12786,12 +12786,22 @@ export async function handleAuthorArticlesPage(
     continuationIncomingArticles,
     MAX_PERSISTED_AUTHOR_ARTICLES
   );
-  const mergedArticles = continuationMerge.merged;
+  // Deduplication prioritizes verified X works for capacity. Restore the
+  // pagination order so a newly admitted work cannot jump behind the cursor.
+  const pageOrder = new Map<string, number>();
+  for (const item of [...existingArticles, ...incomingArchiveArticles, ...continuationIncomingArticles]) {
+    const key = canonicalizeArticleUrlForDedup(item.url) || item.url;
+    if (!pageOrder.has(key)) pageOrder.set(key, pageOrder.size);
+  }
+  const mergedArticles = continuationMerge.merged
+    .map(article => ({ article, order: pageOrder.get(canonicalizeArticleUrlForDedup(article.url) || article.url) ?? pageOrder.size }))
+    .sort((a, b) => a.order - b.order)
+    .map(({ article }) => article);
   const continuationAddedCount = continuationMerge.addedCount;
   const addedCount = archiveMerge.addedCount + continuationAddedCount;
 
   const nowIso = new Date().toISOString();
-  const updatedRecord: AuthorRegistryRecord = {
+  const pendingRecord: AuthorRegistryRecord = {
     ...record,
     articles: mergedArticles,
     article_count: mergedArticles.length,
@@ -12835,17 +12845,17 @@ export async function handleAuthorArticlesPage(
     updated_at: nowIso,
   };
 
-  if (env?.CONTENT_BUCKET) {
-    await saveAuthorRegistryRecord(env, updatedRecord, { ctx });
-  }
+  // A save can reconcile this ID into an existing bibliography. Replicate
+  // and paginate exactly the generation that the registry persisted.
+  const updatedRecord = await saveAuthorRegistryRecord(env, pendingRecord, { ctx });
   scheduleDjangoAuthorSync(env, updatedRecord, {
     ctx,
     publicAvatarUrl: resolvePublicAvatarUrl(updatedRecord, request.url, env),
   });
 
-  const updatedFiltered = filterByKind(mergedArticles);
+  const updatedFiltered = filterByKind(updatedRecord.articles);
   const slice = updatedFiltered.slice(offset, offset + limit);
-  const catalogAdvanced = mergedArticles.length > existingArticles.length;
+  const catalogAdvanced = updatedRecord.articles.length > existingArticles.length;
   const continuationHasMore =
     shouldRunContinuationDiscovery &&
     continuationAddedCount > 0 &&
@@ -12855,7 +12865,7 @@ export async function handleAuthorArticlesPage(
   // unconsumed, the page MUST NOT echo the same numeric cursor — the client would re-request
   // the same offset forever. Emit the v2 watermark retry cursor with an explicit incomplete
   // signal; the retry re-enters this path and either consumes tokens inline or revalidates.
-  const structuredTokensRemain = updatedLedgers.nextArchiveUrls.some((entry) =>
+  const structuredTokensRemain = (updatedRecord.next_archive_urls ?? []).some((entry) =>
     needsArchiveAdapter(entry) || /^x-articles:\/\//i.test(entry)
   );
   const emptySliceTokensOpen =
@@ -12868,7 +12878,7 @@ export async function handleAuthorArticlesPage(
     emptySliceTokensOpen;
   const xTerminalClosure =
     xInlinePositiveClosure &&
-    updatedLedgers.nextArchiveUrls.length === 0 &&
+    (updatedRecord.next_archive_urls ?? []).length === 0 &&
     updatedFiltered.length <= offset + slice.length;
   const exactFrontierAfterFetch =
     !xTerminalClosure &&
@@ -12877,26 +12887,26 @@ export async function handleAuthorArticlesPage(
     continuationKindAllowed &&
     continuationChannelAvailable &&
     updatedRecord.bibliography_exhausted !== true &&
-    mergedArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
+    updatedRecord.articles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
     !continuationCursorExhausted &&
-    canRunContinuationDiscovery(mergedArticles.length);
+    canRunContinuationDiscovery(updatedRecord.articles.length);
   const hasMore =
     !xTerminalClosure &&
     (updatedFiltered.length > offset + slice.length ||
       continuationHasMore ||
       continuationRetryable ||
       exactFrontierAfterFetch ||
-      (updatedLedgers.nextArchiveUrls.length > 0 &&
-        mergedArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES));
+      ((updatedRecord.next_archive_urls ?? []).length > 0 &&
+        updatedRecord.articles.length < MAX_PERSISTED_AUTHOR_ARTICLES));
   const advancedFilteredCursor = String(offset + slice.length);
   const nextCursor = hasMore
     ? continuationRetryable && slice.length === 0 && updatedFiltered.length <= offset
-      ? `v2:${offset}:${mergedArticles.length}`
+      ? `v2:${offset}:${updatedRecord.articles.length}`
       : slice.length === 0 && continuationHasMore && updatedFiltered.length <= offset
-        ? `v2:${offset}:${mergedArticles.length}`
+        ? `v2:${offset}:${updatedRecord.articles.length}`
         : advancedFilteredCursor
     : null;
-  const { contentKinds, sourceDomains } = computeAuthorArticleFacets(mergedArticles);
+  const { contentKinds, sourceDomains } = computeAuthorArticleFacets(updatedRecord.articles);
 
   const payload: AuthorArticlesPagePayload = {
     author_id: updatedRecord.author_id,
@@ -12973,7 +12983,7 @@ export async function handleAuthorResolve(
 
     if (lookup.hit && lookup.record) {
       if (lookup.didAutoHeal) {
-        await saveAuthorRegistryRecord(env, lookup.record, { ctx });
+        lookup.record = await saveAuthorRegistryRecord(env, lookup.record, { ctx });
       }
       if (lookup.isStale) {
         const enqueuePromise = enqueueAuthorEnrichJob(

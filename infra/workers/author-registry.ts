@@ -1719,6 +1719,23 @@ async function readRecordOrAliasById(
   }
 }
 
+// A reverse pointer is only a hint. A refresh can retire a URL, and deleting
+// its index unconditionally would race a new owner. Validate the live record
+// using the same URL policy as the writer, including for legacy pointers.
+async function readIndexedAuthor(
+  bucket: R2Bucket,
+  authorId: string,
+  matchKey?: string,
+  strictRead = false
+): Promise<AuthorRegistryRecord | null> {
+  const record = await readRecordOrAliasById(bucket, authorId, strictRead);
+  if (!record) return null;
+  // Publisher edges have separate evidence and must point directly at a live ID.
+  if (matchKey === undefined) return record.author_id.toLowerCase() === authorId ? record : null;
+  const urls = filterCanonicalSameAsUrls(record.same_as, record.domain, record.is_personal_site);
+  return urls.some((url) => identityUrlMatchKey(url) === matchKey) ? record : null;
+}
+
 /**
  * Fast <100ms R2-only Author Registry lookup.
  * Priority:
@@ -1844,7 +1861,7 @@ async function lookupRegistryRecord(
         if (!idxObj) continue;
         const ptr = (await idxObj.json()) as Partial<SameAsIndexPointer>;
         if (!ptr?.author_id) continue;
-        const rec = await readRecordOrAliasById(bucket, ptr.author_id, input.strictRead);
+        const rec = await readIndexedAuthor(bucket, ptr.author_id, canon, input.strictRead);
         if (!rec) continue;
         if (cleanName && rec.display_name && registryNamesConflict(cleanName, rec.display_name)) {
           continue;
@@ -2191,9 +2208,9 @@ export async function saveAuthorRegistryRecord(
     extraCompositeKeys?: Array<{ domain: string; authorName: string }>;
     aliasAuthorIds?: string[];
   } = {}
-): Promise<void> {
+): Promise<AuthorRegistryRecord> {
   const bucket = env?.CONTENT_BUCKET;
-  if (!bucket) return;
+  if (!bucket) return record;
 
   // Verified social identity anchors embedded in cross-platform evidence claim sources are
   // person-level identity evidence: index them into same_as so canonical resolution and
@@ -2325,14 +2342,10 @@ export async function saveAuthorRegistryRecord(
     }
     const incomingSameAs = filterCanonicalSameAsUrls(record.same_as, record.domain, record.is_personal_site)
       .filter((url) => STRONG_PROFILE.test(url.replace(/\/+$/, "")));
-    const tryMergeIntoWinner = async (winnerId: string): Promise<boolean> => {
+    const tryMergeIntoWinner = async (winnerId: string, matchKey?: string): Promise<boolean> => {
       if (!winnerId || winnerId === normalizedRecord.author_id.toLowerCase()) return false;
-      const winnerObj = await bucket.get(authorRegistryByIdKey(winnerId));
-      if (!winnerObj) return false;
-      const winnerParsed = (await winnerObj.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
-      if (!winnerParsed || typeof winnerParsed.alias_of === "string") return false;
-      if (typeof winnerParsed.author_id !== "string") return false;
-      const winnerRecord = winnerParsed as AuthorRegistryRecord;
+      const winnerRecord = await readIndexedAuthor(bucket, winnerId, matchKey);
+      if (!winnerRecord || winnerRecord.author_id.toLowerCase() === normalizedRecord.author_id.toLowerCase()) return false;
       reconciledRecord = mergeAuthorRecordsForReconciliation(winnerRecord, normalizedRecord);
       if (!loserAliasIds.includes(normalizedRecord.author_id.toLowerCase())) {
         loserAliasIds.push(normalizedRecord.author_id.toLowerCase());
@@ -2352,7 +2365,7 @@ export async function saveAuthorRegistryRecord(
       const ptr = (await ptrObj.json()) as { author_id?: string };
       const hitId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "";
       if (!hitId || hitId === normalizedRecord.author_id.toLowerCase()) continue;
-      if (await tryMergeIntoWinner(hitId)) break;
+      if (await tryMergeIntoWinner(hitId, canonUrl)) break;
     }
     // Reverse arrival order: the publisher profile was saved before the
     // independent writer. Preserve the UID-bearing home record in both orders.
@@ -2550,21 +2563,21 @@ export async function saveAuthorRegistryRecord(
   // by-id, and rewrite our composite keys to the winner generation so public composite
   // lookups never expose duplicate live authors.
   try {
-    const checkKeys: string[] = [];
+    const checkKeys: Array<{ idxKey: string; matchKey?: string }> = [];
     const strongUrls = filterCanonicalSameAsUrls(finalRecord.same_as, finalRecord.domain, finalRecord.is_personal_site)
       .filter((url) => /^https?:\/\/(?:www\.)?(?:bsky\.app\/profile\/|x\.com\/[A-Za-z0-9_]{1,15}\/?$|twitter\.com\/[A-Za-z0-9_]{1,15}\/?$|github\.com\/[A-Za-z0-9-]+\/?$)/i.test(url.replace(/\/+$/, "")));
     for (const canonicalUrl of strongUrls.slice(0, 8)) {
       const canonUrl = identityUrlMatchKey(canonicalUrl) || canonicalUrl;
-      checkKeys.push(await authorRegistrySameAsKey(canonUrl));
+      checkKeys.push({ idxKey: await authorRegistrySameAsKey(canonUrl), matchKey: canonUrl });
     }
     const rbEdgeDomain = normalizeRegistryDomain(finalRecord.domain || "");
     const rbEdgeSlug = normalizeAuthorKeySlug(finalRecord.display_name || finalRecord.normalized_name || "");
     if (rbEdgeDomain && rbEdgeSlug) {
-      checkKeys.push(`authors/by-publisher-edge/${rbEdgeDomain}/${rbEdgeSlug}.json`);
+      checkKeys.push({ idxKey: `authors/by-publisher-edge/${rbEdgeDomain}/${rbEdgeSlug}.json` });
     }
     const rbPersonKey = derivePlatformPersonKey(finalRecord);
-    for (const idxKey of checkKeys) {
-      const isEdgeKey = idxKey.includes("by-publisher-edge/");
+    for (const { idxKey, matchKey } of checkKeys) {
+      const isEdgeKey = !matchKey;
       const ptrObj = await bucket.get(idxKey);
       // Edge keys: keyed-only bindings must be visible WITHOUT the bare object — the keyed
       // writer never writes the bare key, so `if (!ptrObj) continue` made them invisible.
@@ -2594,10 +2607,10 @@ export async function saveAuthorRegistryRecord(
         otherId = typeof ptr.author_id === "string" ? ptr.author_id.trim().toLowerCase() : "";
       }
       if (!otherId || otherId === finalRecord.author_id.toLowerCase()) continue;
-      const otherObj = await bucket.get(authorRegistryByIdKey(otherId));
-      if (!otherObj) continue;
-      const other = (await otherObj.json()) as Partial<AuthorRegistryRecord> & { alias_of?: string };
-      if (!other || typeof other.alias_of === "string" || typeof other.author_id !== "string") continue;
+      const winnerRecord = await readIndexedAuthor(bucket, otherId, matchKey);
+      if (!winnerRecord) continue;
+      otherId = winnerRecord.author_id.toLowerCase();
+      if (otherId === finalRecord.author_id.toLowerCase()) continue;
       // Deterministic winner selection: the lexicographically lower canonical id ALWAYS wins.
       // Concurrent races converge identically regardless of save ordering — no cross-run
       // winner nondeterminism. If we are the lower id, the other generation converges into
@@ -2605,7 +2618,6 @@ export async function saveAuthorRegistryRecord(
       if (finalRecord.author_id.toLowerCase() < otherId) continue;
       // We are the loser: FULL-record merge (same invariant as the pre-check path), then
       // tombstone our by-id and rewrite every composite binding we wrote this save.
-      const winnerRecord = other as AuthorRegistryRecord;
       const mergedWinner = {
         ...mergeAuthorRecordsForReconciliation(winnerRecord, finalRecord),
         updated_at: finalRecord.updated_at,
@@ -2641,12 +2653,13 @@ export async function saveAuthorRegistryRecord(
         convergeWrites.push(bucket.put(compositeKey, winnerSerialized, jsonMeta));
       }
       await Promise.all(convergeWrites);
-      break;
+      return mergedWinner;
     }
   } catch {
     // Read-back reconciliation failure is non-fatal — the next save of either generation
     // re-runs both the pre-check and this read-back, so convergence is eventual but guaranteed.
   }
+  return finalRecord;
 }
 
 // ============================================================================
