@@ -3624,12 +3624,15 @@ export async function discoverHtmlIndexArticlesWithPagination(
     );
   };
 
-  const wordPressIndex = await discoverWordPressApiArticles(canonicalOrigin, domain, sourceName, options);
+  const nativeSubstack = domain.endsWith(".substack.com");
+  const wordPressIndex = nativeSubstack
+    ? { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] }
+    : await discoverWordPressApiArticles(canonicalOrigin, domain, sourceName, options);
   fetchedUrls.push(...wordPressIndex.fetchedUrls);
   nextArchiveUrls.push(...wordPressIndex.incompleteArchiveUrls);
   appendUniqueExtracted(wordPressIndex.articles, canonicalOrigin);
 
-  if (wordPressIndex.articles.length === 0) {
+  if (!nativeSubstack && wordPressIndex.articles.length === 0) {
     // Ghost CMS carries the same machine-readable exhaustive archive evidence as WP REST:
     // a public content API key embedded in the site's own pages, paginated posts with
     // first-party byline arrays. Feed-first-page harvesting alone would cap recall at ~20
@@ -7860,7 +7863,17 @@ async function finalizeAndPersistAuthorRecord(
     // Consumed structured continuation tokens must leave the ledger: a resumed walk that
     // reached terminal or emitted a replacement cursor invalidates the original token.
     // Unioning it back in would keep the ledger permanently undrained.
-    .filter((entry) => !(consumedTokens && typeof entry === "string" && consumedTokens.has(entry)));
+    .filter((entry) => !(consumedTokens && typeof entry === "string" && consumedTokens.has(entry)))
+    // Old speculative first-page WP probes are not a second archive on a
+    // confirmed Substack tenant. Preserve cross-site and real paging tokens.
+    .filter((entry) => {
+      if (!params.domain.endsWith(".substack.com")) return true;
+      try {
+        const url = new URL(entry);
+        return normalizeRegistryDomain(url.hostname) !== params.domain ||
+          url.pathname !== "/wp-json/wp/v2/posts" || Number(url.searchParams.get("page")) > 1;
+      } catch { return true; }
+    });
 
   const cleanOptions = {
     authorName: params.displayName || params.requestedAuthor || null,
@@ -9412,6 +9425,7 @@ async function fetchVerifiedSeedNativeFeeds(
 
 async function enrichMultiAuthorWriter(
   params: {
+    nativeArchive?: Awaited<ReturnType<typeof discoverSubstackArchiveApiArticles>>;
     domain: string;
     deadlineMs?: number | null;
     rawAuthor: string;
@@ -9524,7 +9538,7 @@ async function enrichMultiAuthorWriter(
   const publication = params.publicationHomepage;
   const sharedSubstack = publication && isSubstackHostedSite(domain, publication.html) &&
     normalizeRegistryDomain(publication.finalUrl) === domain ? publication : null;
-  const publicationArchivePromise = sharedSubstack
+  const publicationArchivePromise = params.nativeArchive ? Promise.resolve(params.nativeArchive) : sharedSubstack
     ? discoverSubstackArchiveApiArticles(
         new URL(sharedSubstack.finalUrl).origin, domain, null,
         { isPersonalSite: false, authorName: rawAuthor, substackCheckpoints: params.substackCheckpoints, deadlineMs: params.deadlineMs },
@@ -10838,6 +10852,7 @@ async function enrichMultiAuthorWriter(
 
 async function enrichPersonalSiteAuthor(
   params: {
+    nativeArchive?: Awaited<ReturnType<typeof discoverSubstackArchiveApiArticles>>;
     domain: string;
     deadlineMs?: number | null;
     rawAuthor: string;
@@ -11111,6 +11126,8 @@ async function enrichPersonalSiteAuthor(
   });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
+  // Keep first-party byline IDs when the RSS feed repeats an archive work.
+  for (const article of params.nativeArchive?.articles || []) appendArticle(article);
   if (homepagePage) {
     fetchedPageUrls.push(homepagePage.finalUrl);
     nextArchiveUrls.push(
@@ -11259,7 +11276,9 @@ async function enrichPersonalSiteAuthor(
   // first page. Cross-platform migration feeds must not crowd out the original archive: twenty
   // posts on a migrated newsletter do not prove that the prior site archive was covered.
   const htmlArchiveEvidenceUrls = new Set<string>();
-  const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
+  const htmlIndex = params.nativeArchive ? {
+    ...params.nativeArchive, nextArchiveUrls: params.nativeArchive.incompleteArchiveUrls,
+  } : await discoverHtmlIndexArticlesWithPagination(
     canonicalOrigin,
     homepagePage,
     signals.indexPageUrls,
@@ -11657,6 +11676,21 @@ export async function enrichAuthorAndPersist(
     );
   }
 
+  // A known Substack tenant has a first-party byline archive. In a queue
+  // invocation give it the origin budget before speculative profile and feed
+  // probes can trigger a shared cooldown. Reuse the result after classification.
+  const nativeArchive = enrichmentDeadlineMs !== null && rawAuthor && domain.endsWith(".substack.com")
+    ? await discoverSubstackArchiveApiArticles(
+        `https://${domain}`, domain, null,
+        { authorName: rawAuthor, isPersonalSite: false, substackCheckpoints, deadlineMs: enrichmentDeadlineMs },
+        null
+      )
+    : undefined;
+  if (nativeArchive?.walkTelemetry) {
+    substackWalkTelemetryByDomain.set(domain, {
+      ...nativeArchive.walkTelemetry, articles_returned: nativeArchive.articles.length,
+    });
+  }
   const existingRegistryRecord = env?.CONTENT_BUCKET
     ? (
         await lookupAuthorRegistry(env, {
@@ -11702,7 +11736,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
-        substackCheckpoints,
+        nativeArchive, substackCheckpoints,
         deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
@@ -11793,7 +11827,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
-        substackCheckpoints,
+        nativeArchive, substackCheckpoints,
         deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
@@ -11824,7 +11858,7 @@ export async function enrichAuthorAndPersist(
       seedFeedUrl: params.feedUrl || null,
       seedFeedUrls: params.seedFeedUrls || [],
       seedArticleUrls: params.seedArticleUrls || [],
-      substackCheckpoints,
+      nativeArchive, substackCheckpoints,
     },
     env,
     ctx,

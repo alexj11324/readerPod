@@ -67,3 +67,36 @@ it("retains shared publication bylines and resumes their archive despite conflic
   assert.ok(!resumed.next_archive_urls.includes(checkpoint));
   assert.ok(resumed.fetched_page_urls.includes(checkpoint));
 });
+
+it("walks a queued Substack tenant before auxiliary probes can exhaust its origin budget", async (t) => {
+  const store = new Map();
+  const env = { CONTENT_BUCKET: {
+    async put(key, value) { store.set(key, value); },
+    async get(key) {
+      const value = store.get(key);
+      return value ? { async json() { return JSON.parse(value); }, async text() { return value; } } : null;
+    },
+  } };
+  const domain = "archivefirst.substack.com";
+  const origin = "https://" + domain;
+  const job = { domain, authorName: "Alice Writer", homepageUrl: origin + "/", deadlineMs: Date.now() + 60000 };
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = new URL(input);
+    if (url.origin !== origin) return new Response(null, { status: 404 });
+    if (init?.method === "HEAD") return new Response(null);
+    requests.push(url.pathname);
+    if (url.pathname !== "/api/v1/archive") return new Response(null, { status: 429 });
+    return Response.json({ posts: ["Alice Writer", "Other Writer"].map((name, i) => ({
+      title: "The economics of publishing " + i, post_date: "2025-01-01T00:00:00Z",
+      canonical_url: origin + "/p/essay-" + i, type: "post", publishedBylines: [{ name, id: i + 123 }],
+    })), nextCursor: null });
+  });
+  const result = await enrichAuthorAndPersist(job, env);
+  const { record } = await lookupAuthorRegistry(env, { authorId: result.author_id });
+  assert.equal(requests[0], "/api/v1/archive");
+  assert.equal(requests.filter(path => path === "/api/v1/archive").length, 1);
+  assert.deepEqual(record.articles.map(article => article.url), [origin + "/p/essay-0"]);
+  assert.equal(record.articles[0].substack_user_id, "123");
+  assert.ok(!record.next_archive_urls.some(url => url.includes("/wp-json/")));
+});
