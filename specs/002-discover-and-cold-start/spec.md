@@ -225,3 +225,7 @@ An operator can request a free refresh of all active public sources. Apply sourc
 ### Jev-only operator analysis (#12)
 
 Permit Jev within its shared budget for operator media and recent public author catalog candidates. Never use Firecrawl. Skip already assessed works, preserve prior metadata and honor withdrawals.
+
+### Author sync recovery (#12)
+
+Full public author snapshots must be replayable after a failed backend write without re-fetching or paying for classification. Keep full-snapshot semantics, author identity and sparse metadata intact.

@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
@@ -992,34 +992,32 @@ def _author_bibliography_source_key(evidence_url: str) -> str:
     return f"urn:readerpod:author-bibliography:{digest}"
 
 
-def _author_bibliography_discovery_source(
-    author: AuthorProfile,
-    *,
-    evidence_url: str | None = None,
-) -> DiscoverySource:
-    """Register the independent author/media acquisition channel without adding it to daily supply.
+_BIBLIOGRAPHY_BATCH_SIZE = 250
 
-    Multiple authors on the same publication converge on one logical source row instead of
-    duplicate per-author feed entries. Rows created here are marked `author_bibliography_backfill`;
-    the daily Discover pipeline explicitly excludes that method so author/history retention cannot
-    consume the 420–700 recommendation budget.
-    """
-    evidence_url = evidence_url or _author_bibliography_evidence_url(author)
-    domain = normalize_domain(evidence_url) or author.primary_domain or "authors.local"
-    source, _ = DiscoverySource.objects.get_or_create(
-        feed_url=_author_bibliography_source_key(evidence_url),
-        defaults={
-            "source_kind": DiscoverySource.SourceKind.RSS,
-            "source_category": DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
-            "name": f"Author bibliography: {domain}"[:255],
-            "site_domain": domain,
-            "display_scope": DiscoverySource.DisplayScope.METADATA_AND_EXCERPT,
-            "discovery_method": AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
-            "is_active": True,
-            "daily_candidate_budget": 1,
-        },
+
+def _bibliography_sources(author: AuthorProfile, entries: list[dict[str, Any]]) -> dict[str, DiscoverySource]:
+    """Keep independent provenance channels, even when many feeds share a publisher."""
+    identities = list(author.identities.all())
+    pending = {}
+    for entry in entries:
+        url = _author_bibliography_evidence_url(author, entry, identities=identities)
+        entry["evidence_url"] = url
+        key = _author_bibliography_source_key(url)
+        entry["source_key"] = key
+        if key in pending:
+            continue
+        domain = normalize_domain(url) or author.primary_domain or "authors.local"
+        pending[key] = DiscoverySource(
+            feed_url=key,
+            name=f"Author bibliography: {domain}"[:255],
+            site_domain=domain,
+            discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+            daily_candidate_budget=1,
+        )
+    DiscoverySource.objects.bulk_create(
+        [pending[key] for key in sorted(pending)], ignore_conflicts=True, batch_size=_BIBLIOGRAPHY_BATCH_SIZE
     )
-    return source
+    return DiscoverySource.objects.only("pk", "feed_url").in_bulk(pending, field_name="feed_url")
 
 
 def _catalog_content_kind_for_author_work(content_kind: str) -> str | None:
@@ -1034,128 +1032,135 @@ def _catalog_content_kind_for_author_work(content_kind: str) -> str | None:
     return CatalogItem.ContentKind.ARTICLE
 
 
-def _append_author_attribution(item: CatalogItem, article: CanonicalArticle, display_name: str) -> None:
-    """Preserve true multi-author relationships when coauthors upsert the same canonical work."""
-    clean_name = display_name.strip()
-    if not clean_name:
-        return
-    item_changed = False
-    article_changed = False
-    if not any(
-        str(a.get("name", "") if isinstance(a, dict) else a).casefold() == clean_name.casefold()
-        for a in item.authors or []
-    ):
-        item.authors = list(item.authors or []) + [{"name": clean_name, "slug": author_slug(clean_name)}]
-        item_changed = True
-    if not any(str(a).casefold() == clean_name.casefold() for a in article.authors or []):
-        article.authors = list(article.authors or []) + [clean_name]
-        article_changed = True
-    if item_changed:
-        item.save(update_fields=["authors", "updated_at"])
-    if article_changed:
-        article.save(update_fields=["authors", "updated_at"])
+def _bulk_catalog_entries(
+    author: AuthorProfile, entries: list[dict[str, Any]]
+) -> tuple[dict[str, CatalogItem], dict[str, CanonicalArticle]]:
+    """Acquire shared rows in a stable order before merging coauthor bylines.
 
-
-def _upsert_author_article_catalog_entry(
-    author: AuthorProfile,
-    entry: dict[str, Any],
-    *,
-    source: DiscoverySource,
-    evidence_url: str,
-) -> tuple[CatalogItem, CanonicalArticle] | None:
-    """Persist an approved author-work metadata record in the long-term Zone A catalog.
-
-    This records metadata and provenance only: it performs no network fetch, body extraction,
-    Jev inference, embedding, translation, summary, TTS, or STT. Once upserted, the catalog row
-    is authoritative long-term metadata and survives later author-first-page/R2 cache rotation.
+    Ignore uniqueness conflicts only on insert, then reload the actual winning
+    rows under lock. Generated UUIDs on ignored inserts are never used as FKs.
     """
-    catalog_kind = _catalog_content_kind_for_author_work(entry["content_kind"])
-    if catalog_kind is None:
-        return None
-
-    article, _ = CanonicalArticle.objects.get_or_create(
-        url_hash=entry["url_hash"],
-        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-        defaults={
-            "source_type": detect_source_type(entry["canonical_url"]),
-            "canonical_url": entry["canonical_url"],
-            "source_domain": entry["source_domain"],
-            "title": entry["title"][:500],
-            "authors": [author.display_name],
-            "published_at": entry["published_at"],
-            "detected_language": entry["detected_language"],
-            "access_state": CanonicalArticle.AccessState.METADATA_ONLY,
-            "word_count": entry["reading_time_minutes"] * 225,
-        },
+    sources = _bibliography_sources(author, entries)
+    by_hash = {entry["url_hash"]: entry for entry in entries}
+    hashes = sorted(by_hash)
+    catalog_rows = (
+        CatalogItem.objects.select_for_update().order_by("url_hash")
+        .only("url_hash", "article_id", "source_id", "authors", "summary", "cover_image_url",
+              "published_at", "audio_enclosure_url", "rights_state")
     )
-    if article.access_state not in {
-        CanonicalArticle.AccessState.PUBLIC_FULL,
-        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
-        CanonicalArticle.AccessState.METADATA_ONLY,
-    }:
-        return None
-
-    audio_enclosure = entry["audio_url"] if len(entry["audio_url"] or "") <= 1000 else ""
-    item, _ = CatalogItem.objects.get_or_create(
-        url_hash=entry["url_hash"],
-        defaults={
-            "article": article,
-            "source": source,
-            "canonical_url": entry["canonical_url"],
-            "title": entry["title"][:500],
-            "summary": entry["summary"][:320],
-            "cover_image_url": entry["cover_image_url"] or None,
-            "authors": [{"name": author.display_name, "slug": author_slug(author.display_name)}],
-            "source_name": entry["source_name"] or entry["source_domain"],
-            "source_domain": entry["source_domain"],
-            "detected_language": entry["detected_language"],
-            "topics": [],
-            "reading_time_minutes": entry["reading_time_minutes"],
-            "published_at": entry["published_at"],
-            "discovered_at": timezone.now(),
-            "quality_score": None,
-            "quality_score_source": "",
-            "content_kind": catalog_kind,
-            "rights_state": CatalogItem.RightsState.METADATA_ONLY,
-            "rights_basis": "author_feed_or_archive_metadata_only",
-            "content_hash": entry["url_hash"],
-            "audio_enclosure_url": audio_enclosure,
-        },
+    public_rows = (
+        CanonicalArticle.objects.filter(visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
+        .select_for_update().order_by("url_hash")
+        .only("url_hash", "visibility_zone", "access_state", "authors")
     )
+    items = {row.url_hash: row for row in catalog_rows.filter(url_hash__in=hashes)}
+    articles = {row.url_hash: row for row in public_rows.filter(url_hash__in=hashes)}
+    missing_articles = []
+    for key in hashes:
+        entry = by_hash[key]
+        if key in articles or entry["content_kind"] == "book":
+            continue
+        missing_articles.append(CanonicalArticle(
+            url_hash=key,
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            source_type=detect_source_type(entry["canonical_url"]),
+            canonical_url=entry["canonical_url"],
+            source_domain=entry["source_domain"],
+            title=entry["title"],
+            authors=[author.display_name],
+            published_at=entry["published_at"],
+            detected_language=entry["detected_language"],
+            access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+            word_count=entry["reading_time_minutes"] * 225,
+        ))
+    if missing_articles:
+        CanonicalArticle.objects.bulk_create(missing_articles, ignore_conflicts=True, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
+        created = public_rows.filter(url_hash__in=[row.url_hash for row in missing_articles])
+        articles.update((row.url_hash, row) for row in created)
 
-    # Coauthor jobs may concurrently upsert the same canonical work from the same shared
-    # publication feed. Lock both rows before sparse JSON/metadata updates so multi-author
-    # attribution is merged rather than overwritten by a last-writer-wins JSON update.
-    item = CatalogItem.objects.select_for_update().get(pk=item.pk)
-    article = CanonicalArticle.objects.select_for_update().get(pk=article.pk)
+    byline = {"name": author.display_name, "slug": author_slug(author.display_name)}
+    eligible = []
+    missing_items = []
+    for key in hashes:
+        entry = by_hash[key]
+        kind = _catalog_content_kind_for_author_work(entry["content_kind"])
+        if kind is None:
+            continue
+        article = articles[key]
+        if article.access_state not in {
+            CanonicalArticle.AccessState.PUBLIC_FULL,
+            CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+            CanonicalArticle.AccessState.METADATA_ONLY,
+        }:
+            continue
+        eligible.append(key)
+        if key in items:
+            continue
+        item = CatalogItem(
+            url_hash=key, article=article, source=sources[entry["source_key"]],
+            canonical_url=entry["canonical_url"], title=entry["title"], summary=entry["summary"][:320],
+            cover_image_url=entry["cover_image_url"] or None, authors=[byline],
+            source_name=entry["source_name"] or entry["source_domain"], source_domain=entry["source_domain"],
+            detected_language=entry["detected_language"], reading_time_minutes=entry["reading_time_minutes"],
+            published_at=entry["published_at"], content_kind=kind,
+            rights_state=CatalogItem.RightsState.METADATA_ONLY,
+            rights_basis="author_feed_or_archive_metadata_only", content_hash=key,
+            audio_enclosure_url=entry["audio_url"] if len(entry["audio_url"]) <= 1000 else "",
+        )
+        # bulk_create/update bypass CatalogItem.save's Zone A checks.
+        item.clean()
+        missing_items.append(item)
+    if missing_items:
+        CatalogItem.objects.bulk_create(missing_items, ignore_conflicts=True, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
+        created = catalog_rows.filter(url_hash__in=[row.url_hash for row in missing_items])
+        items.update((row.url_hash, row) for row in created)
 
-    update_fields: list[str] = []
-    if not item.summary and entry["summary"]:
-        item.summary = entry["summary"][:320]
-        update_fields.append("summary")
-    if not item.cover_image_url and entry["cover_image_url"]:
-        item.cover_image_url = entry["cover_image_url"]
-        update_fields.append("cover_image_url")
-    if item.published_at is None and entry["published_at"] is not None:
-        item.published_at = entry["published_at"]
-        update_fields.append("published_at")
-    if not item.audio_enclosure_url and audio_enclosure:
-        item.audio_enclosure_url = audio_enclosure
-        update_fields.append("audio_enclosure_url")
-    if item.source_id is None:
-        item.source = source
-        update_fields.append("source")
-    if update_fields:
-        item.save(update_fields=[*update_fields, "updated_at"])
-
-    _append_author_attribution(item, article, author.display_name)
-    ArticleDiscoveryEvidence.objects.get_or_create(
-        catalog_item=item,
-        source=source,
-        daily_run_date=timezone.now().strftime("%Y-%m-%d"),
-        defaults={"evidence_url": evidence_url},
+    now = timezone.now()
+    changed_items = []
+    changed_articles = []
+    evidence = []
+    name = author.display_name.strip()
+    for key in eligible:
+        entry, item, article = by_hash[key], items[key], articles[key]
+        if item.article_id != article.pk:
+            raise ValueError("Catalog entry does not match the public canonical article")
+        source = sources[entry["source_key"]]
+        changed = False
+        for field, value in (
+            ("source_id", source.pk),
+            ("summary", entry["summary"][:320]),
+            ("cover_image_url", entry["cover_image_url"]),
+            ("published_at", entry["published_at"]),
+            ("audio_enclosure_url", entry["audio_url"] if len(entry["audio_url"]) <= 1000 else ""),
+        ):
+            if value and not getattr(item, field):
+                setattr(item, field, value)
+                changed = True
+        if name and not _author_name_matches(item.authors, name):
+            item.authors = [*(item.authors or []), {"name": name, "slug": author_slug(name)}]
+            changed = True
+        if changed:
+            item.article = article
+            item.clean()
+            item.updated_at = now
+            changed_items.append(item)
+        if name and not _author_name_matches(article.authors, name):
+            article.authors = [*(article.authors or []), name]
+            article.updated_at = now
+            changed_articles.append(article)
+        evidence.append(ArticleDiscoveryEvidence(
+            catalog_item=item, source=source, daily_run_date=now.strftime("%Y-%m-%d"),
+            evidence_url=entry["evidence_url"],
+        ))
+    CatalogItem.objects.bulk_update(
+        changed_items, ["authors", "source", "summary", "cover_image_url", "published_at",
+                        "audio_enclosure_url", "updated_at"], batch_size=_BIBLIOGRAPHY_BATCH_SIZE,
     )
-    return item, article
+    CanonicalArticle.objects.bulk_update(
+        changed_articles, ["authors", "updated_at"], batch_size=_BIBLIOGRAPHY_BATCH_SIZE,
+    )
+    ArticleDiscoveryEvidence.objects.bulk_create(evidence, ignore_conflicts=True, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
+    return items, articles
 
 
 def _remove_author_attribution(item: CatalogItem, article: CanonicalArticle, display_name: str) -> bool:
@@ -1281,14 +1286,9 @@ def _reconcile_author_article_snapshot(author: AuthorProfile, seen_hashes: set[s
         )
         .exclude(rolling_sources)
         .exclude(url_hash__in=seen_hashes)
-        .select_related("article")
-        .prefetch_related("discovery_evidence__source")
+        .values_list("pk", "authors")
     )
-    orphan_ids: list[Any] = []
-    for item in candidates:
-        if not _author_name_matches(item.authors, author.display_name):
-            continue
-        orphan_ids.append(item.pk)
+    orphan_ids = [pk for pk, names in candidates if _author_name_matches(names, author.display_name)]
     _heal_stale_author_bibliography_catalog_items(author, orphan_ids)
 
 
@@ -1372,6 +1372,10 @@ def upsert_author_articles(
             }
         )
 
+    # Serialize whole-author snapshots, including the empty snapshot case.
+    author.article_count = AuthorProfile.objects.select_for_update(no_key=True).values_list(
+        "article_count", flat=True
+    ).get(pk=author.pk)
     if not normalized_entries:
         if reconcile_snapshot:
             _reconcile_author_article_snapshot(author, seen_hashes)
@@ -1381,77 +1385,38 @@ def upsert_author_articles(
                 author.save(update_fields=["article_count", "updated_at"])
         return []
 
-    url_hashes = [e["url_hash"] for e in normalized_entries]
-    catalog_by_hash = {
-        ci.url_hash: ci
-        for ci in CatalogItem.objects.filter(url_hash__in=url_hashes).only("id", "url_hash")
+    catalog_by_hash, canonical_by_hash = _bulk_catalog_entries(author, normalized_entries)
+    existing = {
+        row.url_hash: row for row in AuthorArticle.objects.select_for_update()
+        .filter(author=author, url_hash__in=seen_hashes).order_by("url_hash")
     }
-    canonical_by_hash = {
-        ca.url_hash: ca
-        for ca in CanonicalArticle.objects.filter(
-            url_hash__in=url_hashes,
-            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-        ).only("id", "url_hash")
-    }
-
-    identity_rows = list(author.identities.all())
-    bibliography_sources: dict[str, DiscoverySource] = {}
-    for entry in normalized_entries:
-        evidence_url = _author_bibliography_evidence_url(author, entry, identities=identity_rows)
-        if evidence_url not in bibliography_sources:
-            bibliography_sources[evidence_url] = _author_bibliography_discovery_source(
-                author,
-                evidence_url=evidence_url,
-            )
-        linked = _upsert_author_article_catalog_entry(
-            author,
-            entry,
-            source=bibliography_sources[evidence_url],
-            evidence_url=evidence_url,
+    # Optional empty fields are absent updates. Group by update mask so even
+    # a concurrent insert cannot have its richer metadata erased by a replay.
+    groups: dict[tuple[str, ...], list[AuthorArticle]] = {}
+    for entry in sorted(normalized_entries, key=lambda row: row["url_hash"]):
+        key = entry["url_hash"]
+        defaults = {field: entry[field] for field in (
+            "canonical_url", "title", "source_domain", "content_kind", "reading_time_minutes", "acquisition_layer",
+        )}
+        for field in ("source_name", "audio_url", "summary", "cover_image_url", "published_at"):
+            if entry[field]:
+                defaults[field] = entry[field]
+        if key in catalog_by_hash:
+            defaults["catalog_item_id"] = catalog_by_hash[key].pk
+        if key in canonical_by_hash:
+            defaults["canonical_article_id"] = canonical_by_hash[key].pk
+        prior = existing.get(key)
+        if prior and all(getattr(prior, field) == value for field, value in defaults.items()):
+            continue
+        groups.setdefault(tuple(defaults), []).append(AuthorArticle(author=author, url_hash=key, **defaults))
+    for fields, rows in groups.items():
+        AuthorArticle.objects.bulk_create(
+            rows, batch_size=_BIBLIOGRAPHY_BATCH_SIZE, update_conflicts=True,
+            unique_fields=["author", "url_hash"], update_fields=[*fields, "updated_at"],
         )
-        if linked is not None:
-            catalog_item, canonical_article = linked
-            catalog_by_hash[entry["url_hash"]] = catalog_item
-            canonical_by_hash[entry["url_hash"]] = canonical_article
-
-    persisted: list[AuthorArticle] = []
-    for entry in normalized_entries:
-        defaults: dict[str, Any] = {
-            "canonical_url": entry["canonical_url"],
-            "title": entry["title"],
-            "source_domain": entry["source_domain"],
-            "content_kind": entry["content_kind"],
-            "reading_time_minutes": entry["reading_time_minutes"],
-            "acquisition_layer": entry["acquisition_layer"],
-        }
-        if entry["source_name"]:
-            defaults["source_name"] = entry["source_name"]
-        if entry["audio_url"]:
-            defaults["audio_url"] = entry["audio_url"]
-        if entry["summary"]:
-            defaults["summary"] = entry["summary"]
-        if entry["cover_image_url"]:
-            defaults["cover_image_url"] = entry["cover_image_url"]
-        if entry["published_at"] is not None:
-            defaults["published_at"] = entry["published_at"]
-        if entry["url_hash"] in catalog_by_hash:
-            defaults["catalog_item"] = catalog_by_hash[entry["url_hash"]]
-        if entry["url_hash"] in canonical_by_hash:
-            defaults["canonical_article"] = canonical_by_hash[entry["url_hash"]]
-
-        try:
-            obj, _ = AuthorArticle.objects.update_or_create(
-                author=author,
-                url_hash=entry["url_hash"],
-                defaults=defaults,
-            )
-            persisted.append(obj)
-        except IntegrityError:
-            existing = AuthorArticle.objects.filter(
-                author=author, url_hash=entry["url_hash"]
-            ).first()
-            if existing is not None:
-                persisted.append(existing)
+    if groups:
+        existing = {row.url_hash: row for row in AuthorArticle.objects.filter(author=author, url_hash__in=seen_hashes)}
+    persisted = [existing[entry["url_hash"]] for entry in normalized_entries]
 
     if reconcile_snapshot:
         # Edge/backend enrichment sends an authoritative bibliography snapshot, not a
