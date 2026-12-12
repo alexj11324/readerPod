@@ -6343,9 +6343,6 @@ export function createArticleAppender(
     if (incoming.x_article_verified === true) {
       existing.x_article_verified = true;
     }
-    if (existing.content_kind !== "podcast" && incoming.content_kind === "podcast") {
-      existing.content_kind = "podcast";
-    }
     // Kind/evidence precedence: a row re-verified by a deep archive/adapter carries a
     // more specific kind and authoritative provenance than a first-screen sliding-feed
     // row. Non-generic kinds outrank generic "article", and when the kind upgrades the
@@ -6364,10 +6361,26 @@ export function createArticleAppender(
         default: return 0;
       }
     };
-    if (kindRank(incoming.content_kind) > kindRank(existing.content_kind)) {
+    // Registry evidence precedence governs collapse: a weak podcast row must never
+    // promote over an authoritative text row at the same URL, in either insertion order.
+    // The authoritative-provenance flag travels with the row that wins the kind contest;
+    // equal-kind merges union it. (Prior blind podcast promotion violated both orders —
+    // strong-text-first even left podcast kind marked authoritative.)
+    const existingRank = kindRank(existing.content_kind);
+    const incomingRank = kindRank(incoming.content_kind);
+    const existingAuthoritative = (existing as { kind_authoritative?: boolean }).kind_authoritative === true;
+    const incomingAuthoritative = (incoming as { kind_authoritative?: boolean }).kind_authoritative === true;
+    if (incomingRank > existingRank) {
       existing.content_kind = incoming.content_kind;
+      (existing as { kind_authoritative?: boolean }).kind_authoritative = incomingAuthoritative || undefined;
       if (incoming.evidence_source_url) existing.evidence_source_url = incoming.evidence_source_url;
       if (incoming.evidence_url) existing.evidence_url = incoming.evidence_url;
+    } else if (incomingRank === existingRank) {
+      if (incomingAuthoritative && !existingAuthoritative) {
+        (existing as { kind_authoritative?: boolean }).kind_authoritative = true;
+        if (incoming.evidence_source_url) existing.evidence_source_url = incoming.evidence_source_url;
+        if (incoming.evidence_url) existing.evidence_url = incoming.evidence_url;
+      }
     }
     const incomingAttributionVersion = incoming.author_attribution_precision_version ?? 0;
     if (incomingAttributionVersion > (existing.author_attribution_precision_version ?? 0)) {
