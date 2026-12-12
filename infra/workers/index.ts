@@ -3507,8 +3507,10 @@ export default {
         try {
           if (body.kind === "editorial_backfill") await runEditorialBackfill(env, message.body as EditorialBackfillMessage);
           else if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);
-          else if (body.kind === "discover_jev_refresh") await runJevRefresh(env, message.id, (message.body as JevRefreshMessage).scope);
-          else await runFreeRefresh(env, message.id);
+          else if (body.kind === "discover_jev_refresh") {
+            const { scope, retryOf } = message.body as JevRefreshMessage;
+            await runJevRefresh(env, message.id, scope, retryOf);
+          } else await runFreeRefresh(env, message.id);
           message.ack();
         } catch {
           message.retry({ delaySeconds: 60 });

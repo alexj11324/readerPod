@@ -226,6 +226,7 @@ export interface DiscoverCatalogSnapshot {
   synced_sources: number;
   skipped_inactive_sources?: string[];
   failed_sources: string[];
+  source_failures?: Record<string, string>;
   item_count: number;
   daily_candidate_count?: number;
   daily_candidate_within_target_band?: boolean;
@@ -3806,6 +3807,7 @@ async function fetchSingleFeed(
   source: DiscoverSourceDef;
   items: DiscoverCatalogArticle[];
   ok: boolean;
+  failure?: string;
   notModified?: boolean;
   etag?: string;
   lastModified?: string;
@@ -3822,6 +3824,7 @@ async function fetchSingleFeed(
 
   const controller = new AbortController();
   const timeoutMs =
+    source.validationProvenance === PUBLISHER_FEED_AUDIT ? 12_000 :
     source.adapter === "xworkmind_ranking" ? 10_000 : FEED_FETCH_TIMEOUT_MS;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -3860,7 +3863,7 @@ async function fetchSingleFeed(
     }
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      return { source, items: [], ok: false };
+      return { source, items: [], ok: false, failure: `http_${resp.status}` };
     }
     const etag = resp.headers.get("etag") || undefined;
     const lastModified = resp.headers.get("last-modified") || undefined;
@@ -3879,9 +3882,10 @@ async function fetchSingleFeed(
 
     const xml = await resp.text();
     const items = parseRssOrAtomFeed(xml, source, nowIso);
+    if (!items.length) return { source, items, ok: false, failure: "no_eligible_items" };
     return { source, items, ok: items.length > 0, etag, lastModified };
   } catch {
-    return { source, items: [], ok: false };
+    return { source, items: [], ok: false, failure: controller.signal.aborted ? "timeout" : "fetch_or_parse_error" };
   } finally {
     clearTimeout(timer);
   }
@@ -4029,7 +4033,7 @@ export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
   sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
-  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean }
+  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; retrySlugs?: ReadonlySet<string> }
 ): Promise<DiscoverCatalogSnapshot> {
   const startedAt = Date.now();
     const nowIso = new Date().toISOString();
@@ -4076,6 +4080,7 @@ export async function refreshDiscoverCatalog(
     const skippedInactiveSources: string[] = [];
     for (const src of directorySources) {
       if (options?.isolated && options.publisherFeedsOnly && src.validationProvenance !== PUBLISHER_FEED_AUDIT) continue;
+      if (options?.isolated && options.retrySlugs && !options.retrySlugs.has(src.slug)) continue;
       const lifecycle = lifecycleStates.get(src.feedUrl.trim().replace(/\/+$/, "").toLowerCase());
       const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
       if (src.isActive !== false && !lifecycleInactive) {
@@ -4141,6 +4146,7 @@ export async function refreshDiscoverCatalog(
 
     let syncedSources = 0;
     const failedSources: string[] = [];
+    const failures = new Map<string, string>();
     const nextSourceStates: Record<string, SourceConditionalState> = { ...sourceStates };
 
     for (const res of settled) {
@@ -4153,6 +4159,7 @@ export async function refreshDiscoverCatalog(
         };
       } else {
         failedSources.push(res.source.slug);
+        failures.set(res.source.slug, res.failure ?? "unavailable");
       }
       for (const item of res.items) {
         if (
@@ -4485,6 +4492,7 @@ export async function refreshDiscoverCatalog(
       synced_sources: syncedSources,
       skipped_inactive_sources: skippedInactiveSources,
       failed_sources: failedSources,
+      source_failures: Object.fromEntries(failures),
       item_count: items.length,
       daily_candidate_count: candidateBudget.candidateCount,
       daily_candidate_within_target_band: candidateBudget.withinTargetBand,

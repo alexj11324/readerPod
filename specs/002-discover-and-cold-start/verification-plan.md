@@ -55,3 +55,5 @@ The Fortune feed included the AI brain fry article and a pinned 2013 entry. Only
 The Economist section probes returned 402 and NYT section requests were denied. Existing feeds remain unchanged. These are observations on tested endpoints, not claims about every distribution channel.
 
 Regression for #11: serve an alternate feed identity from an indexed lookup. Simulate slow directory reads without changing the user signal deadline or accepting a missing lifecycle response.
+
+Simulate one working and one failing publisher. Replay failures only, confirm successful items are never rescored and verify HTTP and empty-feed diagnostics. Verify sync success receipts after production intake.

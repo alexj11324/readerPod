@@ -117,3 +117,5 @@ Maintain shared bilingual topic definitions, version Jev decisions, and store de
 Use the existing canonical RSS parser and PostgreSQL directory merge. Register validated publisher URLs once in the Worker. Permit operators to limit an isolated Jev refresh to that fixed cohort. Keep disabled and stale feeds out of the active set. No Firecrawl, arbitrary queue URLs, new cron or seed overwrite.
 
 Index authors once for identity lookup and give background directory requests a separate deadline from user signals.
+
+Intersect a prior isolated Jev completion record with the fixed publisher set and live lifecycle controls. Report bounded failure codes without logging response bodies.

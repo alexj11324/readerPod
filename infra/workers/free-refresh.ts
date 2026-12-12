@@ -9,6 +9,7 @@ export interface FreeRefreshMessage {
 export interface JevRefreshMessage {
   kind: "discover_jev_refresh";
   scope?: "publisher_feeds";
+  retryOf?: string;
 }
 
 // Operator-only queue. Never accept URLs, credentials or provider flags from the message.
@@ -16,12 +17,15 @@ export async function runFreeRefresh(env: DiscoverEnv, id: string): Promise<void
   return runIsolatedRefresh(env, id, "free");
 }
 
-export async function runJevRefresh(env: DiscoverEnv, id: string, scope?: JevRefreshMessage["scope"]): Promise<void> {
+export async function runJevRefresh(env: DiscoverEnv, id: string, scope?: JevRefreshMessage["scope"], retryOf?: string): Promise<void> {
   if (scope !== undefined && scope !== "publisher_feeds") throw new Error("invalid_jev_scope");
-  return runIsolatedRefresh(env, id, "jev", scope === "publisher_feeds");
+  if (retryOf !== undefined && (scope !== "publisher_feeds" || typeof retryOf !== "string" || !/^[a-f0-9]{32}$/.test(retryOf))) {
+    throw new Error("invalid_retry_parent");
+  }
+  return runIsolatedRefresh(env, id, "jev", scope === "publisher_feeds", retryOf);
 }
 
-async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "jev", publisherFeedsOnly = false): Promise<void> {
+async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "jev", publisherFeedsOnly = false, retryOf?: string): Promise<void> {
   const bucket = env.CONTENT_BUCKET;
   if (!bucket || !isDiscoverCatalogPgSyncConfigured(env) || !id) throw new Error(`${mode}_refresh_unconfigured`);
   const prefix = `discover/${mode}-refresh/${encodeURIComponent(id)}`;
@@ -30,6 +34,13 @@ async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "
   const saved = await bucket.get(key);
   // Replay a persisted result without new paid calls, even if the binding has since been removed.
   if (!saved && mode === "jev" && !isJevConfigured(env)) throw new Error("jev_refresh_unconfigured");
+  let retrySlugs: Set<string> | undefined;
+  if (!saved && retryOf) {
+    const parent = await bucket.get(`discover/jev-refresh/${retryOf}/complete.json`);
+    const report = await parent?.json<{ failed_sources?: string[] }>();
+    if (!Array.isArray(report?.failed_sources) || !report.failed_sources.length) throw new Error("no_failed_sources");
+    retrySlugs = new Set(report.failed_sources);
+  }
   // Never pass queues, Firecrawl credentials or shared AI Gateway tokens to collection.
   // Jev uses its approved default model/endpoint and the same budget controls as daily discovery.
   const snapshot = saved ? await saved.json<DiscoverCatalogSnapshot>() : await refreshDiscoverCatalog({
@@ -49,10 +60,16 @@ async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "
       COST_KILL_SWITCH: env.COST_KILL_SWITCH,
       EDGE_ACTION_BUDGET_CAP_MICROUSD: env.EDGE_ACTION_BUDGET_CAP_MICROUSD,
     } : {}),
-  }, undefined, undefined, { isolated: true, enrichCovers: false, publisherFeedsOnly });
+  }, undefined, undefined, { isolated: true, enrichCovers: false, publisherFeedsOnly, retrySlugs });
   const routeValid = mode === "free"
     ? snapshot.jev_route_mode === "unconfigured"
     : snapshot.jev_route_mode === "cloudflare_ai_binding" || snapshot.jev_route_mode === "direct";
+  // A targeted attempt can legitimately find every endpoint inaccessible. Keep the
+  // evidence without retrying permanent failures or claiming a successful import.
+  if (retryOf && !snapshot.items.length && snapshot.failed_sources.length) {
+    await bucket.put(prefix + "/failed.json", JSON.stringify({ ...snapshot, retryOf }));
+    return;
+  }
   if (!snapshot.items.length || !routeValid) throw new Error(`invalid_${mode}_snapshot`);
   if (!saved) await bucket.put(key, JSON.stringify(snapshot));
   // Selective outboxes avoid replacing the daily ledger. Bound canonical URL lists for Queues.
@@ -72,6 +89,6 @@ async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "
   }
   const { items, ...stats } = snapshot;
   await bucket.put(prefix + "/complete.json", JSON.stringify({
-    ...stats, tagged: items.filter(item => item.topics.length).length, keys,
+    ...stats, retryOf, tagged: items.filter(item => item.topics.length).length, keys,
   }));
 }

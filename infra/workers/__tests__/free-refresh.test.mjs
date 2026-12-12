@@ -166,3 +166,30 @@ test("publisher scope honors withdrawals, only fetches registered feeds and emit
   assert.deepEqual(sent[0].canonical_urls, ["https://fortune.com/article/ai-at-work"]);
   assert.equal(store.has("discover/catalog_v1.json"), false);
 });
+
+test("retry uses only previously failed registered publishers and records an empty attempt", async t => {
+  const { env, store, sent, calls } = jevFixture(t);
+  const parent = "a".repeat(32);
+  await assert.rejects(runJevRefresh(env, "bad", "publisher_feeds", "../bad"), /invalid_retry_parent/);
+  await assert.rejects(runJevRefresh(env, "bad", "publisher_feeds", parent), /no_failed_sources/);
+  store.set("discover/jev-refresh/" + parent + "/complete.json", JSON.stringify({
+    failed_sources: ["fortune", "venturebeat", "fixture", "https://untrusted.example/"],
+  }));
+  const visited = new Set();
+  const original = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const url = String(input.url || input);
+    if (url.startsWith(env.BACKEND_ORIGIN)) return original(input);
+    visited.add(url);
+    if (url.includes("fortune.com")) return new Response("", { status: 403 });
+    return new Response("<html>unavailable</html>");
+  };
+  t.after(() => { globalThis.fetch = original; });
+  await runJevRefresh(env, "retry", "publisher_feeds", parent);
+  assert.deepEqual(visited, new Set(["https://fortune.com/feed/", "https://venturebeat.com/feed/"]));
+  const report = JSON.parse(store.get("discover/jev-refresh/retry/failed.json"));
+  assert.deepEqual(report.source_failures, { fortune: "http_403", venturebeat: "no_eligible_items" });
+  assert.equal(report.retryOf, parent);
+  assert.equal(sent.length, 0);
+  assert.equal(calls.length, 0);
+});
