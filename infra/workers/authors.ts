@@ -2442,18 +2442,37 @@ function attachArchiveCardAuthorEvidence(
       return /(?:^|\b)author(?:\b|$)|byline|writer/.test(attrs);
     });
     if (hasAuthorLink) return true;
-    const rawCardText = (card.textContent || "").replace(/\s+/g, " ").trim();
-    // Role-negative fail-closed: the target appearing in an editorial-role construction
-    // ("Edited by Nigel Warburton") is evidence AGAINST authorship, never for it. Check the
-    // raw text window around each target mention rather than the whole card string.
-    const escapedTarget = (authorName || "").trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (escapedTarget) {
-      const negativeRe = new RegExp(`(?:edited|curated|compiled|introduced|commissioned)\\s+by\\s+${escapedTarget}\\b`, "i");
-      if (negativeRe.test(rawCardText)) return false;
+    const visibleHtml = (card.innerHTML || "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ");
+    const normalizedCardText = normalizedExactPersonName(visibleHtml);
+    // Role-aware exact evidence: author-profile pages often group cards under headings such
+    // as “Written by X” versus “Edited by X”. Both contain the exact target name, but only
+    // authorial roles are bibliography evidence. A bare exact-name byline remains positive;
+    // explicit non-author roles are negative unless the same compact role phrase also says
+    // the target wrote/authored the work (“written and read by X”).
+    let sawPositive = false;
+    let searchFrom = 0;
+    for (;;) {
+      const index = normalizedCardText.indexOf(targetName, searchFrom);
+      if (index < 0) break;
+      const beforeChar = index === 0 ? " " : normalizedCardText[index - 1];
+      const afterChar = normalizedCardText[index + targetName.length] || " ";
+      if (!/\s/.test(beforeChar) || !/\s/.test(afterChar)) {
+        searchFrom = index + targetName.length;
+        continue;
+      }
+      const rolePrefix = normalizedCardText.slice(Math.max(0, index - 80), index);
+      const positiveRole = /(?:written|authored|reported|created)(?:\s+and\s+[\p{L}]+){0,2}\s+by\s*$/u.test(rolePrefix);
+      const negativeRole = /(?:edited|curated|selected|introduced|translated|adapted|illustrated|photographed|produced|read|narrated|hosted|performed)(?:\s+and\s+[\p{L}]+){0,2}\s+by\s*$/u.test(rolePrefix);
+      if (positiveRole || !negativeRole) {
+        sawPositive = true;
+        break;
+      }
+      searchFrom = index + targetName.length;
     }
-    const normalizedCardText = normalizedExactPersonName((card.innerHTML || "").replace(/<[^>]+>/g, " "));
-    const paddedCardText = ` ${normalizedCardText} `;
-    return paddedCardText.includes(` ${targetName} `);
+    return sawPositive;
   };
 
   for (const article of articles) {
