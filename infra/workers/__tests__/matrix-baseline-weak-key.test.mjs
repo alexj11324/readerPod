@@ -15,8 +15,9 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
   const storePath = path.join(tmp, "store.json");
   const baselinePath = path.join(tmp, "baseline.json");
   const outputPath = path.join(tmp, "out.json");
+  const overlayPath = path.join(tmp, "overlay-manifest.json");
 
-  const rec = (authorId, domain, name, articles, sameAs = []) => ({
+  const rec = (authorId, domain, name, articles, sameAs = [], profileUrl = null) => ({
     schema_version: 2,
     author_id: authorId,
     domain,
@@ -25,6 +26,7 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
     articles,
     cross_platform_evidence: [],
     same_as: sameAs,
+    profile_url: profileUrl,
     enrichment_status: "completed",
   });
   const enc = (value) => ({ value: Buffer.from(JSON.stringify(value), "utf8").toString("base64") });
@@ -36,10 +38,15 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
   const controlled = rec("bbbbbbbb-2222-4222-8222-222222222222", "x.com", "Jo Smith", [
     { title: "Jo work", url: "https://x.com/josmith/status/1", content_kind: "x_article" },
   ], ["https://x.com/josmith"]);
+  // Exact author-archive/profile-corroborated positive control.
+  const profiled = rec("cccccccc-3333-4333-8333-333333333333", "examplepub.com", "Roe Smith", [
+    { title: "Roe work", url: "https://examplepub.com/p/roe-work", content_kind: "article" },
+  ], [], "https://examplepub.com/authors/roe-smith");
   fs.writeFileSync(storePath, JSON.stringify({
     objects: {
       "authors/by-key/examplepub.com::sam-smith.json": enc(personA),
       "authors/by-key/x.com::josmith.json": enc(controlled),
+      "authors/by-key/examplepub.com::roe-smith.json": enc(profiled),
     },
   }));
   fs.writeFileSync(baselinePath, JSON.stringify({
@@ -51,13 +58,23 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
       expected_urls: ["https://x.com/josmith/status/1"],
       exhaustive: true, source: "test", baseline_query: "test", crawl_cutoff: "2026-01-01T00:00:00.000Z",
     },
+    "Roe Smith@examplepub.com": {
+      expected_urls: ["https://examplepub.com/p/roe-work"],
+      exhaustive: true, source: "test", baseline_query: "test", crawl_cutoff: "2026-01-01T00:00:00.000Z",
+    },
   }));
 
   // Single seed per row — collision count is 1 for both. Sam has NO handle: the
   // name-derived composite must not verify. Jo has a handle: positive control must verify.
+  fs.writeFileSync(overlayPath, JSON.stringify({
+    // Root remains publication-level evidence only and must not verify a person.
+    "examplepub.com::sam-smith": { profileUrl: "https://examplepub.com/" },
+    "examplepub.com::roe-smith": { profileUrl: "https://examplepub.com/authors/roe-smith" },
+  }));
   const seeds = [
     "person:sam-smith-b | Sam Smith@examplepub.com",
     "person:jo-smith | Jo Smith (@josmith)@x.com",
+    "person:roe-smith | Roe Smith@examplepub.com",
   ].join("\n");
   execFileSync(process.execPath, [path.join(infraRoot, "scripts/matrix-baseline.mjs")], {
     cwd: infraRoot,
@@ -67,12 +84,15 @@ test("uncorroborated name-derived composite key never verifies, even single-seed
       BASELINE_EXTERNAL_PATH: baselinePath,
       BASELINE_R2_STORE_PATH: storePath,
       BASELINE_OUTPUT_PATH: outputPath,
+      BASELINE_OVERLAY_MANIFEST: overlayPath,
     },
     stdio: "pipe",
   });
   const artifact = JSON.parse(fs.readFileSync(outputPath, "utf8"));
   const sam = artifact.rows.find((row) => row.author === "Sam Smith");
   const jo = artifact.rows.find((row) => row.author === "Jo Smith");
-  assert.equal(sam.match_verified, false, "name-derived key alone must never verify (single-seed namesake)");
+  const roe = artifact.rows.find((row) => row.author === "Roe Smith");
+  assert.equal(sam.match_verified, false, "name-derived key/root URL alone must never verify (single-seed namesake)");
   assert.equal(jo.match_verified, true, "handle-corroborated positive control still verifies");
+  assert.equal(roe.match_verified, true, "exact author-archive/profile corroboration verifies");
 });

@@ -950,6 +950,13 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
     if (ck === `${seedDomainCanonical}::${seedHandleSlug}`) return true;
     return false;
   });
+  const profileMatches = fullRecords.filter((rec) => {
+    if (!seed.profileUrl) return false;
+    const target = normUrl(seed.profileUrl);
+    if (!target) return false;
+    const urls = [rec.profile_url, ...(rec.same_as || [])].map((u) => normUrl(u));
+    return urls.includes(target);
+  });
   const anchorMatches = fullRecords.filter((rec) => {
     if (!seedHandle) return false;
     const urls = [
@@ -976,7 +983,7 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   // verified pool contains divergent live ids the row is ambiguous and excluded from verified
   // totals; when no verified match exists the row is unverified, never silently scored.
   const verifiedPool = [...new Map(
-    [...compositeMatches, ...anchorMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
+    [...compositeMatches, ...profileMatches, ...anchorMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
   ).values()];
   const diagnosticPool = [...new Map(
     [...exactDomainMatches, ...sameNameMatches].map((rec) => [String(rec.author_id || "").toLowerCase(), rec])
@@ -1172,6 +1179,36 @@ const googleNewsCountsFor = (name) => {
     return { candidates: candidates.length, decode_failures: decodeFails, decode_not_attempted: decodeNotAttempted };
   } catch { return null; }
 };
+// Optional fixed-overlay seed evidence manifest (the same audited manifest used by the
+// enrichment harness). Exact author-archive/profile URLs are seed-level corroboration;
+// bare publication roots are intentionally NOT person-scoped and cannot verify identity.
+const seedEvidenceByKey = (() => {
+  const path = process.env.BASELINE_OVERLAY_MANIFEST || process.env.COLD_START_OVERLAY_MANIFEST || "";
+  if (!path || !fs.existsSync(path)) return new Map();
+  try {
+    const raw = JSON.parse(fs.readFileSync(path, "utf8"));
+    const out = new Map();
+    for (const [key, entry] of Object.entries(raw)) {
+      const profileUrl = typeof entry?.profileUrl === "string" ? entry.profileUrl.trim() : "";
+      if (!profileUrl) continue;
+      try {
+        const parsed = new URL(profileUrl);
+        if (parsed.pathname.replace(/\/+$/, "") === "") continue; // publication root is not person evidence
+        out.set(key.toLowerCase(), profileUrl);
+      } catch { /* malformed manifest entries carry no evidence */ }
+    }
+    return out;
+  } catch {
+    return new Map();
+  }
+})();
+for (const seed of seeds) {
+  const rawMeasurementKey = `${seed.domain.trim().toLowerCase()}::${(seed.handle || seed.name).toLowerCase().replace(/\s+/g, "-")}`;
+  const evidenceUrl = seedEvidenceByKey.get(rawMeasurementKey)
+    || seedEvidenceByKey.get(productionCompositeKeyOfSeed(seed).toLowerCase());
+  if (evidenceUrl) seed.profileUrl = evidenceUrl;
+}
+
 // Harness cost-instrumentation sidecar: written by coldstart-validation next to the R2 dump.
 const costInstr = (() => {
   try {
