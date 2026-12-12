@@ -434,7 +434,7 @@ struct ArticleHeroBannerView: View {
     let theme: ReaderTheme
     let horizontalPadding: CGFloat
     var onImageLoadFailed: (() -> Void)? = nil
-    var onOpenFullScreen: ((URL) -> Void)? = nil
+    let onOpenFullScreen: (URL) -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -462,6 +462,11 @@ struct ArticleHeroBannerView: View {
                         }
                 }
             )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(caption ?? "Article image")
+            .accessibilityAddTraits([.isImage, .isButton])
+            .accessibilityHint("Open full screen")
+            .accessibilityAction { onOpenFullScreen(url) }
             .overlay {
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
                     .strokeBorder(
@@ -473,6 +478,7 @@ struct ArticleHeroBannerView: View {
 
             if let caption, !caption.isEmpty {
                 Text(caption)
+                    .accessibilityHidden(true)
                     .font(.system(.footnote, design: .serif))
                     .italic()
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))

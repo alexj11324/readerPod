@@ -241,7 +241,7 @@ jobs:
           fi
           echo "PASS: Negative Main Thread Checker probe exited non-zero under RuntimeAPI.xctestplan."
       - name: Exercise tag previews on iPad and export screenshots
-        if: github.event_name == 'workflow_dispatch' && inputs.verify_tag_layouts && matrix.plan == 'RuntimeAPI'
+        if: always() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.verify_tag_layouts && matrix.plan == 'RuntimeAPI'
         working-directory: ios
         run: |
           set -euo pipefail

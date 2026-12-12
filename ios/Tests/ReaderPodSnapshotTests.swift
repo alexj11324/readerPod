@@ -120,7 +120,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
                 LibraryTagPreview(tags: tags)
                 LibraryTagPreview(tags: ["International monetary policy and trade", "国际关系", "Economics"])
                     .frame(width: 155, alignment: .leading)
-                Text("Facing the New China Shock").font(.title)
+                Text("Facing the New China Shock").font(.title).fixedSize(horizontal: false, vertical: true)
                 ReaderTagPreview(tags: tags).font(.footnote)
             }
             .padding()
