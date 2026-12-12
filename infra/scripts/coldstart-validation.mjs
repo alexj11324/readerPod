@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { execSync } from "node:child_process";
 // Local cold-start validation driver for Issue #12.
 //
 // Runs the REAL cold-start selection + enrichment pipeline end-to-end against live
@@ -196,8 +197,23 @@ function createMessage(body, attempts = 1) {
   };
 }
 
+const gitProbe = () => {
+  try {
+    return {
+      head: execSync("git rev-parse HEAD", { encoding: "utf8" }).trim(),
+      branch: execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf8" }).trim(),
+      dirty: execSync("git status --porcelain", { encoding: "utf8" }).trim(),
+    };
+  } catch {
+    return { head: null, branch: null, dirty: null };
+  }
+};
+
 async function main() {
   const startedAt = Date.now();
+  // Frozen-runtime provenance must be captured before any work starts. End-of-run-only
+  // provenance can falsely attribute post-launch commits to a long matrix process.
+  const startupGit = gitProbe();
   const storePath = process.env.COLD_START_R2_STORE_PATH || "";
   const outR2Path = process.env.COLD_START_R2_PATH || "/tmp/coldstart-validation-r2.json";
   const summaryPath = process.env.COLD_START_SUMMARY_PATH || "/tmp/coldstart-validation-summary.json";
@@ -761,13 +777,19 @@ async function main() {
   // cold-start manifest (report null) but the harness really measured the run — regression
   // overlay is exactly where row-level enrichment timing is needed.
   // Artifact provenance: exact runtime SHA + config — matrix artifacts must state precisely
-  // what code and knobs produced them.
-  const { execSync } = await import("node:child_process");
-  const gitHead = (() => { try { return execSync("git rev-parse HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
-  const gitBranch = (() => { try { return execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf8" }).trim(); } catch { return null; } })();
+  // what code and knobs produced them. Startup state is the authoritative frozen-runtime
+  // truth; end state is retained only to prove the checkout was not mutated during the run.
+  const endGit = gitProbe();
+  const gitHead = startupGit.head;
+  const gitBranch = startupGit.branch;
   summary.provenance = {
     git_head_sha: gitHead,
     git_branch: gitBranch,
+    runtime_frozen_sha_full: startupGit.head,
+    runtime_git_dirty_at_start: startupGit.dirty,
+    runtime_git_head_at_end: endGit.head,
+    runtime_git_dirty_at_end: endGit.dirty,
+    runtime_checkout_mutated_during_run: startupGit.head !== endGit.head || startupGit.dirty !== endGit.dirty,
     matrix_started_at: new Date(startedAt).toISOString(),
     matrix_ended_at: new Date().toISOString(),
     harness_config: {
