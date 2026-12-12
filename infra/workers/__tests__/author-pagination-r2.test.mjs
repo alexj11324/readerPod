@@ -1871,6 +1871,7 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     assert.equal(data.returned_count, 1);
     assert.equal(data.article_count, 19);
     assert.equal(data.articles[0].title, "How Collectors Decide What Counts as Contemporary Art");
+  });
 
   it("shallow-first + rich-second rows converge to full unioned byline list", async () => {
     const shallow = [
@@ -1904,7 +1905,6 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     // neither side valid -> cleared, not epoch
     const bothBad = await deduplicateAndMergeArticles(epochy, [{ ...rich[0], published_at: null }]);
     assert.equal(bothBad.merged[0].published_at, null);
-  });
   });
 });
 
