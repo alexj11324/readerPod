@@ -3293,11 +3293,38 @@ export async function discoverSubstackArchiveApiArticles(
   homepageHtml: string | null | undefined
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[]; walkTelemetry?: Record<string, unknown> }> {
   const archiveDeadlineMs = typeof options?.deadlineMs === "number" ? options.deadlineMs : null;
-  if (!isSubstackHostedSite(domain, homepageHtml)) {
-    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
-  }
   const firstUrl = substackArchiveEndpoint(canonicalOrigin, null);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  let detected = isSubstackHostedSite(domain, homepageHtml);
+  if (!detected) {
+    // Structural probe fallback: custom-domain Substack publications do not always expose
+    // the substackcdn marker in the fetched homepage (redirect chains, compressed/JS shells,
+    // fetch failure). A 200 JSON array from the machine-readable archive endpoint is itself
+    // first-party proof the host is Substack-backed — probe once rather than silently
+    // skipping the only exhaustive recall path. Failure is a closed negative, not a guess.
+    try {
+      const probe = await fetch(firstUrl, {
+        headers: { Accept: "application/json", "User-Agent": USER_AGENT },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (probe.ok) {
+        const body = await probe.text();
+        // Positive shape proof: the archive payload is a JSON object carrying a posts
+        // array (or a bare array of posts). Any other JSON/HTML is a closed negative.
+        try {
+          const parsed = JSON.parse(body);
+          detected = Array.isArray(parsed) || Array.isArray((parsed as { posts?: unknown[] })?.posts);
+        } catch {
+          detected = false;
+        }
+      }
+    } catch {
+      detected = false;
+    }
+    if (!detected) {
+      return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+    }
+  }
   // Custom-domain resolution: if the seed origin redirects to a different host
   // (aaronrupar.substack.com -> www.publicnotice.co), posts canonicalize there.
   // Both hosts are verified identities of the same publication.
