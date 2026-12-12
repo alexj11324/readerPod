@@ -3305,11 +3305,32 @@ export async function processAuthorEnrichQueueBatch(
     deadlineMs?: number
   ) => Promise<void>,
   options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number }
-): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
+): Promise<{
+  processed: number;
+  succeeded: number;
+  retried: number;
+  dropped: number;
+  message_timings: Array<{
+    domain: string;
+    authorName: string;
+    handle: string | null;
+    trigger: string | null;
+    outcome: "succeeded" | "retried" | "dropped";
+    elapsed_ms: number;
+  }>;
+}> {
   let processed = 0;
   let succeeded = 0;
   let retried = 0;
   let dropped = 0;
+  const messageTimings: Array<{
+    domain: string;
+    authorName: string;
+    handle: string | null;
+    trigger: string | null;
+    outcome: "succeeded" | "retried" | "dropped";
+    elapsed_ms: number;
+  }> = [];
   const invocationStartedMs = Date.now();
   const invocationDeadlineMs = invocationStartedMs + (options?.wallClockBudgetMs ?? AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS);
   const startReserveMs = options?.startReserveMs ?? AUTHOR_ENRICH_BATCH_START_RESERVE_MS;
@@ -3317,13 +3338,24 @@ export async function processAuthorEnrichQueueBatch(
 
   for (const message of messages) {
     processed += 1;
+    const messageStartedMs = Date.now();
     const body = message.body;
+    let outcome: "succeeded" | "retried" | "dropped" = "dropped";
     // Malformed/poison messages must be validated BEFORE admission control: a poison
     // message is never resumable work, so it is acked/dropped regardless of budget state
     // rather than retried forever near the invocation deadline.
     if (!body || body.kind !== "author_enrich" || !body.domain) {
       message.ack();
       dropped += 1;
+      outcome = "dropped";
+      messageTimings.push({
+        domain: body?.domain || "",
+        authorName: body?.authorName || "",
+        handle: body?.handle ?? null,
+        trigger: body?.trigger ?? null,
+        outcome,
+        elapsed_ms: Date.now() - messageStartedMs,
+      });
       continue;
     }
     // Wall-clock admission control: never begin a chunk that cannot reach its own
@@ -3332,29 +3364,40 @@ export async function processAuthorEnrichQueueBatch(
     if (Date.now() + startReserveMs >= invocationDeadlineMs) {
       message.retry({ delaySeconds: 30 });
       retried += 1;
-      continue;
-    }
-    const chunkDeadlineMs = invocationDeadlineMs - chunkStopReserveMs;
-
-    try {
-      await enricher(body, env, ctx, chunkDeadlineMs);
-      message.ack();
-      await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "completed", await authorEnrichJobEvidenceKey(body));
-      succeeded += 1;
-    } catch {
-      const attempts = typeof message.attempts === "number" ? message.attempts : 1;
-      if (attempts >= AUTHOR_ENRICH_MAX_ATTEMPTS) {
+      outcome = "retried";
+    } else {
+      const chunkDeadlineMs = invocationDeadlineMs - chunkStopReserveMs;
+      try {
+        await enricher(body, env, ctx, chunkDeadlineMs);
         message.ack();
-        await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "failed", await authorEnrichJobEvidenceKey(body));
-        dropped += 1;
-      } else {
-        message.retry({ delaySeconds: Math.min(300, 30 * attempts) });
-        retried += 1;
+        await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "completed", await authorEnrichJobEvidenceKey(body));
+        succeeded += 1;
+        outcome = "succeeded";
+      } catch {
+        const attempts = typeof message.attempts === "number" ? message.attempts : 1;
+        if (attempts >= AUTHOR_ENRICH_MAX_ATTEMPTS) {
+          message.ack();
+          await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "failed", await authorEnrichJobEvidenceKey(body));
+          dropped += 1;
+          outcome = "dropped";
+        } else {
+          message.retry({ delaySeconds: Math.min(300, 30 * attempts) });
+          retried += 1;
+          outcome = "retried";
+        }
       }
     }
+    messageTimings.push({
+      domain: body.domain || "",
+      authorName: body.authorName || "",
+      handle: body.handle ?? null,
+      trigger: body.trigger ?? null,
+      outcome,
+      elapsed_ms: Date.now() - messageStartedMs,
+    });
   }
 
-  return { processed, succeeded, retried, dropped };
+  return { processed, succeeded, retried, dropped, message_timings: messageTimings };
 }
 
 // ============================================================================

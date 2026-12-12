@@ -876,11 +876,42 @@ async function baselineAtlantic(seed) {
   };
 }
 
+
+// Independent copies of the production registry normalization contract. This comparator
+// must remain implementation-independent, but key canonicalization itself is part of the
+// public registry contract being measured: www prefixes are not distinct hosts and X
+// underscores/punctuation normalize exactly like author-key slugs.
+function normalizeRegistryDomainIndependent(raw) {
+  const trimmed = String(raw || "").trim().toLowerCase();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+    return parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  } catch {
+    return trimmed.replace(/^www\./, "").replace(/\.$/, "");
+  }
+}
+function normalizeAuthorKeySlugIndependent(raw) {
+  const norm = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return norm.replace(/\s+/g, "-").slice(0, 120);
+}
+function productionCompositeKeyOfSeed(seed) {
+  const domain = normalizeRegistryDomainIndependent(seed.domain);
+  const slug = seed.handle ? normalizeAuthorKeySlugIndependent(seed.handle) : normalizeAuthorKeySlugIndependent(seed.name);
+  return `${domain}::${slug}`;
+}
+
 // --- Comparison, scoped to the baseline's source domain ---
 
 function baselineDomainOf(seed, baseline) {
-  if (seed.domain === "x.com") return ["x.com", "twitter.com"];
-  return [seed.domain];
+  if (normalizeRegistryDomainIndependent(seed.domain) === "x.com") return ["x.com", "twitter.com"];
+  return [normalizeRegistryDomainIndependent(seed.domain)];
 }
 
 function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
@@ -897,9 +928,11 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   // identity evidence. Production composite surface is actual handle when present, otherwise
   // normalized display-name slug. Explicit person id outranks display name only for
   // comparator-mechanics probes (synthetic keys, labeled comparator-only).
+  const seedDomainCanonical = normalizeRegistryDomainIndependent(seed.domain);
   const seedHandle = (seed.handle || "").toLowerCase();
-  const seedSlug = seedName.replace(/\s+/g, "-");
-  const seedKeyExact = `${seed.domain}::${seedHandle || seedSlug}`;
+  const seedHandleSlug = normalizeAuthorKeySlugIndependent(seed.handle);
+  const seedSlug = normalizeAuthorKeySlugIndependent(seed.name);
+  const seedKeyExact = `${seedDomainCanonical}::${seedHandleSlug || seedSlug}`;
   // Namesake collision guard: when multiple seeds in the same run resolve to the same
   // production key (same display-name slug on the same host, no distinguishing handle), the
   // name-derived composite is diagnostic-only — neither seed may inherit the catalog through
@@ -907,7 +940,7 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   const compositeMatches = keyCollisionCount > 1 ? [] : fullRecords.filter((rec) => {
     const ck = String(rec.__composite_key || "").toLowerCase();
     if (ck === seedKeyExact) return true;
-    if (seedHandle && ck === `${seed.domain}::${seedHandle}`) return true;
+    if (seedHandleSlug && ck === `${seedDomainCanonical}::${seedHandleSlug}`) return true;
     return false;
   });
   const anchorMatches = fullRecords.filter((rec) => {
@@ -1135,7 +1168,7 @@ const googleNewsCountsFor = (name) => {
 // Harness cost-instrumentation sidecar: written by coldstart-validation next to the R2 dump.
 const costInstr = (() => {
   try {
-    const summaryPath = process.env.COLD_START_SUMMARY_PATH
+    const summaryPath = process.env.BASELINE_SUMMARY_PATH || process.env.COLD_START_SUMMARY_PATH
       || (storePath ? storePath.replace(/\.json$/, "") + ".summary.json" : "");
     if (summaryPath && fs.existsSync(summaryPath)) {
       const parsed = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
@@ -1146,7 +1179,8 @@ const costInstr = (() => {
 })();
 const cutoff = new Date().toISOString();
 const rows = [];
-const keyOfSeed = (s) => `${s.domain}::${(s.handle || "").toLowerCase() || s.name.trim().toLowerCase().replace(/\s+/g, "-")}`;
+const keyOfSeed = (s) => productionCompositeKeyOfSeed(s);
+const rawMeasurementKeyOfSeed = (s) => `${s.domain}::${(s.handle || "").toLowerCase() || s.name.trim().toLowerCase().replace(/\s+/g, "-")}`;
 const keyCollisionCounts = new Map();
 for (const s of seeds) {
   const k = keyOfSeed(s);
@@ -1172,13 +1206,12 @@ for (const seed of seeds) {
     // total = baseline walk + measured enrichment. Discovery is a batch-level phase, honestly
     // not row-allocatable — it stays out rather than being faked into row totals.
     const baseMs = baseline.walk_telemetry?.elapsed_ms;
-    const enrichMs = costInstr?.per_seed_enrich_ms?.[`${seed.domain}::${(seed.handle || seed.name || "").toLowerCase()}`];
+    const enrichMs = costInstr?.per_seed_enrich_ms?.[rawMeasurementKeyOfSeed(seed)];
     row.total_row_elapsed_ms = (baseMs != null && enrichMs != null) ? baseMs + enrichMs : null;
     row.discovery_elapsed_ms = null;   // worker-side discovery timing: not yet persisted on records
     // Worker-side enrichment wall-clock: real measured values from the instrumented harness
     // summary sidecar when present — zeros/nulls are configuration truth, never unmeasured.
-    const seedKey = `${seed.domain}::${(seed.handle || seed.name || "").toLowerCase()}`;
-    row.enrich_elapsed_ms = costInstr?.per_seed_enrich_ms?.[seedKey] ?? null;
+    row.enrich_elapsed_ms = costInstr?.per_seed_enrich_ms?.[rawMeasurementKeyOfSeed(seed)] ?? null;
     row.jev_configured = costInstr ? costInstr.jev_configured === true : null;
     row.firecrawl_configured = costInstr ? costInstr.firecrawl_configured === true : null;
     // Provider request truth: when instrumentation is active, host-keyed counts are MEASURED.
