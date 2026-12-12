@@ -245,7 +245,7 @@ export interface IncrementalArchiveFetchResult {
   finalUrl: string;
   articles: ResolvedAuthorArticle[];
   discoveredNextUrls: string[];
-  method: "feed" | "html" | "firecrawl" | "wordpress_api" | "custom_hook" | "failed" | "substack_archive_api";
+  method: "feed" | "html" | "firecrawl" | "wordpress_api" | "ghost_api" | "custom_hook" | "failed" | "substack_archive_api";
   /**
    * HTTP status observed for a failed fetch when known. Drives terminal-vs-transient
    * ledger classification at the merge site: 404/410 are definitive negatives that may be
@@ -12065,6 +12065,60 @@ export async function fetchIncrementalArchivePage(
       articles: walk.articles,
       discoveredNextUrls: walk.incompleteArchiveUrls,
       method: "substack_archive_api",
+    };
+  }
+
+  if (/\/ghost\/api\/content\/posts\/?(?:\?|$)/.test(cleanUrl)) {
+    const ghostStatus: { status?: number } = {};
+    const result = await fetchJsonWithTimeout(cleanUrl, GHOST_ARCHIVE_PAGE_TIMEOUT_MS, ghostStatus);
+    const json = result?.json as { posts?: unknown; meta?: { pagination?: { pages?: unknown } } } | null;
+    if (!result || !json || !Array.isArray(json.posts)) {
+      return {
+        pageUrl: cleanUrl,
+        finalUrl: result?.finalUrl || cleanUrl,
+        articles: [],
+        discoveredNextUrls: [],
+        method: "failed",
+        failureStatus: ghostStatus.status,
+      };
+    }
+    let canonicalOrigin = "";
+    let pageNumber = 1;
+    let apiKey = "";
+    try {
+      const parsedApiUrl = new URL(result.finalUrl || cleanUrl);
+      canonicalOrigin = parsedApiUrl.origin;
+      pageNumber = Math.max(1, Number(parsedApiUrl.searchParams.get("page") || "1") || 1);
+      apiKey = parsedApiUrl.searchParams.get("key") || "";
+    } catch {
+      return {
+        pageUrl: cleanUrl,
+        finalUrl: result.finalUrl || cleanUrl,
+        articles: [],
+        discoveredNextUrls: [],
+        method: "failed",
+      };
+    }
+    const posts = (json.posts as GhostApiPost[]).map((post) => ({ ...post, evidencePageUrl: result.finalUrl || cleanUrl }));
+    const articles = ghostApiPostsToArticles(
+      posts,
+      canonicalOrigin,
+      context.domain,
+      context.authorName,
+      { isPersonalSite: context.isPersonalSite, authorName: context.authorName }
+    );
+    const totalPages = Number(json.meta?.pagination?.pages || pageNumber);
+    const discoveredNextUrls: string[] = [];
+    if (apiKey && posts.length > 0 && Number.isFinite(totalPages) && pageNumber < totalPages) {
+      const nextUrl = ghostApiPostsEndpoint(canonicalOrigin, apiKey, pageNumber + 1);
+      if (nextUrl) discoveredNextUrls.push(nextUrl);
+    }
+    return {
+      pageUrl: cleanUrl,
+      finalUrl: result.finalUrl || cleanUrl,
+      articles,
+      discoveredNextUrls,
+      method: "ghost_api",
     };
   }
 
