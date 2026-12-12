@@ -3460,7 +3460,7 @@ async function discoverGhostApiArticles(
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
-  options: { isPersonalSite?: boolean; authorName?: string | null } | undefined,
+  options: { isPersonalSite?: boolean; authorName?: string | null; deadlineMs?: number | null } | undefined,
   homepageHtml: string | null | undefined
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[] }> {
   const apiKey = extractGhostContentApiKey(homepageHtml);
@@ -3485,8 +3485,13 @@ async function discoverGhostApiArticles(
   );
   const pages: Array<{ json: unknown; finalUrl: string }> = [first];
   const incompleteArchiveUrls: string[] = [];
+  const ghostWalkDeadlineMs = typeof options?.deadlineMs === "number" ? options.deadlineMs : null;
   for (let pageNumber = 2; pageNumber <= maxPages; pageNumber += 1) {
     const url = ghostApiPostsEndpoint(canonicalOrigin, apiKey, pageNumber);
+    if (url && ghostWalkDeadlineMs !== null && Date.now() >= ghostWalkDeadlineMs) {
+      incompleteArchiveUrls.push(url);
+      break;
+    }
     if (!url) continue;
     const page = await fetchJsonWithTimeout(url, GHOST_ARCHIVE_PAGE_TIMEOUT_MS);
     if (!page || !Array.isArray((page.json as { posts?: unknown })?.posts)) {
@@ -3516,8 +3521,9 @@ async function discoverWordPressApiArticles(
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean; authorName?: string | null }
+  options?: { isPersonalSite?: boolean; authorName?: string | null; deadlineMs?: number | null }
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[] }> {
+  const wpWalkDeadlineMs = typeof options?.deadlineMs === "number" ? options.deadlineMs : null;
   const firstUrl = wordPressPostsEndpoint(canonicalOrigin, 1);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
   const wpStatus: { status?: number } = {};
@@ -3537,6 +3543,12 @@ async function discoverWordPressApiArticles(
   for (let pageNumber = 2; pageNumber <= maxPages; pageNumber += 1) {
     const url = wordPressPostsEndpoint(canonicalOrigin, pageNumber);
     if (!url) continue;
+    if (wpWalkDeadlineMs !== null && Date.now() >= wpWalkDeadlineMs) {
+      // Deadline-truncated pagination: the next unfetched page is the exact structurally
+      // supported continuation — the chain resumes here, never restarts.
+      incompleteArchiveUrls.push(url);
+      break;
+    }
     const page = await fetchJsonWithTimeout(url, WORDPRESS_ARCHIVE_PAGE_TIMEOUT_MS);
     if (!page) {
       incompleteArchiveUrls.push(url);
