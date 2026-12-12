@@ -464,7 +464,7 @@ const FEED_URL_HINT_RE =
 const AVATAR_URL_HINT_RE = /(?:avatar|portrait|headshot|profile|author|bio[-_]?pic|mugshot)/i;
 const LOGO_OR_ICON_URL_RE = /(?:logo|favicon|apple-touch-icon|brand[-_]?card|default[-_]?og|sprite|placeholder|\.svg(?:$|[?#]))/i;
 const BOILERPLATE_TEXT_RE =
-  /^(?:skip to|accept cookies|we use cookies|sign up(?:\s+for)?|subscribe(?:\s+(?:now|today|to))?|already a subscriber|log\s*in|sign\s*in|share on|follow us|copyright\s*©|all rights reserved|manage\s+(?:cookies|preferences|subscription)|your\s+privacy\s+choices)/i;
+  /^(?:skip to|accept cookies|we use cookies|sign up(?:\s+for)?|subscribe\b(?:\s+(?:now|today|to))?|already a subscriber|log\s*in|sign\s*in|share on|follow us|copyright\s*©|all rights reserved|manage\s+(?:cookies|preferences|subscription)|your\s+privacy\s+choices)/i;
 const CHROME_TITLE_PATTERNS: readonly RegExp[] = [
   /^(?:browse|explore|view|see|shop)\s+(?:all\s+)?(?:issues?|books?|genres?|imprints?|topics?|categories|collections?|catalog|archives?|articles?|reading\s+lists?|programs?|courses?|departments?)$/i,
   /^(?:view|see|browse)\s+all(?:\s+[^?!]{1,60})?$/i,

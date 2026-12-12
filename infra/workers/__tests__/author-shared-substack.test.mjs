@@ -161,3 +161,16 @@ it("keeps prior RSS works on a feed outage without falling back to archive disco
   assert.equal(record.bibliography_exhausted, false);
   assert.deepEqual(record.next_archive_urls, []);
 });
+
+it("keeps Subscriber Writing while rejecting a Subscribe prompt in a signed RSS entry", async t => {
+  const origin = "https://freddiedeboer.substack.com";
+  const rows = [["subscriber-writing-september-2026", "Subscriber Writing, ~September 2026"], ["newsletter-prompt", "Subscribe now"]];
+  t.mock.method(globalThis, "fetch", async () => new Response(
+    '<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Example</title>' +
+    rows.map(([slug, title]) => '<item><title>' + title + '</title><link>' + origin + '/p/' + slug +
+      '</link><pubDate>Fri, 02 Oct 2026 12:01:10 GMT</pubDate><dc:creator>Example Writer</dc:creator></item>').join("") +
+    '</channel></rss>', { headers: { "Content-Type": "application/rss+xml" } }
+  ));
+  const result = await enrichAuthorAndPersist({ domain: new URL(origin).hostname, authorName: writer }, registry());
+  assert.deepEqual(result.articles.map(a => a.title), [rows[0][1]]);
+});
