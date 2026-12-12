@@ -235,7 +235,8 @@ final class ReaderPodSnapshotTests: XCTestCase {
             url: heroURL,
             caption: "Archival photograph of the harbor at dawn.",
             theme: .paper,
-            horizontalPadding: 20
+            horizontalPadding: 20,
+            onOpenFullScreen: { _ in }
         )
         .padding(.vertical, 16)
         .background(Color(uiColor: .systemBackground))
@@ -408,7 +409,8 @@ final class ReaderPodSnapshotTests: XCTestCase {
                 url: heroURL,
                 caption: "Archival photograph of the harbor at dawn.",
                 theme: trait.readerTheme,
-                horizontalPadding: 20
+                horizontalPadding: 20,
+                onOpenFullScreen: { _ in }
             )
             .padding(.vertical, 16)
             .background(Color(uiColor: .systemBackground))
