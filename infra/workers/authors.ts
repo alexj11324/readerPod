@@ -9293,7 +9293,13 @@ export async function harvestVerifiedNotableWorkSite(
   const articleHasExactTargetEvidence = (article: { author_name?: string | null; byline_authors?: string[] | null }) =>
     normalizedExactPersonName(article.author_name || "") === targetName || articleHasExplicitTargetByline(article);
   const hasExactTargetEvidence = layer1.articles.some(articleHasExactTargetEvidence);
-  if (!hasExactTargetEvidence) return null;
+  // Shallow-feed false-negative guard: the latest-N feed surfacing coauthors/guest rows
+  // (Matt Stoller vs Lee Hepner) must NEVER abort the whole source — exact-author
+  // filtering still gates row ADMISSION, but machine-readable archive probing (WP/Ghost/
+  // substack/html pagination) proceeds regardless, since archive evidence itself carries
+  // exact first-party bylines. Without this, prolific archive authors zero out whenever a
+  // coauthor currently dominates the shallow feed window.
+  const feedProvesTargetPresence = hasExactTargetEvidence;
   // Historical archive pages on a personal/periodical site often omit repeated bylines because
   // the whole publication is single-author. Only use owner-style extraction when the feed evidence
   // shows no conflicting author; otherwise every card must carry exact author evidence through the
@@ -9343,15 +9349,15 @@ export async function harvestVerifiedNotableWorkSite(
     homepageSignals.indexPageUrls,
     siteHost,
     input.authorName,
-    { isPersonalSite: !hasConflictingFeedAuthor, authorName: input.authorName }
+    { isPersonalSite: !hasConflictingFeedAuthor && feedProvesTargetPresence, authorName: input.authorName }
   );
   fetchedUrls.push(...htmlIndex.fetchedUrls);
   // Mixed-author archive pages cannot be replayed later with owner-style personal-site
   // extraction. Keep their already exact-attributed first-page works, but do not queue
   // unattributed continuation pages as if the whole archive belonged to the target author.
-  if (!hasConflictingFeedAuthor) nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+  if (!hasConflictingFeedAuthor && feedProvesTargetPresence) nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
   for (const article of htmlIndex.articles) {
-    if (hasConflictingFeedAuthor && !articleHasExactTargetEvidence(article)) continue;
+    if ((hasConflictingFeedAuthor || !feedProvesTargetPresence) && !articleHasExactTargetEvidence(article)) continue;
     appendUnique(normalizeRegistryArticle(article));
   }
 
