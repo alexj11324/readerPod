@@ -120,3 +120,6 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 
 - [x] Align Jev topics and keep legacy interests usable.
 - [x] Verify public-only metadata enrichment and replay.
+
+- [x] Probe the 33 publisher candidates and additional sections with the live feed parser.
+- [x] Verify daily registration, domain and date filtering, bounded refresh, and selective sync.

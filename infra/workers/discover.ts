@@ -15,6 +15,7 @@ import {
   normalizePublisherDomain,
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
+import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
 import { parseCanonicalFeed } from "./feed-parser";
 import {
   BROWSER_USER_AGENT,
@@ -2550,6 +2551,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
   },
+  ...PUBLISHER_FEEDS,
 ];
 
 const TRACKING_QUERY_PARAMS = new Set([
@@ -3431,6 +3433,8 @@ export function parseRssOrAtomFeed(
 
     const canonicalUrl = canonicalizeUrl(rawLink);
     if (!canonicalUrl || seenUrls.has(canonicalUrl)) continue;
+    if (source.validationProvenance === PUBLISHER_FEED_AUDIT &&
+        !acceptPublisherEntry(canonicalUrl, source.domain, entry.published_at, nowIso)) continue;
     seenUrls.add(canonicalUrl);
 
     const contentText = entry.content_text || stripHtmlTags(rawContent);
@@ -4025,7 +4029,7 @@ export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
   sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
-  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean }
+  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean }
 ): Promise<DiscoverCatalogSnapshot> {
   const startedAt = Date.now();
     const nowIso = new Date().toISOString();
@@ -4071,6 +4075,7 @@ export async function refreshDiscoverCatalog(
     const activeSources: DiscoverSourceDef[] = [];
     const skippedInactiveSources: string[] = [];
     for (const src of directorySources) {
+      if (options?.isolated && options.publisherFeedsOnly && src.validationProvenance !== PUBLISHER_FEED_AUDIT) continue;
       const lifecycle = lifecycleStates.get(src.feedUrl.trim().replace(/\/+$/, "").toLowerCase());
       const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
       if (src.isActive !== false && !lifecycleInactive) {
@@ -4355,7 +4360,7 @@ export async function refreshDiscoverCatalog(
 
         if (env.IMPORT_QUEUE && isPublisherBrandEnrichmentConfigured(env)) {
           const domainsToEnqueue = domainList.filter((dom) =>
-            needsPublisherBrandEnrichment(brandBatch.get(dom))
+            !isFeedOnlyPublisher(dom) && needsPublisherBrandEnrichment(brandBatch.get(dom))
           );
 
           if (domainsToEnqueue.length > 0) {
@@ -4430,6 +4435,7 @@ export async function refreshDiscoverCatalog(
       if (env.IMPORT_QUEUE) {
         const toEnqueue = uniqueAuthorEntries
           .filter((entry) => {
+            if (isFeedOnlyPublisher(entry.domain)) return false;
             const hit = registryBatch.get(entry.mapKey);
             return (
               !hit?.hit ||
@@ -4914,6 +4920,7 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
       mapKey &&
       pendingEnrichJobs.length < maxEnqueue &&
       !seenPending.has(mapKey) &&
+      !isFeedOnlyPublisher(dom) &&
       isEnrichableDiscoverAuthor(authorName, dom) &&
       (!lookup?.hit || lookup.isStale || !lookup.record?.avatar_source_url)
     ) {
@@ -4999,6 +5006,7 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
       isPublisherBrandEnrichmentConfigured(env) &&
       pendingBrandDomains.length < maxEnqueue &&
       !seenPending.has(dom) &&
+      !isFeedOnlyPublisher(dom) &&
       needsPublisherBrandEnrichment(brandRec)
     ) {
       seenPending.add(dom);

@@ -233,3 +233,6 @@ Full public author snapshots must be replayable after a failed backend write wit
 ### Editorial taxonomy v3 (#12)
 
 For public catalog works, distinguish editorial subjects from format, timeliness, quality and named entities. Both Jev runtimes must use the same versioned top-level options. Preserve old topics and user preferences. Add evidence-based, server-side subtopics and entity mentions with stable IDs, without exposing classifier internals. Uncertain material may remain unclassified. Permit a bounded, replay-safe local metadata pass over older public works without paid reclassification, changing article decisions, or touching private or withdrawn material.
+
+### Publisher feeds (2026-12-12, #11)
+Include validated public business, science, world and culture feeds in the daily directory. Accept only publisher-owned article links, current dated posts or genuinely undated entries with a null timestamp. Never copy article bodies into Discover. Preserve source retirement, URL deduplication and the existing Jev and candidate limits.

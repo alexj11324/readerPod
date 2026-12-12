@@ -113,3 +113,5 @@ Use the existing Jev batch classifier, isolated queue bindings and internal cata
 Use the current R2 record on sync retry, isolate author writes and group Django inserts by unique key.
 
 Maintain shared bilingual topic definitions, version Jev decisions, and store deterministic facets in catalog ranking features. Limit enrichment to public title and summary.
+
+Use the existing canonical RSS parser and PostgreSQL directory merge. Register validated publisher URLs once in the Worker. Permit operators to limit an isolated Jev refresh to that fixed cohort. Keep disabled and stale feeds out of the active set. No Firecrawl, arbitrary queue URLs, new cron or seed overwrite.

@@ -8,6 +8,7 @@ export interface FreeRefreshMessage {
 
 export interface JevRefreshMessage {
   kind: "discover_jev_refresh";
+  scope?: "publisher_feeds";
 }
 
 // Operator-only queue. Never accept URLs, credentials or provider flags from the message.
@@ -15,11 +16,12 @@ export async function runFreeRefresh(env: DiscoverEnv, id: string): Promise<void
   return runIsolatedRefresh(env, id, "free");
 }
 
-export async function runJevRefresh(env: DiscoverEnv, id: string): Promise<void> {
-  return runIsolatedRefresh(env, id, "jev");
+export async function runJevRefresh(env: DiscoverEnv, id: string, scope?: JevRefreshMessage["scope"]): Promise<void> {
+  if (scope !== undefined && scope !== "publisher_feeds") throw new Error("invalid_jev_scope");
+  return runIsolatedRefresh(env, id, "jev", scope === "publisher_feeds");
 }
 
-async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "jev"): Promise<void> {
+async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "jev", publisherFeedsOnly = false): Promise<void> {
   const bucket = env.CONTENT_BUCKET;
   if (!bucket || !isDiscoverCatalogPgSyncConfigured(env) || !id) throw new Error(`${mode}_refresh_unconfigured`);
   const prefix = `discover/${mode}-refresh/${encodeURIComponent(id)}`;
@@ -47,7 +49,7 @@ async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "
       COST_KILL_SWITCH: env.COST_KILL_SWITCH,
       EDGE_ACTION_BUDGET_CAP_MICROUSD: env.EDGE_ACTION_BUDGET_CAP_MICROUSD,
     } : {}),
-  }, undefined, undefined, { isolated: true, enrichCovers: false });
+  }, undefined, undefined, { isolated: true, enrichCovers: false, publisherFeedsOnly });
   const routeValid = mode === "free"
     ? snapshot.jev_route_mode === "unconfigured"
     : snapshot.jev_route_mode === "cloudflare_ai_binding" || snapshot.jev_route_mode === "direct";

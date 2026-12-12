@@ -33,3 +33,23 @@ Test public-only selection, additive decisions, budget cutoff, blocked Firecrawl
 Check backend failure, deduplication, sparse updates and coauthors.
 
 Verify cross-runtime parity, old ID compatibility, topic and entity evidence, private exclusions and production counts.
+
+Check publisher hosts, duplicate feed URLs, publication dates, RSS metadata boundaries, disabled sources, Jev selection and the daily candidate ceiling. Inspect isolated R2 completion and PostgreSQL sync receipts after deployment. Roll back by reverting the PR via normal CI. Keep previously imported articles.
+
+#### Public feed probe, 2026-12-12
+Two GET passes, the second with the Discover reader user agent, returned parseable feeds for 22 of 33 new publications and seven additional sections. Replaying the second pass through the Worker with enrichment disabled yielded 280 distinct candidates from 29 sources under the isolated ten-per-feed limit. This does not predict the final recommendation count. The scheduled run shares its existing global budget. See `infra/workers/publisher-feeds.ts` for exact URLs.
+
+The Fortune feed included the AI brain fry article and a pinned 2013 entry. Only the former qualified. Nikkei Asia's RDF supplied links and titles without publication dates. Bloomberg Technology and Economics, FT Technology, Guardian Technology and WSJ Technology, World and Markets were current. The old feeds.a.dj.com technology and world endpoints were stale, so the WSJ sections use feeds.content.dowjones.io.
+
+| Not activated | Probe result |
+| --- | --- |
+| Barron's | Markets feed belonged to WSJ. No verified Barron's endpoint. |
+| CNBC, Foreign Policy | HTTP 403 |
+| Politico | HTTP 402 |
+| National Geographic | Candidate URLs returned 404 |
+| Associated Press | Unauthorized, missing feed or homepage HTML |
+| CNN | Direct feed unavailable and alternative last updated in 2023 |
+| Caixin Global, Los Angeles Times, The Globe and Mail | Connection denied from verification environment |
+| Reuters | No verified permitted public feed. Existing author-sitemap restriction retained. |
+
+The Economist section probes returned 402 and NYT section requests were denied. Existing feeds remain unchanged. These are observations on tested endpoints, not claims about every distribution channel.
