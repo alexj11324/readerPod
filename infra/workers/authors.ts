@@ -11428,48 +11428,6 @@ async function enrichPersonalSiteAuthor(
     }
   }
 
-  // Transactional adapter-ledger consumption — same single-owner/state-replacement
-  // semantics as the personal-site path: multi-author UGC surfaces (e.g. Substack-hosted
-  // publication domains) must drain their own continuation tokens transactionally too.
-  if (Array.isArray(params.adapterLedgerUrls) && params.adapterLedgerUrls.length > 0) {
-    const consumptionDeadlineMs = typeof params.deadlineMs === "number" ? params.deadlineMs : null;
-    for (const token of params.adapterLedgerUrls.slice(0, 8)) {
-      if (consumptionDeadlineMs !== null && Date.now() >= consumptionDeadlineMs) break;
-      let tokenHost = domain;
-      try {
-        tokenHost = normalizeRegistryDomain(new URL(token).hostname) || domain;
-      } catch {
-        // malformed tokens fall back to the primary domain context
-      }
-      try {
-        const consumed = await fetchIncrementalArchivePage(token, {
-          authorId: params.existingAuthorId || "",
-          authorName: displayName,
-          domain: tokenHost,
-          isPersonalSite: false,
-          ...(consumptionDeadlineMs !== null ? { deadlineMs: consumptionDeadlineMs } : {}),
-        }, env);
-        if (!consumed) continue;
-        if (classifyAdapterTokenConsumption(consumed) === "keep") continue;
-        if (classifyAdapterTokenConsumption(consumed) === "consume_terminal") {
-          params.consumedLedgerTokens?.add(token);
-          continue;
-        }
-        for (const row of consumed.articles || []) {
-          appendArticle(row as ResolvedAuthorArticle);
-        }
-        const replacements = Array.isArray(consumed.discoveredNextUrls) ? consumed.discoveredNextUrls.filter((u) => u && u !== token) : [];
-        params.consumedLedgerTokens?.add(token);
-        for (const replacement of replacements) {
-          if (!nextArchiveUrls.includes(replacement)) nextArchiveUrls.push(replacement);
-        }
-        if (Array.isArray(consumed.articles) && consumed.articles.length > 0) fetchedPageUrls.push(token);
-      } catch {
-        // consumption failure keeps the token — fail closed, no evidence invented
-      }
-    }
-  }
-
   for (const verifiedSeedArticle of await verifySeedXArticleUrls(params.seedArticleUrls)) {
     appendArticle(verifiedSeedArticle);
   }
