@@ -6307,6 +6307,15 @@ export function createArticleAppender(
     if (!existing.evidence_source_url && incoming.evidence_source_url) {
       existing.evidence_source_url = incoming.evidence_source_url;
     }
+    // Platform-person identity unions identically: a shallow feed/rss row for the same
+    // work must not erase the first-party substack uid/handle the archive walk carries.
+    // Without this, keyed publisher-edge bindings can never be written (the pilot defect).
+    if (!(existing as { substack_user_id?: string | null }).substack_user_id && (incoming as { substack_user_id?: string | null }).substack_user_id) {
+      (existing as { substack_user_id?: string | null }).substack_user_id = (incoming as { substack_user_id?: string | null }).substack_user_id || null;
+    }
+    if (!(existing as { substack_byline_handle?: string | null }).substack_byline_handle && (incoming as { substack_byline_handle?: string | null }).substack_byline_handle) {
+      (existing as { substack_byline_handle?: string | null }).substack_byline_handle = (incoming as { substack_byline_handle?: string | null }).substack_byline_handle || null;
+    }
     if (!existing.x_article_id && incoming.x_article_id) {
       existing.x_article_id = incoming.x_article_id;
     }

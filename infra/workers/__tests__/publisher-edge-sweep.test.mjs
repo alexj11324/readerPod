@@ -94,3 +94,23 @@ describe("publisher-edge reconciliation sweep — Aaron Rupar shape", () => {
     assert.equal(second.failed_groups, 0);
   });
 });
+
+// Regression: both merge layers must union first-party platform identity onto the surviving
+// row — a shallow feed copy arriving before/after the archive-walk copy must never erase
+// substack uid/handle, or keyed bindings are unwriteable in real runs.
+import { deduplicateAndMergeArticles } from "../author-registry.ts";
+
+describe("platform identity union across merge layers", () => {
+  it("deduplicateAndMergeArticles preserves substack uid/handle from either copy", async () => {
+    const shallow = {
+      url: "https://publicnotice.co/p/example", title: "Example", author_name: "Aaron Rupar",
+      content_kind: "newsletter", source_domain: "publicnotice.co",
+    };
+    const deep = { ...shallow, substack_user_id: "696120", substack_byline_handle: "aaronrupar" };
+    const fwd = await deduplicateAndMergeArticles([shallow], [deep]);
+    const rev = await deduplicateAndMergeArticles([deep], [shallow]);
+    assert.equal(fwd.merged[0]?.substack_user_id, "696120", "uid survives shallow-first merge");
+    assert.equal(fwd.merged[0]?.substack_byline_handle, "aaronrupar");
+    assert.equal(rev.merged[0]?.substack_user_id, "696120", "uid survives deep-first merge");
+  });
+});

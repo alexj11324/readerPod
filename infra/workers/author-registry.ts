@@ -1106,6 +1106,11 @@ export function mergeRegistryArticlePair(
     url: preferIncomingUrl ? norm.url : prev.url,
     byline_authors: mergedBylines,
     published_at: mergedPublishedAt,
+    // Platform-person identity fields union like bylines/evidence: a shallow row must
+    // never erase first-party substack uid/handle carried by the archive-walk copy, or
+    // keyed publisher-edge bindings can never be written for the identity graph.
+    substack_user_id: prev.substack_user_id ?? norm.substack_user_id ?? null,
+    substack_byline_handle: prev.substack_byline_handle ?? norm.substack_byline_handle ?? null,
     summary: prev.summary ?? norm.summary,
     cover_image_url: prev.cover_image_url ?? norm.cover_image_url,
     reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
