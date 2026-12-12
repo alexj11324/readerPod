@@ -6370,17 +6370,20 @@ export function createArticleAppender(
     const incomingRank = kindRank(incoming.content_kind);
     const existingAuthoritative = (existing as { kind_authoritative?: boolean }).kind_authoritative === true;
     const incomingAuthoritative = (incoming as { kind_authoritative?: boolean }).kind_authoritative === true;
-    if (incomingRank > existingRank) {
+    // Authority outranks kind rank exactly like mergeRegistryArticlePair: when exactly one
+    // side carries structured first-party authoritative provenance, that side wins kind,
+    // flag and evidence regardless of the other side's kind rank — a weak podcast never
+    // demotes an authoritative plain-text ARTICLE (rank 1) either.
+    if (existingAuthoritative !== incomingAuthoritative) {
+      const winner = incomingAuthoritative ? incoming : existing;
+      existing.content_kind = winner.content_kind;
+      (existing as { kind_authoritative?: boolean }).kind_authoritative = true;
+      if (winner.evidence_source_url) existing.evidence_source_url = winner.evidence_source_url;
+      if (winner.evidence_url) existing.evidence_url = winner.evidence_url;
+    } else if (incomingRank > existingRank) {
       existing.content_kind = incoming.content_kind;
-      (existing as { kind_authoritative?: boolean }).kind_authoritative = incomingAuthoritative || undefined;
       if (incoming.evidence_source_url) existing.evidence_source_url = incoming.evidence_source_url;
       if (incoming.evidence_url) existing.evidence_url = incoming.evidence_url;
-    } else if (incomingRank === existingRank) {
-      if (incomingAuthoritative && !existingAuthoritative) {
-        (existing as { kind_authoritative?: boolean }).kind_authoritative = true;
-        if (incoming.evidence_source_url) existing.evidence_source_url = incoming.evidence_source_url;
-        if (incoming.evidence_url) existing.evidence_url = incoming.evidence_url;
-      }
     }
     const incomingAttributionVersion = incoming.author_attribution_precision_version ?? 0;
     if (incomingAttributionVersion > (existing.author_attribution_precision_version ?? 0)) {
