@@ -446,6 +446,7 @@ function loadExternalBaseline(seed) {
       expected_urls: entry.expected_urls,
       crawl_cutoff: extCutoff,
       crawl_cutoff_provenance: typeof entry.crawl_cutoff_provenance === "string" ? entry.crawl_cutoff_provenance : (extCutoff ? "collector_recorded_or_unspecified" : null),
+      walk_telemetry: entry.walk_telemetry && typeof entry.walk_telemetry === "object" ? entry.walk_telemetry : undefined,
       provenance_incomplete: extCutoff === null,
     };
   } catch { return null; }
