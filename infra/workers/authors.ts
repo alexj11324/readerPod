@@ -9765,9 +9765,50 @@ async function enrichMultiAuthorWriter(
   const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
     authorName: rawAuthor,
     isPersonalSite: false,
-  });
-  const fetchedPageUrls: string[] = [];
+  });  const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
+// Transactional adapter-ledger consumption (multi-author owner): same single-owner /
+  // domain-keyed / state-replacement contract as the personal path. Runs before the
+  // discovery pipeline so drained continuation state shapes this run's ledger exactly.
+  if (Array.isArray(params.adapterLedgerUrls) && params.adapterLedgerUrls.length > 0) {
+    const consumptionDeadlineMs = typeof params.deadlineMs === "number" ? params.deadlineMs : null;
+    for (const token of params.adapterLedgerUrls.slice(0, 8)) {
+      if (consumptionDeadlineMs !== null && Date.now() >= consumptionDeadlineMs) break;
+      let tokenHost = domain;
+      try {
+        tokenHost = normalizeRegistryDomain(new URL(token).hostname) || domain;
+      } catch {
+        // malformed tokens fall back to the primary domain context
+      }
+      try {
+        const consumed = await fetchIncrementalArchivePage(token, {
+          authorId: params.existingAuthorId || "",
+          authorName: rawAuthor,
+          domain: tokenHost,
+          isPersonalSite: false,
+          ...(consumptionDeadlineMs !== null ? { deadlineMs: consumptionDeadlineMs } : {}),
+        }, env);
+        if (!consumed) continue;
+        const outcome = classifyAdapterTokenConsumption(consumed);
+        if (outcome === "keep") continue;
+        if (outcome === "consume_terminal") {
+          params.consumedLedgerTokens?.add(token);
+          continue;
+        }
+        for (const row of consumed.articles || []) {
+          appendArticle(row as ResolvedAuthorArticle);
+        }
+        const replacements = Array.isArray(consumed.discoveredNextUrls) ? consumed.discoveredNextUrls.filter((u) => u && u !== token) : [];
+        params.consumedLedgerTokens?.add(token);
+        for (const replacement of replacements) {
+          if (!nextArchiveUrls.includes(replacement)) nextArchiveUrls.push(replacement);
+        }
+        if (Array.isArray(consumed.articles) && consumed.articles.length > 0) fetchedPageUrls.push(token);
+      } catch {
+        // consumption failure keeps the token — fail closed, no evidence invented
+      }
+    }
+  }
   const archiveSourceFeeds: AuthorSourceFeedReference[] = [];
   let googleNewsCandidates: ResolvedAuthorArticle[] = [];
 
@@ -11371,23 +11412,6 @@ async function enrichPersonalSiteAuthor(
   // Supplement the current site's HTML article index when that site itself did not yield a full
   // first page. Cross-platform migration feeds must not crowd out the original archive: twenty
   // posts on a migrated newsletter do not prove that the prior site archive was covered.
-  const htmlArchiveEvidenceUrls = new Set<string>();
-  const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
-    canonicalOrigin,
-    homepagePage,
-    signals.indexPageUrls,
-    domain,
-    displayName !== domain ? displayName : null,
-    { isPersonalSite: true, authorName: displayName, resumeCursor: params.substackResumeCursor ?? null }
-  );
-  fetchedPageUrls.push(...htmlIndex.fetchedUrls);
-  nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
-  for (const a of htmlIndex.articles) {
-    const evidenceUrl = a.evidence_source_url || a.evidence_url || null;
-    if (evidenceUrl) htmlArchiveEvidenceUrls.add(evidenceUrl);
-    appendArticle(a);
-  }
-
   // Transactional adapter-ledger consumption (queue-side exact resume). Single owner per
   // token, domain-keyed by the token's own host: WP/Ghost/Substack continuation tokens are
   // consumed HERE during enrichment — never deferred to bottom-scroll, never re-driven by
@@ -11433,6 +11457,31 @@ async function enrichPersonalSiteAuthor(
         // consumption failure keeps the token — fail closed, no evidence invented
       }
     }
+  }
+
+
+  // Deep rediscovery suppression: when this run drained or still holds adapter continuation
+  // tokens, the continuation chain owns deep pagination state exactly — restarting a page-1
+  // WP/Ghost/Substack walk would duplicate already-fetched pages and churn the ledger. Fresh
+  // shallow discovery resumes naturally once the chain is exhausted.
+  const adapterChainActive = Array.isArray(params.adapterLedgerUrls) && params.adapterLedgerUrls.length > 0;
+  const htmlArchiveEvidenceUrls = new Set<string>();
+  const htmlIndex = adapterChainActive
+    ? { articles: [], fetchedUrls: [], nextArchiveUrls: [] }
+    : await discoverHtmlIndexArticlesWithPagination(
+    canonicalOrigin,
+    homepagePage,
+    signals.indexPageUrls,
+    domain,
+    displayName !== domain ? displayName : null,
+    { isPersonalSite: true, authorName: displayName, resumeCursor: params.substackResumeCursor ?? null }
+  );
+  fetchedPageUrls.push(...htmlIndex.fetchedUrls);
+  nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+  for (const a of htmlIndex.articles) {
+    const evidenceUrl = a.evidence_source_url || a.evidence_url || null;
+    if (evidenceUrl) htmlArchiveEvidenceUrls.add(evidenceUrl);
+    appendArticle(a);
   }
 
   for (const verifiedSeedArticle of await verifySeedXArticleUrls(params.seedArticleUrls)) {
