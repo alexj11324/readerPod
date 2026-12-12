@@ -607,6 +607,13 @@ struct ArticleReaderHeaderView: View {
                         .frame(maxWidth: .infinity)
                 }
 
+                if !item.tags.isEmpty {
+                    ReaderTagPreview(tags: item.tags)
+                        .id(item.id)
+                        .font(.footnote)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                }
+
                 let offersInlineTranslate = onToggleTranslate != nil
                     && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
                 if onTapSummary != nil || offersInlineTranslate {
@@ -650,6 +657,51 @@ struct ArticleReaderHeaderView: View {
             .padding(.top, 20)
         }
         .padding(.bottom, 8)
+    }
+}
+
+struct ReaderTagPreview: View {
+    let tags: [String]
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var expanded = false
+
+    var body: some View {
+        let limit = sizeClass == .regular && !textSize.isAccessibilitySize ? 3 : 2
+        let preview = TagPreview(tags: tags, limit: limit)
+        if !tags.isEmpty {
+            if preview.remaining == 0 {
+                names(tags)
+            } else {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        names(expanded ? tags : Array(preview.visible))
+                        if !expanded {
+                            Text("+\(preview.remaining)")
+                                .monospacedDigit()
+                                .fixedSize()
+                        }
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("reader.tagPreview.toggle")
+                .accessibilityLabel(expanded ? tags.joined(separator: ", ") : preview.spokenLabel)
+                .accessibilityHint(expanded ? "Show fewer tags" : "Show all tags")
+            }
+        }
+    }
+
+    private func names(_ values: [String]) -> some View {
+        Text(values.joined(separator: "  ·  "))
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

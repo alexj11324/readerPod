@@ -120,3 +120,5 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 
 - [x] Align Jev topics and keep legacy interests usable.
 - [x] Verify public-only metadata enrichment and replay.
+
+- [ ] Verify compact, regular and accessibility previews, overflow, reader expansion and Discover reasons.

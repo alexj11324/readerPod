@@ -406,13 +406,7 @@ public struct LibraryRowView: View {
                             )
                         }
 
-                        ForEach(item.tags.prefix(3), id: \.self) { tag in
-                            ColoredTagPill(tag: tag)
-                        }
-
-                        if item.tags.count > 3 {
-                            TagOverflowBadge(count: item.tags.count - 3)
-                        }
+                        LibraryTagPreview(tags: item.tags)
                     }
                     .padding(.top, 2)
                 }
@@ -441,6 +435,9 @@ public struct LibraryRowView: View {
         parts.append(formattedDateLabel)
         if showsReadingTime {
             parts.append("\(max(1, item.estimatedMinutes)) minutes")
+        }
+        if !item.tags.isEmpty {
+            parts.append(TagPreview(tags: item.tags, limit: 2).spokenLabel)
         }
         if item.isPinned { parts.insert("Pinned", at: 0) }
         if item.isFavorite { parts.append("Favorited") }

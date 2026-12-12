@@ -113,3 +113,5 @@ Use the existing Jev batch classifier, isolated queue bindings and internal cata
 Use the current R2 record on sync retry, isolate author writes and group Django inserts by unique key.
 
 Maintain shared bilingual topic definitions, version Jev decisions, and store deterministic facets in catalog ranking features. Limit enrichment to public title and summary.
+
+Use one adaptive library tag row, a single topical Discover reason and reader-local expansion. Preserve original order and storage.

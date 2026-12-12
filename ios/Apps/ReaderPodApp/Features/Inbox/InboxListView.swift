@@ -1053,16 +1053,8 @@ private struct InboxArticleRowView: View {
                 .padding(.top, 1)
 
                 if !item.tags.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(item.tags.prefix(3), id: \.self) { tag in
-                            ColoredTagPill(tag: tag)
-                        }
-
-                        if item.tags.count > 3 {
-                            TagOverflowBadge(count: item.tags.count - 3)
-                        }
-                    }
-                    .padding(.top, 2)
+                    LibraryTagPreview(tags: item.tags)
+                        .padding(.top, 2)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

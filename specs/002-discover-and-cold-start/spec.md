@@ -233,3 +233,7 @@ Full public author snapshots must be replayable after a failed backend write wit
 ### Editorial taxonomy v3 (#12)
 
 For public catalog works, distinguish editorial subjects from format, timeliness, quality and named entities. Both Jev runtimes must use the same versioned top-level options. Preserve old topics and user preferences. Add evidence-based, server-side subtopics and entity mentions with stable IDs, without exposing classifier internals. Uncertain material may remain unclassified. Permit a bounded, replay-safe local metadata pass over older public works without paid reclassification, changing article decisions, or touching private or withdrawn material.
+
+### Compact tag presentation (#12)
+
+Show at most one topic in the existing Discover reason badge. Preview up to two library tags in compact lists or three on regular-width surfaces, falling back to one at accessibility sizes or when space is tight. Preserve the remaining count. The reader shows up to three tags with inline expansion. Editing, saved values, full search and filtering must not be truncated. No server-only facets or scores are exposed.

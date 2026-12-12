@@ -239,6 +239,20 @@ public struct DiscoverEditorialCardView: View {
         Self.compactSourceLabel(for: card)
     }
 
+    // The feed may list two preferences. Show one that actually applies to this card.
+    static func compactTopicReason(_ label: String, topics: [String]) -> String? {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let prefix = ["Matches ", "In "].first(where: { trimmed.lowercased().hasPrefix($0.lowercased()) }) else {
+            return nil
+        }
+        let parts = String(trimmed.dropFirst(prefix.count)).components(separatedBy: " & ")
+        guard parts.count > 1 else { return trimmed }
+        guard let match = parts.first(where: { part in
+            topics.contains { $0.caseInsensitiveCompare(part) == .orderedSame }
+        }) else { return nil }
+        return prefix + match
+    }
+
     private var badgeDescriptor: (icon: String, text: String, tint: Color)? {
         let trimmed = card.reasonLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
@@ -259,8 +273,8 @@ public struct DiscoverEditorialCardView: View {
         if sectionSlug == "rising" || card.reasonKind == .externalTrending {
             return ("flame.fill", "Fresh Pick", .orange)
         }
-        if lower.hasPrefix("matches ") || lower.hasPrefix("in ") {
-            return ("sparkle", trimmed, .purple)
+        if let topic = Self.compactTopicReason(trimmed, topics: card.topics) {
+            return ("sparkle", topic, .purple)
         }
         if sectionSlug == "top_picks" && isLeadHero {
             return ("star.fill", "Top Pick", .purple)

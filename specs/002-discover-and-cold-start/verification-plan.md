@@ -33,3 +33,5 @@ Test public-only selection, additive decisions, budget cutoff, blocked Firecrawl
 Check backend failure, deduplication, sparse updates and coauthors.
 
 Verify cross-runtime parity, old ID compatibility, topic and entity evidence, private exclusions and production counts.
+
+Exercise phone and tablet width, AX3, light/dark, no tags, long and multilingual tags, collapsed/expanded counts, saved tags, and compound topic reasons. Verify full tag search independently of previews.

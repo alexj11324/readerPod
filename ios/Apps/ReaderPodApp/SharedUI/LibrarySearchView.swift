@@ -668,13 +668,7 @@ private struct SearchResultRowView: View {
                                 .foregroundStyle(Color(red: 0.78, green: 0.56, blue: 0.04))
                                 .accessibilityLabel("Favorited")
                         }
-                        ForEach(item.tags.prefix(3), id: \.self) { tag in
-                            ColoredTagPill(tag: tag)
-                        }
-                        if item.tags.count > 3 {
-                            TagOverflowBadge(count: item.tags.count - 3)
-                                .lineLimit(1)
-                        }
+                        LibraryTagPreview(tags: item.tags)
                     }
                     .padding(.top, 2)
                 }
@@ -721,6 +715,60 @@ private struct SearchResultRowView: View {
         case .inbox: return "Inbox"
         case .archive: return "Archive"
         }
+    }
+}
+
+// MARK: - Read-only previews. Storage, filtering and editing use the full tag list.
+
+struct TagPreview {
+    let visible: ArraySlice<String>
+    let remaining: Int
+
+    init(tags: [String], limit: Int) {
+        let shown = tags.prefix(max(0, limit))
+        visible = shown
+        remaining = tags.count - shown.count
+    }
+
+    static func listLimit(regular: Bool, accessibility: Bool) -> Int {
+        accessibility ? 1 : (regular ? 3 : 2)
+    }
+
+    var spokenLabel: String {
+        let names = visible.joined(separator: ", ")
+        return remaining > 0 ? "\(names), \(remaining) more tags" : names
+    }
+}
+
+struct LibraryTagPreview: View {
+    let tags: [String]
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    var body: some View {
+        let limit = TagPreview.listLimit(regular: sizeClass == .regular, accessibility: textSize.isAccessibilitySize)
+        if !tags.isEmpty {
+            ViewThatFits(in: .horizontal) {
+                row(limit: limit).fixedSize(horizontal: true, vertical: false)
+                row(limit: min(2, limit)).fixedSize(horizontal: true, vertical: false)
+                row(limit: 1)
+            }
+        }
+    }
+
+    private func row(limit: Int) -> some View {
+        let preview = TagPreview(tags: tags, limit: limit)
+        return HStack(spacing: 6) {
+            ForEach(preview.visible.indices, id: \.self) { index in
+                ColoredTagPill(tag: preview.visible[index])
+            }
+            if preview.remaining > 0 {
+                TagOverflowBadge(count: preview.remaining)
+                    .fixedSize()
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(preview.spokenLabel)
     }
 }
 
@@ -1112,13 +1160,7 @@ private struct CollectionArticleRowView: View {
                             )
                         }
 
-                        ForEach(item.tags.prefix(3), id: \.self) { tag in
-                            ColoredTagPill(tag: tag)
-                        }
-                        if item.tags.count > 3 {
-                            TagOverflowBadge(count: item.tags.count - 3)
-                                .lineLimit(1)
-                        }
+                        LibraryTagPreview(tags: item.tags)
                     }
                     .padding(.top, 3)
                 }

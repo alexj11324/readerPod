@@ -89,6 +89,51 @@ final class ReaderPodSnapshotTests: XCTestCase {
         ]
     }
 
+    func testTagPreviewPreservesOrderAndCountsOnlyHiddenTags() {
+        let tags = ["Trade", "China", "Economics", "Policy"]
+        XCTAssertTrue(TagPreview(tags: [], limit: 2).visible.isEmpty)
+        XCTAssertEqual(TagPreview(tags: ["Trade"], limit: 2).spokenLabel, "Trade")
+        for (regular, accessibility, expected) in [(false, false, 2), (true, false, 3),
+                                                    (true, true, 1), (false, true, 1)] {
+            let limit = TagPreview.listLimit(regular: regular, accessibility: accessibility)
+            let preview = TagPreview(tags: tags, limit: limit)
+            XCTAssertEqual(Array(preview.visible), Array(tags.prefix(expected)))
+            XCTAssertEqual(preview.remaining, tags.count - expected)
+        }
+        XCTAssertEqual(TagPreview(tags: tags, limit: 4).remaining, 0)
+    }
+
+    func testDiscoverShowsOnlyOneMatchingTopic() {
+        let reason = DiscoverEditorialCardView.compactTopicReason
+        XCTAssertEqual(reason("Matches AI & Trade", ["trade"]), "Matches Trade")
+        XCTAssertEqual(reason("Matches AI & Trade", ["AI", "Trade"]), "Matches AI")
+        XCTAssertNil(reason("Matches AI & Trade", ["History"]))
+        XCTAssertEqual(reason("In Trade", ["Trade"]), "In Trade")
+        XCTAssertNil(reason("Fresh Pick", ["Trade"]))
+    }
+
+    func testTagPreviewLayouts() throws {
+        let tags = ["Trade", "China", "Economics", "Policy"]
+        for trait in multiTraitMatrix {
+            let view = VStack(alignment: .leading, spacing: 16) {
+                LibraryTagPreview(tags: tags)
+                LibraryTagPreview(tags: ["International monetary policy and trade", "国际关系", "Economics"])
+                    .frame(width: 155, alignment: .leading)
+                Text("Facing the New China Shock").font(.title)
+                ReaderTagPreview(tags: tags).font(.footnote)
+            }
+            .padding()
+            let image = try renderSwiftUIView(view, minHeight: 80, trait: trait)
+            let pixels = try XCTUnwrap(image.cgImage)
+            XCTAssertEqual(pixels.width, Int(trait.size.width * snapshotScale))
+            XCTAssertGreaterThan(try computePixelLuminanceStdDev(in: pixels), 4)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "TagPreview-\(trait.suffix)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
     // MARK: - 1. PaywallPreviewHandoffSection (03G.01)
 
     func testPaywallPreviewHandoffSectionSnapshot() throws {
