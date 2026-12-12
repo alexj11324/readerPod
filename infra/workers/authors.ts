@@ -12212,6 +12212,20 @@ export async function fetchIncrementalArchivePage(
       { isPersonalSite: context.isPersonalSite, authorName: context.authorName, resumeCursor, ...(typeof context.deadlineMs === "number" ? { deadlineMs: context.deadlineMs } : {}) },
       null
     );
+    // No-forward-progress is transient failure, never terminal drain: zero pages succeeded
+    // without terminal proof means the resume cursor endpoint sustained a failure — the
+    // original token must be preserved, not consumed.
+    const telemetry = (walk as { walkTelemetry?: { pages_succeeded?: number; terminal?: boolean; stop_reason?: string } }).walkTelemetry;
+    const zeroProgress = !!telemetry && telemetry.pages_succeeded === 0 && telemetry.terminal !== true;
+    if (zeroProgress) {
+      return {
+        pageUrl: cleanUrl,
+        finalUrl: cleanUrl,
+        articles: [],
+        discoveredNextUrls: [],
+        method: "failed",
+      };
+    }
     return {
       pageUrl: cleanUrl,
       finalUrl: cleanUrl,
