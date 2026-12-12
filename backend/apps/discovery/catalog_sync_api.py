@@ -553,14 +553,16 @@ def get_discover_catalog_source_directory(request: Any):
         if domain and feed_key:
             authors_by_domain_feed.setdefault(domain, {}).setdefault(feed_key, author)
 
-    authors = list(AuthorProfile.objects.exclude(primary_domain="").only("id", "display_name", "primary_domain", "feed_url"))
-    for author in authors:
+    # Index once, avoiding both a catalog-sized IN clause and a scan per alias.
+    authors = AuthorProfile.objects.exclude(primary_domain="").only("id", "display_name", "primary_domain", "feed_url")
+    authors_by_id = authors.in_bulk()
+    for author in authors_by_id.values():
         remember_author_feed(author, author.feed_url)
-    author_ids = [author.id for author in authors]
-    for identity in AuthorIdentity.objects.filter(author_id__in=author_ids).exclude(feed_url="").only("author_id", "feed_url"):
-        author = next((candidate for candidate in authors if candidate.id == identity.author_id), None)
+    aliases = AuthorIdentity.objects.exclude(feed_url="").values_list("author_id", "feed_url")
+    for author_id, feed_url in aliases:
+        author = authors_by_id.get(author_id)
         if author:
-            remember_author_feed(author, identity.feed_url)
+            remember_author_feed(author, feed_url)
 
     entries: list[DiscoverCatalogSourceDirectoryEntrySchema] = []
     used_slugs: set[str] = set()
