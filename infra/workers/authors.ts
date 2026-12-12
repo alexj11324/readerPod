@@ -2761,6 +2761,17 @@ export function extractArticlesFromHtml(
     for (const el of Array.from(railDoc.querySelectorAll(railSelector))) {
       el.remove();
     }
+    // Author profiles can list editorial credits alongside written works.
+    // Remove only a section explicitly headed by that person's editorial role.
+    const owner = normalizedExactPersonName(options?.authorName);
+    if (owner) {
+      for (const section of Array.from(railDoc.querySelectorAll("section"))) {
+        const heading = section.firstElementChild;
+        if (!heading || !/^h[1-6]$/i.test(heading.localName)) continue;
+        const credit = /^edited\s+by\s+(.+)$/i.exec((heading.textContent || "").trim().replace(/\s+/g, " "));
+        if (credit && normalizedExactPersonName(credit[1]) === owner) section.remove();
+      }
+    }
     domCleaned = railDoc.documentElement.outerHTML;
   } catch {
     // DOM failure must never block extraction — fall back to the raw html.
@@ -2772,11 +2783,11 @@ export function extractArticlesFromHtml(
     .replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, " ")
     .replace(/<menu\b[^>]*>[\s\S]*?<\/menu>/gi, " ");
   const mainArticles = extractArticlesFromHtmlChunk(withoutChrome, pageUrl, domain, sourceName, options);
-  attachArchiveCardAuthorEvidence(html, pageUrl, mainArticles, options?.authorName);
+  attachArchiveCardAuthorEvidence(domCleaned, pageUrl, mainArticles, options?.authorName);
   if (mainArticles.length >= 3) return mainArticles;
   if (options?.isPersonalSite === false) return mainArticles;
-  const fallbackArticles = extractArticlesFromHtmlChunk(html, pageUrl, domain, sourceName, options);
-  attachArchiveCardAuthorEvidence(html, pageUrl, fallbackArticles, options?.authorName);
+  const fallbackArticles = extractArticlesFromHtmlChunk(domCleaned, pageUrl, domain, sourceName, options);
+  attachArchiveCardAuthorEvidence(domCleaned, pageUrl, fallbackArticles, options?.authorName);
   return fallbackArticles;
 }
 
