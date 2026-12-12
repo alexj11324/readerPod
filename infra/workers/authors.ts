@@ -6361,27 +6361,40 @@ export function createArticleAppender(
         default: return 0;
       }
     };
-    // Registry evidence precedence governs collapse: a weak podcast row must never
-    // promote over an authoritative text row at the same URL, in either insertion order.
-    // The authoritative-provenance flag travels with the row that wins the kind contest;
-    // equal-kind merges union it. (Prior blind podcast promotion violated both orders —
-    // strong-text-first even left podcast kind marked authoritative.)
+    // Registry evidence precedence governs collapse: real audio evidence is the strongest
+    // podcast signal; otherwise exactly one authoritative (structured first-party archive)
+    // side beats weak inference regardless of kind rank. Only when both sides have the same
+    // evidence strength does kind specificity decide. The authoritative-provenance flag is
+    // the union because the winning side is authoritative whenever exactly one side is.
     const existingRank = kindRank(existing.content_kind);
     const incomingRank = kindRank(incoming.content_kind);
     const existingAuthoritative = (existing as { kind_authoritative?: boolean }).kind_authoritative === true;
     const incomingAuthoritative = (incoming as { kind_authoritative?: boolean }).kind_authoritative === true;
-    if (incomingRank > existingRank) {
-      existing.content_kind = incoming.content_kind;
-      (existing as { kind_authoritative?: boolean }).kind_authoritative = incomingAuthoritative || undefined;
+    const mergedAudioUrl = existing.audio_url ?? incoming.audio_url;
+    const hasAudioEvidence = typeof mergedAudioUrl === "string" && /^https?:\/\//.test(mergedAudioUrl);
+    let incomingKindWins = false;
+    let mergedKind = existing.content_kind;
+    if (hasAudioEvidence) {
+      incomingKindWins = existing.content_kind !== "podcast";
+      mergedKind = "podcast";
+    } else if (incomingAuthoritative && !existingAuthoritative) {
+      incomingKindWins = true;
+      mergedKind = incoming.content_kind;
+    } else if (existingAuthoritative && !incomingAuthoritative) {
+      mergedKind = existing.content_kind;
+    } else if (incomingRank > existingRank) {
+      incomingKindWins = true;
+      mergedKind = incoming.content_kind;
+    }
+    if (incomingKindWins) {
+      existing.content_kind = mergedKind;
       if (incoming.evidence_source_url) existing.evidence_source_url = incoming.evidence_source_url;
       if (incoming.evidence_url) existing.evidence_url = incoming.evidence_url;
-    } else if (incomingRank === existingRank) {
-      if (incomingAuthoritative && !existingAuthoritative) {
-        (existing as { kind_authoritative?: boolean }).kind_authoritative = true;
-        if (incoming.evidence_source_url) existing.evidence_source_url = incoming.evidence_source_url;
-        if (incoming.evidence_url) existing.evidence_url = incoming.evidence_url;
-      }
+    } else {
+      existing.content_kind = mergedKind;
     }
+    const mergedAuthoritative = existingAuthoritative || incomingAuthoritative;
+    (existing as { kind_authoritative?: boolean }).kind_authoritative = mergedAuthoritative || undefined;
     const incomingAttributionVersion = incoming.author_attribution_precision_version ?? 0;
     if (incomingAttributionVersion > (existing.author_attribution_precision_version ?? 0)) {
       existing.author_attribution_precision_version = incomingAttributionVersion;
