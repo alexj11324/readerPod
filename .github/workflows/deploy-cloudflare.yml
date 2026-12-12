@@ -197,12 +197,16 @@ jobs:
         working-directory: backend
         env:
           PROD_DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
-          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY || 'ci-migrate-only-non-serving-key' }}
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
           SYNC_DISCOVERY_SEED_INPUT: ${{ inputs.sync_discovery_seed }}
           PRODUCTION_CHANGE_ID_INPUT: ${{ inputs.production_change_id }}
           PRODUCTION_ROLLBACK_PLAN_INPUT: ${{ inputs.production_rollback_plan }}
         run: |
           set -euo pipefail
+          if [ -z "${DJANGO_SECRET_KEY}" ]; then
+            echo "::error::Missing DJANGO_SECRET_KEY. Refusing to migrate before the production signing key is available."
+            exit 1
+          fi
           if [ -z "${PROD_DATABASE_URL}" ]; then
             if [ "${SYNC_DISCOVERY_SEED_INPUT}" = "true" ]; then
               echo "::error::sync_discovery_seed was explicitly requested, but PROD_DATABASE_URL is not configured; refusing to report a successful deployment without the approved seed write."
@@ -233,6 +237,7 @@ jobs:
     needs: [edge-pre-deploy-gate, django-pre-deploy-gate, migrate-production]
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    environment: production
     permissions:
       contents: read
     steps:

@@ -105,6 +105,19 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     );
   });
 
+  it("checks the production signing key before any schema changes", () => {
+    const workflow = fs.readFileSync(path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml"), "utf8");
+    const migration = workflow.split("\n  migrate-production:")[1].split("\n  deploy:")[0];
+    const deploy = workflow.split("\n  deploy:")[1];
+    for (const job of [migration, deploy]) {
+      assert.match(job, /^    environment: production$/m);
+      assert.match(job, /DJANGO_SECRET_KEY: \$\{\{ secrets\.DJANGO_SECRET_KEY \}\}/);
+    }
+    const check = migration.indexOf('if [ -z "${DJANGO_SECRET_KEY}" ]; then');
+    assert.ok(check >= 0 && check < migration.indexOf("ensure_db_migrations --apply"));
+    assert.match(migration.slice(check).split("fi\n")[0], /exit 1/);
+  });
+
   it("deploy-cloudflare.yml stages DJANGO_SECRET_KEY without deploying an ungated Worker version", () => {
     const workflowPath = path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml");
     const workflow = fs.readFileSync(workflowPath, "utf8");
