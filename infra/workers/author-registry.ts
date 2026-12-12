@@ -27,6 +27,22 @@ export const AUTHOR_AVATAR_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
 export const AUTHOR_AVATAR_CACHE_CONTROL = "public, max-age=604800, immutable";
 export const AUTHOR_ENRICH_DEDUP_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const AUTHOR_ENRICH_MAX_ATTEMPTS = 3;
+export const AUTHOR_ENRICH_LEASE_TTL_MS = 30 * 60 * 1000;
+
+export class AuthorEnrichLeaseContentionError extends Error {
+  constructor(authorId: string) {
+    super(`author_enrich_lease_contention:${authorId}`);
+    this.name = "AuthorEnrichLeaseContentionError";
+  }
+}
+
+// IMPORT_QUEUE permits five retries. Handle short overlaps promptly, then
+// allow even a crashed holder's lease to expire before the fourth delivery.
+function leaseRetrySeconds(attempt: number): number {
+  if (attempt <= 2) return 30 * attempt;
+  return Math.ceil(AUTHOR_ENRICH_LEASE_TTL_MS / 1000);
+}
+
 export const DEFAULT_AUTHOR_PAGE_SIZE = 20;
 export const MAX_AUTHOR_PAGE_SIZE = 50;
 export const MAX_PERSISTED_AUTHOR_ARTICLES = 5000;
@@ -243,15 +259,23 @@ export function authorResolveEnvironmentForQueueTrigger<
     FIRECRAWL_API_KEY?: string;
     CF_AIG_TOKEN?: string;
     CF_AIG_FIRECRAWL_PROVIDER?: string;
+    AI?: JevEnv["AI"];
+    TYPESAFE_API_KEY?: string;
   },
 >(
   env: TEnv,
   trigger?: string,
   options?: { disablePaidFallback?: boolean }
 ): TEnv {
-  return trigger === "cold_start" || options?.disablePaidFallback === true
-    ? { ...env, FIRECRAWL_API_KEY: "", CF_AIG_TOKEN: "", CF_AIG_FIRECRAWL_PROVIDER: "" }
-    : env;
+  if (trigger !== "cold_start" && options?.disablePaidFallback !== true) return env;
+  const sanitized = { ...env, FIRECRAWL_API_KEY: "", CF_AIG_TOKEN: "", CF_AIG_FIRECRAWL_PROVIDER: "" };
+  // Ordinary cold-start excludes paid scraping. Explicit free-only validation
+  // also removes both Jev transports from this job's isolated environment.
+  if (options?.disablePaidFallback === true) {
+    delete sanitized.AI;
+    delete sanitized.TYPESAFE_API_KEY;
+  }
+  return sanitized;
 }
 
 export interface AuthorEnrichQueueMessage {
@@ -296,6 +320,8 @@ export interface DeterministicAuthorIdInput {
 }
 
 export interface AuthorRegistryLookupInput {
+  /** Queue checkpoints must distinguish a missing object from failed storage. */
+  strictRead?: boolean;
   authorId?: string | null;
   domain?: string | null;
   authorName?: string | null;
@@ -1670,21 +1696,27 @@ export function resolvePublicAvatarUrl(
 async function readRecordOrAliasById(
   bucket: R2Bucket,
   authorId: string,
+  strictRead = false,
   depth = 0
 ): Promise<AuthorRegistryRecord | null> {
-  if (depth > 2) return null;
+  if (depth > 2) {
+    if (strictRead) throw new Error("author_registry_alias_depth");
+    return null;
+  }
   try {
     const obj = await bucket.get(authorRegistryByIdKey(authorId));
     if (!obj) return null;
     const parsed = (await obj.json()) as Partial<AuthorRegistryRecord & AuthorIdAliasPointer>;
     if (typeof parsed.alias_of === "string" && parsed.alias_of && !parsed.display_name) {
-      return readRecordOrAliasById(bucket, parsed.alias_of, depth + 1);
+      return readRecordOrAliasById(bucket, parsed.alias_of, strictRead, depth + 1);
     }
     if (typeof parsed.author_id === "string" && typeof parsed.domain === "string") {
       return parsed as AuthorRegistryRecord;
     }
+    if (strictRead) throw new Error("invalid_author_registry_record");
     return null;
-  } catch {
+  } catch (error) {
+    if (strictRead) throw error;
     return null;
   }
 }
@@ -1706,6 +1738,21 @@ export async function lookupAuthorRegistry(
   input: AuthorRegistryLookupInput,
   nowMs: number = Date.now()
 ): Promise<AuthorRegistryLookupResult> {
+  try {
+    return await lookupRegistryRecord(env, input, nowMs);
+  } catch (error) {
+    if (input.strictRead) throw new AuthorRegistryReadError("author_registry_read_failed", { cause: error });
+    throw error;
+  }
+}
+
+class AuthorRegistryReadError extends Error {}
+
+async function lookupRegistryRecord(
+  env: AuthorRegistryEnv | undefined,
+  input: AuthorRegistryLookupInput,
+  nowMs: number = Date.now()
+): Promise<AuthorRegistryLookupResult> {
   const miss: AuthorRegistryLookupResult = {
     hit: false,
     record: null,
@@ -1718,7 +1765,7 @@ export async function lookupAuthorRegistry(
 
   const cleanAuthorId = (input.authorId || "").trim().toLowerCase();
   if (cleanAuthorId) {
-    const rec = await readRecordOrAliasById(bucket, cleanAuthorId);
+    const rec = await readRecordOrAliasById(bucket, cleanAuthorId, input.strictRead);
     if (rec) {
       const healed = healAuthorRegistryRecord(rec);
       const fresh = isRegistryRecordFresh(healed.record, nowMs);
@@ -1754,16 +1801,19 @@ export async function lookupAuthorRegistry(
         const obj = await bucket.get(key);
         if (!obj) continue;
         const parsed = (await obj.json()) as Partial<AuthorRegistryRecord>;
-        if (!parsed || typeof parsed.author_id !== "string") continue;
+        if (!parsed || typeof parsed.author_id !== "string") {
+          if (input.strictRead) throw new Error("invalid_author_composite_record");
+          continue;
+        }
         // Defense-in-depth: never return a conflicting human writer
         if (cleanName && parsed.display_name && registryNamesConflict(cleanName, parsed.display_name)) {
           continue;
         }
-        const canonical = await readRecordOrAliasById(bucket, parsed.author_id);
+        const canonical = await readRecordOrAliasById(bucket, parsed.author_id, input.strictRead);
         const canonicalIsNewer =
           canonical && Date.parse(canonical.updated_at || "") >= Date.parse(parsed.updated_at || "");
         const sourceRecord = (canonicalIsNewer ? canonical : parsed) as AuthorRegistryRecord;
-        if (canonicalIsNewer) {
+        if (canonicalIsNewer && !input.strictRead) {
           await bucket.put(key, JSON.stringify(canonical), {
             httpMetadata: { contentType: "application/json; charset=utf-8" },
           });
@@ -1778,7 +1828,8 @@ export async function lookupAuthorRegistry(
           matchedBy: "composite_key",
           didAutoHeal: healed.didHeal,
         };
-      } catch {
+      } catch (error) {
+        if (input.strictRead) throw error;
         // continue
       }
     }
@@ -1795,7 +1846,7 @@ export async function lookupAuthorRegistry(
         if (!idxObj) continue;
         const ptr = (await idxObj.json()) as Partial<SameAsIndexPointer>;
         if (!ptr?.author_id) continue;
-        const rec = await readRecordOrAliasById(bucket, ptr.author_id);
+        const rec = await readRecordOrAliasById(bucket, ptr.author_id, input.strictRead);
         if (!rec) continue;
         if (cleanName && rec.display_name && registryNamesConflict(cleanName, rec.display_name)) {
           continue;
@@ -1810,7 +1861,8 @@ export async function lookupAuthorRegistry(
           matchedBy: "same_as",
           didAutoHeal: healed.didHeal,
         };
-      } catch {
+      } catch (error) {
+        if (input.strictRead) throw error;
         // continue
       }
     }
@@ -1835,7 +1887,8 @@ export async function lookupAuthorRegistry(
           };
         }
       }
-    } catch {
+    } catch (error) {
+      if (input.strictRead) throw error;
       // ignore
     }
   }
@@ -3296,7 +3349,8 @@ export async function processAuthorEnrichQueueBatch(
     msg: AuthorEnrichQueueMessage,
     env: AuthorRegistryEnv,
     ctx?: ExecutionContext,
-    deadlineMs?: number
+    deadlineMs?: number,
+    messageId?: string
   ) => Promise<void>,
   options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number; onMessageElapsed?: (body: AuthorEnrichQueueMessage, ms: number) => void }
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
@@ -3341,13 +3395,23 @@ export async function processAuthorEnrichQueueBatch(
     const chunkDeadlineMs = invocationDeadlineMs - chunkStopReserveMs;
 
     try {
-      await enricher(body, env, ctx, chunkDeadlineMs);
+      await enricher(body, env, ctx, chunkDeadlineMs, message.id);
       message.ack();
       await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "completed", await authorEnrichJobEvidenceKey(body));
       succeeded += 1;
-    } catch {
+    } catch (error) {
       const attempts = typeof message.attempts === "number" ? message.attempts : 1;
-      if (attempts >= AUTHOR_ENRICH_MAX_ATTEMPTS) {
+      // Contention and pending handoffs are recoverable infrastructure states.
+      // Preserve the original delivery and let the platform's retry limit route
+      // persistent failures to the DLQ instead of acknowledging unfinished work.
+      if (error instanceof AuthorEnrichLeaseContentionError) {
+        message.retry({ delaySeconds: leaseRetrySeconds(attempts) });
+        retried += 1;
+      } else if (error instanceof AuthorRegistryReadError ||
+          (error instanceof Error && error.message.startsWith("author_continuation_delivery:"))) {
+        message.retry({ delaySeconds: Math.min(300, 30 * attempts) });
+        retried += 1;
+      } else if (attempts >= AUTHOR_ENRICH_MAX_ATTEMPTS) {
         message.ack();
         await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "failed", await authorEnrichJobEvidenceKey(body));
         dropped += 1;

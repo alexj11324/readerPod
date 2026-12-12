@@ -201,6 +201,26 @@ describe("deadline-continuation chaining", () => {
       const duplicate = await handleAuthorEnrichQueue([mkMsg(stale), mkMsg(stale)], env);
       assert.equal(duplicate.succeeded, 2);
       assert.equal(requests, 0);
+
+      // A failed A -> B dispatch leaves intent for A. Redelivery must repair B
+      // without re-running A, even after the normal enrichment attempt limit.
+      const delivery = { ...mkMsg(stale, { tag: "dispatch" }), attempts: 3 };
+      const key = "authors/enrich-dispatch/v1/" + delivery.id + ".json";
+      await bucket.put(key, JSON.stringify({ before: stale.continuationCheckpoint }));
+      const send = queue.send;
+      queue.send = async () => { throw new Error("queue unavailable"); };
+      const failed = await handleAuthorEnrichQueue([delivery], env);
+      assert.equal(failed.retried, 1);
+      assert.ok(bucket.store.has(key));
+      queue.send = send;
+      const recovered = await handleAuthorEnrichQueue([{ ...delivery, attempts: 4 }], env);
+      assert.equal(recovered.succeeded, 1);
+      assert.equal(queue.sent.length, 2);
+      assert.equal(queue.sent[1].continuationCheckpoint, next.continuationCheckpoint);
+      assert.equal(bucket.store.has(key), false);
+      assert.equal(requests, 0);
+      await handleAuthorEnrichQueue([delivery], env);
+      assert.equal(queue.sent.length, 2, "the repaired delivery is stale again");
     } finally {
       globalThis.fetch = origFetch;
     }

@@ -13,6 +13,7 @@
 //   BASELINE_OUTPUT_PATH      where to write the comparison artifact JSON
 
 import fs from "node:fs";
+import { enrichmentTimingKey } from "./validation-queue.mjs";
 
 const seedsRaw = process.env.BASELINE_SEEDS || "";
 const storePath = process.env.BASELINE_R2_STORE_PATH || "";
@@ -59,23 +60,59 @@ function parseSeeds(raw) {
   return out;
 }
 
-function loadPersistedAuthors(path) {
-  if (!path || !fs.existsSync(path)) return [];
-  const raw = JSON.parse(fs.readFileSync(path, "utf8"));
+function loadPersistedAuthors(objects) {
   const authors = [];
-  for (const [key, entry] of Object.entries(raw.objects || {})) {
+  const byId = new Map();
+  const referenced = new Set();
+  const unresolved = [];
+  const decode = (entry) => JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+  const idOf = (id) => String(id || "").trim().toLowerCase();
+  let hasIdIndex = false;
+  for (const [key, entry] of Object.entries(objects)) {
+    if (!key.startsWith("authors/by-id/")) continue;
+    hasIdIndex = true;
+    try {
+      const rec = decode(entry);
+      const id = idOf(key.slice("authors/by-id/".length, -5));
+      if (rec.alias_of || idOf(rec.author_id) === id) byId.set(id, rec);
+      else unresolved.push(key);
+    } catch { unresolved.push(key); }
+  }
+  for (const [key, entry] of Object.entries(objects)) {
     if (!key.startsWith("authors/by-key/") || key.endsWith("::__site__.json")) continue;
     try {
-      const rec = JSON.parse(Buffer.from(entry.value, "base64").toString("utf8"));
+      let rec = decode(entry);
+      if (hasIdIndex) {
+        // A stale composite copy may still point to a retired author. Follow
+        // the same bounded alias chain as readRecordOrAliasById.
+        rec = byId.get(idOf(rec.alias_of || rec.author_id));
+        for (let depth = 0; depth < 2 && rec?.alias_of; depth++) {
+          rec = byId.get(idOf(rec.alias_of));
+        }
+        if (!rec || rec.alias_of) {
+          unresolved.push(key);
+          continue;
+        }
+        referenced.add(idOf(rec.author_id));
+      }
       // Preserve composite-key provenance: seed resolution must match through the same
       // registry identity surface it validates. Balaji's canonical record is keyed under
       // x.com::balajis even though the canonical display domain is ns.com — discarding
       // the key makes correct identity resolution score as failure.
-      rec.__composite_key = key.replace("authors/by-key/", "").replace(/\.json$/, "");
-      authors.push(rec);
-    } catch { /* skip malformed */ }
+      authors.push({ ...rec, __composite_key: key.replace("authors/by-key/", "").replace(/\.json$/, "") });
+    } catch { unresolved.push(key); }
   }
-  return authors;
+  // A live by-id record can survive an overwritten publisher composite. Report
+  // it independently, never grant a seed its catalog on display name alone.
+  const unreferenced = [];
+  for (const [id, rec] of byId) {
+    if (rec.alias_of || referenced.has(id)) continue;
+    unreferenced.push({
+      author_id: id, domain: rec.domain, display_name: rec.display_name,
+      profile_url: rec.profile_url || null, article_count: rec.articles?.length ?? 0,
+    });
+  }
+  return { authors, audit: { has_id_index: hasIdIndex, unresolved_keys: unresolved, unreferenced_live: unreferenced } };
 }
 
 const normUrl = (u) => {
@@ -884,6 +921,16 @@ function baselineDomainOf(seed, baseline) {
   return [seed.domain];
 }
 
+function xProfileMatches(value, handle) {
+  if (!handle) return false;
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) &&
+      ["x.com", "twitter.com"].includes(url.hostname.replace(/^www\./, "")) &&
+      url.pathname.toLowerCase().replace(/\/$/, "") === "/" + handle.toLowerCase();
+  } catch { return false; }
+}
+
 function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   const seedName = seed.name.trim().toLowerCase();
   // Identity-masking fix: collect ALL non-alias candidate records (exact domain+name first,
@@ -917,9 +964,7 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
       ...(rec.same_as || []),
       ...(rec.cross_platform_evidence || []).map((e) => e?.claim_source || ""),
     ].map((u) => String(u).toLowerCase());
-    return urls.some((u) =>
-      u.endsWith(`x.com/${seedHandle}`) || u.endsWith(`twitter.com/${seedHandle}`)
-    );
+    return urls.some((u) => xProfileMatches(u, seedHandle));
   });
   const exactDomainMatches = fullRecords.filter((rec) =>
     String(rec.display_name || "").trim().toLowerCase() === seedName &&
@@ -1002,6 +1047,19 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
   const extraClassified = { post_cutoff_unscored: [], proven_false_positive: [], temporal_unknown: [] };
   for (const u of extra) extraClassified[classifyExtra(u)].push(u);
   const extrasAreProvenFalsePositives = baseline.exhaustive === true;
+  // An empty result after a blocked profile fetch is not a verified zero.
+  // Require a completed numeric walk for this exact account. A separate
+  // biography-discovery failure does not invalidate a completed article walk.
+  const zeroBaseline = baseline.exhaustive === true && baseline.expected_count === 0;
+  const xZeroProven = seed.domain !== "x.com" || (match?.cross_platform_evidence || []).some((edge) =>
+    edge?.publisher_domain === "x.com" && edge.corroborated === true &&
+    xProfileMatches(edge.corroboration_url, seedHandle) && /^\d+$/.test(String(edge.x_user_id || "")) &&
+    edge.recall_exhausted === true && edge.recall_official_total === 0 &&
+    edge.recall_work_count === 0 && (!edge.recall_failure || edge.recall_failure === "none")
+  );
+  const zeroVerdict = !zeroBaseline || !matchVerified ? null
+    : inScope.length > 0 ? false
+    : xZeroProven ? true : null;
   return {
     author: seed.name,
     person_id: seed.personId || null,
@@ -1058,7 +1116,8 @@ function compare(seed, baseline, persistedAuthors, keyCollisionCount = 1) {
     missing_urls: missing,
     extra_urls: extra,
     recall_vs_baseline: matchVerified && baseline.expected_count > 0 ? (baseline.expected_count - missing.length) / baseline.expected_count : null,
-    precision_positive_zero: baseline.exhaustive === true && baseline.expected_count === 0 ? (inScope.length === 0) : null,
+    precision_positive_zero: zeroVerdict,
+    zero_baseline_unverified: zeroBaseline && zeroVerdict === null,
     extras_proven_false_positives: extrasAreProvenFalsePositives,
     extra_temporal_split: {
       post_cutoff_unscored: extraClassified.post_cutoff_unscored,
@@ -1087,7 +1146,6 @@ if (seeds.length === 0) {
   console.error("FATAL: BASELINE_SEEDS empty or unparseable");
   process.exit(2);
 }
-const persisted = loadPersistedAuthors(storePath);
 // Google News ledger counts per author. Real ledger shape: {schema_version, updated_at,
 // candidates:[{decode_reason, target_url, verification_state, ...}]} keyed by
 // sha256(normalizeAuthorKeyName(name).toLowerCase()) — the matrix HAS the seed names, so it
@@ -1095,14 +1153,8 @@ const persisted = loadPersistedAuthors(storePath);
 import { createHash } from "node:crypto";
 const normalizeAuthorKeyNameLocal = (n) => String(n || "").trim().toLowerCase().replace(/^@+/, "").replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
 const sha256HexLocal = (v) => createHash("sha256").update(v, "utf8").digest("hex");
-const googleNewsStoreObjects = (() => {
-  try {
-    if (storePath && fs.existsSync(storePath)) {
-      return JSON.parse(fs.readFileSync(storePath, "utf8")).objects || {};
-    }
-  } catch { /* absent store = honest null */ }
-  return {};
-})();
+const googleNewsStoreObjects = storePath ? JSON.parse(fs.readFileSync(storePath, "utf8")).objects || {} : {};
+const { authors: persisted, audit: identityAudit } = loadPersistedAuthors(googleNewsStoreObjects);
 // Jev budget-ledger batch truth: fresh matrix store → final monthly ledger IS the batch cost.
 // Placed strictly after googleNewsStoreObjects initialization — no TDZ hazard, no
 // catch-swallowed reference bugs.
@@ -1174,13 +1226,14 @@ for (const seed of seeds) {
     // total = baseline walk + measured enrichment. Discovery is a batch-level phase, honestly
     // not row-allocatable — it stays out rather than being faked into row totals.
     const baseMs = baseline.walk_telemetry?.elapsed_ms;
-    const enrichMs = costInstr?.per_seed_enrich_ms?.[`${seed.domain}::${(seed.handle || seed.name || "").toLowerCase()}`];
+    const seedKey = enrichmentTimingKey(seed.domain, seed.name, seed.handle);
+    const legacyKey = seed.domain + "::" + (seed.handle || seed.name).toLowerCase();
+    const enrichMs = costInstr?.per_seed_enrich_ms?.[seedKey] ?? costInstr?.per_seed_enrich_ms?.[legacyKey];
     row.total_row_elapsed_ms = (baseMs != null && enrichMs != null) ? baseMs + enrichMs : null;
     row.discovery_elapsed_ms = null;   // worker-side discovery timing: not yet persisted on records
     // Worker-side enrichment wall-clock: real measured values from the instrumented harness
     // summary sidecar when present — zeros/nulls are configuration truth, never unmeasured.
-    const seedKey = `${seed.domain}::${(seed.handle || seed.name || "").toLowerCase()}`;
-    row.enrich_elapsed_ms = costInstr?.per_seed_enrich_ms?.[seedKey] ?? null;
+    row.enrich_elapsed_ms = enrichMs ?? null;
     row.jev_configured = costInstr ? costInstr.jev_configured === true : null;
     row.firecrawl_configured = costInstr ? costInstr.firecrawl_configured === true : null;
     // Provider request truth: when instrumentation is active, host-keyed counts are MEASURED.
@@ -1269,6 +1322,7 @@ for (const row of rows) {
     extra_urls: row.extra_urls,
     recall: row.recall_vs_baseline,
     precision_positive_zero: row.precision_positive_zero,
+    zero_baseline_unverified: row.zero_baseline_unverified,
     persisted_found: row.persisted_found,
     persisted_author_id: row.persisted_author_id,
     matching_author_ids: row.matching_author_ids,
@@ -1357,6 +1411,7 @@ const artifact = {
   distinct_person_count: persons.length,
   rows,
   persons,
+  identity_audit: identityAudit,
   ordinary_post_negative_controls: {
     // Ordinary posts/replies/reposts encountered-but-not-admitted evidence. Rows do not yet
     // carry per-post rejection ledgers — the section is explicitly INCOMPLETE rather than
@@ -1372,6 +1427,8 @@ const artifact = {
     baseline_exhaustive: r.baseline_exhaustive,
     x_proof: r.x_proof || null,
     x_enumeration_matches_seed_count: r.x_enumeration_matches_seed_count ?? null,
+    precision_positive_zero: r.precision_positive_zero,
+    zero_baseline_unverified: r.zero_baseline_unverified,
     failure_class: r.failure_class,
   })),
   cost_summary: {
@@ -1415,6 +1472,9 @@ const artifact = {
     persons_with_failed_platform: persons.filter((p) => p.failed_platforms.length > 0).length,
     persons_with_partial_platform: persons.filter((p) => p.partial_platforms.length > 0).length,
     positive_zero_precision_failures: rows.filter((r) => r.precision_positive_zero === false).length,
+    zero_baseline_unverified: rows.filter((r) => r.zero_baseline_unverified).length,
+    unreferenced_live_ids: identityAudit.unreferenced_live.length,
+    unresolved_registry_keys: identityAudit.unresolved_keys.length,
     mean_recall: rows.filter((r) => r.recall_vs_baseline !== null).length > 0
       ? rows.filter((r) => r.recall_vs_baseline !== null).reduce((a, r) => a + r.recall_vs_baseline, 0) / rows.filter((r) => r.recall_vs_baseline !== null).length
       : null,

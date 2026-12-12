@@ -44,12 +44,12 @@ type ColdStartEnrichJob = Parameters<typeof enqueueAuthorEnrichJob>[1];
 export async function enqueueColdStartInitialAndRevalidate(
   env: AuthorRegistryEnv | undefined,
   job: ColdStartEnrichJob
-): Promise<Awaited<ReturnType<typeof enqueueAuthorEnrichJob>>> {
+): Promise<Awaited<ReturnType<typeof enqueueAuthorEnrichJob>> & { revalidationFailed?: boolean }> {
   const queued = await enqueueAuthorEnrichJob(env, job);
   if (!queued.enqueued) return queued;
   // Cold-start harvesting must not treat a 429/timeout-ridden first pass as terminal. Queue
   // one bounded delayed revalidation wave; the consumer skips it if the record is terminal or complete.
-  await enqueueAuthorEnrichJob(env, {
+  const revalidation = await enqueueAuthorEnrichJob(env, {
     ...job,
     trigger: "incomplete_revalidate",
     disablePaidFallback: true,
@@ -57,7 +57,11 @@ export async function enqueueColdStartInitialAndRevalidate(
     bypassDedup: true,
     delaySeconds: COLD_START_INCOMPLETE_REVALIDATE_DELAY_SECONDS,
   });
-  return queued;
+  // Count the already-dispatched seed exactly once, while exposing partial
+  // delivery to the manifest and validation runner. Never resend the first job.
+  return revalidation.enqueued
+    ? queued
+    : { ...queued, revalidationFailed: true, reason: "incomplete_revalidate_enqueue_failed" };
 }
 
 type FetchLike = typeof fetch;
@@ -165,16 +169,10 @@ export async function claimColdStartRun(
   requestedAt: string
 ): Promise<ColdStartClaimOutcome> {
   if (!bucket) return "no_bucket";
-  let priorObject: R2ObjectBody | null = null;
-  let prior: ColdStartRunStatus | null = null;
-  try {
-    priorObject = await bucket.get(coldStartRunStatusKey(runId));
-    prior = priorObject ? ((await priorObject.json()) as ColdStartRunStatus) : null;
-  } catch {
-    // A malformed or unavailable status object must not prevent the queued run from executing.
-    priorObject = null;
-    prior = null;
-  }
+  // Only a failed conditional write proves another writer won. Unavailable
+  // storage or an unreadable receipt must preserve the delivery for retry.
+  const priorObject = await bucket.get(coldStartRunStatusKey(runId));
+  const prior = priorObject ? ((await priorObject.json()) as ColdStartRunStatus) : null;
   if (prior?.state === "completed") return "already_completed";
   if (prior?.state === "running") {
     const started = Date.parse(prior.started_at || prior.requested_at || "");
@@ -190,17 +188,12 @@ export async function claimColdStartRun(
     requested_at: requestedAt,
     started_at: new Date().toISOString(),
   };
-  try {
-    const result = await bucket.put(
-      coldStartRunStatusKey(runId),
-      JSON.stringify(claimed),
-      coldStartClaimWriteOptions(priorObject)
-    );
-    if (result === null) return "owned_by_other"; // conditional write lost the race
-  } catch {
-    return "owned_by_other";
-  }
-  return "claimed";
+  const result = await bucket.put(
+    coldStartRunStatusKey(runId),
+    JSON.stringify(claimed),
+    coldStartClaimWriteOptions(priorObject)
+  );
+  return result === null ? "owned_by_other" : "claimed";
 }
 
 
@@ -4481,6 +4474,7 @@ export async function runColdStartAuthorSelection(
         forceRefresh: true,
       });
       const queuedOrInProgress = enrichmentJobQueuedOrInProgress(queued);
+      if (queued.revalidationFailed) queueFailed += 1;
       if (queued.enqueued) queuedCount += 1;
       else if (!queuedOrInProgress) queueFailed += 1;
       if (queuedOrInProgress) {
@@ -4515,6 +4509,7 @@ export async function runColdStartAuthorSelection(
       forceRefresh: false,
     });
     const queuedOrInProgress = enrichmentJobQueuedOrInProgress(queued);
+    if (queued.revalidationFailed) queueFailed += 1;
     if (queued.enqueued) queuedCount += 1;
     else if (!queuedOrInProgress) queueFailed += 1;
     if (queuedOrInProgress) {
@@ -4689,10 +4684,18 @@ export async function processAuthorColdStartQueueMessage(
     return;
   }
   const bucket = env.CONTENT_BUCKET;
-  const claim = await claimColdStartRun(bucket, body.runId, body.requestedAt || new Date().toISOString());
-  if (claim === "already_completed" || claim === "owned_by_other") {
-    // Duplicate delivery claimed once: the winner processes; losers ack without dispatching.
+  const claim = await claimColdStartRun(bucket, body.runId, body.requestedAt || new Date().toISOString())
+    .catch(() => "unavailable" as const);
+  if (claim === "already_completed") {
     message.ack();
+    return;
+  }
+  if (claim !== "claimed") {
+    // A write may have committed before its response failed, or the original
+    // invocation may have died. Recheck after expiry so a running receipt
+    // cannot strand the only remaining delivery. A live winner will complete
+    // before then, and the redelivery will simply acknowledge completion.
+    message.retry({ delaySeconds: claim === "owned_by_other" ? Math.ceil(COLD_START_CLAIM_TTL_MS / 1000) : 60 });
     return;
   }
   const startedAt = new Date().toISOString();

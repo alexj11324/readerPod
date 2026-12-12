@@ -24,6 +24,7 @@ import { createHash } from "node:crypto";
 //                              (default "cold_start"; use "incomplete_revalidate" for retry waves).
 
 import fs from "node:fs";
+import { beginDelivery, enrichmentTimingKey, MAX_QUEUE_RETRIES, queuedMessage } from "./validation-queue.mjs";
 import { authorRegistryByCompositeKey } from "../workers/author-registry.ts";
 import {
   AUTHOR_COLD_START_MANIFEST_PREFIX,
@@ -178,24 +179,6 @@ globalThis.fetch = async (input, init) => {
   }
 };
 
-function createMessage(body, attempts = 1) {
-  return {
-    body,
-    attempts,
-    id: `local-${crypto.randomUUID()}`,
-    timestamp: new Date(),
-    ack() {
-      this._acked = true;
-    },
-    retry(options) {
-      this._retry = true;
-      // Production queue retry backoff: the redelivery delay is part of the semantics
-      // (lease contention must not spin hot), so the harness carries it into visibleAt.
-      this._retryDelaySeconds = typeof options?.delaySeconds === "number" ? options.delaySeconds : 0;
-    },
-  };
-}
-
 async function main() {
   const startedAt = Date.now();
   const { execSync } = await import("node:child_process");
@@ -204,6 +187,11 @@ async function main() {
   const gitDirty = gitHead ? !!execSync("git status --porcelain", { encoding: "utf8" }).trim() : null;
   const seedBindings = new Map();
   const deliveries = {};
+  const deliveryEvents = [];
+  const firstDeliveries = {};
+  const redeliveries = {};
+  let deadLettered = 0;
+  let batchErrors = 0;
 
   const storePath = process.env.COLD_START_R2_STORE_PATH || "";
   const outR2Path = process.env.COLD_START_R2_PATH || "/tmp/coldstart-validation-r2.json";
@@ -213,6 +201,8 @@ async function main() {
   const namesSpec = (process.env.COLD_START_VALIDATION_NAMES || "").trim();
   const trigger = process.env.COLD_START_TRIGGER || "cold_start";
   const warmStore = loadStore(storePath);
+  const freeOnly = Boolean(namesSpec || (storePath && trigger === "incomplete_revalidate"));
+  const jevKeyPresent = Boolean(process.env.TYPESAFE_API_KEY?.trim());
 
   const env = {
     CONTENT_BUCKET: createFileBackedR2Bucket(warmStore),
@@ -252,84 +242,52 @@ async function main() {
     }
   };
 
-  // Production-shaped redelivery: retry backoff delays are NOT time-compressed even when
-  // the revalidation wave is — lease/backoff semantics are part of what is being validated.
-  const requeueWithRetryDelay = (body, attempts, delaySeconds) => {
-    queue.push({ body, attempts, visibleAt: Date.now() + Math.max(0, (delaySeconds || 0) * 1000) });
-  };
-
-  const pumpOne = async (raw) => {
-    const { body, attempts } = raw;
-    inFlight += 1;
-    writeProgress();
-    try {
-      if (body.kind === "author_cold_start") {
-        const msg = createMessage(body, attempts);
-        const discoveryStarted = Date.now();
-        await processAuthorColdStartQueueMessage(msg, env);
-        fetchStats.discovery_elapsed_ms = (fetchStats.discovery_elapsed_ms || 0) + (Date.now() - discoveryStarted);
-        if (msg._retry) requeueWithRetryDelay(body, attempts + 1, msg._retryDelaySeconds || 0);
-      } else if (body.kind === "author_enrich") {
-        const msg = createMessage(body, attempts);
-        const seedKey = `${body.domain || ""}::${(body.handle || body.authorName || "").toLowerCase()}`;
-        const enrichStarted = Date.now();
-        await handleAuthorEnrichQueue([msg], env, undefined);
-        perSeedEnrichMs.set(seedKey, (perSeedEnrichMs.get(seedKey) || 0) + (Date.now() - enrichStarted));
-        if (msg._retry) {
-          requeueWithRetryDelay(body, attempts + 1, msg._retryDelaySeconds || 0);
-          retried += 1;
-        }
-      }
-      processed += 1;
-      if (body.kind === "author_cold_start") coldStartMessages += 1;
-      else if (body.kind === "author_enrich") enrichMessages += 1;
-    } catch (err) {
-      failed += 1;
-      if (attempts < 3) queue.push({ body, attempts: attempts + 1 });
-      else console.error(`dropped after retries: ${body.kind} ${body.authorName || body.runId || ""}: ${err instanceof Error ? err.message : err}`);
-    } finally {
-      inFlight -= 1;
-      writeProgress();
-    }
-  };
-
-  // Production-shaped batch composition: the deployed consumer uses max_batch_size 10, so
-  // a single invocation receives up to 10 visible author_enrich messages and the batch-level
-  // wall-clock admission/requeue behavior is genuinely exercised. Per-message outcomes are
-  // read back from each message's ack/retry flags exactly like the single-message path.
   const MAX_BATCH_SIZE = Math.max(1, Number(process.env.COLD_START_BATCH_SIZE || 10));
-  const pumpEnrichBatch = async (items) => {
+  const pumpBatch = async (items) => {
+    const batchId = crypto.randomUUID();
+    const deliveredAt = Date.now();
+    const pending = items.map((item) => beginDelivery(item, batchId, deliveredAt));
+    const messages = pending.map((entry) => entry.message);
     inFlight += items.length;
     writeProgress();
-    const msgs = items.map((item) => createMessage(item.body, item.attempts));
+    let batchFailed = false;
     try {
-      const result = await handleAuthorEnrichQueue(msgs, env, undefined, {
-        onMessageElapsed(body, ms) {
-          const key = body.domain + "::" + (body.handle || body.authorName).toLowerCase();
-          perSeedEnrichMs.set(key, (perSeedEnrichMs.get(key) || 0) + ms);
-        },
-      });
-      failed += result.dropped;
-      for (let i = 0; i < items.length; i += 1) {
-        const item = items[i];
-        const msg = msgs[i];
-        deliveries[item.body.trigger] = (deliveries[item.body.trigger] || 0) + 1;
-        if (msg._retry) {
-          requeueWithRetryDelay(item.body, item.attempts + 1, msg._retryDelaySeconds || 0);
+      if (messages[0].body.kind === "author_cold_start") {
+        const discoveryStarted = Date.now();
+        await processAuthorColdStartQueueMessage(messages[0], env);
+        fetchStats.discovery_elapsed_ms = (fetchStats.discovery_elapsed_ms || 0) + Date.now() - discoveryStarted;
+      } else {
+        const result = await handleAuthorEnrichQueue(messages, env, undefined, {
+          onMessageElapsed(body, ms) {
+            const key = enrichmentTimingKey(body.domain, body.authorName, body.handle);
+            perSeedEnrichMs.set(key, (perSeedEnrichMs.get(key) || 0) + ms);
+          },
+        });
+        failed += result.dropped;
+      }
+    } catch (error) {
+      batchFailed = true;
+      batchErrors += 1;
+      console.error("batch delivery failed", batchId, error instanceof Error ? error.message : error);
+    } finally {
+      for (const { event, finish } of pending) {
+        const retry = finish(batchFailed);
+        if (retry) {
+          queue.push(retry);
           retried += 1;
         }
+        if (event.disposition === "dead_letter") {
+          deadLettered += 1;
+          failed += 1;
+        }
+        deliveryEvents.push(event);
+        deliveries[event.trigger] = (deliveries[event.trigger] || 0) + 1;
+        const counts = event.attempt === 1 ? firstDeliveries : redeliveries;
+        counts[event.trigger] = (counts[event.trigger] || 0) + 1;
         processed += 1;
-        enrichMessages += 1;
+        if (event.kind === "author_cold_start") coldStartMessages += 1;
+        else enrichMessages += 1;
       }
-    } catch (err) {
-      // Batch-level transport failure: each message independently requeues, mirroring
-      // Cloudflare redelivery semantics for an invocation that dies mid-batch.
-      for (const item of items) {
-        failed += 1;
-        if (item.attempts < 3) queue.push({ body: item.body, attempts: item.attempts + 1 });
-        else console.error(`dropped after retries: ${item.body.kind} ${item.body.authorName || ""}: ${err instanceof Error ? err.message : err}`);
-      }
-    } finally {
       inFlight -= items.length;
       writeProgress();
     }
@@ -361,10 +319,10 @@ async function main() {
         for (let i = visibleEnrich.length - 1; i >= 0; i -= 1) {
           items.unshift(queue.splice(visibleEnrich[i], 1)[0]);
         }
-        await pumpEnrichBatch(items);
+        await pumpBatch(items);
       } else {
         const item = queue.splice(coldStartIdx, 1)[0];
-        await pumpOne(item);
+        await pumpBatch([item]);
       }
     }
   };
@@ -379,7 +337,7 @@ async function main() {
     : 1;
 
   const enqueueWithDelay = (body, delaySeconds) => {
-    queue.push({ body, attempts: 1, visibleAt: Date.now() + delaySeconds * 1000 * (body.trigger === "incomplete_revalidate" ? delayScale : 1) });
+    queue.push(queuedMessage(body, delaySeconds, body.trigger === "incomplete_revalidate" ? delayScale : 1));
   };
   env.IMPORT_QUEUE = {
     async send(body, options) {
@@ -463,8 +421,8 @@ async function main() {
       });
       if (overlayManifestPath && trigger === "cold_start") {
         const queued = await enqueueColdStartInitialAndRevalidate(env, body);
-        if (!queued.enqueued) throw new Error(seedKey + ": " + queued.reason);
-      } else queue.push({ body, attempts: 1 });
+        if (!queued.enqueued || queued.revalidationFailed) throw new Error(seedKey + ": " + queued.reason);
+      } else queue.push(queuedMessage(body));
     }
   } else if (storePath && trigger === "incomplete_revalidate") {
     // Warm retry wave: do NOT re-run selection. Enumerate existing registry records and
@@ -483,23 +441,20 @@ async function main() {
         const canonicalId = rec.author_id || rec.alias_of || key;
         if (enqueuedAuthorIds.has(canonicalId)) continue;
         enqueuedAuthorIds.add(canonicalId);
-        queue.push({
-          body: {
-            kind: "author_enrich",
-            domain: rec.domain,
-            authorName: rec.display_name,
-            authorId: rec.author_id || null,
-            // Production-shaped queue semantics: homepageUrl is the site ROOT or candidate
-            // homepage, NEVER rec.profile_url — a publisher author-archive URL must never be
-            // probed as a personal homepage (real wrong-author contamination vector).
-            homepageUrl: `https://${rec.domain}/`,
-            feedUrl: rec.feed_url || null,
-            trigger: "incomplete_revalidate",
-            disablePaidFallback: true,
-            forceRefresh: false,
-          },
-          attempts: 1,
-        });
+        queue.push(queuedMessage({
+          kind: "author_enrich",
+          domain: rec.domain,
+          authorName: rec.display_name,
+          authorId: rec.author_id || null,
+          // Production-shaped queue semantics: homepageUrl is the site ROOT or candidate
+          // homepage, NEVER rec.profile_url — a publisher author-archive URL must never be
+          // probed as a personal homepage (real wrong-author contamination vector).
+          homepageUrl: `https://${rec.domain}/`,
+          feedUrl: rec.feed_url || null,
+          trigger: "incomplete_revalidate",
+          disablePaidFallback: true,
+          forceRefresh: false,
+        }));
         enqueued += 1;
       } catch {
         // skip malformed records
@@ -507,15 +462,12 @@ async function main() {
     }
     console.log(`warm retry wave: enqueued ${enqueued} records for revalidation`);
   } else {
-    queue.push({
-      body: {
-        kind: "author_cold_start",
-        runId: `local-${Date.now()}-validation`,
-        requestedAt: new Date().toISOString(),
-        options: { trigger },
-      },
-      attempts: 1,
-    });
+    queue.push(queuedMessage({
+      kind: "author_cold_start",
+      runId: `local-${Date.now()}-validation`,
+      requestedAt: new Date().toISOString(),
+      options: { trigger },
+    }));
   }
 
   // Wait until queue drains: no queued items, no in-flight work, and a quiet period
@@ -549,7 +501,7 @@ async function main() {
       // Same semantics as isJevConfigured: direct mode needs only TYPESAFE_API_KEY
       // (JEV_BASE_URL has a default); env.AI binding is another valid mode (absent locally).
       discovery_elapsed_ms: fetchStats.discovery_elapsed_ms ?? null,
-      jev_configured: Boolean((process.env.TYPESAFE_API_KEY || "").trim()),
+      jev_configured: !freeOnly && jevKeyPresent, jev_key_present: jevKeyPresent,
       // EFFECTIVE pipeline truth: harness seed messages always carry disablePaidFallback:true,
       // so Firecrawl is effectively OFF for matrix runs even when a key exists. Report both
       // key presence and effective use — never let a stripped key look like an active provider.
@@ -681,6 +633,11 @@ async function main() {
     input_seed_count: inputSeedCount || rows.length,
     alias_bindings: aliasBindings,
     deliveries,
+    first_deliveries: firstDeliveries,
+    redeliveries,
+    batch_errors: batchErrors,
+    dead_lettered: deadLettered,
+    delivery_events: deliveryEvents,
     unique_seed_keys: uniqueSeedKeys.size || rows.length,
     queue_messages_processed: processed,
     cold_start_messages: coldStartMessages,
@@ -710,6 +667,8 @@ async function main() {
     matrix_ended_at: new Date().toISOString(),
     harness_config: {
       worker_count: workerCount,
+      max_batch_size: MAX_BATCH_SIZE,
+      max_retries: MAX_QUEUE_RETRIES,
       compression_disabled: delayScale === 1,
       revalidate_delay_scale: delayScale,
       trigger,
@@ -733,7 +692,7 @@ async function main() {
     transport_elapsed_ms_total: fetchStats.elapsed_ms_total,
     per_seed_enrich_ms: Object.fromEntries(perSeedEnrichMs),
     discovery_elapsed_ms: fetchStats.discovery_elapsed_ms ?? null,
-    jev_configured: Boolean((process.env.TYPESAFE_API_KEY || "").trim()),
+    jev_configured: !freeOnly && jevKeyPresent, jev_key_present: jevKeyPresent,
     firecrawl_key_present: Boolean((process.env.FIRECRAWL_API_KEY || "").trim()),
     firecrawl_configured: false,
   };

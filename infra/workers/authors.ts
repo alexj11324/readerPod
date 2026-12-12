@@ -85,6 +85,8 @@ import {
   parseAuthorContentKindFilter,
   processAuthorEnrichQueueBatch,
   enqueueAuthorDeadlineContinuation,
+  AuthorEnrichLeaseContentionError,
+  AUTHOR_ENRICH_LEASE_TTL_MS,
   continuationLedgerFingerprint,
   authorResolveEnvironmentForQueueTrigger,
   resolvePublicAvatarUrl,
@@ -3141,6 +3143,24 @@ function isSubstackHostedSite(domain: string, homepageHtml: string | null | unde
   return typeof homepageHtml === "string" && homepageHtml.includes("substackcdn.com");
 }
 
+// A resume token is scoped to its verified publication, not to the author.
+// The registry canonicalizes www, but the request must use the actual site origin.
+export function substackCursorForOrigin(origin: string, pending?: readonly string[]): string | null {
+  if (!pending?.length) return null;
+  const site = new URL(origin);
+  for (const token of pending) {
+    try {
+      const url = new URL(token);
+      if (url.protocol !== site.protocol || url.port !== site.port ||
+          normalizeRegistryDomain(url.hostname) !== normalizeRegistryDomain(site.hostname) ||
+          url.pathname.replace(/\/$/, "") !== "/api/v1/archive") continue;
+      const cursor = url.searchParams.get("cursor");
+      if (cursor) return cursor;
+    } catch { /* The same ledger also contains opaque adapter tokens. */ }
+  }
+  return null;
+}
+
 function substackArchiveEndpoint(canonicalOrigin: string, cursor: string | null): string | null {
   try {
     const url = new URL(`${canonicalOrigin.replace(/\/+$/, "")}/api/v1/archive`);
@@ -3254,7 +3274,7 @@ async function discoverSubstackArchiveApiArticles(
   canonicalOrigin: string,
   domain: string,
   sourceName: string | null,
-  options: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null; deadlineMs?: number | null } | undefined,
+  options: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null; substackCheckpoints?: readonly string[]; deadlineMs?: number | null } | undefined,
   homepageHtml: string | null | undefined
 ): Promise<{ articles: ResolvedAuthorArticle[]; fetchedUrls: string[]; incompleteArchiveUrls: string[]; walkTelemetry?: Record<string, unknown> }> {
   const archiveDeadlineMs = typeof options?.deadlineMs === "number" ? options.deadlineMs : null;
@@ -3263,8 +3283,9 @@ async function discoverSubstackArchiveApiArticles(
   }
   const firstUrl = substackArchiveEndpoint(canonicalOrigin, null);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
+  const resumeCursor = options?.resumeCursor || substackCursorForOrigin(canonicalOrigin, options?.substackCheckpoints);
   if (authorDeadlineReached(archiveDeadlineMs)) {
-    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [substackArchiveEndpoint(canonicalOrigin, options?.resumeCursor || null) || firstUrl] };
+    return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [substackArchiveEndpoint(canonicalOrigin, resumeCursor) || firstUrl] };
   }
   // Custom-domain resolution: if the seed origin redirects to a different host
   // (aaronrupar.substack.com -> www.publicnotice.co), posts canonicalize there.
@@ -3281,7 +3302,6 @@ async function discoverSubstackArchiveApiArticles(
   } catch {
     // resolution failure is non-fatal — single-host fallback applies
   }
-  const resumeCursor = typeof options?.resumeCursor === "string" && options.resumeCursor ? options.resumeCursor : null;
   const ssStatus: { status?: number } = {};
   const first = resumeCursor ? null : await fetchJsonWithTimeout(firstUrl, SUBSTACK_ARCHIVE_PAGE_TIMEOUT_MS, ssStatus);
   const firstJson = first?.json as { posts?: unknown; nextCursor?: unknown } | null;
@@ -3301,7 +3321,8 @@ async function discoverSubstackArchiveApiArticles(
   let walkStopReason = "unknown";
   const pages: Array<{ json: { posts?: unknown; nextCursor?: unknown }; finalUrl: string }> =
     firstJson && first ? [{ json: firstJson, finalUrl: first.finalUrl }] : [];
-  const fetchedUrls: string[] = [];
+  // A redirect must retire the requested checkpoint as well as the final URL.
+  const fetchedUrls: string[] = first && firstUrl !== first.finalUrl ? [firstUrl] : [];
   const incompleteArchiveUrls: string[] = [];
   let cursor = resumeCursor
     ? resumeCursor
@@ -3343,20 +3364,17 @@ async function discoverSubstackArchiveApiArticles(
       walkStopReason = "sustained_page_failure";
       break;
     }
-    pages.push({ json: pageJson, finalUrl: page.finalUrl });
-    cursor = typeof pageJson.nextCursor === "string" && pageJson.nextCursor ? pageJson.nextCursor : null;
-    if (!Array.isArray(pageJson.posts) || (pageJson.posts as unknown[]).length === 0) {
-      // An empty results page is only positive exhaustion when the cursor is genuinely
-      // null (terminal_nextcursor_null semantics). An empty page carrying a live cursor
-      // is an anomaly the walk cannot prove terminal — it becomes retryable continuation.
-      if (cursor) {
-        incompleteArchiveUrls.push(url);
-        walkStopReason = "empty_page_with_live_cursor";
-      } else {
-        walkStopReason = "terminal_nextcursor_null";
-      }
+    const nextCursor = typeof pageJson.nextCursor === "string" && pageJson.nextCursor ? pageJson.nextCursor : null;
+    // An anomalous empty page with a live nextCursor must be retried at the
+    // current cursor. Recording it as fetched would evict it during ledger merge.
+    if (pageJson.posts.length === 0 && nextCursor) {
+      incompleteArchiveUrls.push(url);
+      walkStopReason = "empty_page_with_live_cursor";
       break;
     }
+    if (url !== page.finalUrl) fetchedUrls.push(url);
+    pages.push({ json: pageJson, finalUrl: page.finalUrl });
+    cursor = nextCursor;
     if (!cursor) walkStopReason = "terminal_nextcursor_null";
   }
   if (walkStopReason === "unknown") {
@@ -3534,7 +3552,7 @@ export async function discoverHtmlIndexArticlesWithPagination(
   discoveredIndexUrls: string[],
   domain: string,
   sourceName: string | null,
-  options?: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null; deadlineMs?: number | null }
+  options?: { isPersonalSite?: boolean; authorName?: string | null; resumeCursor?: string | null; substackCheckpoints?: readonly string[]; deadlineMs?: number | null }
 ): Promise<{
   articles: ResolvedAuthorArticle[];
   fetchedUrls: string[];
@@ -5695,7 +5713,8 @@ export async function discoverPersonalWebsiteForWriter(
   authorName: string,
   env?: AuthorResolveEnv,
   explicitHomepageUrl?: string | null,
-  resumeCursor?: string | null
+  resumeCursor?: string | null,
+  substackCheckpoints?: readonly string[]
 ): Promise<{
   domain: string;
   avatarUrl: string | null;
@@ -5846,7 +5865,7 @@ export async function discoverPersonalWebsiteForWriter(
     signals.indexPageUrls,
     candidateDomain,
     authorName,
-    { isPersonalSite: true, authorName, resumeCursor: resumeCursor ?? null }
+    { isPersonalSite: true, authorName, resumeCursor, substackCheckpoints }
   );
   fetchedPageUrls.push(...htmlIndex.fetchedUrls);
   nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
@@ -6985,6 +7004,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
   seedSourceFeeds: AuthorSourceFeedReference[];
   fetchedPageUrls: string[];
   nextArchiveUrls: string[];
+  substackCheckpoints?: readonly string[];
   // Checkpoint consumption for the cross-platform X pass: uid-keyed cursors recovered
   // from the prior record continuation ledger. Without this the non-X-first path
   // restarts truncated X enumerations from page 0 on every revalidation wave and the
@@ -7313,7 +7333,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
               substackOrigin!,
               substackHost,
               null,
-              { isPersonalSite: true, authorName: displayName, deadlineMs: options.deadlineMs ?? null },
+              { isPersonalSite: true, authorName: displayName, deadlineMs: options.deadlineMs, substackCheckpoints: options.substackCheckpoints },
               null
             );
             for (const article of deep.articles) {
@@ -7323,6 +7343,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
               });
             }
             fetchedPageUrls.push(...deep.fetchedUrls);
+            nextArchiveUrls.push(...deep.incompleteArchiveUrls);
             const edge = crossPlatformEvidence[crossPlatformEvidence.length - 1];
             edge.recall_work_count = deep.articles.length;
             edge.recall_exhausted = deep.incompleteArchiveUrls.length === 0;
@@ -8321,7 +8342,7 @@ async function enrichXAuthor(
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
-    substackResumeCursor?: string | null;
+    substackCheckpoints?: readonly string[];
   },
   env?: AuthorResolveEnv,
   ctx?: ExecutionContext,
@@ -8903,7 +8924,7 @@ async function enrichXAuthor(
         siteSignals.indexPageUrls,
         personalDomain,
         displayName,
-        { isPersonalSite: true, authorName: displayName }
+        { isPersonalSite: true, authorName: displayName, substackCheckpoints: params.substackCheckpoints }
       );
       fetchedPageUrls.push(...htmlIndex.fetchedUrls);
       nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
@@ -9209,6 +9230,7 @@ export async function harvestVerifiedNotableWorkSite(
     authorName: string;
     siteUrl: string;
     currentDomain: string;
+    substackCheckpoints?: readonly string[];
   },
   env?: AuthorResolveEnv
 ): Promise<{
@@ -9298,7 +9320,7 @@ export async function harvestVerifiedNotableWorkSite(
     homepageSignals.indexPageUrls,
     siteHost,
     input.authorName,
-    { isPersonalSite: !hasConflictingFeedAuthor, authorName: input.authorName }
+    { isPersonalSite: !hasConflictingFeedAuthor, authorName: input.authorName, substackCheckpoints: input.substackCheckpoints }
   );
   fetchedUrls.push(...htmlIndex.fetchedUrls);
   // Mixed-author archive pages cannot be replayed later with owner-style personal-site
@@ -9388,7 +9410,7 @@ async function enrichMultiAuthorWriter(
     existingProfileUrl?: string | null;
     existingSameAs?: ReadonlyArray<string> | null;
     existingSourceFeeds?: ReadonlyArray<AuthorSourceFeedReference> | null;
-    substackResumeCursor?: string | null;
+    substackCheckpoints?: readonly string[];
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
     deepwalkResumeCursors?: ReadonlyMap<string, string>;
@@ -9488,7 +9510,7 @@ async function enrichMultiAuthorWriter(
   // latency, but do not use the resulting homepage as identity evidence unless independent
   // publisher evidence later trusts that Wikidata identity.
   const personalSitePromise = wikidataIdentityPromise.then((identity) =>
-    discoverPersonalWebsiteForWriter(rawAuthor, env, params.seedHomepageUrl || identity?.officialWebsites?.[0] || null, params.substackResumeCursor ?? null)
+    discoverPersonalWebsiteForWriter(rawAuthor, env, params.seedHomepageUrl || identity?.officialWebsites?.[0] || null, null, params.substackCheckpoints)
   );
   const preProbedLayer1Promise = !hasArticleInput
     ? Promise.all([wikidataIdentityPromise, wikidataIdentityTrustedPromise]).then(([identity, identityTrusted]) =>
@@ -10324,7 +10346,7 @@ async function enrichMultiAuthorWriter(
         normalizeRegistryDomain(url) === domain && url.includes("/api/v1/archive"))) {
     const archive = await discoverSubstackArchiveApiArticles(
       new URL(publication.finalUrl).origin, domain, null,
-      { isPersonalSite: false, authorName: rawAuthor, resumeCursor: params.substackResumeCursor, deadlineMs: params.deadlineMs },
+      { isPersonalSite: false, authorName: rawAuthor, substackCheckpoints: params.substackCheckpoints, deadlineMs: params.deadlineMs },
       publication.html
     );
     for (const article of archive.articles) appendArticle(article);
@@ -10638,6 +10660,7 @@ async function enrichMultiAuthorWriter(
     sameAs: Array.from(observedSameAs),
     xResumeCursors: params.xResumeCursors,
     xPriorCountedIds: params.xPriorCountedIds,
+    substackCheckpoints: params.substackCheckpoints,
     deepwalkResumeCursors: params.deepwalkResumeCursors,
     appendArticle: (article) => {
       // finalArticles is already materialized by this point in the multi-author path;
@@ -10808,7 +10831,7 @@ async function enrichPersonalSiteAuthor(
     seedFeedUrl?: string | null;
     seedFeedUrls?: ReadonlyArray<string> | null;
     seedArticleUrls?: ReadonlyArray<string> | null;
-    substackResumeCursor?: string | null;
+    substackCheckpoints?: readonly string[];
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
     deepwalkResumeCursors?: ReadonlyMap<string, string>;
@@ -11197,6 +11220,7 @@ async function enrichPersonalSiteAuthor(
       {
         authorName: identityLookupName,
         siteUrl: notableWorkUrl,
+        substackCheckpoints: params.substackCheckpoints,
         currentDomain: domain,
       },
       env
@@ -11220,7 +11244,7 @@ async function enrichPersonalSiteAuthor(
     signals.indexPageUrls,
     domain,
     displayName !== domain ? displayName : null,
-    { isPersonalSite: true, authorName: displayName, deadlineMs: params.deadlineMs, resumeCursor: params.substackResumeCursor ?? null }
+    { isPersonalSite: true, authorName: displayName, deadlineMs: params.deadlineMs, substackCheckpoints: params.substackCheckpoints }
   );
   fetchedPageUrls.push(...htmlIndex.fetchedUrls);
   nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
@@ -11319,6 +11343,7 @@ async function enrichPersonalSiteAuthor(
     nextArchiveUrls,
     xResumeCursors: params.xResumeCursors,
     xPriorCountedIds: params.xPriorCountedIds,
+    substackCheckpoints: params.substackCheckpoints,
     deepwalkResumeCursors: params.deepwalkResumeCursors,
     xTokenByUid: params.xTokenByUid,
     deepwalkTokenByDomain: params.deepwalkTokenByDomain,
@@ -11488,6 +11513,7 @@ export async function enrichAuthorAndPersist(
   const resumeLedgerRecord = env?.CONTENT_BUCKET
     ? (
         await lookupAuthorRegistry(env, {
+          strictRead: enrichmentDeadlineMs !== null,
           authorId: params.existingAuthorId,
           domain,
           authorName: rawAuthor || null,
@@ -11495,23 +11521,8 @@ export async function enrichAuthorAndPersist(
         })
       ).record
     : null;
-  const existingSubstackResumeCursor = (() => {
-    const ledger = Array.isArray(resumeLedgerRecord?.next_archive_urls)
-      ? resumeLedgerRecord.next_archive_urls
-      : [];
-    for (const url of ledger) {
-      if (typeof url !== "string") continue;
-      if (!/\/api\/v1\/archive/.test(url)) continue;
-      try {
-        if (normalizeRegistryDomain(new URL(url).hostname) !== domain) continue;
-        const cursor = new URL(url).searchParams.get("cursor");
-        if (cursor) return cursor;
-      } catch {
-        // non-URL ledger entries are ignored here
-      }
-    }
-    return null;
-  })();
+  const substackCheckpoints = (resumeLedgerRecord?.next_archive_urls || [])
+    .filter((url) => typeof url === "string" && url.includes("/api/v1/archive"));
   const existingDeepwalkTokenByDomain = new Map<string, string>();
   const existingDeepwalkResumeCursors = (() => {
     const cursors = new Map<string, string>();
@@ -11566,6 +11577,7 @@ export async function enrichAuthorAndPersist(
         rawHandle,
         rawArticleUrl,
         existingAuthorId: params.existingAuthorId,
+        substackCheckpoints,
         consumedLedgerTokens,
         xTokenByUid: existingXTokenByUid,
         xPriorCountedIds: existingXPriorCountedIds,
@@ -11585,6 +11597,7 @@ export async function enrichAuthorAndPersist(
     const existingUgcRegistryRecord = env?.CONTENT_BUCKET
       ? (
           await lookupAuthorRegistry(env, {
+            strictRead: enrichmentDeadlineMs !== null,
             authorId: params.existingAuthorId,
             domain,
             authorName: rawAuthor || null,
@@ -11608,7 +11621,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
-        substackResumeCursor: existingSubstackResumeCursor,
+        substackCheckpoints,
         deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
@@ -11626,6 +11639,7 @@ export async function enrichAuthorAndPersist(
   const existingRegistryRecord = env?.CONTENT_BUCKET
     ? (
         await lookupAuthorRegistry(env, {
+          strictRead: enrichmentDeadlineMs !== null,
           authorId: params.existingAuthorId,
           domain,
           authorName: rawAuthor || null,
@@ -11662,7 +11676,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
-        substackResumeCursor: existingSubstackResumeCursor,
+        substackCheckpoints,
         deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
@@ -11753,7 +11767,7 @@ export async function enrichAuthorAndPersist(
         seedFeedUrl: params.feedUrl || null,
         seedFeedUrls: params.seedFeedUrls || [],
         seedArticleUrls: params.seedArticleUrls || [],
-        substackResumeCursor: existingSubstackResumeCursor,
+        substackCheckpoints,
         deepwalkResumeCursor: existingDeepwalkResumeCursors.get(domain.toLowerCase()) ?? null,
         xResumeCursors: existingXResumeCursors,
         deepwalkResumeCursors: existingDeepwalkResumeCursors,
@@ -11784,7 +11798,7 @@ export async function enrichAuthorAndPersist(
       seedFeedUrl: params.feedUrl || null,
       seedFeedUrls: params.seedFeedUrls || [],
       seedArticleUrls: params.seedArticleUrls || [],
-      substackResumeCursor: existingSubstackResumeCursor,
+      substackCheckpoints,
     },
     env,
     ctx,
@@ -11862,6 +11876,19 @@ export async function handleAuthorById(
   return buildAuthorJsonResponse(freshPayload, "HIT");
 }
 
+// These endpoints return provider JSON, not HTML or a generic JSON Feed.
+// Revalidation can recheck ownership and rebuild the exact provider request.
+function needsArchiveAdapter(token: string): boolean {
+  if (/^(?:deepwalk|ledger-overflow):\/\//i.test(token)) return true;
+  if (!/^https?:\/\//i.test(token)) return false;
+  try {
+    const path = new URL(token).pathname.replace(/\/$/, "");
+    return path === "/api/v1/archive" || path === "/ghost/api/content/posts";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Extensible single-page archive fetcher used during incremental bottom-scroll pagination.
  * Supports RSS/Atom/JSON Feed archive pages (via Layer 1 `parseFeedDocument`) and HTML archive
@@ -11879,7 +11906,7 @@ export async function fetchIncrementalArchivePage(
   env?: AuthorResolveEnv
 ): Promise<IncrementalArchiveFetchResult> {
   const cleanUrl = (pageUrl || "").trim();
-  if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+  if (needsArchiveAdapter(cleanUrl) || (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://"))) {
     return {
       pageUrl: cleanUrl,
       finalUrl: cleanUrl,
@@ -12361,7 +12388,7 @@ export async function handleAuthorArticlesPage(
       // explicit incomplete signal — never a silent same-cursor empty page.
       continue;
     }
-    if (/^(?:deepwalk|x-articles|ledger-overflow):\/\//i.test(candidate)) {
+    if (needsArchiveAdapter(candidate) || /^x-articles:\/\//i.test(candidate)) {
       remainingQueue.push(candidate);
       continue;
     }
@@ -12466,15 +12493,10 @@ export async function handleAuthorArticlesPage(
     }
   }
 
-  // deepwalk/ledger-overflow tokens cannot be consumed inline (they need the full enrich
-  // pipeline's adapter machinery) — but they MUST make progress: schedule a real author
-  // revalidation, which resumes them through enrichAuthorAndPersist's deepwalk checkpoints.
-  // The dedup TTL inside the enrich queue prevents bottom-scroll pagination from
-  // re-burning the same job on every request.
-  const deepwalkTokensOpen = initialLedgers.nextArchiveUrls.some((entry) =>
-    typeof entry === "string" && /^(?:deepwalk|ledger-overflow):\/\//i.test(entry)
-  );
-  if (deepwalkTokensOpen && env?.CONTENT_BUCKET) {
+  // Keep adapter checkpoints intact until the queued enrichment can resume
+  // them. Never treat a zero-row HTML parse of an API response as success.
+  const adapterWorkOpen = initialLedgers.nextArchiveUrls.some(needsArchiveAdapter);
+  if (adapterWorkOpen && env?.CONTENT_BUCKET) {
     try {
       const enqueuePromise = enqueueAuthorEnrichJob(
         env,
@@ -12809,7 +12831,7 @@ export async function handleAuthorArticlesPage(
   // the same offset forever. Emit the v2 watermark retry cursor with an explicit incomplete
   // signal; the retry re-enters this path and either consumes tokens inline or revalidates.
   const structuredTokensRemain = updatedLedgers.nextArchiveUrls.some((entry) =>
-    typeof entry === "string" && /^(?:deepwalk|x-articles|ledger-overflow):\/\//i.test(entry)
+    needsArchiveAdapter(entry) || /^x-articles:\/\//i.test(entry)
   );
   const emptySliceTokensOpen =
     slice.length === 0 && structuredTokensRemain && updatedRecord.bibliography_exhausted !== true;
@@ -13089,7 +13111,7 @@ export async function handleAuthorEnrichQueue(
   ctx?: ExecutionContext,
   options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number; onMessageElapsed?: (body: AuthorEnrichQueueMessage, ms: number) => void }
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
-  return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx, deadlineMs) => {
+  return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx, deadlineMs, messageId) => {
     const resolveEnv = authorResolveEnvironmentForQueueTrigger(regEnv as AuthorResolveEnv, msg.trigger, {
       disablePaidFallback: msg.disablePaidFallback === true,
     });
@@ -13100,65 +13122,80 @@ export async function handleAuthorEnrichQueue(
     // throws into the batch retry path (production-shaped requeue). Freshness (30min) bounds
     // crash residue so a dead worker never permanently suppresses revalidation.
     const leaseToken = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
-    const leaseKeyId = msg.authorId ?? (await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null));
-    const leaseKey = `authors/enrich-leases/v1/${leaseKeyId}.json`;
     const leaseBucket = resolveEnv.CONTENT_BUCKET;
-    const readLeaseJson = async (obj: { text(): Promise<string> } | null) => {
-      if (!obj) return null;
-      try { return JSON.parse(await obj.text()); } catch { return null; }
+    const held: string[] = [];
+    const acquire = async (id: string) => {
+      const key = `authors/enrich-leases/v1/${id}.json`;
+      if (!leaseBucket || held.includes(key)) return;
+      const priorObj = await leaseBucket.get(key);
+      const prior = priorObj ? await priorObj.json<{ started_ms?: number }>() : null;
+      const now = Date.now();
+      if (typeof prior?.started_ms === "number" && now - prior.started_ms < AUTHOR_ENRICH_LEASE_TTL_MS) {
+        throw new AuthorEnrichLeaseContentionError(id);
+      }
+      const result = await leaseBucket.put(key,
+        JSON.stringify({ token: leaseToken, started_ms: now, trigger: msg.trigger || null }),
+        conditionalWriteOptions(priorObj));
+      if (result === null) throw new AuthorEnrichLeaseContentionError(id);
+      held.push(key);
     };
-    let leaseHeld = false;
-    if (leaseBucket) {
-      const nowMs = Date.now();
-      const freshMs = 30 * 60 * 1000;
-      const priorObj = await leaseBucket.get(leaseKey).catch(() => null);
-      const prior = await readLeaseJson(priorObj);
-      if (prior && typeof prior.started_ms === "number" && nowMs - prior.started_ms < freshMs) {
-        throw new Error(`author_enrich_lease_contention:${leaseKeyId}`);
-      }
-      const putResult = await leaseBucket.put(
-        leaseKey,
-        JSON.stringify({ token: leaseToken, started_ms: nowMs, trigger: msg.trigger || null }),
-        conditionalWriteOptions(priorObj)
-      ).catch(() => null);
-      if (putResult === null) {
-        throw new Error(`author_enrich_lease_contention:${leaseKeyId}`);
-      }
-      leaseHeld = true;
-    }
-    const releaseLease = async () => {
-      if (!leaseBucket || !leaseHeld) return;
-      const rb = await readLeaseJson(await leaseBucket.get(leaseKey).catch(() => null));
-      if (rb && rb.token === leaseToken) await leaseBucket.delete(leaseKey).catch(() => {});
+    const lookup = () => lookupAuthorRegistry(resolveEnv, {
+      strictRead: true,
+      authorId: msg.authorId, domain: msg.domain, authorName: msg.authorName, handle: msg.handle,
+    });
+    const nextDepth = (msg.continuationDepth ?? 0) + 1;
+    const dispatch = async (authorId: string, checkpointFingerprint: string) => {
+      if (!resolveEnv.IMPORT_QUEUE || nextDepth > 50) return;
+      const sent = await enqueueAuthorDeadlineContinuation(resolveEnv, {
+        continuationDepth: nextDepth,
+        authorId,
+        domain: msg.domain,
+        authorName: msg.authorName,
+        articleUrl: msg.articleUrl ?? null,
+        handle: msg.handle ?? null,
+        profileUrl: msg.profileUrl ?? null,
+        homepageUrl: msg.homepageUrl ?? null,
+        feedUrl: msg.feedUrl ?? null,
+        seedFeedUrls: msg.seedFeedUrls ?? null,
+        seedArticleUrls: msg.seedArticleUrls ?? null,
+        disablePaidFallback: msg.trigger === "cold_start" || msg.disablePaidFallback === true,
+        checkpointFingerprint,
+        delaySeconds: 5,
+      });
+      if (!sent.enqueued) throw new Error("author_continuation_delivery:" + sent.reason);
     };
     try {
-    let currentLedger: string[] = [];
-    // Recheck under the lease so a concurrent advance cannot race admission.
-    if (msg.trigger === "deadline_continuation" && typeof msg.continuationCheckpoint === "string" && resolveEnv.CONTENT_BUCKET) {
-      const preLookup = await lookupAuthorRegistry(resolveEnv, {
-        authorId: msg.authorId,
-        domain: msg.domain,
-        authorName: msg.authorName,
-        handle: msg.handle,
-      });
-      currentLedger = Array.isArray(preLookup?.record?.next_archive_urls) ? preLookup.record.next_archive_urls : [];
-      const currentFingerprint = currentLedger.length > 0 ? await continuationLedgerFingerprint(currentLedger) : null;
-      if (!currentFingerprint || currentFingerprint !== msg.continuationCheckpoint) {
-        return;
+      // Keep the seed lease through discovery. Once a canonical id is known,
+      // aliases also contend on that id, including revalidations with no id.
+      await acquire(await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null));
+      let existing = leaseBucket ? await lookup() : null;
+      const canonicalId = existing?.record?.author_id || msg.authorId;
+      if (canonicalId && leaseBucket) {
+        await acquire(canonicalId);
+        existing = await lookup();
+        if (existing.record && existing.record.author_id !== canonicalId) {
+          throw new AuthorEnrichLeaseContentionError(canonicalId);
+        }
       }
-    }
-    // Skip redundant re-enrichment when a fresh (<24h) Registry record already exists.
-    // Manual force-refresh jobs bypass this check, but strategy-upgrade incomplete revalidation
-    // must still stop if a concurrent run has already written a current-version terminal record.
-    if (msg.trigger !== "deadline_continuation" && (!msg.forceRefresh || msg.trigger === "incomplete_revalidate") && resolveEnv.CONTENT_BUCKET) {
-      const existing = await lookupAuthorRegistry(resolveEnv, {
-        authorId: msg.authorId,
-        domain: msg.domain,
-        authorName: msg.authorName,
-        handle: msg.handle,
-      });
-      currentLedger = existing.record?.next_archive_urls || [];
-      if (existing.hit && existing.isFresh && existing.record) {
+      const currentLedger = existing?.record?.next_archive_urls || [];
+      const fingerprint = currentLedger.length ? await continuationLedgerFingerprint(currentLedger) : null;
+      // If a worker dies after A advances to B but before B is queued, only
+      // redelivery of this exact message can repair the outstanding send.
+      const intentKey = leaseBucket && messageId && resolveEnv.IMPORT_QUEUE && nextDepth <= 50
+        ? "authors/enrich-dispatch/v1/" + encodeURIComponent(messageId) + ".json" : null;
+      if (intentKey && leaseBucket) {
+        const prior = await leaseBucket.get(intentKey);
+        if (prior) {
+          const intent = await prior.json<{ before: string | null }>();
+          if (intent.before !== fingerprint) {
+            if (fingerprint && existing?.record) await dispatch(existing.record.author_id, fingerprint);
+            await leaseBucket.delete(intentKey);
+            return;
+          }
+        }
+      }
+      if (msg.trigger === "deadline_continuation" && fingerprint !== msg.continuationCheckpoint) return;
+      if (msg.trigger !== "deadline_continuation" && (!msg.forceRefresh || msg.trigger === "incomplete_revalidate") && existing?.hit && existing.isFresh && existing.record) {
         const needsIncompleteBackfill = shouldRevalidateIncompleteAuthorRecord(existing.record);
         if (msg.trigger === "incomplete_revalidate") {
           if (!needsIncompleteBackfill) {
@@ -13173,125 +13210,98 @@ export async function handleAuthorEnrichQueue(
           }
         }
       }
-    }
+      if (intentKey && leaseBucket) {
+        await leaseBucket.put(intentKey, JSON.stringify({ before: fingerprint }));
+      }
+      await withAuthorBudget(deadlineMs!, () => enrichAuthorAndPersist(
+        {
+          domain: msg.domain,
+          authorName: msg.authorName,
+          handle: msg.handle ?? null,
+          articleUrl: msg.articleUrl ?? null,
+          profileUrl: msg.profileUrl ?? null,
+          homepageUrl: msg.homepageUrl ?? null,
+          feedUrl: msg.feedUrl ?? null,
+          seedFeedUrls: msg.seedFeedUrls || [],
+          seedArticleUrls: msg.seedArticleUrls || [],
+          existingAuthorId: msg.authorId ?? null,
+          deadlineMs: typeof deadlineMs === "number" ? deadlineMs : null,
+        },
+        resolveEnv,
+        execCtx,
+        resolveEnv.PUBLIC_API_ORIGIN || null
+      ), currentLedger);
 
-    await withAuthorBudget(deadlineMs!, () => enrichAuthorAndPersist(
-      {
-        domain: msg.domain,
-        authorName: msg.authorName,
-        handle: msg.handle ?? null,
-        articleUrl: msg.articleUrl ?? null,
-        profileUrl: msg.profileUrl ?? null,
-        homepageUrl: msg.homepageUrl ?? null,
-        feedUrl: msg.feedUrl ?? null,
-        seedFeedUrls: msg.seedFeedUrls || [],
-        seedArticleUrls: msg.seedArticleUrls || [],
-        existingAuthorId: msg.authorId ?? null,
-        deadlineMs: typeof deadlineMs === "number" ? deadlineMs : null,
-      },
-      resolveEnv,
-      execCtx,
-      resolveEnv.PUBLIC_API_ORIGIN || null
-    ), currentLedger);
+      if (leaseBucket) {
+        const record = (await lookup()).record;
+        if (record?.next_archive_urls?.length) {
+          const checkpoint = await continuationLedgerFingerprint(record.next_archive_urls);
+          if (checkpoint !== msg.continuationCheckpoint) await dispatch(record.author_id, checkpoint);
+        }
+        if (intentKey) await leaseBucket.delete(intentKey);
+      }
 
-    // Semantic chaining: whenever the persisted record still carries an open continuation
-    // ledger, the work is definitionally unfinished — chain the next chunk immediately
-    // instead of waiting for the 30-minute revalidation fallback. This is not gated on
-    // wall-clock proximity: a short final chunk that exits quickly with open state chains
-    // exactly the same way. Loop safety comes from terminal exhaustion (empty ledger chains
-    // nothing), checkpoint fingerprint staleness (obsolete deliveries ack without work),
-    // and walk-level retry budgets converting stuck cursors into terminal states.
-    if (resolveEnv.CONTENT_BUCKET) {
-      const ledgerLookup = await lookupAuthorRegistry(resolveEnv, {
-        authorId: msg.authorId,
-        domain: msg.domain,
-        authorName: msg.authorName,
-        handle: msg.handle,
-      });
-      const ledger = Array.isArray(ledgerLookup?.record?.next_archive_urls) ? ledgerLookup.record.next_archive_urls : [];
-      if (ledgerLookup?.record && ledger.length > 0) {
-        const checkpointFingerprint = await continuationLedgerFingerprint(ledger);
-        // Hot-chain depth cap: a permanently transport-incomplete cursor (e.g. a source
-        // stuck at 429) must not chain at 5-second cadence forever. Beyond the cap the
-        // chain stops and the 30-minute incomplete revalidation wave resumes cadence —
-        // the ledger is still open, so work is never lost, only slowed.
-        const nextDepth = (typeof msg.continuationDepth === "number" ? msg.continuationDepth : 0) + 1;
-        if (nextDepth <= 50 && checkpointFingerprint !== msg.continuationCheckpoint) {
-          const sent = await enqueueAuthorDeadlineContinuation(resolveEnv, {
-            continuationDepth: nextDepth,
-            authorId: ledgerLookup.record.author_id,
-            domain: msg.domain,
-            authorName: msg.authorName,
-            articleUrl: msg.articleUrl ?? null,
-            handle: msg.handle ?? null,
-            profileUrl: msg.profileUrl ?? null,
-            homepageUrl: msg.homepageUrl ?? null,
-            feedUrl: msg.feedUrl ?? null,
-            seedFeedUrls: msg.seedFeedUrls ?? null,
-            seedArticleUrls: msg.seedArticleUrls ?? null,
-            disablePaidFallback: msg.trigger === "cold_start" || msg.disablePaidFallback === true,
-            checkpointFingerprint,
-            delaySeconds: 5,
-          });
-          if (!sent.enqueued && resolveEnv.IMPORT_QUEUE) throw new Error(sent.reason);
+      // Enrichment completion must always leave a registry record. Some legitimate paths
+      // (for example a byline-less personal feed where zero articles can be authorship-
+      // verified) otherwise finish successfully without persisting anything, which the
+      // cold-start admission report then surfaces as missing_registry_record — an
+      // unreconcilable state. Persisting a minimal incomplete record keeps the ledger
+      // truthful: the candidate exists, verification produced nothing, and incomplete
+      // revalidation can retry it in later waves.
+      if (resolveEnv.CONTENT_BUCKET) {
+        const postLookup = await lookupAuthorRegistry(resolveEnv, {
+          strictRead: true,
+          domain: msg.domain,
+          authorName: msg.authorName,
+          handle: msg.handle,
+        });
+        if (!postLookup.hit) {
+          const nowIso = new Date().toISOString();
+          const authorId = await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null);
+          await saveAuthorRegistryRecord(
+            resolveEnv,
+            {
+              schema_version: 2,
+              author_id: authorId,
+              domain: msg.domain,
+              display_name: msg.authorName,
+              normalized_name: normalizeAuthorKeyName(msg.authorName),
+              is_personal_site: false,
+              avatar_source_url: null,
+              avatar_r2_key: null,
+              avatar_source: "none",
+              avatar_license: null,
+              avatar_attribution: null,
+              feed_url: msg.feedUrl ?? null,
+              profile_url: msg.profileUrl ?? null,
+              rsshub_route: null,
+              source_feeds: [],
+              bio: null,
+              same_as: [],
+              articles: [],
+              article_count: 0,
+              fetched_page_urls: [],
+              next_archive_urls: [],
+              source: "cold_start_zero_verification",
+              enrichment_layer: "none",
+              enrichment_status: "failed",
+              identity_conflict: false,
+              bibliography_exhausted: false,
+              cached_at: nowIso,
+              updated_at: nowIso,
+            },
+            { ctx: execCtx }
+          );
         }
       }
-    }
-
-    // Enrichment completion must always leave a registry record. Some legitimate paths
-    // (for example a byline-less personal feed where zero articles can be authorship-
-    // verified) otherwise finish successfully without persisting anything, which the
-    // cold-start admission report then surfaces as missing_registry_record — an
-    // unreconcilable state. Persisting a minimal incomplete record keeps the ledger
-    // truthful: the candidate exists, verification produced nothing, and incomplete
-    // revalidation can retry it in later waves.
-    if (resolveEnv.CONTENT_BUCKET) {
-      const postLookup = await lookupAuthorRegistry(resolveEnv, {
-        domain: msg.domain,
-        authorName: msg.authorName,
-        handle: msg.handle,
-      });
-      if (!postLookup.hit) {
-        const nowIso = new Date().toISOString();
-        const authorId = await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null);
-        await saveAuthorRegistryRecord(
-          resolveEnv,
-          {
-            schema_version: 2,
-            author_id: authorId,
-            domain: msg.domain,
-            display_name: msg.authorName,
-            normalized_name: normalizeAuthorKeyName(msg.authorName),
-            is_personal_site: false,
-            avatar_source_url: null,
-            avatar_r2_key: null,
-            avatar_source: "none",
-            avatar_license: null,
-            avatar_attribution: null,
-            feed_url: msg.feedUrl ?? null,
-            profile_url: msg.profileUrl ?? null,
-            rsshub_route: null,
-            source_feeds: [],
-            bio: null,
-            same_as: [],
-            articles: [],
-            article_count: 0,
-            fetched_page_urls: [],
-            next_archive_urls: [],
-            source: "cold_start_zero_verification",
-            enrichment_layer: "none",
-            enrichment_status: "failed",
-            identity_conflict: false,
-            bibliography_exhausted: false,
-            cached_at: nowIso,
-            updated_at: nowIso,
-          },
-          { ctx: execCtx }
-        );
-      }
-    }
     } finally {
-      await releaseLease();
+      await Promise.all(held.map(async (key) => {
+        if (!leaseBucket) return;
+        try {
+          const obj = await leaseBucket.get(key);
+          if (obj && (await obj.json<{ token?: string }>()).token === leaseToken) await leaseBucket.delete(key);
+        } catch { /* Bounded TTL handles a failed release. */ }
+      }));
     }
   }, options);
 }
