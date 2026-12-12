@@ -1540,3 +1540,20 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
   });
 
 });
+
+it("gives directory and lifecycle reads time for a cold start without widening other reads", async t => {
+  const { fetchDiscoverCatalogSourceDirectory, fetchDiscoverCatalogSourceStates, fetchDiscoverCatalogGetJson } =
+    await import("../discover-catalog-sync.ts");
+  const env = { BACKEND_ORIGIN: "https://backend.example", WORKER_SHARED_SECRET: "test" };
+  const deadlines = [];
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, delay) => {
+    deadlines.push(delay);
+    return schedule(fn, delay);
+  });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ sources: [] }));
+  await fetchDiscoverCatalogSourceDirectory(env);
+  await fetchDiscoverCatalogSourceStates(env);
+  await fetchDiscoverCatalogGetJson(env, "/catalog/author-pending");
+  assert.deepEqual(deadlines, [45000, 45000, 6000]);
+});

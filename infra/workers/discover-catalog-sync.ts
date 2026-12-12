@@ -4,6 +4,8 @@ import { sha256Hex } from "./r2-cache";
 
 export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 300_000;
 const DJANGO_SIGNAL_SYNC_TIMEOUT_MS = 6_000;
+// Directory projection runs in background jobs and may include a container cold start.
+const DJANGO_DIRECTORY_TIMEOUT_MS = 45_000;
 const DJANGO_SYNC_BATCH_SIZE = 10;
 
 export interface DiscoverCatalogPgSyncEnv {
@@ -666,13 +668,14 @@ function normalizeSourceStateFeedKey(feedUrl: string): string {
 
 export async function fetchDiscoverCatalogGetJson(
   env: DiscoverCatalogPgSyncEnv,
-  path: string
+  path: string,
+  timeoutMs = DJANGO_SIGNAL_SYNC_TIMEOUT_MS
 ): Promise<unknown | null> {
   if (!backendConfigured(env)) return null;
   const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
   if (!workerSecret) return null;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DJANGO_SIGNAL_SYNC_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers = { Accept: "application/json", "X-Worker-Secret": workerSecret };
     let resp: Response;
@@ -710,7 +713,7 @@ export async function fetchDiscoverCatalogSourceStates(
   env: DiscoverCatalogPgSyncEnv
 ): Promise<Map<string, DiscoverCatalogSourceLifecycleState>> {
   const states = new Map<string, DiscoverCatalogSourceLifecycleState>();
-  const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-states")) as { sources?: DiscoverCatalogSourceLifecycleState[] } | null;
+  const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-states", DJANGO_DIRECTORY_TIMEOUT_MS)) as { sources?: DiscoverCatalogSourceLifecycleState[] } | null;
   for (const state of payload?.sources || []) {
     if (!state?.feed_url) continue;
     states.set(normalizeSourceStateFeedKey(state.feed_url), state);
@@ -721,7 +724,7 @@ export async function fetchDiscoverCatalogSourceStates(
 export async function fetchDiscoverCatalogSourceDirectory(
   env: DiscoverCatalogPgSyncEnv
 ): Promise<DiscoverCatalogSourceDirectoryEntry[]> {
-  const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-directory")) as { sources?: DiscoverCatalogSourceDirectoryEntry[] } | null;
+  const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-directory", DJANGO_DIRECTORY_TIMEOUT_MS)) as { sources?: DiscoverCatalogSourceDirectoryEntry[] } | null;
   return (payload?.sources || []).filter((source) => Boolean(source?.feed_url && source?.slug && source?.name));
 }
 

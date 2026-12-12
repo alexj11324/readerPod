@@ -1258,3 +1258,27 @@ def test_jev_refresh_new_item_keeps_regular_projection_and_skips_daily_ledger(ca
     assert CatalogItem.objects.get().ranking_features["edge_sync_key"] == payload["sync_key"]
     assert ArticleDecision.objects.count() == 1
     assert not DiscoverDailyRunLedger.objects.exists()
+
+
+def test_directory_finds_alternate_feed_without_overwriting_primary_author(catalog_sync_client):
+    source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS,
+        name="Alternate feed",
+        feed_url="https://example.org/essays/rss",
+        site_domain="example.org",
+    )
+    author = AuthorProfile.objects.create(
+        display_name="Example Writer", normalized_name="example writer",
+        primary_domain="example.org", feed_url="https://example.org/main",
+    )
+    AuthorIdentity.objects.create(
+        author=author, domain="example.org", platform="web",
+        profile_url="https://example.org/writer", feed_url=source.feed_url,
+    )
+    response = catalog_sync_client.get(
+        "/discover/catalog/source-directory",
+        headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+    )
+    row = next(row for row in response.json()["sources"] if row["feed_url"] == source.feed_url)
+    assert row["default_author"] == "Example Writer"
+    assert row["kind"] == "author"

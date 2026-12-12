@@ -236,3 +236,5 @@ For public catalog works, distinguish editorial subjects from format, timeliness
 
 ### Publisher feeds (2026-12-12, #11)
 Include validated public business, science, world and culture feeds in the daily directory. Accept only publisher-owned article links, current dated posts or genuinely undated entries with a null timestamp. Never copy article bodies into Discover. Preserve source retirement, URL deduplication and the existing Jev and candidate limits.
+
+Directory reads must preserve author aliases and operator lifecycle flags at full catalog scale. Isolated refreshes must fail closed if the directory is unavailable.
