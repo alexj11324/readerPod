@@ -1,3 +1,4 @@
+import { PUBLISHER_FEED_AUDIT } from "./publisher-feeds";
 import type { DiscoverSourceDef } from "./discover";
 
 export type DiscoverSourceEntranceType =
@@ -108,7 +109,8 @@ export function buildDiscoverSourceAccessRegistry(
   sources: readonly DiscoverSourceDef[]
 ): DiscoverSourceAccessAudit[] {
   return sources.map((source) => {
-    const validated =
+    const publisherAudit = source.validationProvenance === PUBLISHER_FEED_AUDIT;
+    const validated = publisherAudit ||
       VALIDATED_2026_12_10.has(source.slug) ||
       source.validationProvenance === "feedsbar_signal500_ccby40_live_validated_2026-12-10";
     return {
@@ -135,7 +137,7 @@ export function buildDiscoverSourceAccessRegistry(
           : validated
             ? "active_validated_free_public"
             : "active_legacy_unrevalidated",
-      last_verified_at: validated && source.isActive !== false ? "2026-12-10" : null,
+      last_verified_at: validated && source.isActive !== false ? (publisherAudit ? "2026-12-12" : "2026-12-10") : null,
       failure_reason:
         source.isActive === false
           ? "live entrance failed machine-readable sustainability validation; inactive pending replacement"

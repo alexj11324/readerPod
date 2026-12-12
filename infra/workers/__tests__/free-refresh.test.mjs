@@ -138,3 +138,31 @@ test("Jev refresh reuses current assessments without replacing the daily catalog
   assert.equal(calls.length, 1);
   assert.deepEqual(forbidden, []);
 });
+
+test("publisher scope honors withdrawals, only fetches registered feeds and emits selective Jev sync", async t => {
+  const { env, store, sent, calls } = jevFixture(t);
+  const { PUBLISHER_FEEDS } = await import("../publisher-feeds.ts");
+  const [fortune, suspended] = PUBLISHER_FEEDS;
+  const visited = new Set();
+  const original = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const url = String(input.url || input);
+    if (url.startsWith(env.BACKEND_ORIGIN)) return Response.json({ sources: [{
+      slug: suspended.slug, name: suspended.name, domain: suspended.domain,
+      feed_url: suspended.feedUrl, topics: ["business"], is_active: false, is_withdrawn: true,
+    }] });
+    visited.add(url);
+    if (url !== fortune.feedUrl) return new Response(null, { status: 304 });
+    return new Response(`<rss><channel><item><title>How AI oversight changes the working day</title>
+      <link>https://fortune.com/article/ai-at-work/</link><pubDate>${new Date().toUTCString()}</pubDate>
+      </item></channel></rss>`);
+  };
+  t.after(() => { globalThis.fetch = original; });
+  await assert.rejects(runJevRefresh(env, "bad", "unknown"), /invalid_jev_scope/);
+  await runJevRefresh(env, "focused", "publisher_feeds");
+  assert.deepEqual(visited, new Set(PUBLISHER_FEEDS.filter(s => s !== suspended).map(s => s.feedUrl)));
+  assert.equal(calls.length, 1);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].canonical_urls, ["https://fortune.com/article/ai-at-work"]);
+  assert.equal(store.has("discover/catalog_v1.json"), false);
+});
