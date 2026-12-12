@@ -3351,7 +3351,7 @@ export async function discoverSubstackArchiveApiArticles(
     return {
       articles: [],
       fetchedUrls: [],
-      incompleteArchiveUrls: isDefinitiveArchiveProbeNegative(ssStatus.status) ? [] : [firstUrl],
+      incompleteArchiveUrls: [], // never ledger first-page probes — unsupported guesses are not continuations,
     };
   }
 
@@ -3474,7 +3474,7 @@ async function discoverGhostApiArticles(
     return {
       articles: [],
       fetchedUrls: [],
-      incompleteArchiveUrls: isDefinitiveArchiveProbeNegative(ghostStatus.status) ? [] : [firstUrl],
+      incompleteArchiveUrls: [], // never ledger first-page probes — unsupported guesses are not continuations,
     };
   }
 
