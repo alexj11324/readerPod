@@ -565,25 +565,16 @@ def _identity_overlap_with_winner(candidate: AuthorProfile, winner_same_as: set[
                 candidate_urls.append(base)
     if any(url in winner_same_as for url in candidate_urls):
         return True
-    # A stale per-domain seed row often carries no identity URLs at all (empty same_as, no
-    # personal website). The winner claiming that exact domain as a sameAs identity is strong
-    # evidence — but only when the domain is single-author in practice: if differently-named
-    # profiles also live on it, the domain is a publication and the claim is not personal
-    # identity evidence.
-    candidate_domain = (candidate.primary_domain or "").strip().lower()
-    if candidate_domain:
-        for winner_url in winner_same_as:
-            if normalize_domain(winner_url) != candidate_domain:
-                continue
-            other_names = (
-                AuthorProfile.objects.filter(primary_domain=candidate_domain)
-                .exclude(normalized_name=candidate.normalized_name)
-                .exclude(id=candidate.id)
-                .exists()
-            )
-            if not other_names:
-                return True
-    return False
+    # Only an empty seed on a single-writer site can be identified by the site
+    # itself. A profile path or query on that host says nothing about a namesake.
+    domain = normalize_domain(candidate.primary_domain)
+    if not domain or candidate_same_as or personal or feed or candidate.social_handles:
+        return False
+    return (
+        bool(winner_same_as & {f"https://{domain}", f"http://{domain}"})
+        and not candidate.identities.exists()
+        and not is_domain_multi_author(domain)
+    )
 
 
 @transaction.atomic
@@ -1436,7 +1427,6 @@ def upsert_author_articles(
     return persisted
 
 
-@transaction.atomic
 def _multi_author_merge_allowed(
     *,
     candidate: "AuthorProfile",
@@ -1464,6 +1454,7 @@ def _multi_author_merge_allowed(
     return bool(norm_same_as and set(norm_same_as) & set(candidate.same_as_urls or []))
 
 
+@transaction.atomic
 def resolve_or_upsert_author(
     *,
     display_name: str,
@@ -1653,7 +1644,9 @@ def resolve_or_upsert_author(
             .order_by("created_at")
             .first()
         )
-        if via_domain_identity is not None:
+        # Exact URL/slug matches were handled in step 2. A domain-only
+        # identity must not bypass the shared-host gate above.
+        if via_domain_identity is not None and not multi_author_host:
             updated = _apply_author_updates(via_domain_identity.author, **update_kwargs)
             _maybe_attach_identity(updated)
             return AuthorResolutionResult(
