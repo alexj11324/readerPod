@@ -25,9 +25,9 @@ test("matrix comparator resolves canonical www-stripped and punctuation-normaliz
     enrichment_status: "completed",
   });
   const enc = (value) => ({ value: Buffer.from(JSON.stringify(value), "utf8").toString("base64") });
-  const noah = rec("11111111-1111-4111-8111-111111111111", "noahpinion.blog", "Noah Smith", [
+  const noah = { ...rec("11111111-1111-4111-8111-111111111111", "noahpinion.blog", "Noah Smith", [
     { title: "Expected", url: "https://www.noahpinion.blog/p/expected", content_kind: "article" },
-  ]);
+  ]), same_as: ["https://www.noahpinion.blog/"] };
   const sven = rec("22222222-2222-4222-8222-222222222222", "svenbeckert.com", "Sven Beckert", []);
   const casey = rec("33333333-3333-4333-8333-333333333333", "platformer.news", "Casey Newton", []);
   fs.writeFileSync(storePath, JSON.stringify({
@@ -62,7 +62,7 @@ test("matrix comparator resolves canonical www-stripped and punctuation-normaliz
   }));
 
   const seeds = [
-    "person:noah-smith | Noah Smith@www.noahpinion.blog",
+    "person:noah-smith | Noah Smith@www.noahpinion.blog | https://www.noahpinion.blog/",
     "person:sven-beckert | Sven Beckert (@Sven_Beckert)@x.com",
     "person:casey-newton | Casey Newton (@CaseyNewton)@x.com",
   ].join("\n");
