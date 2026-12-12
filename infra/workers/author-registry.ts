@@ -3216,7 +3216,8 @@ export function scheduleDjangoAuthorSync(
       }
 
       if (env?.DJANGO_BACKEND) {
-        const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+        // Bulk author transactions must never exhaust the interactive Django thread pool.
+        const container = getContainer(env.DJANGO_BACKEND as never, "author-sync");
         const req = new Request("https://django.readerpod.internal/v1/authors/upsert", {
           method: "POST",
           headers,
