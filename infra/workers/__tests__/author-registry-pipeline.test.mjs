@@ -2838,6 +2838,8 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     const originalFetch = globalThis.fetch;
     let searchCalls = 0;
     let releaseFirstSearch = null;
+    let signalSearchStarted;
+    const searchStarted = new Promise((resolve) => { signalSearchStarted = resolve; });
     try {
       globalThis.fetch = async (input) => {
         const url = typeof input === "string" ? input : input.url;
@@ -2845,6 +2847,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
           searchCalls += 1;
           if (searchCalls === 1) {
             return await new Promise((resolve) => {
+              signalSearchStarted();
               releaseFirstSearch = () => resolve(Response.json({ success: true, data: [] }));
             });
           }
@@ -2862,8 +2865,19 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
       const env = { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "fc-concurrent-continuation-test" };
       const makeRequest = () => new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=6&limit=20`);
       const firstPromise = handleAuthorArticlesPage(makeRequest(), authorId, createWaitUntilCtx(), env);
-      for (let i = 0; i < 100 && searchCalls === 0; i += 1) {
-        await new Promise((resolve) => setImmediate(resolve));
+      // Wait for the actual request barrier. Event loop turns can pass before
+      // the async registry reads and cryptographic digests finish under load.
+      let timeout;
+      try {
+        await Promise.race([
+          searchStarted,
+          firstPromise.then(() => assert.fail("first request completed without starting search")),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error("search did not start within 5 seconds")), 5000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
       }
       assert.equal(searchCalls, 1, "first bottom scroll must enter paid continuation");
 
