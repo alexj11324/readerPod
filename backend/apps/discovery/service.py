@@ -105,6 +105,16 @@ def normalize_authors(raw_authors: list[Any] | None) -> list[dict[str, str]]:
     return result
 
 
+def _shared_subtopics(anchor: CatalogItem, candidate: CatalogItem) -> int:
+    """Bound the influence of literal matches. Never promote on a named entity alone."""
+    def subtopics(row: CatalogItem) -> set[str]:
+        facets = (row.ranking_features or {}).get("editorial_facets")
+        values = facets.get("subtopics") if isinstance(facets, dict) else None
+        return {v for v in values if isinstance(v, str) and v} if isinstance(values, list) else set()
+
+    return min(2, len(subtopics(anchor) & subtopics(candidate)))
+
+
 def normalize_topics(raw_topics: list[str] | None) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
@@ -1440,6 +1450,11 @@ def _assemble_section_candidates(
             for a in normalize_authors(sig.catalog_item.authors):
                 author_affinity[a["slug"]] = author_affinity.get(a["slug"], 0.0) + w
 
+        # Resolve historical interests for matching only. Keep saved slugs intact.
+        for old, new in (("software-engineering", "engineering"), ("health-life", "health"), ("startups", "business")):
+            if old in topic_affinity:
+                topic_affinity.setdefault(new, topic_affinity[old])
+
         # Multi-channel recall across the qualified long-term catalog: indexed SQL recency plus
         # managed PlanetScale TIN BM25 lexical evidence. Neither channel is truncated to Top Picks.
         bounded_pool = _sql_bounded_candidate_recall(
@@ -1601,6 +1616,7 @@ def _assemble_section_candidates(
                 (jev_rel_score * 3.5)
                 + (bm25_score * 2.4)
                 + (overlap * 1.3)
+                + 0.35 * _shared_subtopics(anchor, item)
                 + (min(lex_overlap, 6) * 0.45)
                 + compute_discover_rank_score(
                     published_at=item.published_at,
@@ -1997,6 +2013,7 @@ def get_related_catalog_items(
         score = (
             (jev_rel_score * 3.5)
             + (len(matched_topics) * 1.3)
+            + 0.35 * _shared_subtopics(anchor, item)
             + (len(matched_authors) * 1.6)
             + (min(lex_overlap, 6) * 0.45)
             + (bm25_score * 1.8)

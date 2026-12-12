@@ -1885,7 +1885,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       discovered_at: oldIso,
       quality_weight: 0.9,
       jev_assessed: true,
-      jev_intel_version: "article_intel_v2",
+      jev_intel_version: "article_intel_v3",
       jev_content_format: "standalone_essay_or_report",
       jev_standalone_prob: 0.94,
       jev_composite_score: 0.82,
@@ -1940,7 +1940,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       discovered_at: weekOldIso,
       quality_weight: 0.9,
       jev_assessed: true,
-      jev_intel_version: "article_intel_v2",
+      jev_intel_version: "article_intel_v3",
       jev_content_format: "standalone_essay_or_report",
       jev_standalone_prob: 0.94,
       jev_composite_score: 0.82,
@@ -2318,7 +2318,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.ok(communityNote);
       assert.equal(communityNote.jev_triage_action, "suppress_from_discover");
 
-      // Second sync with identical URLs must reuse persisted article_intel_v2 assessments (0 extra Jev calls)
+      // Second sync with identical URLs must reuse persisted article_intel_v3 assessments (0 extra Jev calls)
       jevBatchCalls = 0;
       const snap2 = await refreshDiscoverCatalog(
         { AI: mockAiBinding, CONTENT_BUCKET: bucket },
@@ -2326,7 +2326,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         twoSources,
         { enrichCovers: false }
       );
-      assert.equal(jevBatchCalls, 0, "Persisted article_intel_v2 items must not be re-scored on next sync");
+      assert.equal(jevBatchCalls, 0, "Persisted article_intel_v3 items must not be re-scored on next sync");
       assert.equal(snap2.jev_total_assessed_count, 33);
       const reusedDecisionItem = snap2.items.find((i) => i.jev_assessed === true);
       assert.ok(reusedDecisionItem);

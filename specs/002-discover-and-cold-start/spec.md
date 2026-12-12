@@ -229,3 +229,7 @@ Permit Jev within its shared budget for operator media and recent public author 
 ### Author sync recovery (#12)
 
 Full public author snapshots must be replayable after a failed backend write without re-fetching or paying for classification. Keep full-snapshot semantics, author identity and sparse metadata intact.
+
+### Editorial taxonomy v3 (#12)
+
+For public catalog works, distinguish editorial subjects from format, timeliness, quality and named entities. Both Jev runtimes must use the same versioned top-level options. Preserve old topics and user preferences. Add evidence-based, server-side subtopics and entity mentions with stable IDs, without exposing classifier internals. Uncertain material may remain unclassified. Permit a bounded, replay-safe local metadata pass over older public works without paid reclassification, changing article decisions, or touching private or withdrawn material.

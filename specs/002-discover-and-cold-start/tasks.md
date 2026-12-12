@@ -117,3 +117,6 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 - [x] Verify Jev-only refresh and incremental public author decisions.
 
 - [x] Verify full public registry replay and bulk insert semantics.
+
+- [x] Align Jev topics and keep legacy interests usable.
+- [x] Verify public-only metadata enrichment and replay.
