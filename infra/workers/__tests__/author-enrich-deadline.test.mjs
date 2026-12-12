@@ -325,3 +325,11 @@ it("resumes Ghost despite registry www and trailing slash normalization", async 
     assert.equal(archiveStartPage("https://unrelated.example", path), 1);
   }, [pending]);
 });
+
+it("defers Google News links to a different work even for a matching author", async () => {
+  const { googleNewsTitleConflict } = await import("../authors.ts");
+  assert.equal(googleNewsTitleConflict("Two years of Public Notice",
+    "page_title: Public Notice 5th anniversary special offer\nmeta_author: Aaron Rupar"), true);
+  assert.equal(googleNewsTitleConflict("A writer’s essay", "page_title: A Writer's Essay — Journal"), false);
+  assert.equal(googleNewsTitleConflict("Title", "meta_author: Writer"), false);
+});

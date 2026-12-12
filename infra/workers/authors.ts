@@ -3707,6 +3707,20 @@ async function fetchExactStructuredAuthorArticle(
   };
 }
 
+// A decoded wrapper can land on a different article by the same writer.
+// Allow publisher suffixes and punctuation changes, but defer conflicting
+// titles to the candidate ledger instead of attributing the wrong URL.
+export function googleNewsTitleConflict(headline: string, evidence?: string | null): boolean {
+  const pageTitle = /^page_title: (.+)$/m.exec(evidence || "")?.[1];
+  if (!pageTitle) return false;
+  const normalize = (text: string) => text.normalize("NFKC").toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const source = normalize(headline);
+  const page = normalize(pageTitle);
+  if (!source || !page) return false;
+  return !(` ${page} `.includes(` ${source} `) || ` ${source} `.includes(` ${page} `));
+}
+
 async function verifyGoogleNewsRecallCandidates(
   env: AuthorResolveEnv | undefined,
   candidates: ResolvedAuthorArticle[],
@@ -3737,8 +3751,10 @@ async function verifyGoogleNewsRecallCandidates(
   const candidatesByKey = new Map(
     candidates.map((candidate) => [canonicalArticleMatchKey(candidate.url), candidate] as const)
   );
+  const conflicts = new Set(verification.accepted.filter((item) =>
+    googleNewsTitleConflict(item.title, item.page_evidence)));
   return {
-    accepted: verification.accepted.map((accepted) => {
+    accepted: verification.accepted.filter((item) => !conflicts.has(item)).map((accepted) => {
       const original = candidatesByKey.get(canonicalArticleMatchKey(accepted.url));
       return {
         ...accepted,
@@ -3749,9 +3765,9 @@ async function verifyGoogleNewsRecallCandidates(
         author_attribution_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
       };
     }),
-    unevaluated: verification.unevaluated,
+    unevaluated: [...verification.unevaluated, ...conflicts],
     incomplete:
-      verification.incomplete ||
+      conflicts.size > 0 || verification.incomplete ||
       candidates.some(
         (candidate) =>
           candidate.google_news_decode_failed === true &&
@@ -4210,7 +4226,7 @@ async function resolveAndCacheGoogleNewsArticleUrls(
 ): Promise<GoogleNewsDecodeResult[]> {
   const results: GoogleNewsDecodeResult[] = new Array(articleUrls.length);
   const paramsResults = await mapWithConcurrency(articleUrls, GOOGLE_NEWS_DECODE_CONCURRENCY, (articleUrl) =>
-    fetchGoogleNewsDecodeParams(articleUrl)
+    fetchGoogleNewsDecodeParams(articleUrl, authorFetch)
   );
   const preparedRequests: Array<{ index: number; request: NonNullable<Awaited<ReturnType<typeof fetchGoogleNewsDecodeParams>>["prepared"]> }> = [];
   for (let index = 0; index < paramsResults.length; index += 1) {
@@ -4225,7 +4241,8 @@ async function resolveAndCacheGoogleNewsArticleUrls(
   }
   const decodedBatch = await decodeGoogleNewsTargetsBatch(
     preparedRequests.map((entry) => entry.request),
-    articleUrls[0] || "https://news.google.com/"
+    articleUrls[0] || "https://news.google.com/",
+    authorFetch
   );
   for (let batchIndex = 0; batchIndex < preparedRequests.length; batchIndex += 1) {
     const entry = preparedRequests[batchIndex];
