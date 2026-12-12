@@ -245,7 +245,7 @@ export interface IncrementalArchiveFetchResult {
   finalUrl: string;
   articles: ResolvedAuthorArticle[];
   discoveredNextUrls: string[];
-  method: "feed" | "html" | "firecrawl" | "wordpress_api" | "custom_hook" | "failed";
+  method: "feed" | "html" | "firecrawl" | "wordpress_api" | "custom_hook" | "failed" | "substack_archive_api";
   /**
    * HTTP status observed for a failed fetch when known. Drives terminal-vs-transient
    * ledger classification at the merge site: 404/410 are definitive negatives that may be
@@ -3295,7 +3295,10 @@ export async function discoverSubstackArchiveApiArticles(
   const archiveDeadlineMs = typeof options?.deadlineMs === "number" ? options.deadlineMs : null;
   const firstUrl = substackArchiveEndpoint(canonicalOrigin, null);
   if (!firstUrl) return { articles: [], fetchedUrls: [], incompleteArchiveUrls: [] };
-  let detected = isSubstackHostedSite(domain, homepageHtml);
+  // A cursor-resumed continuation is already positive proof of the host's Substack
+  // machinery — the ledger token could only exist from a prior successful walk. Skip
+  // detection probing entirely so resume never re-requests the page-1 shape.
+  let detected = (typeof options?.resumeCursor === "string" && options.resumeCursor) ? true : isSubstackHostedSite(domain, homepageHtml);
   if (!detected) {
     // Structural probe fallback: custom-domain Substack publications do not always expose
     // the substackcdn marker in the fetched homepage (redirect chains, compressed/JS shells,
@@ -3416,7 +3419,16 @@ export async function discoverSubstackArchiveApiArticles(
     }
     if (!cursor) walkStopReason = "terminal_nextcursor_null";
   }
-  if (walkStopReason === "unknown") {
+  if (walkStopReason === "deadline_exceeded") {
+    // Deadline-resume invariant: the loop breaks BEFORE consuming the live cursor, so the
+    // exact unconsumed continuation token must enter the ledger here — otherwise the chunk
+    // boundary silently loses all remaining recall (live-review evidence: 7s deadline,
+    // stop_reason deadline_exceeded, ledger empty).
+    if (cursor) {
+      const continuationUrl = substackArchiveEndpoint(canonicalOrigin, cursor);
+      if (continuationUrl) incompleteArchiveUrls.push(continuationUrl);
+    }
+  } else if (walkStopReason === "unknown") {
     // Hitting the page cap with a live cursor is truncation, never exhaustion: the
     // continuation URL must enter the retryable incomplete ledger so completed status
     // can never be claimed from a partial walk.
@@ -11995,6 +12007,38 @@ export async function fetchIncrementalArchivePage(
       articles: [],
       discoveredNextUrls: [],
       method: "failed",
+    };
+  }
+
+  if (/\/api\/v1\/archive(?:\?|$)/.test(cleanUrl)) {
+    // Substack machine-readable cursor continuation: the ledger token IS the exact
+    // unconsumed cursor. Consume it as a cursor-resumed walk — never HTML extraction,
+    // never a restart at page 1. The walk re-ledgers the next live cursor itself.
+    let canonicalOrigin = "";
+    let resumeCursor: string | null = null;
+    try {
+      const parsed = new URL(cleanUrl);
+      canonicalOrigin = parsed.origin;
+      resumeCursor = parsed.searchParams.get("cursor");
+    } catch {
+      canonicalOrigin = "";
+    }
+    if (!canonicalOrigin) {
+      return { pageUrl: cleanUrl, finalUrl: cleanUrl, articles: [], discoveredNextUrls: [], method: "failed" };
+    }
+    const walk = await discoverSubstackArchiveApiArticles(
+      canonicalOrigin,
+      normalizeRegistryDomain(canonicalOrigin),
+      null,
+      { isPersonalSite: context.isPersonalSite, authorName: context.authorName, resumeCursor },
+      null
+    );
+    return {
+      pageUrl: cleanUrl,
+      finalUrl: cleanUrl,
+      articles: walk.articles,
+      discoveredNextUrls: walk.incompleteArchiveUrls,
+      method: "substack_archive_api",
     };
   }
 
