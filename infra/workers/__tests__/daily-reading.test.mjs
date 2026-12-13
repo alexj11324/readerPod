@@ -536,6 +536,25 @@ function rssFixture(f) {
   return ()=>runs;
 }
 
+test("oversized publisher XML never sends the partial entry to Jev or recovery",async t=>{
+  const f=await setup(t,[]);
+  await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
+  const runs=rssFixture(f);
+  const source=f.feed;
+  f.feed=async()=>{
+    const body=await source().text();
+    const split=body.indexOf("<description>",body.indexOf("</item>"))+"<description>".length;
+    return new Response(body.slice(0,split)+"文".repeat(1_400_000)+body.slice(split));
+  };
+  await scheduleDailyReading(f.env,clock());
+  await f.drain();
+  assert.equal(runs(),1);
+  assert.equal((await f.read(marker)).item_count,1);
+  assert.equal((await f.read(base+"complete.json")).published.articles,1);
+  assert.deepEqual(f.calls,[article("free").canonical_url]);
+  assert.deepEqual(f.posts,[]);
+});
+
 test("simultaneous daily and quarter-hour triggers collect one real RSS feed, approve it, and serve refresh without new spend",async t=>{
   const f=await setup(t,[]);
   await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
@@ -776,6 +795,37 @@ test("the 04 UTC intake polls registered author and Substack RSS only, preservin
   assert.deepEqual(urls,f.channels.slice(0,3).map(c=>c.feed_url));
   assert.deepEqual(f.calls,[]);
   assert.deepEqual(f.posts,[]);
+});
+
+test("the scheduled author reader commits only complete entries from large XML feeds",async t=>{
+  const f=await setup(t,[]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="true";
+  f.channels=[channel(),channel("toolong.example")];
+  let requests=0;
+  const rows=[];
+  const large="<item><title>Incomplete item</title><description>"+"界".repeat(680_000)+"</description></item>";
+  f.poll=async url=>{
+    requests++;
+    const host=new URL(url).hostname;
+    const rss=await incoming(host).text();
+    const body=host===site?rss.replace("</channel>",large+"</channel>"):rss.replace("<item>",large+"<item>");
+    return new Response(body,{headers:{etag:"latest"}});
+  };
+  f.arrivals=body=>{
+    rows.push(...body.items);
+    return Response.json({accepted:body.items.length,skipped:0});
+  };
+  await scheduleDailyReading(f.env,clock("04:00"));
+  const [ok,invalid]=f.tasks.map(x=>x.body);
+  await f.drain();
+  await scheduleDailyReading(f.env,clock("04:45"));
+  assert.equal(requests,2);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].canonical_url,"https://"+site+"/p/recent");
+  assert.equal((await f.read("discover/author-feed-state/v1/"+ok.digest)).etag,"latest");
+  assert.equal(await f.read("discover/author-feed-state/v1/"+invalid.digest),undefined);
+  assert.deepEqual((await f.read(base+"author-summary.json")).outcomes,{processed:1,invalid_feed:1});
+  assert.equal(f.posts.length,0);
 });
 
 test("the production mix spreads shared feeds across the pre-publication window",async t=>{

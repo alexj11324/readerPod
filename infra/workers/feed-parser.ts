@@ -15,10 +15,13 @@
  */
 
 import { parseFeed } from "feedsmith";
+import { XMLValidator } from "fast-xml-parser";
 import { parseHTML } from "linkedom/worker";
+import { readBoundedBytes } from "./bounded-body";
 
 export const FEED_PARSER_VERSION = "feedsmith_v1" as const;
-export const MAX_FEED_INPUT_CHARS = 4 * 1024 * 1024; // 4 MiB hard cap
+export const MAX_FEED_INPUT_CHARS = 4 * 1024 * 1024;
+const MAX_FEED_INPUT_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES = 100;
 
 export type CanonicalFeedFormat = "rss" | "atom" | "rdf" | "json";
@@ -399,6 +402,27 @@ export function classifyBodyCompleteness(
 }
 
 
+// One lookahead byte distinguishes known transport truncation from malformed
+// XML or a complete feed exactly at its limit. No second request or pagination.
+export async function readFeedText(
+  response: Response,
+  { maxBytes = MAX_FEED_INPUT_BYTES, timeoutMs = 8_000 } = {},
+): Promise<string> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FEED_INPUT_BYTES) {
+    throw new RangeError("invalid_feed_budget");
+  }
+  const bytes = await readBoundedBytes(response, maxBytes + 1, timeoutMs);
+  const clipped = bytes.length > maxBytes;
+  const text = new TextDecoder().decode(bytes.subarray(0, maxBytes), { stream: clipped });
+  const bounded = clipped ? completeXmlPrefix(text) : text;
+  if (!bounded) return "";
+  // Feedsmith tolerates some unterminated XML. Validate the document with
+  // its underlying XML library before allowing a conditional feed checkpoint.
+  if (bounded.trimStart().startsWith("<") &&
+      XMLValidator.validate(stripUnsafeXmlDeclarations(bounded)) !== true) return "";
+  return bounded;
+}
+
 /**
  * Returns a well-formed XML prefix ending at the latest complete RSS/Atom entry before
  * `maxChars`. Feeds are reverse-chronological recall inputs: a bounded complete prefix is
@@ -407,10 +431,13 @@ export function classifyBodyCompleteness(
  */
 export function truncateXmlFeedAtCompleteEntry(rawText: string, maxChars: number): string | null {
   if (!rawText || rawText.length <= maxChars) return rawText;
-  const limit = Math.max(0, Math.min(maxChars, rawText.length));
+  return completeXmlPrefix(rawText.slice(0, Math.max(0, maxChars)));
+}
+
+function completeXmlPrefix(rawText: string): string | null {
   let endIndex = -1;
   for (const closeTag of ["</item>", "</entry>"]) {
-    const closeIndex = rawText.lastIndexOf(closeTag, limit);
+    const closeIndex = rawText.lastIndexOf(closeTag);
     if (closeIndex >= 0) endIndex = Math.max(endIndex, closeIndex + closeTag.length);
   }
   if (endIndex <= 0) return null;

@@ -1,5 +1,5 @@
 import type { DiscoverSourceDef } from "./discover";
-import { parseCanonicalFeed, stripHtmlToPlainText } from "./feed-parser";
+import { parseCanonicalFeed, readFeedText, stripHtmlToPlainText } from "./feed-parser";
 
 export const INDEX_AUDIT = "public_link_index_2026-12-13";
 const bluesky = (domain: string) =>
@@ -66,7 +66,7 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
     const data = await response.json() as { hits?: { title: string; url: string; created_at: string }[] };
     return (data.hits ?? []).map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at }));
   }
-  const feed = parseCanonicalFeed(await response.text(), endpoint, { maxEntries: 40 });
+  const feed = parseCanonicalFeed(await readFeedText(response), endpoint, { maxEntries: 40 });
   return (feed?.entries ?? []).map(entry => {
     // The wrapper is data only. Never request the tracking URL.
     const wrapper = new URL(entry.url);

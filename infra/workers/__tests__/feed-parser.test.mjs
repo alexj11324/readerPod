@@ -8,11 +8,72 @@ import {
   FEED_PARSER_VERSION,
   MAX_FEED_INPUT_CHARS,
   parseCanonicalFeed,
+  readFeedText,
   truncateXmlFeedAtCompleteEntry,
 } from "../feed-parser.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
+
+describe("Bounded scheduled feed reads", () => {
+  const url = "https://example.com/feed";
+  const head = '<rss version="2.0"><channel><title>更新</title>';
+  const item = '<item><title>第一篇</title><link>https://example.com/1</link></item>';
+  const tail = '</channel></rss>';
+  const rss = head + item + tail;
+  const bytes = (text) => new TextEncoder().encode(text);
+
+  it("distinguishes the exact byte limit from an interrupted closing tag", async () => {
+    const maxBytes = bytes(rss).length;
+    assert.equal(await readFeedText(new Response(rss), { maxBytes }), rss);
+    const broken = head + item;
+    assert.equal(await readFeedText(new Response(broken), { maxBytes }), "");
+    assert.equal(await readFeedText(new Response(rss), { maxBytes: bytes(broken).length - 1 }), "");
+    const kept = await readFeedText(new Response(rss), { maxBytes: bytes(broken).length });
+    assert.deepEqual(parseCanonicalFeed(kept, url).entries.map(i => i.title), ["第一篇"]);
+    assert.equal(truncateXmlFeedAtCompleteEntry(rss, broken.length - 1), null);
+  });
+
+  it("preserves complete Atom entries across chunks and cancels the unused stream", async () => {
+    const feed = '<feed xmlns="http://www.w3.org/2005/Atom"><title>Journal</title>';
+    const first = '<entry><title>第一篇</title><link href="https://example.com/1"/></entry>';
+    const start = feed + first + '<entry><title>';
+    let cancelled = false;
+    const data = bytes(start + "多字节文字</title></entry></feed>");
+    const stream = new ReadableStream({
+      start(q) {
+        q.enqueue(data.slice(0, 12));
+        q.enqueue(data.slice(12, bytes(feed + "<entry><title>").length + 1));
+        q.enqueue(data.slice(bytes(feed + "<entry><title>").length + 1));
+      },
+      cancel() { cancelled = true; },
+    });
+    const text = await readFeedText(new Response(stream), { maxBytes: bytes(start).length + 1 });
+    assert.ok(cancelled);
+    assert.equal(text.includes("�"), false);
+    assert.deepEqual(parseCanonicalFeed(text, url).entries.map(i => i.title), ["第一篇"]);
+  });
+
+  it("rejects clipped JSON or XML without a complete item and checks budgets before reads", async () => {
+    const json = '{"version":"https://jsonfeed.org/version/1.1","title":"Feed","items":[]}';
+    for (const data of [json, rss]) {
+      assert.equal(await readFeedText(new Response(data), { maxBytes: 42 }), "");
+    }
+    for (const maxBytes of [0, -1, Infinity, NaN, 4 * 1024 * 1024 + 1]) {
+      await assert.rejects(readFeedText(new Response(rss), { maxBytes }), /invalid_feed_budget/);
+    }
+  });
+
+  it("cancels a stalled reader instead of treating a timeout as a complete prefix", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream({
+      start(q) { q.enqueue(bytes(head + item)); },
+      cancel() { cancelled = true; },
+    });
+    await assert.rejects(readFeedText(new Response(stream), { timeoutMs: 15 }), /body_timeout/);
+    assert.ok(cancelled);
+  });
+});
 
 describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
   it("parses RSS 2.0 with content:encoded, dc:creator, media:thumbnail, podcast enclosures & transcripts with zero outbound fetch", () => {

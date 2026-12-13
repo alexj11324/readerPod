@@ -1,3 +1,4 @@
+import { readBoundedBytes } from "./bounded-body";
 import { parseHTML } from "linkedom/worker";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import { parseCanonicalFeed } from "./feed-parser";
@@ -719,53 +720,7 @@ async function fetchHopSafe(
 }
 
 export async function readBoundedHtml(resp: Response, maxBytes: number, timeoutMs: number): Promise<string> {
-  if (!resp.body) {
-    const text = await resp.text();
-    return text.slice(0, maxBytes);
-  }
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  const deadline = Date.now() + Math.max(1, timeoutMs);
-  try {
-    while (total < maxBytes) {
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
-        throw new Error("body_timeout");
-      }
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const readPromise = reader.read();
-      readPromise.catch(() => {});
-      const timeoutPromise = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("body_timeout")), remainingMs);
-      });
-      let readResult: ReadableStreamReadResult<Uint8Array>;
-      try {
-        readResult = await Promise.race([readPromise, timeoutPromise]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-      const { done, value } = readResult;
-      if (done || !value) break;
-      const remaining = maxBytes - total;
-      if (value.byteLength > remaining) {
-        chunks.push(value.subarray(0, remaining));
-        total += remaining;
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    reader.cancel().catch(() => {});
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+  return new TextDecoder().decode(await readBoundedBytes(resp, maxBytes, timeoutMs));
 }
 
 // ---------------------------------------------------------------------------
