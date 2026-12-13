@@ -12,7 +12,7 @@ Paywall tiers align with ADR 0004 (`apps/extraction/policy.py`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 SourceKind = Literal["publisher", "author", "newsletter"]
@@ -2080,6 +2080,12 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         quality_weight=0.85,
         author_name="Ryan Holiday",
     ),
+)
+
+# Reader exceptions never confer automatic public recommendation rights.
+CURATED_SOURCES = tuple(
+    source if source.paywall_tier == "open" else replace(source, is_active=False)
+    for source in CURATED_SOURCES
 )
 
 CURATED_SOURCES_BY_SLUG: dict[str, CuratedSource] = {s.slug: s for s in CURATED_SOURCES}

@@ -400,8 +400,8 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
     selected_sources = [
         CURATED_SOURCES_BY_SLUG["aeon"],
         CURATED_SOURCES_BY_SLUG["simon-willison"],
-        CURATED_SOURCES_BY_SLUG["stratechery"],  # handoff_paywall -> metadata/preview catalog row
-        CURATED_SOURCES_BY_SLUG["the-new-york-times"],  # allowlisted_paywall -> allowed
+        CURATED_SOURCES_BY_SLUG["stratechery"],
+        CURATED_SOURCES_BY_SLUG["the-new-york-times"],
     ]
     feed_map = {
         CURATED_SOURCES_BY_SLUG["aeon"].feed_url: SAMPLE_AEON_RSS,
@@ -425,31 +425,23 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
         http_get=fake_fetch,
     )
 
-    # Paywall-handoff feeds are fetched only for public RSS metadata/preview rows; no article body
-    # extraction or managed scraping provider is invoked here.
-    fetched_urls = [url for url, _ in recorded_calls]
-    assert CURATED_SOURCES_BY_SLUG["stratechery"].feed_url in fetched_urls
-    assert len(recorded_calls) == 4
+    assert {url for url, _ in recorded_calls} == {
+        CURATED_SOURCES_BY_SLUG[slug].feed_url for slug in ("aeon", "simon-willison")
+    }
+    assert len(recorded_calls) == 2
     assert all(timeout <= MAX_FEED_TIMEOUT_SECONDS for _, timeout in recorded_calls)
-
     assert summary.sources_seeded == 4
-    assert summary.feeds_fetched == 4
-    assert summary.feeds_skipped_policy == 0
+    assert summary.feeds_fetched == 2
+    assert summary.feeds_skipped_inactive == 2
     assert summary.feeds_failed == 0
-    # 2 from Aeon (1 duplicate deduped; the WSJ outbound item is a paywall preview) +
-    # 1 Simon + 1 NYT + 1 Stratechery preview.
-    assert summary.items_ingested == 5
-    assert summary.items_created == 5
+    assert summary.items_ingested == 2
+    assert summary.items_created == 2
     assert summary.items_deduplicated == 1
-    assert summary.items_skipped_policy == 0
-    assert CatalogItem.objects.count() == 5
+    assert summary.items_skipped_policy == 1
+    assert CatalogItem.objects.count() == 2
     assert CanonicalArticle.objects.filter(
         visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
-    ).count() == 3
-    assert CanonicalArticle.objects.filter(
-        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-        access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
     ).count() == 2
 
     aeon_item = CatalogItem.objects.get(source_domain="aeon.co")
@@ -474,8 +466,8 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
         http_get=fake_fetch,
     )
     assert second_summary.items_created == 0
-    assert second_summary.items_updated == 5
-    assert CatalogItem.objects.count() == 5
+    assert second_summary.items_updated == 2
+    assert CatalogItem.objects.count() == 2
 
 
 def test_feed_fetch_failure_is_isolated_and_increments_failures():
@@ -518,8 +510,8 @@ def test_management_command_live_mode_with_mocked_fetcher():
         call_command("sync_discovery_supply", "--limit", "1", stdout=out)
 
     assert mock_fetch.call_count == 1
-    assert CatalogItem.objects.count() == 2
-    assert "items_ingested=2" in out.getvalue()
+    assert CatalogItem.objects.count() == 1
+    assert "items_ingested=1" in out.getvalue()
 
 
 def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
@@ -701,3 +693,49 @@ def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
     }) == [
         {"name": "Imogen West-Knights", "slug": "imogen-west-knights"}
     ]
+
+
+def test_personal_paywall_exceptions_do_not_activate_discovery_after_reseeding():
+    restricted = [s for s in CURATED_SOURCES if s.paywall_tier != "open"]
+    assert {"nytimes.com", "newyorker.com"} <= {s.domain for s in restricted}
+    seed_curated_sources(sources=restricted)
+    rows = DiscoverySource.objects.filter(feed_url__in=[s.feed_url for s in restricted])
+    assert rows.count() == len(restricted)
+    assert not rows.filter(is_active=True).exists()
+    rows.update(is_active=True)
+    seed_curated_sources(sources=restricted)
+    assert not rows.filter(is_active=True).exists()
+
+
+def test_source_pause_migration_is_idempotent_and_keeps_operator_state():
+    from importlib import import_module
+
+    from django.apps import apps
+    from django.db import connection
+
+    pause = import_module("apps.discovery.migrations.0016_pause_restricted_discovery").pause_sources
+    rows = []
+    for idx, (method, domain) in enumerate(
+        [
+            ("edge_discover_v2", "fortune.com"),
+            ("curated_directory", "newyorker.com"),
+            ("curated_directory", "aeon.co"),
+            ("operator", "fortune.com"),
+        ]
+    ):
+        rows.append(
+            DiscoverySource.objects.create(
+                name=domain,
+                feed_url=f"https://{domain}/test-{idx}",
+                site_domain=domain,
+                discovery_method=method,
+                is_active=True,
+                is_withdrawn=idx == 1,
+            )
+        )
+    for _ in range(2):
+        pause(apps, type("Editor", (), {"connection": connection}))
+    for row in rows:
+        row.refresh_from_db()
+    assert [row.is_active for row in rows] == [False, False, True, True]
+    assert rows[1].is_withdrawn

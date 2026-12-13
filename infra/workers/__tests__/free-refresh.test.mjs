@@ -142,7 +142,7 @@ test("Jev refresh reuses current assessments without replacing the daily catalog
 test("publisher scope honors withdrawals, only fetches registered feeds and emits selective Jev sync", async t => {
   const { env, store, sent, calls } = jevFixture(t);
   const { PUBLISHER_FEEDS } = await import("../publisher-feeds.ts");
-  const active = PUBLISHER_FEEDS.filter(s => ["techcrunch", "venturebeat", "time-magazine", "al-jazeera", "new-republic", "guardian-technology"].includes(s.slug));
+  const active = PUBLISHER_FEEDS.filter(s => ["techcrunch", "time-magazine", "al-jazeera", "new-republic", "guardian-technology"].includes(s.slug));
   const [techcrunch, suspended] = active;
   const visited = new Set();
   const original = globalThis.fetch;
@@ -174,7 +174,7 @@ test("retry uses only previously failed registered publishers and records an emp
   await assert.rejects(runJevRefresh(env, "bad", "publisher_feeds", "../bad"), /invalid_retry_parent/);
   await assert.rejects(runJevRefresh(env, "bad", "publisher_feeds", parent), /no_failed_sources/);
   store.set("discover/jev-refresh/" + parent + "/complete.json", JSON.stringify({
-    failed_sources: ["techcrunch", "venturebeat", "fixture", "https://untrusted.example/"],
+    failed_sources: ["techcrunch", "time-magazine", "fixture", "https://untrusted.example/"],
   }));
   const visited = new Set();
   const original = globalThis.fetch;
@@ -187,9 +187,9 @@ test("retry uses only previously failed registered publishers and records an emp
   };
   t.after(() => { globalThis.fetch = original; });
   await runJevRefresh(env, "retry", "publisher_feeds", parent);
-  assert.deepEqual(visited, new Set(["https://techcrunch.com/feed/", "https://venturebeat.com/feed/"]));
+  assert.deepEqual(visited, new Set(["https://techcrunch.com/feed/", "https://time.com/feed/"]));
   const report = JSON.parse(store.get("discover/jev-refresh/retry/failed.json"));
-  assert.deepEqual(report.source_failures, { techcrunch: "http_403", venturebeat: "no_eligible_items" });
+  assert.deepEqual(report.source_failures, { techcrunch: "http_403", "time-magazine": "no_eligible_items" });
   assert.equal(report.retryOf, parent);
   assert.equal(sent.length, 0);
   assert.equal(calls.length, 0);
@@ -213,12 +213,12 @@ test("publication index isolation includes only eligible external references and
   t.after(() => { globalThis.fetch = original; });
   await runJevRefresh(env, "indexed", "publication_indexes");
   const report = JSON.parse(store.get("discover/jev-refresh/indexed/complete.json"));
-  assert.equal(report.source_count, 1);
+  assert.equal(report.source_count, 2);
   assert.equal(report.synced_sources, 1);
   assert.equal(report.jev_enriched_count, 1);
   assert.equal(report.source_failures["index-ap"], undefined);
   assert.equal(calls.length, 1);
   assert.deepEqual(sent[0].canonical_urls, ["https://www.nationalgeographic.com/world/article/example"]);
   assert.deepEqual(new Set([...visited].map(url => new URL(url).hostname)),
-    new Set(["www.bing.com"]));
+    new Set(["www.bing.com", "public.api.bsky.app", "hn.algolia.com"]));
 });

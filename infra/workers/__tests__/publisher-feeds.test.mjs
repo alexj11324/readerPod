@@ -10,7 +10,7 @@ test("publisher sections have unique feed URLs and share the normal daily ceilin
   assert.ok([...allocations.values()].reduce((a,b) => a+b,0) <= 700);
   assert.equal(PUBLISHER_FEEDS.length, 29);
   const retained = PUBLISHER_FEEDS.filter(s => active.includes(s));
-  assert.deepEqual(retained.map(s => s.slug), ["techcrunch", "venturebeat", "time-magazine", "al-jazeera", "new-republic", "guardian-technology"]);
+  assert.deepEqual(retained.map(s => s.slug), ["techcrunch", "time-magazine", "al-jazeera", "new-republic", "guardian-technology"]);
   for (const s of retained) {
     assert.equal(active.filter(x => x.feedUrl === s.feedUrl).length, 1);
     assert.ok(allocations.get(s.slug) > 0);

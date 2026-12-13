@@ -14,7 +14,7 @@ function card(uri, handle = "reuters.com", createdAt = now) {
 test("index sources keep fixed routing when mirrored by PostgreSQL and respect withdrawal", () => {
   assert.equal(PUBLICATION_INDEXES.length, 11);
   for (const source of PUBLICATION_INDEXES) {
-    assert.equal(CURATED_DISCOVER_SOURCES.find(s => s.slug === source.slug).isActive, source.domain === "nationalgeographic.com");
+    assert.equal(CURATED_DISCOVER_SOURCES.find(s => s.slug === source.slug).isActive, ["nationalgeographic.com", "cnbc.com"].includes(source.domain));
     const [merged] = mergeDiscoverSourceDirectories([source], [{
       feed_url: source.feedUrl, domain: "incorrect.example", adapter: "rss", is_withdrawn: true,
     }]);

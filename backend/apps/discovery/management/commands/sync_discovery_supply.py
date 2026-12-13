@@ -478,11 +478,9 @@ def ingest_curated_feed(
         stats.feeds_skipped_inactive += 1
         return []
 
-    # 2. Explicit admin blocklists suppress even public feed metadata. Known-paywalled
-    # sources are still ingestible as Zone A metadata/preview rows: reading the publisher's
-    # public RSS feed is not article-body extraction or paywall bypassing.
+    # Personal extraction exceptions do not authorize public Discovery polling.
     source_policy = evaluate_extraction_policy(curated.domain)
-    if source_policy.decision == "blocklisted":
+    if source_policy.decision != "open":
         stats.feeds_skipped_policy += 1
         return []
 
@@ -522,10 +520,8 @@ def ingest_curated_feed(
             continue
         seen_hashes_in_feed.add(url_hash)
 
-        # Entry-level explicit blocklist enforcement. Paywall-handoff publishers remain
-        # catalogable as metadata/preview evidence; only full-text extraction is handed off.
         entry_policy = evaluate_extraction_policy(canonical_url)
-        if entry_policy.decision == "blocklisted":
+        if entry_policy.decision != "open":
             stats.items_skipped_policy += 1
             continue
 
@@ -538,12 +534,6 @@ def ingest_curated_feed(
         authors = _normalize_entry_authors(entry, fallback_author=curated.author_name)
         published_at = _extract_entry_published_at(entry)
         cover_image_url = _extract_entry_cover_image(entry)
-        article_access_state = (
-            CanonicalArticle.AccessState.PAYWALL_PREVIEW
-            if entry_policy.decision == "paywall_handoff"
-            else CanonicalArticle.AccessState.PUBLIC_FULL
-        )
-
         with transaction.atomic():
             article, _ = CanonicalArticle.objects.get_or_create(
                 url_hash=url_hash,
@@ -556,7 +546,7 @@ def ingest_curated_feed(
                     "authors": [a["name"] for a in authors],
                     "published_at": published_at,
                     "detected_language": curated.language or "en",
-                    "access_state": article_access_state,
+                    "access_state": CanonicalArticle.AccessState.METADATA_ONLY,
                     "word_count": estimated_words,
                 },
             )
