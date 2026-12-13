@@ -176,4 +176,6 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 
 - [x] D10 [US2] Derive source eligibility in one place and validate the canonical feed representation. Verify both directory routes and real RSS metadata without replaying production.
 
+- [ ] D11 [US2] Reallocate recent review slots after uniform origin denial, restore automatically, and test the bounded recent selection with shared-host aliases.
+
 The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.

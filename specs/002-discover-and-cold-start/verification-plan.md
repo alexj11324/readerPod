@@ -143,3 +143,7 @@ The prior transport failed the oversized intake regression with zero accepted en
 D10 must exclude HTTPS editorial and bibliography identifiers from both projections, keep valid feeds and lifecycle vetoes, leave database records intact, and accept leading whitespace with the existing validation and no partial entries. Inspect actual published and failed sources independently from the next scheduled run.
 
 Both new regression tests failed before D10. The revised directory and parser passed 489 Django tests on PostgreSQL 16 with zero migrations and all 914 Worker tests, plus strict TypeScript, the API contracts, extraction and AI suites, and both packaged workerd probes. A public London Review of Books feed sample produced 22 entries with ten eligible candidates under the normal source limit. The live intake occurred before this fix, so no extra articles are counted for that sample.
+
+### D11 · Bounded origin recovery
+
+Prove the threshold, duplicate handling, mixed outcomes, missing receipts, incident recovery, UTC expiry and private report with Worker fixtures. Run PostgreSQL coverage for alias normalization, independent subdomains, tie order, eligibility, malformed requests, bounded query count and unaffected history and verification. Compare the same read-only inventory with and without the restriction and leave today's immutable run untouched.

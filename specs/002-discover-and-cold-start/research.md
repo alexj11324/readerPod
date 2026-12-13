@@ -19,3 +19,7 @@ In the first run, seven of nine Medium feeds returned HTTP 429 under a fixed eig
 All three invalid_feed outcomes in the December 13 04:00 UTC production intake were reproducible on public HTTP 200 XML responses. The 2,000,000-byte transport cutoff produced an unfinished XML element below the parser's separate character limit. Ending at a complete entry yielded 43, 33 and 50 parseable entries with a 50-entry review limit. These are metadata samples, not newly admitted works.
 
 The first unattended publisher collection included a synthetic HTTPS identifier for five editorial works because only the URL scheme was checked. The address returned 530. Separately, an otherwise valid RSS document had blank lines ahead of its XML declaration. The stricter validator in D9 rejected the untrimmed input while the parser used normalized input. The normalized XML yielded 22 entries and ten candidates at the source's configured limit.
+
+### D11 · Origin concentration
+
+One exact destination occupied 52 of 96 admitted recent works on December 13. All 54 requests to its article pages returned HTTP 403 across the three contributing lanes. A permanent blacklist would discard later recovery. A post-limit filter would waste the freed slots. Apply a reversible restriction inside the existing bounded selection, only on unanimous evidence including the recent lane.

@@ -18,3 +18,5 @@
 - [x] D9 identifies the byte limits, overflow evidence, empty prefix handling and validator guarantees independently of source domain.
 
 - [x] D10 distinguishes pollable URLs from provenance and checks equivalent XML formatting with negative controls.
+
+- [x] D11 specifies the triggering evidence, renewal, automatic release, bounded page semantics, unchanged provenance checks and failure behavior.

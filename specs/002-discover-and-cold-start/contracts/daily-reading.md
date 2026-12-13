@@ -31,3 +31,7 @@ Pace the feeds of each platform over up to 40 minutes, with a minimum spacing of
 Author RSS reads have a 2,000,000-byte input limit and publisher or index RSS reads have a 4 MiB limit. The stream reader may inspect one extra byte to distinguish a complete document exactly at its limit. Only complete XML items within the input limit reach the normal parser. Reject unusable prefixes, incomplete JSON and unsupported formats. No second request, pagination, credential or paid fallback is allowed.
 
 The source directory and source states endpoints must derive membership from the same polling inventory. Exclude editorial_seed and the author_bibliography_backfill provenance method even when the identifier uses HTTP(S). Keep legitimate paused sources. Use the same normalization before validating and parsing XML, including leading whitespace before the XML declaration.
+
+## Recent review capacity
+
+Only a recent request may specify limited_domains, an optional list of up to 50 bare hosts of at most 253 characters. Group www aliases with the exact hostname. Keep the newest eligible candidate by the normal discovery, publication and ID order before applying the request limit. Other subdomains are independent. A limitation starts with at least five distinct HTTP 403 results, at least one recent candidate and no conflicting or missing observations from the last completed UTC day. An already limited host needs at least one new observation to renew. Missing or stale telemetry restores ordinary allocation. This is scheduling information only.
