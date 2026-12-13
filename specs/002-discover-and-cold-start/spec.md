@@ -247,3 +247,7 @@ Include the remaining eleven publications via externally indexed public links. O
 ### Public reading before recommendation (#11)
 
 Only articles with a fresh, anonymous, complete public extraction may be recommended in Discover. Reject explicit restrictions even when RSS or HTML includes long text. Metadata may remain in the catalog. Podcast playback is separate.
+
+### Serving verified reading (#11)
+
+Require fresh public bodies before ranking and merging article cards. Podcast eligibility stays separate.

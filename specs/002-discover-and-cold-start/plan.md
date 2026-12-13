@@ -125,3 +125,7 @@ Use publisher-domain Bluesky handles, Bing News RSS and HN Algolia with a fixed 
 ### Public reading before recommendation (#11)
 
 Stage bounded queue checks on reviewed public article paths, using the shared extractor and an isolated expiring R2 cache. Verify supply before enabling the filter for both Edge and PostgreSQL recommendations. No paid fallback, user cookies or supplied HTML.
+
+### Serving verified reading (#11)
+
+Use the isolated body keys as a paginated R2 index and reuse the exact public extraction on open. Fail closed on stale or missing proof.

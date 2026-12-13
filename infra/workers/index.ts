@@ -1,3 +1,4 @@
+import { readingFilter } from "./public-reading";
 import { runReadingJob, type ReadingJob } from "./discover-reading";
 import { runEditorialBackfill, type EditorialBackfillMessage } from "./editorial-backfill";
 import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registry";
@@ -185,6 +186,7 @@ export interface Env
   CF_BROWSER_RUN_TOKEN?: string;
   ALLOW_PAID_EXTRACTION_FALLBACK?: string;
   DISCOVER_ALLOW_PAID_SEARCH?: string;
+  DISCOVER_PUBLIC_READING?: string;
   TYPESAFE_API_KEY?: string;
   JEV_MODEL?: string;
   JEV_BASE_URL?: string;
@@ -3224,7 +3226,7 @@ export default {
               edgeResp.clone().json() as Promise<Record<string, unknown>>,
               backendResp.json() as Promise<Record<string, unknown>>,
             ]);
-            const merged = mergeBackendPersonalizedDiscoverFeed(edgePayload, backendPayload);
+            const merged = mergeBackendPersonalizedDiscoverFeed(edgePayload, backendPayload, await readingFilter(env));
             return Response.json(merged, {
               status: 200,
               headers: {
@@ -3247,7 +3249,7 @@ export default {
         if (backendResp?.status === 200) {
           try {
             const payload = normalizeBackendDiscoverSectionPayload(
-              (await backendResp.json()) as Record<string, unknown>
+              (await backendResp.json()) as Record<string, unknown>, await readingFilter(env)
             );
             const cards = Array.isArray(payload.cards) ? payload.cards : [];
             if (cards.length > 0) {
@@ -3335,7 +3337,7 @@ export default {
       if (backendResp?.status === 200) {
         try {
           const payload = normalizeBackendDiscoverSectionPayload(
-            (await backendResp.json()) as Record<string, unknown>
+            (await backendResp.json()) as Record<string, unknown>, await readingFilter(env)
           );
           if (Array.isArray(payload.cards)) {
             return Response.json(payload, {

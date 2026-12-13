@@ -35,3 +35,51 @@ test("anonymous article, restricted long page, redirect, short text and invalida
   response = page("","<p>Short excerpt only</p>");
   assert.equal(await readPublicArticle(url,{}),null);
 });
+
+test("only fresh R2 proofs qualify on both personalized response aliases", async () => {
+  const { readingFilter, READING_TTL } = await import("../public-reading.ts");
+  const { normalizeBackendDiscoverSectionPayload, mergeBackendPersonalizedDiscoverFeed } = await import("../discover.ts");
+  const old = url+"-expired";
+  const env = {DISCOVER_PUBLIC_READING:"true",CONTENT_BUCKET:{list:async ({cursor})=>cursor
+    ? {objects:[{key:readingKey(url),uploaded:new Date()}],truncated:false}
+    : {objects:[{key:readingKey(old),uploaded:new Date(Date.now()-READING_TTL)}],cursor:"more",truncated:true}}};
+  const valid = await readingFilter(env);
+  const cards = [url,old,"https://fortune.com/article/paid"].map(canonical_url=>({canonical_url}));
+  assert.equal(valid({canonical_url:url,url:old}),false);
+  assert.equal(valid({content_kind:"podcast_episode"}),true);
+  const section = normalizeBackendDiscoverSectionPayload({items:cards},valid);
+  assert.deepEqual(section.cards.map(c=>c.canonical_url),[url]);
+  assert.deepEqual(section.items,section.cards);
+  const feed = mergeBackendPersonalizedDiscoverFeed({sections:[{section_key:"for_you",cards:[]}]},
+    {sections:[{section_key:"for_you",cards}]},valid);
+  assert.deepEqual(feed.sections[0].cards.map(c=>c.canonical_url),[url]);
+  env.CONTENT_BUCKET.list = async () => { throw Error("offline"); };
+  assert.equal((await readingFilter(env))(cards[0]),false);
+});
+
+test("Discover opens the verified body and rejects missing proof without fetching", async t => {
+  const { handleWebExtract } = await import("../extract.ts");
+  t.mock.method(globalThis,"fetch",async()=>assert.fail("no network fallback"));
+  const env={DISCOVER_PUBLIC_READING:"true",CONTENT_BUCKET:{get:async key=>key===readingKey(url)
+    ? {uploaded:new Date(),json:async()=>({canonical_url:url,access_state:"public_full",blocks:[{plain_text:"public article"}]})}:null}};
+  const open = target => handleWebExtract(new Request("https://api.example/v1/extract",{
+    method:"POST",body:JSON.stringify({url:target,context:"discover"})}),env);
+  assert.equal((await open(url)).headers.get("X-Discover-Reading"),"verified");
+  assert.equal((await open(url+"-unknown")).status,404);
+});
+
+test("diagnostics cannot publish or send credentials and distinguish access failures", async t => {
+  let calls=0;
+  t.mock.method(globalThis,"fetch",async()=>{
+    calls++;
+    return calls===1 ? new Response(null,{status:403}) : page('<script type="application/ld+json">{"isAccessibleForFree":false}</script>');
+  });
+  const results=[];
+  const env={IMPORT_QUEUE:{},CONTENT_BUCKET:{put:(key,data)=>results.push([key,JSON.parse(data)])}};
+  for (const target of ["https://www.nytimes.com/2026/test","https://www.newyorker.com/story/article","https://www.reuters.com/world/article","https://www.nytimes.com/2026/test?key=1"]) {
+    await runReadingJob(env,{kind:"discover_reading",audit:true,urls:[target]});
+  }
+  assert.equal(calls,2);
+  assert.deepEqual(results.map(([key])=>key.split("/")[3]),["http_403","declared_paid","unreviewed_path","unreviewed_path"]);
+  assert.ok(results.every(([key,data])=>key.startsWith("discover/reading-audit/") && !data.blocks && !data.markdown_body));
+});

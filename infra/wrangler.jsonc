@@ -15,6 +15,7 @@
     "CF_AI_GATEWAY_ID": "readerpod-ai-gateway",
     "AI_GATEWAY_MODEL": "google-vertex-ai/google/gemini-3.8-flash",
     "DISCOVER_JEV_PERSONALIZED_RERANK": "true",
+    "DISCOVER_PUBLIC_READING": "true",
     "JEV_MONTHLY_BUDGET_USD": "5.0",
     "PLOY_SITE_ORIGIN": "https://my-site-267c9698.ploy.build",
     "CF_AIG_FIRECRAWL_PROVIDER": "custom-firecrawl",

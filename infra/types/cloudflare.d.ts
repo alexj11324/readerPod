@@ -36,6 +36,7 @@ interface R2PutOptions {
 }
 
 interface R2ObjectBody {
+  readonly uploaded: Date;
   readonly key: string;
   readonly size: number;
   readonly etag?: string;

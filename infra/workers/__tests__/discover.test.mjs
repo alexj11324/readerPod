@@ -2518,3 +2518,22 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   });
 
 });
+
+it("applies public eligibility before ranking without modifying the source catalog", async () => {
+  resetDiscoverCacheForTests();
+  const {readingKey} = await import("../public-reading.ts");
+  const bucket = makeMemoryR2Bucket();
+  const catalog = buildSyntheticSnapshot();
+  const url = "https://aeon.co/essays/verified-public-article";
+  catalog.items[0].canonical_url = url;
+  await bucket.put("discover/catalog_v1.json", JSON.stringify(catalog));
+  bucket.list = async () => ({objects:[{key:readingKey(url),uploaded:new Date()}],truncated:false});
+  const env = {CONTENT_BUCKET:bucket, DISCOVER_PUBLIC_READING:"true"};
+  const response = await worker.fetch(new Request("https://api.readerpod.app/v1/discover/feed"),env,{waitUntil(){}});
+  const payload = await response.json();
+  const cards = payload.sections.flatMap(s=>s.cards);
+  assert.equal(payload.item_count,1);
+  assert.deepEqual([...new Set(cards.map(c=>c.canonical_url))],[url]);
+  assert.equal((await (await bucket.get("discover/catalog_v1.json")).json()).items.length,catalog.items.length);
+  resetDiscoverCacheForTests();
+});
