@@ -170,4 +170,6 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 
 - [x] D7 [US2] Order recent author review by arrival, isolate historical continuation and verify Rising freshness during migration, replay and ordinary publication.
 
+- [ ] D8 [US2] Pace shared author feeds across intake and honor rate-limit deadlines across consumers.
+
 The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.

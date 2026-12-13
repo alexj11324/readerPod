@@ -131,3 +131,5 @@ For cutover, confirm the merged SHA, completed CI/CD, container rollout, 100 per
 D7 verifies limited recent results under inverted IDs, deterministic ties, a new arrival after yesterday's page, rejection of stale or unexpected continuations and independent historical progress. Exercise a mixed legacy and automated snapshot with old, undated, future and current publication dates. Compare production recent intake with actual daily selection and check both the feed and Rising section after deployment.
 
 The new regression cases failed against the former behavior. With D7, 488 Django tests passed on PostgreSQL 16, 903 Worker tests passed, and both packaged workerd probes passed. The other contract, governance, dependency, extraction and AI gates remained green.
+
+D8 replays the production platform counts in isolation and checks both small and high-volume pacing. Return 429 with a delay in seconds or an HTTP date. Verify another consumer skips that host until the deadline, unrelated hosts proceed, existing validators remain intact and no paid or immediate retry is attempted. Compare subsequent scheduled results separately from this first pre-change intake.

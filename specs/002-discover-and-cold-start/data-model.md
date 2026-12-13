@@ -310,3 +310,5 @@ A UTC day identifies one daily cycle. Durable selection holds bounded public cat
 For author arrivals use existing source, identity, author article and catalog relationships. Append validated new metadata through the existing registry. The private R2 daily feed plan, per-feed receipt and reusable validators are independent of the serving projection.
 
 Only the priority and archive fields in acquisition progress are continuation tokens. The recent count remains in daily scan receipts. The server orders the recent window by descending discovered_at, descending published_at and ascending catalog ID. Per-day frozen selections remain replayable.
+
+The author intake stores a host digest and an absolute retry-until time when the publisher responds with HTTP 429. It keeps that state separate from acknowledged per-feed validators. A skipped feed records origin_cooldown and leaves the article ledger unchanged.
