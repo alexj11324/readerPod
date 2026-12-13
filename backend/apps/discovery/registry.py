@@ -51,6 +51,8 @@ MAX_AUTHOR_PAGE_SIZE = 50
 MAX_PERSISTED_AUTHOR_ARTICLES = 5000
 MAX_FETCHED_PAGE_URLS = 500
 MAX_NEXT_ARCHIVE_URLS = 100
+# Persist this restriction even if an author later removes a custom-domain feed.
+SUBSTACK_RSS_LAYER = "substack_rss"
 CANONICAL_CONTENT_KIND_ORDER = ("article", "book", "podcast", "newsletter", "x_article", "video")
 _BOOK_EDITORIAL_CONTINUATION_SEGMENTS = frozenset({"article", "backmatter", "chapter", "chapter-abstract", "division", "frontmatter", "section"})
 VALID_AUTHOR_CONTENT_KINDS = frozenset(CANONICAL_CONTENT_KIND_ORDER)

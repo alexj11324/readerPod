@@ -24,6 +24,7 @@ from apps.discovery.models import (
 )
 from apps.discovery.public_metadata import feed_identity_key, public_host, publisher_domain
 from apps.discovery.registry import (
+    SUBSTACK_RSS_LAYER,
     _author_bibliography_source_key,
     is_substack_host,
     normalize_author_name,
@@ -390,7 +391,10 @@ def append_author_arrivals(batch: AuthorArrivalBatch) -> AuthorArrivalResult | N
             try:
                 accepted = len(
                     upsert_author_articles(
-                        author, entries, acquisition_layer="native_rss", append_only=True
+                        author,
+                        entries,
+                        acquisition_layer=SUBSTACK_RSS_LAYER if feed.is_substack else "native_rss",
+                        append_only=True,
                     )
                 )
                 break

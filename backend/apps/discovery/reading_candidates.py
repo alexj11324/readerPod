@@ -14,6 +14,7 @@ from pydantic import ConfigDict, Field, model_validator
 from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.public_metadata import public_host, publisher_domain
 from apps.discovery.registry import (
+    SUBSTACK_RSS_LAYER,
     editorial_candidates,
     is_substack_host,
     normalize_domain,
@@ -93,8 +94,11 @@ def _rolling_publications(domains: set[str]) -> set[str]:
         site_domain__in=hosts,
     )
     found.update(normalize_domain(d) for d in feeds.values_list("site_domain", flat=True))
+    # A personal primary site may hold the old archive cursor for an alias.
+    # Both the primary and identity domain lookups use registry indexes.
+    alias_owners = AuthorIdentity.objects.filter(domain__in=hosts).values("author_id")
     for urls in (
-        AuthorProfile.objects.filter(primary_domain__in=hosts)
+        AuthorProfile.objects.filter(Q(primary_domain__in=hosts) | Q(pk__in=alias_owners))
         .exclude(next_archive_urls=[])
         .values_list("next_archive_urls", flat=True)
     ):
@@ -171,6 +175,7 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
             article__url_hash=F("url_hash"),
         )
         .exclude(published_at__gt=now)
+        .exclude(author_articles__acquisition_layer=SUBSTACK_RSS_LAYER)
         .exclude(source__source_category=DiscoverySource.SourceCategory.SUBSTACK)
         .exclude(source__source_kind=DiscoverySource.SourceKind.SUBSTACK_CURATED)
         .exclude(source_domain__in=excluded | {f"www.{domain}" for domain in excluded})

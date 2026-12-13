@@ -422,7 +422,7 @@ def test_substack_is_recent_rss_metadata_only_and_never_enters_reading_queue(cli
     )
     assert result == {"accepted": 1, "skipped": 3}
     work = AuthorArticle.objects.get()
-    assert work.acquisition_layer == "native_rss" and work.content_kind == "newsletter"
+    assert work.acquisition_layer == "substack_rss" and work.content_kind == "newsletter"
     assert work.catalog_item.rights_state == "metadata_only"
     assert (
         work.canonical_article.access_state == "metadata_only"
@@ -539,3 +539,44 @@ def test_receipt_waits_for_concurrent_withdrawal_then_rejects(client):
             assert locking.wait(timeout=10)
         assert pending.result(timeout=15) is None
     assert not AuthorArticle.objects.exists()
+
+
+def test_custom_substack_alias_keeps_rss_restriction_after_ownership_changes(client):
+    profile = author("personal.example", feed="")
+    feed = "https://notes.example/feed"
+    alias = AuthorIdentity.objects.create(
+        author=profile, domain="notes.example", platform="web", feed_url=feed
+    )
+    AuthorProfile.objects.update(
+        next_archive_urls=["https://notes.example/api/v1/archive?offset=10"]
+    )
+    source = provenance(profile, url=feed, domain="notes.example")
+    (old,) = upsert_author_articles(
+        profile,
+        [
+            {
+                "title": "Old work",
+                "url": "https://notes.example/p/old",
+                "evidence_url": feed,
+            }
+        ],
+    )
+    assert feeds(client)[0]["is_substack"]
+    receipt = payload(
+        profile, source, item(canonical_url="https://notes.example/p/new"), feed_url=feed
+    )
+    assert receive(client, receipt) == {"accepted": 1, "skipped": 0}
+    assert not client.post(READINGS, headers=AUTH, json={"lane": "archive"}).json()["items"]
+    alias.delete()
+    AuthorProfile.objects.update(next_archive_urls=[])
+    new = CatalogItem.objects.exclude(pk=old.catalog_item_id).get()
+    for lane in ("recent", "verify", "archive", "priority"):
+        if lane == "archive":
+            CatalogItem.objects.filter(pk=new.pk).update(published_at=NOW - timedelta(days=10))
+        if lane == "priority":
+            CatalogItem.objects.filter(pk=new.pk).update(quality_score=0.9)
+        body = {"lane": lane}
+        if lane == "verify":
+            body["ids"] = [str(new.pk)]
+        rows = client.post(READINGS, headers=AUTH, json=body).json()["items"]
+        assert str(new.pk) not in {row["id"] for row in rows}
