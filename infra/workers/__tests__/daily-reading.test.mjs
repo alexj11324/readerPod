@@ -756,7 +756,7 @@ test("the 04 UTC intake polls registered author and Substack RSS only, preservin
   assert.equal(f.tasks.length,0);
   await scheduleDailyReading(f.env,clock("04:00"));
   assert.equal(f.tasks.length,3);
-  assert.deepEqual(f.tasks.map(t=>t.delaySeconds),[0,0,8]);
+  assert.deepEqual(f.tasks.map(t=>t.delaySeconds),[0,0,300]);
   assert.equal(f.tasks.some(t=>JSON.stringify(t.body).includes("https")),false);
   await f.drain();
   await scheduleDailyReading(f.env,clock("04:15"));
@@ -776,6 +776,77 @@ test("the 04 UTC intake polls registered author and Substack RSS only, preservin
   assert.deepEqual(urls,f.channels.slice(0,3).map(c=>c.feed_url));
   assert.deepEqual(f.calls,[]);
   assert.deepEqual(f.posts,[]);
+});
+
+test("the production mix spreads shared feeds across the pre-publication window",async t=>{
+  const f=await setup(t,[]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="true";
+  f.channels=[
+    ...Array.from({length:9},(_,i)=>channel("medium.com",{feed_url:"https://medium.com/feed/user-"+i})),
+    ...Array.from({length:219},(_,i)=>channel(i<153?"name-"+i+".substack.com":"alias-"+i+".example",{is_substack:true})),
+    ...Array.from({length:163},(_,i)=>channel("journal-"+i+".example")),
+  ];
+  await scheduleDailyReading(f.env,clock("04:00"));
+  const delays=f.tasks.map(task=>task.delaySeconds);
+  assert.equal(delays.length,391);
+  assert.deepEqual(delays.slice(0,9),[0,300,600,900,1200,1500,1800,2100,2400]);
+  for(let i=10;i<228;i++)assert.ok([10,11].includes(delays[i]-delays[i-1]));
+  assert.equal(delays[227],2400);
+  assert.equal(Math.max(...delays),2400);
+  assert.equal(f.posts.length,0);
+});
+
+test("Retry-After follows the host across consumers without losing validators or blocking other feeds",async t=>{
+  const f=await setup(t,[]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="true";
+  const host="journal.example.org";
+  f.channels=[...["first","second","third"].map(key=>channel(host,{feed_url:"https://"+host+"/rss/"+key})),channel()];
+  const requested=[];
+  f.poll=url=>{
+    requested.push(url);
+    return url.endsWith("/first")?new Response(null,{status:429,headers:{"Retry-After":"3600"}}):incoming(new URL(url).hostname);
+  };
+  f.arrivals=()=>Response.json({accepted:1,skipped:0});
+  await scheduleDailyReading(f.env,clock("04:00"));
+  const [a,b,c,other]=f.tasks.splice(0).map(v=>v.body);
+  const original={etag:"unchanged"};
+  const validators="discover/author-feed-state/v1/"+a.digest;
+  await f.bucket.put(validators,JSON.stringify(original));
+  const before=Date.now();
+  await f.execute(a);
+  await f.execute(a);
+  const stateKey="discover/author-feed-backoff/v1/"+readingDigest(host);
+  const deadline=await f.read(stateKey);
+  assert.ok(deadline>=before+3600_000);
+  assert.deepEqual(await f.read(validators),original);
+  await f.execute(b);
+  await f.execute(other);
+  assert.deepEqual(requested,[f.channels[0].feed_url,f.channels[3].feed_url]);
+  await f.bucket.put(stateKey,JSON.stringify(before-1));
+  await f.execute(c);
+  await scheduleDailyReading(f.env,clock("04:45"));
+  const r=await f.read(base+"author-summary.json");
+  assert.deepEqual(r.outcomes,{http_429:1,origin_cooldown:1,processed:2});
+  assert.equal(r.accepted,2);
+  assert.equal(f.posts.length,0);
+  assert.equal(f.tasks.length,0);
+});
+
+test("a failed cooldown write does not trigger a second upstream request",async t=>{
+  const f=await setup(t,[]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="true";
+  f.channels=[channel()];
+  let polls=0;
+  f.poll=()=>{polls++;return new Response(null,{status:429});};
+  const put=f.bucket.put;
+  f.bucket.put=(key,...args)=>key.startsWith("discover/author-feed-backoff/")?
+    Promise.reject(new Error("offline")):put(key,...args);
+  await scheduleDailyReading(f.env,clock("04:00"));
+  await f.drain();
+  await scheduleDailyReading(f.env,clock("04:15"));
+  assert.deepEqual((await f.read(base+"author-summary.json")).outcomes,{http_429:1});
+  assert.equal(polls,1);
+  assert.equal(f.posts.length,0);
 });
 
 test("author validators follow a successful append, and no retries target a 429 feed",async t=>{
