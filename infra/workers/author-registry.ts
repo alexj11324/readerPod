@@ -3169,20 +3169,35 @@ export interface AuthorSyncMessage {
   authorId: string;
 }
 
+const AUTHOR_SYNC_UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const OWNERSHIP_REFUSAL = "author_identity_unverified";
+
+async function hasOwnershipRefusal(bucket: R2Bucket, key: string, digest: string) {
+  const prior = await (await bucket.get(key))?.json<{ status?: string; reason?: string; digest?: string }>();
+  return prior?.status === "quarantined" && prior.reason === OWNERSHIP_REFUSAL && prior.digest === digest;
+}
+
 export async function replayDjangoAuthorSync(env: AuthorRegistryEnv, authorId: string) {
-  if (!env.CONTENT_BUCKET || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(authorId)) {
+  if (!env.CONTENT_BUCKET || !AUTHOR_SYNC_UUID.test(authorId)) {
     throw new Error("invalid_author_sync");
   }
   const record = await readRecordOrAliasById(env.CONTENT_BUCKET, authorId, true);
   if (!record || !Array.isArray(record.articles) || record.articles.length !== record.article_count) {
     throw new Error("author_snapshot_unavailable");
   }
-  await postDjangoAuthorSync(env, record, resolvePublicAvatarUrl(record, null, env));
+  const result = await postDjangoAuthorSync(env, record, resolvePublicAvatarUrl(record, null, env), true);
+  if (result === "quarantined") return result;
   await env.CONTENT_BUCKET.put("authors/sync-receipts/" + record.author_id + ".json",
     JSON.stringify({ updated_at: record.updated_at, synced_at: new Date().toISOString(), submitted: record.article_count }));
+  return result;
 }
 
-async function postDjangoAuthorSync(env: AuthorRegistryEnv, record: AuthorRegistryRecord, publicAvatarUrl?: string | null) {
+async function postDjangoAuthorSync(
+  env: AuthorRegistryEnv,
+  record: AuthorRegistryRecord,
+  publicAvatarUrl?: string | null,
+  replay = false,
+): Promise<"synced" | "quarantined"> {
   const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
   const { record: healedRecord } = healAuthorRegistryRecord(record);
   const normalizedArticles = healedRecord.articles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES);
@@ -3229,6 +3244,16 @@ async function postDjangoAuthorSync(env: AuthorRegistryEnv, record: AuthorRegist
 
   const headers = { "Content-Type": "application/json", Accept: "application/json", "X-Worker-Secret": workerSecret };
   const body = JSON.stringify(payload);
+  // Suppress a repeated delivery only for the exact rejected generation.
+  // Normal refreshes always reach the registry so new evidence can resolve ownership.
+  const updated = Date.parse(record.updated_at);
+  const generation = Number.isFinite(updated) ? new Date(updated).toISOString() : null;
+  const digest = await sha256Hex((generation ?? "") + "\n" + body);
+  const refusalKey = "authors/sync-quarantine/v1/" + record.author_id + "/" + digest + ".json";
+  if (!AUTHOR_SYNC_UUID.test(record.author_id)) throw new Error("invalid_author_sync");
+  if (replay && env.CONTENT_BUCKET && await hasOwnershipRefusal(env.CONTENT_BUCKET, refusalKey, digest)) {
+    return "quarantined";
+  }
   let response: Response;
   if (backendOrigin) {
     response = await authorFetch(backendOrigin + "/v1/authors/upsert", {
@@ -3242,8 +3267,23 @@ async function postDjangoAuthorSync(env: AuthorRegistryEnv, record: AuthorRegist
   } else {
     throw new Error("author_sync_unconfigured");
   }
+  if (response.status === 409 && env.CONTENT_BUCKET) {
+    const refusal = await response.json().catch(() => null) as { code?: string } | null;
+    if (refusal?.code === OWNERSHIP_REFUSAL) {
+      // No names, URLs, bylines, response text or credentials in the receipt.
+      const stored = await env.CONTENT_BUCKET.put(refusalKey, JSON.stringify({
+        status: "quarantined", reason: OWNERSHIP_REFUSAL, digest, generation,
+        recorded_at: new Date().toISOString(), submitted: normalizedArticles.length,
+      }), { onlyIf: { etagDoesNotMatch: "*" }, httpMetadata: { contentType: "application/json" } });
+      if (!stored && !await hasOwnershipRefusal(env.CONTENT_BUCKET, refusalKey, digest)) {
+        throw new Error("author_refusal_unrecorded");
+      }
+      return "quarantined";
+    }
+  }
   await response.body?.cancel().catch(() => {});
   if (!response.ok) throw new Error("author_sync_http_" + response.status);
+  return "synced";
 }
 
 // ============================================================================

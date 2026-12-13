@@ -857,6 +857,10 @@ def _apply_author_updates(
     return author
 
 
+class AuthorIdentityConflict(ValueError):
+    """The snapshot does not establish an unambiguous personal identity."""
+
+
 @transaction.atomic
 def upsert_author_identity(
     *,
@@ -889,7 +893,7 @@ def upsert_author_identity(
             profile_url_hash=url_hash,
         ).first()
         if existing is not None and existing.author_id != author.id:
-            raise ValueError(
+            raise AuthorIdentityConflict(
                 f"AuthorIdentity conflict: profile URL on {norm_domain} already belongs to author {existing.author_id}"
             )
     if existing is None and norm_slug:
@@ -899,26 +903,37 @@ def upsert_author_identity(
             profile_slug=norm_slug,
         ).first()
     if existing is None and not url_hash and not norm_slug:
-        existing = AuthorIdentity.objects.filter(
-            author=author,
-            domain=norm_domain,
-            platform=clean_platform,
-        ).first()
+        candidates = AuthorIdentity.objects.filter(author=author, domain=norm_domain, platform=clean_platform)
+        if authoritative_snapshot:
+            # A site-wide feed is a channel. Never borrow another profile URL
+            # or slug when this snapshot provides neither.
+            candidates = candidates.filter(profile_url_hash="", profile_slug="")
+        existing = candidates.first()
 
     if existing is None:
-        identity = AuthorIdentity.objects.create(
-            author=author,
-            domain=norm_domain,
-            platform=clean_platform,
-            profile_slug=norm_slug,
-            profile_url=norm_profile_url,
-            profile_url_hash=url_hash,
-            rsshub_route=clean_route,
-            feed_url=clean_feed,
-            verified_at=verified_at,
-        )
-        _sync_publisher_multi_author_signal(norm_domain)
-        return identity, True
+        fields = {
+            "author": author,
+            "platform": clean_platform,
+            "profile_slug": norm_slug,
+            "profile_url": norm_profile_url,
+            "rsshub_route": clean_route,
+            "feed_url": clean_feed,
+            "verified_at": verified_at,
+        }
+        if url_hash:
+            # Another writer may have first claimed this profile between
+            # lookup and INSERT. Let the partial unique index arbitrate.
+            existing, created = AuthorIdentity.objects.get_or_create(
+                domain=norm_domain, profile_url_hash=url_hash, defaults=fields,
+            )
+            if existing.author_id != author.pk:
+                raise AuthorIdentityConflict
+        else:
+            existing = AuthorIdentity.objects.create(domain=norm_domain, **fields)
+            created = True
+        if created:
+            _sync_publisher_multi_author_signal(norm_domain)
+            return existing, True
 
     changed = False
     for field_name, incoming_val in (
@@ -1174,6 +1189,10 @@ def _bulk_catalog_entries(
         item.clean()
         if item.source.is_active and not item.source.is_withdrawn:
             item.ranking_features = {"editorial_facets": build_facets(item.title, item.summary)}
+        if append_only:
+            # Full snapshots also use native_rss. Only a separately admitted
+            # arrival owns its own lifetime, scoped to the accepting author.
+            item.ranking_features["author_rss_owner"] = str(author.pk)
         missing_items.append(item)
     if missing_items:
         CatalogItem.objects.bulk_create(missing_items, ignore_conflicts=not append_only, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
@@ -1376,6 +1395,7 @@ def upsert_author_articles(
     max_articles: int = MAX_PERSISTED_AUTHOR_ARTICLES,
     reconcile_snapshot: bool = False,
     append_only: bool = False,
+    snapshot_at: datetime | None = None,
 ) -> list[AuthorArticle]:
     """Deduplicate, SSRF-validate, and persist AuthorArticle rows for an author.
 
@@ -1455,6 +1475,23 @@ def upsert_author_articles(
     author.article_count = AuthorProfile.objects.select_for_update(no_key=True).values_list(
         "article_count", flat=True
     ).get(pk=author.pk)
+    retained: set[str] = set()
+    if reconcile_snapshot:
+        # The snapshot and the daily feed share a catalog. Never overwrite
+        # delivery provenance or let either stale-row sweep delete an arrival.
+        independent = Q(acquisition_layer=SUBSTACK_RSS_LAYER) | Q(
+            catalog_item__ranking_features__author_rss_owner=str(author.pk)
+        )
+        if snapshot_at is not None and timezone.is_aware(snapshot_at):
+            # Legacy arrivals predate the ownership marker. A snapshot made
+            # before their admission cannot disprove them.
+            independent |= Q(acquisition_layer="native_rss", created_at__gt=snapshot_at)
+        retained = set(
+            AuthorArticle.objects.filter(independent, author=author).values_list("url_hash", flat=True)
+        )
+        if retained:
+            normalized_entries = [entry for entry in normalized_entries if entry["url_hash"] not in retained]
+            seen_hashes.difference_update(retained)
     if append_only and seen_hashes:
         # Public RSS intake must not inspect private library saves or refresh any
         # pre-existing metadata, bylines, editorial decisions or evidence rows.
@@ -1468,7 +1505,7 @@ def upsert_author_articles(
         normalized_entries = [entry for entry in normalized_entries if entry["url_hash"] in seen_hashes]
     if not normalized_entries:
         if reconcile_snapshot:
-            _reconcile_author_article_snapshot(author, seen_hashes)
+            _reconcile_author_article_snapshot(author, seen_hashes | retained)
             total_count = AuthorArticle.objects.filter(author=author).count()
             if author.article_count != total_count:
                 author.article_count = total_count
@@ -1512,7 +1549,7 @@ def upsert_author_articles(
         # Edge/backend enrichment sends an authoritative bibliography snapshot, not a
         # pagination slice. Rows absent from that snapshot are stale healed noise and must not
         # survive forever in PostgreSQL. Incremental callers leave reconcile_snapshot=False.
-        _reconcile_author_article_snapshot(author, seen_hashes)
+        _reconcile_author_article_snapshot(author, seen_hashes | retained)
 
     total_count = AuthorArticle.objects.filter(author=author).count()
     if author.article_count != total_count:
@@ -1679,7 +1716,7 @@ def resolve_or_upsert_author(
     # otherwise overwrite that profile. Curated seed migration aliases are handled
     # only inside the trusted seeder path.
     same_as_match = _find_by_same_as_urls(norm_same_as)
-    if same_as_match is not None:
+    if same_as_match is not None and same_as_match.normalized_name == norm_name:
         updated = _apply_author_updates(same_as_match, **update_kwargs)
         _maybe_attach_identity(updated)
         other_ids = tuple(

@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from django.db import transaction
 from django.utils import timezone
 from ninja import Query, Router, Schema, Status
 from ninja.security.base import AuthBase
@@ -17,6 +18,7 @@ from apps.accounts.auth import ClerkBearerAuth, _extract_header, _get_worker_sha
 from apps.accounts.models import UserProfile
 from apps.discovery.api import optional_clerk_auth
 from apps.discovery.author_enrichment import enrich_author
+from apps.discovery.author_provenance import screen_author_snapshot
 from apps.discovery.models import (
     ArticleDiscoveryEvidence,
     AuthorProfile,
@@ -27,6 +29,7 @@ from apps.discovery.registry import (
     DEFAULT_AUTHOR_PAGE_SIZE,
     MAX_AUTHOR_PAGE_SIZE,
     VALID_AUTHOR_CONTENT_KINDS,
+    AuthorIdentityConflict,
     build_unmatched_author_payload,
     get_author_articles_page,
     get_author_registry_payload,
@@ -190,6 +193,8 @@ class AuthorColdStartCatalogCandidatesResponseSchema(Schema):
 
 
 class AuthorArticleUpsertSchema(Schema):
+    author_name: str | None = None
+    byline_authors: list[str] | None = None
     title: str = Field(min_length=1, max_length=500)
     url: str = Field(min_length=1, max_length=2000)
     summary: str | None = None
@@ -213,6 +218,7 @@ class AuthorSourceFeedUpsertSchema(Schema):
 
 
 class AuthorUpsertRequestSchema(Schema):
+    cached_at: datetime | None = None
     author_id: UUID | None = None
     display_name: str = Field(min_length=1, max_length=255)
     domain: str = ""
@@ -660,11 +666,21 @@ def resolve_author(
 @router.post(
     "/upsert",
     auth=worker_or_clerk_auth,
-    response={200: AuthorRegistryResponseSchema, 400: ErrorResponseSchema},
+    response={200: AuthorRegistryResponseSchema, 400: ErrorResponseSchema, 409: ErrorResponseSchema},
     operation_id="upsertAuthorRegistry",
 )
 def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     """Sync/write endpoint for Edge Worker -> PostgreSQL Author Registry SSOT."""
+    try:
+        with transaction.atomic():
+            return _apply_author_snapshot(screen_author_snapshot(payload))
+    except AuthorIdentityConflict:
+        return Status(409, ErrorResponseSchema(
+            code="author_identity_unverified", message="Unable to verify ownership of this author snapshot."
+        ))
+
+
+def _apply_author_snapshot(payload: AuthorUpsertRequestSchema):
     clean_personal_website = (payload.personal_website or "").strip()
     clean_profile_url = (payload.profile_url or "").strip()
     clean_profile_slug = (payload.profile_slug or "").strip()
@@ -749,11 +765,6 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     if snapshot_update_fields:
         author.save(update_fields=[*snapshot_update_fields, "updated_at"])
 
-    # The authoritative same_as snapshot is now in place: any stale same-name profile whose
-    # first-party identity URLs overlap it is the same person under an older representation
-    # and must be merged away rather than survive as a duplicate in the unified directory.
-    merge_identity_overlap_duplicates(author)
-
     authoritative_identity_ids: set[UUID] = set()
 
     def record_identity_conflict() -> None:
@@ -777,6 +788,8 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 authoritative_snapshot=True,
             )
             authoritative_identity_ids.add(identity_row.id)
+        except AuthorIdentityConflict:
+            raise
         except ValueError:
             record_identity_conflict()
 
@@ -796,6 +809,26 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 authoritative_snapshot=True,
             )
             authoritative_identity_ids.add(identity_row.id)
+        except AuthorIdentityConflict:
+            # A new independent bibliography can still be admitted when
+            # only an unrelated external alias conflicts. Never replace
+            # existing identities or use that URL as evidence for a work.
+            alias_domain = normalize_domain(clean_identity_url)
+            if (
+                not resolution.created
+                or not payload.articles
+                or not norm_domain
+                or alias_domain == norm_domain
+                or any(
+                    normalize_domain(work.url) != norm_domain
+                    or normalize_domain(work.evidence_url) == alias_domain
+                    for work in payload.articles
+                )
+            ):
+                raise
+            author.same_as_urls = [url for url in author.same_as_urls if url != clean_identity_url]
+            author.save(update_fields=["same_as_urls", "updated_at"])
+            record_identity_conflict()
         except ValueError:
             record_identity_conflict()
 
@@ -817,8 +850,15 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
                 authoritative_snapshot=True,
             )
             authoritative_identity_ids.add(identity_row.id)
+        except AuthorIdentityConflict:
+            raise
         except ValueError:
             record_identity_conflict()
+
+    # The authoritative same_as snapshot is now in place: any stale same-name profile whose
+    # first-party identity URLs overlap it is the same person under an older representation
+    # and must be merged away rather than survive as a duplicate in the unified directory.
+    merge_identity_overlap_duplicates(author)
 
     # Identity snapshots remain authoritative. Substack bibliographies are
     # rolling windows, so reconciliation protects their older works separately.
@@ -832,6 +872,7 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
         [a.model_dump() for a in payload.articles],
         acquisition_layer=payload.enrichment_layer.strip() or "edge_sync",
         reconcile_snapshot=True,
+        snapshot_at=payload.cached_at,
     )
 
     response_payload = get_author_registry_payload(author, domain=norm_domain)
