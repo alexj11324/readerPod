@@ -16,3 +16,5 @@
 - [x] D8 covers concurrent consumers, spacing by platform, server delays, origin isolation and a terminal receipt without paid fallback.
 
 - [x] D9 identifies the byte limits, overflow evidence, empty prefix handling and validator guarantees independently of source domain.
+
+- [x] D10 distinguishes pollable URLs from provenance and checks equivalent XML formatting with negative controls.

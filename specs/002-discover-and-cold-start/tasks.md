@@ -174,4 +174,6 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 
 - [x] D9 [US2] Share bounded scheduled feed reads, test complete-entry recovery, UTF-8 boundaries, invalid responses and incremental acknowledgment.
 
+- [ ] D10 [US2] Derive source eligibility in one place and validate the canonical feed representation. Verify both directory routes and real RSS metadata without replaying production.
+
 The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.
