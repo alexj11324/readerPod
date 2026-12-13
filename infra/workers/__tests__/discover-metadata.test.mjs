@@ -679,3 +679,50 @@ describe("Discover persistent metadata enrichment queue", () => {
   });
 
 });
+
+it("metadata uses the feed permalink without changing the deduplication key",async t=>{
+  const bucket=makeCasMemoryR2Bucket(), queue=makeMemoryQueue();
+  const url="https://journal.example.org/2026/12/news";
+  const item=catalogItem(url,{feed_trailing_slash:true});
+  const env={CONTENT_BUCKET:bucket,IMPORT_QUEUE:queue};
+  const run=new Date().toISOString().slice(0,10);
+  const result=await prepareDiscoverMetadataTasks(env,[item],run);
+  await bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({version:1,daily_run_date:run,items:[item]}));
+  await result.send();
+  const task=queue.messages()[0].items[0];
+  assert.equal(task.task_key,await sha256Hex("discover-metadata-v1:"+url));
+  assert.equal(task.canonical_url,url);
+  assert.equal(task.feed_trailing_slash,true);
+  const seen=[];
+  t.mock.method(globalThis,"fetch",async input=>{
+    seen.push(typeof input==="string"?input:input.url||String(input));
+    return new Response('<html><head><title>Updated title from the same page</title></head><body><p>Open article</p></body></html>',{headers:{"Content-Type":"text/html"}});
+  });
+  const message={body:queue.messages()[0],attempts:1,ack(){this.done=true;},retry(){this.retryIssued=true;}};
+  await handleDiscoverMetadataEnrichQueue([message],env);
+  assert.equal(message.done,true);
+  assert.deepEqual(seen,[url+"/"]);
+  const stored=JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items;
+  assert.equal(stored[0].canonical_url,url);
+});
+
+it("metadata will not follow a publisher address from HTTPS to HTTP",async t=>{
+  const bucket=makeCasMemoryR2Bucket(),queue=makeMemoryQueue();
+  const url="https://journal.example.org/feature";
+  const item=catalogItem(url);
+  const env={CONTENT_BUCKET:bucket,IMPORT_QUEUE:queue};
+  const run=new Date().toISOString().slice(0,10);
+  const work=await prepareDiscoverMetadataTasks(env,[item],run);
+  await bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({version:1,daily_run_date:run,items:[item]}));
+  await work.send();
+  const requested=[];
+  t.mock.method(globalThis,"fetch",async target=>{
+    requested.push(String(target.url??target));
+    return new Response(null,{status:301,headers:{Location:"http://journal.example.org/feature/"}});
+  });
+  const job={body:queue.messages()[0],attempts:1,ack(){this.done=true;},retry(){this.retryIssued=true;}};
+  await handleDiscoverMetadataEnrichQueue([job],env);
+  assert.deepEqual(requested,[url]);
+  assert.equal(job.done,true);
+  assert.equal(JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items[0].metadata_enrichment_state,"access_restricted");
+});

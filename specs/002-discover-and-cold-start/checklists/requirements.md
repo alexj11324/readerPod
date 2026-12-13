@@ -25,4 +25,4 @@
 
 - [x] D14 distinguishes shared sources from personal profiles, defines independent evidence, preserves incremental ownership and identifies the sole terminal refusal.
 
-- [ ] D15 preserves publisher HTTPS paths, bounds equivalent address changes and protects payment, identity and access policy.
+- [x] D15 preserves publisher HTTPS paths, bounds equivalent address changes and protects payment, identity and access policy.

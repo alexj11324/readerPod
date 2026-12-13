@@ -203,8 +203,8 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
     });
     return saved ? "saved" : "changed";
   };
-  const domain = scheduled?.item.source_domain;
-  const origin = await inspectRecoveryOrigin(url, env, false, domain);
+  const publisher = { sourceDomain: scheduled?.item.source_domain, feedTrailingSlash: scheduled?.item.feed_trailing_slash };
+  const origin = await inspectRecoveryOrigin(url, env, { ...publisher, stage: "recovery" });
   if (origin.reason === "public_full") return publish(origin.article);
   if (origin.reason === "stop") return "not_recoverable";
   const previous = await bucket.get(PREFIX + "recent/" + digest);
@@ -246,7 +246,7 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
     let expectedWords = origin.expectedWords;
     if (origin.reason === "marked") {
       // Provider HTML alone can never override a contrary publisher declaration.
-      const confirmation = await inspectRecoveryOrigin(url, env, true, domain);
+      const confirmation = await inspectRecoveryOrigin(url, env, { ...publisher, stage: "confirm" });
       if (confirmation.reason === "public_full") {
         return (confirmation.article.quality_signals?.word_count ?? 0) >= expectedWords * 0.85
           ? publish(confirmation.article) : "failed_verification";

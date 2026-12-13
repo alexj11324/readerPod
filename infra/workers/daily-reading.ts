@@ -30,7 +30,9 @@ import {
 import type { WebExtractResponse } from "./extract";
 
 type Stage = "free" | "recovery";
-type Item = DiscoverCatalogArticle;
+// Only the active publisher directory may establish a direct relationship.
+// A reviewed link supplied by a third-party curator has no alias authority.
+type Item = DiscoverCatalogArticle & { direct_publisher?: boolean };
 export type DailyReadingJob =
   | AuthorFeedJob
   | { kind: "discover_cycle"; day: string }
@@ -176,7 +178,9 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
     if (seen.has(url)) continue;
     // A suppressed daily item must not return through a historical alias.
     seen.add(url);
-    if (canReadLink(item, env) && sources(item)) items.push({ ...item, acquisition_lane: "daily" });
+    if (!canReadLink(item, env)) continue;
+    const direct = sources(item, true);
+    if (direct || sources(item)) items.push({ ...item, acquisition_lane: "daily", direct_publisher: direct });
   }
   const carried = (previous?.deferred ?? []).filter(i => !seen.has(i.canonical_url) &&
     Date.now() - Date.parse(i.carried_from || "") < 7 * 86400_000);
@@ -184,7 +188,8 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   for (const item of carried) {
     if (stillValid.has(item.canonical_url)) {
       seen.add(item.canonical_url);
-      items.push(item);
+      // The directory may have changed after an earlier day's deferral.
+      items.push({ ...item, direct_publisher: sources(item, true) });
     }
   }
   // Independent lanes prevent a large import from exhausting new-work slots.
@@ -273,7 +278,11 @@ async function freeReading(env: DailyEnv, item: Item, attempt: number) {
   // Revalidate yesterday's proofs even during the two-hour expiration overlap.
   if (existing && recentlyVerified(existing.uploaded) &&
       validPublicText(await existing.json<WebExtractResponse>().catch(() => null), url)) return "cached";
-  const origin = await inspectRecoveryOrigin(url, env, false, item.source_domain);
+  const origin = await inspectRecoveryOrigin(url, env, {
+    stage: "free",
+    sourceDomain: item.catalog_source_id || item.direct_publisher ? item.source_domain : undefined,
+    feedTrailingSlash: item.feed_trailing_slash,
+  });
   if (origin.reason === "public_full") {
     if (existing && !existing.etag) throw new Error("missing_proof_etag");
     const saved = await bucket.put(key, JSON.stringify(origin.article), {
@@ -385,7 +394,7 @@ async function publish(
     const enriched = words >= 200 ? { word_count: words, reading_time_minutes: Math.ceil(words / 225) } : {};
     // Answers remain private to the ingestion ledger. No text or paid provider
     // response is copied into the serving index.
-    candidates.push({ ...item, ...enriched, jev_answers: undefined });
+    candidates.push({ ...item, ...enriched, jev_answers: undefined, direct_publisher: undefined, feed_trailing_slash: undefined });
   }
   // Independent sources must not withhold the verified media release when
   // PostgreSQL cannot recheck a supplemental row. Retry the missing verification

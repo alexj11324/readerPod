@@ -184,6 +184,6 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 
 - [x] D14 [US2] Guard author ownership before snapshot writes, record deterministic refusals, and verify that incremental RSS works survive stale reconciliation.
 
-- [ ] D15 [US2] Preserve first-party feed permalinks and validate exact public publisher aliases without altering stored identity. Verify the bounded redirects, free and paid paths, and released body keys.
+- [x] D15 [US2] Preserve first-party feed permalinks and validate exact public publisher aliases without altering stored identity. Verify the bounded redirects, free and paid paths, and released body keys.
 
 The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.
