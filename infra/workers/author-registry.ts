@@ -261,6 +261,7 @@ export function authorResolveEnvironmentForQueueTrigger<
     FIRECRAWL_API_KEY?: string;
     CF_AIG_TOKEN?: string;
     CF_AIG_FIRECRAWL_PROVIDER?: string;
+    AUTHOR_QUEUE_FIRECRAWL_ENABLED?: string;
     AI?: JevEnv["AI"];
     TYPESAFE_API_KEY?: string;
   },
@@ -269,7 +270,11 @@ export function authorResolveEnvironmentForQueueTrigger<
   trigger?: string,
   options?: { disablePaidFallback?: boolean }
 ): TEnv {
-  if (trigger !== "cold_start" && options?.disablePaidFallback !== true) return env;
+  if (trigger !== "cold_start" && options?.disablePaidFallback !== true) {
+    // Keep Jev and the free profile sources available without spending article credits.
+    return env.AUTHOR_QUEUE_FIRECRAWL_ENABLED === "false"
+      ? { ...env, FIRECRAWL_API_KEY: "", CF_AIG_FIRECRAWL_PROVIDER: "" } : env;
+  }
   const sanitized = { ...env, FIRECRAWL_API_KEY: "", CF_AIG_TOKEN: "", CF_AIG_FIRECRAWL_PROVIDER: "" };
   // Ordinary cold-start excludes paid scraping. Explicit free-only validation
   // also removes both Jev transports from this job's isolated environment.

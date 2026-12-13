@@ -1,5 +1,6 @@
 import { readingFilter } from "./public-reading";
 import { runReadingJob, type ReadingJob } from "./discover-reading";
+import { runFirecrawlOperator, type FirecrawlOperatorJob } from "./firecrawl-recovery";
 import { runEditorialBackfill, type EditorialBackfillMessage } from "./editorial-backfill";
 import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registry";
 import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
@@ -172,6 +173,9 @@ export interface Env
   CF_AIG_TOKEN?: string;
   CF_AIG_BYOK_ALIAS?: string;
   CF_AIG_FIRECRAWL_PROVIDER?: string;
+  FIRECRAWL_RECOVERY_ALIASES?: string;
+  FIRECRAWL_RECOVERY_DAILY_CAP?: string;
+  AUTHOR_QUEUE_FIRECRAWL_ENABLED?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
   AI_GATEWAY_MODEL?: string;
   FISH_TTS_MODEL?: string;
@@ -3472,6 +3476,7 @@ export default {
       | IngestionQueueMessage
       | JevRefreshMessage
       | ReadingJob
+      | FirecrawlOperatorJob
       | EditorialBackfillMessage
       | AuthorSyncMessage
       | AuthorJevMessage
@@ -3506,6 +3511,14 @@ export default {
         } catch {
           message.retry({ delaySeconds: Math.min(900, 60 * message.attempts) });
         }
+      } else if (body?.kind === "firecrawl_credit_check" || body?.kind === "public_article_recovery") {
+        // Operator-only. Avoid replaying a potentially billable call on ambiguous failures.
+        try {
+          await runFirecrawlOperator(env, message.body as FirecrawlOperatorJob);
+        } catch {
+          console.warn("firecrawl_operator_failed", body.kind);
+        }
+        message.ack();
       } else if (body?.kind === "discover_reading" || body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
           body?.kind === "author_catalog_jev" || body?.kind === "editorial_backfill") {
         try {

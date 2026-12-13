@@ -69,3 +69,7 @@ ReaderPod's Matter-first Discover experience requires a sustainable, legally com
 
 - **Positive**: Drops shared Discover API spend to `$1.41–$2.90/mo` (capped at `$5/mo`), eliminates `$0`-disguised background AI burn and vector-DB coupling, honors publisher/platform legal boundaries, and keeps all on-demand Reader/Folio/Translation/TTS/STT features intact.
 - **Trade-offs**: Cold-start Discover displays original-language titles/descriptions rather than auto-translated cards; live Jev quality/cost numbers require a funded `TYPESAFE_API_KEY` before flipping from SQL rule fallback to live Jev inference.
+
+### Operator-only credit use for verified public extraction (#11, 2026-12-13)
+
+The Discover schedule, ranking, opens and diagnostics continue to make zero paid extraction calls. A separate operator message may recover one explicitly free but incompletely parsed public article by catalog digest. The operator must supply the current UTC day. Require the existing cost kill switch and action limit, a cross-alias daily cap and a conditional reservation before any scrape. Check team balances through Gateway BYOK. Change credentials only for exhausted credits. Never retry a publisher refusal, rate limit, timeout or uncertain execution using a different key. The dedicated alias list is isolated from other products. Keep the default import fallback off.
