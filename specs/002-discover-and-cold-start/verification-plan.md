@@ -57,3 +57,7 @@ The Economist section probes returned 402 and NYT section requests were denied. 
 Regression for #11: serve an alternate feed identity from an indexed lookup. Simulate slow directory reads without changing the user signal deadline or accepting a missing lifecycle response.
 
 Simulate one working and one failing publisher. Replay failures only, confirm successful items are never rescored and verify HTTP and empty-feed diagnostics. Verify sync success receipts after production intake.
+
+Replay public indexes from eleven publishers and test mismatched hosts, redirects, stale results, fake authorship and withdrawal. Verify scoped production reports and sync receipts independently of daily serving. Disable through source lifecycle for rollback.
+
+Initial external index test (2026-12-13 UTC) returned 106 distinct links from 11 domains under a ten-per-domain cap. A successful link check confirms an observed destination, not a successful page read or rights to redistribute. Reuters, AP and CNBC shorteners returned direct publisher locations. Google News returned opaque wrappers and was excluded. Publisher homepages, sitemaps and article HTML are not used by this route.

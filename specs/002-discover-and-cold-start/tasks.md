@@ -127,3 +127,5 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 - [x] Verify alias resolution and bounded background read timeouts under #11.
 
 - [x] Check selective retry, invalid parent rejection and failed-only reports.
+
+- [x] Verify live index links, publisher binding, freshness, no destination fetch, scope isolation, fallback and sync.

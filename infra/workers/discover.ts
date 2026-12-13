@@ -1,3 +1,4 @@
+import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain } from "./publication-index";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import {
   computeCompositeAuthorId,
@@ -111,6 +112,7 @@ export type RankingEngineName = "jev_system_one" | "sql_rules_hybrid";
 
 export type DiscoverSourceAdapter =
   | "rss"
+  | "publication_index"
   | "hn_api"
   | "hn_algolia"
   | "apple_podcasts_episodes"
@@ -2553,6 +2555,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
   },
   ...PUBLISHER_FEEDS,
+  ...PUBLICATION_INDEXES,
 ];
 
 const TRACKING_QUERY_PARAMS = new Set([
@@ -3667,7 +3670,7 @@ interface HnStoryLike {
   created_at_i?: number;
 }
 
-function buildHnCatalogItem(
+function buildCuratedLinkItem(
   story: HnStoryLike,
   source: DiscoverSourceDef,
   nowIso: string
@@ -3759,7 +3762,7 @@ async function fetchHackerNewsTopSource(
       })
     );
     const items = stories
-      .map((story) => (story ? buildHnCatalogItem(story, source, nowIso) : null))
+      .map((story) => (story ? buildCuratedLinkItem(story, source, nowIso) : null))
       .filter((item): item is DiscoverCatalogArticle => Boolean(item));
     return { source, items, ok: items.length > 0 };
   } catch {
@@ -3789,7 +3792,7 @@ async function fetchHackerNewsAlgoliaSource(
     const hits = Array.isArray(payload.hits) ? payload.hits : [];
     const items = hits
       .slice(0, resolveDiscoverSourceItemBudget(source))
-      .map((hit) => buildHnCatalogItem(hit, source, nowIso))
+      .map((hit) => buildCuratedLinkItem(hit, source, nowIso))
       .filter((item): item is DiscoverCatalogArticle => Boolean(item));
     return { source, items, ok: items.length > 0 };
   } catch {
@@ -3814,6 +3817,17 @@ async function fetchSingleFeed(
 }> {
   if (source.isActive === false) {
     return { source, items: [], ok: false };
+  }
+  if (source.adapter === "publication_index") {
+    const result = await readPublicationLinks(source, nowIso, resolveDiscoverSourceItemBudget(source), DISCOVER_READER_USER_AGENT);
+    const items = new Map<string, DiscoverCatalogArticle>();
+    for (const link of result.links) {
+      const item = buildCuratedLinkItem({
+        title: link.title, url: link.url, time: Date.parse(link.observed) / 1000,
+      }, source, nowIso);
+      if (item) items.set(item.canonical_url, item);
+    }
+    return { source, items: [...items.values()], ok: items.size > 0, failure: result.failure ?? "no_eligible_items" };
   }
   if (source.adapter === "hn_api") {
     return fetchHackerNewsTopSource(source, nowIso);
@@ -3928,6 +3942,16 @@ export function mergeDiscoverSourceDirectories(
   for (const row of postgresSources) {
     const key = normalizeDiscoverDirectoryFeedKey(row.feed_url);
     const fallback = merged.get(key);
+    // The database represents public indexes as curated lists. Keep their pinned
+    // endpoint and parser when applying operator withdrawal and budget settings.
+    if (fallback?.adapter === "publication_index") {
+      merged.set(key, {
+        ...fallback,
+        isActive: fallback.isActive !== false && row.is_active !== false && row.is_withdrawn !== true,
+        dailyCandidateBudget: Math.min(fallback.dailyCandidateBudget ?? 10, row.daily_candidate_budget || 10),
+      });
+      continue;
+    }
     merged.set(key, {
       slug: fallback?.slug || row.slug,
       name: row.name || fallback?.name || row.slug,
@@ -4033,7 +4057,7 @@ export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
   sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
-  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; retrySlugs?: ReadonlySet<string> }
+  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; indexedOnly?: boolean; retrySlugs?: ReadonlySet<string> }
 ): Promise<DiscoverCatalogSnapshot> {
   const startedAt = Date.now();
     const nowIso = new Date().toISOString();
@@ -4080,6 +4104,7 @@ export async function refreshDiscoverCatalog(
     const skippedInactiveSources: string[] = [];
     for (const src of directorySources) {
       if (options?.isolated && options.publisherFeedsOnly && src.validationProvenance !== PUBLISHER_FEED_AUDIT) continue;
+      if (options?.isolated && options.indexedOnly && src.validationProvenance !== INDEX_AUDIT) continue;
       if (options?.isolated && options.retrySlugs && !options.retrySlugs.has(src.slug)) continue;
       const lifecycle = lifecycleStates.get(src.feedUrl.trim().replace(/\/+$/, "").toLowerCase());
       const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
@@ -4283,7 +4308,7 @@ export async function refreshDiscoverCatalog(
       (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && activeSources.length >= 4);
     const preparedMetadataTasks =
       shouldEnrichMetadata && items.length > 0
-        ? await prepareDiscoverMetadataTasks(env, items, runDateUtc, ctx)
+        ? await prepareDiscoverMetadataTasks(env, items.filter(item => !isIndexedDomain(item.source_domain)), runDateUtc, ctx)
         : null;
 
     // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.

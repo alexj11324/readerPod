@@ -240,3 +240,6 @@ Include validated public business, science, world and culture feeds in the daily
 Directory reads must preserve author aliases and operator lifecycle flags at full catalog scale. Isolated refreshes must fail closed if the directory is unavailable.
 
 An operator must be able to retry only failed registered publisher feeds without reevaluating successful items or supplying arbitrary URLs.
+
+### Indexed publication discovery (#11)
+Include the remaining eleven publications via externally indexed public links. Only store a headline and verified HTTPS destination as content. Keep discovery time separate from publication time. Do not invent bylines, fetch destination HTML, use paid scraping or treat short URLs as canonical articles.

@@ -4,6 +4,7 @@
  * merely opens is not accepted as a validated source. Exits non-zero when any active source fails.
  */
 import { CURATED_DISCOVER_SOURCES, DISCOVER_READER_USER_AGENT, fetchWithoutCleartextRedirects, parseXWorkMindRankingsHtml } from "../workers/discover.ts";
+import { readPublicationLinks } from "../workers/publication-index.ts";
 import { parseCanonicalFeed } from "../workers/feed-parser.ts";
 
 const args = new Set(process.argv.slice(2));
@@ -80,7 +81,11 @@ async function validateSource(source) {
   const started = Date.now();
   try {
     let detail;
-    if (source.adapter === "hn_api") detail = await validateHnApi(source);
+    if (source.adapter === "publication_index") {
+      const result = await readPublicationLinks(source, new Date().toISOString(), 2, DISCOVER_READER_USER_AGENT);
+      if (!result.links.length) throw new Error(result.failure);
+      detail = { item_count: result.links.length, sample_url: result.links[0].url, format: result.provider };
+    } else if (source.adapter === "hn_api") detail = await validateHnApi(source);
     else if (source.adapter === "hn_algolia") detail = await validateHnAlgolia(source);
     else if (source.adapter === "apple_podcasts_episodes") detail = await validateApplePodcasts(source);
     else if (source.adapter === "xworkmind_ranking") detail = await validateXWorkMind(source);
