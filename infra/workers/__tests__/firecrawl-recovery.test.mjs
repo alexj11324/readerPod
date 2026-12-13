@@ -76,7 +76,7 @@ function setup(t) {
   const f = {store,calls,origins,source,env,item,catalog,put,html:page(),
     run:(j=job)=>runFirecrawlOperator(env,j), balance:()=>usage(10), scrape:()=>full(page(22))};
   t.mock.method(globalThis,"fetch",async (target,init)=>{
-    if(target==="https://backend.example/v1/discover/catalog/source-directory") return Response.json({sources:[source]});
+    if(target==="https://backend.example/v1/discover/catalog/source-directory") return f.directory?.() ?? Response.json({sources:[source]});
     if(target.startsWith("https://aeon.co/")) {
       origins.push({target,init});
       return f.deny?new Response(null,{status:f.deny}):new Response(f.html,{headers:{"content-type":"text/html"}});
@@ -148,6 +148,51 @@ test("a plan ranks only missing high scores within the shared limit and has no b
   assert.equal(f.calls.length,0);
   assert.equal(f.origins.length,0);
   assert.deepEqual(await f.store.get(prefix+day+"/reservations.json").json(),["prior"]);
+});
+
+test("preview and free reading agree on suppressed, syndicated and duplicate links",async t=>{
+  const f=setup(t);
+  const cross={...f.item,source_slug:"curator",canonical_url:url+"-cited"};
+  const muted={...f.item,jev_triage_action:"suppress_from_discover",canonical_url:url+"-muted"};
+  const missing={...cross,canonical_url:url+"-not-cached"};
+  f.catalog([f.item,muted,cross,cross,missing]);
+  const queued=[];
+  f.env.IMPORT_QUEUE={sendBatch:async jobs=>queued.push(...jobs)};
+  f.env.CONTENT_BUCKET.list=async()=>({objects:[{key:readingKey(cross.canonical_url),uploaded:new Date()}],truncated:false});
+  await runReadingJob(f.env,{kind:"discover_reading"});
+  assert.deepEqual(queued.map(j=>j.body.urls[0]),[url,cross.canonical_url,missing.canonical_url]);
+  await f.run({kind:"public_article_recovery_plan",day});
+  const plan=await f.store.get(prefix+day+"/plan.json").json();
+  assert.equal(plan.reviewed,queued.length);
+  assert.equal(plan.cached,1);
+  assert.equal(plan.missing,2);
+  assert.equal(plan.source_excluded,1);
+  assert.equal(plan.prior_version+plan.high_value+plan.below_gate+plan.source_excluded,plan.missing);
+  assert.deepEqual(plan.candidates.map(c=>c.digest),[digest]);
+  assert.equal(f.calls.length,0);
+});
+
+test("a failed directory read cannot pretend there are zero articles or authorize spend",async t=>{
+  const f=setup(t);
+  const plan={kind:"public_article_recovery_plan",day};
+  const key=prefix+day+"/plan.json";
+  f.env.CONTENT_BUCKET.list=async()=>({objects:[],truncated:false});
+  let reads=0;
+  f.directory=()=>++reads===2 ? Response.json({sources:[f.source]}) : new Response("",{status:503});
+  await f.run(plan);
+  assert.equal(reads,2);
+  assert.equal((await f.store.get(key).json()).reviewed,1);
+  await f.run(plan);
+  const failed=await f.store.get(key).json();
+  assert.equal(reads,4);
+  assert.equal(failed.error,"source_directory_unavailable");
+  assert.equal(failed.reviewed,undefined);
+  assert.deepEqual(failed.candidates,[]);
+  await f.run();
+  assert.equal(reads,5);
+  assert.ok(f.store.has(prefix+day+"/outcomes/source_directory_unavailable/"+digest));
+  assert.equal(f.calls.length,0);
+  assert.equal(f.origins.length,0);
 });
 
 test("skip empty teams, switch once on explicit 402 and verify raw HTML before publication",async t=>{

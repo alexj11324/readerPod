@@ -8,6 +8,10 @@ import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle } from "./publ
 
 export type ReadingJob = { kind: "discover_reading"; urls?: string[]; audit?: boolean };
 
+export function reviewedReadingItem(item: DiscoverCatalogSnapshot["items"][number]) {
+  return item.jev_triage_action !== "suppress_from_discover" && reviewedArticle(item.canonical_url);
+}
+
 // Only the internal queue can request a dry run. Do not grant a serving exception,
 // store the response, or follow tracking links while diagnosing origin failures.
 const diagnosticHosts = new Set([
@@ -128,8 +132,7 @@ export async function runReadingJob(env: DiscoverEnv, job: ReadingJob) {
   if (!job.urls) {
     const catalog = await (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.json<DiscoverCatalogSnapshot>();
     if (!catalog) throw new Error("reading_catalog_missing");
-    const urls = [...new Set(catalog.items.filter(i => i.jev_triage_action !== "suppress_from_discover" &&
-      reviewedArticle(i.canonical_url)).map(i => i.canonical_url))];
+    const urls = [...new Set(catalog.items.filter(reviewedReadingItem).map(i => i.canonical_url))];
     const keys = new Set(urls.map(readingKey));
     let cursor: string | undefined;
     do {

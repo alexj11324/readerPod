@@ -10,7 +10,7 @@ import {
 } from "./discover";
 import { fetchDiscoverCatalogSourceDirectory } from "./discover-catalog-sync";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
-import { inspectPublicHtml, inspectRecoveryOrigin } from "./discover-reading";
+import { inspectPublicHtml, inspectRecoveryOrigin, reviewedReadingItem } from "./discover-reading";
 import { evaluatePaywallPolicy, type WebExtractResponse } from "./extract";
 import { JEV_ARTICLE_INTEL_VERSION, evaluateDiscoverArticleJevAnswers, matchesCatalogJevEvidence } from "./jev";
 import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle } from "./public-reading";
@@ -146,6 +146,7 @@ function dailyLimit(env: RecoveryEnv) {
 
 async function activeSourceCheck(env: RecoveryEnv) {
   const rows = await fetchDiscoverCatalogSourceDirectory(env);
+  if (!rows.length) return null;
   // Embedded and database slugs can differ. Require an active feed in both.
   const active = new Set(rows.filter(r => r.is_active === true && r.is_withdrawn === false).map(r => r.feed_url));
   const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
@@ -167,7 +168,14 @@ async function previewRecovery(env: RecoveryEnv, bucket: R2Bucket, day: string) 
   const reservations = await (await bucket.get(prefix + "reservations.json"))?.json<string[]>() ?? [];
   if (!Array.isArray(reservations)) throw new Error("invalid_recovery_ledger");
   const remaining = Math.max(0, dailyLimit(env) - reservations.length);
-  const active = await activeSourceCheck(env);
+  // A cold Django read can time out. Only repeat the read-only directory lookup.
+  const active = await activeSourceCheck(env) ?? await activeSourceCheck(env);
+  if (!active) {
+    await bucket.put(prefix + "plan.json", JSON.stringify({
+      checked_at: new Date().toISOString(), error: "source_directory_unavailable", candidates: [],
+    }));
+    return;
+  }
   const fresh = new Set<string>();
   let cursor: string | undefined;
   do {
@@ -177,14 +185,14 @@ async function previewRecovery(env: RecoveryEnv, bucket: R2Bucket, day: string) 
   } while (cursor);
   const seen = new Set<string>();
   const ranked: {digest: string; score: number}[] = [];
-  let cached = 0, priorVersion = 0;
+  let cached = 0, priorVersion = 0, sourceExcluded = 0;
   for (const item of catalog.items) {
-    const url = item.canonical_url;
-    if (!reviewedArticle(url) || !active(item) || evaluatePaywallPolicy(url, env).decision !== "open") continue;
-    const key = readingKey(url);
+    if (!reviewedReadingItem(item)) continue;
+    const key = readingKey(item.canonical_url);
     if (seen.has(key)) continue;
     seen.add(key);
     if (fresh.has(key)) { cached++; continue; }
+    if (!active(item) || evaluatePaywallPolicy(item.canonical_url, env).decision !== "open") { sourceExcluded++; continue; }
     if (item.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION) { priorVersion++; continue; }
     if (await qualifiesForRecovery(item)) {
       ranked.push({ digest: key.slice(READING_PREFIX.length), score: item.jev_composite_score! });
@@ -200,7 +208,8 @@ async function previewRecovery(env: RecoveryEnv, bucket: R2Bucket, day: string) 
   if (day !== today() || (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.etag !== snapshot.etag) return;
   await bucket.put(prefix + "plan.json", JSON.stringify({
     checked_at: new Date().toISOString(), catalog_at: catalog.generated_at, reviewed: seen.size,
-    cached, missing: seen.size - cached, prior_version: priorVersion, high_value: ranked.length,
+    cached, missing: seen.size - cached, source_excluded: sourceExcluded, prior_version: priorVersion,
+    below_gate: seen.size - cached - sourceExcluded - priorVersion - ranked.length, high_value: ranked.length,
     remaining, candidates,
   }));
 }
@@ -219,8 +228,10 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
   if (!await qualifiesForRecovery(item)) return "jev_ineligible";
   const url = item.canonical_url;
   if (evaluatePaywallPolicy(url, env).decision !== "open") return "policy";
-  const active = async () => (await activeSourceCheck(env))(item);
-  if (!await active()) return "inactive_source";
+  const active = async () => (await activeSourceCheck(env))?.(item);
+  const state = await active();
+  if (state === undefined) return "source_directory_unavailable";
+  if (!state) return "inactive_source";
 
   const publish = async (article: WebExtractResponse) => {
     if (!await active() || (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.etag !== snapshot.etag) return "changed";
