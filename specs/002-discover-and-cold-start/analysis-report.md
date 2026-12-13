@@ -20,3 +20,5 @@ D10 closes FR-020 path 11 on both sides of scheduled media intake. Directory eli
 - FR-020.12 → D11 → recent reading-candidates contract. The settled run controls only the next recent allocation. Explicit origin denials remain terminal. Server-side ordering precedes the page limit, so no client rescan or increase in classification budget is needed.
 
 - FR-020.13–14 → D12–D13 → evidence ownership and RSS-only source contract. No service consumes newly broadened access or spending permission. The same decision is checked at multiple trust boundaries. Feed metadata continues without granting permission to read an article page.
+
+D14 extends FR-020 and the free refresh contract to distinguish the owner of a profile from the publisher of a feed. Retrying the same shared homepage cannot supply new evidence. Durable refusal and successful write receipts have separate meanings. The snapshot owns only its replaceable works, independent of arrival time at the queue consumer.

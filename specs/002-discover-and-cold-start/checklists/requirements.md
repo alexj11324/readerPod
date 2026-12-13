@@ -22,3 +22,5 @@
 - [x] D11 specifies the triggering evidence, renewal, automatic release, bounded page semantics, unchanged provenance checks and failure behavior.
 
 - [x] D12 and D13 define the assessed fields, allowed presentation changes, platform signals, disallowed automation, old work, failure behavior and proof obligations.
+
+- [x] D14 distinguishes shared sources from personal profiles, defines independent evidence, preserves incremental ownership and identifies the sole terminal refusal.

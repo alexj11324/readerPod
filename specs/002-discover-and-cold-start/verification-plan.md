@@ -151,3 +151,7 @@ Prove the threshold, duplicate handling, mixed outcomes, missing receipts, incid
 ### D12 and D13 · End-to-end eligibility
 
 Exercise asynchronous title and summary updates including missing descriptions, unchanged and revised feeds, replayed metadata and legitimate changes to display assets. Prove that skipped items remain accounted for, require zero page downloads and cannot enter recovery. Exercise direct and custom Substack feeds, empty and 304 responses, old queued tasks, redirects, author attribution and negative lookalikes. Verify the declared custom channels using public RSS only. After deploy, check the actual feed, complete public reading and removal of newly classified RSS-only hosts without replaying a production job or historical purchases.
+
+### D14 · Shared publication identity
+
+Use an isolated PostgreSQL registry to submit two different writers using the same homepage and site-wide feed. Cover an occupied root with twelve unsigned works, its duplicate, a Substack feed with zero works, root aliases, an independent profile with verified work and ordinary snapshot pruning. Verify that neither owner, editorial data nor library saves change on rejection. Exercise overlapping daily and historical writes, including custom Substack aliases. Verify the Worker stores an idempotent refusal separately, still retries other errors and accepts a later proven generation. Use local fixtures only.
