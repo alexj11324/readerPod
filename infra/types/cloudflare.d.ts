@@ -49,6 +49,7 @@ interface R2ObjectBody {
 }
 
 interface R2Object {
+  uploaded: Date;
   key: string;
 }
 

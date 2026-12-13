@@ -142,7 +142,8 @@ test("Jev refresh reuses current assessments without replacing the daily catalog
 test("publisher scope honors withdrawals, only fetches registered feeds and emits selective Jev sync", async t => {
   const { env, store, sent, calls } = jevFixture(t);
   const { PUBLISHER_FEEDS } = await import("../publisher-feeds.ts");
-  const [fortune, suspended] = PUBLISHER_FEEDS;
+  const active = PUBLISHER_FEEDS.filter(s => ["techcrunch", "venturebeat", "time-magazine", "al-jazeera", "new-republic", "guardian-technology"].includes(s.slug));
+  const [techcrunch, suspended] = active;
   const visited = new Set();
   const original = globalThis.fetch;
   globalThis.fetch = async input => {
@@ -152,18 +153,18 @@ test("publisher scope honors withdrawals, only fetches registered feeds and emit
       feed_url: suspended.feedUrl, topics: ["business"], is_active: false, is_withdrawn: true,
     }] });
     visited.add(url);
-    if (url !== fortune.feedUrl) return new Response(null, { status: 304 });
+    if (url !== techcrunch.feedUrl) return new Response(null, { status: 304 });
     return new Response(`<rss><channel><item><title>How AI oversight changes the working day</title>
-      <link>https://fortune.com/article/ai-at-work/</link><pubDate>${new Date().toUTCString()}</pubDate>
+      <link>https://techcrunch.com/article/ai-at-work/</link><pubDate>${new Date().toUTCString()}</pubDate>
       </item></channel></rss>`);
   };
   t.after(() => { globalThis.fetch = original; });
   await assert.rejects(runJevRefresh(env, "bad", "unknown"), /invalid_jev_scope/);
   await runJevRefresh(env, "focused", "publisher_feeds");
-  assert.deepEqual(visited, new Set(PUBLISHER_FEEDS.filter(s => s !== suspended).map(s => s.feedUrl)));
+  assert.deepEqual(visited, new Set(active.filter(s => s !== suspended).map(s => s.feedUrl)));
   assert.equal(calls.length, 1);
   assert.equal(sent.length, 1);
-  assert.deepEqual(sent[0].canonical_urls, ["https://fortune.com/article/ai-at-work"]);
+  assert.deepEqual(sent[0].canonical_urls, ["https://techcrunch.com/article/ai-at-work"]);
   assert.equal(store.has("discover/catalog_v1.json"), false);
 });
 
@@ -173,7 +174,7 @@ test("retry uses only previously failed registered publishers and records an emp
   await assert.rejects(runJevRefresh(env, "bad", "publisher_feeds", "../bad"), /invalid_retry_parent/);
   await assert.rejects(runJevRefresh(env, "bad", "publisher_feeds", parent), /no_failed_sources/);
   store.set("discover/jev-refresh/" + parent + "/complete.json", JSON.stringify({
-    failed_sources: ["fortune", "venturebeat", "fixture", "https://untrusted.example/"],
+    failed_sources: ["techcrunch", "venturebeat", "fixture", "https://untrusted.example/"],
   }));
   const visited = new Set();
   const original = globalThis.fetch;
@@ -181,14 +182,14 @@ test("retry uses only previously failed registered publishers and records an emp
     const url = String(input.url || input);
     if (url.startsWith(env.BACKEND_ORIGIN)) return original(input);
     visited.add(url);
-    if (url.includes("fortune.com")) return new Response("", { status: 403 });
+    if (url.includes("techcrunch.com")) return new Response("", { status: 403 });
     return new Response("<html>unavailable</html>");
   };
   t.after(() => { globalThis.fetch = original; });
   await runJevRefresh(env, "retry", "publisher_feeds", parent);
-  assert.deepEqual(visited, new Set(["https://fortune.com/feed/", "https://venturebeat.com/feed/"]));
+  assert.deepEqual(visited, new Set(["https://techcrunch.com/feed/", "https://venturebeat.com/feed/"]));
   const report = JSON.parse(store.get("discover/jev-refresh/retry/failed.json"));
-  assert.deepEqual(report.source_failures, { fortune: "http_403", venturebeat: "no_eligible_items" });
+  assert.deepEqual(report.source_failures, { techcrunch: "http_403", venturebeat: "no_eligible_items" });
   assert.equal(report.retryOf, parent);
   assert.equal(sent.length, 0);
   assert.equal(calls.length, 0);
@@ -203,21 +204,21 @@ test("publication index isolation includes only eligible external references and
     const url = String(input.url || input);
     if (url.startsWith(env.BACKEND_ORIGIN)) return original(input);
     visited.add(url);
-    if (url.includes("actor=reuters.com")) return Response.json({ feed: [{ post: {
-      author: { handle: "reuters.com" }, record: { createdAt: new Date().toISOString() },
-      embed: { external: { title: "What changed in the world economy this year", uri: "https://www.reuters.com/world/article-example" } },
-    } }] });
+    if (url.includes("www.bing.com") && url.includes("nationalgeographic.com")) return new Response(
+      `<rss><channel><item><title>What changed in the world economy this year</title>
+      <pubDate>${new Date().toUTCString()}</pubDate>
+      <link>https://www.nationalgeographic.com/world/article/example</link></item></channel></rss>`);
     return new Response("", { status: 503 });
   };
   t.after(() => { globalThis.fetch = original; });
   await runJevRefresh(env, "indexed", "publication_indexes");
   const report = JSON.parse(store.get("discover/jev-refresh/indexed/complete.json"));
-  assert.equal(report.source_count, PUBLICATION_INDEXES.length);
+  assert.equal(report.source_count, 1);
   assert.equal(report.synced_sources, 1);
   assert.equal(report.jev_enriched_count, 1);
-  assert.equal(report.source_failures["index-ap"], "http_503,http_503,http_503");
+  assert.equal(report.source_failures["index-ap"], undefined);
   assert.equal(calls.length, 1);
-  assert.deepEqual(sent[0].canonical_urls, ["https://www.reuters.com/world/article-example"]);
+  assert.deepEqual(sent[0].canonical_urls, ["https://www.nationalgeographic.com/world/article/example"]);
   assert.deepEqual(new Set([...visited].map(url => new URL(url).hostname)),
-    new Set(["public.api.bsky.app", "www.bing.com", "hn.algolia.com"]));
+    new Set(["www.bing.com"]));
 });

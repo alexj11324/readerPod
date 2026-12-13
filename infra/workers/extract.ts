@@ -2185,7 +2185,7 @@ function hasSufficientExtractedProse(blocks: RawBlock[]): boolean {
   return (proseBlocks.length >= 2 && words >= 25) || (proseBlocks.length >= 1 && words >= 35);
 }
 
-export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: string): Promise<WebExtractResponse> {
+export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: string, publicOnly = false): Promise<WebExtractResponse> {
   const parsedUrl = new URL(effectiveUrl);
   const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
   const isWeChat = cleanHost.includes("weixin.qq.com");
@@ -2555,7 +2555,18 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const effectiveHeroImage = effectiveHeroImageUrl || promotedLeadCoverUrl || heroVideo?.posterUrl || null;
   const articleAccessMeta = getMetaContent(origDoc, ["article.access", "article:access"])?.toLowerCase() ?? null;
   const articleTemplateMeta = getMetaContent(origDoc, ["article.template", "article:template"])?.toLowerCase() ?? null;
+  if (publicOnly && (
+    jsonLd.isAccessibleForFree === false ||
+    /"isAccessibleForFree"\s*:\s*"?false/i.test(rawHtml) ||
+    (articleAccessMeta && !["free", "public", "open"].includes(articleAccessMeta)) ||
+    /preview|premium|subscriber|metered|paid/.test(articleTemplateMeta || "") ||
+    origDoc.querySelector('.paywall, [data-paywall="true"], [itemprop="isAccessibleForFree" i][content="false" i]') ||
+    /(?:subscribe|sign in|register|log in) to (?:continue|keep|finish) reading|subscribers? only|unlock (?:the|this) (?:full )?article/i.test(origDoc.body?.textContent || "")
+  )) throw new Error("restricted_article");
   const initialQualitySignals = computeQualitySignals(rawImgCount, blocks, effectiveHeroImage);
+  if (publicOnly && jsonLd.declaredWordCount && initialQualitySignals.word_count < jsonLd.declaredWordCount * 0.85) {
+    throw new Error("incomplete_article");
+  }
 
   const accessAssessment = classifyExtractedAccessState({
     blocks,

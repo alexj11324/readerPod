@@ -121,3 +121,7 @@ Index authors once for identity lookup and give background directory requests a 
 Intersect a prior isolated Jev completion record with the fixed publisher set and live lifecycle controls. Report bounded failure codes without logging response bodies.
 
 Use publisher-domain Bluesky handles, Bing News RSS and HN Algolia with a fixed host allowlist. Resolve only known shorteners by one HEAD, never follow the target. Use existing parser, daily budgets, lifecycle, Jev and selective R2 sync.
+
+### Public reading before recommendation (#11)
+
+Stage bounded queue checks on reviewed public article paths, using the shared extractor and an isolated expiring R2 cache. Verify supply before enabling the filter for both Edge and PostgreSQL recommendations. No paid fallback, user cookies or supplied HTML.

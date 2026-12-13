@@ -61,3 +61,21 @@ Simulate one working and one failing publisher. Replay failures only, confirm su
 Replay public indexes from eleven publishers and test mismatched hosts, redirects, stale results, fake authorship and withdrawal. Verify scoped production reports and sync receipts independently of daily serving. Disable through source lifecycle for rollback.
 
 Initial external index test (2026-12-13 UTC) returned 106 distinct links from 11 domains under a ten-per-domain cap. A successful link check confirms an observed destination, not a successful page read or rights to redistribute. Reuters, AP and CNBC shorteners returned direct publisher locations. Google News returned opaque wrappers and was excluded. Publisher homepages, sitemaps and article HTML are not used by this route.
+
+### Public reading before recommendation (#11)
+
+Exercise long paid HTML, previews, unknown origins, redirects, stale cache, missing proof and personalized payloads. Check production card URLs against fresh cache entries and sample extracted blocks.
+
+2026-12-13 preliminary anonymous HTML sampling used the Worker extractor on public responses. The following counts cover individual accessible article samples and do not establish publisher-wide rights.
+
+| Source | Complete samples at 200+ words |
+| --- | --- |
+| TechCrunch | 2/3 |
+| VentureBeat | 3/3 |
+| TIME | 3/3 |
+| Al Jazeera | 2/2 (video excluded) |
+| The New Republic | 3/3 |
+| Guardian Technology | 3/3 |
+| National Geographic | 3/3 |
+
+Disable the other 33 recent endpoints and known paywall domains in the polling directory. Fortune explicitly marked the reference article and all ten current samples restricted. Reuters and AP lack automated collection permission. Network failures and inconsistent access metadata remain unverified. No shared or unlocked links qualify. An allowlist for interactive personal extraction conveys no discovery rights.

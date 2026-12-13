@@ -14,7 +14,7 @@ function card(uri, handle = "reuters.com", createdAt = now) {
 test("index sources keep fixed routing when mirrored by PostgreSQL and respect withdrawal", () => {
   assert.equal(PUBLICATION_INDEXES.length, 11);
   for (const source of PUBLICATION_INDEXES) {
-    assert.ok(CURATED_DISCOVER_SOURCES.includes(source));
+    assert.equal(CURATED_DISCOVER_SOURCES.find(s => s.slug === source.slug).isActive, source.domain === "nationalgeographic.com");
     const [merged] = mergeDiscoverSourceDirectories([source], [{
       feed_url: source.feedUrl, domain: "incorrect.example", adapter: "rss", is_withdrawn: true,
     }]);
@@ -38,21 +38,13 @@ test("one allowlisted HEAD resolves a real publisher URL without requesting the 
     return new Response(null, { status: 301, headers: { location: url.endsWith("wrong")
       ? "https://bit.ly/another" : "https://www.reuters.com/world/article-example?link_source=ta_bluesky_link&taid=1" } });
   });
-  const result = await refreshDiscoverCatalog({
-    IMPORT_QUEUE: { async send(msg) { jobs.push(msg.kind); } },
-    FIRECRAWL_API_KEY: "unused", PUBLISHER_BRAND_FIRECRAWL_ENABLED: "true",
-  }, undefined, [reuters], { enrichCovers: true });
+  const {links} = await readPublicationLinks(reuters, now, 10, "test");
+  assert.deepEqual(links.map(link => link.url), ["https://www.reuters.com/world/article-example"]);
   assert.deepEqual(calls, [[reuters.feedUrl, undefined, "error"],
     ["https://reut.rs/wrong", "HEAD", "manual"], ["https://reut.rs/correct", "HEAD", "manual"]]);
-  assert.equal(result.items.length, 1);
-  const [item] = result.items;
-  assert.equal(item.canonical_url, "https://www.reuters.com/world/article-example");
-  assert.equal(item.author_name, "");
-  assert.equal(item.published_at, null);
-  assert.ok(item.curation_at);
-  assert.equal(item.rights_state, "metadata_only");
-  assert.equal(item.summary, "");
-  assert.deepEqual(jobs, []);
+  const result = await refreshDiscoverCatalog({}, undefined, [reuters]);
+  assert.equal(result.items.length, 0);
+  assert.equal(result.synced_sources, 0);
 });
 
 test("Bing wrapper is parsed as data and only recent HTTPS publisher links survive", async t => {
