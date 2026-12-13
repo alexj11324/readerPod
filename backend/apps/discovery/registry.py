@@ -1304,15 +1304,20 @@ def _author_name_matches(entries: Iterable[Any], display_name: str) -> bool:
     )
 
 
-def _substack_domains(author: AuthorProfile) -> set[str]:
+def substack_identity_domains(identities: Iterable[tuple[str, str]]) -> set[str]:
     """Source and native feed hosts can differ for custom publications."""
-    domains = substack_archive_domains(author.next_archive_urls or [])
-    for domain, feed in author.identities.filter(platform="substack").values_list("domain", "feed_url"):
+    domains = set()
+    for domain, feed in identities:
         domains.add(normalize_domain(domain))
         if normalize_domain(feed) and urlsplit(feed).path.rstrip("/") == "/feed":
             domains.add(normalize_domain(feed))
     domains.discard("")
     return domains
+
+
+def _substack_domains(author: AuthorProfile) -> set[str]:
+    identities = author.identities.filter(platform="substack").values_list("domain", "feed_url")
+    return substack_archive_domains(author.next_archive_urls or []) | substack_identity_domains(identities)
 
 
 def _reconcile_author_article_snapshot(author: AuthorProfile, seen_hashes: set[str]) -> None:

@@ -26,6 +26,11 @@ from apps.discovery.models import (
     DiscoverDailyRunLedger,
     DiscoverySource,
 )
+from apps.discovery.reading_candidates import (
+    ReadingCandidatePage,
+    ReadingCandidateRequest,
+    reading_candidate_page,
+)
 from apps.discovery.registry import (
     editorial_candidates,
     normalize_domain,
@@ -642,6 +647,17 @@ def get_discover_catalog_source_states(request: Any):
             )
         ],
     )
+
+
+@router.post(
+    "/catalog/reading-candidates",
+    auth=worker_secret_auth,
+    response=ReadingCandidatePage,
+    operation_id="getPublicReadingCandidates",
+)
+def get_public_reading_candidates(request: Any, payload: ReadingCandidateRequest):
+    """Read Zone A article metadata for scheduled acquisition or revalidate a selection."""
+    return reading_candidate_page(payload)
 
 
 class EditorialBackfillRequest(Schema):
