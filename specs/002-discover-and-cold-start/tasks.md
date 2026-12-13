@@ -137,3 +137,7 @@ Prepare public bodies, verify production counts, then enforce on feed, section a
 ### Serving verified reading (#11)
 
 Apply identical eligibility to anonymous, personalized and related responses, including both cards and items.
+
+### Source retirement across runtimes (#11)
+
+Check anonymous Worker outcomes, retire failed endpoints and align Django source seeding and regression tests.

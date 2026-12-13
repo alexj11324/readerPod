@@ -251,3 +251,7 @@ Only articles with a fresh, anonymous, complete public extraction may be recomme
 ### Serving verified reading (#11)
 
 Require fresh public bodies before ranking and merging article cards. Podcast eligibility stays separate.
+
+### Source retirement across runtimes (#11)
+
+Inactive or restricted publications must stay outside active Discovery polling, including Django seeds. Keep personal imports, saved items and operator withdrawals intact.

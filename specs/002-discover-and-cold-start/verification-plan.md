@@ -85,3 +85,11 @@ Disable the other 33 recent endpoints and known paywall domains in the polling d
 Test expired proofs, blocked URLs, R2 errors, mixed backend cards, anonymous ranking, cache reuse and empty supply. Verify deployed article links against R2.
 
 Repeat anonymous checks on the deployed Worker using an internal queue dry run. Allow only reviewed HTTPS targets, no credentials, alternate origin redirects, arbitrary query parameters, paywall workarounds or paid providers. Diagnostic outcomes store the URL digest, check time, reason and word count only. A successful probe cannot activate a source.
+
+### Source retirement across runtimes (#11)
+
+Verify inactive sources survive reseeding, restricted outbound links are skipped and RSS-only records carry metadata-only access. Check production migration and deployed recommendations.
+
+The 2026-12-13 production Worker diagnostic returned 83 outcomes. CNBC passed all three URLs that received 403 locally. VentureBeat returned 429 for all three that passed locally. Retain CNBC dated article paths and pause VentureBeat. The other retained sources passed 16 of 17 article checks in total (TIME, The Guardian, The New Republic, Al Jazeera, National Geographic and TechCrunch). Reject the remaining short TechCrunch article. An anonymous deployed feed sample had 44 distinct articles with matching R2 objects and five podcasts. Three open requests returned verified bodies.
+
+New York Times returned 403 three times. The New Yorker had two conflicting access signals. Caixin Global, Los Angeles Times and Foreign Policy declared all three respective samples paid. The Fortune reference article declared paid. Retain restrictions on all of them. Four rejected single-segment paths need a diagnostic-only retry after deployment. No automated origin checks on AP or Reuters.

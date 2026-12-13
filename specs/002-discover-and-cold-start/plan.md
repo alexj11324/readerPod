@@ -129,3 +129,7 @@ Stage bounded queue checks on reviewed public article paths, using the shared ex
 ### Serving verified reading (#11)
 
 Use the isolated body keys as a paginated R2 index and reuse the exact public extraction on open. Fail closed on stale or missing proof.
+
+### Source retirement across runtimes (#11)
+
+Disable restricted public polling rows via an idempotent data migration, align curated seed policy, and mark newly ingested RSS records metadata-only until extraction.

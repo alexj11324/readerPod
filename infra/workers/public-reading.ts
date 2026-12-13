@@ -20,7 +20,7 @@ const articlePaths = new Map<string, RegExp>([
   ["time.com", /^\/article\//],
   ["www.theguardian.com", /^\/[\w-]+\/20\d\d\/[a-z]{3}\/\d\d\//],
   ["newrepublic.com", /^\/(article|post)\/\d+\//],
-  ["venturebeat.com", /^\/[\w-]+\/[\w-]+\/?$/],
+  ["www.cnbc.com", /^\/(?:make-it\/)?20\d\d\/\d\d\/\d\d\/[\w-]+\.html$/],
   ["www.aljazeera.com", /^\/(news|economy|features|opinions)\//],
   ["www.nationalgeographic.com", /^\/[\w-]+\/article\/[\w-]+\/?$/],
 ]);

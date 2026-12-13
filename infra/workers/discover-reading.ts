@@ -10,7 +10,7 @@ export type ReadingJob = { kind: "discover_reading"; urls?: string[]; audit?: bo
 // store the response, or follow tracking links while diagnosing origin failures.
 const diagnosticHosts = new Set([
   "www.caixinglobal.com", "www.latimes.com", "www.theglobeandmail.com", "foreignpolicy.com",
-  "www.cnbc.com", "www.politico.com", "www.nytimes.com", "www.newyorker.com",
+  "venturebeat.com", "www.politico.com", "www.nytimes.com", "www.newyorker.com",
   "www.fastcompany.com", "www.inc.com", "www.project-syndicate.org", "www.nationalgeographic.com",
   "www.axios.com", "www.businessinsider.com", "www.forbes.com", "www.cnn.com", "www.marketwatch.com",
   "www.newscientist.com", "www.newstatesman.com", "www.scientificamerican.com", "www.thehindu.com",
@@ -21,7 +21,9 @@ function diagnosticUrl(url: string): boolean {
   try {
     const u = new URL(url);
     return u.protocol === "https:" && !u.username && !u.password && !u.port && !u.search && !u.hash &&
-      diagnosticHosts.has(u.hostname) && /^\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_./-]+$/.test(u.pathname) &&
+      diagnosticHosts.has(u.hostname) &&
+      (/^\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_./-]+$/.test(u.pathname) ||
+        (["www.businessinsider.com", "www.vanityfair.com"].includes(u.hostname) && /^\/[a-z0-9-]{25,}$/.test(u.pathname))) &&
       !/preview|unlock|subscribe|login|account|sign-in|\/api\//i.test(u.pathname);
   } catch { return false; }
 }

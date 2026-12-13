@@ -2561,7 +2561,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
 ];
 
 // Retain inactive records so a PostgreSQL mirror cannot re-enable a retired endpoint.
-const verifiedFeeds = new Set(["techcrunch", "venturebeat", "time-magazine", "al-jazeera",
+const verifiedFeeds = new Set(["techcrunch", "index-cnbc", "time-magazine", "al-jazeera",
   "new-republic", "guardian-technology", "index-national-geographic"]);
 const withdrawnHosts = [...PUBLISHER_FEEDS, ...PUBLICATION_INDEXES]
   .filter(source => !verifiedFeeds.has(source.slug)).map(source => source.domain);
