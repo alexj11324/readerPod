@@ -3,7 +3,7 @@
 import { canonicalizeUrl, isNonEssayDiscoverCandidate, withdrawn } from "./discover";
 import { fetchDiscoverCatalogGetJson } from "./discover-catalog-sync";
 import { evaluatePaywallPolicy } from "./extract";
-import { parseCanonicalFeed } from "./feed-parser";
+import { parseCanonicalFeed, readFeedText } from "./feed-parser";
 import { retryAfterMs } from "./origin-throttle";
 import { readingDigest } from "./public-reading";
 import { postReadingCatalog } from "./reading-catalog";
@@ -11,7 +11,6 @@ import {
   claim, createOnce, dispatch, indexSelection, lookup, objects, objectOptions,
   prefix, read, stamp, today, type DailyEnv,
 } from "./reading-store";
-import { readBoundedHtml } from "./url-resolver";
 import { validateSafePublicHttpUrl } from "./url-safety";
 
 export type AuthorFeedJob = { kind: "discover_author_feed"; day: string; digest: string };
@@ -203,7 +202,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
     if (response.status >= 500 && attempt < 3) throw new Error("transient_author_feed");
     return { outcome: "http_" + response.status };
   }
-  const xml = await readBoundedHtml(response, 2_000_000, 8_000);
+  const xml = await readFeedText(response, { maxBytes: 2_000_000 });
   const items = arrivals(xml, feed, env);
   if (!items) return { outcome: "invalid_feed" };
   let result: Result = { outcome: "no_recent_items" };

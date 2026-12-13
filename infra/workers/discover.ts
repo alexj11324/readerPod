@@ -17,7 +17,7 @@ import {
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
 import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
-import { parseCanonicalFeed } from "./feed-parser";
+import { parseCanonicalFeed, readFeedText } from "./feed-parser";
 import {
   BROWSER_USER_AGENT,
   decodeHtmlEntities,
@@ -3922,7 +3922,7 @@ async function fetchSingleFeed(
       return { source, items, ok: items.length > 0, etag, lastModified };
     }
 
-    const xml = await resp.text();
+    const xml = await readFeedText(resp, { timeoutMs });
     const items = parseRssOrAtomFeed(xml, source, nowIso);
     if (!items.length) return { source, items, ok: false, failure: "no_eligible_items" };
     return { source, items, ok: items.length > 0, etag, lastModified };
