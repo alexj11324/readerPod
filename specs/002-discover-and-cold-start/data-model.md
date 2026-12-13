@@ -320,3 +320,7 @@ Editorial seed and author-bibliography source rows remain durable catalog proven
 ### D11 · Recent review
 
 An optional recent_limited_origins array in the private immutable selection and report lists at most 50 exact www-normalized origins. Old selections without it use the initial five-distinct-URL threshold. Existing progress, article rows, history continuation and client projections stay unchanged.
+
+### D12–D13 · Reading evidence and source restrictions
+
+Keep the existing title, summary, source, Jev version, answers and evidence hash together. A free receipt may record editorial_skip without an origin request. It is not an availability observation. A compact positive set of normalized custom RSS-only hosts in R2 complements curated source classifications and the existing publisher and author identities. Never put article text, credentials or user data in this policy. An optional is_substack signal in the private author append request may only tighten the existing attribution and path rules.

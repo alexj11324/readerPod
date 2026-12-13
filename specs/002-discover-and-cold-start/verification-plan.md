@@ -147,3 +147,7 @@ Both new regression tests failed before D10. The revised directory and parser pa
 ### D11 · Bounded origin recovery
 
 Prove the threshold, duplicate handling, mixed outcomes, missing receipts, incident recovery, UTC expiry and private report with Worker fixtures. Run PostgreSQL coverage for alias normalization, independent subdomains, tie order, eligibility, malformed requests, bounded query count and unaffected history and verification. Compare the same read-only inventory with and without the restriction and leave today's immutable run untouched.
+
+### D12 and D13 · End-to-end eligibility
+
+Exercise asynchronous title and summary updates including missing descriptions, unchanged and revised feeds, replayed metadata and legitimate changes to display assets. Prove that skipped items remain accounted for, require zero page downloads and cannot enter recovery. Exercise direct and custom Substack feeds, empty and 304 responses, old queued tasks, redirects, author attribution and negative lookalikes. Verify the declared custom channels using public RSS only. After deploy, check the actual feed, complete public reading and removal of newly classified RSS-only hosts without replaying a production job or historical purchases.

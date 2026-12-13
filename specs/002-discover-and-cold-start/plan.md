@@ -164,3 +164,9 @@ D10 defines the polling inventory once for the two Worker directory reads. Filte
 ### FR-020 · Recover recent review capacity (D11)
 
 Use the settled prior selection and free receipts in R2 as the sole signal. Ask the existing private recent projection for one newest work per affected host before applying its global page bound. The usual lifecycle, eligibility, deduplication and evidence checks still govern every record. No new service, retry queue, schema or paid path.
+
+### FR-020 · Shared article eligibility (D12–D13)
+
+D12. Treat Jev evidence as feed-owned input. Protect the latest assessed record inside the existing conditional update and in PostgreSQL projection ordering. Keep cover data independent and do not pair revised titles with old descriptions. Use the publication predicate at the entry to body verification. Record skipped work and revalidate independently before paying or publishing.
+
+D13. Use one channel identity test with the existing feed parser, the established directory and verified custom platform records. Persist positive custom host evidence independently of article lifetimes. Apply the same restriction on intake, pending work, redirect checks and serving. Keep daily RSS polling and non-destructive catalog replication. No new crawler, cron, paid mode, database schema or credential.

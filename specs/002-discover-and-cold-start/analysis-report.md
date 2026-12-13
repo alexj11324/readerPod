@@ -18,3 +18,5 @@ D9 covers FR-020 path 10. The previous byte boundary silently cut XML below the 
 D10 closes FR-020 path 11 on both sides of scheduled media intake. Directory eligibility applies before fetching. Consistent normalization precedes the format gate. No source domain or URL exception is needed.
 
 - FR-020.12 → D11 → recent reading-candidates contract. The settled run controls only the next recent allocation. Explicit origin denials remain terminal. Server-side ordering precedes the page limit, so no client rescan or increase in classification budget is needed.
+
+- FR-020.13–14 → D12–D13 → evidence ownership and RSS-only source contract. No service consumes newly broadened access or spending permission. The same decision is checked at multiple trust boundaries. Feed metadata continues without granting permission to read an article page.
