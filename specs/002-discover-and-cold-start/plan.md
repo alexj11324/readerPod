@@ -119,3 +119,5 @@ Use the existing canonical RSS parser and PostgreSQL directory merge. Register v
 Index authors once for identity lookup and give background directory requests a separate deadline from user signals.
 
 Intersect a prior isolated Jev completion record with the fixed publisher set and live lifecycle controls. Report bounded failure codes without logging response bodies.
+
+Use publisher-domain Bluesky handles, Bing News RSS and HN Algolia with a fixed host allowlist. Resolve only known shorteners by one HEAD, never follow the target. Use existing parser, daily budgets, lifecycle, Jev and selective R2 sync.

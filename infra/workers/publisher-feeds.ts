@@ -1,3 +1,4 @@
+import { isIndexedDomain } from "./publication-index";
 import type { DiscoverSourceDef } from "./discover";
 
 export const PUBLISHER_FEED_AUDIT = "publisher_rss_2026-12-12";
@@ -62,5 +63,5 @@ export function acceptPublisherEntry(url: string, domain: string, published: str
 // enrichment for this cohort, including when a card is served after refresh.
 const feedDomains = new Set(PUBLISHER_FEEDS.map(source => source.domain));
 export function isFeedOnlyPublisher(domain: string): boolean {
-  return feedDomains.has(domain.replace(/^www\./, "").toLowerCase());
+  return isIndexedDomain(domain) || feedDomains.has(domain.replace(/^www\./, "").toLowerCase());
 }

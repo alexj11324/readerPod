@@ -193,3 +193,31 @@ test("retry uses only previously failed registered publishers and records an emp
   assert.equal(sent.length, 0);
   assert.equal(calls.length, 0);
 });
+
+test("publication index isolation includes only eligible external references and sends metadata through Jev", async t => {
+  const { env, store, calls, sent } = jevFixture(t);
+  const { PUBLICATION_INDEXES } = await import("../publication-index.ts");
+  const visited = new Set();
+  const original = globalThis.fetch;
+  globalThis.fetch = async input => {
+    const url = String(input.url || input);
+    if (url.startsWith(env.BACKEND_ORIGIN)) return original(input);
+    visited.add(url);
+    if (url.includes("actor=reuters.com")) return Response.json({ feed: [{ post: {
+      author: { handle: "reuters.com" }, record: { createdAt: new Date().toISOString() },
+      embed: { external: { title: "What changed in the world economy this year", uri: "https://www.reuters.com/world/article-example" } },
+    } }] });
+    return new Response("", { status: 503 });
+  };
+  t.after(() => { globalThis.fetch = original; });
+  await runJevRefresh(env, "indexed", "publication_indexes");
+  const report = JSON.parse(store.get("discover/jev-refresh/indexed/complete.json"));
+  assert.equal(report.source_count, PUBLICATION_INDEXES.length);
+  assert.equal(report.synced_sources, 1);
+  assert.equal(report.jev_enriched_count, 1);
+  assert.equal(report.source_failures["index-ap"], "http_503,http_503,http_503");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sent[0].canonical_urls, ["https://www.reuters.com/world/article-example"]);
+  assert.deepEqual(new Set([...visited].map(url => new URL(url).hostname)),
+    new Set(["public.api.bsky.app", "www.bing.com", "hn.algolia.com"]));
+});

@@ -1,0 +1,123 @@
+import type { DiscoverSourceDef } from "./discover";
+import { parseCanonicalFeed } from "./feed-parser";
+
+export const INDEX_AUDIT = "public_link_index_2026-12-13";
+const bluesky = (domain: string) =>
+  `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${domain}&limit=50`;
+const bing = (domain: string) =>
+  `https://www.bing.com/news/search?q=site%3A${domain}&format=rss`;
+const hn = (domain: string) =>
+  `https://hn.algolia.com/api/v1/search_by_date?query=${domain}&restrictSearchableAttributes=url&tags=story&hitsPerPage=100`;
+
+function indexed(slug: string, name: string, domain: string, topic: string, primary = bluesky): DiscoverSourceDef {
+  return {
+    slug: "index-" + slug, name, domain, feedUrl: primary(domain),
+    topics: [topic], kind: "curator", sourceCategory: "cross_media_curated",
+    adapter: "publication_index", validationProvenance: INDEX_AUDIT,
+    qualityWeight: 0.85, typicalReadMinutes: 5, dailyCandidateBudget: 10,
+    isActive: true, isLinkAggregator: true,
+  };
+}
+
+export const PUBLICATION_INDEXES: readonly DiscoverSourceDef[] = [
+  indexed("reuters", "Reuters", "reuters.com", "world"),
+  indexed("ap", "Associated Press", "apnews.com", "news"),
+  indexed("cnbc", "CNBC", "cnbc.com", "business"),
+  indexed("barrons", "Barron's", "barrons.com", "business"),
+  indexed("cnn", "CNN", "cnn.com", "news", bing),
+  indexed("foreign-policy", "Foreign Policy", "foreignpolicy.com", "world"),
+  indexed("politico", "POLITICO", "politico.com", "politics"),
+  indexed("national-geographic", "National Geographic", "nationalgeographic.com", "science", bing),
+  indexed("caixin-global", "Caixin Global", "caixinglobal.com", "business", bing),
+  indexed("la-times", "Los Angeles Times", "latimes.com", "news"),
+  indexed("globe-mail", "The Globe and Mail", "theglobeandmail.com", "news"),
+];
+
+export function isIndexedDomain(host: string): boolean {
+  return PUBLICATION_INDEXES.some(s => host === s.domain || host.endsWith("." + s.domain));
+}
+
+const shortHosts = new Map([["reuters.com", "reut.rs"], ["apnews.com", "bit.ly"], ["cnbc.com", "cnb.cx"]]);
+type Link = { title: string; url: string; observed: string };
+type Post = { author?: { handle?: string }; record?: { createdAt?: string };
+  embed?: { external?: { uri?: string; title?: string } } };
+
+async function readIndex(endpoint: string, domain: string, init: RequestInit): Promise<Link[]> {
+  const response = await fetch(endpoint, init);
+  if (!response.ok) throw new Error("http_" + response.status);
+  if (endpoint === bluesky(domain)) {
+    const data = await response.json() as { feed?: { post?: Post; reason?: object }[] };
+    return (data.feed ?? []).flatMap(({ post, reason }) => {
+      const card = post?.embed?.external;
+      if (reason || post?.author?.handle !== domain || !card?.title || !card.uri) return [];
+      return [{ title: card.title, url: card.uri, observed: post.record?.createdAt ?? "" }];
+    });
+  }
+  if (endpoint === hn(domain)) {
+    const data = await response.json() as { hits?: { title: string; url: string; created_at: string }[] };
+    return (data.hits ?? []).map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at }));
+  }
+  const feed = parseCanonicalFeed(await response.text(), endpoint, { maxEntries: 40 });
+  return (feed?.entries ?? []).map(entry => {
+    // The wrapper is data only. Never request the tracking URL.
+    const wrapper = new URL(entry.url);
+    const target = wrapper.hostname === "www.bing.com" && wrapper.pathname === "/news/apiclick.aspx"
+      ? wrapper.searchParams.get("url") : entry.url;
+    return { title: entry.title, url: target ?? "", observed: entry.published_at ?? "" };
+  });
+}
+
+function destination(raw: string, domain: string): string | null {
+  const u = new URL(raw);
+  if (u.protocol !== "https:" || u.username || u.password || u.port ||
+      (u.hostname !== domain && u.hostname !== "www." + domain) ||
+      u.pathname.length < 12 || /^\/(video|videos|gallery|podcasts?|live|liveblog|pictures|games|hub|profile|authors?)\//i.test(u.pathname)) return null;
+  for (const key of ["link_source", "taid", "Date", "Profile", "utm_source", "utm_content", "utm_medium", "utm_campaign"]) {
+    u.searchParams.delete(key);
+  }
+  u.hash = "";
+  return u.href;
+}
+
+export async function readPublicationLinks(source: DiscoverSourceDef, now: string, limit: number, agent: string) {
+  const fixed = PUBLICATION_INDEXES.find(s => s.feedUrl === source.feedUrl && s.domain === source.domain);
+  if (!fixed) return { links: [], failure: "unregistered_index" };
+  const { domain } = fixed;
+  const errors: string[] = [];
+  const links = new Map<string, Link>();
+  const endpoints = [...new Set([fixed.feedUrl, bing(domain), hn(domain)])];
+  for (const endpoint of endpoints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const init: RequestInit = { headers: { "User-Agent": agent }, redirect: "error", signal: controller.signal };
+    try {
+      const entries = await readIndex(endpoint, domain, init);
+      let attempts = 0;
+      for (const entry of entries) {
+        if (controller.signal.aborted || links.size >= limit) break;
+        const age = Date.parse(now) - Date.parse(entry.observed);
+        if (!Number.isFinite(age) || age < -3600000 || age > 7 * 86400000 || !entry.title || !entry.url) continue;
+        try {
+          const url = new URL(entry.url);
+          let target = entry.url;
+          if (url.hostname === shortHosts.get(domain)) {
+            if (url.origin !== "https://" + url.hostname || url.username || url.password ||
+                !/^\/[A-Za-z0-9_-]{3,32}$/.test(url.pathname) || ++attempts > limit + 2) continue;
+            const head = await fetch(url.origin + url.pathname, { ...init, method: "HEAD", redirect: "manual" });
+            if (![301,302,303,307,308].includes(head.status)) continue;
+            target = head.headers.get("location") ?? "";
+          }
+          const direct = destination(target, domain);
+          if (direct) links.set(direct, { ...entry, url: direct });
+        } catch { /* Invalid card or blocked shortlink. Never follow an untrusted hop. */ }
+      }
+      if (links.size) return { links: [...links.values()], provider: new URL(endpoint).hostname };
+      errors.push("no_links");
+    } catch (err) {
+      errors.push(err instanceof Error && /^http_\d{3}$/.test(err.message) ? err.message : "unavailable");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { links: [], failure: errors.join(",") };
+}

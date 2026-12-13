@@ -1,3 +1,4 @@
+import { INDEX_AUDIT } from "./publication-index";
 import { PUBLISHER_FEED_AUDIT } from "./publisher-feeds";
 import type { DiscoverSourceDef } from "./discover";
 
@@ -83,6 +84,7 @@ const VALIDATED_2026_12_10 = new Set([
 ]);
 
 function entranceTypeFor(source: DiscoverSourceDef): DiscoverSourceEntranceType {
+  if (source.adapter === "publication_index") return "publication_discovery";
   if (source.adapter === "apple_podcasts_episodes") return "podcast_chart";
   if (source.adapter === "hn_api" || source.adapter === "hn_algolia" || source.adapter === "xworkmind_ranking") {
     return "article_hot_ranking";
@@ -110,7 +112,8 @@ export function buildDiscoverSourceAccessRegistry(
 ): DiscoverSourceAccessAudit[] {
   return sources.map((source) => {
     const publisherAudit = source.validationProvenance === PUBLISHER_FEED_AUDIT;
-    const validated = publisherAudit ||
+    const indexed = source.validationProvenance === INDEX_AUDIT;
+    const validated = indexed || publisherAudit ||
       VALIDATED_2026_12_10.has(source.slug) ||
       source.validationProvenance === "feedsbar_signal500_ccby40_live_validated_2026-12-10";
     return {
@@ -119,7 +122,7 @@ export function buildDiscoverSourceAccessRegistry(
       entrance_type: entranceTypeFor(source),
       original_publisher_model: publisherModelFor(source),
       date_window: dateWindowFor(source),
-      public_fields: [
+      public_fields: indexed ? ["canonical_url", "title", "curation_at", "discovery_source"] : [
         "canonical_url",
         "title",
         "author_or_curator_evidence",
@@ -137,7 +140,7 @@ export function buildDiscoverSourceAccessRegistry(
           : validated
             ? "active_validated_free_public"
             : "active_legacy_unrevalidated",
-      last_verified_at: validated && source.isActive !== false ? (publisherAudit ? "2026-12-12" : "2026-12-10") : null,
+      last_verified_at: validated && source.isActive !== false ? indexed ? "2026-12-13" : (publisherAudit ? "2026-12-12" : "2026-12-10") : null,
       failure_reason:
         source.isActive === false
           ? "live entrance failed machine-readable sustainability validation; inactive pending replacement"
