@@ -10,3 +10,7 @@
 - [x] Fresh acquisition, history and recommendation have distinct acceptance criteria.
 - [x] Priorities, recovery ceilings, cooldown and denied-access behavior are measurable.
 - [x] Retry, withdrawal and empty-result behavior preserve public and private boundaries.
+
+- [x] D7 separates today’s rolling review from historical continuation and applies original publication time to every Rising result.
+
+- [x] D8 covers concurrent consumers, spacing by platform, server delays, origin isolation and a terminal receipt without paid fallback.

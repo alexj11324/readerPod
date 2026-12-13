@@ -143,7 +143,8 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
       pages.push(r);
       if(history[r.lane]===null || (r.lane==="verify" && f.verifyDown))return new Response(null,{status:503});
       const rows=r.lane==="verify"?Object.values(history).flat().filter(x=>x&&r.ids.includes(x.id)):history[r.lane];
-      return Response.json({items:rows,scanned:rows.length,next_cursor: r.lane==="priority"?f.cursor||"":""});
+      const next = {priority:f.cursor, recent:f.recentCursor};
+      return Response.json({items:rows,scanned:rows.length,next_cursor:next[r.lane]||""});
     }
     if(url===directory.feed_url && f.feed) return f.feed(init);
     if(url.startsWith("https://"+site+"/")){
@@ -372,6 +373,53 @@ test("the paid switch and the global kill switch independently preserve free del
       assert.equal(r.deferred,1);
     });
   }
+});
+
+test("recent review starts at the head each day while both historical scans resume",async t=>{
+  const f=await setup(t,["free"]);
+  const previous={recent:randomUUID(),priority:randomUUID(),archive:randomUUID()};
+  await f.bucket.put(progressKey,JSON.stringify({day:aged().slice(0,10),cursors:previous,deferred:[]}));
+  f.history.recent.push(article("arrival"));
+  await f.start();await f.drain();
+  const scans=f.pages.filter(p=>p.lane!=="verify").map(p=>[p.lane,p.cursor]);
+  assert.deepEqual(scans,[["recent",""],["priority",previous.priority],["archive",previous.archive]]);
+  assert.deepEqual((await f.read(progressKey)).cursors,{priority:"",archive:""});
+  assert.equal((await f.read(base+"complete.json")).recent_author,1);
+  assert.ok((await f.read(PUBLISHED_READING_KEY)).items.some(i=>i.id===f.history.recent[0].id));
+});
+
+test("a stale backend continuation for recent arrivals cannot be committed",async t=>{
+  const f=await setup(t,["free"]);
+  f.history.recent.push(article("late"));
+  f.recentCursor=randomUUID();
+  await f.start();await f.drain();
+  const report=await f.read(base+"complete.json");
+  assert.deepEqual(report.unavailable,["recent"]);
+  assert.equal(report.published.articles,1);
+  assert.deepEqual((await f.read(progressKey)).cursors,{priority:"",archive:""});
+});
+
+test("Rising needs a recent publication date even for legacy cards, podcasts and rediscoveries",async t=>{
+  const f=await setup(t,["past","undated","fresh","future"]);
+  const dates=[aged(8),null,aged(2),aged(-2)];
+  for(const [index,item] of f.items.entries()){
+    item.canonical_url="https://worksinprogress.co/issue/story-"+index;
+    item.published_at=dates[index];
+    await f.bucket.put(readingKey(item.canonical_url),"{}");
+  }
+  f.items.push(article("podcast",{content_kind:"podcast_episode",published_at:aged(11)}));
+  await f.save();
+  const feed=await (await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context)).json();
+  assert.equal(feed.item_count,5);
+  const rising=feed.sections.find(s=>s.slug==="rising");
+  assert.deepEqual(rising.cards.map(c=>c.canonical_url),[f.items[2].canonical_url]);
+  const instant=Date.parse(now);
+  const cut=new Date(instant-7*86400_000).toISOString();
+  const entries=buildSectionItems("rising",[
+    article("exact",{published_at:cut}),article("unknown",{published_at:null,acquisition_lane:"daily"}),
+    article("historical",{acquisition_lane:"priority"}),article("current",{acquisition_lane:"recent"}),
+  ],{nowMs:instant,preferredTopics:new Set(),profile:null});
+  assert.deepEqual(entries.map(e=>e.item.acquisition_lane),["recent"]);
 });
 
 test("a partial inventory outage preserves its cursor and other lanes continue independently",async t=>{
@@ -708,7 +756,7 @@ test("the 04 UTC intake polls registered author and Substack RSS only, preservin
   assert.equal(f.tasks.length,0);
   await scheduleDailyReading(f.env,clock("04:00"));
   assert.equal(f.tasks.length,3);
-  assert.deepEqual(f.tasks.map(t=>t.delaySeconds),[0,0,8]);
+  assert.deepEqual(f.tasks.map(t=>t.delaySeconds),[0,0,300]);
   assert.equal(f.tasks.some(t=>JSON.stringify(t.body).includes("https")),false);
   await f.drain();
   await scheduleDailyReading(f.env,clock("04:15"));
@@ -728,6 +776,77 @@ test("the 04 UTC intake polls registered author and Substack RSS only, preservin
   assert.deepEqual(urls,f.channels.slice(0,3).map(c=>c.feed_url));
   assert.deepEqual(f.calls,[]);
   assert.deepEqual(f.posts,[]);
+});
+
+test("the production mix spreads shared feeds across the pre-publication window",async t=>{
+  const f=await setup(t,[]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="true";
+  f.channels=[
+    ...Array.from({length:9},(_,i)=>channel("medium.com",{feed_url:"https://medium.com/feed/user-"+i})),
+    ...Array.from({length:219},(_,i)=>channel(i<153?"name-"+i+".substack.com":"alias-"+i+".example",{is_substack:true})),
+    ...Array.from({length:163},(_,i)=>channel("journal-"+i+".example")),
+  ];
+  await scheduleDailyReading(f.env,clock("04:00"));
+  const delays=f.tasks.map(task=>task.delaySeconds);
+  assert.equal(delays.length,391);
+  assert.deepEqual(delays.slice(0,9),[0,300,600,900,1200,1500,1800,2100,2400]);
+  for(let i=10;i<228;i++)assert.ok([10,11].includes(delays[i]-delays[i-1]));
+  assert.equal(delays[227],2400);
+  assert.equal(Math.max(...delays),2400);
+  assert.equal(f.posts.length,0);
+});
+
+test("Retry-After follows the host across consumers without losing validators or blocking other feeds",async t=>{
+  const f=await setup(t,[]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="true";
+  const host="journal.example.org";
+  f.channels=[...["first","second","third"].map(key=>channel(host,{feed_url:"https://"+host+"/rss/"+key})),channel()];
+  const requested=[];
+  f.poll=url=>{
+    requested.push(url);
+    return url.endsWith("/first")?new Response(null,{status:429,headers:{"Retry-After":"3600"}}):incoming(new URL(url).hostname);
+  };
+  f.arrivals=()=>Response.json({accepted:1,skipped:0});
+  await scheduleDailyReading(f.env,clock("04:00"));
+  const [a,b,c,other]=f.tasks.splice(0).map(v=>v.body);
+  const original={etag:"unchanged"};
+  const validators="discover/author-feed-state/v1/"+a.digest;
+  await f.bucket.put(validators,JSON.stringify(original));
+  const before=Date.now();
+  await f.execute(a);
+  await f.execute(a);
+  const stateKey="discover/author-feed-backoff/v1/"+readingDigest(host);
+  const deadline=await f.read(stateKey);
+  assert.ok(deadline>=before+3600_000);
+  assert.deepEqual(await f.read(validators),original);
+  await f.execute(b);
+  await f.execute(other);
+  assert.deepEqual(requested,[f.channels[0].feed_url,f.channels[3].feed_url]);
+  await f.bucket.put(stateKey,JSON.stringify(before-1));
+  await f.execute(c);
+  await scheduleDailyReading(f.env,clock("04:45"));
+  const r=await f.read(base+"author-summary.json");
+  assert.deepEqual(r.outcomes,{http_429:1,origin_cooldown:1,processed:2});
+  assert.equal(r.accepted,2);
+  assert.equal(f.posts.length,0);
+  assert.equal(f.tasks.length,0);
+});
+
+test("a failed cooldown write does not trigger a second upstream request",async t=>{
+  const f=await setup(t,[]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="true";
+  f.channels=[channel()];
+  let polls=0;
+  f.poll=()=>{polls++;return new Response(null,{status:429});};
+  const put=f.bucket.put;
+  f.bucket.put=(key,...args)=>key.startsWith("discover/author-feed-backoff/")?
+    Promise.reject(new Error("offline")):put(key,...args);
+  await scheduleDailyReading(f.env,clock("04:00"));
+  await f.drain();
+  await scheduleDailyReading(f.env,clock("04:15"));
+  assert.deepEqual((await f.read(base+"author-summary.json")).outcomes,{http_429:1});
+  assert.equal(polls,1);
+  assert.equal(f.posts.length,0);
 });
 
 test("author validators follow a successful append, and no retries target a 429 feed",async t=>{

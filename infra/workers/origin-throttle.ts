@@ -25,13 +25,15 @@ function originKey(rawUrl: string): string | null {
   }
 }
 
-function parseRetryAfterMs(value: string | null): number | null {
-  if (!value) return null;
-  const seconds = Number(value.trim());
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_COOLDOWN_MS);
-  const dateMs = Date.parse(value);
-  if (Number.isFinite(dateMs)) return Math.max(0, Math.min(dateMs - Date.now(), MAX_COOLDOWN_MS));
-  return null;
+// Preserve the upstream deadline for scheduled readers. The interactive
+// circuit breaker applies its own bound when it records the result below.
+export function retryAfterMs(value?: string | null, fallbackMs = DEFAULT_RATE_LIMIT_COOLDOWN_MS): number {
+  const raw = value?.trim();
+  if (!raw) return fallbackMs;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return Math.min(Number(raw) * 1000, Number.MAX_SAFE_INTEGER - Date.now());
+  if (/^[+-]?[\d.]+$/.test(raw)) return fallbackMs;
+  const dateMs = Date.parse(raw);
+  return Number.isFinite(dateMs) ? Math.max(0, dateMs - Date.now()) : fallbackMs;
 }
 
 export function isOriginThrottleOpen(rawUrl: string, nowMs = Date.now()): boolean {
@@ -64,7 +66,7 @@ export function noteOriginHttpResult(rawUrl: string, status: number, retryAfterH
   const baseCooldown = status === 429 ? DEFAULT_RATE_LIMIT_COOLDOWN_MS : DEFAULT_SERVER_ERROR_COOLDOWN_MS;
   const exponentialCooldown = Math.min(baseCooldown * consecutiveFailures, MAX_COOLDOWN_MS);
   const cooldownMs = status === 429
-    ? (parseRetryAfterMs(retryAfterHeader || null) ?? exponentialCooldown)
+    ? Math.min(MAX_COOLDOWN_MS, retryAfterMs(retryAfterHeader, exponentialCooldown))
     : exponentialCooldown;
   originStates.set(key, {
     retryUntilMs: Date.now() + Math.max(1_000, cooldownMs),

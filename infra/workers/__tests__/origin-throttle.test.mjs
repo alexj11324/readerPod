@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { noteOriginHttpResult, withOriginConcurrency } from "../origin-throttle.ts";
+import { noteOriginHttpResult, originCooldownMs, retryAfterMs, withOriginConcurrency } from "../origin-throttle.ts";
 
 test("serializes concurrent operations for the same origin without blocking other origins", async () => {
   const events = [];
@@ -36,4 +36,19 @@ test("does not contact an origin when its circuit opens while a probe is queued"
   await first;
   await assert.rejects(second, /origin_throttle_open/);
   assert.equal(secondCalled, false);
+});
+
+test("scheduled consumers keep rate limit dates beyond the interactive circuit duration", () => {
+  const before = Date.now();
+  const deadline = new Date(before + 3_600_000).toUTCString();
+  const duration = retryAfterMs(deadline);
+  assert.ok(duration > 3_590_000 && duration <= 3_600_000);
+  assert.equal(retryAfterMs("3600"), 3_600_000);
+  assert.equal(retryAfterMs("0"), 0);
+  assert.equal(retryAfterMs("invalid"), 120_000);
+  assert.equal(retryAfterMs(null), 120_000);
+  assert.equal(retryAfterMs("-4"), 120_000);
+  const url = "https://interactive.example/article";
+  noteOriginHttpResult(url, 429, deadline);
+  assert.ok(originCooldownMs(url) <= 300_000 && originCooldownMs(url) > 290_000);
 });

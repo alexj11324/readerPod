@@ -4,6 +4,7 @@ import { canonicalizeUrl, isNonEssayDiscoverCandidate, withdrawn } from "./disco
 import { fetchDiscoverCatalogGetJson } from "./discover-catalog-sync";
 import { evaluatePaywallPolicy } from "./extract";
 import { parseCanonicalFeed } from "./feed-parser";
+import { retryAfterMs } from "./origin-throttle";
 import { readingDigest } from "./public-reading";
 import { postReadingCatalog } from "./reading-catalog";
 import {
@@ -73,6 +74,29 @@ async function planFeeds(env: DailyEnv, day: string): Promise<Plan | undefined> 
   if (await env.CONTENT_BUCKET.put(key, JSON.stringify(plan), createOnce)) return plan;
 }
 
+// Use the first 40 minutes of the hour for shared platforms. Keep one
+// Substack schedule across hosted and custom domains. Unrelated sites can
+// start independently. The same policy works as the feed inventory changes.
+function planDispatch(day: string, feeds: Feed[]) {
+  const counts = new Map<string, number>();
+  for (const f of feeds) counts.set(channel(f), (counts.get(channel(f)) ?? 0) + 1);
+  const next = new Map<string, number>();
+  let last = 0;
+  const batch = feeds.map((f, i) => {
+    const host = channel(f);
+    const remaining = (counts.get(host) ?? 1) - 1;
+    const delaySeconds = Math.max(next.get(host) ?? 0, Math.floor(i / 2));
+    if (remaining) {
+      const interval = Math.floor((40 * 60 - delaySeconds) / remaining);
+      next.set(host, delaySeconds + Math.min(300, Math.max(8, interval)));
+      counts.set(host, remaining);
+    }
+    last = Math.max(last, delaySeconds);
+    return { body: { kind: "discover_author_feed", day, digest: digestOf(f) } satisfies AuthorFeedJob, delaySeconds };
+  });
+  return { batch, leaseSeconds: Math.max(44 * 60, last + 180) };
+}
+
 export async function scheduleAuthorFeeds(env: DailyEnv, day: string) {
   const bucket = env.CONTENT_BUCKET;
   if (await bucket.get(summaryKey(day))) return;
@@ -100,17 +124,9 @@ export async function scheduleAuthorFeeds(env: DailyEnv, day: string) {
     }
     return;
   }
-  if (!await claim(env, day, "author-dispatch", 44 * 60)) return;
+  const { batch, leaseSeconds } = planDispatch(day, pending);
+  if (!await claim(env, day, "author-dispatch", leaseSeconds)) return;
   await indexSelection(env, day, "author", plan.entries, digestOf);
-  // A single rate window for the entire hosted platform, including custom
-  // Substack domains. A 429 is terminal for that feed on this UTC day.
-  const next = new Map<string, number>();
-  const batch = pending.map((f, i) => {
-    const host = channel(f);
-    const delaySeconds = Math.max(next.get(host) ?? 0, Math.floor(i / 2));
-    next.set(host, delaySeconds + 8);
-    return { body: { kind: "discover_author_feed", day, digest: digestOf(f) } satisfies AuthorFeedJob, delaySeconds };
-  });
   await dispatch(env, batch);
 }
 
@@ -144,7 +160,23 @@ function arrivals(xml: string, feed: Feed, env: DailyEnv) {
   return items.sort((a,b) => b.published_at.localeCompare(a.published_at)).slice(0, 10);
 }
 
+// A queue consumer can run on any isolate. Store the host deadline separately
+// from successful per-feed validators, and never shorten a concurrent pause.
+async function rememberRateLimit(bucket: R2Bucket, key: string, until: number) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = await bucket.get(key);
+    if (current && await current.json<number>() >= until) return;
+    const saved = await bucket.put(key, JSON.stringify(until), current
+      ? { ...objectOptions, onlyIf: { etagMatches: current.etag } } : createOnce);
+    if (saved) return;
+  }
+  throw new Error("host_cooldown_contention");
+}
+
 async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: number): Promise<Result> {
+  const backoffKey = "discover/author-feed-backoff/v1/" + readingDigest(feed.source_domain);
+  const until = await read<number>(env, backoffKey);
+  if (until && until > Date.now()) return { outcome: "origin_cooldown" };
   const stateKey = "discover/author-feed-state/v1/" + job.digest;
   const current = await env.CONTENT_BUCKET.get(stateKey);
   const state = await current?.json<Validators>();
@@ -157,6 +189,14 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   const response = await fetch(feed.feed_url, {
     method: "GET", credentials: "omit", redirect: "manual", headers, signal: AbortSignal.timeout(10_000),
   });
+  if (response.status === 429) {
+    // A rate-limited feed is terminal today, even if saving its deadline fails.
+    const deadline = Date.now() + Math.max(1000, retryAfterMs(response.headers.get("Retry-After")));
+    await response.body?.cancel().catch(() => {});
+    await rememberRateLimit(env.CONTENT_BUCKET, backoffKey, deadline)
+      .catch(() => console.warn("discover_host_cooldown_unavailable", job.day));
+    return { outcome: "http_429" };
+  }
   if (response.status === 304 && current) return { outcome: "unchanged" };
   if (response.status !== 200) {
     await response.body?.cancel();

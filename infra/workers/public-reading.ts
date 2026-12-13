@@ -45,10 +45,19 @@ export const readingKey = (url: string) => READING_PREFIX + sha256HexSync(url);
 export const PUBLISHED_READING_KEY = "discover/publication/v1/current.json";
 export const readingDigest = (url: string) => readingKey(url).slice(READING_PREFIX.length);
 
+const WEEK = 7 * 86400_000;
+const historicalLane = (item: DiscoverCatalogArticle) =>
+  item.acquisition_lane === "priority" || item.acquisition_lane === "archive";
+
 export function isArchive(item: DiscoverCatalogArticle) {
-  if (item.acquisition_lane === "priority" || item.acquisition_lane === "archive") return true;
   const publication = Date.parse(item.published_at || item.discovered_at || "");
-  return Number.isFinite(publication) && Date.now() - publication >= 7 * 86400_000;
+  return historicalLane(item) || (Number.isFinite(publication) && Date.now() - publication >= WEEK);
+}
+
+// Import time can guide acquisition, but never establish publication freshness.
+export function isRecentPublication(item: DiscoverCatalogArticle, nowMs: number) {
+  const age = nowMs - Date.parse(item.published_at || "");
+  return !historicalLane(item) && age >= 0 && age < WEEK;
 }
 
 export function isAcceptedReading(item: DiscoverCatalogArticle) {
