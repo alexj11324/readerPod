@@ -402,6 +402,14 @@ export function classifyBodyCompleteness(
 }
 
 
+// Check and parse the same document. A leading newline before an XML
+// declaration must not make publisher validation disagree with Feedsmith.
+function normalizeFeedInput(raw: string): string {
+  const trimmed = raw.trimStart();
+  if (!trimmed || /^<!doctype\s+html\b|^<html\b/i.test(trimmed)) return "";
+  return trimmed.startsWith("{") ? trimmed : stripUnsafeXmlDeclarations(trimmed).trimStart();
+}
+
 // One lookahead byte distinguishes known transport truncation from malformed
 // XML or a complete feed exactly at its limit. No second request or pagination.
 export async function readFeedText(
@@ -415,12 +423,10 @@ export async function readFeedText(
   const clipped = bytes.length > maxBytes;
   const text = new TextDecoder().decode(bytes.subarray(0, maxBytes), { stream: clipped });
   const bounded = clipped ? completeXmlPrefix(text) : text;
-  if (!bounded) return "";
+  const input = normalizeFeedInput(bounded ?? "");
   // Feedsmith tolerates some unterminated XML. Validate the document with
   // its underlying XML library before allowing a conditional feed checkpoint.
-  if (bounded.trimStart().startsWith("<") &&
-      XMLValidator.validate(stripUnsafeXmlDeclarations(bounded)) !== true) return "";
-  return bounded;
+  return input.startsWith("<") && XMLValidator.validate(input) !== true ? "" : input;
 }
 
 /**
@@ -471,16 +477,9 @@ export function parseCanonicalFeed(
     rawText = bounded;
   }
 
-  const trimmed = rawText.trimStart();
-  if (!trimmed) return null;
-
-  // Reject HTML pages accidentally returned by feed endpoints
-  if (/^<!doctype\s+html\b|^<html\b/i.test(trimmed)) {
-    return null;
-  }
-
+  const sanitizedInput = normalizeFeedInput(rawText);
+  if (!sanitizedInput) return null;
   const maxEntries = Math.max(1, Math.min(1000, options.maxEntries ?? DEFAULT_MAX_ENTRIES));
-  const sanitizedInput = trimmed.startsWith("{") ? trimmed : stripUnsafeXmlDeclarations(trimmed);
 
   // If JSON input, ensure it's actually a JSON Feed (not an arbitrary API JSON response)
   if (sanitizedInput.startsWith("{")) {
