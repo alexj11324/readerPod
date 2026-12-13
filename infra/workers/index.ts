@@ -1,3 +1,4 @@
+import { runReadingJob, type ReadingJob } from "./discover-reading";
 import { runEditorialBackfill, type EditorialBackfillMessage } from "./editorial-backfill";
 import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registry";
 import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
@@ -3468,6 +3469,7 @@ export default {
     batch: MessageBatch<
       | IngestionQueueMessage
       | JevRefreshMessage
+      | ReadingJob
       | EditorialBackfillMessage
       | AuthorSyncMessage
       | AuthorJevMessage
@@ -3502,10 +3504,11 @@ export default {
         } catch {
           message.retry({ delaySeconds: Math.min(900, 60 * message.attempts) });
         }
-      } else if (body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
+      } else if (body?.kind === "discover_reading" || body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
           body?.kind === "author_catalog_jev" || body?.kind === "editorial_backfill") {
         try {
-          if (body.kind === "editorial_backfill") await runEditorialBackfill(env, message.body as EditorialBackfillMessage);
+          if (body.kind === "discover_reading") await runReadingJob(env, message.body as ReadingJob);
+          else if (body.kind === "editorial_backfill") await runEditorialBackfill(env, message.body as EditorialBackfillMessage);
           else if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);
           else if (body.kind === "discover_jev_refresh") {
             const { scope, retryOf } = message.body as JevRefreshMessage;

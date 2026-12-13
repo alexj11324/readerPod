@@ -718,7 +718,7 @@ async function fetchHopSafe(
   }
 }
 
-async function readBoundedHtml(resp: Response, maxBytes: number, timeoutMs: number): Promise<string> {
+export async function readBoundedHtml(resp: Response, maxBytes: number, timeoutMs: number): Promise<string> {
   if (!resp.body) {
     const text = await resp.text();
     return text.slice(0, maxBytes);

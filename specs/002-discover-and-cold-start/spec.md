@@ -243,3 +243,7 @@ An operator must be able to retry only failed registered publisher feeds without
 
 ### Indexed publication discovery (#11)
 Include the remaining eleven publications via externally indexed public links. Only store a headline and verified HTTPS destination as content. Keep discovery time separate from publication time. Do not invent bylines, fetch destination HTML, use paid scraping or treat short URLs as canonical articles.
+
+### Public reading before recommendation (#11)
+
+Only articles with a fresh, anonymous, complete public extraction may be recommended in Discover. Reject explicit restrictions even when RSS or HTML includes long text. Metadata may remain in the catalog. Podcast playback is separate.

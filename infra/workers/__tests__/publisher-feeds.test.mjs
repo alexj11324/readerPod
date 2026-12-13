@@ -9,7 +9,9 @@ test("publisher sections have unique feed URLs and share the normal daily ceilin
   const allocations = allocateDiscoverSourceCandidateBudgets(active);
   assert.ok([...allocations.values()].reduce((a,b) => a+b,0) <= 700);
   assert.equal(PUBLISHER_FEEDS.length, 29);
-  for (const s of PUBLISHER_FEEDS) {
+  const retained = PUBLISHER_FEEDS.filter(s => active.includes(s));
+  assert.deepEqual(retained.map(s => s.slug), ["techcrunch", "venturebeat", "time-magazine", "al-jazeera", "new-republic", "guardian-technology"]);
+  for (const s of retained) {
     assert.equal(active.filter(x => x.feedUrl === s.feedUrl).length, 1);
     assert.ok(allocations.get(s.slug) > 0);
     const [audit] = buildDiscoverSourceAccessRegistry([s]);
@@ -39,13 +41,13 @@ test("daily discovery never schedules paid-capable author or brand jobs for thes
   const sent = [];
   t.mock.method(globalThis, "fetch", async () => new Response(
     `<rss><channel><item><title>The changing nature of knowledge work</title>
-      <link>https://fortune.com/article/work</link><author>Alex Smith</author>
+      <link>https://time.com/article/work</link><author>Alex Smith</author>
       <pubDate>${new Date().toUTCString()}</pubDate></item></channel></rss>`
   ));
   const snapshot = await refreshDiscoverCatalog({
     IMPORT_QUEUE: { async send(msg) { sent.push(msg.kind); } },
     FIRECRAWL_API_KEY: "unused", PUBLISHER_BRAND_FIRECRAWL_ENABLED: "true",
-  }, undefined, [PUBLISHER_FEEDS.find(s => s.slug === "fortune")], { enrichCovers: false });
+  }, undefined, [PUBLISHER_FEEDS.find(s => s.slug === "time-magazine")], { enrichCovers: false });
   assert.equal(snapshot.item_count, 1);
   assert.equal(sent.includes("author_enrich"), false);
   assert.equal(sent.includes("publisher_brand_enrich"), false);

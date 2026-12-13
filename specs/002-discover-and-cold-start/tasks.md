@@ -129,3 +129,7 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 - [x] Check selective retry, invalid parent rejection and failed-only reports.
 
 - [x] Verify live index links, publisher binding, freshness, no destination fetch, scope isolation, fallback and sync.
+
+### Public reading before recommendation (#11)
+
+Prepare public bodies, verify production counts, then enforce on feed, section and related responses and reuse verified bodies on open.

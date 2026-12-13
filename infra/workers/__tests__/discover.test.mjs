@@ -255,8 +255,10 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.ok(entry.reuse_condition.includes("no paywall bypass"));
     }
 
+    for (const slug of ["nytimes-homepage", "new-yorker-everything", "fortune", "index-reuters", "index-ap"]) {
+      assert.equal(bySlug.get(slug)?.status, "candidate_unverified");
+    }
     for (const slug of [
-      "nytimes-homepage",
       "bbc-news-top",
       "medium-topic-technology",
       "mediagazer",

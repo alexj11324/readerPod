@@ -34,7 +34,8 @@ export {
   parseUrlDimensionHints,
   probeCoverImageDimensions,
 } from "./discover-media";
-import { isBlocklistedDomain } from "./extract";
+import { reviewedArticle } from "./public-reading";
+import { isKnownPaywalledDomain, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CATALOG_R2_KEY,
   prepareDiscoverMetadataTasks,
@@ -483,7 +484,7 @@ export const SECTION_METADATA: Record<
   },
 };
 
-export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
+const sourceDirectory: readonly DiscoverSourceDef[] = [
   {
     slug: "aeon",
     name: "Aeon",
@@ -2558,7 +2559,20 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
   ...PUBLICATION_INDEXES,
 ];
 
+// Retain inactive records so a PostgreSQL mirror cannot re-enable a retired endpoint.
+const verifiedFeeds = new Set(["techcrunch", "venturebeat", "time-magazine", "al-jazeera",
+  "new-republic", "guardian-technology", "index-national-geographic"]);
+const withdrawnHosts = [...PUBLISHER_FEEDS, ...PUBLICATION_INDEXES]
+  .filter(source => !verifiedFeeds.has(source.slug)).map(source => source.domain);
+function withdrawn(host: string): boolean {
+  return isKnownPaywalledDomain(host) || withdrawnHosts.some(d => host === d || host.endsWith("." + d));
+}
+export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = sourceDirectory.map(source =>
+  withdrawn(source.domain) ? { ...source, isActive: false, blockerNote: "No verified free public reading path" } : source);
+
+
 const TRACKING_QUERY_PARAMS = new Set([
+  "traffic_source",
   "utm_source",
   "utm_medium",
   "utm_campaign",
@@ -4108,7 +4122,7 @@ export async function refreshDiscoverCatalog(
       if (options?.isolated && options.retrySlugs && !options.retrySlugs.has(src.slug)) continue;
       const lifecycle = lifecycleStates.get(src.feedUrl.trim().replace(/\/+$/, "").toLowerCase());
       const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
-      if (src.isActive !== false && !lifecycleInactive) {
+      if (src.isActive !== false && !lifecycleInactive && !withdrawn(src.domain)) {
         activeSources.push(src);
       } else {
         skippedInactiveSources.push(src.slug);
@@ -4160,7 +4174,7 @@ export async function refreshDiscoverCatalog(
     }
     const priorByUrl = new Map<string, DiscoverCatalogArticle>();
     for (const oldItem of priorItems) {
-      if (isNonEssayDiscoverCandidate(oldItem)) {
+      if (withdrawn(oldItem.source_domain) || withdrawn(new URL(oldItem.canonical_url).hostname) || isNonEssayDiscoverCandidate(oldItem)) {
         continue;
       }
       priorByUrl.set(oldItem.canonical_url, oldItem);
@@ -4187,6 +4201,7 @@ export async function refreshDiscoverCatalog(
         failures.set(res.source.slug, res.failure ?? "unavailable");
       }
       for (const item of res.items) {
+        if (withdrawn(item.source_domain) || withdrawn(new URL(item.canonical_url).hostname)) continue;
         if (
           isBlocklistedDomain(
             item.canonical_url,
@@ -4596,6 +4611,9 @@ export async function refreshDiscoverCatalog(
         // Publish the refreshed snapshot before releasing metadata tasks. Otherwise a zero-delay first
         // batch can CAS-patch the old catalog and then have that completed enrichment overwritten by
         // this refresh's unconditional catalog publication.
+        if (env.IMPORT_QUEUE && items.some(i => reviewedArticle(i.canonical_url))) {
+          await env.IMPORT_QUEUE.send({ kind: "discover_reading" });
+        }
         if (preparedMetadataTasks) {
           await preparedMetadataTasks.send();
         }
