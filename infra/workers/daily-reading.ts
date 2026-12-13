@@ -143,6 +143,7 @@ async function limitedRecentOrigins(env: DailyEnv, day: string, prior?: Selectio
   for (const item of prior.items) {
     const digest = digestOf(item);
     const result = outcome(receipts.get(digest));
+    if (result === "editorial_skip") continue;
     const host = new URL(item.canonical_url).hostname.replace(/^www[.]/, "");
     const stats = hosts.get(host) ?? { denied: new Set<string>(), mixed: false, recent: false };
     if (result === "http_403") stats.denied.add(digest);
@@ -298,7 +299,11 @@ async function acquire(env: DailyEnv, job: Extract<DailyReadingJob, { kind: "dis
   const item = await lookup<Item>(env, day, "reading", digest);
   if (!item || digestOf(item) !== digest) return;
   let result: string;
-  if (!canReadLink(item, env)) {
+  if (stage === "free" && !await qualifiesForPublication(item)) {
+    // Keep a complete ledger and permit catalog feedback without requesting
+    // a body which this decision could never admit.
+    result = "editorial_skip";
+  } else if (!canReadLink(item, env)) {
     result = "ineligible";
   } else if (stage === "free") {
     result = await freeReading(env, item, attempt);

@@ -4239,13 +4239,16 @@ export async function refreshDiscoverCatalog(
         // A recurring URL can acquire a new title or a real excerpt. Reuse only
         // when the model would see the same public evidence, including carry-over.
         const priorAssessed = priorByUrl.get(item.canonical_url);
+        const sameStory = priorAssessed && priorAssessed.title === item.title &&
+          priorAssessed.source_slug === item.source_slug && priorAssessed.source_domain === item.source_domain;
+        const summary = item.summary || (sameStory ? priorAssessed.summary : item.summary);
         const canReusePriorJev =
           priorAssessed?.jev_assessed === true &&
           (!scheduled || isRecentAssessment(priorAssessed)) &&
           priorAssessed.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
           priorAssessed.jev_triage_action !== "unassessed" &&
           Boolean(priorAssessed.jev_timeliness_type) &&
-          await matchesCatalogJevEvidence({ ...item, summary: item.summary || priorAssessed.summary }, priorAssessed);
+          await matchesCatalogJevEvidence({ ...item, summary }, priorAssessed);
         const normalizedIncomingCover = normalizeCoverImageUrl(item.cover_image_url);
         const priorCover = normalizeCoverImageUrl(priorAssessed?.cover_image_url);
         const retainedCover =
@@ -4276,7 +4279,7 @@ export async function refreshDiscoverCatalog(
         // otherwise carry forward truthful recovered metadata alongside the enrichment state.
         const recoveredMetadataCarry = priorAssessed
           ? {
-              summary: item.summary || priorAssessed.summary,
+              summary,
               author_name:
                 item.author_name && item.author_name !== item.source_name
                   ? item.author_name

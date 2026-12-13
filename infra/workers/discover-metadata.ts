@@ -350,14 +350,16 @@ async function patchCatalogItem(
 }
 
 function applyMetadataToItem(item: DiscoverCatalogArticle, metadata: Awaited<ReturnType<typeof fetchOriginMetadata>>): void {
-  if (metadata.title && metadata.title.length >= Math.min(item.title.length, 12)) {
-    item.title = metadata.title;
+  // Check the current row inside the CAS loop. The feed can finish a Jev
+  // assessment while this task is in flight, including a title-only decision.
+  if (!item.jev_assessed && !item.jev_evidence_hash) {
+    if (metadata.title && metadata.title.length >= Math.min(item.title.length, 12)) {
+      item.title = metadata.title;
+    }
+    if (!item.summary && metadata.description) item.summary = metadata.description.slice(0, 320);
   }
   if ((!item.author_name || item.author_name === item.source_name) && metadata.authors.length > 0) {
     item.author_name = metadata.authors[0];
-  }
-  if (!item.summary && metadata.description) {
-    item.summary = metadata.description.slice(0, 320);
   }
   if (!item.published_at && metadata.published_at) {
     item.published_at = metadata.published_at;

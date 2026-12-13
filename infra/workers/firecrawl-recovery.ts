@@ -192,7 +192,7 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
     (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.etag === snapshot.etag;
   const state = await active();
   if (state === undefined) return "source_directory_unavailable";
-  if (!state) return "inactive_source";
+  if (!state) return scheduled ? "eligibility_changed" : "inactive_source";
 
   const publish = async (article: WebExtractResponse) => {
     if (!await active() || !await unchanged()) return "changed";

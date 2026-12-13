@@ -327,6 +327,13 @@ EDGE_ARTICLE_INTEL_REQUIRED_ANSWER_KEYS = (
 def _complete_edge_article_intel_answers(answers: dict[str, Any]) -> bool:
     return all(answers.get(key) is not None for key in EDGE_ARTICLE_INTEL_REQUIRED_ANSWER_KEYS)
 
+def _assessment_hash(item: DiscoverCatalogSyncItemSchema) -> str:
+    digest = (item.jev_evidence_hash or "").strip().lower()
+    if item.jev_assessed and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+        return digest
+    return ""
+
+
 def _build_edge_article_decision(
     catalog_item: CatalogItem,
     item_payload: DiscoverCatalogSyncItemSchema,
@@ -350,8 +357,8 @@ def _build_edge_article_decision(
             else ArticleDecision.EvidenceLevel.METADATA_ONLY
         )
     )
-    evidence_hash = (item_payload.jev_evidence_hash or "").strip().lower()
-    if len(evidence_hash) != 64 or any(c not in "0123456789abcdef" for c in evidence_hash):
+    evidence_hash = _assessment_hash(item_payload)
+    if not evidence_hash:
         return None
     content_hash = catalog_item.content_hash or catalog_item.url_hash
     idempotency_key = hashlib.sha256(
@@ -788,6 +795,8 @@ def _apply_edge_assessment(
         )
     if incoming_triage_action and not suppression_reactivation_blocked:
         catalog_item.triage_action = incoming_triage_action
+    if digest := _assessment_hash(item_payload):
+        ranking_features["edge_jev_evidence_hash"] = digest
     if item_payload.jev_intel_version:
         ranking_features["jev_intel_version"] = item_payload.jev_intel_version
     if item_payload.jev_content_format in CONTENT_FORMAT_CRITERIA:
@@ -1024,6 +1033,8 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     else CatalogItem.ContentKind.ARTICLE,
                     audio_enclosure_url=item_payload.audio_enclosure_url,
                     article_access_state="metadata_only",
+                    # Existing fields belong to the locked, ordered projection below.
+                    fill_missing_metadata=False,
                 )
                 catalog_item = CatalogItem.objects.select_for_update().get(pk=catalog_item.pk)
                 preexisting_withdrawn = catalog_item.rights_state == CatalogItem.RightsState.WITHDRAWN
@@ -1063,16 +1074,46 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     or incoming_metadata_completion_version > stored_metadata_completion_version
                 )
                 metadata_projection_stale = stale_projection_replay and not metadata_completion_is_newer
-                # The Edge snapshot is normally the freshest Zone A metadata projection, but queue/outbox
-                # replay is at-least-once and can arrive after selective metadata enrichment or a newer
-                # same-day refresh. Batch projection ordering guards feed-owned fields, while an explicitly
-                # newer per-item metadata completion still wins because refresh capture can race enrichment.
+                incoming_jev_version = (
+                    _aware_datetime(item_payload.jev_assessed_at)
+                    if item_payload.jev_assessed_at is not None
+                    else None
+                )
+                stored_jev_version = _stored_edge_jev_version(catalog_item)
+                recorded_hash = (catalog_item.ranking_features or {}).get("edge_jev_evidence_hash")
+                incoming_hash = _assessment_hash(item_payload)
+                newer_score = incoming_jev_version is not None and (
+                    stored_jev_version is None or incoming_jev_version > stored_jev_version
+                )
+                stale_jev_replay = item_payload.jev_assessed and (
+                    stale_projection_replay
+                    or bool(recorded_hash and (
+                        not incoming_hash or (incoming_hash != recorded_hash and not newer_score)
+                    ))
+                    or (
+                        stored_jev_version is not None
+                        and (incoming_jev_version is None or incoming_jev_version < stored_jev_version)
+                    )
+                )
+                # The feed and its assessment own the evidence. A delayed cover
+                # task can improve display data, never an already scored title
+                # or an intentionally empty excerpt. Preserve legacy unscored
+                # enrichment and accept fresh feed revisions independently.
+                fresh_assessment = bool(incoming_hash) and newer_score and not stale_jev_replay
+                update_inputs = fresh_assessment or (
+                    not recorded_hash and not stale_metadata_replay and not metadata_projection_stale
+                )
+                if update_inputs:
+                    if item_payload.title.strip():
+                        catalog_item.title = item_payload.title.strip()[:500]
+                    if fresh_assessment or item_payload.summary.strip():
+                        catalog_item.summary = item_payload.summary[:420]
+                    if not stale_projection_replay:
+                        catalog_item.source = source_by_slug.get(item_payload.source_slug)
+                        catalog_item.source_name = item_payload.source_name[:255]
+                        catalog_item.source_domain = item_payload.source_domain[:255]
                 if not stale_metadata_replay:
                     if not stale_projection_replay or metadata_completion_is_newer:
-                        if item_payload.title.strip():
-                            catalog_item.title = item_payload.title.strip()[:500]
-                        if item_payload.summary.strip():
-                            catalog_item.summary = item_payload.summary[:320]
                         # PostgreSQL is the long-term catalog: never erase an already recovered truthful cover or
                         # metadata field merely because a later Edge serving snapshot has not completed enrichment yet.
                         if item_payload.cover_image_url:
@@ -1092,9 +1133,6 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                         if item_payload.published_at is not None:
                             catalog_item.published_at = item_payload.published_at
                     if not stale_projection_replay:
-                        catalog_item.source = source_by_slug.get(item_payload.source_slug)
-                        catalog_item.source_name = item_payload.source_name[:255]
-                        catalog_item.source_domain = item_payload.source_domain[:255]
                         catalog_item.topics = item_payload.topics
                         catalog_item.reading_time_minutes = max(1, item_payload.reading_time_minutes)
                         catalog_item.discovered_at = item_payload.discovered_at or now
@@ -1107,19 +1145,6 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 # Catalog replication is not a dead-link probe or editorial reinstatement path. Never clear
                 # withdrawal/dead-link markers merely because a URL still appears in a later Edge snapshot.
                 catalog_item.is_dead_link = preexisting_dead_link
-                incoming_jev_version = (
-                    _aware_datetime(item_payload.jev_assessed_at)
-                    if item_payload.jev_assessed_at is not None
-                    else None
-                )
-                stored_jev_version = _stored_edge_jev_version(catalog_item)
-                stale_jev_replay = item_payload.jev_assessed and (
-                    stale_projection_replay
-                    or (
-                        stored_jev_version is not None
-                        and (incoming_jev_version is None or incoming_jev_version < stored_jev_version)
-                    )
-                )
                 incoming_triage_action = (
                     item_payload.jev_triage_action
                     if item_payload.jev_triage_action in CatalogItem.TriageAction.values

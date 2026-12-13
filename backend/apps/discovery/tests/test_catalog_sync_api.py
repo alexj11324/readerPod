@@ -763,6 +763,51 @@ def test_catalog_sync_older_projection_replay_does_not_overwrite_newer_same_day_
     assert item.ranking_features["external_bookmarks"] == 1000
 
 
+@pytest.mark.parametrize("summary", ["", "A" * 420])
+def test_scored_feed_owns_its_evidence_across_delayed_metadata_and_renewal(catalog_sync_client, summary):
+    url = "https://www.bbc.com/news/articles/scored-metadata"
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+
+    def submit(payload):
+        r = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+        assert r.status_code == 200, r.content
+        return CatalogItem.objects.get(canonical_url=url)
+
+    fresh = _payload(url)
+    fresh["projection_version"] = "2026-12-10T05:10:00Z"
+    fresh["items"][0].update(
+        title="Verified feed title", summary=summary, jev_intel_version="article_intel_v3",
+        jev_evidence_hash="a" * 64, metadata_enrichment_state="queued",
+    )
+    item = submit(fresh)
+    assert item.summary == summary
+    for stamp in ["05:00", "05:20"]:
+        late = _payload(url, cover="https://images.example.com/updated.jpg")
+        late.update(sync_key="metadata:late", projection_version=f"2026-12-10T{stamp}:00Z")
+        late["items"][0].update(
+            title="Incorrect social page title", summary="Incorrect description",
+            jev_intel_version="article_intel_v3", jev_evidence_hash="a" * 64,
+            metadata_completed_at="2026-12-10T05:11:00Z", metadata_enriched_at="2026-12-10T05:11:00Z",
+        )
+        item = submit(late)
+        assert item.title == "Verified feed title"
+        assert item.summary == summary
+        assert item.cover_image_url == "https://images.example.com/updated.jpg"
+
+    late["items"][0].update(jev_evidence_hash="c" * 64, jev_composite_score=0.23)
+    item = submit(late)
+    assert item.ranking_features["edge_jev_evidence_hash"] == "a" * 64
+    assert item.ranking_features["jev_composite_score"] == 0.86
+
+    fresh.update(sync_key="full:2026-12-11", projection_version="2026-12-11T05:00:00Z")
+    fresh["items"][0].update(
+        title="New edition", summary="", jev_evidence_hash="b" * 64, jev_assessed_at="2026-12-11T05:00:00Z",
+    )
+    item = submit(fresh)
+    assert item.title == "New edition" and item.summary == ""
+    assert item.cover_image_url == "https://images.example.com/updated.jpg"
+
+
 def test_catalog_sync_newer_completed_metadata_wins_across_older_batch_projection(catalog_sync_client):
     url = "https://www.bbc.com/news/articles/enrichment-race-ordering"
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
