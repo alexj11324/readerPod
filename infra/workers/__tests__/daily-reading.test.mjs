@@ -388,6 +388,42 @@ test("recent review starts at the head each day while both historical scans resu
   assert.ok((await f.read(PUBLISHED_READING_KEY)).items.some(i=>i.id===f.history.recent[0].id));
 });
 
+for (const [scenario, count, limited, last, expect, age=1] of [
+  ["unanimous",5,false,"http_403",true], ["small sample",4,false,"http_403",false],
+  ["one success",6,false,"saved",false], ["missing receipt",6,false,null,false],
+  ["renewal",1,true,"http_403",true], ["restored",1,true,"cached",false],
+  ["rate limit",1,true,"http_429",false], ["yesterday missing",5,true,"http_403",false,2],
+  ["no recent work",5,false,"other-lane",false], ["duplicate",5,false,"same-url",false],
+  ["list offline",5,false,"outage",false],
+]) test("recent publisher allocation: "+scenario,async t=>{
+  const f=await setup(t,["free"]);
+  const priorDay=aged(age).slice(0,10), prior=dayRoot+priorDay+"/";
+  const items=[];
+  for(let i=0;i<count;i++){
+    const url=last==="same-url"?"https://"+site+"/duplicate":
+      "https://"+(i%2?"www.":"")+site+"/stories/"+i;
+    items.push(article(i,{canonical_url:url,acquisition_lane:last==="other-lane"?"archive":"recent"}));
+    const outcome=i===count-1&&last!=="same-url"&&last!=="other-lane"?last:"http_403";
+    if(outcome)await f.bucket.put(prior+"free/"+readingDigest(url),"{}",{customMetadata:{outcome}});
+  }
+  if(last==="outage"){
+    const orig=f.bucket.list.bind(f.bucket);
+    f.bucket.list=opts=>opts.prefix===prior+"free/"?Promise.reject(Error("unavailable")):orig(opts);
+  }
+  await f.bucket.put(progressKey,JSON.stringify({day:priorDay,cursors:{priority:"",archive:""},deferred:[]}));
+  await f.bucket.put(prior+"selection.json",JSON.stringify({day:priorDay,items,
+    recent_limited_origins:limited?[site]:undefined}));
+  f.history.recent.push(article("arrival"));
+  await f.start();
+  await f.drain();
+  const expected=expect?[site]:[];
+  assert.deepEqual(f.pages.find(p=>p.lane==="recent").limited_domains??[],expected);
+  assert.ok(f.pages.filter(p=>p.lane!=="recent").every(p=>!("limited_domains" in p)));
+  assert.deepEqual((await f.read(base+"selection.json")).recent_limited_origins,expected);
+  assert.deepEqual((await f.read(base+"complete.json")).recent_limited_origins,expected);
+  assert.equal(f.posts.length,0);
+});
+
 test("a stale backend continuation for recent arrivals cannot be committed",async t=>{
   const f=await setup(t,["free"]);
   f.history.recent.push(article("late"));

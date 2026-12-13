@@ -6,7 +6,8 @@ from datetime import datetime, timedelta
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from django.db.models import F, Q
+from django.db.models import Case, CharField, F, Q, When, Window
+from django.db.models.functions import Lower, RowNumber, Substr
 from django.utils import timezone
 from ninja import Schema
 from pydantic import ConfigDict, Field, model_validator
@@ -40,6 +41,9 @@ class ReadingCandidateRequest(Schema):
     exclude_domains: list[Annotated[str, Field(max_length=253)]] = Field(
         default_factory=list, max_length=100
     )
+    limited_domains: list[Annotated[str, Field(max_length=253)]] = Field(
+        default_factory=list, max_length=50
+    )
 
     @model_validator(mode="after")
     def check_selection(self) -> Self:
@@ -52,7 +56,9 @@ class ReadingCandidateRequest(Schema):
             raise ValueError("Recent arrivals do not accept a continuation.")
         if self.cursor and str(UUID(self.cursor)) != self.cursor:
             raise ValueError("Expected a canonical UUID cursor.")
-        for domain in self.exclude_domains:
+        if self.limited_domains and self.lane != "recent":
+            raise ValueError("Only recent reviews accept limited domains.")
+        for domain in (*self.exclude_domains, *self.limited_domains):
             if not publisher_domain(domain):
                 raise ValueError("Expected bare domain names.")
         return self
@@ -191,7 +197,22 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
         rows = rows.filter(
             rights_basis="author_feed_or_archive_metadata_only",
             published_at__gte=cutoff,
-        ).order_by("-discovered_at", "-published_at", "pk")
+        )
+        order = ["-discovered_at", "-published_at", "pk"]
+        if payload.limited_domains:
+            # Rank only eligible works, before the global LIMIT. Never spend
+            # extra review slots paging through a single refusing publisher.
+            limited = {publisher_domain(host) for host in payload.limited_domains}
+            host = Case(
+                When(source_domain__istartswith="www.", then=Substr("source_domain", 5)),
+                default=F("source_domain"),
+                output_field=CharField(),
+            )
+            rows = rows.alias(
+                publisher=Lower(host),
+                publisher_rank=Window(RowNumber(), partition_by=Lower(host), order_by=order),
+            ).filter(~Q(publisher__in=limited) | Q(publisher_rank=1))
+        rows = rows.order_by(*order)
     elif payload.lane == "verify":
         rows = rows.filter(pk__in=payload.ids).order_by("pk")
     else:
