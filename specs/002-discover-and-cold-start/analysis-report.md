@@ -12,3 +12,5 @@ D6 closes the gap between the serving projection and global tags. Conditional fe
 D7 traces FR-020 path 8 to the read-only catalog contract, Worker progress and the common section ranking function. All three scans still report counts. Only two carry state into the next day. The user-visible freshness check cannot depend on the presence of a new metadata field.
 
 D8 covers FR-020 path 9. A scheduled delay spaces ordinary work. A shared origin deadline handles a publisher's explicit response even when the next job runs on a different isolate. Each origin and each UTC day remains independently observable.
+
+D9 covers FR-020 path 10. The previous byte boundary silently cut XML below the character guard. A single shared reader can decide whether real transport overflow occurred. The parser still owns feed structure, and only the existing admission paths can add records.

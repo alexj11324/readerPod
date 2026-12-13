@@ -312,3 +312,5 @@ For author arrivals use existing source, identity, author article and catalog re
 Only the priority and archive fields in acquisition progress are continuation tokens. The recent count remains in daily scan receipts. The server orders the recent window by descending discovered_at, descending published_at and ascending catalog ID. Per-day frozen selections remain replayable.
 
 The author intake stores a host digest and an absolute retry-until time when the publisher responds with HTTP 429. It keeps that state separate from acknowledged per-feed validators. A skipped feed records origin_cooldown and leaves the article ledger unchanged.
+
+Truncation is a transient property of the bounded transport. It neither creates a new record nor changes stored dates. Persist a feed validator only when the bounded document parses and existing ingestion checks acknowledge it. Keep daily receipts and the previously published snapshot unchanged on a failed parse.

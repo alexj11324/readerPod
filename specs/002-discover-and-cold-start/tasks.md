@@ -172,4 +172,6 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 
 - [x] D8 [US2] Pace shared author feeds across intake and honor rate-limit deadlines across consumers.
 
+- [ ] D9 [US2] Share bounded scheduled feed reads, test complete-entry recovery, UTF-8 boundaries, invalid responses and incremental acknowledgment.
+
 The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.
