@@ -1204,7 +1204,9 @@ function resolveJsonLdImageUrl(raw: unknown, baseUrl: string): string | null {
   return null;
 }
 
-function extractJsonLdMetadata(doc: Document, baseUrl: string): JsonLdMetadata {
+function extractJsonLdMetadata(
+  doc: Document, baseUrl: string, inspectNode?: (node: Record<string, unknown>) => void,
+): JsonLdMetadata {
   const result: JsonLdMetadata = {
     authorNames: [],
     authorAvatarUrl: null,
@@ -1267,6 +1269,7 @@ function extractJsonLdMetadata(doc: Document, baseUrl: string): JsonLdMetadata {
     }
     if (typeof node !== "object") return;
     const obj = node as Record<string, unknown>;
+    inspectNode?.(obj);
     if (Array.isArray(obj["@graph"])) {
       visitNode(obj["@graph"]);
     }
@@ -2197,6 +2200,63 @@ function hasSufficientExtractedProse(blocks: RawBlock[]): boolean {
   );
   const words = countEffectiveWords(blocks);
   return (proseBlocks.length >= 2 && words >= 25) || (proseBlocks.length >= 1 && words >= 35);
+}
+
+// A nearby video, paywall widget or unrelated article in a JSON-LD graph cannot
+// authorize publishing a rendered result. Check the requested article itself.
+export function recoveryAccess(rawHtml: string, url: string) {
+  const { document: doc } = parseHTML(rawHtml);
+  const matches = (raw: unknown) => {
+    if (typeof raw !== "string" || !raw.trim()) return false;
+    try {
+      const link = new URL(raw, url);
+      link.hash = "";
+      return link.href.replace(/\/$/, "") === url.replace(/\/$/, "");
+    } catch { return false; }
+  };
+  const canonical = doc.querySelector('link[rel="canonical"]')?.getAttribute("href") ||
+    getMetaContent(doc, ["og:url", "twitter:url"]);
+  const visible = normalizeVisibleText(doc.body?.textContent || "");
+  const login = /^(?:sign in|log in|login|subscribe)(?:\s|$)/i;
+  if ((canonical && !matches(canonical)) || isBotChallengeShell(rawHtml, visible) ||
+      login.test(doc.title?.trim() || "") || login.test(doc.querySelector("h1")?.textContent?.trim() || "") ||
+      doc.querySelector('form input[type="password"]') ||
+      /(?:sign in|log in|register) to (?:continue|keep|finish|read)/i.test(visible)) {
+    return { state: "blocked", expectedWords: 0 } as const;
+  }
+
+  let free = false;
+  let marked = false;
+  let expectedWords = 0;
+  let articleCount = 0;
+  let unbound = false;
+  extractJsonLdMetadata(doc, url, node => {
+    const types = Array.isArray(node["@type"]) ? node["@type"] : [node["@type"]];
+    if (!types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?(?:[a-z]*Article|BlogPosting)$/i.test(t))) return;
+    articleCount++;
+    const page = node.mainEntityOfPage;
+    const pageId = page && typeof page === "object" ? (page as Record<string, unknown>)["@id"] : page;
+    const links = [node.url, pageId, node["@id"]].filter(v => v != null);
+    if (!links.every(matches)) return;
+    if (!links.length) unbound = true;
+    const words = typeof node.wordCount === "string" ? Number(node.wordCount.replace(/,/g, "")) : node.wordCount;
+    if (typeof words === "number" && Number.isSafeInteger(words) && words > 0) expectedWords = Math.max(expectedWords, words);
+    const flag = node.isAccessibleForFree;
+    if (typeof flag !== "boolean" && typeof flag !== "string") return;
+    const label = String(flag).trim().toLowerCase();
+    if (label === "false") marked = true;
+    if (label === "true") free = true;
+  });
+  const access = getMetaContent(doc, ["article.access", "article:access"]);
+  const template = getMetaContent(doc, ["article.template", "article:template"]);
+  const subscription = /(?:^|[^a-z])(?:premium|subscribers?|metered|paid)(?:$|[^a-z])/i;
+  if (subscription.test(access || "") || subscription.test(template || "")) marked = true;
+  if ((expectedWords > 0 && expectedWords < 200) || (unbound && articleCount > 1)) {
+    return { state: "blocked", expectedWords } as const;
+  }
+  if (marked) return { state: "marked", expectedWords } as const;
+  if (free) return { state: "free", expectedWords } as const;
+  return { state: "unknown", expectedWords } as const;
 }
 
 /** A verified free article with substantial prose but a declared length shortfall. */

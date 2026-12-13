@@ -4,16 +4,21 @@ import { resolveFirecrawlTransport, type FirecrawlEnv } from "./author-firecrawl
 import {
   EdgeBudgetAdmissionGuard, isEdgeCostKillSwitchActive, resolveEdgeSafetyLimits, type CostGuardEnv,
 } from "./cost-budget-guard";
-import { CURATED_DISCOVER_SOURCES, mergeDiscoverSourceDirectories, type DiscoverCatalogSnapshot, type DiscoverEnv } from "./discover";
+import {
+  CURATED_DISCOVER_SOURCES, mergeDiscoverSourceDirectories, isNonEssayDiscoverCandidate,
+  type DiscoverCatalogArticle, type DiscoverCatalogSnapshot, type DiscoverEnv,
+} from "./discover";
 import { fetchDiscoverCatalogSourceDirectory } from "./discover-catalog-sync";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
-import { inspectPublicHtml, readPublicArticle } from "./discover-reading";
-import { evaluatePaywallPolicy, PublicArticleShortfall } from "./extract";
+import { inspectPublicHtml, inspectRecoveryOrigin } from "./discover-reading";
+import { evaluatePaywallPolicy, type WebExtractResponse } from "./extract";
+import { JEV_ARTICLE_INTEL_VERSION, evaluateDiscoverArticleJevAnswers, matchesCatalogJevEvidence } from "./jev";
 import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle } from "./public-reading";
 import { readBoundedHtml } from "./url-resolver";
 
 export type FirecrawlOperatorJob =
   | { kind: "firecrawl_credit_check" }
+  | { kind: "public_article_recovery_plan"; day: string }
   | { kind: "public_article_recovery"; digest: string; day: string };
 
 type RecoveryEnv = DiscoverEnv & FirecrawlEnv & CostGuardEnv & {
@@ -23,6 +28,31 @@ type RecoveryEnv = DiscoverEnv & FirecrawlEnv & CostGuardEnv & {
 
 const PREFIX = "ops/firecrawl-recovery/v1/";
 const today = () => new Date().toISOString().slice(0, 10);
+const WEEK = 7 * 86400_000;
+
+// A feed ranking (which may include personal affinity) is never a spending grant.
+// Reproduce the decision using the same bounded evidence and deterministic rubric.
+export async function qualifiesForRecovery(item: DiscoverCatalogArticle): Promise<boolean> {
+  if (item.content_kind !== "article" || item.jev_assessed !== true ||
+      item.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION || item.jev_triage_action !== "pass" ||
+      item.jev_content_format !== "standalone_essay_or_report" || !item.jev_answers ||
+      !item.jev_assessed_at || isNonEssayDiscoverCandidate(item)) return false;
+  const age = Date.now() - Date.parse(item.jev_assessed_at);
+  if (!Number.isFinite(age) || age < 0 || age >= WEEK || !await matchesCatalogJevEvidence(item, item)) return false;
+  const answers = item.jev_answers;
+  for (const name of ["is_standalone_reading", "is_promotional_dominant", "is_seo_filler_or_repetitive",
+    "has_substantive_information", "fits_canonical_topic"]) {
+    const a = answers[name];
+    if (a?.type !== "noul" || !Number.isFinite(a.noul) || a.noul < 0 || a.noul > 1) return false;
+  }
+  const depth = answers.substantive_depth_score;
+  if (depth?.type !== "score" || !Number.isFinite(depth.score) || depth.score < 0 || depth.score > 3 ||
+      answers.primary_topic?.type !== "choice" || answers.timeliness_type?.type !== "choice") return false;
+  const value = evaluateDiscoverArticleJevAnswers(answers, { hasSummary: item.jev_evidence_level === "excerpt" });
+  return value.triageAction === "pass" && value.contentFormat === item.jev_content_format &&
+    value.standaloneProbability === item.jev_standalone_prob && value.standaloneProbability >= 0.70 &&
+    value.compositeScore === item.jev_composite_score && value.compositeScore >= 0.75;
+}
 
 function gateways(env: RecoveryEnv) {
   const aliases = [...new Set((env.FIRECRAWL_RECOVERY_ALIASES ?? "").split(",").map(s => s.trim()))];
@@ -58,6 +88,7 @@ async function request(route: Route, url?: string) {
       headers: {
         ...route.headers,
         "cf-aig-skip-cache": "true",
+        "cf-aig-collect-log-payload": "false",
         "cf-aig-max-attempts": "1",
         "cf-aig-metadata": edgeAIGatewayMetadata(action, "operator_public_recovery", { slot: String(route.slot) }),
       },
@@ -91,20 +122,92 @@ async function credits(route: Route) {
 
 // One CAS ledger across all aliases. Do not return a slot on timeout or after
 // redelivery. A lost race can only reduce spend.
-async function reserve(bucket: R2Bucket, day: string, digest: string, limit: number) {
+async function reserve(bucket: R2Bucket, day: string, digest: string, limit: number, prior?: string) {
   const key = PREFIX + day + "/reservations.json";
   const current = await bucket.get(key);
   if (current && !current.etag) return false;
   const entries = await current?.json<string[]>() ?? [];
   if (!Array.isArray(entries) || entries.length >= limit || entries.includes(digest) || day !== today()) return false;
-  return Boolean(await bucket.put(key, JSON.stringify([...entries, digest]), {
+  const slot = await bucket.put(key, JSON.stringify([...entries, digest]), {
     onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
+  });
+  if (!slot) return false;
+  // UTC midnight must not charge the same URL again. A lost race may consume a
+  // daily slot without sending a scrape, never the reverse.
+  return Boolean(await bucket.put(PREFIX + "recent/" + digest, JSON.stringify({ checked_at: new Date().toISOString() }), {
+    onlyIf: prior ? { etagMatches: prior } : { etagDoesNotMatch: "*" },
+  }));
+}
+
+function dailyLimit(env: RecoveryEnv) {
+  const limit = Number(env.FIRECRAWL_RECOVERY_DAILY_CAP);
+  return Number.isInteger(limit) && limit >= 1 && limit <= 10 ? limit : 0;
+}
+
+async function activeSourceCheck(env: RecoveryEnv) {
+  const rows = await fetchDiscoverCatalogSourceDirectory(env);
+  // Embedded and database slugs can differ. Require an active feed in both.
+  const active = new Set(rows.filter(r => r.is_active === true && r.is_withdrawn === false).map(r => r.feed_url));
+  const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
+    .filter(s => s.isActive === true && active.has(s.feedUrl));
+  return (item: DiscoverCatalogArticle) => sources.some(s =>
+    s.slug === item.source_slug && s.domain === item.source_domain);
+}
+
+// A plan is an inventory of possible free rechecks. It cannot dispatch jobs or
+// confer permission to spend. Recovery re-reads the catalog and source status.
+async function previewRecovery(env: RecoveryEnv, bucket: R2Bucket, day: string) {
+  const prefix = PREFIX + day + "/";
+  const snapshot = await bucket.get(DISCOVER_CATALOG_R2_KEY);
+  if (!snapshot?.etag || Date.now() - snapshot.uploaded.getTime() >= READING_TTL) {
+    await bucket.put(prefix + "plan.json", JSON.stringify({ checked_at: new Date().toISOString(), error: "stale_catalog", candidates: [] }));
+    return;
+  }
+  const catalog = await snapshot.json<DiscoverCatalogSnapshot>();
+  const reservations = await (await bucket.get(prefix + "reservations.json"))?.json<string[]>() ?? [];
+  if (!Array.isArray(reservations)) throw new Error("invalid_recovery_ledger");
+  const remaining = Math.max(0, dailyLimit(env) - reservations.length);
+  const active = await activeSourceCheck(env);
+  const fresh = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix: READING_PREFIX, cursor });
+    for (const o of page.objects) if (Date.now() - o.uploaded.getTime() < READING_TTL) fresh.add(o.key);
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  const seen = new Set<string>();
+  const ranked: {digest: string; score: number}[] = [];
+  let cached = 0, priorVersion = 0;
+  for (const item of catalog.items) {
+    const url = item.canonical_url;
+    if (!reviewedArticle(url) || !active(item) || evaluatePaywallPolicy(url, env).decision !== "open") continue;
+    const key = readingKey(url);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (fresh.has(key)) { cached++; continue; }
+    if (item.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION) { priorVersion++; continue; }
+    if (await qualifiesForRecovery(item)) {
+      ranked.push({ digest: key.slice(READING_PREFIX.length), score: item.jev_composite_score! });
+    }
+  }
+  const candidates: typeof ranked = [];
+  for (const item of ranked.sort((a,b) => b.score - a.score || a.digest.localeCompare(b.digest))) {
+    if (candidates.length >= remaining) break;
+    if (reservations.includes(item.digest)) continue;
+    const prior = await bucket.get(PREFIX + "recent/" + item.digest);
+    if (!prior || (prior.etag && Date.now() - prior.uploaded.getTime() >= WEEK)) candidates.push(item);
+  }
+  if (day !== today() || (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.etag !== snapshot.etag) return;
+  await bucket.put(prefix + "plan.json", JSON.stringify({
+    checked_at: new Date().toISOString(), catalog_at: catalog.generated_at, reviewed: seen.size,
+    cached, missing: seen.size - cached, prior_version: priorVersion, high_value: ranked.length,
+    remaining, candidates,
   }));
 }
 
 async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day: string, digest: string) {
-  const limit = Number(env.FIRECRAWL_RECOVERY_DAILY_CAP);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 10) return "disabled";
+  const limit = dailyLimit(env);
+  if (!limit) return "disabled";
   const key = READING_PREFIX + digest;
   const existing = await bucket.get(key);
   if (existing && (!existing.etag || Date.now() - existing.uploaded.getTime() < READING_TTL)) return "cached";
@@ -112,21 +215,14 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
   if (!snapshot?.etag || Date.now() - snapshot.uploaded.getTime() >= READING_TTL) return "stale_catalog";
   const catalog = await snapshot.json<DiscoverCatalogSnapshot>();
   const item = catalog.items.find(i => reviewedArticle(i.canonical_url) && readingKey(i.canonical_url) === key);
-  if (!item || item.jev_triage_action === "suppress_from_discover" || (item.content_kind && item.content_kind !== "article")) return "not_eligible";
+  if (!item) return "not_eligible";
+  if (!await qualifiesForRecovery(item)) return "jev_ineligible";
   const url = item.canonical_url;
   if (evaluatePaywallPolicy(url, env).decision !== "open") return "policy";
-  const active = async () => {
-    const rows = await fetchDiscoverCatalogSourceDirectory(env);
-    // Catalog slugs can be the embedded slug rather than PostgreSQL's generated
-    // slug. Use the same feed identity and retirement rules as catalog refresh.
-    const directory = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows);
-    return directory.some(s => s.slug === item.source_slug && s.domain === item.source_domain &&
-      s.isActive === true && rows.some(r => r.feed_url === s.feedUrl &&
-        r.is_active === true && r.is_withdrawn === false));
-  };
+  const active = async () => (await activeSourceCheck(env))(item);
   if (!await active()) return "inactive_source";
 
-  const publish = async (article: NonNullable<Awaited<ReturnType<typeof readPublicArticle>>>) => {
+  const publish = async (article: WebExtractResponse) => {
     if (!await active() || (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.etag !== snapshot.etag) return "changed";
     const saved = await bucket.put(key, JSON.stringify(article), {
       onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
@@ -134,14 +230,11 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
     });
     return saved ? "saved" : "changed";
   };
-  let expectedWords: number;
-  try {
-    const direct = await readPublicArticle(url, env);
-    return direct ? publish(direct) : "no_public_shortfall";
-  } catch (error) {
-    if (!(error instanceof PublicArticleShortfall)) return "not_recoverable";
-    expectedWords = error.expectedWords;
-  }
+  const origin = await inspectRecoveryOrigin(url, env);
+  if (origin.reason === "public_full") return publish(origin.article);
+  if (origin.reason === "stop") return "not_recoverable";
+  const previous = await bucket.get(PREFIX + "recent/" + digest);
+  if (previous && (!previous.etag || Date.now() - previous.uploaded.getTime() < WEEK)) return "cooldown";
 
   const guard = new EdgeBudgetAdmissionGuard({
     defaultLimits: resolveEdgeSafetyLimits(env), killSwitchEnvValue: env.COST_KILL_SWITCH,
@@ -156,7 +249,9 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
       estimatedUnits: 1, allowPaidFallback: true, routedViaGateway: true,
       gatewayEndpoint: route.baseUrl + "/scrape", retryCount: attempts, timeoutSeconds: 20,
     });
-    if (attempts === 0 && !await reserve(bucket, day, digest, limit)) return "duplicate_or_capped";
+    if ((await bucket.get(DISCOVER_CATALOG_R2_KEY))?.etag !== snapshot.etag ||
+        (await bucket.get(key))?.etag !== existing?.etag || !await active()) return "changed";
+    if (attempts === 0 && !await reserve(bucket, day, digest, limit, previous?.etag)) return "duplicate_or_capped";
     if (day !== today()) return "expired";
     const { status, payload } = await request(route, url);
     const exhausted = status === 402 && payload?.success === false && payload.code === "insufficient_credits" && !payload.jobId && !payload.data;
@@ -173,7 +268,19 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
         (meta.url !== url && meta.url !== url + "/") || typeof data?.rawHtml !== "string") return "provider_failed";
     const rendered = await inspectPublicHtml(url, data.rawHtml, true).catch(() => null);
     const article = rendered?.article;
-    if (article && (article.quality_signals?.word_count ?? 0) >= expectedWords * 0.85) {
+    if (!article) return rendered?.reason === "declared_paid" ? "still_restricted" : "failed_verification";
+    let expectedWords = origin.expectedWords;
+    if (origin.reason === "marked") {
+      // Provider HTML alone can never override a contrary publisher declaration.
+      const confirmation = await inspectRecoveryOrigin(url, env, true);
+      if (confirmation.reason === "public_full") {
+        return (confirmation.article.quality_signals?.word_count ?? 0) >= expectedWords * 0.85
+          ? publish(confirmation.article) : "failed_verification";
+      }
+      if (confirmation.reason !== "shortfall") return "access_conflict";
+      expectedWords = Math.max(expectedWords, confirmation.expectedWords);
+    }
+    if ((article.quality_signals?.word_count ?? 0) >= expectedWords * 0.85) {
       return publish({ ...article, extractor_provider: "firecrawl" });
     }
     return "failed_verification";
@@ -184,6 +291,10 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
 export async function runFirecrawlOperator(env: RecoveryEnv, job: FirecrawlOperatorJob) {
   const bucket = env.CONTENT_BUCKET;
   if (!bucket || isEdgeCostKillSwitchActive(env)) return;
+  if (job.kind === "public_article_recovery_plan") {
+    if (job.day === today() && env.DISCOVER_PUBLIC_READING === "true") await previewRecovery(env, bucket, job.day);
+    return;
+  }
   const routes = gateways(env);
   if (!routes.length) return;
   if (job.kind === "firecrawl_credit_check") {

@@ -1,5 +1,5 @@
 import type { DiscoverSourceDef } from "./discover";
-import { parseCanonicalFeed } from "./feed-parser";
+import { parseCanonicalFeed, stripHtmlToPlainText } from "./feed-parser";
 
 export const INDEX_AUDIT = "public_link_index_2026-12-13";
 const bluesky = (domain: string) =>
@@ -38,9 +38,17 @@ export function isIndexedDomain(host: string): boolean {
 }
 
 const shortHosts = new Map([["reuters.com", "reut.rs"], ["apnews.com", "bit.ly"], ["cnbc.com", "cnb.cx"]]);
-type Link = { title: string; url: string; observed: string };
+type Link = { title: string; url: string; observed: string; summary?: string };
 type Post = { author?: { handle?: string }; record?: { createdAt?: string };
-  embed?: { external?: { uri?: string; title?: string } } };
+  embed?: { external?: { uri?: string; title?: string; description?: string } } };
+
+// Use only the description already supplied by the index. Never follow its links
+// or let a duplicate title or tracking URL masquerade as additional evidence.
+function publicDescription(title: string, raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const text = stripHtmlToPlainText(raw.slice(0, 2048)).replace(/https?:\/\/\S+/gi, "").replace(/\s+/g, " ").trim();
+  return text.toLowerCase() === stripHtmlToPlainText(title).toLowerCase() ? "" : text.slice(0, 420);
+}
 
 async function readIndex(endpoint: string, domain: string, init: RequestInit): Promise<Link[]> {
   const response = await fetch(endpoint, init);
@@ -50,7 +58,8 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
     return (data.feed ?? []).flatMap(({ post, reason }) => {
       const card = post?.embed?.external;
       if (reason || post?.author?.handle !== domain || !card?.title || !card.uri) return [];
-      return [{ title: card.title, url: card.uri, observed: post.record?.createdAt ?? "" }];
+      return [{ title: card.title, url: card.uri, observed: post.record?.createdAt ?? "",
+        summary: publicDescription(card.title, card.description) }];
     });
   }
   if (endpoint === hn(domain)) {
@@ -63,7 +72,8 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
     const wrapper = new URL(entry.url);
     const target = wrapper.hostname === "www.bing.com" && wrapper.pathname === "/news/apiclick.aspx"
       ? wrapper.searchParams.get("url") : entry.url;
-    return { title: entry.title, url: target ?? "", observed: entry.published_at ?? "" };
+    return { title: entry.title, url: target ?? "", observed: entry.published_at ?? "",
+      summary: publicDescription(entry.title, entry.summary_text) };
   });
 }
 

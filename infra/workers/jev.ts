@@ -762,6 +762,31 @@ async function evidenceStateHash(state: Record<string, unknown>): Promise<string
   return sha256Hex(canonicalEvidenceStateJson(state));
 }
 
+// Keep the catalog fingerprint tied to the exact bounded inputs sent to Jev.
+// Individual classifications have historically used wider fields than batches.
+function articleEvidence(item: JevArticleIntelInput, batch: boolean) {
+  const summary = (item.summary || "").trim();
+  const evidenceLevel = summary.length >= 40 ? "excerpt" as const : "metadata_only" as const;
+  return {
+    title: item.title.slice(0, batch ? 240 : 280),
+    source: item.source_name.slice(0, batch ? 100 : 120),
+    domain: item.source_domain.slice(0, batch ? 100 : 120),
+    content_kind: item.content_kind || "article",
+    evidence_level: evidenceLevel,
+    ...(evidenceLevel === "excerpt" ? { excerpt: summary.slice(0, batch ? 420 : 650) } : {}),
+  };
+}
+
+export async function matchesCatalogJevEvidence(
+  item: JevArticleIntelInput,
+  assessment: { jev_evidence_level?: string | null; jev_evidence_hash?: string | null },
+) {
+  if (!assessment.jev_evidence_hash || !item.title?.trim() || !item.source_name?.trim() || !item.source_domain?.trim()) return false;
+  const evidence = articleEvidence(item, true);
+  return assessment.jev_evidence_level === evidence.evidence_level &&
+    assessment.jev_evidence_hash === await evidenceStateHash(evidence);
+}
+
 export const JEV_CONTENT_FORMAT_CRITERIA: Record<JevContentFormat, string> = {
   standalone_essay_or_report:
     "A self-contained essay, news report, investigative feature, technical guide, interview, or opinion piece whose value is in the text itself.",
@@ -1015,18 +1040,10 @@ export async function classifyDiscoverArticleWithJev(
     skipBudgetWrite?: boolean;
   }
 ): Promise<JevArticleIntelDecision> {
-  const cleanSummary = item.summary.trim();
-  const hasSummary = cleanSummary.length >= 40;
-  const evidenceLevel = hasSummary ? "excerpt" : "metadata_only";
+  const evidenceState = articleEvidence(item, false);
+  const evidenceLevel = evidenceState.evidence_level;
+  const hasSummary = evidenceLevel === "excerpt";
   const requestCorrelationId = crypto.randomUUID();
-  const evidenceState = {
-    title: item.title.slice(0, 280),
-    source: item.source_name.slice(0, 120),
-    domain: item.source_domain.slice(0, 120),
-    content_kind: item.content_kind || "article",
-    evidence_level: evidenceLevel,
-    ...(hasSummary ? { excerpt: cleanSummary.slice(0, 650) } : {}),
-  };
   const outcome = await callJevSystemOne(
     env,
     evidenceState,
@@ -1199,17 +1216,9 @@ export async function classifyDiscoverArticleBatchWithJev(
         for (let i = 0; i < chunk.slice.length; i += 1) {
           const item = chunk.slice[i];
           const key = `a${i}`;
-          const cleanSummary = item.summary.trim();
-          const hasSummary = cleanSummary.length >= 40;
-          hasSummaryFlags.push(hasSummary);
-          articlesState[key] = {
-            title: item.title.slice(0, 240),
-            source: item.source_name.slice(0, 100),
-            domain: item.source_domain.slice(0, 100),
-            content_kind: item.content_kind || "article",
-            evidence_level: hasSummary ? "excerpt" : "metadata_only",
-            ...(hasSummary ? { excerpt: cleanSummary.slice(0, 420) } : {}),
-          };
+          const evidence = articleEvidence(item, true);
+          hasSummaryFlags.push(evidence.evidence_level === "excerpt");
+          articlesState[key] = evidence;
           const perItemQuestions = buildDiscoverArticleIntelQuestions(`\`articles.${key}\``);
           for (const qKey of ARTICLE_INTEL_QUESTION_KEYS) {
             questions[`${key}_${qKey}`] = perItemQuestions[qKey];

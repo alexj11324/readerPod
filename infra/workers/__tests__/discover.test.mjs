@@ -2173,6 +2173,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const nowIso = new Date().toISOString();
 
     // Generate 30 RSS items (> old 24 cap) from two mocked feeds + 1 Open Thread + 1 sneaky housekeeping post
+    let revisedExcerpt = false;
     const makeRss = (prefix, count, includeSpecials) => {
       const entries = [];
       if (includeSpecials) {
@@ -2197,7 +2198,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         entries.push(`
           <item>
             <title><![CDATA[${prefix} Deep Engineering Essay ${i}]]></title>
-            <description><![CDATA[Detailed analysis number ${i} examining distributed consensus, memory ordering, and production benchmarks.]]></description>
+            <description><![CDATA[${revisedExcerpt && prefix==="alpha" && i===1 ? "Revised" : "Detailed"} analysis number ${i} examining distributed consensus, memory ordering, and production benchmarks.]]></description>
             <link>https://${prefix}.example.org/essays/essay-${i}</link>
             <pubDate>${new Date(Date.now() - i * 3600_000).toUTCString()}</pubDate>
             <media:content url="https://${prefix}.example.org/img/essay-${i}_1200x675.jpg" width="1200" height="675" />
@@ -2336,6 +2337,16 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(reusedDecisionItem.jev_evidence_hash.length, 64);
       assert.equal(reusedDecisionItem.jev_answers?.content_format?.type, "choice");
       assert.equal(typeof reusedDecisionItem.jev_request_correlation_id, "string");
+
+      revisedExcerpt = true;
+      const snap3 = await refreshDiscoverCatalog(
+        { AI: mockAiBinding, CONTENT_BUCKET: bucket }, undefined, twoSources, { enrichCovers: false }
+      );
+      assert.equal(jevBatchCalls, 1, "one changed excerpt must invalidate the prior score even at the same URL");
+      assert.equal(snap3.jev_enriched_count, 1);
+      const revised = snap3.items.find(i => i.summary.startsWith("Revised analysis"));
+      assert.ok(revised);
+      assert.notEqual(revised.jev_evidence_hash, snap2.items.find(i=>i.canonical_url===revised.canonical_url).jev_evidence_hash);
 
       // Fail-closed gating: inject an unaudited high-weight item into a catalog with >=10 Jev-audited items;
       // Discover sections MUST hold back the unaudited item rather than letting it leak fail-open.

@@ -53,11 +53,34 @@ test("Bing wrapper is parsed as data and only recent HTTPS publisher links survi
   t.mock.method(globalThis, "fetch", async url => {
     assert.equal(url, caixin.feedUrl);
     return new Response("<rss><channel>" + urls.map(target => `<item><title>${title}</title>
+      <description><![CDATA[<p>Here are the public details of this report on international trade.</p>]]></description>
       <pubDate>${new Date(now).toUTCString()}</pubDate>
       <link>http://www.bing.com/news/apiclick.aspx?url=${encodeURIComponent(target)}</link></item>`).join("") + "</channel></rss>");
   });
   const result = await readPublicationLinks(caixin, now, 10, "test");
   assert.deepEqual(result.links.map(link => link.url), [urls[0]]);
+  assert.equal(result.links[0].summary, "Here are the public details of this report on international trade.");
+});
+
+test("indexed Jev metadata preserves an existing public description without requesting the destination", async t=>{
+  const cnbc = PUBLICATION_INDEXES.find(s=>s.domain==="cnbc.com");
+  const publicDetail = "How the new agreement affects the cost of importing a car. ";
+  const feed = [publicDetail.repeat(10),title,null,"<b>"+publicDetail+"</b> https://tracking.example/?k=private"]
+    .map((description,i)=>{
+      const entry=card("https://www.cnbc.com/2026/12/12/report-"+i+".html","cnbc.com");
+      entry.post.embed.external.description=description;
+      return entry;
+    });
+  const calls=[];
+  t.mock.method(globalThis,"fetch",async url=>{
+    calls.push(url);
+    return Response.json({feed});
+  });
+  const result=await refreshDiscoverCatalog({},undefined,[cnbc],{enrichCovers:false});
+  assert.deepEqual(calls,[cnbc.feedUrl]);
+  const byUrl = new Map(result.items.map(item=>[item.canonical_url,item.summary]));
+  assert.equal(byUrl.size,4);
+  assert.deepEqual(feed.map(e=>byUrl.get(e.post.embed.external.uri)),[publicDetail.repeat(10).slice(0,420),"","",publicDetail.trim()]);
 });
 
 test("index fallback filters off-domain HN results and rejects arbitrary feed input", async t => {

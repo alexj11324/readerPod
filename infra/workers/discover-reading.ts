@@ -1,6 +1,8 @@
 import type { DiscoverCatalogSnapshot, DiscoverEnv } from "./discover";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
-import { evaluatePaywallPolicy, extractArticleFromHtml, type WebExtractResponse } from "./extract";
+import {
+  evaluatePaywallPolicy, extractArticleFromHtml, PublicArticleShortfall, recoveryAccess, type WebExtractResponse,
+} from "./extract";
 import { readBoundedHtml } from "./url-resolver";
 import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle } from "./public-reading";
 
@@ -30,7 +32,12 @@ function diagnosticUrl(url: string): boolean {
 
 type ReadingInspection = { reason: string; article?: WebExtractResponse };
 
-async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean): Promise<ReadingInspection> {
+// Scripts may follow </html>. Reject a capped response even if it contains a closing tag.
+function completeHtml(html: string) {
+  return new TextEncoder().encode(html).length < 2_000_000 && /<\/html>/i.test(html);
+}
+
+async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean) {
   if (!reviewedArticle(url) && !(audit && diagnosticUrl(url))) return { reason: "unreviewed_path" };
   const policy = evaluatePaywallPolicy(url, env);
   if (policy.decision === "blocklisted" || (!audit && policy.decision !== "open")) return { reason: "policy" };
@@ -47,15 +54,45 @@ async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean): Pr
   if (res.status !== 200) return { reason: "http_" + res.status };
   if (!/^text\/html\b/i.test(res.headers.get("content-type") || "")) return { reason: "not_html" };
   const html = await readBoundedHtml(res, 2_000_000, 8000);
-  return inspectPublicHtml(url, html, policy.isKnownPaywalled);
+  return { html, requireFreeDeclaration: policy.isKnownPaywalled };
+}
+
+async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean): Promise<ReadingInspection> {
+  const page = await fetchReviewedPage(url, env, audit);
+  if (page.html === undefined) return { reason: page.reason };
+  return inspectPublicHtml(url, page.html, page.requireFreeDeclaration);
+}
+
+type RecoveryOrigin =
+  | { reason: "stop" }
+  | { reason: "public_full"; article: WebExtractResponse }
+  | { reason: "shortfall" | "marked"; expectedWords: number };
+
+// This check cannot grant access. A subscription label on an otherwise
+// accessible article is distinct from an HTTP denial, login or bot challenge.
+export async function inspectRecoveryOrigin(url: string, env: DiscoverEnv, confirm = false): Promise<RecoveryOrigin> {
+  try {
+    const page = await fetchReviewedPage(url, env, false);
+    if (!page.html || !completeHtml(page.html)) return { reason: "stop" };
+    const access = recoveryAccess(page.html, url);
+    if (access.state === "blocked" || (confirm && access.state !== "free")) return { reason: "stop" };
+    if (access.state === "marked") return { reason: "marked", expectedWords: access.expectedWords };
+    try {
+      const { article } = await inspectPublicHtml(url, page.html, false);
+      if (article) return { reason: "public_full", article };
+    } catch (error) {
+      if (access.state === "free" && error instanceof PublicArticleShortfall) {
+        return { reason: "shortfall", expectedWords: Math.max(access.expectedWords, error.expectedWords) };
+      }
+    }
+  } catch { /* No spend on a failed origin check. */ }
+  return { reason: "stop" };
 }
 
 export async function inspectPublicHtml(url: string, html: string, requireFreeDeclaration: boolean): Promise<ReadingInspection> {
-  // WordPress may append scripts after </html>. Reject a capped response even
-  // when a closing tag appears earlier in the payload.
-  if (new TextEncoder().encode(html).length >= 2_000_000 || !/<\/html>/i.test(html)) return { reason: "incomplete_html" };
+  if (!completeHtml(html)) return { reason: "incomplete_html" };
   if (/"isAccessibleForFree"\s*:\s*"?false/i.test(html)) return { reason: "declared_paid" };
-  if (requireFreeDeclaration && !/"isAccessibleForFree"\s*:\s*"?true/i.test(html)) {
+  if (requireFreeDeclaration && recoveryAccess(html, url).state !== "free") {
     return { reason: "no_free_declaration" };
   }
   const result = await extractArticleFromHtml(html, url, true);
@@ -112,7 +149,22 @@ export async function runReadingJob(env: DiscoverEnv, job: ReadingJob) {
   for (const url of job.urls) {
     if (!reviewedArticle(url)) continue;
     const key = readingKey(url);
-    const article = await readPublicArticle(url, env).catch(() => null);
+    let article: WebExtractResponse | null = null;
+    try {
+      article = await readPublicArticle(url, env);
+    } catch (error) {
+      // A later free parser may still see the same shortfall. Do not delete a
+      // verified rendered body or reset its TTL. A new restriction still revokes it.
+      if (error instanceof PublicArticleShortfall) {
+        const stored = await bucket.get(key);
+        if (!stored) continue;
+        if (Date.now() - stored.uploaded.getTime() < READING_TTL) {
+          const prior = await stored.json<WebExtractResponse>().catch(() => null);
+          if (prior?.extractor_provider === "firecrawl" && prior.access_state === "public_full" &&
+              prior.canonical_url === url && (prior.quality_signals?.word_count ?? 0) >= error.expectedWords * 0.85) continue;
+        }
+      }
+    }
     if (article) await bucket.put(key, JSON.stringify(article), { httpMetadata: { contentType: "application/json" } });
     else await bucket.delete(key);
     console.log("discover_reading_result", new URL(url).hostname, article?.quality_signals?.word_count ?? 0);
