@@ -8,3 +8,5 @@ D1 covers historical candidates and provenance. D2 covers new and recurring inve
 FR-020 path 7 is covered by D5. Reading the catalog cannot discover new RSS entries from author-only channels. Intake is distinct from the publication gate, and registered bibliography URNs retain their own withdrawal checks.
 
 D6 closes the gap between the serving projection and global tags. Conditional feedback carries current evidence to previously unassessed public records. The cursor waits for acknowledgment. Publication never requires an article to be inserted a second time.
+
+D7 traces FR-020 path 8 to the read-only catalog contract, Worker progress and the common section ranking function. All three scans still report counts. Only two carry state into the next day. The user-visible freshness check cannot depend on the presence of a new metadata field.

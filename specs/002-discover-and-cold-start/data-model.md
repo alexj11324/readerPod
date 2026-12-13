@@ -308,3 +308,5 @@ The public catalog retains the classifier version, timestamp, normalized evidenc
 A UTC day identifies one daily cycle. Durable selection holds bounded public catalog records, independent source identity, acquisition lane and continuation. URL digests join free and recovery outcomes to the shared reservation ledger. An approved reading projection stores public metadata only. Article Markdown stays in the existing expiring public cache. Catalog history is read under Worker authentication and never changes ownership of existing records. No schema migration.
 
 For author arrivals use existing source, identity, author article and catalog relationships. Append validated new metadata through the existing registry. The private R2 daily feed plan, per-feed receipt and reusable validators are independent of the serving projection.
+
+Only the priority and archive fields in acquisition progress are continuation tokens. The recent count remains in daily scan receipts. The server orders the recent window by descending discovered_at, descending published_at and ascending catalog ID. Per-day frozen selections remain replayable.
