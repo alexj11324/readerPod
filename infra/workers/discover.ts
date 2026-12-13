@@ -34,7 +34,7 @@ export {
   parseUrlDimensionHints,
   probeCoverImageDimensions,
 } from "./discover-media";
-import { readingFilter, reviewedArticle, publishedReading, isArchive, firstPartyArticle, type ReadingFilter } from "./public-reading";
+import { readingFilter, reviewedArticle, publishedReading, isRecentPublication, firstPartyArticle, type ReadingFilter } from "./public-reading";
 import { isKnownPaywalledDomain, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CATALOG_R2_KEY,
@@ -5275,11 +5275,7 @@ export function buildSectionItems(
       break;
     }
     case "rising":
-      filtered = eligible.filter(i => {
-        if (!i.acquisition_lane) return true; // Legacy non-automated catalogs.
-        const age = options.nowMs - Date.parse(i.published_at || "");
-        return !isArchive(i) && age >= 0 && age <= 7 * 86400_000;
-      });
+      filtered = eligible.filter(i => isRecentPublication(i, options.nowMs));
       halfLifeDays = 3;
       reasonType = "external_trending";
       reasonLabel = "Freshly published";

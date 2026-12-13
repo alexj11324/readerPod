@@ -23,7 +23,8 @@ import {
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import {
-  activeReadingSources, canReadLink, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions, type Cursors,
+  activeReadingSources, canReadLink, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
+  type CatalogLane, type HistoryCursors,
 } from "./reading-catalog";
 import type { WebExtractResponse } from "./extract";
 
@@ -36,23 +37,23 @@ export type DailyReadingJob =
 
 interface Progress {
   day: string;
-  cursors: Cursors;
+  cursors: HistoryCursors;
   deferred: Item[];
 }
 
 interface Selection {
   day: string;
   started: string;
-  cursors: Cursors;
-  scanned: CursorsCounts;
-  unavailable: (keyof Cursors)[];
+  cursors: HistoryCursors;
+  scanned: ScanCounts;
+  unavailable: CatalogLane[];
   items: Item[];
   reused: number;
   classified: number;
   cost: number;
   error: string | null;
 }
-type CursorsCounts = Record<keyof Cursors, number>;
+type ScanCounts = Record<CatalogLane, number>;
 
 interface RecoveryPlan {
   selected: string[];
@@ -133,8 +134,14 @@ export function supplementalLimits(day: string, remainingUsd: number) {
 async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapshot): Promise<Selection> {
   const started = stamp();
   const previous = await read<Progress>(env, PROGRESS);
-  const cursors: Cursors = { recent: "", priority: "", archive: "", ...previous?.cursors };
-  const scanned: CursorsCounts = { recent: 0, priority: 0, archive: 0 };
+  // Fresh arrivals are a rolling head. Persist continuations only for history,
+  // ignoring any recent cursor from a previous version of the Worker.
+  const from: HistoryCursors = {
+    priority: previous?.cursors.priority ?? "",
+    archive: previous?.cursors.archive ?? "",
+  };
+  const cursors = { ...from };
+  const scanned: ScanCounts = { recent: 0, priority: 0, archive: 0 };
   const sources = await activeReadingSources(env);
   if (!sources) throw new Error("reading_sources_unavailable");
   const seen = new Set<string>();
@@ -164,19 +171,19 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   const ledger = await readJevBudgetLedger(env);
   const limits = supplementalLimits(day, resolveJevBudgetCapUsd(env) - ledger.estimated_cost_usd);
   let reused = 0;
-  const unavailable: (keyof Cursors)[] = [];
+  const unavailable: CatalogLane[] = [];
   for (const lane of ["recent", "priority", "archive"] as const) {
     const limit = limits[lane];
     if (!limit) continue;
-    const page = await scanCatalog(env, lane, cursors[lane], limit).catch(() => null);
+    const page = await scanCatalog(env, lane, from, limit).catch(() => null);
     if (!page) {
       // A supplemental reader outage never blocks the independent media release.
-      // The same lane will resume from the last committed cursor.
+      // History retains its last committed cursor. Recent starts fresh tomorrow.
       unavailable.push(lane);
       continue;
     }
     scanned[lane] = page.scanned;
-    cursors[lane] = page.next;
+    if (lane !== "recent") cursors[lane] = page.next;
     for (let item of page.items) {
       if (seen.has(item.canonical_url)) continue;
       seen.add(item.canonical_url);
@@ -192,15 +199,15 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
     }
   }
   if (pending.length && (!isJevConfigured(env) || isEdgeCostKillSwitchActive(env))) {
-    return { day, started, cursors: previous?.cursors ?? { recent: "", priority: "", archive: "" },
+    return { day, started, cursors: from,
       scanned, unavailable, items: items.filter(i => !i.catalog_source_id), reused, classified: 0, cost: 0, error: "jev_unavailable" };
   }
   const result = pending.length ? await assessCatalogBatch(env, pending) : undefined;
   // Partial classifier failures are reflected in the release. Retry that page
   // tomorrow and reuse decisions that were already successful.
-  for (const lane of ["recent", "priority", "archive"] as const) {
+  for (const lane of ["priority", "archive"] as const) {
     if (pending.some(i => i.acquisition_lane === lane && !i.jev_assessed)) {
-      cursors[lane] = previous?.cursors[lane] ?? "";
+      cursors[lane] = from[lane];
     }
   }
   return { day, started, cursors, scanned, unavailable,

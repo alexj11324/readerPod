@@ -143,7 +143,8 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
       pages.push(r);
       if(history[r.lane]===null || (r.lane==="verify" && f.verifyDown))return new Response(null,{status:503});
       const rows=r.lane==="verify"?Object.values(history).flat().filter(x=>x&&r.ids.includes(x.id)):history[r.lane];
-      return Response.json({items:rows,scanned:rows.length,next_cursor: r.lane==="priority"?f.cursor||"":""});
+      const next = {priority:f.cursor, recent:f.recentCursor};
+      return Response.json({items:rows,scanned:rows.length,next_cursor:next[r.lane]||""});
     }
     if(url===directory.feed_url && f.feed) return f.feed(init);
     if(url.startsWith("https://"+site+"/")){
@@ -372,6 +373,53 @@ test("the paid switch and the global kill switch independently preserve free del
       assert.equal(r.deferred,1);
     });
   }
+});
+
+test("recent review starts at the head each day while both historical scans resume",async t=>{
+  const f=await setup(t,["free"]);
+  const previous={recent:randomUUID(),priority:randomUUID(),archive:randomUUID()};
+  await f.bucket.put(progressKey,JSON.stringify({day:aged().slice(0,10),cursors:previous,deferred:[]}));
+  f.history.recent.push(article("arrival"));
+  await f.start();await f.drain();
+  const scans=f.pages.filter(p=>p.lane!=="verify").map(p=>[p.lane,p.cursor]);
+  assert.deepEqual(scans,[["recent",""],["priority",previous.priority],["archive",previous.archive]]);
+  assert.deepEqual((await f.read(progressKey)).cursors,{priority:"",archive:""});
+  assert.equal((await f.read(base+"complete.json")).recent_author,1);
+  assert.ok((await f.read(PUBLISHED_READING_KEY)).items.some(i=>i.id===f.history.recent[0].id));
+});
+
+test("a stale backend continuation for recent arrivals cannot be committed",async t=>{
+  const f=await setup(t,["free"]);
+  f.history.recent.push(article("late"));
+  f.recentCursor=randomUUID();
+  await f.start();await f.drain();
+  const report=await f.read(base+"complete.json");
+  assert.deepEqual(report.unavailable,["recent"]);
+  assert.equal(report.published.articles,1);
+  assert.deepEqual((await f.read(progressKey)).cursors,{priority:"",archive:""});
+});
+
+test("Rising needs a recent publication date even for legacy cards, podcasts and rediscoveries",async t=>{
+  const f=await setup(t,["past","undated","fresh","future"]);
+  const dates=[aged(8),null,aged(2),aged(-2)];
+  for(const [index,item] of f.items.entries()){
+    item.canonical_url="https://worksinprogress.co/issue/story-"+index;
+    item.published_at=dates[index];
+    await f.bucket.put(readingKey(item.canonical_url),"{}");
+  }
+  f.items.push(article("podcast",{content_kind:"podcast_episode",published_at:aged(11)}));
+  await f.save();
+  const feed=await (await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context)).json();
+  assert.equal(feed.item_count,5);
+  const rising=feed.sections.find(s=>s.slug==="rising");
+  assert.deepEqual(rising.cards.map(c=>c.canonical_url),[f.items[2].canonical_url]);
+  const instant=Date.parse(now);
+  const cut=new Date(instant-7*86400_000).toISOString();
+  const entries=buildSectionItems("rising",[
+    article("exact",{published_at:cut}),article("unknown",{published_at:null,acquisition_lane:"daily"}),
+    article("historical",{acquisition_lane:"priority"}),article("current",{acquisition_lane:"recent"}),
+  ],{nowMs:instant,preferredTopics:new Set(),profile:null});
+  assert.deepEqual(entries.map(e=>e.item.acquisition_lane),["recent"]);
 });
 
 test("a partial inventory outage preserves its cursor and other lanes continue independently",async t=>{

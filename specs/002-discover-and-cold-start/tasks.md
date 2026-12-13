@@ -168,6 +168,6 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 - [x] D5 Poll eligible public author feeds with conditional requests, append only recent verified arrivals, test withdrawals, shared-site attribution, duplicate delivery and Substack RSS limits.
 - [x] D6 Persist new supplemental classifications through conditional catalog feedback and validate independent release on a transient write failure.
 
-- [ ] D7 [US2] Order recent author review by arrival, isolate historical continuation and verify Rising freshness during migration, replay and ordinary publication.
+- [x] D7 [US2] Order recent author review by arrival, isolate historical continuation and verify Rising freshness during migration, replay and ordinary publication.
 
 The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.

@@ -48,6 +48,8 @@ class ReadingCandidateRequest(Schema):
                 raise ValueError("Verification requires catalog IDs and no cursor.")
         elif self.ids:
             raise ValueError("IDs are only accepted for verification.")
+        if self.lane == "recent" and self.cursor:
+            raise ValueError("Recent arrivals do not accept a continuation.")
         if self.cursor and str(UUID(self.cursor)) != self.cursor:
             raise ValueError("Expected a canonical UUID cursor.")
         for domain in self.exclude_domains:
@@ -181,25 +183,27 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
         .exclude(source_domain__in=excluded | {f"www.{domain}" for domain in excluded})
         .exclude(Q(source_domain="substack.com") | Q(source_domain__endswith=".substack.com"))
         .filter(Q(quality_score__isnull=True) | Q(quality_score__range=(0.0, 1.0)))
-        .order_by("pk")
     )
+    paged = payload.lane in ("priority", "archive")
     if payload.lane == "recent":
+        # UUID order can skip the entire overnight intake. Rebuild the bounded
+        # window daily, using the catalog ID only to break timestamp ties.
         rows = rows.filter(
             rights_basis="author_feed_or_archive_metadata_only",
             published_at__gte=cutoff,
-        )
+        ).order_by("-discovered_at", "-published_at", "pk")
     elif payload.lane == "verify":
-        rows = rows.filter(pk__in=payload.ids)
+        rows = rows.filter(pk__in=payload.ids).order_by("pk")
     else:
-        rows = rows.filter(Q(published_at__lt=cutoff) | Q(published_at__isnull=True))
+        rows = rows.filter(Q(published_at__lt=cutoff) | Q(published_at__isnull=True)).order_by("pk")
         if payload.lane == "priority":
             rows = rows.filter(quality_score__gte=0.75)
         else:
             rows = rows.exclude(quality_score__gte=0.75)
-
-    if payload.cursor:
-        rows = rows.filter(pk__gt=payload.cursor)
+        if payload.cursor:
+            rows = rows.filter(pk__gt=payload.cursor)
     limit = len(payload.ids) if payload.lane == "verify" else payload.limit
+    scan_limit = limit + 1 if paged else limit
     page = list(
         rows.values(
             "id",
@@ -220,9 +224,10 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
             "cover_image_url",
             "detected_language",
             "quality_score",
-        )[: limit + 1]
+        )[:scan_limit]
     )
-    # Progress reflects examined rows, even when every destination fails verification.
+    # Only historical scans read a lookahead row. Their progress tracks examined
+    # rows even when every destination fails verification.
     next_cursor = str(page[limit - 1]["id"]) if len(page) > limit else ""
     page = page[:limit]
     if page:

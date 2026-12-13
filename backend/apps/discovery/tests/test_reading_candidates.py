@@ -103,6 +103,7 @@ def test_worker_auth_and_openapi(client):
     "bad",
     [
         {"lane": "all"},
+        {"lane": "recent", "cursor": str(UUID(int=1))},
         {"limit": True},
         {"limit": 0},
         {"limit": 251},
@@ -165,6 +166,34 @@ def test_paging_is_stable_bounded_metadata_only_and_read_only(client):
     assert exact["next_cursor"] == "" and exact["scanned"] == 250
     verified = page(client, "verify", ids=[r["id"] for r in exact["items"]])
     assert verified == exact
+
+
+def test_recent_starts_at_the_newest_discovery_instead_of_continuing_uuid_order(client):
+    make_articles(6)
+    CatalogItem.objects.all().update(
+        rights_basis="author_feed_or_archive_metadata_only",
+        published_at=NOW - timedelta(days=2),
+        discovered_at=NOW - timedelta(days=1),
+    )
+    CatalogItem.objects.filter(pk=UUID(int=4)).update(published_at=NOW - timedelta(hours=30))
+    CatalogItem.objects.filter(pk=UUID(int=5)).update(discovered_at=NOW - timedelta(hours=1))
+    CatalogItem.objects.filter(pk=UUID(int=6)).update(
+        discovered_at=NOW, published_at=NOW - timedelta(days=10)
+    )
+
+    head = page(client, "recent", limit=3)
+    assert ids(head) == [5, 4, 1]
+    assert head["scanned"] == 3 and head["next_cursor"] == ""
+    assert ids(page(client, "archive")) == [6]
+
+    make_articles(1, start=10)
+    CatalogItem.objects.filter(pk=UUID(int=10)).update(
+        rights_basis="author_feed_or_archive_metadata_only",
+        published_at=NOW - timedelta(days=3),
+        discovered_at=NOW,
+    )
+    assert ids(page(client, "recent", limit=3)) == [10, 5, 4]
+    assert ids(page(client, "recent", limit=6)) == [10, 5, 4, 1, 2, 3]
 
 
 def test_author_arrivals_use_publication_dates_and_keep_provenance(client):

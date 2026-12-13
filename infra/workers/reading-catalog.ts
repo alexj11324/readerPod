@@ -11,7 +11,7 @@ import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading
 import { matchesCatalogJevEvidence } from "./jev";
 
 export type CatalogLane = "recent" | "priority" | "archive";
-export type Cursors = Record<CatalogLane, string>;
+export type HistoryCursors = Record<Exclude<CatalogLane, "recent">, string>;
 
 interface PublicCatalogRow {
   id: string;
@@ -88,7 +88,7 @@ async function readPage(env: DiscoverEnv, request:
   const max = request.lane === "verify" ? request.ids.length : request.limit;
   if (!Array.isArray(page?.items) || page.items.length > max || !Number.isInteger(page.scanned) ||
       page.scanned > max || page.scanned < page.items.length || typeof page.next_cursor !== "string" ||
-      (page.next_cursor && (!UUID.test(page.next_cursor) || request.lane === "verify" ||
+      (page.next_cursor && (!UUID.test(page.next_cursor) || request.lane === "verify" || request.lane === "recent" ||
         page.next_cursor <= request.cursor || !page.scanned)) ||
       page.items.some(r => !UUID.test(r.id) || !UUID.test(r.source_id) || !r.source_name || !r.title ||
         !Array.isArray(r.topics) || !r.source_domain || typeof r.summary !== "string")) {
@@ -109,7 +109,8 @@ function fromRow(r: PublicCatalogRow, lane: CatalogLane): DiscoverCatalogArticle
   };
 }
 
-export async function scanCatalog(env: DiscoverEnv, lane: CatalogLane, cursor: string, limit: number) {
+export async function scanCatalog(env: DiscoverEnv, lane: CatalogLane, from: HistoryCursors, limit: number) {
+  const cursor = lane === "recent" ? "" : from[lane];
   const page = await readPage(env, { lane, cursor, limit });
   return {
     scanned: page.scanned, next: page.next_cursor,
