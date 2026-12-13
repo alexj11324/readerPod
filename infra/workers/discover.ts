@@ -34,7 +34,7 @@ export {
   parseUrlDimensionHints,
   probeCoverImageDimensions,
 } from "./discover-media";
-import { reviewedArticle } from "./public-reading";
+import { readingFilter, reviewedArticle, type ReadingFilter } from "./public-reading";
 import { isKnownPaywalledDomain, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CATALOG_R2_KEY,
@@ -76,6 +76,7 @@ import {
 } from "./jev";
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
+  DISCOVER_PUBLIC_READING?: string;
   CONTENT_BUCKET?: R2Bucket;
   IMPORT_QUEUE?: Queue<unknown>;
   DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
@@ -2810,7 +2811,7 @@ function normalizeBackendDiscoverSection(section: DiscoverApiSectionPayload): Di
   };
 }
 
-export function normalizeBackendDiscoverSectionPayload<T extends Record<string, unknown>>(payload: T): T {
+export function normalizeBackendDiscoverSectionPayload<T extends Record<string, unknown>>(payload: T, eligible: ReadingFilter = () => true): T {
   const rawCards = Array.isArray(payload.cards)
     ? payload.cards
     : Array.isArray(payload.items)
@@ -2818,6 +2819,7 @@ export function normalizeBackendDiscoverSectionPayload<T extends Record<string, 
       : [];
   const cards = rawCards
     .filter((card): card is DiscoverApiCardPayload => Boolean(card) && typeof card === "object" && !Array.isArray(card))
+    .filter(eligible)
     .map((card) => stabilizeDiscoverCardIdentity(card));
   return {
     ...payload,
@@ -2834,7 +2836,8 @@ function canonicalUrlFromApiCard(card: DiscoverApiCardPayload): string {
 
 export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, unknown>>(
   edgePayload: T,
-  backendPayload: Record<string, unknown>
+  backendPayload: Record<string, unknown>,
+  eligible: ReadingFilter = () => true
 ): T {
   const edgeSections = Array.isArray(edgePayload.sections)
     ? (edgePayload.sections as DiscoverApiSectionPayload[])
@@ -2844,7 +2847,7 @@ export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, un
     : [];
   const backendByKey = new Map<string, DiscoverApiSectionPayload>();
   for (const rawSection of backendSections) {
-    const section = normalizeBackendDiscoverSection(rawSection);
+    const section = normalizeBackendDiscoverSection(normalizeBackendDiscoverSectionPayload(rawSection, eligible));
     const key = typeof section.section_key === "string" ? section.section_key : "";
     const cards = Array.isArray(section.cards) ? section.cards : [];
     if (key && cards.length > 0) {
@@ -5477,6 +5480,7 @@ export async function handleDiscoverFeed(
     loadUserSignalProfile(env, userId),
   ]);
 
+  const readableItems = snapshot.items.filter(await readingFilter(env));
   const savedSet = new Set(profile?.saved_urls || []);
   const nowMs = Date.now();
   const randomEntropy = crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff;
@@ -5488,8 +5492,8 @@ export async function handleDiscoverFeed(
   // budgeted, and user has explicit topics — using a SINGLE batched System One request for the shortlist.
   let jevScoreMap: Map<string, number> | null = null;
   let jevRejectedUrls: Set<string> | null = null;
-  if (snapshot.items.length > 0 && preferredTopics.size > 0) {
-    const rawForYouPool = buildSectionItems("for_you", snapshot.items, {
+  if (readableItems.length > 0 && preferredTopics.size > 0) {
+    const rawForYouPool = buildSectionItems("for_you", readableItems, {
       nowMs,
       preferredTopics,
       profile,
@@ -5525,7 +5529,7 @@ export async function handleDiscoverFeed(
 
   for (const slug of VALID_DISCOVER_SECTIONS) {
     const meta = SECTION_METADATA[slug];
-    const scoredPool = buildSectionItems(slug, snapshot.items, {
+    const scoredPool = buildSectionItems(slug, readableItems, {
       nowMs,
       preferredTopics,
       profile,
@@ -5629,7 +5633,7 @@ export async function handleDiscoverFeed(
   ]);
 
   const availableTopics = Array.from(
-    new Set(snapshot.items.flatMap((item) => item.topics))
+    new Set(readableItems.flatMap((item) => item.topics))
   ).sort();
 
   const personalizationState =
@@ -5646,14 +5650,14 @@ export async function handleDiscoverFeed(
       ranking_engine: rankingEngine,
       cache_status: cacheStatus,
       topic_count: preferredTopics.size,
-      catalog_item_count: snapshot.item_count,
+      catalog_item_count: readableItems.length,
       latency_ms: Date.now() - startedAt,
     },
     ctx
   );
 
   const cacheControl =
-    userPullRefresh || forceCatalogSync
+    env.DISCOVER_PUBLIC_READING === "true" || userPullRefresh || forceCatalogSync
       ? "no-store"
       : userId
         ? "private, max-age=60"
@@ -5666,15 +5670,15 @@ export async function handleDiscoverFeed(
       personalization_state: personalizationState,
       ranking_engine: rankingEngine,
       cache_status: cacheStatus,
-      source_count: snapshot.synced_sources,
-      item_count: snapshot.item_count,
-      xworkmind_item_count: snapshot.xworkmind_item_count ?? 0,
+      source_count: env.DISCOVER_PUBLIC_READING === "true" ? new Set(readableItems.map(i => i.source_slug)).size : snapshot.synced_sources,
+      item_count: readableItems.length,
+      xworkmind_item_count: env.DISCOVER_PUBLIC_READING === "true" ? readableItems.filter(i => i.content_kind === "x_article").length : snapshot.xworkmind_item_count ?? 0,
       podcast_item_count: snapshot.podcast_item_count ?? 0,
       jev_route_mode: snapshot.jev_route_mode ?? "unconfigured",
       jev_enriched_count: snapshot.jev_enriched_count ?? 0,
       jev_total_assessed_count:
         snapshot.jev_total_assessed_count ??
-        snapshot.items.filter(
+        readableItems.filter(
           (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
         ).length,
       ...(snapshot.jev_batch_request_count !== undefined
@@ -5721,8 +5725,9 @@ export async function handleDiscoverSectionPage(
     loadUserSignalProfile(env, userId),
   ]);
 
+  const readableItems = snapshot.items.filter(await readingFilter(env));
   const savedSet = new Set(profile?.saved_urls || []);
-  const scored = buildSectionItems(slug, snapshot.items, {
+  const scored = buildSectionItems(slug, readableItems, {
     nowMs: Date.now(),
     preferredTopics,
     profile,
@@ -5894,7 +5899,8 @@ export async function handleDiscoverRelated(
   }
 
   const { snapshot, cacheStatus } = await loadCatalogSnapshot(env, ctx, "default");
-  const relatedCards = rankRelatedArticles(snapshot.items, {
+  const readableItems = snapshot.items.filter(await readingFilter(env));
+  const relatedCards = rankRelatedArticles(readableItems, {
     url: articleUrl || undefined,
     title: title || undefined,
     topics,

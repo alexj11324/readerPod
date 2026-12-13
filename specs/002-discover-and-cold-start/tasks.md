@@ -133,3 +133,7 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 ### Public reading before recommendation (#11)
 
 Prepare public bodies, verify production counts, then enforce on feed, section and related responses and reuse verified bodies on open.
+
+### Serving verified reading (#11)
+
+Apply identical eligibility to anonymous, personalized and related responses, including both cards and items.

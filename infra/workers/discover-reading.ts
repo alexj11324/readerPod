@@ -4,10 +4,32 @@ import { evaluatePaywallPolicy, extractArticleFromHtml } from "./extract";
 import { readBoundedHtml } from "./url-resolver";
 import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle } from "./public-reading";
 
-export type ReadingJob = { kind: "discover_reading"; urls?: string[] };
+export type ReadingJob = { kind: "discover_reading"; urls?: string[]; audit?: boolean };
 
-export async function readPublicArticle(url: string, env: DiscoverEnv) {
-  if (!reviewedArticle(url) || evaluatePaywallPolicy(url, env).decision !== "open") return null;
+// Only the internal queue can request a dry run. Do not grant a serving exception,
+// store the response, or follow tracking links while diagnosing origin failures.
+const diagnosticHosts = new Set([
+  "www.caixinglobal.com", "www.latimes.com", "www.theglobeandmail.com", "foreignpolicy.com",
+  "www.cnbc.com", "www.politico.com", "www.nytimes.com", "www.newyorker.com",
+  "www.fastcompany.com", "www.inc.com", "www.project-syndicate.org", "www.nationalgeographic.com",
+  "www.axios.com", "www.businessinsider.com", "www.forbes.com", "www.cnn.com", "www.marketwatch.com",
+  "www.newscientist.com", "www.newstatesman.com", "www.scientificamerican.com", "www.thehindu.com",
+  "www.vanityfair.com", "fortune.com",
+]);
+
+function diagnosticUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && !u.username && !u.password && !u.port && !u.search && !u.hash &&
+      diagnosticHosts.has(u.hostname) && /^\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_./-]+$/.test(u.pathname) &&
+      !/preview|unlock|subscribe|login|account|sign-in|\/api\//i.test(u.pathname);
+  } catch { return false; }
+}
+
+async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean) {
+  if (!reviewedArticle(url) && !(audit && diagnosticUrl(url))) return { reason: "unreviewed_path" };
+  const policy = evaluatePaywallPolicy(url, env);
+  if (policy.decision === "blocklisted" || (!audit && policy.decision !== "open")) return { reason: "policy" };
   const request = (target: string) => fetch(target, {
     redirect: "manual", credentials: "omit", signal: AbortSignal.timeout(10000),
     headers: { Accept: "text/html", "User-Agent": "ReaderPod/1.0 (+https://getreaderpod.app)" },
@@ -18,21 +40,45 @@ export async function readPublicArticle(url: string, env: DiscoverEnv) {
       new URL(res.headers.get("location")!, url).href === url + "/") {
     res = await request(url + "/");
   }
-  if (res.status !== 200 || !/^text\/html\b/i.test(res.headers.get("content-type") || "")) return null;
+  if (res.status !== 200) return { reason: "http_" + res.status };
+  if (!/^text\/html\b/i.test(res.headers.get("content-type") || "")) return { reason: "not_html" };
   const html = await readBoundedHtml(res, 2_000_000, 8000);
-  if (!/<\/html>\s*(?:<!--[\s\S]*?-->\s*)*$/i.test(html)) return null;
+  // WordPress may append scripts after </html>. Reject a capped response even
+  // when a closing tag appears earlier in the payload.
+  if (new TextEncoder().encode(html).length >= 2_000_000 || !/<\/html>/i.test(html)) return { reason: "incomplete_html" };
+  if (/"isAccessibleForFree"\s*:\s*"?false/i.test(html)) return { reason: "declared_paid" };
+  if (policy.isKnownPaywalled && !/"isAccessibleForFree"\s*:\s*"?true/i.test(html)) {
+    return { reason: "no_free_declaration" };
+  }
   const result = await extractArticleFromHtml(html, url, true);
   const path = (s: string) => new URL(s).pathname.replace(/\/$/, "");
   if (result.access_state !== "public_full" || !result.markdown_body ||
       (result.quality_signals?.word_count ?? 0) < 200 ||
       result.blocks.filter(b => (b.plain_text || "").length > 60).length < 3 ||
-      path(result.canonical_url || url) !== path(url)) return null;
-  return { ...result, canonical_url: url };
+      path(result.canonical_url || url) !== path(url)) return { reason: "incomplete_article" };
+  return { reason: "public_full", article: { ...result, canonical_url: url } };
+}
+
+export async function readPublicArticle(url: string, env: DiscoverEnv) {
+  return (await inspectArticle(url, env, false)).article ?? null;
 }
 
 export async function runReadingJob(env: DiscoverEnv, job: ReadingJob) {
   const bucket = env.CONTENT_BUCKET;
   if (!bucket || !env.IMPORT_QUEUE) throw new Error("reading_bindings_missing");
+  if (job.audit) {
+    if (job.urls?.length !== 1) throw new Error("one_audit_url_required");
+    const url = job.urls[0];
+    const result = await inspectArticle(url, env, true).catch((error: Error) => ({
+      reason: ["restricted_article", "incomplete_article", "body_timeout"].includes(error.message)
+        ? error.message : error.name === "TimeoutError" ? "timeout" : "fetch_or_parse_failed",
+      article: undefined,
+    }));
+    // Outcome and URL digest only. No article body, user data or query parameters.
+    await bucket.put("discover/reading-audit/v1/" + result.reason + "/" + readingKey(url).slice(READING_PREFIX.length),
+      JSON.stringify({ checked_at: new Date().toISOString(), words: result.article?.quality_signals?.word_count ?? 0 }));
+    return;
+  }
   if (!job.urls) {
     const catalog = await (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.json<DiscoverCatalogSnapshot>();
     if (!catalog) throw new Error("reading_catalog_missing");

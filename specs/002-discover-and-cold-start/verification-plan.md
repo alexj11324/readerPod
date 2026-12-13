@@ -79,3 +79,9 @@ Exercise long paid HTML, previews, unknown origins, redirects, stale cache, miss
 | National Geographic | 3/3 |
 
 Disable the other 33 recent endpoints and known paywall domains in the polling directory. Fortune explicitly marked the reference article and all ten current samples restricted. Reuters and AP lack automated collection permission. Network failures and inconsistent access metadata remain unverified. No shared or unlocked links qualify. An allowlist for interactive personal extraction conveys no discovery rights.
+
+### Serving verified reading (#11)
+
+Test expired proofs, blocked URLs, R2 errors, mixed backend cards, anonymous ranking, cache reuse and empty supply. Verify deployed article links against R2.
+
+Repeat anonymous checks on the deployed Worker using an internal queue dry run. Allow only reviewed HTTPS targets, no credentials, alternate origin redirects, arbitrary query parameters, paywall workarounds or paid providers. Diagnostic outcomes store the URL digest, check time, reason and word count only. A successful probe cannot activate a source.

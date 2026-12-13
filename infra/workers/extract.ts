@@ -1,3 +1,4 @@
+import { readingKey, reviewedArticle, READING_TTL } from "./public-reading";
 import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
 import Defuddle from "defuddle/full";
@@ -79,6 +80,7 @@ export type ExtractorProvider =
   | "paywall_allowlist_policy";
 
 export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv, CostGuardEnv, FirecrawlEnv {
+  DISCOVER_PUBLIC_READING?: string;
   IMPORT_QUEUE?: Queue<unknown>;
   PUBLIC_API_ORIGIN?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
@@ -4478,6 +4480,20 @@ export async function handleWebExtract(
     }
     if (activePolicy.decision === "paywall_handoff" && !suppliedHtml.trim()) {
       return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
+    }
+
+    if (env?.DISCOVER_PUBLIC_READING === "true") {
+      if (activePolicy.decision === "open" && reviewedArticle(rawUrl) &&
+          (isDiscoverContext || (!body.force_refresh && !suppliedHtml.trim()))) {
+        const stored = await env.CONTENT_BUCKET?.get(readingKey(rawUrl)).catch(() => null);
+        if (stored && Date.now() - stored.uploaded.getTime() < READING_TTL) {
+          const article = await stored.json<WebExtractResponse>();
+          if (article.canonical_url === rawUrl && article.access_state === "public_full" && article.blocks?.length) {
+            return Response.json(article, { headers: { "Cache-Control": "private, no-store", "X-Discover-Reading": "verified" } });
+          }
+        }
+      }
+      if (isDiscoverContext) return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404 });
     }
 
     // Unified URL Resolution Stage (Issue #37):
