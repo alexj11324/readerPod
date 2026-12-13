@@ -269,7 +269,13 @@ export function computeCanonicalBlockLocator(
 export function normalizeImageLookupKey(urlStr: string): string {
   try {
     const u = new URL(urlStr);
-    return `${u.hostname.toLowerCase().replace(/^www\./, "")}${u.pathname.replace(/\/+$/, "")}`;
+    const path = u.pathname.replace(/\/+$/, "");
+    const key = u.hostname.toLowerCase().replace(/^www\./, "") + path;
+    // A single optimizer endpoint serves different images. Size and quality
+    // parameters describe renditions, while the source identifies the asset.
+    const source = path === "/.netlify/images" || path === "/_next/image"
+      ? u.searchParams.get("url") : null;
+    return source ? key + "?url=" + encodeURIComponent(source) : key;
   } catch {
     return urlStr.trim().toLowerCase();
   }

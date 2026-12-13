@@ -255,3 +255,6 @@ Require fresh public bodies before ranking and merging article cards. Podcast el
 ### Source retirement across runtimes (#11)
 
 Inactive or restricted publications must stay outside active Discovery polling, including Django seeds. Keep personal imports, saved items and operator withdrawals intact.
+
+### Illustrated public articles (#11)
+Keep distinct editorial images when the publisher serves multiple source files from an image optimizer. For the declared length comparison, credit a unique original figure caption only if the same caption survives with its image in the reader. Do not count alt text or duplicate prose. Preserve the minimum prose length, reading time calculation and access restrictions.

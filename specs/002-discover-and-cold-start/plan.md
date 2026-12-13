@@ -133,3 +133,6 @@ Use the isolated body keys as a paginated R2 index and reuse the exact public ex
 ### Source retirement across runtimes (#11)
 
 Disable restricted public polling rows via an idempotent data migration, align curated seed policy, and mark newly ingested RSS records metadata-only until extraction.
+
+### Illustrated public articles (#11)
+Share the image identity used for figure binding and deduplication. Preserve the source parameter for known optimizer paths while ignoring output sizes. Check surviving figure captions against the untouched DOM only for a public extraction that would miss the declared length threshold.
