@@ -83,3 +83,31 @@ test("diagnostics cannot publish or send credentials and distinguish access fail
   assert.deepEqual(results.map(([key])=>key.split("/")[3]),["http_403","declared_paid","unreviewed_path","unreviewed_path"]);
   assert.ok(results.every(([key,data])=>key.startsWith("discover/reading-audit/") && !data.blocks && !data.markdown_body));
 });
+
+test("illustrated public reading verifies retained captions without inflating the prose count", async t => {
+  const { extractArticleFromHtml } = await import("../extract.ts");
+  const { normalizeImageLookupKey } = await import("../markdown-content.ts");
+  const photo = (id, width) => `https://aeon.co/.netlify/images?url=%2Fphotos%2F${id}.jpg&w=${width}`;
+  const figure = (id, caption, width = 900, alt = "Alt only") =>
+    `<figure><img src="${photo(id,width)}" alt="${alt}">${caption ? `<figcaption>${caption}</figcaption>` : ""}</figure>`;
+  const one = "At the northern observatory the team recorded how the color of the sky changed between dawn and noon.";
+  const two = "The southern observatory measured the position of the sun in winter and in summer using a large mirror.";
+  const figures = figure(1, one) + figure(1, one, 480) + figure(2, two);
+  const baseline = await extractArticleFromHtml(await page().text(), url, true);
+  const words = baseline.quality_signals.word_count;
+  const claim = Math.ceil((words + 28) / 0.85);
+  const check = async (images, count = claim, meta = "") => extractArticleFromHtml(
+    await page(`<script type="application/ld+json">{"@type":"Article","wordCount":${count}}</script>${meta}`, body + images).text(), url, true);
+  assert.equal(normalizeImageLookupKey(photo(1, 900)), normalizeImageLookupKey(photo(1, 480)));
+  assert.notEqual(normalizeImageLookupKey(photo(1, 900)), normalizeImageLookupKey(photo(2, 900)));
+  const article = await check(figures);
+  assert.equal(article.quality_signals.word_count, words);
+  assert.deepEqual(article.blocks.filter(b => b.block_type === "image").map(b => b.plain_text), [one, two]);
+  await assert.rejects(check(figure(1, one) + figure(2, one)), /incomplete_article/);
+  await assert.rejects(check(figure(1, "", 900, one) + figure(2, "", 900, two)), /incomplete_article/);
+  await assert.rejects(check(figure(1, baseline.blocks[0].plain_text) + figure(2, two)), /incomplete_article/);
+  await assert.rejects(check(figures, claim + 100), /incomplete_article/);
+  await assert.rejects(check(figures, claim, '<meta name="article:access" content="paid">'), /restricted_article/);
+  t.mock.method(globalThis, "fetch", async () => page("", body.split("</p>").slice(0, 7).join("</p>") + "</p>" + figures));
+  assert.equal(await readPublicArticle(url, {}), null);
+});

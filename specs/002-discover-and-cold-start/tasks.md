@@ -141,3 +141,7 @@ Apply identical eligibility to anonymous, personalized and related responses, in
 ### Source retirement across runtimes (#11)
 
 Check anonymous Worker outcomes, retire failed endpoints and align Django source seeding and regression tests.
+
+### Illustrated public articles (#11)
+- [x] Share optimizer image identity across the extractor and Markdown converter.
+- [x] Reconcile retained figure captions against public word count declarations. Test duplicate, alt-only, truncated, short and restricted negatives.

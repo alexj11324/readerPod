@@ -27,6 +27,7 @@ import {
   htmlToCanonicalMarkdown,
   isDirectMarkdownResponse,
   joinMarkdownFragments,
+  normalizeImageLookupKey,
   MARKDOWN_V1_CONTENT_FORMAT,
   MARKDOWN_V1_DIALECT,
   MARKDOWN_V1_OFFSET_ENCODING,
@@ -365,7 +366,7 @@ function classifyOriginCoverKind(
   authorAvatarUrl: string | null,
   source: OriginCoverCandidate["source"]
 ): OriginCoverKind {
-  if (authorAvatarUrl && normalizedImageDedupKey(url) === normalizedImageDedupKey(authorAvatarUrl)) {
+  if (authorAvatarUrl && normalizeImageLookupKey(url) === normalizeImageLookupKey(authorAvatarUrl)) {
     return "author_portrait";
   }
   const lower = url.toLowerCase();
@@ -493,11 +494,11 @@ export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: str
   let cover: OriginCoverCandidate | null = null;
   if (resolvedImage && !NOISE_IMAGE_URL_RE.test(resolvedImage)) {
     let source: OriginCoverCandidate["source"] = "unknown";
-    if (ogImageRaw && normalizedImageDedupKey(resolvedImage) === normalizedImageDedupKey(resolveHttpUrl(ogImageRaw, effectiveUrl) || ogImageRaw)) {
+    if (ogImageRaw && normalizeImageLookupKey(resolvedImage) === normalizeImageLookupKey(resolveHttpUrl(ogImageRaw, effectiveUrl) || ogImageRaw)) {
       source = "open_graph";
     } else if (
       twitterImageRaw &&
-      normalizedImageDedupKey(resolvedImage) === normalizedImageDedupKey(resolveHttpUrl(twitterImageRaw, effectiveUrl) || twitterImageRaw)
+      normalizeImageLookupKey(resolvedImage) === normalizeImageLookupKey(resolveHttpUrl(twitterImageRaw, effectiveUrl) || twitterImageRaw)
     ) {
       source = "twitter_card";
     } else if (defuddleImageRaw) {
@@ -916,17 +917,6 @@ function resolveHttpUrl(raw: string | null | undefined, baseUrl: string): string
     return parsed.toString();
   } catch {
     return null;
-  }
-}
-
-function normalizedImageDedupKey(urlString: string): string {
-  try {
-    const u = new URL(urlString);
-    const host = u.hostname.toLowerCase().replace(/^www\./, "");
-    const path = u.pathname.replace(/\/+$/, "");
-    return `${host}${path}`;
-  } catch {
-    return urlString.trim().toLowerCase();
   }
 }
 
@@ -1699,7 +1689,11 @@ function extractOpaqueMediaId(urlString: string): { host: string; mediaId: strin
 }
 
 function imagesMatchEditorialAsset(urlA: string, urlB: string): boolean {
-  if (normalizedImageDedupKey(urlA) === normalizedImageDedupKey(urlB)) return true;
+  const keyA = normalizeImageLookupKey(urlA);
+  const keyB = normalizeImageLookupKey(urlB);
+  if (keyA === keyB) return true;
+  // Filename heuristics would collapse unrelated files behind the same optimizer.
+  if (keyA.includes("?url=") || keyB.includes("?url=")) return false;
   const stemA = normalizedEditorialAssetStem(urlA);
   const stemB = normalizedEditorialAssetStem(urlB);
   if (stemA.length > 0 && stemA === stemB) return true;
@@ -1828,7 +1822,7 @@ function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
   for (const img of Array.from(scanDoc.querySelectorAll("img"))) {
     const resolved = resolveImgElementSrc(img, baseUrl);
     if (!resolved || isNoiseImage(img, resolved)) continue;
-    seen.add(normalizedImageDedupKey(resolved));
+    seen.add(normalizeImageLookupKey(resolved));
   }
   return seen.size;
 }
@@ -1899,7 +1893,7 @@ function convertArticleHtmlToFilteredBlocks(
 
     if (b.block_type === "image" || b.block_type === "cover") {
       if (!b.media_ref || NOISE_IMAGE_URL_RE.test(b.media_ref)) continue;
-      const key = normalizedImageDedupKey(b.media_ref);
+      const key = normalizeImageLookupKey(b.media_ref);
       if (seenImageKeys.has(key)) continue;
       seenImageKeys.add(key);
 
@@ -2131,6 +2125,24 @@ function countEffectiveWords(blocks: Array<{ block_type: string; plain_text: str
     effectiveWords += latinWords + Math.ceil(cjkCount / 2);
   }
   return effectiveWords;
+}
+
+// Reconcile the publisher's wordCount against text actually retained in the reader.
+// This never changes the prose word count, minimum reading length or access policy.
+function retainedCaptionWords(blocks: ExtractedBlock[], figures: Map<string, FigureCaptionEntry>): number {
+  if (!figures.size) return 0;
+  const seen = new Set(blocks.filter(b => b.block_type !== "image" && b.block_type !== "cover")
+    .map(b => cleanTextWhitespace(b.plain_text).toLowerCase()));
+  const captions: Array<{ block_type: string; plain_text: string }> = [];
+  for (const block of blocks) {
+    if (block.block_type !== "image" || !block.media_ref || !block.plain_text) continue;
+    const original = figures.get(block.media_ref)?.caption;
+    const text = cleanTextWhitespace(block.plain_text);
+    if (!original || !text || text !== cleanTextWhitespace(original) || seen.has(text.toLowerCase())) continue;
+    seen.add(text.toLowerCase());
+    captions.push({ block_type: "paragraph", plain_text: text });
+  }
+  return countEffectiveWords(captions);
 }
 
 function estimateReadingMinutes(blocks: RawBlock[]): number {
@@ -2566,8 +2578,12 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     /(?:subscribe|sign in|register|log in) to (?:continue|keep|finish) reading|subscribers? only|unlock (?:the|this) (?:full )?article/i.test(origDoc.body?.textContent || "")
   )) throw new Error("restricted_article");
   const initialQualitySignals = computeQualitySignals(rawImgCount, blocks, effectiveHeroImage);
-  if (publicOnly && jsonLd.declaredWordCount && initialQualitySignals.word_count < jsonLd.declaredWordCount * 0.85) {
-    throw new Error("incomplete_article");
+  if (publicOnly && jsonLd.declaredWordCount) {
+    const minimum = jsonLd.declaredWordCount * 0.85;
+    const words = initialQualitySignals.word_count;
+    if (words < minimum && words + retainedCaptionWords(blocks, origFigureCaptions) < minimum) {
+      throw new Error("incomplete_article");
+    }
   }
 
   const accessAssessment = classifyExtractedAccessState({
@@ -3075,7 +3091,7 @@ async function buildExtractResponseFromMarkdown(params: {
   for (const b of parsedDoc.blocks) {
     if (b.block_type === "image" || b.block_type === "cover") {
       if (!b.media_ref || NOISE_IMAGE_URL_RE.test(b.media_ref)) continue;
-      const key = normalizedImageDedupKey(b.media_ref);
+      const key = normalizeImageLookupKey(b.media_ref);
       if (seenImages.has(key)) continue;
       seenImages.add(key);
 
