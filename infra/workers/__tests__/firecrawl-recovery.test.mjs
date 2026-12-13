@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { runFirecrawlOperator } from "../firecrawl-recovery.ts";
 import { authorResolveEnvironmentForQueueTrigger } from "../author-registry.ts";
@@ -217,4 +218,21 @@ test("a concurrent free proof or a changed catalog cannot be overwritten by a la
     if(mode==="proof") assert.deepEqual(await f.store.get(readingKey(url)).json(),{fresh:true});
     else assert.equal(f.store.has(readingKey(url)),false);
   });
+});
+
+test("the deployed Workers runtime enables fail-closed redirects for Gateway and public indexes", () => {
+  const config = JSON.parse(readFileSync(new URL("../../wrangler.jsonc", import.meta.url), "utf8"));
+  const flags = config.compatibility_flags ?? [];
+  assert.ok(!flags.includes("no_fetch_redirect_error"));
+  assert.ok(flags.includes("fetch_redirect_error") || config.compatibility_date >= "2026-12-22");
+});
+
+test("a plain-text 429 stops balance checks and preserves the real status without saving the body",async t=>{
+  const f=setup(t);
+  f.balance=()=>new Response("provider private diagnostic",{status:429});
+  await f.run({kind:"firecrawl_credit_check"});
+  assert.equal(f.calls.length,1);
+  const report=f.store.get(prefix+"balances.json");
+  assert.deepEqual((await report.json()).results,[{slot:0,status:429,remaining:null,plan:null}]);
+  assert.doesNotMatch(report.value,/provider private diagnostic/);
 });

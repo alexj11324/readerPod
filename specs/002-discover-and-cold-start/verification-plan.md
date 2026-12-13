@@ -104,3 +104,9 @@ New York Times returned 403 three times. The New Yorker had two conflicting acce
 Test two distinct sources through the same optimizer, a repeated source at a different width, fabricated alt text, repeated captions, matching prose and restrictions. Recheck the anonymous Works in Progress illustrated article that previously kept one of 26 images. Confirm that corrected captions leave prose and reading time unchanged.
 
 Local replay kept all 26 images and 1,011 prose words. The page declared 1,331 words. The reader retained 23 distinct, matched short captions with 311 words, in addition to the prose. The short gallery control with 123 prose words stayed ineligible. Worker tests passed 805/805, extraction regression passed 65/65, and type, AI evaluation and ADR checks passed.
+
+### Gateway and public-index redirect handling (#11)
+
+The Worker compatibility date predates the redirect error default. Check the explicit flag against a local workerd instance, with a successful GET, a rejected 302 and a non-JSON 429. Retain the real HTTP status on an unreadable body and stop on rate limiting. Do not advance the compatibility date or enable new sources.
+
+Wrangler 4.173.1 dry run succeeded. A workerd 2026-12-08 test executed that bundle against a local service with the production compatibility date. Before the flag, all four requests failed during construction. With the flag, the first request returned a balance, the redirect failed closed, the third returned HTTP 429 and the fourth was never sent. Worker tests passed 831/831, extraction regression passed 65/65, and type, AI evaluation and ADR checks passed.
