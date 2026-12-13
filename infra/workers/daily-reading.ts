@@ -1,0 +1,513 @@
+import {
+  ROOT, prefix, stamp, today, objectOptions, createOnce, claim, read, objects, dispatch, lookup,
+  indexSelection, withJobLease, type DailyEnv,
+} from "./reading-store";
+import { scheduleAuthorFeeds, runAuthorFeed, type AuthorFeedJob } from "./daily-author-feeds";
+// The scheduler owns intake. Queue messages carry only day, stage and digest.
+// A completed day requires per-article receipts and an approved serving projection.
+import { isEdgeCostKillSwitchActive } from "./cost-budget-guard";
+import {
+  assessCatalogBatch, isDailyDiscoverRunDue, isRecentAssessment, refreshDiscoverCatalog,
+  type DiscoverCatalogArticle, type DiscoverCatalogSnapshot,
+} from "./discover";
+import { inspectRecoveryOrigin } from "./discover-reading";
+import { readAllowance } from "./firecrawl-allowance";
+import { recoverScheduledArticle, type RecoveryEnv } from "./firecrawl-recovery";
+import { qualifiesForPublication, qualifiesForRecovery } from "./reading-policy";
+import {
+  estimateJevCostUsd, isJevConfigured, JEV_ARTICLE_INTEL_VERSION,
+  matchesCatalogJevEvidence, readJevBudgetLedger, resolveJevBudgetCapUsd,
+} from "./jev";
+import {
+  isArchive, isFreshProof, recentlyVerified, publishedReading, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
+  readingDigest, readingKey, validPublicText,
+} from "./public-reading";
+import {
+  activeReadingSources, canReadLink, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions, type Cursors,
+} from "./reading-catalog";
+import type { WebExtractResponse } from "./extract";
+
+type Stage = "free" | "recovery";
+type Item = DiscoverCatalogArticle;
+export type DailyReadingJob =
+  | AuthorFeedJob
+  | { kind: "discover_cycle"; day: string }
+  | { kind: "discover_acquire"; day: string; stage: Stage; digest: string };
+
+interface Progress {
+  day: string;
+  cursors: Cursors;
+  deferred: Item[];
+}
+
+interface Selection {
+  day: string;
+  started: string;
+  cursors: Cursors;
+  scanned: CursorsCounts;
+  unavailable: (keyof Cursors)[];
+  items: Item[];
+  reused: number;
+  classified: number;
+  cost: number;
+  error: string | null;
+}
+type CursorsCounts = Record<keyof Cursors, number>;
+
+interface RecoveryPlan {
+  selected: string[];
+  deferred: string[];
+  cooling: number;
+  eligible: number;
+  unavailable?: boolean;
+}
+
+const PROGRESS = ROOT + "progress.json";
+function enabled(env: RecoveryEnv): env is DailyEnv {
+  return Boolean(env.CONTENT_BUCKET && env.IMPORT_QUEUE && env.DISCOVER_AUTOMATIC_READING === "true" &&
+    env.DISCOVER_PUBLIC_READING === "true");
+}
+
+function classificationUnavailable(catalog: DiscoverCatalogSnapshot) {
+  return !!catalog.jev_last_error && catalog.items.some(i => i.content_kind === "article") &&
+    !catalog.items.some(i => i.content_kind === "article" && i.jev_assessed && isRecentAssessment(i));
+}
+
+// The existing quarter-hour tick is a watchdog. It never re-runs completed
+// collection, a successful charge, or a finished day's publication.
+export async function scheduleDailyReading(env: RecoveryEnv, at: Date, ctx?: ExecutionContext) {
+  const day = at.toISOString().slice(0, 10);
+  if (!enabled(env) || day !== today()) return;
+  if (at.getUTCHours() >= 4 && env.DISCOVER_DAILY_AUTHOR_RSS === "true") {
+    await scheduleAuthorFeeds(env, day).catch(() => console.warn("discover_author_intake_unavailable", day));
+  }
+  if (at.getUTCHours() < 5 || await env.CONTENT_BUCKET.get(prefix(day) + "complete.json")) {
+    if (at.getUTCMinutes() === 0) await retractInactive(env);
+    return;
+  }
+  const due = await isDailyDiscoverRunDue(env, day);
+  const current = due ? null : await readDailyCatalog(env, day).catch((error: Error) => {
+    if (error.message !== "reading_catalog_not_current") throw error;
+    return null;
+  });
+  if (!current || classificationUnavailable(current)) {
+    if (!await claim(env, day, "collection", 14 * 60)) return;
+    // Freeze the previous reviewed set before overwriting the raw collection
+    // on first deployment. No reader can observe a partially built release.
+    if (!await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY)) {
+      const prior = await publishedReading(env);
+      if (prior && !prior.automated) {
+        const items = prior.items.map(i => ({ ...i, jev_answers: undefined }));
+        await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify({ ...prior, items, automated: true }), createOnce);
+      }
+    }
+    const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
+    if (!catalog.items.length) throw new Error("empty_daily_catalog");
+    if (classificationUnavailable(catalog)) throw new Error("daily_classifier_unavailable");
+  }
+  if (day === today()) await env.IMPORT_QUEUE.send({ kind: "discover_cycle", day } satisfies DailyReadingJob);
+}
+
+const compareValue = (a: Item, b: Item) =>
+  Number(isArchive(a)) - Number(isArchive(b)) ||
+  (b.jev_composite_score ?? 0) - (a.jev_composite_score ?? 0) ||
+  a.canonical_url.localeCompare(b.canonical_url);
+
+async function reusable(item: Item) {
+  return item.jev_assessed && item.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
+    isRecentAssessment(item) && await matchesCatalogJevEvidence(item, item);
+}
+
+// Preserve daily supply through month end. Allocate at most 30% of each
+// remaining day's Jev allowance to supplemental work, with new authors first.
+export function supplementalLimits(day: string, remainingUsd: number) {
+  const start = new Date(day + "T00:00:00Z");
+  const end = Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1);
+  const days = (end - start.getTime()) / 86400_000;
+  const quota = Math.min(300, Math.max(0, Math.floor(0.30 * remainingUsd / days / estimateJevCostUsd(2000))));
+  const recent = Math.min(150, Math.ceil(quota / 2));
+  const priority = Math.min(100, Math.ceil((quota - recent) * 0.4));
+  return { recent, priority, archive: quota - recent - priority };
+}
+
+async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapshot): Promise<Selection> {
+  const started = stamp();
+  const previous = await read<Progress>(env, PROGRESS);
+  const cursors: Cursors = { recent: "", priority: "", archive: "", ...previous?.cursors };
+  const scanned: CursorsCounts = { recent: 0, priority: 0, archive: 0 };
+  const sources = await activeReadingSources(env);
+  if (!sources) throw new Error("reading_sources_unavailable");
+  const seen = new Set<string>();
+  const items: Item[] = [];
+  for (const item of catalog.items) {
+    const url = item.canonical_url;
+    if (seen.has(url)) continue;
+    // A suppressed daily item must not return through a historical alias.
+    seen.add(url);
+    if (canReadLink(item, env) && sources(item)) items.push({ ...item, acquisition_lane: "daily" });
+  }
+  const carried = (previous?.deferred ?? []).filter(i => !seen.has(i.canonical_url) &&
+    Date.now() - Date.parse(i.carried_from || "") < 7 * 86400_000);
+  const stillValid = await revalidateArticles(env, day, carried);
+  for (const item of carried) {
+    if (stillValid.has(item.canonical_url)) {
+      seen.add(item.canonical_url);
+      items.push(item);
+    }
+  }
+  // Independent lanes prevent a large import from exhausting new-work slots.
+  // A cursor only advances after the resulting release has been published.
+  const prior = previous && previous.day < day ?
+    await read<Selection>(env, prefix(previous.day) + "selection.json") : undefined;
+  const byUrl = new Map(prior?.items.map(i => [i.canonical_url, i]));
+  const pending: Item[] = [];
+  const ledger = await readJevBudgetLedger(env);
+  const limits = supplementalLimits(day, resolveJevBudgetCapUsd(env) - ledger.estimated_cost_usd);
+  let reused = 0;
+  const unavailable: (keyof Cursors)[] = [];
+  for (const lane of ["recent", "priority", "archive"] as const) {
+    const limit = limits[lane];
+    if (!limit) continue;
+    const page = await scanCatalog(env, lane, cursors[lane], limit).catch(() => null);
+    if (!page) {
+      // A supplemental reader outage never blocks the independent media release.
+      // The same lane will resume from the last committed cursor.
+      unavailable.push(lane);
+      continue;
+    }
+    scanned[lane] = page.scanned;
+    cursors[lane] = page.next;
+    for (let item of page.items) {
+      if (seen.has(item.canonical_url)) continue;
+      seen.add(item.canonical_url);
+      const priorItem = byUrl.get(item.canonical_url);
+      if (priorItem && priorItem.catalog_source_id === item.catalog_source_id && priorItem.id === item.id &&
+          await reusable(priorItem) && await matchesCatalogJevEvidence(item, priorItem)) {
+        item = { ...priorItem, ...item, topics: priorItem.topics };
+        reused++;
+      } else {
+        pending.push(item);
+      }
+      items.push(item);
+    }
+  }
+  if (pending.length && (!isJevConfigured(env) || isEdgeCostKillSwitchActive(env))) {
+    return { day, started, cursors: previous?.cursors ?? { recent: "", priority: "", archive: "" },
+      scanned, unavailable, items: items.filter(i => !i.catalog_source_id), reused, classified: 0, cost: 0, error: "jev_unavailable" };
+  }
+  const result = pending.length ? await assessCatalogBatch(env, pending) : undefined;
+  // Partial classifier failures are reflected in the release. Retry that page
+  // tomorrow and reuse decisions that were already successful.
+  for (const lane of ["recent", "priority", "archive"] as const) {
+    if (pending.some(i => i.acquisition_lane === lane && !i.jev_assessed)) {
+      cursors[lane] = previous?.cursors[lane] ?? "";
+    }
+  }
+  return { day, started, cursors, scanned, unavailable,
+    items: items.sort(compareValue), reused,
+    classified: result?.jevEnrichedCount ?? 0, cost: result?.jevEstimatedCostUsd ?? 0,
+    error: result?.jevLastError || catalog.jev_last_error ? "classifier_partial" :
+      !limits.recent ? "budget_reserved_for_fresh" : null };
+}
+
+const receiptKey = (day: string, stage: Stage) => prefix(day) + stage + "/";
+const outcome = (obj?: R2Object) => obj?.customMetadata?.outcome || "unknown";
+const digestOf = (item: Item) => readingDigest(item.canonical_url);
+
+async function fanOut(env: DailyEnv, selection: Selection, stage: Stage, pending: Item[]) {
+  const { day } = selection;
+  if (!pending.length || !await claim(env, day, "dispatch-" + stage, 14 * 60)) return;
+  await indexSelection(env, day, "reading", selection.items, digestOf);
+  const nextOrigin = new Map<string, number>();
+  let last = 0;
+  const messages = pending.map((item, i) => {
+    const host = new URL(item.canonical_url).hostname;
+    const delaySeconds = Math.max(nextOrigin.get(host) ?? 0, stage === "free" ? Math.floor(i / 2) : 6 * i);
+    nextOrigin.set(host, delaySeconds + 4);
+    last = Math.max(last, delaySeconds);
+    return { body: { kind: "discover_acquire", day, stage, digest: digestOf(item) } satisfies DailyReadingJob, delaySeconds };
+  });
+  await dispatch(env, messages);
+  await env.IMPORT_QUEUE.send({ kind: "discover_cycle", day } satisfies DailyReadingJob,
+    { delaySeconds: last + 60 });
+}
+
+async function freeReading(env: DailyEnv, item: Item, attempt: number) {
+  const url = item.canonical_url;
+  const bucket = env.CONTENT_BUCKET;
+  const key = readingKey(url);
+  const existing = await bucket.get(key);
+  // Revalidate yesterday's proofs even during the two-hour expiration overlap.
+  if (existing && recentlyVerified(existing.uploaded) &&
+      validPublicText(await existing.json<WebExtractResponse>().catch(() => null), url)) return "cached";
+  const origin = await inspectRecoveryOrigin(url, env, false, item.source_domain);
+  if (origin.reason === "public_full") {
+    if (existing && !existing.etag) throw new Error("missing_proof_etag");
+    const saved = await bucket.put(key, JSON.stringify(origin.article), {
+      ...objectOptions, onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
+      customMetadata: { words: String(origin.article.quality_signals?.word_count ?? 0) },
+    });
+    if (!saved) throw new Error("proof_changed");
+    return "saved";
+  }
+  const detail = origin.reason === "stop" ? origin.detail || "stop" : origin.reason;
+  if (attempt < 3 && /^(?:transient|http_5\d\d)$/.test(detail)) throw new Error("transient_origin");
+  if (existing && (detail === "marked" || detail === "access_denied" || /^http_(401|402|403|404|410|451)$/.test(detail))) {
+    const current = await bucket.get(key);
+    if (existing.etag && current?.etag === existing.etag) await bucket.delete(key);
+  }
+  return detail;
+}
+
+async function acquire(env: DailyEnv, job: Extract<DailyReadingJob, { kind: "discover_acquire" }>, attempt: number) {
+  const { day, stage, digest } = job;
+  if (!/^[0-9a-f]{64}$/.test(digest) || (stage !== "free" && stage !== "recovery")) return;
+  const receipt = receiptKey(day, stage) + digest;
+  if (await env.CONTENT_BUCKET.get(receipt)) return;
+  const item = await lookup<Item>(env, day, "reading", digest);
+  if (!item || digestOf(item) !== digest) return;
+  let result: string;
+  if (!canReadLink(item, env)) {
+    result = "ineligible";
+  } else if (stage === "free") {
+    result = await freeReading(env, item, attempt);
+  } else {
+    const allowed = await read<RecoveryPlan>(env, prefix(day) + "recovery.json");
+    if (!allowed?.selected.includes(digest)) return;
+    // Only the stored plan grants a recheck. The common recovery function
+    // re-reads source status, proof, allowance and evidence before any POST.
+    result = await recoverScheduledArticle(env, day, {
+      item, stillEligible: async () => (await revalidateArticles(env, day, [item])).has(item.canonical_url),
+    });
+    // This retries only a lost reservation race. An ambiguous POST is never replayed.
+    if (result === "duplicate_or_capped" && attempt < 3) {
+      const budget = await readAllowance(env.CONTENT_BUCKET, day, env);
+      if (!budget.reserved.includes(digest) &&
+          (isArchive(item) ? budget.historyRemaining : budget.remaining) > 0) throw new Error("reservation_busy");
+    }
+  }
+  await env.CONTENT_BUCKET.put(receipt, JSON.stringify({ at: stamp(), result }), {
+    ...createOnce, customMetadata: { outcome: result },
+  });
+}
+
+async function chooseRecovery(env: DailyEnv, day: string, items: Item[], receipts: Map<string, R2Object>) {
+  const enabled = env.FIRECRAWL_DAILY_ENABLED === "true" && !isEdgeCostKillSwitchActive(env);
+  const allowance = await readAllowance(env.CONTENT_BUCKET, day, env).catch(() => null);
+  const recent = await objects(env.CONTENT_BUCKET, "ops/firecrawl-recovery/v1/recent/").catch(() => null);
+  const plan: RecoveryPlan = { selected: [], deferred: [], eligible: 0, cooling: 0 };
+  let history = 0;
+  for (const item of items) {
+    const digest = digestOf(item);
+    const status = outcome(receipts.get(digest));
+    if ((status !== "shortfall" && status !== "marked") || !await qualifiesForRecovery(item)) continue;
+    plan.eligible++;
+    if (!allowance || !recent) {
+      plan.deferred.push(digest);
+      plan.unavailable = true;
+      continue;
+    }
+    const prior = recent.get(digest);
+    if (allowance.reserved.includes(digest) || (prior && Date.now() - prior.uploaded.getTime() < 7 * 86400_000)) {
+      plan.cooling++;
+      continue;
+    }
+    if (!enabled || plan.selected.length >= allowance.remaining || (isArchive(item) && history >= allowance.historyRemaining)) {
+      plan.deferred.push(digest);
+      continue;
+    }
+    if (isArchive(item)) history++;
+    plan.selected.push(digest);
+  }
+  return plan;
+}
+
+function totals(receipts: Map<string, R2Object>) {
+  const counts: Record<string, number> = {};
+  for (const entry of receipts.values()) {
+    const status = outcome(entry);
+    counts[status] = (counts[status] || 0) + 1;
+  }
+  return counts;
+}
+
+async function publish(
+  env: DailyEnv, catalog: DiscoverCatalogSnapshot, selection: Selection,
+  free: Map<string, R2Object>, paid: Map<string, R2Object>,
+) {
+  const { day, items } = selection;
+  const proofs = await objects(env.CONTENT_BUCKET, READING_PREFIX);
+  const candidates: Item[] = [];
+  for (const item of items) {
+    const digest = digestOf(item);
+    const status = outcome(paid.get(digest) || free.get(digest));
+    const proof = proofs.get(digest);
+    if (!proof || !isFreshProof(proof.uploaded) || !["saved", "cached"].includes(status) ||
+        !await qualifiesForPublication(item)) continue;
+    const words = Number(proof.customMetadata?.words || 0);
+    const enriched = words >= 200 ? { word_count: words, reading_time_minutes: Math.ceil(words / 225) } : {};
+    // Answers remain private to the ingestion ledger. No text or paid provider
+    // response is copied into the serving index.
+    candidates.push({ ...item, ...enriched, jev_answers: undefined });
+  }
+  // Independent sources must not withhold the verified media release when
+  // PostgreSQL cannot recheck a supplemental row. Retry the missing verification
+  // before finalizing any cursors or claiming a complete day.
+  const media = candidates.filter(item => !item.catalog_source_id);
+  const approved = await revalidateArticles(env, day, media);
+  const supplemental = await revalidateArticles(env, day, candidates.filter(item => item.catalog_source_id))
+    .catch(() => null);
+  if (!supplemental && !approved.size) throw new Error("catalog_verification_unavailable");
+  for (const url of supplemental ?? []) approved.add(url);
+  const articles = candidates.filter(item => approved.has(item.canonical_url));
+  const podcasts = catalog.items.filter(i => i.content_kind === "podcast_episode" && i.jev_triage_action !== "suppress_from_discover");
+  const ready = [...articles, ...podcasts];
+  const current = await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY);
+  if (current && !current.etag) throw new Error("missing_publication_etag");
+  if (day !== today()) throw new Error("cycle_expired");
+  const released: DiscoverCatalogSnapshot = {
+    ...catalog, items: ready, item_count: ready.length, automated: true, collection_only: undefined,
+    jev_last_error: selection.error, generated_at: stamp(),
+  };
+  const written = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify(released), {
+    ...objectOptions, onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
+  });
+  if (!written) throw new Error("publication_changed");
+  if (!supplemental) throw new Error("catalog_verification_unavailable");
+  return {
+    articles: articles.length, podcasts: podcasts.length,
+    new_articles: articles.filter(i => !isArchive(i)).length,
+    archive_articles: articles.filter(isArchive).length,
+    excluded_at_release: candidates.length - articles.length,
+  };
+}
+
+// The hourly withdrawal check can only remove items. It never starts collection,
+// updates a proof timestamp or invokes a paid service.
+async function retractInactive(env: DailyEnv) {
+  const current = await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY);
+  if (!current?.etag) return;
+  const release = await current.json<DiscoverCatalogSnapshot>();
+  const day = release.daily_run_date;
+  if (!day || Date.now() - Date.parse(release.run_completed_at || "") >= READING_TTL) return;
+  const articles = release.items.filter(i => i.content_kind === "article");
+  const valid = await revalidateArticles(env, day, articles);
+  const items = release.items.filter(i => i.content_kind === "podcast_episode" || valid.has(i.canonical_url));
+  if (items.length !== release.items.length) {
+    await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY,
+      JSON.stringify({ ...release, items, item_count: items.length, generated_at: stamp() }),
+      { ...objectOptions, onlyIf: { etagMatches: current.etag } });
+  }
+}
+
+// Retain private work and receipts for one week. Keep the compact daily
+// report, long-lived progress and all spending records separate from cleanup.
+async function discardExpiredWork(env: DailyEnv, day: string) {
+  const bucket = env.CONTENT_BUCKET;
+  const proofEntries = await objects(bucket, READING_PREFIX);
+  const expires = Date.now() - READING_TTL;
+  const stale = [...proofEntries.values()].filter(o => o.uploaded.getTime() <= expires &&
+    /^[0-9a-f]{64}$/.test(o.key.slice(READING_PREFIX.length))).map(o => o.key);
+  const cutoff = new Date(Date.parse(day) - 8 * 86400_000).toISOString().slice(0, 10);
+  const dir = prefix(cutoff);
+  const old = await objects(bucket, dir);
+  for (const [suffix, obj] of old) {
+    if (suffix !== "complete.json" && suffix !== "author-summary.json") stale.push(obj.key);
+  }
+  for (let i = 0; i < stale.length; i += 500) await bucket.delete(stale.slice(i, i + 500));
+}
+
+async function persistDecisions(env: DailyEnv, selection: Selection) {
+  const { day, items } = selection;
+  const rows = items.filter(i => i.catalog_source_id && i.jev_assessed && i.jev_assessed_at &&
+    Date.parse(i.jev_assessed_at) >= Date.parse(selection.started));
+  const totals = { accepted: 0, blocked: 0 };
+  for (let offset = 0; offset < rows.length; offset += 25) {
+    const key = prefix(day) + "tag-batches/" + offset + ".json";
+    let ack = await read<typeof totals>(env, key);
+    if (!ack) {
+      ack = await syncReadingDecisions(env, day, offset, rows.slice(offset, offset + 25));
+      await env.CONTENT_BUCKET.put(key, JSON.stringify(ack), createOnce);
+    }
+    totals.accepted += ack.accepted;
+    totals.blocked += ack.blocked;
+  }
+  return totals;
+}
+
+async function finish(
+  env: DailyEnv, selection: Selection, free: Map<string, R2Object>, plan: RecoveryPlan,
+  paid: Map<string, R2Object>, published: Awaited<ReturnType<typeof publish>>,
+) {
+  const { day, items } = selection;
+  const tag_sync = await persistDecisions(env, selection);
+  const budget = await readAllowance(env.CONTENT_BUCKET, day, env).catch(() => null);
+  const waiting = new Set(plan.deferred);
+  for (const [digest, obj] of paid) {
+    if (["duplicate_or_capped", "no_credits", "disabled", "credit_check_failed", "source_directory_unavailable"].includes(outcome(obj)) &&
+        !budget?.reserved.includes(digest)) waiting.add(digest);
+  }
+  const deferred = items.filter(i => waiting.has(digestOf(i))).map(i => ({ ...i, carried_from: i.carried_from || stamp() }));
+  const progress: Progress = { day, cursors: selection.cursors, deferred };
+  const receipt = {
+    day, started_at: selection.started, completed_at: stamp(), scanned: selection.scanned, unavailable: selection.unavailable,
+    selected: items.length, history: items.filter(isArchive).length, recent_author: items.filter(i => i.acquisition_lane === "recent").length,
+    classified: selection.classified, tag_sync, jev_reused: selection.reused, jev_cost: selection.cost, jev_error: selection.error,
+    free: totals(free), qualified_gaps: plan.eligible, cooling: plan.cooling, recovery: totals(paid),
+    allowance_status: budget && !plan.unavailable ? "ok" : "unavailable",
+    reserved: budget?.reserved.length ?? null, history_reserved: budget?.historyUsed ?? null, used_30d: budget?.used30d ?? null,
+    deferred: deferred.length, published,
+  };
+  if (day !== today()) throw new Error("cycle_expired");
+  await env.CONTENT_BUCKET.put(PROGRESS, JSON.stringify(progress), objectOptions);
+  await env.CONTENT_BUCKET.put(prefix(day) + "complete.json", JSON.stringify(receipt), createOnce);
+  console.log("discover_publication_complete", JSON.stringify(receipt));
+  await discardExpiredWork(env, day).catch(() => console.warn("discover_cleanup_failed", day));
+}
+
+async function advance(env: DailyEnv, day: string) {
+  if (await env.CONTENT_BUCKET.get(prefix(day) + "complete.json")) return;
+  const catalog = await readDailyCatalog(env, day);
+  if (classificationUnavailable(catalog)) throw new Error("daily_classifier_unavailable");
+  const key = prefix(day) + "selection.json";
+  let selection = await read<Selection>(env, key);
+  if (!selection) {
+    if (!await claim(env, day, "select", 12 * 60)) return;
+    selection = await select(env, day, catalog);
+    if (!await env.CONTENT_BUCKET.put(key, JSON.stringify(selection), createOnce)) return;
+  }
+  const free = await objects(env.CONTENT_BUCKET, receiptKey(day, "free"));
+  const pending = selection.items.filter(i => !free.has(digestOf(i)));
+  if (pending.length) return fanOut(env, selection, "free", pending);
+
+  const planKey = prefix(day) + "recovery.json";
+  let plan = await read<RecoveryPlan>(env, planKey);
+  if (!plan) {
+    plan = await chooseRecovery(env, day, selection.items, free);
+    if (!await env.CONTENT_BUCKET.put(planKey, JSON.stringify(plan), createOnce)) return;
+  }
+  const paid = await objects(env.CONTENT_BUCKET, receiptKey(day, "recovery"));
+  const remaining = new Set(plan.selected.filter(digest => !paid.has(digest)));
+  if (remaining.size) {
+    if (!await env.CONTENT_BUCKET.get(prefix(day) + "free-release.json")) {
+      const initial = await publish(env, catalog, selection, free, paid);
+      await env.CONTENT_BUCKET.put(prefix(day) + "free-release.json", JSON.stringify(initial), createOnce);
+    }
+    return fanOut(env, selection, "recovery", selection.items.filter(i => remaining.has(digestOf(i))));
+  }
+  if (!await claim(env, day, "publish", 180)) return;
+  const released = await publish(env, catalog, selection, free, paid);
+  await finish(env, selection, free, plan, paid, released);
+}
+
+export async function runDailyReading(env: RecoveryEnv, job: DailyReadingJob, attempt = 1) {
+  if (!enabled(env) || job.day !== today()) return;
+  if (job.kind === "discover_cycle") return advance(env, job.day);
+  if (!/^[0-9a-f]{64}$/.test(job.digest)) return;
+  if (job.kind === "discover_author_feed") {
+    return withJobLease(env, job.day, "author", job.digest, () => runAuthorFeed(env, job, attempt));
+  }
+  if (job.kind === "discover_acquire" && (job.stage === "free" || job.stage === "recovery")) {
+    return withJobLease(env, job.day, job.stage, job.digest, () => acquire(env, job, attempt));
+  }
+}

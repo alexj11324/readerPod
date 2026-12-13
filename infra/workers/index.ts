@@ -1,4 +1,5 @@
 import { readingFilter } from "./public-reading";
+import { runDailyReading, scheduleDailyReading, type DailyReadingJob } from "./daily-reading";
 import { runReadingJob, type ReadingJob } from "./discover-reading";
 import { runFirecrawlOperator, type FirecrawlOperatorJob } from "./firecrawl-recovery";
 import { runEditorialBackfill, type EditorialBackfillMessage } from "./editorial-backfill";
@@ -173,8 +174,6 @@ export interface Env
   CF_AIG_TOKEN?: string;
   CF_AIG_BYOK_ALIAS?: string;
   CF_AIG_FIRECRAWL_PROVIDER?: string;
-  FIRECRAWL_RECOVERY_ALIASES?: string;
-  FIRECRAWL_RECOVERY_DAILY_CAP?: string;
   AUTHOR_QUEUE_FIRECRAWL_ENABLED?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
   AI_GATEWAY_MODEL?: string;
@@ -191,6 +190,13 @@ export interface Env
   ALLOW_PAID_EXTRACTION_FALLBACK?: string;
   DISCOVER_ALLOW_PAID_SEARCH?: string;
   DISCOVER_PUBLIC_READING?: string;
+  DISCOVER_AUTOMATIC_READING?: string;
+  DISCOVER_DAILY_AUTHOR_RSS?: string;
+  FIRECRAWL_DAILY_ENABLED?: string;
+  FIRECRAWL_RECOVERY_ALIASES?: string;
+  FIRECRAWL_RECOVERY_DAILY_CAP?: string;
+  FIRECRAWL_RECOVERY_HISTORY_CAP?: string;
+  FIRECRAWL_RECOVERY_30D_CAP?: string;
   TYPESAFE_API_KEY?: string;
   JEV_MODEL?: string;
   JEV_BASE_URL?: string;
@@ -3234,7 +3240,7 @@ export default {
             return Response.json(merged, {
               status: 200,
               headers: {
-                "Cache-Control": "private, max-age=60",
+                "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : "private, max-age=60",
                 Vary: "Authorization",
                 "X-Discover-Cache": edgeResp.headers.get("X-Discover-Cache") || "hybrid",
                 "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
@@ -3260,7 +3266,7 @@ export default {
               return Response.json(payload, {
                 status: 200,
                 headers: {
-                  "Cache-Control": backendResp.headers.get("Cache-Control") || "private, max-age=60",
+                  "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : "private, max-age=60",
                   "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
                 },
               });
@@ -3343,11 +3349,11 @@ export default {
           const payload = normalizeBackendDiscoverSectionPayload(
             (await backendResp.json()) as Record<string, unknown>, await readingFilter(env)
           );
-          if (Array.isArray(payload.cards)) {
+          if (Array.isArray(payload.cards) && (payload.cards.length || env.DISCOVER_AUTOMATIC_READING !== "true")) {
             return Response.json(payload, {
               status: 200,
               headers: {
-                "Cache-Control": "private, max-age=60",
+                "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : "private, max-age=60",
                 Vary: "Authorization",
                 "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
               },
@@ -3405,7 +3411,16 @@ export default {
     const isDailyDiscoverTick =
       cronExpr === "0 5 * * *" ||
       (!cronExpr && scheduledDate.getUTCHours() === 5 && scheduledDate.getUTCMinutes() === 0);
-    if (isDailyDiscoverTick) {
+    if (env.DISCOVER_AUTOMATIC_READING === "true") {
+      // The quarter-hour poll also repairs missed and partially completed days.
+      // Keep inbox polling independent from acquisition failures.
+      try {
+        await scheduleDailyReading(env, scheduledDate, ctx);
+      } catch (error) {
+        console.error("discover_cycle_failed", todayUtc, error instanceof Error ? error.name : "unknown");
+      }
+      if (isDailyDiscoverTick) return;
+    } else if (isDailyDiscoverTick) {
       try {
         if (await isDailyDiscoverRunDue(env, todayUtc)) {
           await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: todayUtc });
@@ -3476,6 +3491,7 @@ export default {
       | IngestionQueueMessage
       | JevRefreshMessage
       | ReadingJob
+      | DailyReadingJob
       | FirecrawlOperatorJob
       | EditorialBackfillMessage
       | AuthorSyncMessage
@@ -3510,6 +3526,15 @@ export default {
           message.ack();
         } catch {
           message.retry({ delaySeconds: Math.min(900, 60 * message.attempts) });
+        }
+      } else if (body?.kind === "discover_cycle" || body?.kind === "discover_acquire" || body?.kind === "discover_author_feed") {
+        try {
+          await runDailyReading(env, message.body as DailyReadingJob, message.attempts);
+          message.ack();
+        } catch (error) {
+          const reason = error instanceof Error && /^[a-z0-9_]{1,70}$/.test(error.message) ? error.message : "unavailable";
+          console.warn("discover_cycle_retry", body.kind, reason, message.attempts);
+          message.retry({ delaySeconds: Math.min(600, 45 * message.attempts) });
         }
       } else if (body?.kind === "firecrawl_credit_check" || body?.kind === "public_article_recovery_plan" ||
           body?.kind === "public_article_recovery") {

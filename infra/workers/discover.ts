@@ -34,7 +34,7 @@ export {
   parseUrlDimensionHints,
   probeCoverImageDimensions,
 } from "./discover-media";
-import { readingFilter, reviewedArticle, type ReadingFilter } from "./public-reading";
+import { readingFilter, reviewedArticle, publishedReading, isArchive, firstPartyArticle, type ReadingFilter } from "./public-reading";
 import { isKnownPaywalledDomain, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CATALOG_R2_KEY,
@@ -43,7 +43,6 @@ import {
 } from "./discover-metadata";
 import {
   discoverCatalogRunPayload,
-  drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
   isDiscoverCatalogPgSyncConfigured,
   prepareDiscoverCatalogPgSyncOutbox,
@@ -78,6 +77,8 @@ import {
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
   DISCOVER_PUBLIC_READING?: string;
+  DISCOVER_AUTOMATIC_READING?: string;
+  DISCOVER_DAILY_AUTHOR_RSS?: string;
   CONTENT_BUCKET?: R2Bucket;
   IMPORT_QUEUE?: Queue<unknown>;
   DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
@@ -194,6 +195,9 @@ export interface DiscoverCatalogArticle {
   // never a substitute for the original publisher publication date.
   curation_at?: string | null;
   discovered_at?: string;
+  acquisition_lane?: "daily" | "recent" | "priority" | "archive";
+  catalog_source_id?: string;
+  carried_from?: string;
   quality_weight: number;
   content_kind?: DiscoverContentKind;
   rights_state?: "metadata_only" | "public_or_licensed_full";
@@ -223,6 +227,8 @@ export interface DiscoverCatalogArticle {
 
 export interface DiscoverCatalogSnapshot {
   version: 1;
+  automated?: boolean;
+  collection_only?: boolean;
   generated_at: string;
   run_completed_at?: string;
   daily_run_date?: string;
@@ -351,7 +357,8 @@ function requiredDiscoverSourceFloor(source: DiscoverSourceDef): number {
  */
 export function allocateDiscoverSourceCandidateBudgets(
   sources: readonly DiscoverSourceDef[],
-  totalBudget: number = DISCOVER_CONTRACT.dailyCandidateMax
+  totalBudget: number = DISCOVER_CONTRACT.dailyCandidateMax,
+  rotation = 0
 ): Map<string, number> {
   const requested = sources.map((source) => ({
     slug: source.slug,
@@ -367,8 +374,16 @@ export function allocateDiscoverSourceCandidateBudgets(
 
   const floorTotal = requested.reduce((sum, entry) => sum + entry.floor, 0);
   if (floorTotal >= totalBudget) {
-    for (const entry of requested) {
-      allocations.set(entry.slug, Math.max(1, Math.floor((entry.floor * totalBudget) / floorTotal)));
+    let remaining = Math.max(0, Math.floor(totalBudget));
+    const ordinary = requested.filter(r => r.floor === 1);
+    for (const entry of requested.filter(r => r.floor > 1)) {
+      const count = Math.min(remaining, entry.floor);
+      allocations.set(entry.slug, count);
+      remaining -= count;
+    }
+    for (let i = 0; i < ordinary.length; i++) {
+      const next = ordinary[(i + Math.max(0, rotation)) % ordinary.length];
+      allocations.set(next.slug, i < remaining ? 1 : 0);
     }
     return allocations;
   }
@@ -2564,9 +2579,9 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
 // Retain inactive records so a PostgreSQL mirror cannot re-enable a retired endpoint.
 const verifiedFeeds = new Set(["techcrunch", "index-cnbc", "time-magazine", "al-jazeera",
   "new-republic", "guardian-technology", "index-national-geographic"]);
-const withdrawnHosts = [...PUBLISHER_FEEDS, ...PUBLICATION_INDEXES]
+export const withdrawnHosts = [...PUBLISHER_FEEDS, ...PUBLICATION_INDEXES]
   .filter(source => !verifiedFeeds.has(source.slug)).map(source => source.domain);
-function withdrawn(host: string): boolean {
+export function withdrawn(host: string): boolean {
   return isKnownPaywalledDomain(host) || withdrawnHosts.some(d => host === d || host.endsWith("." + d));
 }
 export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = sourceDirectory.map(source =>
@@ -3667,12 +3682,7 @@ export async function isDailyDiscoverRunDue(
   runDateUtc: string = new Date().toISOString().slice(0, 10)
 ): Promise<boolean> {
   if (!env.CONTENT_BUCKET) return true;
-  try {
-    const existing = await env.CONTENT_BUCKET.get(dailyRunMarkerKey(runDateUtc));
-    return existing === null;
-  } catch {
-    return true;
-  }
+  return (await env.CONTENT_BUCKET.get(dailyRunMarkerKey(runDateUtc))) === null;
 }
 
 interface HnStoryLike {
@@ -3923,7 +3933,7 @@ async function fetchSingleFeed(
   }
 }
 
-function normalizeDiscoverDirectoryFeedKey(feedUrl: string): string {
+export function normalizeDiscoverDirectoryFeedKey(feedUrl: string): string {
   return feedUrl.trim().replace(/\/+$/, "").toLowerCase();
 }
 
@@ -4071,6 +4081,11 @@ export async function assessCatalogBatch(env: DiscoverEnv, boundedCandidates: Di
     return { jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd, jevLastError };
 }
 
+export function isRecentAssessment(item: DiscoverCatalogArticle) {
+  const age = Date.now() - Date.parse(item.jev_assessed_at || "");
+  return age >= 0 && age < 7 * 86400_000;
+}
+
 export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
@@ -4107,12 +4122,13 @@ export async function refreshDiscoverCatalog(
       }
     }
 
+    const scheduled = env.DISCOVER_AUTOMATIC_READING === "true" && !!options?.dailyRunDate && !options.isolated;
     const shouldReadPostgresDirectory = sources === CURATED_DISCOVER_SOURCES;
     const [lifecycleStates, postgresDirectory] = await Promise.all([
       fetchDiscoverCatalogSourceStates(env),
       shouldReadPostgresDirectory ? fetchDiscoverCatalogSourceDirectory(env) : Promise.resolve([]),
     ]);
-    if (options?.isolated && (!lifecycleStates.size || !postgresDirectory.length)) {
+    if ((options?.isolated || (scheduled && shouldReadPostgresDirectory)) && (!lifecycleStates.size || !postgresDirectory.length)) {
       throw new Error("free_refresh_directory_unavailable");
     }
     const directorySources = shouldReadPostgresDirectory
@@ -4126,20 +4142,21 @@ export async function refreshDiscoverCatalog(
       if (options?.isolated && options.retrySlugs && !options.retrySlugs.has(src.slug)) continue;
       const lifecycle = lifecycleStates.get(src.feedUrl.trim().replace(/\/+$/, "").toLowerCase());
       const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
-      if (src.isActive !== false && !lifecycleInactive && !withdrawn(src.domain)) {
+      if (src.isActive !== false && !lifecycleInactive && !withdrawn(src.domain) && (!scheduled || !shouldReadPostgresDirectory || !!lifecycle)) {
         activeSources.push(src);
       } else {
         skippedInactiveSources.push(src.slug);
       }
     }
 
-    const sourceBudgetAllocations = allocateDiscoverSourceCandidateBudgets(activeSources);
+    const sourceBudgetAllocations = allocateDiscoverSourceCandidateBudgets(activeSources, DISCOVER_CONTRACT.dailyCandidateMax, Math.floor(Date.parse(runDateUtc) / 86400_000) || 0);
     const budgetedActiveSources = activeSources.map((source) => ({
       ...source,
       dailyCandidateBudget: sourceBudgetAllocations.get(source.slug) ?? resolveDiscoverSourceItemBudget(source),
     }));
     const sourcesByDomain = new Map<string, typeof budgetedActiveSources>();
     for (const source of budgetedActiveSources) {
+      if (!source.dailyCandidateBudget) continue;
       let domain = source.domain.toLowerCase();
       try {
         domain = new URL(source.feedUrl).hostname.replace(/^www\./, "").toLowerCase() || domain;
@@ -4177,8 +4194,11 @@ export async function refreshDiscoverCatalog(
       }
     }
     const priorByUrl = new Map<string, DiscoverCatalogArticle>();
+    const currentSlugs = new Set(activeSources.map(s => s.slug));
     for (const oldItem of priorItems) {
-      if (withdrawn(oldItem.source_domain) || withdrawn(new URL(oldItem.canonical_url).hostname) || isNonEssayDiscoverCandidate(oldItem)) {
+      if (!currentSlugs.has(oldItem.source_slug) ||
+          isBlocklistedDomain(oldItem.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
+          withdrawn(oldItem.source_domain) || withdrawn(new URL(oldItem.canonical_url).hostname) || isNonEssayDiscoverCandidate(oldItem)) {
         continue;
       }
       priorByUrl.set(oldItem.canonical_url, oldItem);
@@ -4221,6 +4241,7 @@ export async function refreshDiscoverCatalog(
         const priorAssessed = priorByUrl.get(item.canonical_url);
         const canReusePriorJev =
           priorAssessed?.jev_assessed === true &&
+          (!scheduled || isRecentAssessment(priorAssessed)) &&
           priorAssessed.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
           priorAssessed.jev_triage_action !== "unassessed" &&
           Boolean(priorAssessed.jev_timeliness_type) &&
@@ -4345,17 +4366,25 @@ export async function refreshDiscoverCatalog(
     if (isJevConfigured(env) && items.length > 0) {
       const nowMsForPriority = Date.now();
       const emptyTopics = new Set<string>();
-      const unassessedAll = items
-        .filter(
-          (it) =>
-            !it.jev_assessed ||
-            it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
-            it.jev_triage_action === "unassessed" ||
-            !it.jev_timeliness_type
-        )
+      const needsAssessment = new Set<DiscoverCatalogArticle>();
+      for (const it of items) {
+        if (!it.jev_assessed || it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
+            it.jev_triage_action === "unassessed" || !it.jev_timeliness_type ||
+            (scheduled && (!isRecentAssessment(it) || !await matchesCatalogJevEvidence(it, it)))) {
+          if (scheduled) it.jev_assessed = false;
+          needsAssessment.add(it);
+        }
+      }
+      const unassessedAll = [...needsAssessment]
         // Prioritize highest-visibility illustrated candidates in wave 1 so top Discover slots are
         // always audited first even if an external outage or monthly budget cap stops a later wave.
         .sort((a, b) => {
+          if (scheduled) {
+            const priority = (x: DiscoverCatalogArticle) => Number(x.content_kind === "article" &&
+              (reviewedArticle(x.canonical_url) || firstPartyArticle(x.canonical_url, x.source_domain)));
+            const priorityDiff = priority(b) - priority(a);
+            if (priorityDiff) return priorityDiff;
+          }
           const coverDiff =
             (hasQualifiedDiscoverCover(b) ? 1 : 0) - (hasQualifiedDiscoverCover(a) ? 1 : 0);
           if (coverDiff !== 0) return coverDiff;
@@ -4530,8 +4559,9 @@ export async function refreshDiscoverCatalog(
     const snapshot: DiscoverCatalogSnapshot = {
       version: 1,
       generated_at: nowIso,
-      run_completed_at: nowIso,
+      run_completed_at: scheduled ? new Date().toISOString() : nowIso,
       daily_run_date: runDateUtc,
+      ...(scheduled ? { collection_only: true } : {}),
       cadence_hours: DISCOVER_CADENCE_HOURS,
       source_count: activeSources.length,
       synced_sources: syncedSources,
@@ -4572,65 +4602,27 @@ export async function refreshDiscoverCatalog(
           throw new Error("discover_catalog_pg_sync_outbox_write_failed");
         }
 
-        await Promise.all([
-          env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), {
-            httpMetadata: { contentType: "application/json; charset=utf-8" },
-          }).catch(() => {}),
-          env.CONTENT_BUCKET.put(SOURCE_STATE_R2_KEY, JSON.stringify(nextSourceStates), {
-            httpMetadata: { contentType: "application/json; charset=utf-8" },
-          }).catch(() => {}),
-          env.CONTENT_BUCKET.put(
-            dailyRunMarkerKey(runDateUtc),
-            JSON.stringify({
-              run_date: runDateUtc,
-              completed_at: nowIso,
-              synced_sources: syncedSources,
-              skipped_inactive_sources: skippedInactiveSources,
-              failed_sources: failedSources,
-              item_count: items.length,
-              xworkmind_item_count: xworkmindItemCount,
-              podcast_item_count: podcastItemCount,
-              jev_route_mode: jevRouteMode,
-              jev_enriched_count: jevEnrichedCount,
-              jev_total_assessed_count: jevTotalAssessedCount,
-              jev_batch_request_count: jevBatchRequestCount,
-              jev_input_tokens: jevInputTokens,
-              jev_output_tokens: jevOutputTokens,
-              jev_estimated_cost_usd: jevEstimatedCostUsd,
-              jev_last_error: jevLastError,
-              zero_background_ai: {
-                translation_calls: 0,
-                summary_calls: 0,
-                tts_calls: 0,
-                stt_calls: 0,
-                embedding_calls: 0,
-                google_ranking_calls: 0,
-                paid_search_calls: 0,
-                paid_x_api_calls: 0,
-              },
-            }),
-            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-          ).catch(() => {}),
-        ]);
-
-        // Publish the refreshed snapshot before releasing metadata tasks. Otherwise a zero-delay first
-        // batch can CAS-patch the old catalog and then have that completed enrichment overwritten by
-        // this refresh's unconditional catalog publication.
-        if (env.IMPORT_QUEUE && items.some(i => reviewedArticle(i.canonical_url))) {
+        // Publication order is deliberate. A source validator must never point
+        // to an unpublished catalog. The completion marker is the last commit.
+        const metadata = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
+        await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), metadata);
+        await env.CONTENT_BUCKET.put(SOURCE_STATE_R2_KEY, JSON.stringify(nextSourceStates), metadata);
+        if (!scheduled && env.IMPORT_QUEUE && items.some(i => reviewedArticle(i.canonical_url))) {
           await env.IMPORT_QUEUE.send({ kind: "discover_reading" });
         }
-        if (preparedMetadataTasks) {
-          await preparedMetadataTasks.send();
-        }
-
-        // PostgreSQL is the long-term searchable Zone A catalog; R2 is only the bounded serving snapshot.
-        // Queue replication instead of inline POSTs so interactive/cron latency stays bounded and
-        // at-least-once queue retries can recover transient Django/container failures. Upserts are
-        // idempotently keyed by canonical URL hash, making duplicate delivery safe.
-        await drainDiscoverCatalogPgSyncOutbox(env).catch(() => 0);
+        if (preparedMetadataTasks) await preparedMetadataTasks.send();
         if (preparedPgSyncPayload) {
+          // The independent outbox reconciler republishes on a queue failure.
           await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
         }
+        const { items: _items, ...stats } = snapshot;
+        await env.CONTENT_BUCKET.put(dailyRunMarkerKey(runDateUtc), JSON.stringify({
+          ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at,
+          zero_background_ai: {
+            translation_calls: 0, summary_calls: 0, tts_calls: 0, stt_calls: 0,
+            embedding_calls: 0, google_ranking_calls: 0, paid_search_calls: 0, paid_x_api_calls: 0,
+          },
+        }), metadata);
       }
       inMemoryCatalog = { snapshot, loadedAt: Date.now() };
     }
@@ -4663,6 +4655,13 @@ async function loadCatalogSnapshot(
   mode: CatalogLoadMode = "default"
 ): Promise<{ snapshot: DiscoverCatalogSnapshot; cacheStatus: "HIT" | "STALE" | "MISS" }> {
   const now = Date.now();
+
+  if (env.DISCOVER_AUTOMATIC_READING === "true") {
+    // Never let a client cache miss or pull-to-refresh start a paid cycle.
+    const current = await publishedReading(env);
+    if (!current) throw new Error("discover_catalog_unavailable");
+    return { snapshot: current, cacheStatus: current.automated ? "HIT" : "STALE" };
+  }
 
   if (mode === "default" && inMemoryCatalog) {
     const age = now - inMemoryCatalog.loadedAt;
@@ -5276,6 +5275,11 @@ export function buildSectionItems(
       break;
     }
     case "rising":
+      filtered = eligible.filter(i => {
+        if (!i.acquisition_lane) return true; // Legacy non-automated catalogs.
+        const age = options.nowMs - Date.parse(i.published_at || "");
+        return !isArchive(i) && age >= 0 && age <= 7 * 86400_000;
+      });
       halfLifeDays = 3;
       reasonType = "external_trending";
       reasonLabel = "Freshly published";
@@ -5482,7 +5486,7 @@ export async function handleDiscoverFeed(
     loadUserSignalProfile(env, userId),
   ]);
 
-  const readableItems = snapshot.items.filter(await readingFilter(env));
+  const readableItems = snapshot.items.filter(await readingFilter(env, snapshot));
   const savedSet = new Set(profile?.saved_urls || []);
   const nowMs = Date.now();
   const randomEntropy = crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff;
@@ -5727,7 +5731,7 @@ export async function handleDiscoverSectionPage(
     loadUserSignalProfile(env, userId),
   ]);
 
-  const readableItems = snapshot.items.filter(await readingFilter(env));
+  const readableItems = snapshot.items.filter(await readingFilter(env, snapshot));
   const savedSet = new Set(profile?.saved_urls || []);
   const scored = buildSectionItems(slug, readableItems, {
     nowMs: Date.now(),
@@ -5773,7 +5777,7 @@ export async function handleDiscoverSectionPage(
     {
       status: 200,
       headers: {
-        "Cache-Control": userId ? "private, max-age=60" : "public, max-age=300",
+        "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : userId ? "private, max-age=60" : "public, max-age=300",
       },
     }
   );
@@ -5901,7 +5905,7 @@ export async function handleDiscoverRelated(
   }
 
   const { snapshot, cacheStatus } = await loadCatalogSnapshot(env, ctx, "default");
-  const readableItems = snapshot.items.filter(await readingFilter(env));
+  const readableItems = snapshot.items.filter(await readingFilter(env, snapshot));
   const relatedCards = rankRelatedArticles(readableItems, {
     url: articleUrl || undefined,
     title: title || undefined,
@@ -5933,7 +5937,7 @@ export async function handleDiscoverRelated(
     {
       status: 200,
       headers: {
-        "Cache-Control": request.headers.get("Authorization") ? "private, max-age=60" : "public, max-age=300",
+        "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : request.headers.get("Authorization") ? "private, max-age=60" : "public, max-age=300",
         Vary: "Authorization",
         "X-Discover-Cache": cacheStatus,
       },

@@ -482,6 +482,7 @@ export async function reconcileDiscoverCatalogPgSync(
   env: DiscoverCatalogPgSyncEnv
 ): Promise<DiscoverCatalogPgSyncReconcileStatus> {
   if (!isDiscoverCatalogPgSyncConfigured(env) || !env.CONTENT_BUCKET) return "disabled";
+  await drainDiscoverCatalogPgSyncOutbox(env);
   const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
   if (!object) return "missing_snapshot";
   const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
@@ -494,7 +495,6 @@ export async function reconcileDiscoverCatalogPgSync(
     discoverCatalogRunPayload(snapshot, await readDailyRunCompletedAt(env, runDate)),
     await catalogItemIdentityFingerprint(items)
   ) as Record<string, unknown>;
-  await drainDiscoverCatalogPgSyncOutbox(env);
   const successRecord = await readCatalogSyncSuccessRecord(env, syncKey);
   if (successRecord && isCatalogRunCovered(successRecord, run)) {
     return "already_synced";
