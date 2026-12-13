@@ -170,3 +170,7 @@ Use the settled prior selection and free receipts in R2 as the sole signal. Ask 
 D12. Treat Jev evidence as feed-owned input. Protect the latest assessed record inside the existing conditional update and in PostgreSQL projection ordering. Keep cover data independent and do not pair revised titles with old descriptions. Use the publication predicate at the entry to body verification. Record skipped work and revalidate independently before paying or publishing.
 
 D13. Use one channel identity test with the existing feed parser, the established directory and verified custom platform records. Persist positive custom host evidence independently of article lifetimes. Apply the same restriction on intake, pending work, redirect checks and serving. Keep daily RSS polling and non-destructive catalog replication. No new crawler, cron, paid mode, database schema or credential.
+
+### FR-020 · Shared publication identity (D14)
+
+Classify publication addresses before resolving a person or merging identities. Reuse normalized domains, authenticated feed provenance, person-specific evidence and exact bylines. Resolve overlapping writes transactionally. Keep ownership of daily RSS additions separate from the replaceable snapshot. Preserve normal full reconciliation for works that the snapshot owns. A single explicit ownership refusal is terminal only after the Worker records a private, idempotent quarantine receipt in R2. This change requires no new infrastructure, schema migration, client change, paid call or replay of production data.
