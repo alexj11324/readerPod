@@ -17,6 +17,13 @@ from ninja import Router, Schema, Status
 from pydantic import Field
 
 from apps.discovery.author_api import worker_secret_auth
+from apps.discovery.author_arrivals import (
+    AuthorArrivalBatch,
+    AuthorArrivalResult,
+    AuthorFeedDirectory,
+    append_author_arrivals,
+    author_feed_directory,
+)
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
 from apps.discovery.models import (
     ArticleDecision,
@@ -26,10 +33,12 @@ from apps.discovery.models import (
     DiscoverDailyRunLedger,
     DiscoverySource,
 )
+from apps.discovery.public_metadata import feed_identity_key, public_host, publisher_domain
 from apps.discovery.reading_candidates import (
     ReadingCandidatePage,
     ReadingCandidateRequest,
     reading_candidate_page,
+    reading_text,
 )
 from apps.discovery.registry import (
     editorial_candidates,
@@ -522,18 +531,6 @@ def _adapter_for_source(source: DiscoverySource) -> str:
     return "rss"
 
 
-def _feed_identity_key(raw_url: str) -> str:
-    try:
-        parsed = urlsplit((raw_url or "").strip())
-    except ValueError:
-        return ""
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return ""
-    host = parsed.hostname.lower().removeprefix("www.")
-    path = parsed.path.rstrip("/").lower()
-    return f"{host}{path}"
-
-
 def _is_pollable_feed_url(raw_url: str) -> bool:
     try:
         parsed = urlsplit((raw_url or "").strip())
@@ -554,7 +551,7 @@ def get_discover_catalog_source_directory(request: Any):
 
     def remember_author_feed(author: AuthorProfile, feed_url: str) -> None:
         domain = normalize_domain(author.primary_domain)
-        feed_key = _feed_identity_key(feed_url)
+        feed_key = feed_identity_key(feed_url)
         if domain and feed_key:
             authors_by_domain_feed.setdefault(domain, {}).setdefault(feed_key, author)
 
@@ -585,7 +582,7 @@ def get_discover_catalog_source_directory(request: Any):
         lifecycle_is_active = all(row.is_active for row in duplicates)
         lifecycle_is_withdrawn = any(row.is_withdrawn for row in duplicates)
         domain = normalize_domain(source.site_domain)
-        author = authors_by_domain_feed.get(domain, {}).get(_feed_identity_key(source.feed_url))
+        author = authors_by_domain_feed.get(domain, {}).get(feed_identity_key(source.feed_url))
         base_slug = slugify(f"{source.name}-{domain}") or slugify(domain) or "source"
         slug = base_slug
         if slug in used_slugs:
@@ -647,6 +644,31 @@ def get_discover_catalog_source_states(request: Any):
             )
         ],
     )
+
+
+@router.get(
+    "/catalog/author-feeds",
+    auth=worker_secret_auth,
+    response=AuthorFeedDirectory,
+    operation_id="getPublicAuthorFeeds",
+)
+def get_public_author_feeds(request: Any):
+    """Expose active, attributable RSS/Atom channels to the scheduled Worker."""
+    return author_feed_directory()
+
+
+@router.post(
+    "/catalog/author-arrivals",
+    auth=worker_secret_auth,
+    response={200: AuthorArrivalResult, 409: ErrorResponseSchema},
+    operation_id="appendPublicAuthorArrivals",
+)
+def append_public_author_arrivals(request: Any, payload: AuthorArrivalBatch):
+    """Admit recent public feed metadata without reconciling a snapshot."""
+    result = append_author_arrivals(payload)
+    if result is None:
+        return Status(409, ErrorResponseSchema(code="stale_author_feed", message="Author feed no longer eligible."))
+    return Status(200, result)
 
 
 @router.post(
@@ -821,14 +843,41 @@ def _add_missing_assessment(existing: CatalogItem, item: DiscoverCatalogSyncItem
 
 
 def _refresh_existing_topics(
-    item: DiscoverCatalogSyncItemSchema, source: DiscoverySource | None, *, jev_refresh: bool
+    item: DiscoverCatalogSyncItemSchema, source: DiscoverySource | None, *, jev_refresh: bool,
+    reading_refresh: bool = False,
 ) -> CatalogItem | Literal[False] | None:
     """Return the accepted row, False for a blocked row, None for a new URL."""
     if source is not None and (not source.is_active or source.is_withdrawn):
         return False
+    if reading_refresh and (not item.source_domain or public_host(item.canonical_url) != item.source_domain):
+        return False
     _, url_hash = canonicalize_url(assert_safe_public_url(item.canonical_url))
     # Check before the general upsert, which can also fill missing summaries,
     # covers and canonical article metadata. Lock until the caller commits.
+    if reading_refresh:
+        # Scheduled assessment may only label the exact public evidence the
+        # Worker saw. Missing, manually reviewed or stale rows never fall through
+        # to general insertion, even if the link was deleted during processing.
+        existing = (
+            editorial_candidates()
+            .filter(
+                url_hash=url_hash, canonical_url=item.canonical_url,
+                content_kind=CatalogItem.ContentKind.ARTICLE, triage_action=CatalogItem.TriageAction.PASS,
+                source__is_active=True, source__is_withdrawn=False,
+                article__canonical_url=item.canonical_url, article__url_hash=url_hash,
+                article__owner_user__isnull=True, article__source_type=CanonicalArticle.SourceType.WEB,
+            )
+            .select_related("source").select_for_update(of=("self", "source")).first()
+        )
+        if (
+            not existing or item.source_slug != f"catalog-{existing.source_id}"
+            or item.source_domain != publisher_domain(existing.source_domain)
+            or item.source_domain != publisher_domain(existing.source.site_domain)
+            or (item.title, item.summary) != reading_text(existing.title, existing.summary)
+        ):
+            return False
+        _add_missing_assessment(existing, item)
+        return existing
     existing = CatalogItem.objects.select_for_update().filter(url_hash=url_hash).first()
     if existing is None:
         return None
@@ -873,9 +922,12 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         )
 
     jev_refresh = payload.sync_key.startswith("jev-refresh:")
+    reading_refresh = payload.sync_key.startswith("jev-refresh:reading:")
     selective_refresh = jev_refresh or payload.sync_key.startswith("free-refresh:")
     source_by_slug: dict[str, DiscoverySource] = {}
-    for source_payload in payload.sources:
+    # Reading assessments never register a source, including on a stale retry.
+    sources_to_sync = [] if reading_refresh else payload.sources
+    for source_payload in sources_to_sync:
         source, created = DiscoverySource.objects.get_or_create(
             feed_url=source_payload.feed_url,
             defaults={
@@ -943,7 +995,8 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             with transaction.atomic():
                 if selective_refresh:
                     accepted = _refresh_existing_topics(
-                        item_payload, source_by_slug.get(item_payload.source_slug), jev_refresh=jev_refresh
+                        item_payload, source_by_slug.get(item_payload.source_slug),
+                        jev_refresh=jev_refresh, reading_refresh=reading_refresh,
                     )
                     if accepted is not None:
                         if accepted:

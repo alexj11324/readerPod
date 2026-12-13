@@ -1282,3 +1282,58 @@ def test_directory_finds_alternate_feed_without_overwriting_primary_author(catal
     row = next(row for row in response.json()["sources"] if row["feed_url"] == source.feed_url)
     assert row["default_author"] == "Example Writer"
     assert row["kind"] == "author"
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "deleted", "manual", "source", "inactive", "withdrawn", "title", "summary", "url"],
+)
+def test_reading_refresh_requires_live_evidence_and_never_recreates_rows(catalog_sync_client, change):
+    url = "https://www.bbc.com/news/articles/reading-refresh"
+    seed = _unassessed_catalog_payload(url)
+    assert catalog_sync_client.post(_BATCH, headers=_AUTH, json=seed).json()["items_upserted"] == 1
+    CatalogItem.objects.update(title="   " + "A" * 512, summary="B" * 512, published_at=None)
+    row = CatalogItem.objects.get()
+    evidence, = catalog_sync_client.post(
+        "/discover/catalog/reading-candidates", headers=_AUTH, json={"lane": "verify", "ids": [str(row.pk)]}
+    ).json()["items"]
+    payload = _payload(url)
+    payload["sync_key"] = "jev-refresh:reading:2026-12-13:0"
+    payload["sources"][0]["feed_url"] = "https://www.bbc.com/never-create-this-feed"
+    item = payload["items"][0]
+    item.update(
+        source_slug="catalog-" + evidence["source_id"],
+        title=evidence["title"], summary=evidence["summary"],
+        jev_primary_topic="science", jev_evidence_hash="b" * 64, jev_answers=_complete_jev_answers(),
+    )
+    if change == "deleted":
+        row.article.delete()
+    elif change == "manual":
+        ArticleDecision.objects.create(catalog_item=row, idempotency_key="manual", manually_overridden=True)
+    elif change == "source":
+        CatalogItem.objects.update(source=DiscoverySource.objects.create(
+            name="Replacement", feed_url="https://www.bbc.com/replacement", site_domain="bbc.com",
+        ))
+    elif change == "inactive":
+        DiscoverySource.objects.update(is_active=False)
+    elif change == "withdrawn":
+        DiscoverySource.objects.update(is_withdrawn=True)
+    elif change in {"title", "summary"}:
+        CatalogItem.objects.update(**{change: "Edited after assessment"})
+    elif change == "url":
+        item["canonical_url"] += "/"  # Same hash, different evidence.
+    before = list(CatalogItem.objects.values())
+    sources = DiscoverySource.objects.count()
+    response = catalog_sync_client.post(_BATCH, headers=_AUTH, json=payload)
+    assert response.status_code == 200
+    ack = response.json()
+    assert ack["ok"] and ack["skipped_items"] == ack["sources_upserted"] == 0
+    assert DiscoverySource.objects.count() == sources
+    if change == "none":
+        assert ack["items_upserted"] == 1 and ack["blocked_items"] == 0
+        assert ArticleDecision.objects.get().primary_topic == "science"
+        assert CatalogItem.objects.get().quality_score == pytest.approx(0.86)
+    else:
+        assert ack["items_upserted"] == 0 and ack["blocked_items"] == 1
+        assert list(CatalogItem.objects.values()) == before
+        assert not ArticleDecision.objects.filter(manually_overridden=False).exists()
+        assert CanonicalArticle.objects.count() == len(before)

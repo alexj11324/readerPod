@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, Self
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.db.models import F, Q
@@ -13,17 +12,16 @@ from ninja import Schema
 from pydantic import ConfigDict, Field, model_validator
 
 from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
+from apps.discovery.public_metadata import public_host, publisher_domain
 from apps.discovery.registry import (
     editorial_candidates,
     is_substack_host,
-    is_valid_publisher_domain,
     normalize_domain,
     substack_archive_domains,
     substack_identity_domains,
 )
 from apps.extraction.security import (
     KNOWN_PAYWALLED_DOMAINS,
-    assert_safe_public_url,
     get_extraction_blocklist_domains,
 )
 from apps.library.models import CanonicalArticle
@@ -52,7 +50,7 @@ class ReadingCandidateRequest(Schema):
         if self.cursor and str(UUID(self.cursor)) != self.cursor:
             raise ValueError("Expected a canonical UUID cursor.")
         for domain in self.exclude_domains:
-            if not _domain(domain):
+            if not publisher_domain(domain):
                 raise ValueError("Expected bare domain names.")
         return self
 
@@ -81,29 +79,6 @@ class ReadingCandidatePage(Schema):
     scanned: int
 
 
-def _domain(raw: str) -> str:
-    """Domains are stored both with and without www. A URL here is never a domain."""
-    normalized = normalize_domain(raw)
-    if raw.lower() not in {normalized, "www." + normalized} or not is_valid_publisher_domain(raw):
-        return ""
-    return normalized
-
-
-def _public_host(url: str) -> str:
-    # Reject credentials and query strings before canonicalization can discard them.
-    if not url or len(url) > 2048 or any(c in url for c in ("?", "#", "\\")):
-        return ""
-    try:
-        parts = urlsplit(url)
-        if parts.scheme != "https" or not parts.hostname or parts.netloc != parts.hostname:
-            return ""
-        if any(c.isspace() or ord(c) < 32 for c in url) or assert_safe_public_url(url) != url:
-            return ""
-        return _domain(parts.hostname)
-    except ValueError:
-        return ""
-
-
 def _rolling_publications(domains: set[str]) -> set[str]:
     """Resolve custom RSS-only publications in bulk, including legacy archive ledgers."""
     hosts = domains | {f"www.{domain}" for domain in domains}
@@ -127,13 +102,18 @@ def _rolling_publications(domains: set[str]) -> set[str]:
     return found
 
 
+def reading_text(title: str, summary: str) -> tuple[str, str]:
+    """The exact text exposed to the Worker and checked when recording Jev labels."""
+    return title.strip()[:500], summary[:420]
+
+
 def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
     url = row["canonical_url"]
-    domain = _public_host(url)
+    domain = public_host(url)
     # Source names may be publisher aliases or author registry labels. The active
     # provenance UUID and the catalog, source and article hosts must all agree.
     if not domain or any(
-        domain != _domain(row[key])
+        domain != publisher_domain(row[key])
         for key in ("source_domain", "source__site_domain", "article__source_domain")
     ):
         return None
@@ -141,7 +121,7 @@ def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
         return None
     if any(domain == d or domain.endswith("." + d) for d in excluded):
         return None
-    title = row["title"].strip()
+    title, summary = reading_text(row["title"], row["summary"])
     if not title:
         return None
     authors = row["authors"]
@@ -153,8 +133,8 @@ def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
     return ReadingCandidate(
         id=row["id"],
         canonical_url=url,
-        title=title[:500],
-        summary=row["summary"][:420],
+        title=title,
+        summary=summary,
         source_name=row["source_name"].strip() or domain,
         source_domain=domain,
         source_id=row["source_id"],
@@ -163,7 +143,7 @@ def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
         discovered_at=row["discovered_at"],
         topics=[t[:64] for t in topics[:20] if isinstance(t, str)],
         reading_time_minutes=row["reading_time_minutes"],
-        cover_image_url=cover if cover and _public_host(cover) else None,
+        cover_image_url=cover if cover and public_host(cover) else None,
         detected_language=row["detected_language"],
         quality_score=row["quality_score"],
     )
