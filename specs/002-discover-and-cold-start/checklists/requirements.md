@@ -6,7 +6,7 @@
 - [x] Public display requires its own evidence and a complete body.
 - [x] The limit, repeat cooldown, failures, disabled mode and unchanged free behavior have explicit checks.
 
-### FR-015
+### FR-020
 - [x] Fresh acquisition, history and recommendation have distinct acceptance criteria.
 - [x] Priorities, recovery ceilings, cooldown and denied-access behavior are measurable.
 - [x] Retry, withdrawal and empty-result behavior preserve public and private boundaries.

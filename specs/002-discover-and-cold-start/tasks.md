@@ -159,8 +159,13 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 - [x] T028 Check marked original pages anonymously and separate their display authorization from assessment.
 - [x] T029 Replay admission, access and budget cases against the packaged Worker and document deployment checks.
 
-### FR-015
-- [ ] D1 Add the internal public history page and eligibility checks, including exclusion tests.
-- [ ] D2 Integrate daily collection, resumable free reading and source validation.
-- [ ] D3 Share daily and rolling reservations, rank recovery and survive duplicate processing.
-- [ ] D4 Publish verified passing content across recommendation routes and validate real production results.
+### FR-020
+- [x] D1 Add the internal public history page and eligibility checks, including exclusion tests.
+- [x] D2 Integrate daily collection, resumable free reading and source validation.
+- [x] D3 Share daily and rolling reservations, rank recovery and survive duplicate processing.
+- [x] D4 Publish verified passing content across recommendation routes and exercise the packaged Worker.
+
+- [x] D5 Poll eligible public author feeds with conditional requests, append only recent verified arrivals, test withdrawals, shared-site attribution, duplicate delivery and Substack RSS limits.
+- [x] D6 Persist new supplemental classifications through conditional catalog feedback and validate independent release on a transient write failure.
+
+The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.

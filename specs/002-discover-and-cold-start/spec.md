@@ -279,7 +279,7 @@ Inactive or restricted publications must stay outside active Discovery polling, 
 ### Illustrated public articles (#11)
 Keep distinct editorial images when the publisher serves multiple source files from an image optimizer. For the declared length comparison, credit a unique original figure caption only if the same caption survives with its image in the reader. Do not count alt text or duplicate prose. Preserve the minimum prose length, reading time calculation and access restrictions.
 
-### FR-015 · Automatic public reading and recommendation (#11, 2026-12-13)
+### FR-020 · Automatic public reading and recommendation (#11, 2026-12-13)
 
 As a reader, I want worthwhile new stories and older essays to open with verified complete text. As an operator, I want new supply, the historical backlog, and ranked publication to run unattended, recover from missed steps and share a bounded paid account.
 
@@ -289,6 +289,7 @@ As a reader, I want worthwhile new stories and older essays to open with verifie
 4. Enforce at most 100 distinct paid attempts per UTC day, 20 of these for history, and 1,500 across the latest 30 UTC days, shared across all aliases and manual recovery. Spend only on demand. Preserve the seven-day cooldown. Prioritize fresh works, retain eligible overflow for subsequent days, stop on depleted credit or a kill switch, and never purchase credits. Operator diagnostics remain optional.
 5. Publish only Jev-passing standalone articles with a fresh verified public body. Apply this to Edge, personalized PostgreSQL results, section pages and related links. Preserve independent podcast handling. Use real publication dates for fresh sections, originals for older reads, and never present an unclassified item as a recommendation. A newly disabled source and a newly restricted body must fail closed. Isolate public metadata, cached reading text and private library data.
 6. Keep durable daily receipts for each stage, including distinct free and paid outcomes, pending work and actual publication. Distinguish a valid zero spend from no run, extraction failure and source directory failure. Demonstrate a real production cycle and a deterministic isolated high-scoring paid path, including failure and replay.
+7. Poll public author RSS/Atom entrances with existing, unambiguous and active bibliography provenance, independently of the publisher list. Consider only recently dated updates, verify matching canonical hosts and author attribution, and append new metadata without replacing any bibliography snapshot, editorial decision or user library row. Keep withdrawn, ambiguous, already polled and unsafe feeds out. Substack can supply new RSS metadata only. No archive or article requests for it. A feed outage must not prevent media release.
 
 #### Clarifications
 
