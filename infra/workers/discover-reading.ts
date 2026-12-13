@@ -3,6 +3,7 @@ import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import {
   evaluatePaywallPolicy, extractArticleFromHtml, PublicArticleShortfall, recoveryAccess, type WebExtractResponse,
 } from "./extract";
+import { articleRedirect, publisherAddress } from "./article-address";
 import { readBoundedHtml } from "./url-resolver";
 import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle, firstPartyArticle, validPublicText } from "./public-reading";
 
@@ -41,24 +42,39 @@ function completeHtml(html: string) {
   return new TextEncoder().encode(html).length < 2_000_000 && /<\/html>/i.test(html);
 }
 
-async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean, sourceDomain?: string) {
-  if (!reviewedArticle(url) && !(audit && diagnosticUrl(url)) && !(sourceDomain && firstPartyArticle(url, sourceDomain))) return { reason: "unreviewed_path" };
+interface ReadingRequest {
+  stage: "free" | "recovery" | "confirm";
+  sourceDomain?: string;
+  feedTrailingSlash?: boolean;
+}
+
+async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean, options?: ReadingRequest) {
+  const sourceDomain = options?.sourceDomain;
+  const firstParty = sourceDomain && firstPartyArticle(url, sourceDomain) ? sourceDomain : undefined;
+  if (!firstParty && !reviewedArticle(url) && !(audit && diagnosticUrl(url))) return { reason: "unreviewed_path" };
   const policy = evaluatePaywallPolicy(url, env);
   if (policy.decision === "blocklisted" || (!audit && policy.decision !== "open")) return { reason: "policy" };
   const request = (target: string) => fetch(target, {
     redirect: "manual", credentials: "omit", signal: AbortSignal.timeout(10000),
     headers: { Accept: "text/html", "User-Agent": "ReaderPod/1.0 (+https://getreaderpod.app)" },
   });
-  let res = await request(url);
-  // A catalog URL omits the trailing slash. Never follow a different path or host.
-  if ([301, 302, 307, 308].includes(res.status) && res.headers.get("location") &&
-      new URL(res.headers.get("location")!, url).href === url + "/") {
-    res = await request(url + "/");
+  const initial = new URL(publisherAddress(url, !!firstParty && options?.feedTrailingSlash));
+  let current = initial;
+  let res = await request(current.href);
+  // A change of host is only a free reading opportunity. Payment and
+  // confirmation remain bound to the publisher on the original catalog item.
+  for (let hop = 0; hop < 2 && res.status >= 300 && res.status < 400; hop++) {
+    const next = articleRedirect(initial, current, res.status, res.headers.get("location"),
+      options?.stage === "free" ? firstParty : undefined);
+    if (!next || evaluatePaywallPolicy(next.href, env).decision !== "open") break;
+    await res.body?.cancel().catch(() => {});
+    current = next;
+    res = await request(current.href);
   }
   if (res.status !== 200) return { reason: "http_" + res.status };
   if (!/^text\/html\b/i.test(res.headers.get("content-type") || "")) return { reason: "not_html" };
   const html = await readBoundedHtml(res, 2_000_000, 8000);
-  return { html, requireFreeDeclaration: policy.isKnownPaywalled };
+  return { html, address: current.href, movedHost: current.hostname !== initial.hostname, requireFreeDeclaration: policy.isKnownPaywalled };
 }
 
 async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean): Promise<ReadingInspection> {
@@ -74,18 +90,21 @@ type RecoveryOrigin =
 
 // This check cannot grant access. A subscription label on an otherwise
 // accessible article is distinct from an HTTP denial, login or bot challenge.
-export async function inspectRecoveryOrigin(url: string, env: DiscoverEnv, confirm = false, sourceDomain?: string): Promise<RecoveryOrigin> {
+export async function inspectRecoveryOrigin(url: string, env: DiscoverEnv, options: ReadingRequest): Promise<RecoveryOrigin> {
   try {
-    const page = await fetchReviewedPage(url, env, false, sourceDomain);
+    const page = await fetchReviewedPage(url, env, false, options);
     if (!page.html || !completeHtml(page.html)) return { reason: "stop", detail: page.reason || "incomplete_html" };
-    const access = recoveryAccess(page.html, url);
-    if (access.state === "blocked" || (confirm && access.state !== "free")) return { reason: "stop", detail: "access_denied" };
+    const access = recoveryAccess(page.html, page.address);
+    if (access.state === "blocked" || (options.stage === "confirm" && access.state !== "free") ||
+        (page.movedHost && access.state === "marked")) return { reason: "stop", detail: "access_denied" };
     if (access.state === "marked") return { reason: "marked", expectedWords: access.expectedWords };
     try {
-      const { article } = await inspectPublicHtml(url, page.html, false);
-      if (article) return { reason: "public_full", article };
+      // Resolve canonical declarations and relative assets at the actual
+      // document, then bind the verified result to the unchanged catalog key.
+      const { article } = await inspectPublicHtml(page.address, page.html, page.requireFreeDeclaration);
+      if (article) return { reason: "public_full", article: { ...article, canonical_url: url } };
     } catch (error) {
-      if (access.state === "free" && error instanceof PublicArticleShortfall) {
+      if (!page.movedHost && access.state === "free" && error instanceof PublicArticleShortfall) {
         return { reason: "shortfall", expectedWords: Math.max(access.expectedWords, error.expectedWords) };
       }
       if (error instanceof Error && error.message === "restricted_article") return { reason: "stop", detail: "access_denied" };

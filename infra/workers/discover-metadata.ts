@@ -1,3 +1,4 @@
+import { publisherAddress } from "./article-address";
 import { fetchOriginMetadata, type ExtractEnv } from "./extract";
 import { enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
 import { sha256Hex } from "./r2-cache";
@@ -39,6 +40,7 @@ export type DiscoverMetadataEnrichmentState =
   | "failed";
 
 export interface DiscoverMetadataTaskItem {
+  feed_trailing_slash?: boolean;
   task_key: string;
   canonical_url: string;
   source_slug: string;
@@ -146,6 +148,7 @@ async function buildTaskItem(item: DiscoverCatalogArticle): Promise<DiscoverMeta
   return {
     task_key: taskKey,
     canonical_url: item.canonical_url,
+    ...(item.feed_trailing_slash === true ? { feed_trailing_slash: true } : {}),
     source_slug: item.source_slug,
   };
 }
@@ -442,10 +445,11 @@ async function processOneMetadataTask(
     return { outcome: "skipped", retryDelaySeconds: 0, reason: lease.reason };
   }
 
-  const metadata = await fetchOriginMetadata(task.canonical_url, env, ctx, {
+  const address = publisherAddress(task.canonical_url, task.feed_trailing_slash);
+  const metadata = await fetchOriginMetadata(address, env, ctx, {
     timeoutMs: 4_000,
     maxBytes: 96 * 1024,
-    allowUrl: url => !rssOnly(url, facts),
+    allowUrl: url => !rssOnly(url, facts) && (!address.startsWith("https:") || url.startsWith("https:")),
   });
 
   let state: DiscoverMetadataEnrichmentState;

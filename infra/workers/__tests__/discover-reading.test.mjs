@@ -111,3 +111,66 @@ test("illustrated public reading verifies retained captions without inflating th
   t.mock.method(globalThis, "fetch", async () => page("", body.split("</p>").slice(0, 7).join("</p>") + "</p>" + figures));
   assert.equal(await readPublicArticle(url, {}), null);
 });
+
+test("publisher alias validation refuses navigation, downgrades and second host changes",async t=>{
+  const {inspectRecoveryOrigin}=await import("../discover-reading.ts");
+  const host="journal.example.org",address="https://"+host+"/news/science",alias=address.replace("://","://www.");
+  let move,seen;
+  t.mock.method(globalThis,"fetch",async (target,init)=>{
+    seen.push(target);
+    assert.equal(init.credentials,"omit");
+    assert.equal(init.redirect,"manual");
+    return move(target);
+  });
+  const jump=(location,status=301)=>new Response(null,{status,headers:{location}});
+  for(const [target,status=301] of [
+    [alias,302],[alias,307],[alias+"?auth=a"],[alias+"#section"],[alias+"/extra"],
+    [alias.replace("https:", "http:")],[alias.replace("www.","a.")],[alias.replace("www.","user@www.")],
+    [alias.replace(".org/",".org:8443/")],[alias.replace(".org/",".org.example.net/")],
+    [alias.replace("/news","/login")],[alias.replace("/news","/public/../news")],
+    [alias.replace("/news","/%2E/news")],["https://127.0.0.1/news/science"],["https://["],
+  ]){
+    seen=[];move=()=>jump(target,status);
+    const outcome=await inspectRecoveryOrigin(address,{}, {sourceDomain:host,stage:"free"});
+    assert.equal(outcome.reason,"stop",target);
+    assert.deepEqual(seen,[address],target);
+  }
+  seen=[];move=url=>jump(url===address?alias:address);
+  assert.equal((await inspectRecoveryOrigin(address,{}, {sourceDomain:host,stage:"free"})).reason,"stop");
+  assert.deepEqual(seen,[address,alias]);
+  for (const stage of ["recovery","confirm"]) {
+    seen=[];move=()=>jump(alias);
+    assert.equal((await inspectRecoveryOrigin(address,{}, {sourceDomain:host,stage})).reason,"stop");
+    assert.deepEqual(seen,[address]);
+  }
+  // A reviewed third-party path cannot authorize a www alias either.
+  seen=[];move=()=>jump("https://www.aeon.co/essays/public");
+  assert.equal((await inspectRecoveryOrigin(url,{}, {stage:"free"})).reason,"stop");
+  assert.deepEqual(seen,[url]);
+});
+
+test("article transport accepts an exact www alias only when its own public document is verified",async t=>{
+  const {inspectRecoveryOrigin}=await import("../discover-reading.ts");
+  const host="science.example.org",address="https://www."+host+"/news/astronomy",alias="https://"+host+"/news/astronomy";
+  let document;
+  t.mock.method(globalThis,"fetch",async (target)=>{
+    if(target===address)return new Response(null,{status:308,headers:{location:alias}});
+    assert.equal(target,alias);
+    return document;
+  });
+  const check=()=>inspectRecoveryOrigin(address,{}, {sourceDomain:host,stage:"free"});
+  document=page('<link rel="canonical" href="'+alias+'">');
+  const result=await check();
+  assert.equal(result.reason,"public_full");
+  assert.equal(result.article.canonical_url,address);
+  for (const metadata of [
+    '<link rel="canonical" href="https://external.example.org/other">',
+    '<script type="application/ld+json">{"@type":"Article","isAccessibleForFree":false}</script>',
+    '<meta property="article:access" content="subscriber">',
+  ]) {
+    document=page(metadata);
+    assert.equal((await check()).reason,"stop");
+  }
+  document=page("",'<form><input type="password"></form>'+body);
+  assert.equal((await check()).reason,"stop");
+});

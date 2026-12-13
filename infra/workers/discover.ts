@@ -161,6 +161,7 @@ export interface DiscoverSourceDef {
 export interface DiscoverCatalogArticle {
   id: string;
   canonical_url: string;
+  feed_trailing_slash?: boolean;
   title: string;
   summary: string;
   author_name: string;
@@ -3550,6 +3551,8 @@ function feedArticles(canonical: CanonicalFeedDocument | null, source: DiscoverS
     results.push({
       id: stableArticleId(canonicalUrl),
       canonical_url: canonicalUrl,
+      ...(rawLink === canonicalUrl + "/" && firstPartyArticle(canonicalUrl, source.domain)
+        ? { feed_trailing_slash: true } : {}),
       title,
       summary,
       author_name: authorName,

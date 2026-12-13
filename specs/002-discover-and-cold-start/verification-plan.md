@@ -155,3 +155,9 @@ Exercise asynchronous title and summary updates including missing descriptions, 
 ### D14 · Shared publication identity
 
 Use an isolated PostgreSQL registry to submit two different writers using the same homepage and site-wide feed. Cover an occupied root with twelve unsigned works, its duplicate, a Substack feed with zero works, root aliases, an independent profile with verified work and ordinary snapshot pruning. Verify that neither owner, editorial data nor library saves change on rejection. Exercise overlapping daily and historical writes, including custom Substack aliases. Verify the Worker stores an idempotent refusal separately, still retries other errors and accepts a later proven generation. Use local fixtures only.
+
+### D15 · Publisher HTTPS permalinks
+
+Exercise the real feed parser and scheduled worker. Verify a declared trailing slash, a permanent first-party www redirect followed by a slash, response canonical identity, unchanged stored links and failure on alternate paths, protocols, domains, blocked destinations, temporary aliases, loops, query strings, false declarations and login prompts. Assert that an alias cannot trigger a paid fetch. Check representative public publisher URLs anonymously without re-running production acquisition.
+
+On 13 December the parser, collection and reading tests reproduced lost feed slashes and refused www transitions. The metadata regression separately reproduced an HTTPS downgrade. All five focused checks and the earlier deferred-item regression pass after the fix, together with 947 Worker tests, 65 extraction cases and 34 AI golden cases. The packaged workerd test covered automatic and operator recovery without live charges. An anonymous replay against six public examples returned five verified articles on their original IDs and one denial. No production replay or new paid call was made.

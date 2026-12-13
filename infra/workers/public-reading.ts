@@ -1,9 +1,10 @@
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
 import type { WebExtractResponse } from "./extract";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
-import { validateSafePublicHttpUrl } from "./url-safety";
+import { publicArticleUrl } from "./article-address";
+export { publicArticleUrl, firstPartyArticle } from "./article-address";
 import { sha256HexSync } from "./markdown-content";
-import { rssOnly, rssOnlyItem, rssOnlyOrigins } from "./rss-only";
+import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 
 // Reviewed anonymous article paths only. The URL itself, never the curator's domain,
 // determines eligibility. No short links, credentials, signed queries or preview paths.
@@ -64,26 +65,6 @@ export function isRecentPublication(item: DiscoverCatalogArticle, nowMs: number)
 export function isAcceptedReading(item: DiscoverCatalogArticle) {
   return item.content_kind === "article" && item.jev_assessed === true &&
     item.jev_triage_action === "pass" && item.jev_content_format === "standalone_essay_or_report";
-}
-
-// An authenticated source may nominate articles on its own host. Cross-site
-// references retain the smaller, reviewed path registry. Never authorize a URL
-// supplied directly by a reader or an arbitrary queue message.
-export function publicArticleUrl(url: string) {
-  if (!url || url.length > 2048) return false;
-  const check = validateSafePublicHttpUrl(url);
-  if (!check.ok) return false;
-  const u = check.url;
-  return u.href === url && u.protocol === "https:" && !u.port && !u.search && !u.hash &&
-    u.hostname.includes(".") && !/^[\d.]+$/.test(u.hostname) && !u.hostname.endsWith(".") && !u.hostname.includes(":") &&
-    !rssOnly(u.hostname) &&
-    u.pathname.length > 1 && !/[?#%\\]|\/\/|\/(?:account|auth|admin|api|login|members?|preview|private|signin|sign-in|subscribe|unlock|wp-admin)(?:\/|$)/i.test(url.slice(8)) &&
-    !/\.(?:pdf|xml|rss|atom|json|zip|mp[34]|mov|jpg|jpeg|gif|png|webp)$/i.test(u.pathname);
-}
-
-export function firstPartyArticle(url: string, domain: string) {
-  return publicArticleUrl(url) && !!domain &&
-    new URL(url).hostname.replace(/^www\./, "") === domain.trim().toLowerCase().replace(/^www\./, "");
 }
 
 export function validPublicText(article: WebExtractResponse | null | undefined, url: string) {

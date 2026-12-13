@@ -22,3 +22,5 @@ D10 closes FR-020 path 11 on both sides of scheduled media intake. Directory eli
 - FR-020.13–14 → D12–D13 → evidence ownership and RSS-only source contract. No service consumes newly broadened access or spending permission. The same decision is checked at multiple trust boundaries. Feed metadata continues without granting permission to read an article page.
 
 D14 extends FR-020 and the free refresh contract to distinguish the owner of a profile from the publisher of a feed. Retrying the same shared homepage cannot supply new evidence. Durable refusal and successful write receipts have separate meanings. The snapshot owns only its replaceable works, independent of arrival time at the queue consumer.
+
+FR-020.16 → D15 → Public article addresses. A URL used to deduplicate feeds need not be a valid publisher transport address. One constrained derivation retains the existing ownership and verification boundaries.

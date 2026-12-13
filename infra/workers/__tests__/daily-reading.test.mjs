@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { assessCatalogBatch, buildSectionItems, handleDiscoverFeed, allocateDiscoverSourceCandidateBudgets, refreshDiscoverCatalog } from "../discover.ts";
+import { parseRssOrAtomFeed, assessCatalogBatch, buildSectionItems, handleDiscoverFeed, allocateDiscoverSourceCandidateBudgets, refreshDiscoverCatalog } from "../discover.ts";
 import { runDailyReading, scheduleDailyReading, supplementalLimits } from "../daily-reading.ts";
 import { DISCOVER_CATALOG_R2_KEY } from "../discover-metadata.ts";
 import { PUBLISHED_READING_KEY, readingKey, readingFilter, firstPartyArticle, readingDigest } from "../public-reading.ts";
@@ -147,7 +147,7 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
       return Response.json({items:rows,scanned:rows.length,next_cursor:next[r.lane]||""});
     }
     if(url===directory.feed_url && f.feed) return f.feed(init);
-    if(url.startsWith("https://"+site+"/")){
+    if(url.startsWith("https://"+site+"/") || url.startsWith("https://www."+site+"/")){
       assert.equal(init.credentials,"omit");
       calls.push(url);
       if(f.origin)return f.origin(url);
@@ -1136,4 +1136,47 @@ test("an empty channel following a native Substack redirect still constrains cro
     assert.equal((await f.read(base+"complete.json")).selected,0);
     assert.deepEqual(f.calls,[]);
   }finally{globalThis.fetch=original;}
+});
+
+test("daily intake keeps first-party feed addresses separate from proof and payment keys",async t=>{
+  const f=await setup(t,["slash","plain","alias","marked-alias","downgrade"]);
+  const baseUrl="https://"+site+"/articles/";
+  const source={slug:"journal",name:"Research Journal",domain:site,feedUrl:f.directory.feed_url,topics:["science"],qualityWeight:0.8};
+  const rss=links=>'<rss version="2.0"><channel><title>Research Journal</title>'+links.map(url=>
+    "<item><link>"+url+"</link><title>The expansion of the universe and the work of observatories</title></item>").join("")+"</channel></rss>";
+  const parsed=parseRssOrAtomFeed(rss([baseUrl+"slash/",baseUrl+"slash",baseUrl+"plain","https://other.example/path/"]),source);
+  assert.equal(parsed.length,3);
+  assert.equal(parsed[0].canonical_url,baseUrl+"slash");
+  assert.equal(parsed[0].feed_trailing_slash,true);
+  assert.equal(parsed[1].feed_trailing_slash,undefined);
+  assert.equal(parsed[2].feed_trailing_slash,undefined);
+  f.items[0].feed_trailing_slash=parsed[0].feed_trailing_slash;
+  await f.save();
+  const moved=u=>new Response(null,{status:301,headers:{Location:u}});
+  const www=baseUrl.replace("https://","https://www.");
+  f.origin=url=>{
+    if(url===baseUrl+"alias")return moved(www+"alias");
+    if(url===www+"alias")return moved(www+"alias/");
+    if(url===baseUrl+"marked-alias")return moved(www+"marked-alias");
+    if([baseUrl+"slash",baseUrl+"downgrade"].includes(url))return moved(url.replace("https:","http:")+"/");
+    const doc=html(!url.includes("marked")).replace("<head>",'<head><link rel="canonical" href="'+url+'">');
+    return new Response(doc,{headers:{"content-type":"text/html"}});
+  };
+  await f.start();await f.drain();
+  const report=await f.read(base+"complete.json");
+  assert.deepEqual(f.posts,[]);
+  assert.equal(report.qualified_gaps,0);
+  assert.equal(report.free.saved,3);
+  assert.ok(!f.calls.includes(baseUrl+"slash"));
+  assert.ok(f.calls.includes(baseUrl+"slash/"));
+  assert.equal(f.calls.length,8);
+  const current=await f.read(PUBLISHED_READING_KEY);
+  assert.deepEqual(current.items.map(i=>i.canonical_url).sort(),["alias","plain","slash"].map(p=>baseUrl+p));
+  assert.ok(current.items.every(i=>!("feed_trailing_slash" in i || "direct_publisher" in i)));
+  for(const u of current.items.map(i=>i.canonical_url)){
+    const body=await f.read(readingKey(u));
+    assert.equal(body.canonical_url,u);
+    assert.equal(body.access_state,"public_full");
+    assert.equal(await f.read(readingKey(u+"/")),undefined);
+  }
 });
