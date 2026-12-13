@@ -50,6 +50,7 @@ interface GatewayResponse {
 async function request(route: Route, url?: string) {
   const path = url ? "/scrape" : "/team/credit-usage";
   const action = url ? "firecrawl_public_scrape" : "firecrawl_credit_check";
+  let status = 0;
   try {
     const response = await fetch(route.baseUrl + path, {
       method: url ? "POST" : "GET", redirect: "error", credentials: "omit",
@@ -65,13 +66,15 @@ async function request(route: Route, url?: string) {
         storeInCache: false, maxAge: 0, timeout: 15_000, parsers: [],
       }) } : {}),
     });
+    status = response.status;
     const limit = url && response.ok ? 4_000_000 : 8192;
     const raw = await readBoundedHtml(response, limit, 5000);
-    if (new TextEncoder().encode(raw).length >= limit) return { status: response.status };
+    if (new TextEncoder().encode(raw).length >= limit) return { status };
     const payload = JSON.parse(raw) as GatewayResponse;
-    return { status: response.status, payload };
+    return { status, payload };
   } catch {
-    return { status: 0 };
+    // A plain-text 429 is still a rate limit. Preserve status without logging upstream data.
+    return { status };
   }
 }
 
