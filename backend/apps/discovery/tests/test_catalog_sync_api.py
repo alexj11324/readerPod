@@ -573,6 +573,33 @@ def test_catalog_source_directory_reseeded_publication_does_not_restore_legacy_d
     assert row["source_category"] == "independent_blog"
 
 
+def test_both_media_projections_exclude_provenance_and_keep_paused_sources(catalog_sync_client):
+    from apps.discovery.models import AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD
+
+    def register(key, **attrs):
+        return DiscoverySource.objects.create(
+            name=key, feed_url=f"https://journal.example/{key}", site_domain="journal.example", **attrs
+        )
+
+    editorial = register("editorial", source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED)
+    bibliography = register("writer", discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD)
+    live = register("feed")
+    paused = register("paused", is_active=False)
+    removed = register("removed", is_active=False, is_withdrawn=True)
+    for route in ("source-directory", "source-states"):
+        response = catalog_sync_client.get(
+            "/discover/catalog/" + route,
+            headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+        )
+        assert response.status_code == 200
+        states = {r["feed_url"]: (r["is_active"], r["is_withdrawn"]) for r in response.json()["sources"]}
+        assert editorial.feed_url not in states and bibliography.feed_url not in states
+        assert states[live.feed_url] == (True, False)
+        assert states[paused.feed_url] == (False, False)
+        assert states[removed.feed_url] == (False, True)
+    assert DiscoverySource.objects.filter(pk__in=[editorial.pk, bibliography.pk], is_active=True).count() == 2
+
+
 def test_catalog_source_directory_preserves_hn_algolia_adapter_and_hides_urn_feeds(catalog_sync_client):
     DiscoverySource.objects.create(
         source_kind=DiscoverySource.SourceKind.HN_API,

@@ -14,3 +14,7 @@ D7 traces FR-020 path 8 to the read-only catalog contract, Worker progress and t
 D8 covers FR-020 path 9. A scheduled delay spaces ordinary work. A shared origin deadline handles a publisher's explicit response even when the next job runs on a different isolate. Each origin and each UTC day remains independently observable.
 
 D9 covers FR-020 path 10. The previous byte boundary silently cut XML below the character guard. A single shared reader can decide whether real transport overflow occurred. The parser still owns feed structure, and only the existing admission paths can add records.
+
+D10 closes FR-020 path 11 on both sides of scheduled media intake. Directory eligibility applies before fetching. Consistent normalization precedes the format gate. No source domain or URL exception is needed.
+
+- FR-020.12 → D11 → recent reading-candidates contract. The settled run controls only the next recent allocation. Explicit origin denials remain terminal. Server-side ordering precedes the page limit, so no client rescan or increase in classification budget is needed.

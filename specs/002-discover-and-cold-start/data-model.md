@@ -314,3 +314,9 @@ Only the priority and archive fields in acquisition progress are continuation to
 The author intake stores a host digest and an absolute retry-until time when the publisher responds with HTTP 429. It keeps that state separate from acknowledged per-feed validators. A skipped feed records origin_cooldown and leaves the article ledger unchanged.
 
 Truncation is a transient property of the bounded transport. It neither creates a new record nor changes stored dates. Persist a feed validator only when the bounded document parses and existing ingestion checks acknowledge it. Keep daily receipts and the previously published snapshot unchanged on a failed parse.
+
+Editorial seed and author-bibliography source rows remain durable catalog provenance. The publishing directory does not convert a placeholder URL into an RSS adapter. Real inactive or withdrawn feeds remain visible to the internal lifecycle check.
+
+### D11 · Recent review
+
+An optional recent_limited_origins array in the private immutable selection and report lists at most 50 exact www-normalized origins. Old selections without it use the initial five-distinct-URL threshold. Existing progress, article rows, history continuation and client projections stay unchanged.

@@ -34,6 +34,17 @@ describe("Bounded scheduled feed reads", () => {
     assert.equal(truncateXmlFeedAtCompleteEntry(rss, broken.length - 1), null);
   });
 
+  it("validates the same normalized XML as the canonical parser", async () => {
+    const document = '<?xml version="1.0" encoding="UTF-8"?>\n' + rss;
+    const prefixed = "\n\r\n  " + document;
+    const normal = await readFeedText(new Response(prefixed));
+    assert.equal(normal, document);
+    assert.deepEqual(parseCanonicalFeed(normal, url), parseCanonicalFeed(document, url));
+    const missingEnd = prefixed.slice(0, -tail.length);
+    assert.equal(await readFeedText(new Response(missingEnd)), "");
+    assert.equal(await readFeedText(new Response("  <!doctype html><html><body>Login</body></html>")), "");
+  });
+
   it("preserves complete Atom entries across chunks and cancels the unused stream", async () => {
     const feed = '<feed xmlns="http://www.w3.org/2005/Atom"><title>Journal</title>';
     const first = '<entry><title>第一篇</title><link href="https://example.com/1"/></entry>';

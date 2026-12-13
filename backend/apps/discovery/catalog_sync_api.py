@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -26,6 +27,7 @@ from apps.discovery.author_arrivals import (
 )
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
 from apps.discovery.models import (
+    AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDecision,
     AuthorIdentity,
     AuthorProfile,
@@ -531,12 +533,19 @@ def _adapter_for_source(source: DiscoverySource) -> str:
     return "rss"
 
 
-def _is_pollable_feed_url(raw_url: str) -> bool:
-    try:
-        parsed = urlsplit((raw_url or "").strip())
-    except ValueError:
-        return False
-    return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+def _polling_sources(*, lifecycle_only: bool = False) -> Iterator[DiscoverySource]:
+    """An HTTP identifier is not sufficient evidence of a publisher feed."""
+    rows = (
+        DiscoverySource.objects.exclude(source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED)
+        .exclude(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD)
+        .order_by("feed_url", "created_at")
+    )
+    if lifecycle_only:
+        rows = rows.only("feed_url", "is_active", "is_withdrawn")
+    for row in rows:
+        # Include real paused and withdrawn feeds to veto embedded defaults.
+        if feed_identity_key(row.feed_url):
+            yield row
 
 
 @router.get(
@@ -569,12 +578,10 @@ def get_discover_catalog_source_directory(request: Any):
     entries: list[DiscoverCatalogSourceDirectoryEntrySchema] = []
     used_slugs: set[str] = set()
     grouped_sources: dict[str, list[DiscoverySource]] = {}
-    for row in DiscoverySource.objects.all().order_by("feed_url", "created_at"):
+    for row in _polling_sources():
         grouped_sources.setdefault(row.feed_url, []).append(row)
 
-    for feed_url, duplicates in grouped_sources.items():
-        if not _is_pollable_feed_url(feed_url):
-            continue
+    for duplicates in grouped_sources.values():
         edge_projection = next(
             (row for row in duplicates if row.discovery_method == "edge_discover_v2"), None
         )
@@ -634,14 +641,7 @@ def get_discover_catalog_source_states(request: Any):
                 is_active=source.is_active,
                 is_withdrawn=source.is_withdrawn,
             )
-            for source in sorted(
-                (
-                    row
-                    for row in DiscoverySource.objects.only("feed_url", "is_active", "is_withdrawn", "created_at")
-                    if _is_pollable_feed_url(row.feed_url)
-                ),
-                key=lambda row: (row.feed_url, row.created_at),
-            )
+            for source in _polling_sources(lifecycle_only=True)
         ],
     )
 

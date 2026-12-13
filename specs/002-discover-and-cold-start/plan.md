@@ -158,3 +158,9 @@ D8 derives the interval from the number of feeds per platform and the available 
 D9 reuses the existing bounded response reader and the canonical feed parser. Separate the transport byte limit from the XML character limit. Detect overflow using one lookahead byte. Apply the existing complete-entry handling only on known truncation. Share this path for scheduled author feeds, publisher feeds and RSS indexes. Preserve HTML, personal feed import, JSON adapter and public article behavior. Constitution check passes without another service, parser, schema, privilege or budget.
 
 The canonical parser accepts certain unterminated XML documents. Validate the scheduled XML before checkpointing with the same fast-xml-parser version used by Feedsmith. Promote the already locked MIT package to a direct dependency with no change to the installed dependency graph.
+
+D10 defines the polling inventory once for the two Worker directory reads. Filter by source type and discovery method before interpreting the URL. Preserve authoritative withdrawal and pause flags for real feeds. Use the same normalized feed text for validation and parsing. This affects no user data, existing records, migrations, costs or public API.
+
+### FR-020 · Recover recent review capacity (D11)
+
+Use the settled prior selection and free receipts in R2 as the sole signal. Ask the existing private recent projection for one newest work per affected host before applying its global page bound. The usual lifecycle, eligibility, deduplication and evidence checks still govern every record. No new service, retry queue, schema or paid path.

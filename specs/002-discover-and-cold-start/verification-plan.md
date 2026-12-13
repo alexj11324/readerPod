@@ -139,3 +139,11 @@ With D8, 907 Worker tests passed alongside both workerd probes, TypeScript, cont
 D9 checks a multibyte split, Atom and RSS, multiple network chunks, a feed exactly at its limit, invalid short XML and partial JSON, lack of any complete entry, reader cancellation and timeouts. Confirm that only the complete recent item reaches the append endpoint. Recheck all three affected public sources with the same reader without rerunning a production intake, and distinguish that probe from the next scheduled collection.
 
 The prior transport failed the oversized intake regression with zero accepted entries. The bounded XML reader admitted only the complete item, kept the failed feed's validator unchanged and made no additional requests. Real read-only XML samples from mtlynch.io, stephendiehl.com and thomasrigby.com returned 43, 33 and 50 parseable entries. These samples did not modify the production intake. All 913 Worker tests, strict TypeScript, API contracts, 65 extraction cases, 34 AI golden cases, packaged workerd probes and supply-chain checks passed.
+
+D10 must exclude HTTPS editorial and bibliography identifiers from both projections, keep valid feeds and lifecycle vetoes, leave database records intact, and accept leading whitespace with the existing validation and no partial entries. Inspect actual published and failed sources independently from the next scheduled run.
+
+Both new regression tests failed before D10. The revised directory and parser passed 489 Django tests on PostgreSQL 16 with zero migrations and all 914 Worker tests, plus strict TypeScript, the API contracts, extraction and AI suites, and both packaged workerd probes. A public London Review of Books feed sample produced 22 entries with ten eligible candidates under the normal source limit. The live intake occurred before this fix, so no extra articles are counted for that sample.
+
+### D11 · Bounded origin recovery
+
+Prove the threshold, duplicate handling, mixed outcomes, missing receipts, incident recovery, UTC expiry and private report with Worker fixtures. Run PostgreSQL coverage for alias normalization, independent subdomains, tie order, eligibility, malformed requests, bounded query count and unaffected history and verification. Compare the same read-only inventory with and without the restriction and leave today's immutable run untouched.

@@ -47,6 +47,7 @@ interface Selection {
   cursors: HistoryCursors;
   scanned: ScanCounts;
   unavailable: CatalogLane[];
+  recent_limited_origins?: string[];
   items: Item[];
   reused: number;
   classified: number;
@@ -131,6 +132,28 @@ export function supplementalLimits(day: string, remainingUsd: number) {
   return { recent, priority, archive: quota - recent - priority };
 }
 
+// A completed day's actual outcomes govern the next recent window. Never infer
+// a permanent block from one URL, a sibling host or a transient response.
+async function limitedRecentOrigins(env: DailyEnv, day: string, prior?: Selection) {
+  if (!prior || Date.parse(day) - Date.parse(prior.day) !== 86400_000 ||
+      !prior.items.some(i => i.acquisition_lane === "recent")) return [];
+  const receipts = await objects(env.CONTENT_BUCKET, receiptKey(prior.day, "free"));
+  const previouslyLimited = new Set(prior.recent_limited_origins);
+  const hosts = new Map<string, { denied: Set<string>; mixed: boolean; recent: boolean }>();
+  for (const item of prior.items) {
+    const digest = digestOf(item);
+    const result = outcome(receipts.get(digest));
+    const host = new URL(item.canonical_url).hostname.replace(/^www[.]/, "");
+    const stats = hosts.get(host) ?? { denied: new Set<string>(), mixed: false, recent: false };
+    if (result === "http_403") stats.denied.add(digest);
+    else stats.mixed = true;
+    if (item.acquisition_lane === "recent") stats.recent = true;
+    hosts.set(host, stats);
+  }
+  return [...hosts].filter(([host, s]) => s.recent && !s.mixed &&
+    s.denied.size >= (previouslyLimited.has(host) ? 1 : 5)).map(([host]) => host).sort().slice(0, 50);
+}
+
 async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapshot): Promise<Selection> {
   const started = stamp();
   const previous = await read<Progress>(env, PROGRESS);
@@ -166,6 +189,7 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   // A cursor only advances after the resulting release has been published.
   const prior = previous && previous.day < day ?
     await read<Selection>(env, prefix(previous.day) + "selection.json") : undefined;
+  const limited = await limitedRecentOrigins(env, day, prior).catch(() => []);
   const byUrl = new Map(prior?.items.map(i => [i.canonical_url, i]));
   const pending: Item[] = [];
   const ledger = await readJevBudgetLedger(env);
@@ -175,7 +199,7 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   for (const lane of ["recent", "priority", "archive"] as const) {
     const limit = limits[lane];
     if (!limit) continue;
-    const page = await scanCatalog(env, lane, from, limit).catch(() => null);
+    const page = await scanCatalog(env, lane, from, limit, limited).catch(() => null);
     if (!page) {
       // A supplemental reader outage never blocks the independent media release.
       // History retains its last committed cursor. Recent starts fresh tomorrow.
@@ -199,7 +223,7 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
     }
   }
   if (pending.length && (!isJevConfigured(env) || isEdgeCostKillSwitchActive(env))) {
-    return { day, started, cursors: from,
+    return { day, started, cursors: from, recent_limited_origins: limited,
       scanned, unavailable, items: items.filter(i => !i.catalog_source_id), reused, classified: 0, cost: 0, error: "jev_unavailable" };
   }
   const result = pending.length ? await assessCatalogBatch(env, pending) : undefined;
@@ -210,7 +234,7 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
       cursors[lane] = from[lane];
     }
   }
-  return { day, started, cursors, scanned, unavailable,
+  return { day, started, cursors, scanned, unavailable, recent_limited_origins: limited,
     items: items.sort(compareValue), reused,
     classified: result?.jevEnrichedCount ?? 0, cost: result?.jevEstimatedCostUsd ?? 0,
     error: result?.jevLastError || catalog.jev_last_error ? "classifier_partial" :
@@ -458,6 +482,7 @@ async function finish(
   const progress: Progress = { day, cursors: selection.cursors, deferred };
   const receipt = {
     day, started_at: selection.started, completed_at: stamp(), scanned: selection.scanned, unavailable: selection.unavailable,
+    recent_limited_origins: selection.recent_limited_origins ?? [],
     selected: items.length, history: items.filter(isArchive).length, recent_author: items.filter(i => i.acquisition_lane === "recent").length,
     classified: selection.classified, tag_sync, jev_reused: selection.reused, jev_cost: selection.cost, jev_error: selection.error,
     free: totals(free), qualified_gaps: plan.eligible, cooling: plan.cooling, recovery: totals(paid),

@@ -119,6 +119,10 @@ def test_worker_auth_and_openapi(client):
         {"exclude_domains": ["https://journal.example"]},
         {"exclude_domains": ["user@journal.example"]},
         {"allow_domains": ["journal.example"]},
+        {"limited_domains": ["journal.example"]},
+        {"lane": "recent", "limited_domains": ["https://journal.example"]},
+        {"lane": "recent", "limited_domains": ["journal.example"] * 51},
+        {"lane": "verify", "ids": [str(UUID(int=1))], "limited_domains": ["journal.example"]},
     ],
 )
 def test_malformed_requests_fail_closed(client, bad):
@@ -194,6 +198,30 @@ def test_recent_starts_at_the_newest_discovery_instead_of_continuing_uuid_order(
     )
     assert ids(page(client, "recent", limit=3)) == [10, 5, 4]
     assert ids(page(client, "recent", limit=6)) == [10, 5, 4, 1, 2, 3]
+
+
+def test_recent_refusal_keeps_one_eligible_link_per_host_before_the_global_limit(client):
+    make_articles(6, "large.example")
+    make_articles(2, "docs.large.example", start=10)
+    make_articles(2, "other.example", start=20)
+    CatalogItem.objects.update(
+        rights_basis="author_feed_or_archive_metadata_only",
+        published_at=NOW - timedelta(hours=1),
+    )
+    CatalogItem.objects.filter(pk=UUID(int=1)).update(is_suppressed=True)
+    CatalogItem.objects.filter(pk=UUID(int=2)).update(source_domain="large.example")
+    CatalogItem.objects.filter(pk=UUID(int=5)).update(published_at=NOW)
+    assert ids(page(client, "recent", limit=4)) == [5, 2, 3, 4]
+    with CaptureQueriesContext(connection) as queries:
+        limited = page(client, "recent", limit=4, limited_domains=["www.large.example"])
+    assert len(queries) <= 4
+    assert ids(limited) == [5, 10, 11, 20]
+    assert limited["scanned"] == 4 and not limited["next_cursor"]
+    assert ids(page(client, "recent", limited_domains=["large.example", "other.example"])) == [
+        5, 10, 11, 20
+    ]
+    assert ids(page(client, "verify", ids=[str(UUID(int=k)) for k in [2, 3, 4]])) == [2, 3, 4]
+    assert ids(page(client, "recent", limit=4)) == [5, 2, 3, 4]
 
 
 def test_author_arrivals_use_publication_dates_and_keep_provenance(client):

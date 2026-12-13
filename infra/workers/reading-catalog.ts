@@ -81,7 +81,7 @@ export async function postReadingCatalog(env: DiscoverEnv, route: "author-arriva
 }
 
 async function readPage(env: DiscoverEnv, request:
-  { lane: CatalogLane; cursor: string; limit: number } | { lane: "verify"; ids: string[] }): Promise<PublicPage> {
+  { lane: CatalogLane; cursor: string; limit: number; limited_domains?: string[] } | { lane: "verify"; ids: string[] }): Promise<PublicPage> {
   const response = await postReadingCatalog(env, "reading-candidates", { ...request, exclude_domains: excluded });
   if (!response.ok) throw new Error("reading_catalog_http_" + response.status);
   const page: PublicPage = await response.json<PublicPage>();
@@ -109,9 +109,13 @@ function fromRow(r: PublicCatalogRow, lane: CatalogLane): DiscoverCatalogArticle
   };
 }
 
-export async function scanCatalog(env: DiscoverEnv, lane: CatalogLane, from: HistoryCursors, limit: number) {
+export async function scanCatalog(
+  env: DiscoverEnv, lane: CatalogLane, from: HistoryCursors, limit: number, limited: string[] = [],
+) {
   const cursor = lane === "recent" ? "" : from[lane];
-  const page = await readPage(env, { lane, cursor, limit });
+  const page = await readPage(env, { lane, cursor, limit,
+    ...lane === "recent" && limited.length ? { limited_domains: limited } : {},
+  });
   return {
     scanned: page.scanned, next: page.next_cursor,
     items: page.items.map(row => fromRow(row, lane)).filter(item => canReadLink(item, env) &&
