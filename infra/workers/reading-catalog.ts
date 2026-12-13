@@ -1,0 +1,181 @@
+import { getContainer } from "@cloudflare/containers";
+import {
+  CURATED_DISCOVER_SOURCES, isNonEssayDiscoverCandidate, mergeDiscoverSourceDirectories,
+  normalizeDiscoverDirectoryFeedKey, slugify, withdrawn, withdrawnHosts,
+  type DiscoverCatalogArticle, type DiscoverEnv, type DiscoverCatalogSnapshot,
+} from "./discover";
+import { fetchDiscoverCatalogSourceDirectory, itemPayload } from "./discover-catalog-sync";
+import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
+import { evaluatePaywallPolicy, KNOWN_PAYWALLED_DOMAINS } from "./extract";
+import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, READING_TTL } from "./public-reading";
+import { matchesCatalogJevEvidence } from "./jev";
+
+export type CatalogLane = "recent" | "priority" | "archive";
+export type Cursors = Record<CatalogLane, string>;
+
+interface PublicCatalogRow {
+  id: string;
+  source_id: string;
+  canonical_url: string;
+  title: string;
+  summary: string;
+  source_name: string;
+  source_domain: string;
+  author_name: string;
+  published_at: string | null;
+  discovered_at: string;
+  topics: string[];
+  reading_time_minutes: number;
+  cover_image_url: string | null;
+  detected_language: string;
+}
+
+interface PublicPage {
+  items: PublicCatalogRow[];
+  next_cursor: string;
+  scanned: number;
+}
+
+const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+const excluded = [...new Set([...withdrawnHosts, ...KNOWN_PAYWALLED_DOMAINS])];
+
+export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
+  if (!item.source_domain || !item.title?.trim() || item.content_kind !== "article" ||
+      !publicArticleUrl(item.canonical_url) || withdrawn(item.source_domain) ||
+      withdrawn(new URL(item.canonical_url).hostname.replace(/^www\./, "")) ||
+      isNonEssayDiscoverCandidate(item) || item.jev_triage_action === "suppress_from_discover" ||
+      evaluatePaywallPolicy(item.canonical_url, env).decision !== "open") return false;
+  return firstPartyArticle(item.canonical_url, item.source_domain) || reviewedArticle(item.canonical_url);
+}
+
+// Daily feeds can have different database aliases. An inactive directory row
+// always wins. A curator cannot authorize a new host by describing it as its own.
+export async function activeReadingSources(env: DiscoverEnv) {
+  const rows = await fetchDiscoverCatalogSourceDirectory(env);
+  if (!rows.length) return null;
+  const current = new Map(rows.map(r => [normalizeDiscoverDirectoryFeedKey(r.feed_url),
+    r.is_active === true && r.is_withdrawn === false]));
+  const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
+    .filter(s => s.sourceCategory !== "substack" && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
+  return (item: DiscoverCatalogArticle, directOnly = false) => sources.some(s => {
+    if (s.slug !== item.source_slug) return false;
+    if (s.domain === item.source_domain && (firstPartyArticle(item.canonical_url, s.domain) ||
+        reviewedArticle(item.canonical_url))) return true;
+    return !directOnly && s.isLinkAggregator && reviewedArticle(item.canonical_url);
+  });
+}
+
+export async function postReadingCatalog(env: DiscoverEnv, route: "author-arrivals" | "reading-candidates" | "upsert-batch", body: object) {
+  const secret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  if (!secret || (!env.BACKEND_ORIGIN && !env.DJANGO_BACKEND)) throw new Error("reading_directory_not_configured");
+  const path = "/v1/discover/catalog/" + route;
+  const init: RequestInit = {
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(route === "upsert-batch" ? 60_000 : 25_000),
+    headers: { "Content-Type": "application/json", "X-Worker-Secret": secret },
+    body: JSON.stringify(body),
+  };
+  return env.BACKEND_ORIGIN
+    ? await fetch(env.BACKEND_ORIGIN.replace(/\/+$/, "") + path, init)
+    : await getContainer(env.DJANGO_BACKEND as never, "primary").fetch(
+        new Request("https://django.readerpod.internal" + path, init));
+}
+
+async function readPage(env: DiscoverEnv, request:
+  { lane: CatalogLane; cursor: string; limit: number } | { lane: "verify"; ids: string[] }): Promise<PublicPage> {
+  const response = await postReadingCatalog(env, "reading-candidates", { ...request, exclude_domains: excluded });
+  if (!response.ok) throw new Error("reading_catalog_http_" + response.status);
+  const page: PublicPage = await response.json<PublicPage>();
+  const max = request.lane === "verify" ? request.ids.length : request.limit;
+  if (!Array.isArray(page?.items) || page.items.length > max || !Number.isInteger(page.scanned) ||
+      page.scanned > max || page.scanned < page.items.length || typeof page.next_cursor !== "string" ||
+      (page.next_cursor && (!UUID.test(page.next_cursor) || request.lane === "verify" ||
+        page.next_cursor <= request.cursor || !page.scanned)) ||
+      page.items.some(r => !UUID.test(r.id) || !UUID.test(r.source_id) || !r.source_name || !r.title ||
+        !Array.isArray(r.topics) || !r.source_domain || typeof r.summary !== "string")) {
+    throw new Error("invalid_reading_catalog_page");
+  }
+  return page;
+}
+
+function fromRow(r: PublicCatalogRow, lane: CatalogLane): DiscoverCatalogArticle {
+  return {
+    id: r.id, canonical_url: r.canonical_url, acquisition_lane: lane, catalog_source_id: r.source_id,
+    source_slug: "catalog-" + r.source_id, source_name: r.source_name, source_domain: r.source_domain,
+    title: r.title, summary: r.summary, author_name: r.author_name || "", author_slug: slugify(r.author_name || ""),
+    published_at: r.published_at, discovered_at: r.discovered_at, topics: r.topics,
+    reading_time_minutes: r.reading_time_minutes, word_count: 0, detected_language: r.detected_language,
+    cover_image_url: r.cover_image_url, content_kind: "article", rights_state: "metadata_only",
+    quality_weight: 0.8,
+  };
+}
+
+export async function scanCatalog(env: DiscoverEnv, lane: CatalogLane, cursor: string, limit: number) {
+  const page = await readPage(env, { lane, cursor, limit });
+  return {
+    scanned: page.scanned, next: page.next_cursor,
+    items: page.items.map(row => fromRow(row, lane)).filter(item => canReadLink(item, env) &&
+      firstPartyArticle(item.canonical_url, item.source_domain)),
+  };
+}
+
+export async function readDailyCatalog(env: DiscoverEnv, day: string) {
+  const snapshot = await (await env.CONTENT_BUCKET?.get(DISCOVER_CATALOG_R2_KEY))?.json<DiscoverCatalogSnapshot>();
+  const age = Date.now() - Date.parse(snapshot?.run_completed_at || "");
+  if (!snapshot?.items?.length || snapshot.daily_run_date !== day || !(age >= 0 && age < READING_TTL)) {
+    throw new Error("reading_catalog_not_current");
+  }
+  return snapshot;
+}
+
+// Verify the particular source and article at the point of use. Unrelated cover
+// edits can change the whole catalog's ETag without invalidating this decision.
+export async function revalidateArticles(env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[]) {
+  const valid = new Set<string>();
+  const imported = articles.filter(x => x.catalog_source_id);
+  if (imported.length !== articles.length) {
+    const snapshot = await readDailyCatalog(env, day);
+    const active = await activeReadingSources(env);
+    if (!active) throw new Error("reading_sources_unavailable");
+    const current = new Map(snapshot.items.map(i => [i.canonical_url, i]));
+    for (const item of articles) {
+      if (item.catalog_source_id || !canReadLink(item, env) || !active(item)) continue;
+      const latest = current.get(item.canonical_url);
+      if (!latest && item.carried_from) valid.add(item.canonical_url);
+      if (latest && canReadLink(latest, env) && isAcceptedReading(latest) &&
+          latest.source_slug === item.source_slug && latest.source_domain === item.source_domain &&
+          latest.jev_intel_version === item.jev_intel_version && latest.jev_assessed_at === item.jev_assessed_at &&
+          latest.jev_composite_score === item.jev_composite_score && latest.jev_standalone_prob === item.jev_standalone_prob &&
+          latest.jev_evidence_hash === item.jev_evidence_hash && await matchesCatalogJevEvidence(latest, item)) {
+        valid.add(item.canonical_url);
+      }
+    }
+  }
+  for (let i = 0; i < imported.length; i += 200) {
+    const group = imported.slice(i, i + 200);
+    const page = await readPage(env, { lane: "verify", ids: group.map(x => x.id) });
+    const byId = new Map(page.items.map(row => [row.id, row]));
+    for (const item of group) {
+      const row = byId.get(item.id);
+      if (!row || row.source_id !== item.catalog_source_id || row.canonical_url !== item.canonical_url) continue;
+      const current = fromRow(row, "archive");
+      if (canReadLink(current, env) && firstPartyArticle(row.canonical_url, row.source_domain) &&
+          await matchesCatalogJevEvidence(current, item)) valid.add(item.canonical_url);
+    }
+  }
+  return valid;
+}
+
+export async function syncReadingDecisions(env: DiscoverEnv, day: string, offset: number, items: DiscoverCatalogArticle[]) {
+  const key = "jev-refresh:reading:" + day + ":" + offset;
+  const response = await postReadingCatalog(env, "upsert-batch", {
+    sync_key: key, run_date: day, sources: [], items: items.map(itemPayload),
+  });
+  if (!response.ok) throw new Error("reading_tags_http_" + response.status);
+  const ack = await response.json<{
+    ok: boolean; sync_key: string; skipped_items: number; items_upserted: number; blocked_items: number;
+  }>();
+  if (ack?.ok !== true || ack.sync_key !== key || ack.skipped_items !== 0 ||
+      ![ack.items_upserted, ack.blocked_items].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      ack.items_upserted + ack.blocked_items !== items.length) throw new Error("reading_tags_incomplete");
+  return { accepted: ack.items_upserted, blocked: ack.blocked_items };
+}

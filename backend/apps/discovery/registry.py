@@ -51,6 +51,8 @@ MAX_AUTHOR_PAGE_SIZE = 50
 MAX_PERSISTED_AUTHOR_ARTICLES = 5000
 MAX_FETCHED_PAGE_URLS = 500
 MAX_NEXT_ARCHIVE_URLS = 100
+# Persist this restriction even if an author later removes a custom-domain feed.
+SUBSTACK_RSS_LAYER = "substack_rss"
 CANONICAL_CONTENT_KIND_ORDER = ("article", "book", "podcast", "newsletter", "x_article", "video")
 _BOOK_EDITORIAL_CONTINUATION_SEGMENTS = frozenset({"article", "backmatter", "chapter", "chapter-abstract", "division", "frontmatter", "section"})
 VALID_AUTHOR_CONTENT_KINDS = frozenset(CANONICAL_CONTENT_KIND_ORDER)
@@ -1092,7 +1094,7 @@ def _catalog_content_kind_for_author_work(content_kind: str) -> str | None:
 
 
 def _bulk_catalog_entries(
-    author: AuthorProfile, entries: list[dict[str, Any]]
+    author: AuthorProfile, entries: list[dict[str, Any]], *, append_only: bool = False,
 ) -> tuple[dict[str, CatalogItem], dict[str, CanonicalArticle]]:
     """Acquire shared rows in a stable order before merging coauthor bylines.
 
@@ -1112,8 +1114,10 @@ def _bulk_catalog_entries(
         .select_for_update().order_by("url_hash")
         .only("url_hash", "visibility_zone", "access_state", "authors")
     )
-    items = {row.url_hash: row for row in catalog_rows.filter(url_hash__in=hashes)}
-    articles = {row.url_hash: row for row in public_rows.filter(url_hash__in=hashes)}
+    # In append-only mode never merge a concurrent publisher insert. A uniqueness
+    # conflict rolls back the batch so the caller can recheck the winning rows.
+    items = {} if append_only else {row.url_hash: row for row in catalog_rows.filter(url_hash__in=hashes)}
+    articles = {} if append_only else {row.url_hash: row for row in public_rows.filter(url_hash__in=hashes)}
     missing_articles = []
     for key in hashes:
         entry = by_hash[key]
@@ -1133,7 +1137,7 @@ def _bulk_catalog_entries(
             word_count=entry["reading_time_minutes"] * 225,
         ))
     if missing_articles:
-        CanonicalArticle.objects.bulk_create(missing_articles, ignore_conflicts=True, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
+        CanonicalArticle.objects.bulk_create(missing_articles, ignore_conflicts=not append_only, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
         created = public_rows.filter(url_hash__in=[row.url_hash for row in missing_articles])
         articles.update((row.url_hash, row) for row in created)
 
@@ -1172,7 +1176,7 @@ def _bulk_catalog_entries(
             item.ranking_features = {"editorial_facets": build_facets(item.title, item.summary)}
         missing_items.append(item)
     if missing_items:
-        CatalogItem.objects.bulk_create(missing_items, ignore_conflicts=True, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
+        CatalogItem.objects.bulk_create(missing_items, ignore_conflicts=not append_only, batch_size=_BIBLIOGRAPHY_BATCH_SIZE)
         created = catalog_rows.filter(url_hash__in=[row.url_hash for row in missing_items])
         items.update((row.url_hash, row) for row in created)
 
@@ -1304,15 +1308,20 @@ def _author_name_matches(entries: Iterable[Any], display_name: str) -> bool:
     )
 
 
-def _substack_domains(author: AuthorProfile) -> set[str]:
+def substack_identity_domains(identities: Iterable[tuple[str, str]]) -> set[str]:
     """Source and native feed hosts can differ for custom publications."""
-    domains = substack_archive_domains(author.next_archive_urls or [])
-    for domain, feed in author.identities.filter(platform="substack").values_list("domain", "feed_url"):
+    domains = set()
+    for domain, feed in identities:
         domains.add(normalize_domain(domain))
         if normalize_domain(feed) and urlsplit(feed).path.rstrip("/") == "/feed":
             domains.add(normalize_domain(feed))
     domains.discard("")
     return domains
+
+
+def _substack_domains(author: AuthorProfile) -> set[str]:
+    identities = author.identities.filter(platform="substack").values_list("domain", "feed_url")
+    return substack_archive_domains(author.next_archive_urls or []) | substack_identity_domains(identities)
 
 
 def _reconcile_author_article_snapshot(author: AuthorProfile, seen_hashes: set[str]) -> None:
@@ -1366,12 +1375,16 @@ def upsert_author_articles(
     acquisition_layer: str = "rsshub",
     max_articles: int = MAX_PERSISTED_AUTHOR_ARTICLES,
     reconcile_snapshot: bool = False,
+    append_only: bool = False,
 ) -> list[AuthorArticle]:
     """Deduplicate, SSRF-validate, and persist AuthorArticle rows for an author.
 
     Updates `author.article_count` from the canonical DB count and automatically links
     matching Zone A `CatalogItem` / `CanonicalArticle` records by `url_hash` when present.
+    Rolling feeds can request append_only to omit existing public works entirely.
     """
+    if append_only and reconcile_snapshot:
+        raise ValueError("An append-only feed cannot be an authoritative snapshot.")
     normalized_entries: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
 
@@ -1442,6 +1455,17 @@ def upsert_author_articles(
     author.article_count = AuthorProfile.objects.select_for_update(no_key=True).values_list(
         "article_count", flat=True
     ).get(pk=author.pk)
+    if append_only and seen_hashes:
+        # Public RSS intake must not inspect private library saves or refresh any
+        # pre-existing metadata, bylines, editorial decisions or evidence rows.
+        prior = AuthorArticle.objects.filter(url_hash__in=seen_hashes).values_list("url_hash", flat=True).union(
+            CatalogItem.objects.filter(url_hash__in=seen_hashes).values_list("url_hash", flat=True),
+            CanonicalArticle.objects.filter(
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC, url_hash__in=seen_hashes
+            ).values_list("url_hash", flat=True),
+        )
+        seen_hashes.difference_update(prior)
+        normalized_entries = [entry for entry in normalized_entries if entry["url_hash"] in seen_hashes]
     if not normalized_entries:
         if reconcile_snapshot:
             _reconcile_author_article_snapshot(author, seen_hashes)
@@ -1451,8 +1475,8 @@ def upsert_author_articles(
                 author.save(update_fields=["article_count", "updated_at"])
         return []
 
-    catalog_by_hash, canonical_by_hash = _bulk_catalog_entries(author, normalized_entries)
-    existing = {
+    catalog_by_hash, canonical_by_hash = _bulk_catalog_entries(author, normalized_entries, append_only=append_only)
+    existing = {} if append_only else {
         row.url_hash: row for row in AuthorArticle.objects.select_for_update()
         .filter(author=author, url_hash__in=seen_hashes).order_by("url_hash")
     }
@@ -1477,7 +1501,7 @@ def upsert_author_articles(
         groups.setdefault(tuple(defaults), []).append(AuthorArticle(author=author, url_hash=key, **defaults))
     for fields, rows in groups.items():
         AuthorArticle.objects.bulk_create(
-            rows, batch_size=_BIBLIOGRAPHY_BATCH_SIZE, update_conflicts=True,
+            rows, batch_size=_BIBLIOGRAPHY_BATCH_SIZE, update_conflicts=not append_only,
             unique_fields=["author", "url_hash"], update_fields=[*fields, "updated_at"],
         )
     if groups:

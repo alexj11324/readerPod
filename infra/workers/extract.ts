@@ -1,4 +1,4 @@
-import { readingKey, reviewedArticle, READING_TTL } from "./public-reading";
+import { readingKey, reviewedArticle, publicArticleUrl, isFreshProof, validPublicText, publishedReading, isAcceptedReading } from "./public-reading";
 import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
 import Defuddle from "defuddle/full";
@@ -82,6 +82,7 @@ export type ExtractorProvider =
 
 export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv, CostGuardEnv, FirecrawlEnv {
   DISCOVER_PUBLIC_READING?: string;
+  DISCOVER_AUTOMATIC_READING?: string;
   IMPORT_QUEUE?: Queue<unknown>;
   PUBLIC_API_ORIGIN?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
@@ -4572,12 +4573,20 @@ export async function handleWebExtract(
     }
 
     if (env?.DISCOVER_PUBLIC_READING === "true") {
-      if (activePolicy.decision === "open" && reviewedArticle(rawUrl) &&
+      const automatic = env.DISCOVER_AUTOMATIC_READING === "true";
+      if (activePolicy.decision === "open" && (automatic ? publicArticleUrl(rawUrl) : reviewedArticle(rawUrl)) &&
           (isDiscoverContext || (!body.force_refresh && !suppliedHtml.trim()))) {
         const stored = await env.CONTENT_BUCKET?.get(readingKey(rawUrl)).catch(() => null);
-        if (stored && Date.now() - stored.uploaded.getTime() < READING_TTL) {
+        if (stored && isFreshProof(stored.uploaded)) {
           const article = await stored.json<WebExtractResponse>();
-          if (article.canonical_url === rawUrl && article.access_state === "public_full" && article.blocks?.length) {
+          if (automatic ? validPublicText(article, rawUrl)
+            : article.canonical_url === rawUrl && article.access_state === "public_full" && article.blocks?.length) {
+            if (automatic && isDiscoverContext) {
+              const current = await publishedReading(env);
+              if (!current?.items.some(i => i.canonical_url === rawUrl && isAcceptedReading(i))) {
+                return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404 });
+              }
+            }
             return Response.json(article, { headers: { "Cache-Control": "private, no-store", "X-Discover-Reading": "verified" } });
           }
         }

@@ -1,3 +1,10 @@
 # Discover recovery change analysis
 
 The Jev requirement maps to T026 and T027. The independent access check maps to T028. The verification plan covers duplicate costs, ambiguous access and regressions under T029. ADR-0011 and the public catalog contract retain the distinction between paid extraction and public reading rights. No client API or source activation change is needed.
+
+### FR-020
+D1 covers historical candidates and provenance. D2 covers new and recurring inventory, retry and status. D3 isolates authorized scheduled recovery from search, settings and personal imports. D4 covers promotion and retraction. Both cohorts require live tests. The revised operating authority supersedes the prior restriction to manually selected Firecrawl work.
+
+FR-020 path 7 is covered by D5. Reading the catalog cannot discover new RSS entries from author-only channels. Intake is distinct from the publication gate, and registered bibliography URNs retain their own withdrawal checks.
+
+D6 closes the gap between the serving projection and global tags. Conditional feedback carries current evidence to previously unassessed public records. The cursor waits for acknowledgment. Publication never requires an article to be inserted a second time.

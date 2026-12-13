@@ -4,7 +4,7 @@ import {
   evaluatePaywallPolicy, extractArticleFromHtml, PublicArticleShortfall, recoveryAccess, type WebExtractResponse,
 } from "./extract";
 import { readBoundedHtml } from "./url-resolver";
-import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle } from "./public-reading";
+import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle, firstPartyArticle, validPublicText } from "./public-reading";
 
 export type ReadingJob = { kind: "discover_reading"; urls?: string[]; audit?: boolean };
 
@@ -41,8 +41,8 @@ function completeHtml(html: string) {
   return new TextEncoder().encode(html).length < 2_000_000 && /<\/html>/i.test(html);
 }
 
-async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean) {
-  if (!reviewedArticle(url) && !(audit && diagnosticUrl(url))) return { reason: "unreviewed_path" };
+async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean, sourceDomain?: string) {
+  if (!reviewedArticle(url) && !(audit && diagnosticUrl(url)) && !(sourceDomain && firstPartyArticle(url, sourceDomain))) return { reason: "unreviewed_path" };
   const policy = evaluatePaywallPolicy(url, env);
   if (policy.decision === "blocklisted" || (!audit && policy.decision !== "open")) return { reason: "policy" };
   const request = (target: string) => fetch(target, {
@@ -68,18 +68,18 @@ async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean): Pr
 }
 
 type RecoveryOrigin =
-  | { reason: "stop" }
+  | { reason: "stop"; detail?: string }
   | { reason: "public_full"; article: WebExtractResponse }
   | { reason: "shortfall" | "marked"; expectedWords: number };
 
 // This check cannot grant access. A subscription label on an otherwise
 // accessible article is distinct from an HTTP denial, login or bot challenge.
-export async function inspectRecoveryOrigin(url: string, env: DiscoverEnv, confirm = false): Promise<RecoveryOrigin> {
+export async function inspectRecoveryOrigin(url: string, env: DiscoverEnv, confirm = false, sourceDomain?: string): Promise<RecoveryOrigin> {
   try {
-    const page = await fetchReviewedPage(url, env, false);
-    if (!page.html || !completeHtml(page.html)) return { reason: "stop" };
+    const page = await fetchReviewedPage(url, env, false, sourceDomain);
+    if (!page.html || !completeHtml(page.html)) return { reason: "stop", detail: page.reason || "incomplete_html" };
     const access = recoveryAccess(page.html, url);
-    if (access.state === "blocked" || (confirm && access.state !== "free")) return { reason: "stop" };
+    if (access.state === "blocked" || (confirm && access.state !== "free")) return { reason: "stop", detail: "access_denied" };
     if (access.state === "marked") return { reason: "marked", expectedWords: access.expectedWords };
     try {
       const { article } = await inspectPublicHtml(url, page.html, false);
@@ -88,9 +88,10 @@ export async function inspectRecoveryOrigin(url: string, env: DiscoverEnv, confi
       if (access.state === "free" && error instanceof PublicArticleShortfall) {
         return { reason: "shortfall", expectedWords: Math.max(access.expectedWords, error.expectedWords) };
       }
+      if (error instanceof Error && error.message === "restricted_article") return { reason: "stop", detail: "access_denied" };
     }
-  } catch { /* No spend on a failed origin check. */ }
-  return { reason: "stop" };
+  } catch { return { reason: "stop", detail: "transient" }; }
+  return { reason: "stop", detail: "incomplete_article" };
 }
 
 export async function inspectPublicHtml(url: string, html: string, requireFreeDeclaration: boolean): Promise<ReadingInspection> {
@@ -102,11 +103,9 @@ export async function inspectPublicHtml(url: string, html: string, requireFreeDe
   const result = await extractArticleFromHtml(html, url, true);
   const canonical = new URL(result.canonical_url || url);
   const candidate = new URL(url);
-  if (result.access_state !== "public_full" || !result.markdown_body ||
-      (result.quality_signals?.word_count ?? 0) < 200 ||
-      result.blocks.filter(b => (b.plain_text || "").length > 60).length < 3 ||
-      canonical.origin !== candidate.origin || canonical.pathname.replace(/\/$/, "") !== candidate.pathname.replace(/\/$/, "")) return { reason: "incomplete_article" };
-  return { reason: "public_full", article: { ...result, canonical_url: url } };
+  const article = { ...result, canonical_url: url };
+  if (!validPublicText(article, url) || canonical.origin !== candidate.origin || canonical.pathname.replace(/\/$/, "") !== candidate.pathname.replace(/\/$/, "")) return { reason: "incomplete_article" };
+  return { reason: "public_full", article };
 }
 
 export async function readPublicArticle(url: string, env: DiscoverEnv) {
@@ -129,6 +128,8 @@ export async function runReadingJob(env: DiscoverEnv, job: ReadingJob) {
       JSON.stringify({ checked_at: new Date().toISOString(), words: result.article?.quality_signals?.word_count ?? 0 }));
     return;
   }
+  // Old in-flight work cannot overwrite approved proofs or sweep the new catalog.
+  if (env.DISCOVER_AUTOMATIC_READING === "true") return;
   if (!job.urls) {
     const catalog = await (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.json<DiscoverCatalogSnapshot>();
     if (!catalog) throw new Error("reading_catalog_missing");

@@ -10,6 +10,7 @@ export type EdgeAIGatewayTrigger =
   | "system_library_backfill"
   | "system_discover_jev"
   | "operator_public_recovery"
+  | "system_public_recovery"
   | "system_author_enrichment"
   | "system_publisher_brand_enrichment";
 

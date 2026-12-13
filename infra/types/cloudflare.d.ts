@@ -50,6 +50,7 @@ interface R2ObjectBody {
 }
 
 interface R2Object {
+  customMetadata?: Record<string, string>;
   uploaded: Date;
   key: string;
 }
@@ -61,6 +62,7 @@ interface R2Objects {
 }
 
 interface R2ListOptions {
+  include?: ("customMetadata" | "httpMetadata")[];
   prefix?: string;
   limit?: number;
   cursor?: string;

@@ -302,3 +302,9 @@ timeless_classics    | EditorialPick (section='timeless_classics') + flags  | Sa
 ### Recovery spend records (#11)
 
 The public catalog retains the classifier version, timestamp, normalized evidence digest and answers. An R2 object under `ops/firecrawl-recovery/v1/recent/<url-digest>` holds the last attempt time. A conditional write prevents repeated attempts for seven days, even across UTC midnight. Daily reservations remain keyed by UTC day and shared across all aliases. Only public bodies with valid publisher access proof may enter the existing reading cache. No new database columns.
+
+### FR-020 · Cycle state
+
+A UTC day identifies one daily cycle. Durable selection holds bounded public catalog records, independent source identity, acquisition lane and continuation. URL digests join free and recovery outcomes to the shared reservation ledger. An approved reading projection stores public metadata only. Article Markdown stays in the existing expiring public cache. Catalog history is read under Worker authentication and never changes ownership of existing records. No schema migration.
+
+For author arrivals use existing source, identity, author article and catalog relationships. Append validated new metadata through the existing registry. The private R2 daily feed plan, per-feed receipt and reusable validators are independent of the serving projection.

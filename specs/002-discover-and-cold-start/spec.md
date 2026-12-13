@@ -270,7 +270,7 @@ As an editor I want the value of a story to determine whether we spend an extrac
 
 The editor wants an original-link check even for articles labelled paid. Looking for an alternative copy is not a prerequisite. A score determines spending priority. Only verified public full text can be served.
 
-Use an ordered, Firecrawl-only list of aliases. Skip empty balances. Allow one additional request only after an explicit pre-execution insufficient-credit response. Never rotate on rate limits, access errors, timeouts, ambiguous failures or invalid content. Do not use fallback aliases for profiles, logos, scheduled work, personal imports or other providers. Keep production background profiles and branding on their free paths.
+Use an ordered, Firecrawl-only list of aliases. Skip empty balances. Allow one additional request only after an explicit pre-execution insufficient-credit response. Never rotate on rate limits, access errors, timeouts, ambiguous failures or invalid content. Do not use fallback aliases for profiles, logos, unrelated scheduled work, personal imports or other providers. Keep production background profiles and branding on their free paths.
 
 ### Source retirement across runtimes (#11)
 
@@ -278,3 +278,19 @@ Inactive or restricted publications must stay outside active Discovery polling, 
 
 ### Illustrated public articles (#11)
 Keep distinct editorial images when the publisher serves multiple source files from an image optimizer. For the declared length comparison, credit a unique original figure caption only if the same caption survives with its image in the reader. Do not count alt text or duplicate prose. Preserve the minimum prose length, reading time calculation and access restrictions.
+
+### FR-020 · Automatic public reading and recommendation (#11, 2026-12-13)
+
+As a reader, I want worthwhile new stories and older essays to open with verified complete text. As an operator, I want new supply, the historical backlog, and ranked publication to run unattended, recover from missed steps and share a bounded paid account.
+
+1. Run the existing daily media refresh and fetch recent author arrivals ahead of the backlog. Use a separate keyset cursor for previously collected public metadata, prioritize high-value older material, preserve original dates, deduplicate canonical links and exclude withdrawn, suppressed, private and Substack history. Substack remains RSS-only.
+2. Every cycle must independently classify metadata with the existing Jev budget, try free reading, evaluate missing texts for paid recovery and publish qualifying results. Neither a person nor a client request should start the daily cycle. Survive queue redelivery, a missed cron, a cold backend and partially published metadata. Do not turn ordinary refresh, author profile updates or logos into paid recovery.
+3. Admit reviewed paths and validated first-party public HTTPS article links from active sources. Decline blocked destinations, credentials, signed/private links, unsupported content and unresolved redirects. Preserve the existing Jev decision table and apply the stricter 0.75 composite and 0.70 standalone gates only to paid article recovery. An accessible article with a subscription marker can receive one standard Firecrawl request at the original URL. A denial or login cannot. Confirm free access and completeness before publication.
+4. Enforce at most 100 distinct paid attempts per UTC day, 20 of these for history, and 1,500 across the latest 30 UTC days, shared across all aliases and manual recovery. Spend only on demand. Preserve the seven-day cooldown. Prioritize fresh works, retain eligible overflow for subsequent days, stop on depleted credit or a kill switch, and never purchase credits. Operator diagnostics remain optional.
+5. Publish only Jev-passing standalone articles with a fresh verified public body. Apply this to Edge, personalized PostgreSQL results, section pages and related links. Preserve independent podcast handling. Use real publication dates for fresh sections, originals for older reads, and never present an unclassified item as a recommendation. A newly disabled source and a newly restricted body must fail closed. Isolate public metadata, cached reading text and private library data.
+6. Keep durable daily receipts for each stage, including distinct free and paid outcomes, pending work and actual publication. Distinguish a valid zero spend from no run, extraction failure and source directory failure. Demonstrate a real production cycle and a deterministic isolated high-scoring paid path, including failure and replay.
+7. Poll public author RSS/Atom entrances with existing, unambiguous and active bibliography provenance, independently of the publisher list. Consider only recently dated updates, verify matching canonical hosts and author attribution, and append new metadata without replacing any bibliography snapshot, editorial decision or user library row. Keep withdrawn, ambiguous, already polled and unsafe feeds out. Substack can supply new RSS metadata only. No archive or article requests for it. A feed outage must not prevent media release.
+
+#### Clarifications
+
+The owner has authorized recurring paid recovery from the daily pipeline and requested a higher demand-based ceiling. This supersedes the manual-only schedule limitation in the operator section. The existing restrictions on paid search, subverting access restrictions and unrelated AI processing still apply. Historical work operates on the existing public catalog and registered sources. It does not authorize subscriber access, scraping the Substack archive or republishing metadata-only items.
