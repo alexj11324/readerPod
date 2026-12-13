@@ -158,3 +158,9 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 - [x] T027 Verify value before spending and provide a zero-cost shortlist. Bound repeat attempts by URL across days and gateway aliases.
 - [x] T028 Check marked original pages anonymously and separate their display authorization from assessment.
 - [x] T029 Replay admission, access and budget cases against the packaged Worker and document deployment checks.
+
+### FR-015
+- [ ] D1 Add the internal public history page and eligibility checks, including exclusion tests.
+- [ ] D2 Integrate daily collection, resumable free reading and source validation.
+- [ ] D3 Share daily and rolling reservations, rank recovery and survive duplicate processing.
+- [ ] D4 Publish verified passing content across recommendation routes and validate real production results.
