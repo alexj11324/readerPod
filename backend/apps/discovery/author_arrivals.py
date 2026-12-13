@@ -91,6 +91,7 @@ class AuthorArrivalBatch(Schema):
     source_id: UUID
     feed_url: str = Field(max_length=2048)
     items: list[AuthorArrival] = Field(min_length=1, max_length=10)
+    is_substack: bool = Field(default=False, strict=True)
 
 
 class AuthorArrivalResult(Schema):
@@ -381,6 +382,11 @@ def append_author_arrivals(batch: AuthorArrivalBatch) -> AuthorArrivalResult | N
     )
     if not feed:
         return None
+    # A positive channel signal can only tighten the trusted directory.
+    if batch.is_substack:
+        if urlsplit(feed.feed_url).path.rstrip("/") != "/feed":
+            return None
+        feed = feed.model_copy(update={"is_substack": True, "requires_byline": True})
     now = timezone.now()
     entries = [row for item in batch.items if (row := _metadata(item, feed, now))]
     accepted = 0

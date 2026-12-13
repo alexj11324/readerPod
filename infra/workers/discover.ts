@@ -17,7 +17,8 @@ import {
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
 import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
-import { parseCanonicalFeed, readFeedText } from "./feed-parser";
+import { parseCanonicalFeed, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
+import { publisherHost, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel } from "./rss-only";
 import {
   BROWSER_USER_AGENT,
   decodeHtmlEntities,
@@ -34,7 +35,7 @@ export {
   parseUrlDimensionHints,
   probeCoverImageDimensions,
 } from "./discover-media";
-import { readingFilter, reviewedArticle, publishedReading, isRecentPublication, firstPartyArticle, type ReadingFilter } from "./public-reading";
+import { readingFilter, reviewedArticle, publishedReading, isRecentPublication, firstPartyArticle, isAcceptedReading, type ReadingFilter } from "./public-reading";
 import { isKnownPaywalledDomain, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CATALOG_R2_KEY,
@@ -428,12 +429,16 @@ export async function fetchWithoutCleartextRedirects(
   init: RequestInit = {},
   maxRedirects = 5
 ): Promise<Response> {
+  return (await fetchFeedResponse(url, init, maxRedirects)).response;
+}
+
+async function fetchFeedResponse(url: string, init: RequestInit, maxRedirects = 5) {
   let currentUrl = url;
   for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
     const response = await fetch(currentUrl, { ...init, redirect: "manual" });
-    if (!REDIRECT_STATUSES.has(response.status)) return response;
+    if (!REDIRECT_STATUSES.has(response.status)) return { response, finalUrl: currentUrl };
     const location = response.headers.get("location");
-    if (!location) return response;
+    if (!location) return { response, finalUrl: currentUrl };
     await response.body?.cancel().catch(() => {});
     const nextUrl = new URL(location, currentUrl);
     if (nextUrl.protocol !== "https:") {
@@ -3410,14 +3415,20 @@ export function parseRssOrAtomFeed(
   source: DiscoverSourceDef,
   nowIso: string = new Date().toISOString()
 ): DiscoverCatalogArticle[] {
-  if (!xml || xml.length < 40) return [];
+  return feedArticles(readSourceFeed(xml, source), source, nowIso);
+}
 
-  const sourceItemBudget = resolveDiscoverSourceItemBudget(source);
-  const canonical = parseCanonicalFeed(xml, source.feedUrl || `https://${source.domain}/feed`, {
-    maxEntries: sourceItemBudget * 2,
+function readSourceFeed(xml: string, source: DiscoverSourceDef) {
+  if (!xml || xml.length < 40) return null;
+  return parseCanonicalFeed(xml, source.feedUrl || "https://" + source.domain + "/feed", {
+    maxEntries: resolveDiscoverSourceItemBudget(source) * 2,
+    includeGenerator: true,
   });
-  if (!canonical) return [];
+}
 
+function feedArticles(canonical: CanonicalFeedDocument | null, source: DiscoverSourceDef, nowIso: string) {
+  if (!canonical) return [];
+  const sourceItemBudget = resolveDiscoverSourceItemBudget(source);
   const results: DiscoverCatalogArticle[] = [];
   const seenUrls = new Set<string>();
 
@@ -3668,6 +3679,7 @@ export function parseXWorkMindRankingsHtml(
 }
 
 interface SourceConditionalState {
+  platformChecked?: boolean;
   etag?: string;
   lastModified?: string;
   lastRunDate?: string;
@@ -3839,6 +3851,7 @@ async function fetchSingleFeed(
   items: DiscoverCatalogArticle[];
   ok: boolean;
   failure?: string;
+  rssOnlyOrigins?: string[];
   notModified?: boolean;
   etag?: string;
   lastModified?: string;
@@ -3879,14 +3892,17 @@ async function fetchSingleFeed(
             ? "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
             : "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
     };
-    if (prevState?.etag && source.adapter !== "xworkmind_ranking") {
+    // A legacy ETag alone says nothing about this channel's platform.
+    const useValidators = source.adapter !== "xworkmind_ranking" &&
+      (source.adapter === "apple_podcasts_episodes" || prevState?.platformChecked);
+    if (useValidators && prevState?.etag) {
       headers["If-None-Match"] = prevState.etag;
     }
-    if (prevState?.lastModified && source.adapter !== "xworkmind_ranking") {
+    if (useValidators && prevState?.lastModified) {
       headers["If-Modified-Since"] = prevState.lastModified;
     }
 
-    const resp = await fetchWithoutCleartextRedirects(source.feedUrl, {
+    const { response: resp, finalUrl } = await fetchFeedResponse(source.feedUrl, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -3923,9 +3939,14 @@ async function fetchSingleFeed(
     }
 
     const xml = await readFeedText(resp, { timeoutMs });
-    const items = parseRssOrAtomFeed(xml, source, nowIso);
-    if (!items.length) return { source, items, ok: false, failure: "no_eligible_items" };
-    return { source, items, ok: items.length > 0, etag, lastModified };
+    const channel = readSourceFeed(xml, source);
+    const items = feedArticles(channel, source, nowIso);
+    // Trust channel identity even if every entry is filtered out. Never
+    // promote a third-party URL found in the body to a platform record.
+    const origins = substackChannel(channel?.generator, source.feedUrl, finalUrl) && !source.isLinkAggregator
+      ? [source.domain, publisherHost(finalUrl)] : [];
+    return { source, items, ok: items.length > 0, etag, lastModified, rssOnlyOrigins: origins,
+      failure: items.length ? undefined : "no_eligible_items" };
   } catch {
     return { source, items: [], ok: false, failure: controller.signal.aborted ? "timeout" : "fetch_or_parse_error" };
   } finally {
@@ -3991,7 +4012,8 @@ export function mergeDiscoverSourceDirectories(
       qualityWeight: fallback?.qualityWeight ?? row.quality_weight ?? 0.85,
       typicalReadMinutes: fallback?.typicalReadMinutes ?? row.typical_read_minutes ?? 10,
       adapter: discoverDirectoryAdapter(row.adapter || fallback?.adapter),
-      sourceCategory: discoverDirectoryCategory(row.source_category) || fallback?.sourceCategory,
+      sourceCategory: fallback?.sourceCategory === "substack" || rssOnly(row.domain) || rssOnly(row.feed_url)
+        ? "substack" : discoverDirectoryCategory(row.source_category) || fallback?.sourceCategory,
       // PostgreSQL lifecycle can pause or retire a source, but it must not reactivate an embedded
       // source that failed validation. Reactivating a blocked fallback requires refreshing the
       // validated source contract, not merely mirroring an Edge-created database row.
@@ -4185,6 +4207,12 @@ export async function refreshDiscoverCatalog(
       }
     }
 
+    const declarations = directorySources
+      .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
+      .map(s => s.domain);
+    const observed = settled.flatMap(r => r.rssOnlyOrigins ?? []);
+    const feedOnly = await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET, [...declarations, ...observed]);
+
     const byUrl = new Map<string, DiscoverCatalogArticle>();
     // Seed with prior legitimate items from sources that returned 304 or failed transiently
     const refreshedSourceSlugs = new Set<string>();
@@ -4219,6 +4247,7 @@ export async function refreshDiscoverCatalog(
           etag: res.etag ?? nextSourceStates[res.source.slug]?.etag,
           lastModified: res.lastModified ?? nextSourceStates[res.source.slug]?.lastModified,
           lastRunDate: runDateUtc,
+          platformChecked: !res.notModified || nextSourceStates[res.source.slug]?.platformChecked === true,
         };
       } else {
         failedSources.push(res.source.slug);
@@ -4239,9 +4268,12 @@ export async function refreshDiscoverCatalog(
         // A recurring URL can acquire a new title or a real excerpt. Reuse only
         // when the model would see the same public evidence, including carry-over.
         const priorAssessed = priorByUrl.get(item.canonical_url);
-        const sameStory = priorAssessed && priorAssessed.title === item.title &&
-          priorAssessed.source_slug === item.source_slug && priorAssessed.source_domain === item.source_domain;
-        const summary = item.summary || (sameStory ? priorAssessed.summary : item.summary);
+        // Sparse, unscored feeds can inherit their recovered description.
+        // A revised title starts a new assessment without the old excerpt.
+        const canCarrySummary = priorAssessed && priorAssessed.source_slug === item.source_slug &&
+          priorAssessed.source_domain === item.source_domain &&
+          (!priorAssessed.jev_assessed || priorAssessed.title === item.title);
+        const summary = item.summary || (canCarrySummary ? priorAssessed.summary : item.summary);
         const canReusePriorJev =
           priorAssessed?.jev_assessed === true &&
           (!scheduled || isRecentAssessment(priorAssessed)) &&
@@ -4342,19 +4374,6 @@ export async function refreshDiscoverCatalog(
       .sort((a, b) => sortTimestamp(b) - sortTimestamp(a))
       .slice(0, MAX_CATALOG_ITEMS);
 
-    // Persistent origin metadata/cover enrichment. The daily refresh NEVER performs a bounded
-    // inline rescue/probe subset (the old 18/150-per-run backlog behavior). Instead every incomplete
-    // catalog item is placed onto the existing shared IMPORT_QUEUE in deterministic domain-grouped
-    // tasks; queue consumers use shared #9 origin extraction, conditional R2 leases/CAS catalog
-    // patches, exponential retry/backoff, and the existing ingestion DLQ.
-    const shouldEnrichMetadata =
-      options?.enrichCovers === true ||
-      (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && activeSources.length >= 4);
-    const preparedMetadataTasks =
-      shouldEnrichMetadata && items.length > 0
-        ? await prepareDiscoverMetadataTasks(env, items.filter(item => !isIndexedDomain(item.source_domain)), runDateUtc, ctx)
-        : null;
-
     // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.
     // Audits 100% of unassessed items (ZERO 24-item cap!) packing up to 10 articles per single Jev call
     // (~75 requests in waves of 8 for a 750-item cold catalog, ~$0.026 total; daily incremental syncs only
@@ -4404,13 +4423,23 @@ export async function refreshDiscoverCatalog(
       }
     }
 
+    // Feed-only sources still replicate their metadata. Only schedule
+    // article-page work for recommendations that can use the result.
+    const enrichmentItems = items.filter(item => !rssOnlyItem(item, feedOnly) &&
+      (!scheduled || item.content_kind !== "article" || isAcceptedReading(item)));
+    const shouldEnrichMetadata = options?.enrichCovers === true ||
+      (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && activeSources.length >= 4);
+    const preparedMetadataTasks = shouldEnrichMetadata && enrichmentItems.length
+      ? await prepareDiscoverMetadataTasks(env, enrichmentItems.filter(i => !isIndexedDomain(i.source_domain)), runDateUtc, ctx)
+      : null;
+
     // Publisher Brand Registry V2 proactive pre-build (ADR-0021 Path A):
     // Immediately after Jev triage, collect unique source_domains across Discover-eligible / JEV-vetted
     // items (`jev_triage_action !== "suppress_from_discover"`), hydrate existing R2 brand assets onto
     // catalog items, and enqueue `kind: "publisher_brand_enrich"` for domains missing logo or chromatic color.
     if (!options?.isolated && items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
       const vettedDomains = new Map<string, string | null>();
-      for (const it of items) {
+      for (const it of enrichmentItems) {
         if (it.jev_triage_action === "suppress_from_discover") continue;
         const dom = normalizePublisherDomain(it.source_domain);
         if (!dom) continue;
@@ -4425,7 +4454,7 @@ export async function refreshDiscoverCatalog(
           ? await lookupPublisherBrandBatch(env, domainList)
           : new Map();
 
-        for (const it of items) {
+        for (const it of enrichmentItems) {
           if (it.jev_triage_action === "suppress_from_discover") continue;
           const dom = normalizePublisherDomain(it.source_domain);
           if (!dom) continue;
@@ -4481,7 +4510,7 @@ export async function refreshDiscoverCatalog(
         articleUrl: string;
       }> = [];
       const seenAuthorKeys = new Set<string>();
-      for (const it of items) {
+      for (const it of enrichmentItems) {
         if (!isEnrichableDiscoverAuthor(it.author_name, it.source_domain)) continue;
         const dom = normalizeRegistryDomain(it.source_domain);
         const slug = normalizeAuthorKeySlug(it.author_name);
@@ -4505,7 +4534,7 @@ export async function refreshDiscoverCatalog(
           )
         : new Map();
 
-      for (const it of items) {
+      for (const it of enrichmentItems) {
         const dom = normalizeRegistryDomain(it.source_domain);
         const slug = normalizeAuthorKeySlug(it.author_name);
         if (!dom || !slug) continue;

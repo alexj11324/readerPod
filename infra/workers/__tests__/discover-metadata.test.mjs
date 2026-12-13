@@ -154,6 +154,29 @@ describe("Discover persistent metadata enrichment queue", () => {
     }
   });
 
+  it("RSS-only applies before metadata dispatch, to old deliveries, and across redirect hops",async t=>{
+    const bucket=makeCasMemoryR2Bucket(),queue=makeMemoryQueue();
+    const env={CONTENT_BUCKET:bucket,IMPORT_QUEUE:queue};
+    const entries=["https://letters.substack.com/p/item","https://www.lennysnewsletter.com/p/item",
+      "https://example.org/p/item","https://ordinary.example/post"].map(u=>catalogItem(u));
+    await bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({items:entries}));
+    await enqueueDiscoverMetadataTasks(env,entries,"2026-12-13");
+    const pending=queue.messages().filter(m=>m.kind==="discover_metadata_enrich");
+    assert.deepEqual(pending.flatMap(m=>m.items.map(i=>i.canonical_url)).sort(),entries.slice(2).map(i=>i.canonical_url));
+    await bucket.put("discover/rss-only/v1.json",JSON.stringify(["example.org"]));
+    const requests=[];
+    t.mock.method(globalThis,"fetch",async input=>{
+      requests.push(String(input));
+      return new Response(null,{status:302,headers:{location:entries[2].canonical_url}});
+    });
+    const ack=[];
+    await handleDiscoverMetadataEnrichQueue(pending.map(body=>({body,attempts:1,ack(){ack.push(body);},
+      retry(){assert.fail("RSS-only is terminal");}})),env);
+    assert.deepEqual(requests,[entries[3].canonical_url]);
+    assert.equal(ack.length,pending.length);
+    assert.equal((await (await bucket.get(DISCOVER_CATALOG_R2_KEY)).json()).items[2].metadata_completed_at,undefined);
+  });
+
   for (const summary of ["", "Scored summary for an investigative article with verified sources."]) {
     it("late metadata preserves Jev inputs in the latest catalog even during a CAS conflict "+summary.length, async t => {
       const bucket = makeCasMemoryR2Bucket(), queue = makeMemoryQueue();

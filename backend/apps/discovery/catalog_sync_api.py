@@ -44,9 +44,11 @@ from apps.discovery.reading_candidates import (
 )
 from apps.discovery.registry import (
     editorial_candidates,
+    is_substack_host,
     normalize_domain,
     parse_uuid,
     refresh_editorial_facets,
+    substack_identity_domains,
 )
 from apps.discovery.service import (
     _upsert_public_catalog_item,
@@ -576,8 +578,13 @@ def get_discover_catalog_source_directory(request: Any):
     authors_by_id = authors.in_bulk()
     for author in authors_by_id.values():
         remember_author_feed(author, author.feed_url)
-    aliases = AuthorIdentity.objects.exclude(feed_url="").values_list("author_id", "feed_url")
-    for author_id, feed_url in aliases:
+    aliases = AuthorIdentity.objects.filter(
+        ~Q(feed_url="") | Q(platform="substack")
+    ).values_list("author_id", "feed_url", "platform", "domain")
+    feed_only = set()
+    for author_id, feed_url, platform, alias_domain in aliases:
+        if platform == "substack":
+            feed_only.update(substack_identity_domains([(alias_domain, feed_url)]))
         author = authors_by_id.get(author_id)
         if author:
             remember_author_feed(author, feed_url)
@@ -596,6 +603,13 @@ def get_discover_catalog_source_directory(request: Any):
         lifecycle_is_active = all(row.is_active for row in duplicates)
         lifecycle_is_withdrawn = any(row.is_withdrawn for row in duplicates)
         domain = normalize_domain(source.site_domain)
+        category = source.source_category
+        if domain in feed_only or is_substack_host(domain) or any(
+            row.source_category == DiscoverySource.SourceCategory.SUBSTACK
+            or row.source_kind == DiscoverySource.SourceKind.SUBSTACK_CURATED
+            or is_substack_host(row.feed_url) for row in duplicates
+        ):
+            category = DiscoverySource.SourceCategory.SUBSTACK
         author = authors_by_domain_feed.get(domain, {}).get(feed_identity_key(source.feed_url))
         base_slug = slugify(f"{source.name}-{domain}") or slugify(domain) or "source"
         slug = base_slug
@@ -608,7 +622,7 @@ def get_discover_catalog_source_directory(request: Any):
         elif source.source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
             kind = "podcast"
         elif author:
-            kind = "newsletter" if source.source_category == DiscoverySource.SourceCategory.SUBSTACK else "author"
+            kind = "newsletter" if category == DiscoverySource.SourceCategory.SUBSTACK else "author"
         else:
             kind = "publisher"
         entries.append(
@@ -618,7 +632,7 @@ def get_discover_catalog_source_directory(request: Any):
                 domain=domain,
                 feed_url=source.feed_url,
                 adapter=_adapter_for_source(source),
-                source_category=source.source_category,
+                source_category=category,
                 topics=list(source.default_topics or []),
                 default_author=author.display_name if author else None,
                 kind=kind,

@@ -3,6 +3,7 @@ import type { WebExtractResponse } from "./extract";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import { sha256HexSync } from "./markdown-content";
+import { rssOnly, rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 
 // Reviewed anonymous article paths only. The URL itself, never the curator's domain,
 // determines eligibility. No short links, credentials, signed queries or preview paths.
@@ -75,7 +76,7 @@ export function publicArticleUrl(url: string) {
   const u = check.url;
   return u.href === url && u.protocol === "https:" && !u.port && !u.search && !u.hash &&
     u.hostname.includes(".") && !/^[\d.]+$/.test(u.hostname) && !u.hostname.endsWith(".") && !u.hostname.includes(":") &&
-    !/(?:^|\.)substack\.com$/.test(u.hostname) &&
+    !rssOnly(u.hostname) &&
     u.pathname.length > 1 && !/[?#%\\]|\/\/|\/(?:account|auth|admin|api|login|members?|preview|private|signin|sign-in|subscribe|unlock|wp-admin)(?:\/|$)/i.test(url.slice(8)) &&
     !/\.(?:pdf|xml|rss|atom|json|zip|mp[34]|mov|jpg|jpeg|gif|png|webp)$/i.test(u.pathname);
 }
@@ -110,19 +111,20 @@ export type ReadingFilter = (card: {canonical_url?: unknown; url?: unknown; cont
 
 export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalogSnapshot | null> {
   if (env.DISCOVER_AUTOMATIC_READING !== "true" || !env.CONTENT_BUCKET) return null;
-  const obj = await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY);
+  const [obj, facts] = await Promise.all([env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY), rssOnlyOrigins(env.CONTENT_BUCKET)]);
   if (!obj) {
     // First rollout only. Restrict the previous serving set to the same
     // editorial predicate for feeds, personalized results and direct opens.
     const prior = await (await env.CONTENT_BUCKET.get(DISCOVER_CATALOG_R2_KEY))?.json<DiscoverCatalogSnapshot>();
     if (!Array.isArray(prior?.items) || prior.collection_only) return null;
     const items = prior.items.filter(i => i.content_kind === "podcast_episode" ||
-      (reviewedArticle(i.canonical_url) && isAcceptedReading(i)));
+      (reviewedArticle(i.canonical_url) && isAcceptedReading(i) && !rssOnlyItem(i, facts)));
     return { ...prior, items, item_count: items.length, automated: false };
   }
   const result = await obj.json<DiscoverCatalogSnapshot>();
   if (!result.automated || !Array.isArray(result.items)) throw new Error("invalid_reading_publication");
-  return result;
+  const items = result.items.filter(i => i.content_kind === "podcast_episode" || !rssOnlyItem(i, facts));
+  return { ...result, items, item_count: items.length };
 }
 
 export async function readingFilter(env: ReadingEnv, snapshot?: DiscoverCatalogSnapshot): Promise<ReadingFilter> {

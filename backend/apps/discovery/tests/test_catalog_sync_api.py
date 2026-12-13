@@ -518,6 +518,25 @@ def test_catalog_source_directory_projects_postgres_sources_with_author_metadata
     assert row["is_withdrawn"] is True
 
 
+def test_catalog_source_directory_recognizes_custom_substack_without_an_alias_feed(catalog_sync_client):
+    profile = AuthorProfile.objects.create(
+        display_name="Research Writer", normalized_name="research writer", primary_domain="essays.example"
+    )
+    AuthorIdentity.objects.create(author=profile, platform="substack", domain="www.essays.example")
+    source = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.RSS, name="Research",
+        site_domain="essays.example", feed_url="https://essays.example/feed",
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+    )
+    r = catalog_sync_client.get(
+        "/discover/catalog/source-directory", headers={"X-Worker-Secret": "test-catalog-worker-secret"}
+    )
+    assert r.status_code == 200
+    assert r.json()["sources"][0]["source_category"] == "substack"
+    source.refresh_from_db()
+    assert source.source_category == "independent_blog"
+
+
 def test_catalog_source_directory_does_not_invent_publisher_default_bylines(catalog_sync_client):
     source = DiscoverySource.objects.create(
         source_kind=DiscoverySource.SourceKind.RSS,

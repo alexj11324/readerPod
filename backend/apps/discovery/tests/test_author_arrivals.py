@@ -580,3 +580,22 @@ def test_custom_substack_alias_keeps_rss_restriction_after_ownership_changes(cli
             body["ids"] = [str(new.pk)]
         rows = client.post(READINGS, headers=AUTH, json=body).json()["items"]
         assert str(new.pk) not in {row["id"] for row in rows}
+
+
+def test_channel_evidence_can_only_tighten_the_author_feed(client):
+    profile = author()
+    source = provenance(profile)
+    batch = payload(
+        profile,
+        source,
+        item(canonical_url="https://writer.example/p/recent"),
+        item(canonical_url="https://writer.example/p/other", author_name=""),
+        item(canonical_url="https://writer.example/article"),
+    )
+    batch["is_substack"] = True
+    assert receive(client, batch) == {"accepted": 1, "skipped": 2}
+    work = AuthorArticle.objects.get()
+    assert work.content_kind == "newsletter" and work.acquisition_layer == "substack_rss"
+    DiscoverySource.objects.update(source_category=DiscoverySource.SourceCategory.SUBSTACK)
+    batch["is_substack"] = False
+    assert receive(client, batch)["accepted"] == 0

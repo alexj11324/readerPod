@@ -26,6 +26,7 @@
  *                     `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'`.
  */
 
+import { rssOnly, rssOnlyOrigins } from "./rss-only";
 import { getContainer } from "@cloudflare/containers";
 import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
@@ -2255,6 +2256,12 @@ export async function handlePublisherBrandEnrichQueue(
     }
 
     try {
+      if ((body.trigger === "discover_refresh" || body.trigger === "discover_feed") &&
+          rssOnly(cleanDomain, await rssOnlyOrigins(env.CONTENT_BUCKET))) {
+        message.ack();
+        dropped++;
+        continue;
+      }
       if (!body.forceRefresh && env.CONTENT_BUCKET) {
         const existing = await lookupPublisherBrand(env, cleanDomain);
         if (existing && !needsPublisherBrandEnrichment(existing)) {

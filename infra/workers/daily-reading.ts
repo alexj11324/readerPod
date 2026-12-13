@@ -11,6 +11,7 @@ import {
   type DiscoverCatalogArticle, type DiscoverCatalogSnapshot,
 } from "./discover";
 import { inspectRecoveryOrigin } from "./discover-reading";
+import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 import { readAllowance } from "./firecrawl-allowance";
 import { recoverScheduledArticle, type RecoveryEnv } from "./firecrawl-recovery";
 import { qualifiesForPublication, qualifiesForRecovery } from "./reading-policy";
@@ -303,7 +304,7 @@ async function acquire(env: DailyEnv, job: Extract<DailyReadingJob, { kind: "dis
     // Keep a complete ledger and permit catalog feedback without requesting
     // a body which this decision could never admit.
     result = "editorial_skip";
-  } else if (!canReadLink(item, env)) {
+  } else if (!canReadLink(item, env) || rssOnlyItem(item, await rssOnlyOrigins(env.CONTENT_BUCKET))) {
     result = "ineligible";
   } else if (stage === "free") {
     result = await freeReading(env, item, attempt);

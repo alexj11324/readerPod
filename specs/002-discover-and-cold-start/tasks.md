@@ -180,6 +180,6 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 
 - [x] D12 [US2] Keep Jev inputs stable across asynchronous enrichment and replication, apply the decision before fetching and preserve independent final checks.
 
-- [ ] D13 [US2] Share trusted channel detection, preserve RSS-only provenance and apply the same policy at scheduled intake, metadata, reading, recovery and publication.
+- [x] D13 [US2] Share trusted channel detection, preserve RSS-only provenance and apply the same policy at scheduled intake, metadata, reading, recovery and publication.
 
 The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.

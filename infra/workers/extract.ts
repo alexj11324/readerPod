@@ -617,7 +617,7 @@ export async function fetchOriginMetadata(
   targetUrl: string,
   env?: ExtractEnv,
   ctx?: ExecutionContext,
-  options?: { timeoutMs?: number; maxBytes?: number; forceRefresh?: boolean }
+  options?: { timeoutMs?: number; maxBytes?: number; forceRefresh?: boolean; allowUrl?: (url: string) => boolean }
 ): Promise<OriginMetadata> {
   const originalUrl = targetUrl;
   const initialValidation = validateSafePublicHttpUrl(targetUrl);
@@ -647,10 +647,13 @@ export async function fetchOriginMetadata(
     const resolution = await resolveCanonicalUrl(initialValidation.url.toString(), env, ctx, {
       forceRefresh: options?.forceRefresh,
       context: "discover",
+      allowUrl: options?.allowUrl,
       maxHtmlBytes: maxBytes,
       totalTimeoutMs: timeoutMs,
     });
-    if (resolution.status === "blocked" || resolution.status === "failed" || resolution.status === "unresolved") {
+    // A cached canonical URL need not pass through the network redirect loop.
+    const restricted = options?.allowUrl && !options.allowUrl(resolution.resolvedUrl || targetUrl);
+    if (restricted || resolution.status === "blocked" || resolution.status === "failed" || resolution.status === "unresolved") {
       return {
         extraction_scope: "metadata_only",
         extraction_status: "failed",
@@ -664,10 +667,10 @@ export async function fetchOriginMetadata(
         language: null,
         cover: null,
         access_state:
-          resolution.status === "blocked" || resolution.fallbackReason === "http_401" || resolution.fallbackReason === "http_403"
+          restricted || resolution.status === "blocked" || resolution.fallbackReason === "http_401" || resolution.fallbackReason === "http_403"
             ? "access_restricted"
             : "transient_error",
-        failure_reason: resolution.fallbackReason || `url_resolution_${resolution.status}`,
+        failure_reason: restricted ? "publisher_restricted" : resolution.fallbackReason || `url_resolution_${resolution.status}`,
         evidence: ["url_resolver"],
         metadata_provider: "none",
       };
