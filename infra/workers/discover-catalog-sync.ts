@@ -1,4 +1,5 @@
 import { getContainer } from "@cloudflare/containers";
+import { rssOnly, rssOnlyOrigins } from "./rss-only";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSourceDef } from "./discover";
 import { sha256Hex } from "./r2-cache";
 
@@ -532,14 +533,14 @@ export async function enqueueDiscoverUserSignal(
   }
 }
 
-function sourcePayload(source: DiscoverSourceDef): Record<string, unknown> {
+function sourcePayload(source: DiscoverSourceDef, facts: ReadonlySet<string>): Record<string, unknown> {
   return {
     slug: source.slug,
     name: source.name,
     domain: source.domain,
     feed_url: source.feedUrl,
     adapter: source.adapter || "rss",
-    source_category: source.sourceCategory || "independent_blog",
+    source_category: rssOnly(source.domain, facts) ? "substack" : source.sourceCategory || "independent_blog",
     topics: source.topics || [],
     daily_candidate_budget: source.dailyCandidateBudget || 35,
   };
@@ -799,6 +800,7 @@ async function syncCatalogItemsToPostgres(
 ): Promise<number> {
   if (!backendConfigured(env)) return 0;
   const sourceBySlug = new Map(sources.map((source) => [source.slug, source]));
+  const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const completedCanonicalUrls = [...(options.completedCanonicalUrls || [])];
   let runReplicated = options.runReplicated === true;
   let firstPostedChunk = true;
@@ -840,7 +842,7 @@ async function syncCatalogItemsToPostgres(
     )
       .map((slug) => sourceBySlug.get(slug))
       .filter((source): source is DiscoverSourceDef => Boolean(source))
-      .map(sourcePayload);
+      .map(source => sourcePayload(source, facts));
     const includeRun = firstPostedChunk && !runReplicated && Boolean(run);
     await postBatchToDjango(env, {
       run_date: runDate,

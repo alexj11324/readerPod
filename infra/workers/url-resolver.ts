@@ -92,6 +92,8 @@ export interface UrlResolverEnv extends PostHogEnv, FirecrawlEnv, CostGuardEnv {
 export interface ResolveUrlOptions {
   forceRefresh?: boolean;
   context?: "discover" | "reader" | "import";
+  /** Additional publisher restrictions for scheduled metadata. Never grants access. */
+  allowUrl?: (url: string) => boolean;
   /** Optional custom fetch function for deterministic tests. */
   fetchFn?: typeof fetch;
   /** Lower HTML capture ceiling for metadata-only callers; defaults to the full resolver cap. */
@@ -995,6 +997,11 @@ export async function resolveCanonicalUrl(
       break;
     }
 
+    if (options?.allowUrl && !options.allowUrl(currentUrl.toString())) {
+      status = "blocked";
+      fallbackReason = "publisher_restricted";
+      break;
+    }
     const hopAdapter = matchUrlResolverAdapter(currentUrl);
     if (hopAdapter && !activeAdapter) {
       activeAdapter = hopAdapter;

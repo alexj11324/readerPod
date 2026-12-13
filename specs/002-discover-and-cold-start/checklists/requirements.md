@@ -20,3 +20,5 @@
 - [x] D10 distinguishes pollable URLs from provenance and checks equivalent XML formatting with negative controls.
 
 - [x] D11 specifies the triggering evidence, renewal, automatic release, bounded page semantics, unchanged provenance checks and failure behavior.
+
+- [x] D12 and D13 define the assessed fields, allowed presentation changes, platform signals, disallowed automation, old work, failure behavior and proof obligations.

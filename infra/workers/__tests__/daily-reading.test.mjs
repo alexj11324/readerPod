@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { assessCatalogBatch, buildSectionItems, handleDiscoverFeed, allocateDiscoverSourceCandidateBudgets } from "../discover.ts";
+import { assessCatalogBatch, buildSectionItems, handleDiscoverFeed, allocateDiscoverSourceCandidateBudgets, refreshDiscoverCatalog } from "../discover.ts";
 import { runDailyReading, scheduleDailyReading, supplementalLimits } from "../daily-reading.ts";
 import { DISCOVER_CATALOG_R2_KEY } from "../discover-metadata.ts";
 import { PUBLISHED_READING_KEY, readingKey, readingFilter, firstPartyArticle, readingDigest } from "../public-reading.ts";
@@ -268,7 +268,7 @@ test("free articles release even before slow recovery finishes, a withdrawal rev
   await f.execute(cycle);
   assert.equal(f.posts.length,0);
   assert.equal((await f.read(PUBLISHED_READING_KEY)).items.length,0);
-  assert.equal((await f.read(base+"complete.json")).recovery.inactive_source,1);
+  assert.equal((await f.read(base+"complete.json")).recovery.eligibility_changed,1);
 });
 
 test("an approved history item removed during rendering cannot be cached or displayed",async t=>{
@@ -297,7 +297,8 @@ test("no stale, revoked, unclassified or suppressed evidence can fund or publish
   await f.save(); await f.start(); await f.drain();
   assert.deepEqual(f.posts,[]);
   assert.equal((await f.read(PUBLISHED_READING_KEY)).items.length,0);
-  assert.equal(f.calls.some(x=>x.endsWith("render-d")),false);
+  assert.deepEqual(f.calls,[]);
+  assert.equal((await f.read(base+"complete.json")).free.editorial_skip,4);
 });
 
 test("the weekly cooldown and capped backlog are distinct and retain fresh priority over old feed entries",async t=>{
@@ -572,6 +573,84 @@ function rssFixture(f) {
   return ()=>runs;
 }
 
+test("a revised feed title cannot borrow the old excerpt while an unchanged entry retains it", async t=>{
+  const f=await setup(t,["free","render"]);
+  await f.bucket.delete([marker]);
+  rssFixture(f);
+  const original=f.feed;
+  f.feed=async()=>new Response((await original().text()).replaceAll(/<description>.*?<\/description>/g,"")
+    .replace(f.items[0].title,"A correction on a different scientific measurement"));
+  await scheduleDailyReading(f.env,clock());
+  const {items}=await f.read(DISCOVER_CATALOG_R2_KEY);
+  const byUrl=i=>items.find(x=>x.canonical_url===f.items[i].canonical_url);
+  assert.equal(byUrl(0).summary||"","");
+  assert.notEqual(byUrl(0).jev_evidence_hash,f.items[0].jev_evidence_hash);
+  assert.equal(byUrl(1).summary,f.items[1].summary);
+  assert.equal(byUrl(1).jev_evidence_hash,f.items[1].jev_evidence_hash);
+});
+
+for (const [label, generator, deny] of [
+  ["channel","Substack",true], ["lookalike","NotSubstack",false],
+]) test("RSS-only follows verified platform evidence, including prior and history items: "+label,async t=>{
+  const f=await setup(t,[]);
+  await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
+  rssFixture(f);
+  const original=f.feed;
+  f.feed=async()=>new Response((await original().text()).replace("<channel>","<channel><generator>"+
+    generator+"</generator>").replace("<description>","<description>Substack newsletter hosted by "));
+  f.history.priority.push(article("old-story",{published_at:aged(9)}));
+  await scheduleDailyReading(f.env,clock());
+  await f.drain();
+  assert.equal((await f.read(DISCOVER_CATALOG_R2_KEY)).items.length,2);
+  const report=await f.read(base+"complete.json");
+  if(deny){
+    assert.equal(report.selected,0);
+    assert.deepEqual(f.calls,[]);
+    assert.deepEqual(f.posts,[]);
+    assert.equal(report.published.articles,0);
+    assert.equal(f.pages.filter(p=>p.lane==="priority").length,1);
+  }else{
+    assert.equal(report.selected,3);
+    assert.equal(report.published.articles,3);
+    assert.equal(f.posts.length,1);
+  }
+});
+
+test("newly identified custom domains revoke an old publication and a queued paid job",async t=>{
+  const f=await setup(t,["free","render"]);
+  const [{body}]=await startPaid(f);
+  assert.equal((await readingFilter(f.env))(f.items[0]),true);
+  await f.bucket.put("discover/rss-only/v1.json",JSON.stringify([site]));
+  assert.equal((await readingFilter(f.env))(f.items[0]),false);
+  await f.execute(body);
+  await f.execute(cycle);
+  assert.deepEqual(f.posts,[]);
+  assert.equal((await f.read(base+"complete.json")).published.articles,0);
+  assert.equal(firstPartyArticle("https://www.asimov.press/p/today","asimov.press"),false);
+  assert.equal(firstPartyArticle("https://journal.example/p/today","journal.example"),true);
+});
+
+test("scheduled covers are planned from the new Jev decisions and keep the raw intake intact",async t=>{
+  const f=await setup(t,[]);
+  rssFixture(f);
+  const prior=f.env.AI.run;
+  f.env.AI.run=async (...args)=>{
+    const response=await prior(...args);
+    for(const [key,a] of Object.entries(response.answers)){
+      if(key.endsWith("_content_format")){
+        a.choice="podcast_episode";
+        break;
+      }
+    }
+    return response;
+  };
+  const result=await refreshDiscoverCatalog(f.env,undefined,undefined,{dailyRunDate:day,enrichCovers:true,force:true});
+  assert.equal(result.items.length,2);
+  const pending=f.tasks.filter(t=>t.body.kind==="discover_metadata_enrich").flatMap(t=>t.body.items);
+  assert.equal(pending.length,1);
+  assert.equal(pending[0].canonical_url,result.items.find(i=>i.jev_content_format==="standalone_essay_or_report").canonical_url);
+});
+
 test("oversized publisher XML never sends the partial entry to Jev or recovery",async t=>{
   const f=await setup(t,[]);
   await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
@@ -721,6 +800,21 @@ test("simultaneous duplicate jobs cannot finalize a pending charge as a cooldown
   await work;await f.execute(cycle);
   assert.equal((await f.read(base+"complete.json")).published.articles,1);
   assert.equal(f.posts.length,1);
+});
+
+test("downranked and non-article decisions never request a body or authorize a paid fallback",async t=>{
+  const f=await setup(t,["render-a","render-b","render-c","free"]);
+  f.items[0].jev_triage_action="downrank";
+  f.items[1].jev_triage_action="uncertain";
+  f.items[2].jev_content_format="podcast_episode";
+  await f.save();
+  await f.start();await f.drain();
+  const r=await f.read(base+"complete.json");
+  assert.equal(r.selected,4);
+  assert.deepEqual(r.free,{editorial_skip:3,saved:1});
+  assert.equal(r.published.articles,1);
+  assert.deepEqual(f.calls,[article("free").canonical_url]);
+  assert.deepEqual(f.posts,[]);
 });
 
 test("a revoked editorial decision stops spend when the article title is unchanged",async t=>{
@@ -992,4 +1086,54 @@ test("after acknowledgment an unchanged author feed reuses only its own validato
   await f.drain();
   await scheduleDailyReading(f.env,clock("04:15"));
   assert.deepEqual((await f.read(base+"author-summary.json")).outcomes,{unchanged:1});
+});
+
+test("author channel evidence upgrades a custom personal feed to RSS-only with required bylines", async t=>{
+  const f=await setup(t,[]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="true";
+  f.channels=[channel(site,{requires_byline:false})];
+  f.poll=async()=>new Response((await incoming().text()).replace("<channel>","<channel><generator>Substack</generator>")
+    .replace("</channel>",`<item><title>Anonymous post that must be excluded</title><link>https://${site}/p/anonymous</link>
+      <pubDate>${new Date(aged(1)).toUTCString()}</pubDate></item></channel>`));
+  const rows=[];
+  f.arrivals=b=>{rows.push(b);return Response.json({accepted:b.items.length,skipped:0});};
+  await scheduleDailyReading(f.env,clock("04:00"));
+  await f.drain();
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].is_substack,true);
+  assert.deepEqual(rows[0].items.map(i=>i.canonical_url),["https://"+site+"/p/recent"]);
+  assert.deepEqual(await f.read("discover/rss-only/v1.json"),[site]);
+  await scheduleDailyReading(f.env,clock("04:15"));
+  assert.equal((await f.read(base+"author-summary.json")).substack_feeds,1);
+  assert.deepEqual(f.calls,[]);
+});
+
+test("an empty channel following a native Substack redirect still constrains cross-day work",async t=>{
+  const f=await setup(t,["free"]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="false";
+  await f.bucket.delete(marker);
+  rssFixture(f);
+  await f.bucket.put("discover/rss-only/v1.json",JSON.stringify(["known.example"]));
+  const original=globalThis.fetch;
+  const requests=[];
+  globalThis.fetch=async(input,init)=>{
+    const url=String(input);
+    if(url===f.directory.feed_url){
+      requests.push(url);
+      return new Response(null,{status:301,headers:{location:"https://letters.substack.com/feed"}});
+    }
+    if(url==="https://letters.substack.com/feed"){
+      requests.push(url);
+      return new Response("<rss version='2.0'><channel><title>Letters</title></channel></rss>");
+    }
+    return original(input,init);
+  };
+  try {
+    await scheduleDailyReading(f.env,clock());
+    await f.drain();
+    assert.deepEqual(requests,[f.directory.feed_url,"https://letters.substack.com/feed"]);
+    assert.deepEqual(await f.read("discover/rss-only/v1.json"),["known.example",site]);
+    assert.equal((await f.read(base+"complete.json")).selected,0);
+    assert.deepEqual(f.calls,[]);
+  }finally{globalThis.fetch=original;}
 });

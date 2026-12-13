@@ -26,6 +26,7 @@ import { authorFetch } from "./author-budget";
 
 import { parseHTML } from "linkedom/worker";
 import { parseCanonicalFeed } from "./feed-parser";
+import { substackChannel } from "./rss-only";
 import { canonicalizeArticleUrlForDedup, MAX_PERSISTED_AUTHOR_ARTICLES } from "./author-registry";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
 import { validateSafePublicHttpUrl } from "./url-safety";
@@ -812,9 +813,7 @@ export function parseFeedDocument(
 
   // A publication can redirect its native feed to a custom domain or vice versa.
   // Only trust channel-level XML metadata, never references in an entry or a title.
-  const isSubstackFeed =
-    [requestedFeedUrl, feedUrl].some((url) => /(?:^|\.)substack\.com\.?$/.test(hostOfUrl(url))) ||
-    /^(?:substack|https?:\/\/(?:www\.)?substack\.com\/?)$/i.test(canonical.generator || "");
+  const isSubstackFeed = substackChannel(canonical.generator, requestedFeedUrl, feedUrl);
 
   const filterAvatar = (url: string | null): string | null => {
     if (!url) return null;

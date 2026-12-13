@@ -9,6 +9,7 @@ import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import { evaluatePaywallPolicy, KNOWN_PAYWALLED_DOMAINS } from "./extract";
 import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, READING_TTL } from "./public-reading";
 import { matchesCatalogJevEvidence } from "./jev";
+import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 
 export type CatalogLane = "recent" | "priority" | "archive";
 export type HistoryCursors = Record<Exclude<CatalogLane, "recent">, string>;
@@ -53,11 +54,12 @@ export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
 export async function activeReadingSources(env: DiscoverEnv) {
   const rows = await fetchDiscoverCatalogSourceDirectory(env);
   if (!rows.length) return null;
+  const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const current = new Map(rows.map(r => [normalizeDiscoverDirectoryFeedKey(r.feed_url),
     r.is_active === true && r.is_withdrawn === false]));
   const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
     .filter(s => s.sourceCategory !== "substack" && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
-  return (item: DiscoverCatalogArticle, directOnly = false) => sources.some(s => {
+  return (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) && sources.some(s => {
     if (s.slug !== item.source_slug) return false;
     if (s.domain === item.source_domain && (firstPartyArticle(item.canonical_url, s.domain) ||
         reviewedArticle(item.canonical_url))) return true;
@@ -81,8 +83,12 @@ export async function postReadingCatalog(env: DiscoverEnv, route: "author-arriva
 }
 
 async function readPage(env: DiscoverEnv, request:
-  { lane: CatalogLane; cursor: string; limit: number; limited_domains?: string[] } | { lane: "verify"; ids: string[] }): Promise<PublicPage> {
-  const response = await postReadingCatalog(env, "reading-candidates", { ...request, exclude_domains: excluded });
+  { lane: CatalogLane; cursor: string; limit: number; limited_domains?: string[] } | { lane: "verify"; ids: string[] },
+  facts: ReadonlySet<string>): Promise<PublicPage> {
+  // Exclude common hosts before the database LIMIT. The complete admission
+  // check below remains authoritative even if the bounded hint list fills up.
+  const exclude_domains = [...new Set([...excluded, ...facts])].slice(0, 100);
+  const response = await postReadingCatalog(env, "reading-candidates", { ...request, exclude_domains });
   if (!response.ok) throw new Error("reading_catalog_http_" + response.status);
   const page: PublicPage = await response.json<PublicPage>();
   const max = request.lane === "verify" ? request.ids.length : request.limit;
@@ -112,13 +118,14 @@ function fromRow(r: PublicCatalogRow, lane: CatalogLane): DiscoverCatalogArticle
 export async function scanCatalog(
   env: DiscoverEnv, lane: CatalogLane, from: HistoryCursors, limit: number, limited: string[] = [],
 ) {
+  const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const cursor = lane === "recent" ? "" : from[lane];
   const page = await readPage(env, { lane, cursor, limit,
-    ...lane === "recent" && limited.length ? { limited_domains: limited } : {},
-  });
+    limited_domains: lane === "recent" && limited.length ? limited : undefined,
+  }, facts);
   return {
     scanned: page.scanned, next: page.next_cursor,
-    items: page.items.map(row => fromRow(row, lane)).filter(item => canReadLink(item, env) &&
+    items: page.items.map(row => fromRow(row, lane)).filter(item => !rssOnlyItem(item, facts) && canReadLink(item, env) &&
       firstPartyArticle(item.canonical_url, item.source_domain)),
   };
 }
@@ -136,13 +143,16 @@ export async function readDailyCatalog(env: DiscoverEnv, day: string) {
 // edits can change the whole catalog's ETag without invalidating this decision.
 export async function revalidateArticles(env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[]) {
   const valid = new Set<string>();
-  const imported = articles.filter(x => x.catalog_source_id);
-  if (imported.length !== articles.length) {
+  if (!articles.length) return valid;
+  const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
+  const candidates = articles.filter(i => !rssOnlyItem(i, facts));
+  const imported = candidates.filter(x => x.catalog_source_id);
+  if (imported.length !== candidates.length) {
     const snapshot = await readDailyCatalog(env, day);
     const active = await activeReadingSources(env);
     if (!active) throw new Error("reading_sources_unavailable");
     const current = new Map(snapshot.items.map(i => [i.canonical_url, i]));
-    for (const item of articles) {
+    for (const item of candidates) {
       if (item.catalog_source_id || !canReadLink(item, env) || !active(item)) continue;
       const latest = current.get(item.canonical_url);
       if (!latest && item.carried_from) valid.add(item.canonical_url);
@@ -157,7 +167,7 @@ export async function revalidateArticles(env: DiscoverEnv, day: string, articles
   }
   for (let i = 0; i < imported.length; i += 200) {
     const group = imported.slice(i, i + 200);
-    const page = await readPage(env, { lane: "verify", ids: group.map(x => x.id) });
+    const page = await readPage(env, { lane: "verify", ids: group.map(x => x.id) }, facts);
     const byId = new Map(page.items.map(row => [row.id, row]));
     for (const item of group) {
       const row = byId.get(item.id);

@@ -166,6 +166,7 @@ def _upsert_public_catalog_item(
     content_kind: str = CatalogItem.ContentKind.ARTICLE,
     audio_enclosure_url: str = "",
     article_access_state: str = CanonicalArticle.AccessState.PUBLIC_FULL,
+    fill_missing_metadata: bool = True,
 ) -> CatalogItem:
     """Create or update a Zone A public CanonicalArticle + CatalogItem with SSRF & dedup guards.
 
@@ -267,7 +268,7 @@ def _upsert_public_catalog_item(
                 "is_timeless_classic": is_timeless_classic,
             },
         )
-        if not created:
+        if not created and fill_missing_metadata:
             updated_fields: list[str] = []
             if clean_summary and not item.summary:
                 item.summary = clean_summary

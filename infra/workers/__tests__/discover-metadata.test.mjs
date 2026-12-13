@@ -154,6 +154,65 @@ describe("Discover persistent metadata enrichment queue", () => {
     }
   });
 
+  it("RSS-only applies before metadata dispatch, to old deliveries, and across redirect hops",async t=>{
+    const bucket=makeCasMemoryR2Bucket(),queue=makeMemoryQueue();
+    const env={CONTENT_BUCKET:bucket,IMPORT_QUEUE:queue};
+    const entries=["https://letters.substack.com/p/item","https://www.lennysnewsletter.com/p/item",
+      "https://example.org/p/item","https://ordinary.example/post"].map(u=>catalogItem(u));
+    await bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({items:entries}));
+    await enqueueDiscoverMetadataTasks(env,entries,"2026-12-13");
+    const pending=queue.messages().filter(m=>m.kind==="discover_metadata_enrich");
+    assert.deepEqual(pending.flatMap(m=>m.items.map(i=>i.canonical_url)).sort(),entries.slice(2).map(i=>i.canonical_url));
+    await bucket.put("discover/rss-only/v1.json",JSON.stringify(["example.org"]));
+    const requests=[];
+    t.mock.method(globalThis,"fetch",async input=>{
+      requests.push(String(input));
+      return new Response(null,{status:302,headers:{location:entries[2].canonical_url}});
+    });
+    const ack=[];
+    await handleDiscoverMetadataEnrichQueue(pending.map(body=>({body,attempts:1,ack(){ack.push(body);},
+      retry(){assert.fail("RSS-only is terminal");}})),env);
+    assert.deepEqual(requests,[entries[3].canonical_url]);
+    assert.equal(ack.length,pending.length);
+    assert.equal((await (await bucket.get(DISCOVER_CATALOG_R2_KEY)).json()).items[2].metadata_completed_at,undefined);
+  });
+
+  for (const summary of ["", "Scored summary for an investigative article with verified sources."]) {
+    it("late metadata preserves Jev inputs in the latest catalog even during a CAS conflict "+summary.length, async t => {
+      const bucket = makeCasMemoryR2Bucket(), queue = makeMemoryQueue();
+      const url = "https://publisher.example/story";
+      const item = catalogItem(url,{summary:""});
+      const env = {CONTENT_BUCKET:bucket,IMPORT_QUEUE:queue};
+      await bucket.put(DISCOVER_CATALOG_R2_KEY, JSON.stringify({items:[item]}));
+      await enqueueDiscoverMetadataTasks(env,[item],"2026-12-13");
+      const body = queue.messages()[0];
+      const put = bucket.put.bind(bucket);
+      let raced = false;
+      bucket.put = async (key,value,options) => {
+        if (!raced && key===DISCOVER_CATALOG_R2_KEY) {
+          raced=true;
+          await put(key,JSON.stringify({items:[{...item,jev_assessed:true,jev_evidence_hash:"a".repeat(64),
+            title:"Title approved while the cover task was running",summary}]}));
+        }
+        return put(key,value,options);
+      };
+      t.mock.method(globalThis,"fetch",async () => new Response(`<html><head>
+        <title>Byline misidentified as page title</title>
+        <meta property="og:description" content="Do not add this description to a title-only decision.">
+        <meta name="author" content="Jane Reporter"></head><body><article>${"report ".repeat(150)}</article></body></html>`,
+        {headers:{"Content-Type":"text/html"}}));
+      let acked=false;
+      await handleDiscoverMetadataEnrichQueue([{body,attempts:1,ack(){acked=true;},retry(){assert.fail("unexpected retry");}}],env);
+      const [stored]=(await (await bucket.get(DISCOVER_CATALOG_R2_KEY)).json()).items;
+      assert.ok(acked&&raced);
+      assert.equal(stored.title,"Title approved while the cover task was running");
+      assert.equal(stored.summary,summary);
+      assert.equal(stored.author_name,"Jane Reporter");
+      assert.equal(stored.jev_evidence_hash,"a".repeat(64));
+      assert.ok(stored.metadata_completed_at);
+    });
+  }
+
   it("consumer uses shared origin metadata extraction, CAS-patches the catalog, and duplicate delivery is idempotent", async () => {
     const bucket = makeCasMemoryR2Bucket();
     const queue = makeMemoryQueue();

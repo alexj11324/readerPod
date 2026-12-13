@@ -1,6 +1,7 @@
 import { fetchOriginMetadata, type ExtractEnv } from "./extract";
 import { enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
 import { sha256Hex } from "./r2-cache";
+import { rssOnly, rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
 import {
   isLowResOrRejectedCoverUrl,
@@ -162,7 +163,8 @@ export async function prepareDiscoverMetadataTasks(
 ): Promise<PreparedDiscoverMetadataTasks> {
   if (!env.IMPORT_QUEUE) return { candidateCount: 0, send: async () => undefined };
   const nowMs = Date.now();
-  const candidates = items.filter((item) => discoverMetadataNeedsEnrichment(item, nowMs));
+  const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
+  const candidates = items.filter(item => !rssOnlyItem(item, facts) && discoverMetadataNeedsEnrichment(item, nowMs));
   if (candidates.length === 0) return { candidateCount: 0, send: async () => undefined };
 
   const byHost = new Map<string, DiscoverCatalogArticle[]>();
@@ -350,14 +352,16 @@ async function patchCatalogItem(
 }
 
 function applyMetadataToItem(item: DiscoverCatalogArticle, metadata: Awaited<ReturnType<typeof fetchOriginMetadata>>): void {
-  if (metadata.title && metadata.title.length >= Math.min(item.title.length, 12)) {
-    item.title = metadata.title;
+  // Check the current row inside the CAS loop. The feed can finish a Jev
+  // assessment while this task is in flight, including a title-only decision.
+  if (!item.jev_assessed && !item.jev_evidence_hash) {
+    if (metadata.title && metadata.title.length >= Math.min(item.title.length, 12)) {
+      item.title = metadata.title;
+    }
+    if (!item.summary && metadata.description) item.summary = metadata.description.slice(0, 320);
   }
   if ((!item.author_name || item.author_name === item.source_name) && metadata.authors.length > 0) {
     item.author_name = metadata.authors[0];
-  }
-  if (!item.summary && metadata.description) {
-    item.summary = metadata.description.slice(0, 320);
   }
   if (!item.published_at && metadata.published_at) {
     item.published_at = metadata.published_at;
@@ -426,6 +430,7 @@ async function processOneMetadataTask(
   env: DiscoverMetadataEnv,
   task: DiscoverMetadataTaskItem,
   runDate: string,
+  facts: ReadonlySet<string>,
   ctx?: ExecutionContext
 ): Promise<{ outcome: "done" | "retry" | "skipped"; retryDelaySeconds: number; reason: string }> {
   const lease = await acquireTaskLease(env, task, runDate);
@@ -440,6 +445,7 @@ async function processOneMetadataTask(
   const metadata = await fetchOriginMetadata(task.canonical_url, env, ctx, {
     timeoutMs: 4_000,
     maxBytes: 96 * 1024,
+    allowUrl: url => !rssOnly(url, facts),
   });
 
   let state: DiscoverMetadataEnrichmentState;
@@ -532,6 +538,7 @@ export async function handleDiscoverMetadataEnrichQueue(
   env: DiscoverMetadataEnv,
   ctx?: ExecutionContext
 ): Promise<void> {
+  const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   for (const message of messages) {
     const body = message.body;
     if (!body || body.kind !== "discover_metadata_enrich" || !Array.isArray(body.items)) {
@@ -539,14 +546,19 @@ export async function handleDiscoverMetadataEnrichQueue(
       continue;
     }
 
+    const eligible = body.items.filter(item => !rssOnly(item.canonical_url, facts));
+    if (!eligible.length) {
+      message.ack();
+      continue;
+    }
     let retryDelaySeconds = 0;
     let shouldRetry = false;
     // Items are grouped by publisher host at enqueue time; process them serially so one queue
     // invocation cannot burst a single origin domain. At-least-once duplicates are made safe by
     // deterministic task keys + conditional R2 leases/catalog patches.
-    for (const item of body.items) {
+    for (const item of eligible) {
       try {
-        const result = await processOneMetadataTask(env, item, body.run_date, ctx);
+        const result = await processOneMetadataTask(env, item, body.run_date, facts, ctx);
         if (result.outcome === "retry") {
           shouldRetry = true;
           retryDelaySeconds = Math.max(retryDelaySeconds, result.retryDelaySeconds);
@@ -562,7 +574,7 @@ export async function handleDiscoverMetadataEnrichQueue(
     await enqueueDiscoverCatalogPgSync(env, {
       sync_key: `metadata:${body.batch_key}:attempt:${message.attempts || 1}`,
       run_date: body.run_date,
-      canonical_urls: body.items.map((item) => item.canonical_url),
+      canonical_urls: eligible.map((item) => item.canonical_url),
     });
 
     if (shouldRetry) {

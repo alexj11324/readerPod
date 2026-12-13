@@ -1,3 +1,4 @@
+import { rssOnly, rssOnlyOrigins } from "./rss-only";
 import { archiveStartPage, authorFetch, authorDeadlineReached, withAuthorBudget, currentAuthorDeadline } from "./author-budget";
 // Author Registry V2 Edge Worker Orchestrator
 // Three-Layer Architecture (ADR-0020 & AGENTS.md D9):
@@ -12812,6 +12813,10 @@ export async function handleAuthorEnrichQueue(
   options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number; onMessageElapsed?: (body: AuthorEnrichQueueMessage, ms: number) => void }
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
   return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx, deadlineMs, messageId) => {
+    if (msg.trigger === "discover_refresh" || msg.trigger === "discover_feed") {
+      const facts = await rssOnlyOrigins(regEnv.CONTENT_BUCKET);
+      if (rssOnly(msg.domain, facts) || (msg.articleUrl && rssOnly(msg.articleUrl, facts))) return;
+    }
     const resolveEnv = authorResolveEnvironmentForQueueTrigger(regEnv as AuthorResolveEnv, msg.trigger, {
       disablePaidFallback: msg.disablePaidFallback === true,
     });

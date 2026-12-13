@@ -3,7 +3,8 @@
 import { canonicalizeUrl, isNonEssayDiscoverCandidate, withdrawn } from "./discover";
 import { fetchDiscoverCatalogGetJson } from "./discover-catalog-sync";
 import { evaluatePaywallPolicy } from "./extract";
-import { parseCanonicalFeed, readFeedText } from "./feed-parser";
+import { parseCanonicalFeed, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
+import { rssOnly, rssOnlyOrigins, substackChannel } from "./rss-only";
 import { retryAfterMs } from "./origin-throttle";
 import { readingDigest } from "./public-reading";
 import { postReadingCatalog } from "./reading-catalog";
@@ -62,8 +63,11 @@ async function planFeeds(env: DailyEnv, day: string): Promise<Plan | undefined> 
   const data = await fetchDiscoverCatalogGetJson(env, "/catalog/author-feeds", 45_000) as { feeds?: Feed[] } | null;
   if (!Array.isArray(data?.feeds)) throw new Error("author_directory_unavailable");
   const unique = new Map<string, Feed | null>();
-  for (const f of data.feeds) {
-    if (!eligible(f, env)) continue;
+  const active = data.feeds.filter(f => eligible(f, env));
+  const learned = await rssOnlyOrigins(env.CONTENT_BUCKET, active.filter(f => f.is_substack).map(f => f.source_domain));
+  for (const entry of active) {
+    const f = rssOnly(entry.source_domain, learned) ? { ...entry, is_substack: true, requires_byline: true } : entry;
+    if (f.is_substack && new URL(f.feed_url).pathname.replace(/\/+$/, "") !== "/feed") continue;
     const key = f.feed_url.replace(/\/+$/, "");
     const prior = unique.get(key);
     unique.set(key, prior === undefined || (prior && digestOf(prior) === digestOf(f)) ? f : null);
@@ -105,18 +109,19 @@ export async function scheduleAuthorFeeds(env: DailyEnv, day: string) {
   const pending = plan.entries.filter(f => !receipts.has(digestOf(f)));
   if (!pending.length) {
     const outcomes: Record<string, number> = {};
-    let accepted = 0, skipped = 0, rssOnly = 0;
+    const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
+    let accepted = 0, skipped = 0, rssOnlyCount = 0;
     for (const f of plan.entries) {
       const r = receipts.get(digestOf(f))?.customMetadata;
       const reason = r?.outcome ?? "unknown";
       outcomes[reason] = (outcomes[reason] || 0) + 1;
       accepted += Number(r?.accepted || 0);
       skipped += Number(r?.skipped || 0);
-      if (f.is_substack) rssOnly++;
+      if (f.is_substack || rssOnly(f.source_domain, facts)) rssOnlyCount++;
     }
     const report = {
       started_at: plan.started_at, completed_at: stamp(), directory: plan.directory_count,
-      feeds: plan.entries.length, substack_feeds: rssOnly, accepted, skipped, outcomes,
+      feeds: plan.entries.length, substack_feeds: rssOnlyCount, accepted, skipped, outcomes,
     };
     if (await bucket.put(summaryKey(day), JSON.stringify(report), createOnce)) {
       console.log("discover_author_intake_complete", JSON.stringify(report));
@@ -133,9 +138,7 @@ function normalizeByline(value: string) {
   return value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 }
 
-function arrivals(xml: string, feed: Feed, env: DailyEnv) {
-  const doc = parseCanonicalFeed(xml, feed.feed_url, { maxEntries: 50 });
-  if (!doc) return null;
+function arrivals(doc: CanonicalFeedDocument, feed: Feed, env: DailyEnv) {
   const seen = new Set<string>();
   const items = [];
   for (const entry of doc.entries) {
@@ -203,13 +206,20 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
     return { outcome: "http_" + response.status };
   }
   const xml = await readFeedText(response, { maxBytes: 2_000_000 });
-  const items = arrivals(xml, feed, env);
-  if (!items) return { outcome: "invalid_feed" };
+  const doc = parseCanonicalFeed(xml, feed.feed_url, { maxEntries: 50, includeGenerator: true });
+  if (!doc) return { outcome: "invalid_feed" };
+  if (!feed.is_substack && substackChannel(doc.generator, feed.feed_url)) {
+    await rssOnlyOrigins(env.CONTENT_BUCKET, [feed.source_domain]);
+    if (new URL(feed.feed_url).pathname.replace(/\/+$/, "") !== "/feed") return { outcome: "invalid_feed" };
+    feed = { ...feed, is_substack: true, requires_byline: true };
+  }
+  const items = arrivals(doc, feed, env);
   let result: Result = { outcome: "no_recent_items" };
   if (items.length) {
     if (job.day !== today()) return { outcome: "expired" };
     const resp = await postReadingCatalog(env, "author-arrivals", {
       author_id: feed.author_id, source_id: feed.source_id, feed_url: feed.feed_url, items,
+      is_substack: feed.is_substack || undefined,
     });
     if (resp.status === 409) return { outcome: "inactive" };
     if (!resp.ok) throw new Error("author_intake_http_" + resp.status);

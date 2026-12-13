@@ -35,3 +35,9 @@ The source directory and source states endpoints must derive membership from the
 ## Recent review capacity
 
 Only a recent request may specify limited_domains, an optional list of up to 50 bare hosts of at most 253 characters. Group www aliases with the exact hostname. Keep the newest eligible candidate by the normal discovery, publication and ID order before applying the request limit. Other subdomains are independent. A limitation starts with at least five distinct HTTP 403 results, at least one recent candidate and no conflicting or missing observations from the last completed UTC day. An already limited host needs at least one new observation to renew. Missing or stale telemetry restores ordinary allocation. This is scheduling information only.
+
+## Evidence ownership and RSS-only sources
+
+A valid scored title and summary, including a missing summary, survive asynchronous metadata completion. The current eligibility predicate runs before a free article request. A recorded editorial_skip ends that article for the current day without blocking author feedback or changing the next day's origin health. A failed recheck cannot authorize a paid request. Keep the original decision evidence immutable.
+
+A verified Substack channel, configured Substack publication or native Substack domain is RSS-only. Preserve the exact publisher and its www alias. Only a verified channel or trusted publisher configuration may identify a custom domain. Never propagate a restriction to an unrelated article link in a feed. Apply this rule to current and deferred work, metadata redirects, cached article access, old publications, and both historical lanes. Ignore a missing or false is_substack in a private author batch where the directory already establishes Substack. A positive signal requires byline and a /p/ article entry and stores newsletter metadata only. No publication or paid instruction is added to this request.

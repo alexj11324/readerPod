@@ -23,3 +23,9 @@ The first unattended publisher collection included a synthetic HTTPS identifier 
 ### D11 · Origin concentration
 
 One exact destination occupied 52 of 96 admitted recent works on December 13. All 54 requests to its article pages returned HTTP 403 across the three contributing lanes. A permanent blacklist would discard later recovery. A post-limit filter would waste the freed slots. Apply a reversible restriction inside the existing bounded selection, only on unanimous evidence including the recent lane.
+
+### D12–D13 · Scheduled intake findings
+
+On December 13, 13 media titles changed after Jev. Five accepted, verified articles lost eligibility and one high-scoring recovery was rejected. One publisher supplied an author credit in its HTML title. Replacing scored text or weakening the fingerprint would make the two stages disagree. Of 459 direct proofs, 132 belonged to downgraded or uncertain work and two to other formats.
+
+A plain RSS subscription with an independent_blog directory label can still be hosted on Substack. Public channel probes returned the Substack generator under independent domains. The directory alone missed them. Existing author feed parsing already treats an exact channel generator as a platform signal. Use it consistently and preserve positive evidence through missing and not-modified responses. A /p/ path by itself is inconclusive.

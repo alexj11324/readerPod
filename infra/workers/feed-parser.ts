@@ -89,7 +89,7 @@ export interface ParseCanonicalFeedOptions {
   contentType?: string;
   maxEntries?: number;
   allowRelativeToBase?: boolean;
-  /** Opt-in XML channel metadata for internal author feed discovery only. */
+  /** Opt-in channel identity for source discovery, never an article-level assertion. */
   includeGenerator?: boolean;
 }
 
