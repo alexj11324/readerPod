@@ -254,7 +254,21 @@ Require fresh public bodies before ranking and merging article cards. Podcast el
 
 ### Operator public article recovery (#11)
 
-An operator can inspect Firecrawl team credits per configured Gateway alias without scraping. Only a separate, explicit request for a missing reviewed article in the current public catalog may spend a credit. Recheck source lifecycle and free extraction first. Require positive free access and a declared prose shortfall. Exclude denied, restricted, withdrawn, preview, short and private items. Require the same public verification on the rendered HTML and the original declared length. Preserve every existing fresh proof.
+An operator can inspect Firecrawl team credits per configured Gateway alias without scraping. Only a missing reviewed article in the current public catalog may use the separate recovery budget. Preserve every existing fresh proof. Recheck source lifecycle and attempt free extraction first.
+
+#### Jev before a billable fetch
+
+As an editor I want the value of a story to determine whether we spend an extraction credit. Score the public title, publisher and any short public description already in the index. Never pass the full article, user data or a tracking URL into this decision. Retain the free reading path for every otherwise eligible story.
+
+- A paid request requires the current Jev assessment for this exact evidence, a standalone article, a pass decision, composite score of at least 0.75 and standalone probability of at least 0.70. These are initial spending thresholds. A missing, changed, failed or stale assessment cannot release credits. Keep title-only scoring available.
+- Let operators preview a ranked shortlist without calling Jev, the publisher or Firecrawl. Exclude fresh reading results, cooldowns and inactive sources. A shortlist entry is still subject to a live free check before spending.
+- A high-value original page returning HTML with a subscription label may receive a standard anonymous Firecrawl request at the same URL. This also applies to a verified public article with a declared prose shortfall. A withdrawn source, HTTP denial, challenge, private URL, routine short item, or failed quality gate must consume zero credits.
+- A provider success alone grants no right to display content. Reject paid or incomplete results. When the origin initially declared a subscription, require independent confirmation at the same origin that the article is now public. Never persist a rejected body, use subscriber credentials or change access methods to get around a refusal.
+- Continue to share the existing daily cap across aliases. A duplicate delivery must not spend a second credit. A previous unsuccessful check should not consume credits again on each daily refresh of identical evidence.
+
+#### Clarifications
+
+The editor wants an original-link check even for articles labelled paid. Looking for an alternative copy is not a prerequisite. A score determines spending priority. Only verified public full text can be served.
 
 Use an ordered, Firecrawl-only list of aliases. Skip empty balances. Allow one additional request only after an explicit pre-execution insufficient-credit response. Never rotate on rate limits, access errors, timeouts, ambiguous failures or invalid content. Do not use fallback aliases for profiles, logos, scheduled work, personal imports or other providers. Keep production background profiles and branding on their free paths.
 

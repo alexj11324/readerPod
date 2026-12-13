@@ -151,3 +151,10 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 ### Illustrated public articles (#11)
 - [x] Share optimizer image identity across the extractor and Markdown converter.
 - [x] Reconcile retained figure captions against public word count declarations. Test duplicate, alt-only, truncated, short and restricted negatives.
+
+### Jev before Firecrawl (#11)
+
+- [x] T026 Retain public index descriptions and bind Jev reuse to the classified input in the Worker.
+- [x] T027 Verify value before spending and provide a zero-cost shortlist. Bound repeat attempts by URL across days and gateway aliases.
+- [x] T028 Check marked original pages anonymously and separate their display authorization from assessment.
+- [x] T029 Replay admission, access and budget cases against the packaged Worker and document deployment checks.

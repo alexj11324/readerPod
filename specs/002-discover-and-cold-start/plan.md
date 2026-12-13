@@ -132,7 +132,7 @@ Use the isolated body keys as a paginated R2 index and reuse the exact public ex
 
 ### Operator public article recovery (#11)
 
-Expose two internal queue jobs with no public API. Query team credit usage with an explicit BYOK alias, recording only slots, numeric balances and status. Accept only a SHA-256 digest mapped to the live catalog and UTC day for recovery. Use R2 conditional writes for a cross-alias daily cap, duplicate delivery protection and proof publication. Reuse the extraction guard in the ops context. Require the gateway and basic single-page HTML, with no credentials forwarded to the publisher. No change to Discover background or import budgets.
+Expose separate internal jobs for credit inspection, a zero-spend shortlist and single-article recovery. Query team credit usage with an explicit BYOK alias, recording only slots, numeric balances and status. Accept only a SHA-256 digest mapped to the live catalog and UTC day for recovery. Use R2 conditional writes for a cross-alias daily cap, duplicate delivery protection and proof publication. Reuse the extraction guard in the ops context. Require the gateway and basic single-page HTML, with no credentials forwarded to the publisher. No change to Discover background or import budgets.
 
 ### Source retirement across runtimes (#11)
 
@@ -140,3 +140,7 @@ Disable restricted public polling rows via an idempotent data migration, align c
 
 ### Illustrated public articles (#11)
 Share the image identity used for figure binding and deduplication. Preserve the source parameter for known optimizer paths while ignoring output sizes. Check surviving figure captions against the untouched DOM only for a public extraction that would miss the declared length threshold.
+
+### Jev before Firecrawl (#11)
+
+Retain short public descriptions from index entries without fetching the target. Use the same normalized evidence for classification, cache reuse and recovery admission. Score changes do not affect the free reading path. Validate the live catalog item before any call to the Firecrawl gateway, including balance checks. Keep the operator signature, day ledger and deployment kill switch. For subscription labels allow one basic, anonymous check of the same article. A conflicting access declaration requires a fresh independent free declaration from the publisher. No new public endpoint, scheduler, database schema or credentials.

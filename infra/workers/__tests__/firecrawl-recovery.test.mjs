@@ -1,9 +1,12 @@
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { runFirecrawlOperator } from "../firecrawl-recovery.ts";
+import { qualifiesForRecovery, runFirecrawlOperator } from "../firecrawl-recovery.ts";
+import { evaluateDiscoverArticleJevAnswers, JEV_ARTICLE_INTEL_VERSION } from "../jev.ts";
 import { authorResolveEnvironmentForQueueTrigger } from "../author-registry.ts";
 import { DISCOVER_CATALOG_R2_KEY } from "../discover-metadata.ts";
+import { runReadingJob } from "../discover-reading.ts";
 import { readingKey, READING_PREFIX } from "../public-reading.ts";
 import worker from "../index.ts";
 
@@ -23,6 +26,32 @@ function page(n=12, free=true, claim=500) {
     `<p>Observation ${i} describes the relationship between science and art. During the Renaissance many people studied how light changed with distance, time and the seasons.</p>`).join("");
   return `<!doctype html><html><head><title>Observatories</title><script type="application/ld+json">${ld}</script></head><body><article><h1>Observatories</h1>${paragraphs}</article></body></html>`;
 }
+function assessed(summary = "", depth = 2.6, standalone = 0.9) {
+  const title = "How observatories changed science";
+  const evidence = {
+    content_kind: "article", domain: "aeon.co", evidence_level: summary ? "excerpt" : "metadata_only",
+    ...(summary ? { excerpt: summary.slice(0,420) } : {}), source: "Aeon", title,
+  };
+  const answers = {
+    content_format: { type:"choice", choice:"standalone_essay_or_report" },
+    is_standalone_reading: { type:"noul", noul:standalone },
+    is_promotional_dominant: { type:"noul", noul:0.05 },
+    is_seo_filler_or_repetitive: { type:"noul", noul:0.05 },
+    has_substantive_information: { type:"noul", noul:0.9 },
+    fits_canonical_topic: { type:"noul", noul:0.9 },
+    primary_topic: { type:"choice", choice:"science" },
+    timeliness_type: { type:"choice", choice:"evergreen_deep" },
+    substantive_depth_score: { type:"score", score:depth },
+  };
+  const decision = evaluateDiscoverArticleJevAnswers(answers, {hasSummary: !!summary});
+  return {
+    canonical_url:url, source_domain:"aeon.co", source_slug:"aeon", source_name:"Aeon", content_kind:"article",
+    title,summary,jev_assessed:true,jev_assessed_at:new Date().toISOString(),jev_intel_version:JEV_ARTICLE_INTEL_VERSION,
+    jev_triage_action:decision.triageAction, jev_content_format:decision.contentFormat,
+    jev_standalone_prob:decision.standaloneProbability,jev_composite_score:decision.compositeScore,jev_answers:answers,
+    jev_evidence_level:evidence.evidence_level,jev_evidence_hash:createHash("sha256").update(JSON.stringify(evidence)).digest("hex"),
+  };
+}
 function setup(t) {
   const store = new Map(), calls = [], origins = [];
   let version = 0;
@@ -33,7 +62,7 @@ function setup(t) {
     store.set(key,obj);
     return obj;
   };
-  const item = {canonical_url:url,source_domain:"aeon.co",source_slug:"aeon",content_kind:"article"};
+  const item = assessed();
   const source = {domain:"aeon.co",slug:"aeon-auto",name:"Aeon",feed_url:"https://aeon.co/feed.rss",is_active:true,is_withdrawn:false};
   const catalog = (items=[item]) => put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({items}));
   catalog();
@@ -42,7 +71,7 @@ function setup(t) {
     CF_AIG_FIRECRAWL_PROVIDER:"custom-firecrawl", CF_AIG_TOKEN:"sample-gateway",
     CF_ACCOUNT_ID:"example",CF_AIG_GATEWAY_ID:"test",CF_AIG_BYOK_ALIAS:"another-provider",
     FIRECRAWL_RECOVERY_ALIASES:"default,70,90,Decal,Fenn",FIRECRAWL_RECOVERY_DAILY_CAP:"2",
-    DISCOVER_PUBLIC_READING:"true",CONTENT_BUCKET:{get:async k=>store.get(k),put},
+    DISCOVER_PUBLIC_READING:"true",CONTENT_BUCKET:{get:async k=>store.get(k),put,delete:async k=>store.delete(k)},
   };
   const f = {store,calls,origins,source,env,item,catalog,put,html:page(),
     run:(j=job)=>runFirecrawlOperator(env,j), balance:()=>usage(10), scrape:()=>full(page(22))};
@@ -80,6 +109,45 @@ test("operator balance check routes five GETs through isolated Gateway aliases a
   assert.equal((await report.json()).results.length,5);
   assert.doesNotMatch(report.value,/sample-|Fenn|Decal|aeon|api_key/i);
   assert.equal(f.env.CF_AIG_BYOK_ALIAS,"another-provider");
+});
+
+test("a plan ranks only missing high scores within the shared limit and has no billable side effects",async t=>{
+  const f=setup(t);
+  const plan={kind:"public_article_recovery_plan",day};
+  const key=prefix+day+"/plan.json";
+  const high={...assessed("",2.95),canonical_url:url+"-high"};
+  const cached={...high,canonical_url:url+"-cached"};
+  const cooling={...high,canonical_url:url+"-cooling"};
+  const old={...high,canonical_url:url+"-old",jev_intel_version:"old"};
+  const lower={...assessed("",0.5),canonical_url:url+"-low"};
+  f.catalog([f.item,lower,old,cooling,high,high,cached]);
+  f.env.CONTENT_BUCKET.list=async()=>({objects:[{key:readingKey(cached.canonical_url),uploaded:new Date()}],truncated:false});
+  f.env.IMPORT_QUEUE={sendBatch:()=>assert.fail("planning never dispatches"),send:()=>assert.fail("planning never dispatches")};
+  f.put(prefix+"recent/"+readingKey(cooling.canonical_url).slice(READING_PREFIX.length),"{}");
+  f.put(prefix+day+"/reservations.json",JSON.stringify(["prior"]));
+  await f.run({...plan,day:"2020-01-01"});
+  assert.equal(f.store.has(key),false);
+  let ack=0;
+  await worker.queue({messages:[{body:plan,ack:()=>ack++}]},f.env,{});
+  assert.equal(ack,1);
+  const result=await f.store.get(key).json();
+  assert.equal(result.reviewed,6);
+  assert.equal(result.cached,1);
+  assert.equal(result.missing,5);
+  assert.equal(result.prior_version,1);
+  assert.equal(result.high_value,3);
+  assert.equal(result.remaining,1);
+  assert.deepEqual(result.candidates,[{score:high.jev_composite_score,digest:readingKey(high.canonical_url).slice(READING_PREFIX.length)}]);
+  assert.doesNotMatch(f.store.get(key).value,/aeon|Observatories|https:|sample-/i);
+  f.source.is_withdrawn=true;
+  await f.run(plan);
+  assert.equal((await f.store.get(key).json()).candidates.length,0);
+  f.store.get(DISCOVER_CATALOG_R2_KEY).uploaded=new Date(0);
+  await f.run(plan);
+  assert.equal((await f.store.get(key).json()).error,"stale_catalog");
+  assert.equal(f.calls.length,0);
+  assert.equal(f.origins.length,0);
+  assert.deepEqual(await f.store.get(prefix+day+"/reservations.json").json(),["prior"]);
 });
 
 test("skip empty teams, switch once on explicit 402 and verify raw HTML before publication",async t=>{
@@ -158,7 +226,7 @@ test("missing or rate-limited team data, budget cap and kill switch stop recover
   assert.equal(f.calls.filter(c=>c.init.method==="POST").length,0);
 });
 
-test("deny private/unknown, suppressed, expired, withdrawn, blocked, non-public and short links before Firecrawl",async t=>{
+test("deny private/unknown, suppressed, expired, withdrawn, blocked, challenge and short links before Firecrawl",async t=>{
   const f=setup(t);
   await f.run({...job,day:"2000-01-01"});
   await f.run({...job,digest:"0".repeat(64)});
@@ -174,7 +242,8 @@ test("deny private/unknown, suppressed, expired, withdrawn, blocked, non-public 
   delete f.env.EXTRACTION_DOMAIN_BLOCKLIST;
   for(const status of [401,403,429]){ f.deny=status; await f.run(); }
   f.deny=0;
-  for(const html of [page(12,false),page(12,null),page(3),page(12).replace("<article>",'<article class="paywall">')]){
+  for(const html of [page(12,false).replace("Observatories","Sign in"),page(12,null),page(3),
+      page(12).replace("<article>",'<article class="paywall">')]){
     f.html=html; await f.run();
   }
   assert.equal(f.store.has(readingKey(url)),false);
@@ -182,6 +251,136 @@ test("deny private/unknown, suppressed, expired, withdrawn, blocked, non-public 
   await f.run();
   assert.equal((await f.store.get(readingKey(url)).json()).access_state,"public_full");
   assert.equal(f.calls.length,0);
+});
+
+test("only a reproducible high Jev decision can use a credit, even for an operator",async t=>{
+  const f = setup(t);
+  const description = "Observations at night from the world's first scientific observatories.";
+  const sample = assessed(description);
+  assert.equal(await qualifiesForRecovery(sample),true);
+  assert.equal(await qualifiesForRecovery(f.item),true);
+  assert.equal(await qualifiesForRecovery(assessed("",1.2,0.7)),false);
+  for (const entry of [
+    assessed("",0.8), assessed("",3,0.68), {...sample, summary:description+" Correction."},
+    {...sample, title:"A different story"}, {...sample, jev_assessed:false},
+    {...sample, jev_evidence_hash:null}, {...sample, jev_intel_version:"obsolete"},
+    {...sample, jev_assessed_at:"2000-01-01T00:00:00Z"}, {...sample, jev_assessed_at:"not-a-date"},
+    {...sample, jev_triage_action:"uncertain"}, {...sample, jev_triage_action:"downrank"},
+    {...sample, jev_content_format:"podcast_episode"}, {...sample, jev_answers:null},
+    {...sample, jev_composite_score:1}, {...sample, jev_standalone_prob:1},
+    {...sample, jev_answers: {...sample.jev_answers, is_promotional_dominant:null}},
+    {...sample, jev_answers: {...sample.jev_answers, is_standalone_reading:{type:"noul",noul:1.1}}},
+  ]) {
+    f.catalog([entry]);
+    await f.run({...job,jev_composite_score:1, url:"https://example.com/"});
+  }
+  assert.equal(f.calls.length,0);
+  assert.equal(f.origins.length,0);
+  assert.equal(f.store.has(prefix+day+"/reservations.json"),false);
+  assert.ok(f.store.has(prefix+day+"/outcomes/jev_ineligible/"+digest));
+});
+
+test("high-value subscription labels get an ordinary anonymous original-URL check, never a publication grant",async t=>{
+  for (const [name,origin,reply,reason] of [
+    ["still marked",page(12,false),page(22,false),"still_restricted"],
+    ["conflicting origin",page(12,false),page(22),"access_conflict"],
+    ["metered label",page(12,null).replace("</head>",'<meta name="article:access" content="metered"></head>'),page(22),"access_conflict"],
+    ["unrelated free video",page(12,false),page(22).replace('"Article"','"VideoObject"'),"failed_verification"],
+    ["other article",page(12,false),page(22).replace('"Article"','"Article","url":"https://aeon.co/essays/other"'),"failed_verification"],
+    ["login",page(12,false),page(22).replace("<article>",'<form><input type="password"></form><article>'),"failed_verification"],
+  ]) await t.test(name,async sub=>{
+    const f=setup(sub);
+    f.html=origin;
+    f.scrape=()=>full(reply);
+    await f.run();
+    const posts=f.calls.filter(c=>c.init.method==="POST");
+    assert.equal(posts.length,1);
+    assert.equal(posts[0].init.headers["cf-aig-collect-log-payload"],"false");
+    const body=JSON.parse(posts[0].init.body);
+    assert.equal(body.url,url);
+    assert.equal(body.proxy,"basic");
+    assert.equal(body.headers,undefined);
+    assert.equal(body.actions,undefined);
+    assert.equal(f.store.has(readingKey(url)),false);
+    assert.ok(f.store.has(prefix+day+"/outcomes/"+reason+"/"+digest));
+    for(const [key,obj] of f.store) if(key.startsWith(prefix)) assert.doesNotMatch(obj.value,/Observation|rawHtml|aeon|sample-/);
+  });
+});
+
+test("the same original can become public but a shorter rendered claim cannot relax its declared length",async t=>{
+  for(const expected of [true,false]) await t.test(String(expected),async sub=>{
+    const f=setup(sub);
+    f.html=page(12,false,expected?500:1200);
+    f.scrape=()=>{f.html=page(12,true,500);return full(page(22))};
+    await f.run();
+    assert.equal(f.origins.length,2);
+    assert.equal(f.store.has(readingKey(url)),expected);
+    if (expected) assert.equal((await f.store.get(readingKey(url)).json()).extractor_provider,"firecrawl");
+  });
+});
+
+test("a failed anonymous check cannot charge again across midnight and stops before balance lookups",async t=>{
+  const f=setup(t);
+  f.html=page(12,false);
+  f.scrape=()=>full(page(22,false));
+  await f.run();
+  f.store.delete(prefix+day+"/reservations.json");
+  await f.run();
+  assert.equal(f.calls.length,2);
+  assert.ok(f.store.has(prefix+day+"/outcomes/cooldown/"+digest));
+  f.store.get(prefix+"recent/"+digest).uploaded=new Date(Date.now()-8*86400000);
+  await f.run();
+  assert.equal(f.calls.length,4);
+});
+
+test("login forms, short paid notes and unrelated labels stop before Firecrawl",async t=>{
+  const f=setup(t);
+  for (const html of [
+    page(12,false).replace(/<article>.*<\/article>/,'<form><input type="email"/>Sign in to continue reading</form>'),
+    page(1,false,20),page(12,null).replace("</head>",'<meta name="article:access" content="unpaid"></head>'),
+    page(1,null,20).replace("</head>",'<meta name="article:access" content="paid"></head>'),
+    page(12,false).replace("Observatories","Just a moment..."),
+  ]) { f.html=html; await f.run(); }
+  assert.equal(f.calls.length,0);
+  assert.equal(f.store.has(readingKey(url)),false);
+});
+
+test("a new shorter declaration cannot justify publishing the second direct response",async t=>{
+  const f=setup(t);
+  f.html=page(12,false,1200);
+  f.scrape=()=>{f.html=page(22,true,500);return full(f.html)};
+  await f.run();
+  assert.equal(f.origins.length,2);
+  assert.equal(f.store.has(readingKey(url)),false);
+});
+
+test("normal free retries keep a fresh verified render without renewing it and respect a later restriction",async t=>{
+  const f=setup(t);
+  await f.run();
+  const prior=f.store.get(readingKey(url));
+  assert.ok(prior);
+  const free=()=>runReadingJob({...f.env,IMPORT_QUEUE:{}},{kind:"discover_reading",urls:[url]});
+  await free();
+  assert.equal(f.store.get(readingKey(url)),prior);
+  f.html=page(12,false);
+  await free();
+  assert.equal(f.store.has(readingKey(url)),false);
+  assert.equal(f.calls.filter(c=>c.init.method==="POST").length,1);
+});
+
+test("a concurrent free result or changed source during credit lookup prevents spending",async t=>{
+  for (const change of ["source","catalog","free"]) await t.test(change,async sub=>{
+    const f=setup(sub);
+    f.balance=()=>{
+      if(change==="source") f.source.is_withdrawn=true;
+      if(change==="catalog") f.catalog([]);
+      if(change==="free") f.put(readingKey(url),JSON.stringify({fresh:true}));
+      return usage(10);
+    };
+    await f.run();
+    assert.equal(f.calls.length,1);
+    assert.equal(f.store.has(prefix+day+"/reservations.json"),false);
+  });
 });
 
 test("withdrawal during rendering prevents overwrite",async t=>{

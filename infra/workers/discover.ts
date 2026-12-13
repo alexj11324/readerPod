@@ -61,6 +61,7 @@ import {
   DEFAULT_JEV_BATCH_CONCURRENCY,
   JEV_ARTICLE_INTEL_VERSION,
   JEV_DISCOVER_TOPIC_CRITERIA,
+  matchesCatalogJevEvidence,
   classifyDiscoverArticleBatchWithJev,
   estimateJevCostUsd,
   isJevConfigured,
@@ -3842,7 +3843,7 @@ async function fetchSingleFeed(
       const item = buildCuratedLinkItem({
         title: link.title, url: link.url, time: Date.parse(link.observed) / 1000,
       }, source, nowIso);
-      if (item) items.set(item.canonical_url, item);
+      if (item) items.set(item.canonical_url, { ...item, summary: link.summary || "" });
     }
     return { source, items: [...items.values()], ok: items.size > 0, failure: result.failure ?? "no_eligible_items" };
   }
@@ -4215,14 +4216,15 @@ export async function refreshDiscoverCatalog(
         ) {
           continue;
         }
-        // Preserve previously persisted Jev assessment ONLY when assessed under the current question-set version
-        // (`JEV_ARTICLE_INTEL_VERSION`), so schema upgrades cleanly re-audit cached items once and never re-score duplicates.
+        // A recurring URL can acquire a new title or a real excerpt. Reuse only
+        // when the model would see the same public evidence, including carry-over.
         const priorAssessed = priorByUrl.get(item.canonical_url);
         const canReusePriorJev =
           priorAssessed?.jev_assessed === true &&
           priorAssessed.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
           priorAssessed.jev_triage_action !== "unassessed" &&
-          Boolean(priorAssessed.jev_timeliness_type);
+          Boolean(priorAssessed.jev_timeliness_type) &&
+          await matchesCatalogJevEvidence({ ...item, summary: item.summary || priorAssessed.summary }, priorAssessed);
         const normalizedIncomingCover = normalizeCoverImageUrl(item.cover_image_url);
         const priorCover = normalizeCoverImageUrl(priorAssessed?.cover_image_url);
         const retainedCover =

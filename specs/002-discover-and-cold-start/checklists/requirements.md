@@ -1,0 +1,7 @@
+# Recovery eligibility
+
+- [x] Public title and optional short description can be scored without a billable scrape.
+- [x] A passing label alone cannot authorize spending. Stale or altered evidence cannot spend.
+- [x] A subscription label does not exclude a high-value link from an anonymous original-page check.
+- [x] Public display requires its own evidence and a complete body.
+- [x] The limit, repeat cooldown, failures, disabled mode and unchanged free behavior have explicit checks.

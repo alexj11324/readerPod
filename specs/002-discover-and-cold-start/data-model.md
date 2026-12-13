@@ -298,3 +298,7 @@ timeless_classics    | EditorialPick (section='timeless_classics') + flags  | Sa
 ```
 - **Diversity Cap**: Within any single carousel (default 10–12 cards), at most 2 cards (<= 25%) may come from the same `source_domain` or author.
 - **Suppression Rule**: Any card matching `UserDiscoveryFeedback` (`article`, `author`, `source`, or `topic`), `is_dead_link = true`, or `is_suppressed = true` is filtered out before response assembly.
+
+### Recovery spend records (#11)
+
+The public catalog retains the classifier version, timestamp, normalized evidence digest and answers. An R2 object under `ops/firecrawl-recovery/v1/recent/<url-digest>` holds the last attempt time. A conditional write prevents repeated attempts for seven days, even across UTC midnight. Daily reservations remain keyed by UTC day and shared across all aliases. Only public bodies with valid publisher access proof may enter the existing reading cache. No new database columns.

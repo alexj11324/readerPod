@@ -3511,7 +3511,8 @@ export default {
         } catch {
           message.retry({ delaySeconds: Math.min(900, 60 * message.attempts) });
         }
-      } else if (body?.kind === "firecrawl_credit_check" || body?.kind === "public_article_recovery") {
+      } else if (body?.kind === "firecrawl_credit_check" || body?.kind === "public_article_recovery_plan" ||
+          body?.kind === "public_article_recovery") {
         // Operator-only. Avoid replaying a potentially billable call on ambiguous failures.
         try {
           await runFirecrawlOperator(env, message.body as FirecrawlOperatorJob);
