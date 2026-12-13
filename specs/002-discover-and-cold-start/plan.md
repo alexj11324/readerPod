@@ -130,6 +130,10 @@ Stage bounded queue checks on reviewed public article paths, using the shared ex
 
 Use the isolated body keys as a paginated R2 index and reuse the exact public extraction on open. Fail closed on stale or missing proof.
 
+### Operator public article recovery (#11)
+
+Expose two internal queue jobs with no public API. Query team credit usage with an explicit BYOK alias, recording only slots, numeric balances and status. Accept only a SHA-256 digest mapped to the live catalog and UTC day for recovery. Use R2 conditional writes for a cross-alias daily cap, duplicate delivery protection and proof publication. Reuse the extraction guard in the ops context. Require the gateway and basic single-page HTML, with no credentials forwarded to the publisher. No change to Discover background or import budgets.
+
 ### Source retirement across runtimes (#11)
 
 Disable restricted public polling rows via an idempotent data migration, align curated seed policy, and mark newly ingested RSS records metadata-only until extraction.

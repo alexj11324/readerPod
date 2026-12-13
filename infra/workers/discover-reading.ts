@@ -1,6 +1,6 @@
 import type { DiscoverCatalogSnapshot, DiscoverEnv } from "./discover";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
-import { evaluatePaywallPolicy, extractArticleFromHtml } from "./extract";
+import { evaluatePaywallPolicy, extractArticleFromHtml, type WebExtractResponse } from "./extract";
 import { readBoundedHtml } from "./url-resolver";
 import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle } from "./public-reading";
 
@@ -28,7 +28,9 @@ function diagnosticUrl(url: string): boolean {
   } catch { return false; }
 }
 
-async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean) {
+type ReadingInspection = { reason: string; article?: WebExtractResponse };
+
+async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean): Promise<ReadingInspection> {
   if (!reviewedArticle(url) && !(audit && diagnosticUrl(url))) return { reason: "unreviewed_path" };
   const policy = evaluatePaywallPolicy(url, env);
   if (policy.decision === "blocklisted" || (!audit && policy.decision !== "open")) return { reason: "policy" };
@@ -45,19 +47,24 @@ async function inspectArticle(url: string, env: DiscoverEnv, audit: boolean) {
   if (res.status !== 200) return { reason: "http_" + res.status };
   if (!/^text\/html\b/i.test(res.headers.get("content-type") || "")) return { reason: "not_html" };
   const html = await readBoundedHtml(res, 2_000_000, 8000);
+  return inspectPublicHtml(url, html, policy.isKnownPaywalled);
+}
+
+export async function inspectPublicHtml(url: string, html: string, requireFreeDeclaration: boolean): Promise<ReadingInspection> {
   // WordPress may append scripts after </html>. Reject a capped response even
   // when a closing tag appears earlier in the payload.
   if (new TextEncoder().encode(html).length >= 2_000_000 || !/<\/html>/i.test(html)) return { reason: "incomplete_html" };
   if (/"isAccessibleForFree"\s*:\s*"?false/i.test(html)) return { reason: "declared_paid" };
-  if (policy.isKnownPaywalled && !/"isAccessibleForFree"\s*:\s*"?true/i.test(html)) {
+  if (requireFreeDeclaration && !/"isAccessibleForFree"\s*:\s*"?true/i.test(html)) {
     return { reason: "no_free_declaration" };
   }
   const result = await extractArticleFromHtml(html, url, true);
-  const path = (s: string) => new URL(s).pathname.replace(/\/$/, "");
+  const canonical = new URL(result.canonical_url || url);
+  const candidate = new URL(url);
   if (result.access_state !== "public_full" || !result.markdown_body ||
       (result.quality_signals?.word_count ?? 0) < 200 ||
       result.blocks.filter(b => (b.plain_text || "").length > 60).length < 3 ||
-      path(result.canonical_url || url) !== path(url)) return { reason: "incomplete_article" };
+      canonical.origin !== candidate.origin || canonical.pathname.replace(/\/$/, "") !== candidate.pathname.replace(/\/$/, "")) return { reason: "incomplete_article" };
   return { reason: "public_full", article: { ...result, canonical_url: url } };
 }
 

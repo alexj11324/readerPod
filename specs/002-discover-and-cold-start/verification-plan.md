@@ -86,6 +86,12 @@ Test expired proofs, blocked URLs, R2 errors, mixed backend cards, anonymous ran
 
 Repeat anonymous checks on the deployed Worker using an internal queue dry run. Allow only reviewed HTTPS targets, no credentials, alternate origin redirects, arbitrary query parameters, paywall workarounds or paid providers. Diagnostic outcomes store the URL digest, check time, reason and word count only. A successful probe cannot activate a source.
 
+### Operator public article recovery (#11)
+
+Local validation passed 24 targeted scenarios, 829 Worker tests and 65 extraction regression tests. TypeScript, AI evaluation and ADR checks passed. Deployment checks remain separate.
+
+Use synthetic gateway responses for zero credits, an explicit 402, incomplete provider data, shared caps, duplicate delivery, 401/403, 429, network errors and invalid returned articles. Assert no requests on blocked, unreviewed, already cached, suppressed and short pages. Verify read-only team checks without sending publisher URLs. Check that Gateway secrets and alias names stay out of receipts. Verify the live Worker via a queue credit check and an ineligible short-article control. Never manufacture production chargeable failures for testing.
+
 ### Source retirement across runtimes (#11)
 
 Verify inactive sources survive reseeding, restricted outbound links are skipped and RSS-only records carry metadata-only access. Check production migration and deployed recommendations.

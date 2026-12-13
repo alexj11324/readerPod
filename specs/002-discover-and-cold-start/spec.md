@@ -252,6 +252,12 @@ Only articles with a fresh, anonymous, complete public extraction may be recomme
 
 Require fresh public bodies before ranking and merging article cards. Podcast eligibility stays separate.
 
+### Operator public article recovery (#11)
+
+An operator can inspect Firecrawl team credits per configured Gateway alias without scraping. Only a separate, explicit request for a missing reviewed article in the current public catalog may spend a credit. Recheck source lifecycle and free extraction first. Require positive free access and a declared prose shortfall. Exclude denied, restricted, withdrawn, preview, short and private items. Require the same public verification on the rendered HTML and the original declared length. Preserve every existing fresh proof.
+
+Use an ordered, Firecrawl-only list of aliases. Skip empty balances. Allow one additional request only after an explicit pre-execution insufficient-credit response. Never rotate on rate limits, access errors, timeouts, ambiguous failures or invalid content. Do not use fallback aliases for profiles, logos, scheduled work, personal imports or other providers. Keep production background profiles and branding on their free paths.
+
 ### Source retirement across runtimes (#11)
 
 Inactive or restricted publications must stay outside active Discovery polling, including Django seeds. Keep personal imports, saved items and operator withdrawals intact.

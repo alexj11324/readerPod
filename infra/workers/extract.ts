@@ -2199,6 +2199,15 @@ function hasSufficientExtractedProse(blocks: RawBlock[]): boolean {
   return (proseBlocks.length >= 2 && words >= 25) || (proseBlocks.length >= 1 && words >= 35);
 }
 
+/** A verified free article with substantial prose but a declared length shortfall. */
+export class PublicArticleShortfall extends Error {
+  readonly expectedWords: number;
+  constructor(expectedWords: number) {
+    super("incomplete_article");
+    this.expectedWords = expectedWords;
+  }
+}
+
 export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: string, publicOnly = false): Promise<WebExtractResponse> {
   const parsedUrl = new URL(effectiveUrl);
   const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
@@ -2578,14 +2587,6 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     /(?:subscribe|sign in|register|log in) to (?:continue|keep|finish) reading|subscribers? only|unlock (?:the|this) (?:full )?article/i.test(origDoc.body?.textContent || "")
   )) throw new Error("restricted_article");
   const initialQualitySignals = computeQualitySignals(rawImgCount, blocks, effectiveHeroImage);
-  if (publicOnly && jsonLd.declaredWordCount) {
-    const minimum = jsonLd.declaredWordCount * 0.85;
-    const words = initialQualitySignals.word_count;
-    if (words < minimum && words + retainedCaptionWords(blocks, origFigureCaptions) < minimum) {
-      throw new Error("incomplete_article");
-    }
-  }
-
   const accessAssessment = classifyExtractedAccessState({
     blocks,
     rawHtml,
@@ -2596,6 +2597,18 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     articleAccess: articleAccessMeta,
     articleTemplate: articleTemplateMeta,
   });
+
+  if (publicOnly && jsonLd.declaredWordCount) {
+    const minimum = jsonLd.declaredWordCount * 0.85;
+    const words = initialQualitySignals.word_count;
+    if (words < minimum && words + retainedCaptionWords(blocks, origFigureCaptions) < minimum) {
+      if (jsonLd.isAccessibleForFree === true && accessAssessment.accessState === "public_full" &&
+          words >= 200 && canonicalUrl.replace(/\/$/, "") === effectiveUrl.replace(/\/$/, "")) {
+        throw new PublicArticleShortfall(jsonLd.declaredWordCount);
+      }
+      throw new Error("incomplete_article");
+    }
+  }
 
   const finalBlocks = accessAssessment.accessState === "fetch_failed" ? [] : blocks;
   const sanitizedHeroImage =

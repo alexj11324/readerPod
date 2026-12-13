@@ -138,6 +138,12 @@ Prepare public bodies, verify production counts, then enforce on feed, section a
 
 Apply identical eligibility to anonymous, personalized and related responses, including both cards and items.
 
+### Operator public article recovery (#11)
+
+- [x] Verify explicit BYOK credit checks and failover with a bounded, provider-specific list.
+- [x] Enforce operator-only recovery, atomic limits, source checks and public HTML verification.
+- [x] Isolate automatic author and brand calls. Validate with local controls and a read-only production credit query.
+
 ### Source retirement across runtimes (#11)
 
 Check anonymous Worker outcomes, retire failed endpoints and align Django source seeding and regression tests.
