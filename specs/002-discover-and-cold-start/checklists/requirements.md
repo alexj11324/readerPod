@@ -1,5 +1,7 @@
 # Recovery eligibility
 
+**FR-019:** Check signed-in equivalence, missing or invalid user credentials, anonymous/full and section requests, disabled personalization, saved and dismissed articles, snapshot isolation, canonical author identity, and fallback without a new crawl.
+
 - [x] Public title and optional short description can be scored without a billable scrape.
 - [x] A passing label alone cannot authorize spending. Stale or altered evidence cannot spend.
 - [x] A subscription label does not exclude a high-value link from an anonymous original-page check.

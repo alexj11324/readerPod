@@ -6,6 +6,8 @@
 
 **Last Updated**: 2026-12-10
 
+**FR-019 latency acceptance (2026-12-14).** On a signed-in Discover refresh, keep all Edge browsing rails, live Django personalization and dismissals, publication and reading permission checks. Do not request a fresh crawl. A hybrid response must not require computing discarded Django rails or rewriting identical author index entries. Preserve corrective writes when canonical metadata differs. Direct Django calls still return the full feed. A backend failure retains the existing bounded Edge fallback; a missing public proof never grants access.
+
 **Status**: Active — Updated with 2026-12-09 Discover V2 Product Contract (Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, `#14`; `ADR-0011` & `ADR-0014`)
 
 > **2026-12-09 Discover V2 Superseding Contract (Binding)**:

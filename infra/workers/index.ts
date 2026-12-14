@@ -386,6 +386,7 @@ export function buildContainerForwardRequest(
     verifiedApiUserId?: string;
     workerSecret?: string;
     attachWorkerSecret?: boolean;
+    discoverProjection?: "personalized";
     bodyOverride?: string;
   } = {}
 ): Request {
@@ -396,6 +397,10 @@ export function buildContainerForwardRequest(
   const headers = new Headers(request.headers);
   headers.delete("X-ReaderPod-Api-User-Id");
   headers.delete("X-Worker-Secret");
+  headers.delete("X-ReaderPod-Discover-Projection");
+  if (options.discoverProjection) {
+    headers.set("X-ReaderPod-Discover-Projection", options.discoverProjection);
+  }
   headers.set("X-Request-Id", resolveSafeRequestId(request));
   const workerSecret = (options.workerSecret || "").trim();
   if (options.verifiedApiUserId) {
@@ -3223,6 +3228,8 @@ export default {
             buildContainerForwardRequest(effectiveRequest, {
               verifiedApiUserId,
               workerSecret: getConfiguredWorkerSecret(env),
+              // The merger consumes only two Django rails plus live dismissals.
+              discoverProjection: url.pathname === "/v1/discover/feed" ? "personalized" : undefined,
             })
           ).catch(() => null)
         : null;

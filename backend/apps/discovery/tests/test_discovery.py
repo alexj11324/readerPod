@@ -565,3 +565,77 @@ def test_section_detail_pagination_and_404(discover_client):
     # Invalid cursor -> 400
     bad_cursor = discover_client.get("/discover/sections/top_picks?cursor=!!!bad!!!")
     assert bad_cursor.status_code == 400
+
+
+@pytest.mark.django_db
+def test_hybrid_refresh_keeps_live_personalization_without_building_discarded_rails(
+    discover_client, users, monkeypatch
+):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.discovery import service
+    from apps.discovery.models import DiscoverRecommendationSnapshot
+
+    picks, _ = _seed_cold_start_catalog()
+    alice = users["alice"]
+    anchor, saved, dismissed = [p.catalog_item for p in picks]
+    LibraryItem.objects.create(user=alice, article=saved.article, state="queue")
+    assert record_engagement_event(
+        user=alice, catalog_item_id=anchor.id, event_type="valid_read", dwell_seconds=90
+    )
+    assert service.submit_feedback(
+        user=alice,
+        action="not_interested",
+        target_type="article",
+        target_value=str(dismissed.article_id),
+    )
+    auth = {"Authorization": "Bearer tok-alice"}
+    hint = {"X-ReaderPod-Discover-Projection": "personalized"}
+    path = "/discover/feed?refresh=1"
+    full = discover_client.get(path, headers=auth).json()
+    rails = [s for s in full["sections"] if s["section_key"] in ("for_you", "because_you_read")]
+    assert len(rails) == 2 and len(full["sections"]) > 2
+    assert any(c["is_saved"] for s in rails for c in s["cards"])
+
+    recall = service._sql_bounded_candidate_recall
+    calls = []
+
+    def counted(**kwargs):
+        calls.append(kwargs["exclude_ids"])
+        return recall(**kwargs)
+
+    monkeypatch.setattr(service, "_sql_bounded_candidate_recall", counted)
+    with CaptureQueriesContext(connection) as queries:
+        projected = discover_client.get(path, headers=auth | hint).json()
+    assert projected["personalization_state"] == full["personalization_state"] == "personalized"
+    assert projected["dismissed_article_urls"] == [dismissed.canonical_url]
+    assert projected["sections"] == rails
+    assert calls == [{anchor.id}]
+    sql = [q["sql"].lower() for q in queries.captured_queries]
+    assert not any("content_json" in q or "discovery_editorial_pick" in q for q in sql)
+    assert any('from "library_item"' in q and '"article_id" in (' in q for q in sql)
+    assert len([q for q in sql if "discovery_recommendation_snapshot" in q]) == 1
+    scopes = DiscoverRecommendationSnapshot.objects.filter(user=alice)
+    assert scopes.count() == 2
+    assert "top_picks" in scopes.get(snapshot_scope_key=f"user:{alice.id}:limit:10").payload_json["section_keys"]
+    assert scopes.get(snapshot_scope_key__endswith=":personalized").payload_json["section_keys"] == [
+        "for_you", "because_you_read"
+    ]
+
+    service.update_preferences(alice, personalization_enabled=False)
+    assert not scopes.filter(is_invalidated=False).exists()
+    disabled = discover_client.get(path, headers=auth | hint).json()
+    assert disabled["sections"] == []
+    assert disabled["personalization_state"] == "personalization_disabled"
+    assert disabled["dismissed_article_urls"] == [dismissed.canonical_url]
+    assert scopes.filter(is_invalidated=False).count() == 1
+    assert scopes.get(is_invalidated=False).snapshot_scope_key.endswith(":personalized")
+    assert calls == [{anchor.id}]
+
+    bob = discover_client.get(path, headers={"Authorization": "Bearer tok-bob"} | hint).json()
+    assert bob["sections"] == [] and bob["dismissed_article_urls"] == []
+    anonymous = discover_client.get(path, headers=hint).json()
+    assert "top_picks" in [s["section_key"] for s in anonymous["sections"]]
+    invalid = discover_client.get(path, headers={"Authorization": "Bearer bad-token"} | hint)
+    assert invalid.status_code == 401

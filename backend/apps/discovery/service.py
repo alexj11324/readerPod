@@ -1302,9 +1302,29 @@ def _assemble_section_candidates(
     now: datetime,
     jev_client: JevDecisionClient | None = None,
     preferred_topics_override: list[str] | None = None,
+    recency_cache: dict[frozenset[UUID], list[CatalogItem]] | None = None,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
     """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
-    base_qs = _active_discover_base_qs()
+    # Keep the canonical visibility/access predicates, but do not fetch article
+    # bodies for every ranking candidate. Cards use only the foreign key.
+    base_qs = _active_discover_base_qs().select_related(None)
+
+    def recency(excluded: set[UUID]) -> list[CatalogItem]:
+        # Bound to a single build, same user, suppression, timestamp and SQL limit.
+        # BM25, structured channels and ranking remain per-section.
+        key = frozenset(excluded)
+        if recency_cache is not None and key in recency_cache:
+            return recency_cache[key]
+        rows = _sql_bounded_candidate_recall(
+            base_qs=base_qs,
+            exclude_ids=excluded,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+            now=now,
+        )
+        if recency_cache is not None:
+            recency_cache[key] = rows
+        return rows
 
     if section_key == "top_picks":
         picks = (
@@ -1458,13 +1478,7 @@ def _assemble_section_candidates(
 
         # Multi-channel recall across the qualified long-term catalog: indexed SQL recency plus
         # managed PlanetScale TIN BM25 lexical evidence. Neither channel is truncated to Top Picks.
-        bounded_pool = _sql_bounded_candidate_recall(
-            base_qs=base_qs,
-            exclude_ids=read_item_ids,
-            suppression=suppression,
-            limit=SQL_BOUNDED_RECALL_LIMIT,
-            now=now,
-        )
+        bounded_pool = recency(read_item_ids)
         interest_texts = list(preferred_topics)
         for sig in recent_signals[:5]:
             interest_texts.extend([sig.catalog_item.title, sig.catalog_item.summary[:400]])
@@ -1582,13 +1596,7 @@ def _assemble_section_candidates(
                 validated_duplicate=False,
             ).order_by("-related_score")[:30]
         }
-        bounded_pool = _sql_bounded_candidate_recall(
-            base_qs=base_qs,
-            exclude_ids=exclude_ids,
-            suppression=suppression,
-            limit=SQL_BOUNDED_RECALL_LIMIT,
-            now=now,
-        )
+        bounded_pool = recency(exclude_ids)
         bm25_hits = _bm25_candidate_recall(
             base_qs=base_qs,
             query_texts=[anchor.title, anchor.summary[:600]],
@@ -1659,13 +1667,7 @@ def _assemble_section_candidates(
         if not read_authors:
             return [], None
 
-        bounded_pool = _sql_bounded_candidate_recall(
-            base_qs=base_qs,
-            exclude_ids=read_item_ids,
-            suppression=suppression,
-            limit=SQL_BOUNDED_RECALL_LIMIT,
-            now=now,
-        )
+        bounded_pool = recency(read_item_ids)
         author_hits = _json_metadata_candidate_recall(
             base_qs=base_qs,
             author_slugs=list(read_authors.keys()),
@@ -1718,6 +1720,7 @@ def build_discover_feed(
     jev_client: JevDecisionClient | None = None,
     include_cached_translations: bool = False,
     query_topics: list[str] | None = None,
+    personalized_only: bool = False,
 ) -> dict[str, Any]:
     """Assemble the Discover V2 feed using SQL-bounded recall + TypeSafe Jev (ZERO embeddings / Google Ranking / auto-translation)."""
     ts = now or timezone.now()
@@ -1728,16 +1731,12 @@ def build_discover_feed(
     if query_topics and personalization_state.startswith("cold_start"):
         personalization_state = "personalized"
 
-    saved_article_ids: set[UUID] = set()
-    if user is not None:
-        saved_article_ids = set(
-            LibraryItem.objects.filter(user=user).values_list("article_id", flat=True)
-        )
-
+    recency_cache: dict[frozenset[UUID], list[CatalogItem]] = {}
     assembled_sections: list[tuple[str, str, str | None, str, bool, list[tuple[CatalogItem, dict[str, Any]]]]] = []
     all_item_ids: list[UUID] = []
 
-    for section_key in VALID_SECTION_KEYS:
+    section_keys = ("for_you", "because_you_read") if personalized_only else VALID_SECTION_KEYS
+    for section_key in section_keys:
         candidates, subtitle_override = _assemble_section_candidates(
             section_key,
             user=user,
@@ -1747,6 +1746,7 @@ def build_discover_feed(
             now=ts,
             jev_client=jev_client,
             preferred_topics_override=query_topics,
+            recency_cache=recency_cache,
         )
         capped = _apply_diversity_cap(
             candidates,
@@ -1773,6 +1773,13 @@ def build_discover_feed(
     all_items_for_hydration = [
         item for _, _, _, _, _, page_items in assembled_sections for item, _ in page_items
     ]
+    saved_article_ids: set[UUID] = set()
+    if user is not None and all_items_for_hydration:
+        visible_ids = {item.article_id for item in all_items_for_hydration}
+        saved_article_ids = set(
+            LibraryItem.objects.filter(user=user, article_id__in=visible_ids)
+            .values_list("article_id", flat=True)
+        )
     author_lookup = _lookup_card_authors(all_items_for_hydration)
 
     sections_payload = []
@@ -1808,23 +1815,29 @@ def build_discover_feed(
 
     # Persist snapshot for active users / cold-start (invalidated immediately on feedback/preferences/reset)
     scope_key = f"user:{user.id}:limit:{limit_per_section}" if user is not None else f"anon:limit:{limit_per_section}"
-    DiscoverRecommendationSnapshot.objects.update_or_create(
-        snapshot_scope_key=scope_key,
-        defaults={
-            "user": user,
-            "interest_version": pref.updated_at.isoformat() if pref else "anon",
-            "policy_version": "discover_v2",
-            "catalog_version": ts.strftime("%Y-%m-%d"),
-            "ranking_engine": "jev_system_one" if (jev_client and jev_client.is_configured) else "sql_rules_hybrid",
-            "payload_json": {
-                "personalization_state": personalization_state,
-                "section_keys": [s["section_key"] for s in sections_payload],
-                "card_count": sum(len(s["cards"]) for s in sections_payload),
-            },
-            "is_invalidated": False,
-            "generated_at": ts,
-            "expires_at": ts + timedelta(hours=24),
+    if personalized_only:
+        scope_key += ":personalized"
+    # Atomic upsert: no read/lock round trip or partial overwrite of the full feed.
+    snapshot_values = {
+        "user": user,
+        "interest_version": pref.updated_at.isoformat() if pref else "anon",
+        "policy_version": "discover_v2",
+        "catalog_version": ts.strftime("%Y-%m-%d"),
+        "ranking_engine": "jev_system_one" if (jev_client and jev_client.is_configured) else "sql_rules_hybrid",
+        "payload_json": {
+            "personalization_state": personalization_state,
+            "section_keys": [s["section_key"] for s in sections_payload],
+            "card_count": sum(len(s["cards"]) for s in sections_payload),
         },
+        "is_invalidated": False,
+        "generated_at": ts,
+        "expires_at": ts + timedelta(hours=24),
+    }
+    DiscoverRecommendationSnapshot.objects.bulk_create(
+        [DiscoverRecommendationSnapshot(snapshot_scope_key=scope_key, **snapshot_values)],
+        update_conflicts=True,
+        unique_fields=["snapshot_scope_key"],
+        update_fields=[*snapshot_values, "updated_at"],
     )
 
     return result
