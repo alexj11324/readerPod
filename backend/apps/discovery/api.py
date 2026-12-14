@@ -264,6 +264,11 @@ def get_discover_feed(
         preferred_lang=preferred_lang,
         limit_per_section=limit_per_section,
         query_topics=[part for part in (topics or "").split(",") if part.strip()],
+        # A projection can omit rails, never bypass auth or select another reader.
+        personalized_only=(
+            user is not None
+            and request.headers.get("X-ReaderPod-Discover-Projection") == "personalized"
+        ),
     )
     return Status(200, DiscoverFeedResponseSchema(**payload))
 

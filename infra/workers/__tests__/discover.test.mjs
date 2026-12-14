@@ -629,6 +629,68 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
+  it("hydrates matching canonical authors without writing copies and still repairs stale keys", async () => {
+    const { authorRegistryByCompositeKey, authorRegistryByIdKey, lookupAuthorRegistryBatch } =
+      await import("../author-registry.ts");
+    const bucket = makeMemoryR2Bucket();
+    const domain = "example.org";
+    const authorName = "Test Writer";
+    const key = authorRegistryByCompositeKey(domain, authorName);
+    const record = {
+      schema_version: 2, author_id: "11111111-1111-4111-8111-111111111111",
+      display_name: authorName, domain, updated_at: "2026-12-12T00:00:00Z",
+      avatar_source_url: "https://example.org/avatar.jpg", articles: [],
+    };
+    const canonical = authorRegistryByIdKey(record.author_id);
+    bucket.store.set(key, JSON.stringify(record));
+    bucket.store.set(canonical, JSON.stringify(record));
+    const writes = [];
+    const put = bucket.put;
+    bucket.put = async (k, body) => { writes.push(k); await put(k, body); };
+    const resolve = async () => {
+      const pair = {domain, authorName};
+      const hits = await lookupAuthorRegistryBatch({CONTENT_BUCKET: bucket}, [pair, pair]);
+      assert.equal(hits.size, 1);
+      return [...hits.values()][0].record;
+    };
+    assert.equal((await resolve()).avatar_source_url, record.avatar_source_url);
+    assert.deepEqual(writes, []);
+    // A timestamp tie does not imply identical metadata; the live ID still wins.
+    const changed = {...record, avatar_source_url: "https://example.org/new.jpg"};
+    bucket.store.set(canonical, JSON.stringify(changed));
+    assert.equal((await resolve()).avatar_source_url, changed.avatar_source_url);
+    assert.deepEqual(writes, [key]);
+    assert.deepEqual(JSON.parse(bucket.store.get(key)), changed);
+    await resolve();
+    assert.deepEqual(writes, [key]);
+    const winner = {...changed, author_id: "22222222-2222-4222-8222-222222222222"};
+    bucket.store.set(canonical, JSON.stringify({alias_of: winner.author_id}));
+    bucket.store.set(authorRegistryByIdKey(winner.author_id), JSON.stringify(winner));
+    assert.equal((await resolve()).author_id, winner.author_id);
+    assert.deepEqual(writes, [key, key]);
+  });
+
+  it("keeps at most twelve author reads in flight without waiting for a whole wave", async () => {
+    const { lookupAuthorRegistryBatch } = await import("../author-registry.ts");
+    const pairs = Array.from({length: 25}, (_, i) => ({domain: "example.org", authorName: "Writer " + i}));
+    const first = Promise.withResolvers();
+    let active = 0, peak = 0, started = 0;
+    const bucket = {async get() {
+      peak = Math.max(peak, ++active);
+      if (++started === 1) await first.promise;
+      else await Promise.resolve();
+      active--;
+      return null;
+    }};
+    const pending = lookupAuthorRegistryBatch({CONTENT_BUCKET: bucket}, pairs);
+    await new Promise(resolve => setImmediate(resolve));
+    const beforeRelease = started;
+    first.resolve();
+    assert.equal((await pending).size, pairs.length);
+    assert.equal(beforeRelease, pairs.length);
+    assert.equal(peak, 12);
+  });
+
   it("authenticated GET /v1/discover/feed merges Django PostgreSQL recall without losing Edge sections", async () => {
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
@@ -696,14 +758,21 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         seen.push({
           path,
           authorization: request.headers.get("Authorization"),
+          projection: request.headers.get("X-ReaderPod-Discover-Projection"),
+          secret: request.headers.get("X-Worker-Secret"),
+          forwardedUser: request.headers.get("X-ReaderPod-Api-User-Id"),
         });
         return Response.json(path.includes("/sections/") ? djangoSectionPayload : djangoFeedPayload);
       });
       const resp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/feed", {
-          headers: { Authorization: "Bearer clerk-test-token" },
+          headers: {
+            Authorization: "Bearer clerk-test-token",
+            "X-ReaderPod-Discover-Projection": "spoofed",
+            "X-ReaderPod-Api-User-Id": "spoofed",
+          },
         }),
-        { CONTENT_BUCKET: bucket },
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "test-worker" },
         { waitUntil() {} }
       );
       assert.equal(resp.status, 200);
@@ -730,18 +799,26 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       );
       assert.equal(seen[0]?.path, "/v1/discover/feed");
       assert.equal(seen[0]?.authorization, "Bearer clerk-test-token");
+      assert.equal(seen[0]?.projection, "personalized");
+      assert.equal(seen[0]?.secret, null);
+      assert.equal(seen[0]?.forwardedUser, null);
 
       const sectionResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/sections/for_you?topics=ai", {
-          headers: { Authorization: "Bearer clerk-test-token" },
+          headers: {
+            Authorization: "Bearer clerk-test-token",
+            "X-ReaderPod-Discover-Projection": "spoofed",
+            "X-ReaderPod-Api-User-Id": "spoofed",
+          },
         }),
-        { CONTENT_BUCKET: bucket },
+        { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "test-worker" },
         { waitUntil() {} }
       );
       assert.equal(sectionResp.status, 200);
       const sectionPayload = await sectionResp.json();
       assert.equal(sectionPayload.cards[0].catalog_item_id, backendStableId);
       assert.equal(seen[1]?.path, "/v1/discover/sections/for_you");
+      assert.equal(seen[1]?.projection, null);
 
       setContainerFetchForTests(async () => Response.json({ error: "cold" }, { status: 503 }));
       const fallbackResp = await worker.fetch(

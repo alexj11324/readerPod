@@ -2,6 +2,8 @@
 
 **Feature**: `002-discover-and-cold-start` | **Date**: 2026-12-09 (Discover V2 Revision) | **Spec**: [spec.md](spec.md)
 
+**FR-019 refresh.** No schema change. The two-rail projection uses an additional `:personalized` suffix in the existing per-user, per-limit snapshot scope. Both summaries follow the same preference, dismissal and reset invalidations; neither is a source of authorization.
+
 > **2026-12-09 Discover V2 Schema Delta (`0004_discover_v2_jev_and_supply`)**:
 > - `DiscoverySource`: adds `source_category`, `display_scope`, `discovery_method`, `feed_verified_at`, `daily_candidate_budget`, `is_withdrawn` (no license metadata or license gate; activation is operational only); `poll_interval_minutes` default raised to `1440` (24h).
 > - `CatalogItem`: `published_at` is now nullable (never backfilled with ingestion time; `discovered_at` tracks discovery timestamp separately), `quality_score` is now nullable (unassessed = `NULL`, never fabricated `0.92`), adds `quality_score_source`, `content_kind` (`article|x_article|x_post|podcast_episode|video`), `rights_state` (`metadata_only|public_or_licensed_full|authorized_private_full|partial_preview|access_restricted|transient_error|withdrawn`), `rights_basis`, `content_hash`, `content_version`, `external_guid`, `audio_enclosure_url`, `duration_seconds`, `triage_action`, `canonical_duplicate_of`, `event_cluster_id`. Legacy embedding vector runtime paths and schema columns are removed; Discover uses bounded SQL + persisted TypeSafe Jev decisions only.

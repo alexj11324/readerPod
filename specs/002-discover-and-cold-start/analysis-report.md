@@ -1,5 +1,7 @@
 # Discover recovery change analysis
 
+**FR-019 refresh.** R1 maps to the [private projection](contracts/hybrid-refresh.md); R2 and R3 reduce database and registry work without retaining personal results across requests. R4 checks the existing rights, authorization and personalization constraints. No release gate or acquisition policy changes.
+
 The Jev requirement maps to T026 and T027. The independent access check maps to T028. The verification plan covers duplicate costs, ambiguous access and regressions under T029. ADR-0011 and the public catalog contract retain the distinction between paid extraction and public reading rights. No client API or source activation change is needed.
 
 ### FR-020

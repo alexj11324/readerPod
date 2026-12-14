@@ -6,6 +6,8 @@ description: "Actionable, user-story-sliced implementation tasks for 002-discove
 
 **Input**: Design documents from `/specs/002-discover-and-cold-start/` and accepted ADRs `0001`–`0006`, `ADR-0011`, `ADR-0014`
 
+**FR-019 refresh.** R1: narrow only the authenticated hybrid forwarding path. R2: bound and reuse personalized candidate work without loading bodies. R3: remove duplicate author index writes from batch reads. R4: exercise parity, query shape, isolation, fallback and offline timing per verification plan.
+
 > **2026-12-09 Discover V2 Task Alignment**: Superseded tasks (`T006` embedding generator, `pgvector` HNSW dependency, Google Ranking API, Discover background AI pre-warming) are replaced by Phase V2 tasks below.
 
 ## Phase V2: 2026-12-09 Discover V2 Implementation (Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, `#14`)

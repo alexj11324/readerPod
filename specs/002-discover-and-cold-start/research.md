@@ -1,5 +1,7 @@
 # Discover recovery cost and access checks
 
+**FR-019 latency diagnosis.** Two observed refresh traces had 7.09 s and 10.42 s gateway wall times, including parallel 6.71 s and 10.17 s container requests and 32 and 34 author composite-key writes. Spans identify stages, not individual SQL durations or device latency. Prefer eliminating duplicate work to returning unfiltered results on a speculative short timeout.
+
 The December 13 review covered 114 reviewed catalog URLs plus 17 disjoint publisher-index URLs. Verified public bodies existed for 123. Only 79 of those had a Jev pass. Applying a high score requirement to all free extraction would lose many readable articles. Apply it only to billable attempts. The 17 index links all lacked excerpts even when the card format supported one. Preserve publisher descriptions up to the existing batch limit.
 
 Among 389 standalone, passing excerpt records with standalone probability of at least 0.70, 99 scored at least 0.75. Adopt this as an initial spending cutoff. These data include earlier model versions and are not a forecast. Recheck on the current version with actual verified public yield. Repeated high scores do not justify daily retries on the same subscription page.

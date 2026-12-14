@@ -1,5 +1,7 @@
 # Issue #12 verification plan for Substack RSS
 
+**FR-019 refresh.** Run Django discovery tests and Worker typecheck/tests. Compare a seeded full feed to the authenticated projection; assert identical consumed cards, dismissals, saved flags and disabled preferences. Inspect captured queries for discarded rails and article bodies. Count by-key writes on warm canonical hits, verify the live author and test stale and aliased keys. Benchmark the same isolated 303-card fixture before/after (report query counts and synthetic timing separately from production). Confirm the normal signed-in merge still checks readable URLs and retains its malformed/unavailable backend fallback.
+
 [FR-014 and acceptance criteria](spec.md#issue-12-acceptance-for-substack-rss) apply to acquisition of author bibliographies. Reader-initiated article imports, access controls and other publishers' acquisition rules remain unchanged.
 
 ## Regression checks

@@ -1858,9 +1858,15 @@ async function lookupRegistryRecord(
           canonical && Date.parse(canonical.updated_at || "") >= Date.parse(parsed.updated_at || "");
         const sourceRecord = (canonicalIsNewer ? canonical : parsed) as AuthorRegistryRecord;
         if (canonicalIsNewer && !input.strictRead) {
-          await bucket.put(key, JSON.stringify(canonical), {
-            httpMetadata: { contentType: "application/json; charset=utf-8" },
-          });
+          // The writer stores the same serialized record under both keys. An
+          // equal timestamp still selects the canonical ID, but only changed
+          // data (including alias repairs) warrants an R2 write on a read.
+          const serialized = JSON.stringify(canonical);
+          if (serialized !== JSON.stringify(parsed)) {
+            await bucket.put(key, serialized, {
+              httpMetadata: { contentType: "application/json; charset=utf-8" },
+            });
+          }
         }
         const healed = healAuthorRegistryRecord(sourceRecord);
         const fresh = isRegistryRecordFresh(healed.record, nowMs);
@@ -1965,22 +1971,16 @@ export async function lookupAuthorRegistryBatch(
 
   const entries = Array.from(unique.entries());
   const CONCURRENCY = 12;
-  for (let i = 0; i < entries.length; i += CONCURRENCY) {
-    const wave = entries.slice(i, i + CONCURRENCY);
-    const settled = await Promise.all(
-      wave.map(async ([mapKey, pair]) => {
-        const lookup = await lookupAuthorRegistry(
-          env,
-          { domain: pair.domain, authorName: pair.authorName },
-          nowMs
-        );
-        return [mapKey, lookup] as const;
-      })
-    );
-    for (const [mapKey, lookup] of settled) {
+  // Keep the same cap without blocking each subsequent batch on its slowest peer.
+  let next = 0;
+  async function drain() {
+    while (next < entries.length) {
+      const [mapKey, pair] = entries[next++];
+      const lookup = await lookupAuthorRegistry(env, pair, nowMs);
       results.set(mapKey, lookup);
     }
   }
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, entries.length) }, drain));
   return results;
 }
 
