@@ -75,6 +75,37 @@ test("unverified actor/run, expired day or disabled messages never mutate discov
   assert.equal(bucket.records.size,0);assert.deepEqual(queued,[]);
 });
 
+test("temporary GitHub owner proof lag retries privately without writing or collecting", async t=>{
+  const {env,queued,bucket}=fixture();
+  const active=request();
+  let lookups=0;
+  t.mock.method(globalThis,"fetch",async input=>{
+    const u=String(input.url||input);
+    assert.ok(u.startsWith("https://api.github.com/"),"origin cannot run before owner proof");
+    lookups++;
+    if (!u.includes("/jobs")) {
+      const proof=await github(u).json();
+      return Response.json({...proof,status:"in_progress"});
+    }
+    return lookups===2 ? new Response("",{status:503}) : Response.json({jobs:[]});
+  });
+  for (let attempt=1;attempt<=2;attempt++) {
+    let retries=0;
+    await worker.queue({queue:"readerpod-import-jobs",messages:[{
+      body:active,attempts:attempt,ack(){assert.fail("pending proof cannot be acknowledged");},
+      retry(options){assert.equal(options.delaySeconds,45);retries++;},
+    }]},env,{waitUntil(){}});
+    assert.equal(retries,1);
+    assert.equal(bucket.records.size,0);
+    assert.deepEqual(queued,[]);
+  }
+  const expired=request("2008",{issued_at:new Date(Date.now()-16*60_000).toISOString().replace(/\.\d+Z$/,"Z")});
+  await worker.queue({queue:"readerpod-import-jobs",messages:[{
+    body:expired,attempts:3,ack(){},retry(){assert.fail("expired proof not retryable");},
+  }]},env,{waitUntil(){}});
+  assert.equal(lookups,4);
+});
+
 test("immediate manual run keeps completed daily and edition untouched; 51 rows, durable receipts and no repeats",async t=>{
   const {env,bucket,queued}=fixture(), origin="https://publisher.example.org", feed=origin+"/rss.xml";
   const req=process.env.READERPOD_TEST_EXACT_MANUAL_PRODUCER === "1"

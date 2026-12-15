@@ -64,6 +64,11 @@ function wellFormed(env: Env, job: ManualDiscoverCollectionJob) {
     Date.parse(job.issued_at) <= Date.now() + 30_000;
 }
 
+function protectedOwnerProofPending(response: Response) {
+  return response.status === 404 || response.status === 408 || response.status === 429 ||
+    response.status >= 500 && response.status <= 599;
+}
+
 async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob) {
   if (Date.now() - Date.parse(job.issued_at) > 15 * 60_000 ||
       await deterministicRunID(job.workflow_run_id) !== job.run_id) return false;
@@ -74,9 +79,10 @@ async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob) {
   const options: RequestInit = { redirect:"error", credentials:"omit", signal:AbortSignal.timeout(5000),
     headers:{Accept:"application/vnd.github+json", "User-Agent":"ReaderPod/1.0"} };
   const response = await fetch(url, options);
+  if (protectedOwnerProofPending(response)) throw new Error("manual_owner_proof_pending");
   if (!response.ok) return false;
   const run = await response.json() as {
-    id: number; head_sha: string; head_branch: string; path: string; event: string; created_at: string;
+    id: number; head_sha: string; head_branch: string; path: string; event: string; created_at: string; status?: string;
     actor?: {id:number}; triggering_actor?: {id:number}; repository?: {full_name:string;owner:{id:number}};
   };
   if (!run || String(run.id) !== job.workflow_run_id || run.head_sha !== job.head_sha || run.head_branch !== "main" ||
@@ -85,10 +91,15 @@ async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob) {
       String(run.repository?.owner.id) !== job.actor_id || String(run.actor?.id) !== job.actor_id ||
       String(run.triggering_actor?.id) !== job.actor_id) return false;
   const responseJobs = await fetch(url + "/jobs?per_page=10", {...options, signal:AbortSignal.timeout(5000)});
+  if (protectedOwnerProofPending(responseJobs)) throw new Error("manual_owner_proof_pending");
   if (!responseJobs.ok) return false;
   const listing = await responseJobs.json() as {jobs?: {name:string; steps?: {name:string;status:string;conclusion:string}[]}[]};
-  return listing?.jobs?.some(candidate => candidate.name === "collect" && candidate.steps?.some(step =>
+  const authorized = listing?.jobs?.some(candidate => candidate.name === "collect" && candidate.steps?.some(step =>
     step.name === SUBMIT_STEP && (step.status === "in_progress" || step.conclusion === "success"))) === true;
+  if (!authorized && (run.status === "queued" || run.status === "in_progress" || run.status === "waiting")) {
+    throw new Error("manual_owner_proof_pending");
+  }
+  return authorized;
 }
 
 async function acquireLease(env: Env, key: string) {
