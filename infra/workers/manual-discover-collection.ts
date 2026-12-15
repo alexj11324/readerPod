@@ -34,6 +34,17 @@ type Position = {
   authorsAccepted: number; authorsSkipped: number;
 };
 type Capture = { outcome: string; items: DiscoverCatalogArticle[] };
+type StopCheckpoint = {
+  kind: "origin_authority_unavailable";
+  run_id: string;
+  cursor: number;
+  request_etag: string;
+  plan_etag: string;
+  position_etag: string | null;
+  active_etag: string;
+  lease_etag: string;
+  held_at: string;
+};
 const syncKey = (run: string, cursor: number, offset: number) => "free-refresh:manual:" + run + ":" + cursor + ":" + offset;
 const ACTIVE_KEY = ROOT + "active.json";
 const ADMIT_MS = 15 * 60_000;
@@ -59,7 +70,7 @@ async function deterministicRunID(id: string) {
 
 export function observeManualIntakeAdmission(
   job: ManualDiscoverCollectionJob, attempt: number,
-  outcome: "denied" | "throttled_retry" | "transient_retry" | "retry_window_closed" | "retrying_failure",
+  outcome: "denied" | "throttled_retry" | "transient_retry" | "retry_window_closed" | "retrying_failure" | "terminal_origin_hold" | "terminal_checkpoint_pending",
 ) {
   if (!ID.test(job.run_id) || !/^\d{4}-\d\d-\d\d$/.test(job.day) ||
       !Number.isSafeInteger(attempt) || attempt < 1) return;
@@ -171,6 +182,35 @@ async function acquireLease(env: Env, key: string) {
   return lease.etag;
 }
 
+async function cleanOriginBoundary(env: Env, prefix: string, cursor: number) {
+  const [capture, submitted] = await Promise.all([
+    env.CONTENT_BUCKET.get(prefix + "capture-" + cursor + ".json"),
+    env.CONTENT_BUCKET.list({ prefix: prefix + "sent-" + cursor + "-", limit: 1 }),
+  ]);
+  return !capture && !submitted.truncated && submitted.objects.length === 0;
+}
+
+async function terminalOriginHoldReleased(env: Env, owner: ManualDiscoverCollectionJob, activeEtag: string,
+  hold: R2ObjectBody, lease: R2ObjectBody | null) {
+  const saved = await hold.json<StopCheckpoint>();
+  if (saved?.kind !== "origin_authority_unavailable" || saved.run_id !== owner.run_id ||
+      saved.active_etag !== activeEtag || !Number.isSafeInteger(saved.cursor) || saved.cursor < 0 ||
+      !lease || lease.customMetadata?.released !== "true" || lease.customMetadata?.released_from !== saved.lease_etag) {
+    return false;
+  }
+  const prefix = runKey(owner);
+  const [request, plan, position] = await Promise.all([
+    env.CONTENT_BUCKET.get(prefix + "request.json"), env.CONTENT_BUCKET.get(prefix + "plan.json"),
+    env.CONTENT_BUCKET.get(prefix + "position.json"),
+  ]);
+  const bound = await request?.json<ManualDiscoverCollectionJob>();
+  const view = await position?.json<Position>();
+  if (!bound || !same(bound, owner) || !request?.etag || request.etag !== saved.request_etag ||
+      !plan?.etag || plan.etag !== saved.plan_etag || (position?.etag ?? null) !== saved.position_etag ||
+      (view?.cursor ?? 0) !== saved.cursor || (view?.offset ?? 0) !== 0) return false;
+  return cleanOriginBoundary(env, prefix, saved.cursor);
+}
+
 async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
   const prior = await env.CONTENT_BUCKET.get(ACTIVE_KEY);
   const owner = await prior?.json<ManualDiscoverCollectionJob>();
@@ -180,10 +220,17 @@ async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
     if (!prior.etag || !owner || !wellFormed(env, owner)) throw new Error("manual_active_unbound");
     const priorComplete = await env.CONTENT_BUCKET.get(runKey(owner) + "complete.json");
     if (!priorComplete) {
-      const lease = await env.CONTENT_BUCKET.get(runKey(owner) + "lease");
+      const ownerPrefix = runKey(owner);
+      const [lease, hold] = await Promise.all([
+        env.CONTENT_BUCKET.get(ownerPrefix + "lease"), env.CONTENT_BUCKET.get(ownerPrefix + "hold.json"),
+      ]);
       const workInFlight = lease && lease.customMetadata?.released !== "true" &&
         Date.now() - lease.uploaded.getTime() < LEASE_SECONDS * 1000;
-      if (resumeOpen(owner) || workInFlight) throw new Error("manual_day_already_running");
+      if (hold) {
+        if (!await terminalOriginHoldReleased(env, owner, prior.etag, hold, lease)) {
+          throw new Error("manual_terminal_checkpoint_unverified");
+        }
+      } else if (resumeOpen(owner) || workInFlight) throw new Error("manual_day_already_running");
     }
   }
   return !!await env.CONTENT_BUCKET.put(ACTIVE_KEY, JSON.stringify(job), {
@@ -264,7 +311,10 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   }
   const leaseKey = prefix + "lease";
   const lease = await acquireLease(env, leaseKey);
+  let originBoundary: { cursor: number; positionEtag: string | null } | undefined;
   try {
+    const global = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
+    if (!global || !same(global, job) || await bucket.get(prefix + "hold.json")) return "denied";
     if (!resumeOpen(job)) return "expired";
     const plan = await planCollection(env, prefix + "plan.json");
     const location = prefix + "position.json";
@@ -274,6 +324,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       { cursor: 0, offset: 0, acknowledged: 0, observed: 0, unsuccessful: 0, authorsAccepted: 0, authorsSkipped: 0 };
     if (!Number.isSafeInteger(position.cursor) || position.cursor < 0 || position.cursor > plan.entries.length ||
         !Number.isSafeInteger(position.offset) || position.offset < 0) throw new Error("invalid_manual_position");
+    if (position.offset === 0) originBoundary = { cursor: position.cursor, positionEtag: stored?.etag ?? null };
     const entry = plan.entries[position.cursor];
     if (!entry) {
       const edition = await bucket.get(PUBLISHED_READING_KEY);
@@ -342,16 +393,35 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   } catch (error) {
     if (error instanceof ManualOriginAuthorityDenied) {
       if (error.withdrawn) {
-        await bucket.put(prefix + "hold.json", JSON.stringify({
-          kind: "origin_authority_unavailable", held_at: stamp(),
-        }), createOnce);
+        // Authority was explicitly refused immediately before an unstarted
+        // origin. The existing leased cursor must also prove nothing at this
+        // boundary was captured or handed to the catalog queue.
+        const [owner, request, plan] = await Promise.all([
+          bucket.get(ACTIVE_KEY), bucket.get(prefix + "request.json"), bucket.get(prefix + "plan.json"),
+        ]);
+        const global = await owner?.json<ManualDiscoverCollectionJob>();
+        const bound = await request?.json<ManualDiscoverCollectionJob>();
+        if (!originBoundary || !owner?.etag || !global || !same(global, job) ||
+            !request?.etag || !bound || !same(bound, job) || !plan?.etag ||
+            !await cleanOriginBoundary(env, prefix, originBoundary.cursor)) {
+          throw new Error("manual_terminal_checkpoint_unverified");
+        }
+        const terminal: StopCheckpoint = {
+          kind: "origin_authority_unavailable", run_id: job.run_id, cursor: originBoundary.cursor,
+          request_etag: request.etag, plan_etag: plan.etag, position_etag: originBoundary.positionEtag,
+          active_etag: owner.etag, lease_etag: lease, held_at: stamp(),
+        };
+        if (!await bucket.put(prefix + "hold.json", JSON.stringify(terminal), createOnce)) {
+          throw new Error("manual_terminal_checkpoint_unverified");
+        }
+        return "held";
       }
       return "denied";
     }
     throw error;
   } finally {
     await bucket.put(leaseKey, "", {
-      onlyIf: { etagMatches: lease }, customMetadata: { released: "true" },
+      onlyIf: { etagMatches: lease }, customMetadata: { released: "true", released_from: lease },
     }).catch(() => undefined);
   }
 }

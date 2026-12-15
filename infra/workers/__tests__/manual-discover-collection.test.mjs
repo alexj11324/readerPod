@@ -190,13 +190,16 @@ test("older admitted plans reattest before new origins, never after revoked owne
     is_active:true,is_withdrawn:false,kind:"publisher",adapter:"rss"};
   t.mock.method(globalThis,"fetch",async input=>{
     const url=String(input.url||input);
-    const g=github(url,revoked?"9999":actor,job.issued_at);
+    const workflow=/\/runs\/(\d+)/.exec(url)?.[1];
+    const current=workflow && workflow!=="2012";
+    const timestamp=current ? new Date().toISOString().replace(/\.\d+Z$/,"Z") : job.issued_at;
+    const g=github(url,revoked&&!current?"9999":actor,timestamp);
     if(g){reads++;return g;}
     if(url.startsWith(env.BACKEND_ORIGIN)) return Response.json({sources:[source,
       {...source,slug:"second-source",name:"Second fixture journal",feed_url:feed+"?edition=second"},
     ]});
     assert.ok(url===feed || url===feed+"?edition=second");
-    assert.equal(reads,2);
+    if (!revoked) assert.equal(reads,2);
     crawls++;
     return new Response("<rss><channel><title>Fixture</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
   });
@@ -209,13 +212,39 @@ test("older admitted plans reattest before new origins, never after revoked owne
   assert.equal(plan.entries.length,2);
   t.mock.timers.setTime(now+16*60_000);
   revoked=true;
-  assert.equal(await runManualDiscoverCollection(env,job),"denied");
+  assert.equal(await runManualDiscoverCollection(env,job),"held");
   assert.equal(crawls,1);
   assert.equal(reads,3);
-  assert.equal((await (await bucket.get(prefix+"hold.json")).json()).kind,"origin_authority_unavailable");
+  const terminal=await bucket.get(prefix+"hold.json");
+  const saved=await terminal.json();
+  assert.equal(saved.kind,"origin_authority_unavailable");
+  assert.equal(saved.cursor,1);
   const count=queued.length;
   await resumeManualDiscoverCollection(env);
   assert.equal(queued.length,count);
+
+  const queuedPrior=prefix+"sent-0-0"; // Previously processed scope is preserved, never replayed by takeover.
+  await bucket.put(queuedPrior,"original checkpoint");
+  const evidence=await bucket.get(queuedPrior);
+  const nextTime=new Date().toISOString().replace(/\.\d+Z$/,"Z");
+  const next=request("2013",{issued_at:nextTime}), racer=request("2014",{issued_at:nextTime});
+  const currentLease=await bucket.get(prefix+"lease");
+  await bucket.put(prefix+"lease","unreleased witness");
+  await assert.rejects(runManualDiscoverCollection(env,next),/manual_terminal_checkpoint_unverified/);
+  assert.equal(crawls,1);
+  await bucket.put(prefix+"lease","",{customMetadata:currentLease.customMetadata});
+  const ambiguous=prefix+"sent-1-0";
+  await bucket.put(ambiguous,"outbox still pending");
+  await assert.rejects(runManualDiscoverCollection(env,next),/manual_terminal_checkpoint_unverified/);
+  await bucket.delete(ambiguous);
+  assert.equal(crawls,1);
+  const both=await Promise.allSettled([runManualDiscoverCollection(env,next),runManualDiscoverCollection(env,racer)]);
+  assert.equal(both.filter(result=>result.status==="fulfilled" && result.value==="advanced").length,1);
+  assert.equal(crawls,2);
+  assert.equal(await runManualDiscoverCollection(env,job),"denied");
+  assert.equal(crawls,2);
+  assert.strictEqual(await bucket.get(prefix+"hold.json"),terminal);
+  assert.strictEqual(await bucket.get(queuedPrior),evidence);
 });
 
 test("a planned author starts only after fresh owner proof and keeps its scheduled compatibility across midnight", async t=>{

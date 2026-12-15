@@ -3804,6 +3804,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         try {
           const outcome = await runManualDiscoverCollection(env, job, message.attempts);
           if (outcome === "denied") observeManualIntakeAdmission(job, message.attempts, "denied");
+          if (outcome === "held") observeManualIntakeAdmission(job, message.attempts, "terminal_origin_hold");
           message.ack();
         } catch (error) {
           if (error instanceof ManualOwnerProofPending) {
@@ -3817,7 +3818,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               message.retry({ delaySeconds: delay });
             }
           } else {
-            observeManualIntakeAdmission(job, message.attempts, "retrying_failure");
+            observeManualIntakeAdmission(job, message.attempts,
+              error instanceof Error && error.message === "manual_terminal_checkpoint_unverified"
+                ? "terminal_checkpoint_pending" : "retrying_failure");
             message.retry({ delaySeconds: 45 });
           }
         }

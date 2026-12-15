@@ -5,11 +5,14 @@ export async function inspectManualReceipt({ day, run, read }) {
     throw new Error("Expected exact protected UTC day and run UUID");
   }
   const prefix = `discover/manual-collection/v1/${day}/${run}/`;
-  const [request, plan, position, complete] = await Promise.all(["request","plan","position","complete"]
+  const [request, plan, position, complete, terminal] = await Promise.all(["request","plan","position","complete","hold"]
     .map(name => read(prefix + name + ".json")));
   if (!request) return {state:"not_verified_or_not_admitted", admitted:false, complete:false};
   if (request.day !== day || request.run_id !== run || request.kind !== "discover_manual_collect") {
     throw new Error("Mismatched protected receipt");
+  }
+  if (terminal && (complete || terminal.kind !== "origin_authority_unavailable" || terminal.run_id !== run)) {
+    throw new Error("Invalid terminal receipt");
   }
   if (!plan) return {state:"admitted_no_plan", admitted:true, complete:false};
   if (!Array.isArray(plan.entries) || plan.entries.some(x=>!["source","author"].includes(x.kind))) {
@@ -20,7 +23,7 @@ export async function inspectManualReceipt({ day, run, read }) {
     authors:plan.entries.filter(x=>x.kind==="author").length,
   };
   const receipt = complete ?? position;
-  if (!receipt) return {state:"planned_no_cursor",admitted:true,planned,complete:false};
+  if (!receipt) return {state:terminal ? "terminal_origin_hold" : "planned_no_cursor",admitted:true,planned,complete:false};
   for (const name of ["cursor","offset","acknowledged","observed","unsuccessful","authorsAccepted","authorsSkipped"]) {
     if (!Number.isSafeInteger(receipt[name]) || receipt[name]<0) throw new Error("Invalid receipt counters");
   }
@@ -32,7 +35,8 @@ export async function inspectManualReceipt({ day, run, read }) {
     throw new Error("Completion invariants disagree");
   }
   return {
-    state:complete ? "catalog_stage_complete" : "in_progress_or_held",admitted:true,planned,complete:Boolean(complete),
+    state:complete ? "catalog_stage_complete" : terminal ? "terminal_origin_hold" : "in_progress_or_held",
+    admitted:true,planned,complete:Boolean(complete),
     entriesReconciled:receipt.cursor,entriesRemaining:plan.entries.length-receipt.cursor,
     publisherCandidatesObserved:receipt.observed,publisherCandidatesAcknowledged:receipt.acknowledged,
     unsuccessfulEntries:receipt.unsuccessful,authorMetadataAccepted:receipt.authorsAccepted,
@@ -51,7 +55,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (!folder) throw new Error("Expected UTC day, protected run UUID and private receipt folder");
     const out = await inspectManualReceipt({day,run,read:async key=>{
       // Any storage read is an explicitly separate owner-approved GET.
-      // This command only validates the four expected local proof files.
+      // This command only validates the five expected local proof files.
       const leaf=key.split("/").at(-1);
       try {
         return JSON.parse(await readFile(resolve(folder,leaf),"utf8"));
