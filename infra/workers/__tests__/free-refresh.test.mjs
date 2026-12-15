@@ -23,7 +23,7 @@ test("free refresh requires directory, isolates bindings, resumes selective outb
     if (String(url).startsWith(env.BACKEND_ORIGIN)) {
       return Response.json({ sources: online ? [{
         slug: "fixture", name: "Fixture", domain: "fixture.example",
-        feed_url: "https://fixture.example/feed", topics: ["science"], is_active: true,
+        feed_url: "https://fixture.example/feed", topics: ["science"], is_active: true, is_withdrawn: false,
       }] : [] });
     }
     if (String(url) !== "https://fixture.example/feed") return new Response(null, { status: 304 });
@@ -44,7 +44,8 @@ test("free refresh requires directory, isolates bindings, resumes selective outb
   assert.equal([...store.keys()].some(k => k.startsWith("discover/daily-run/")), false);
 });
 
-function jevFixture(t) {
+function jevFixture(t, sourceStatus = { is_withdrawn: false }) {
+  const fetched = [];
   const store = new Map(), sent = [], calls = [], forbidden = [];
   const env = {
     WORKER_SHARED_SECRET: "test", BACKEND_ORIGIN: "https://backend.example",
@@ -79,13 +80,22 @@ function jevFixture(t) {
     if (/firecrawl|gateway\.ai\.cloudflare|typesafe\.ai/i.test(url)) forbidden.push(url);
     if (url.startsWith(env.BACKEND_ORIGIN)) return Response.json({ sources: [{
       slug: "fixture", name: "Fixture", domain: "fixture.example",
-      feed_url: "https://fixture.example/feed", topics: ["history"], is_active: true,
+      feed_url: "https://fixture.example/feed", topics: ["history"], is_active: true, ...sourceStatus,
     }] });
+    if (url === "https://fixture.example/feed") fetched.push(url);
     if (url !== "https://fixture.example/feed") return new Response(null, { status: 304 });
     return new Response("<rss><channel><item><title>The deep history of early stars and the origin of the universe</title><link>https://fixture.example/p/stars</link><author>Angela Smith</author></item></channel></rss>");
   });
-  return { env, store, sent, calls, forbidden };
+  return { env, store, sent, calls, forbidden, fetched };
 }
+
+test("a directory without an explicit withdrawal state cannot authorize a free or Jev refresh", async t => {
+  const { env, store, sent, calls, forbidden, fetched } = jevFixture(t, {});
+  await assert.rejects(runFreeRefresh(env, "missing"), /invalid_free_snapshot/);
+  await assert.rejects(runJevRefresh(env, "missing"), /invalid_jev_snapshot/);
+  assert.deepEqual([fetched, sent, calls, forbidden], [[], [], [], []]);
+  assert.equal([...store.keys()].some(k => k.endsWith("/snapshot.json") || k.endsWith("/complete.json")), false);
+});
 
 test("Jev refresh isolates paid calls, accounts once, and replays only its own selective outbox", async t => {
   const { env, store, sent, calls, forbidden } = jevFixture(t);

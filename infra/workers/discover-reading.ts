@@ -46,6 +46,8 @@ interface ReadingRequest {
   stage: "free" | "recovery" | "confirm";
   sourceDomain?: string;
   feedTrailingSlash?: boolean;
+  // A redirect is a new outbound request, not inherited permission.
+  beforeRedirect?: () => Promise<boolean>;
 }
 
 async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean, options?: ReadingRequest) {
@@ -68,6 +70,7 @@ async function fetchReviewedPage(url: string, env: DiscoverEnv, audit: boolean, 
       options?.stage === "free" ? firstParty : undefined);
     if (!next || evaluatePaywallPolicy(next.href, env).decision !== "open") break;
     await res.body?.cancel().catch(() => {});
+    if (options?.beforeRedirect && !(await options.beforeRedirect())) return { reason: "eligibility_changed" };
     current = next;
     res = await request(current.href);
   }

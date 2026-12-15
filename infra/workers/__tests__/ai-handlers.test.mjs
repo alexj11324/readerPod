@@ -14,7 +14,7 @@ import worker, {
   setClerkJwtVerifierForTests,
   verifyOptionalEdgeAuth,
 } from "../index.ts";
-import { handleClassifyArticle } from "../classify.ts";
+import { classifyArticleTopics } from "../classify.ts";
 import { handleCachedSttTranscribe } from "../stt-proxy.ts";
 import { sha256Hex } from "../integrations.ts";
 import {
@@ -1391,7 +1391,7 @@ ${normalizeCacheText(sourceText)}`);
     }
   });
 
-  it("handleClassifyArticle caches classification result in R2 on 2nd call", async () => {
+  it("internal public extraction classification caches in R2 on 2nd call", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     let fetchCalls = 0;
@@ -1410,30 +1410,17 @@ ${normalizeCacheText(sourceText)}`);
     };
 
     try {
-      const makeClassifyReq = () =>
-        new Request("https://api.readerpod.app/v1/articles/classify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: "Scaling Laws for Neural Language Models",
-            summary: "Empirical study of transformer compute budgets and loss curves.",
-          }),
-        });
-
-      const resp1 = await handleClassifyArticle(makeClassifyReq(), {
-        CF_AIG_TOKEN: "test-token",
-        CONTENT_BUCKET: bucket,
-      });
-      const data1 = await resp1.json();
+      const input = {
+        title: "Scaling Laws for Neural Language Models",
+        summary: "Empirical study of transformer compute budgets and loss curves.",
+      };
+      const env = { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket };
+      const data1 = await classifyArticleTopics(input, env);
       assert.equal(data1.status, "ok");
       assert.equal(data1.cached, false);
       assert.equal(fetchCalls, 1);
 
-      const resp2 = await handleClassifyArticle(makeClassifyReq(), {
-        CF_AIG_TOKEN: "test-token",
-        CONTENT_BUCKET: bucket,
-      });
-      const data2 = await resp2.json();
+      const data2 = await classifyArticleTopics(input, env);
       assert.equal(data2.status, "ok");
       assert.equal(data2.cached, true);
       assert.deepEqual(data2.tags, data1.tags);

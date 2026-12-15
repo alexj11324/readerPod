@@ -121,6 +121,9 @@ Legacy `r2_content_key` (`v<n>.json`) is retained strictly as an untouched rollb
 | `note` | `TEXT` | Default `''` | Optional article-level note (including save-time note) |
 | `progress_locator_id` | `VARCHAR(48)` | NULL | Last read `ContentBlock` or `TranscriptDocument` `locator_id` |
 | `progress_ratio` | `FLOAT` | `0.0`..`1.0` | Normalized scroll/reading progress |
+| read_completed | BOOLEAN | Nullable | Authoritative completion independent of mutable position |
+| read_revision | BIGINT | NULL projects as 0 | Compare and advance on explicit read or unread |
+| progress_observed_at | TIMESTAMPTZ | Nullable | Strictly monotonic accepted position/status time |
 | `saved_via` | `VARCHAR(24)` | `manual` \| `share_extension` \| `authorized_web` \| `rss` | Determines initial state (`rss` -> `inbox`; others -> `queue`) |
 | `import_status` | `VARCHAR(24)` | `queued` \| `processing` \| `ready` \| `fallback` \| `failed` | Async ingestion state surfaced in UI |
 | `idempotency_key` | `VARCHAR(128)` | NULL, INDEX | Deduplicates retried client/offline imports |
@@ -155,3 +158,7 @@ Stored in the shared App Group container so both `ReaderPodApp` and `ShareExtens
   Manual / Share Extension / Authorized Web ─────────► [ queue ]
 ```
 - Re-importing an existing `CanonicalArticle` already in `queue` or `archive` does NOT duplicate the row and preserves `tags`, `note`, `is_favorite`, `is_pinned`, and `progress_locator_id`.
+
+## Joined reading lifecycle
+
+Only an exact legacy ratio of 1 supplies completion when the authoritative flag is unset. The scope is the owner and actual save, not an address. Mark Read preserves position. Mark Unread resets position and locator. Do not fabricate a history timestamp from any of these fields.

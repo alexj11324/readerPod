@@ -635,6 +635,66 @@ SAMPLE_XWORKMIND_HTML = """<!doctype html><html><body>
 
 
 @pytest.mark.django_db
+def test_daily_source_seed_cannot_issue_or_restore_publisher_authority() -> None:
+    # First creation is lawful. Subsequent operator choices are not defaults.
+    seeded = seed_discover_v2_multi_category_sources()
+    held = [s for s in seeded if s.is_active and s.display_scope == DiscoverySource.DisplayScope.METADATA_AND_EXCERPT]
+    paused, withdrawn, restricted = held[:3]
+    for src in (paused, withdrawn, restricted):
+        src.is_active = src is restricted
+        src.is_withdrawn = src is withdrawn
+        src.display_scope = DiscoverySource.DisplayScope.METADATA_ONLY
+        src.daily_candidate_budget = 2
+        src.poll_interval_minutes = 3000
+        src.save()
+    expected = {row.pk: row.updated_at for row in (paused, withdrawn, restricted)}
+    for _ in range(2):
+        by_id = {row.pk: row for row in seed_discover_v2_multi_category_sources()}
+        assert len(by_id) == len(seeded)
+        assert not by_id[paused.pk].is_active
+        assert not by_id[withdrawn.pk].is_active and by_id[withdrawn.pk].is_withdrawn
+        assert by_id[restricted.pk].is_active
+        for pk, updated_at in expected.items():
+            assert by_id[pk].display_scope == DiscoverySource.DisplayScope.METADATA_ONLY
+            assert by_id[pk].daily_candidate_budget == 2
+            assert by_id[pk].poll_interval_minutes == 3000
+            assert by_id[pk].updated_at == updated_at
+
+    fetched: list[str] = []
+
+    def conditional(url: str, *_args: object) -> HttpConditionalResponse:
+        fetched.append(url)
+        return HttpConditionalResponse(status_code=304)
+
+    ledger = run_daily_discover_pipeline(
+        run_date="2026-01-02", sources=[by_id[pk] for pk in expected], fetcher=conditional, run_dedup=False,
+    )
+    assert fetched == [restricted.feed_url]
+    assert ledger.sources_skipped_inactive == 2
+
+
+@pytest.mark.django_db
+def test_daily_source_seed_still_honors_explicit_restrictions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from apps.discovery import supply
+
+    spec = next(s for s in supply.DISCOVER_V2_MULTI_CATEGORY_SOURCES if s.is_active and
+                s.display_scope == DiscoverySource.DisplayScope.METADATA_AND_EXCERPT)
+    monkeypatch.setattr(supply, "DISCOVER_V2_MULTI_CATEGORY_SOURCES", [spec])
+    original, = seed_discover_v2_multi_category_sources()
+    assert original.is_active and original.display_scope == spec.display_scope
+    blocked = replace(spec, is_active=False, display_scope=DiscoverySource.DisplayScope.METADATA_ONLY)
+    monkeypatch.setattr(supply, "DISCOVER_V2_MULTI_CATEGORY_SOURCES", [blocked])
+    tightened, = seed_discover_v2_multi_category_sources()
+    assert tightened.pk == original.pk and not tightened.is_active
+    assert tightened.display_scope == DiscoverySource.DisplayScope.METADATA_ONLY
+    monkeypatch.setattr(supply, "DISCOVER_V2_MULTI_CATEGORY_SOURCES", [spec])
+    restored, = seed_discover_v2_multi_category_sources()
+    assert not restored.is_active and restored.display_scope == DiscoverySource.DisplayScope.METADATA_ONLY
+
+
+@pytest.mark.django_db
 def test_daily_supply_24h_idempotency_xworkmind_podcasts_etag_and_zero_ai() -> None:
     seeded = seed_discover_v2_multi_category_sources()
     by_slug = {s.name: s for s in seeded}

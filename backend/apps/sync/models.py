@@ -172,7 +172,11 @@ class ReadingHistoryEvent(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     user = models.ForeignKey(UserProfile, on_delete=models.CASCADE, related_name="reading_history")
     library_item = models.ForeignKey(
-        LibraryItem, on_delete=models.CASCADE, related_name="reading_history"
+        LibraryItem, null=True, blank=True, on_delete=models.CASCADE, related_name="reading_history"
+    )
+    # Positive association only. Unversioned historical events remain unknown.
+    verified_article = models.ForeignKey(
+        CanonicalArticle, null=True, blank=True, on_delete=models.CASCADE, related_name="+"
     )
     event_type = models.CharField(max_length=24, choices=EventType.choices)
     locator_id = models.CharField(max_length=48, null=True, blank=True)

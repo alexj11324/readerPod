@@ -39,3 +39,24 @@ def feed_identity_key(raw_url: str) -> str:
     host = parsed.hostname.lower().removeprefix("www.")
     path = parsed.path.rstrip("/").lower()
     return f"{host}{path}"
+
+
+def directory_feed_key(raw_url: str) -> str:
+    """Positive byline binding, not the broader veto/overlap key above."""
+    try:
+        value = urlsplit((raw_url or "").strip())
+        if (
+            value.scheme not in {"http", "https"} or not value.hostname
+            or value.username is not None or value.password is not None
+        ):
+            return ""
+        port = value.port
+        default_port = 443 if value.scheme == "https" else 80
+        host = value.hostname.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        suffix = "" if port is None or port == default_port else f":{port}"
+        path = value.path.rstrip("/") or "/"
+        return f"{value.scheme}://{host}{suffix}{path}" + (f"?{value.query}" if value.query else "")
+    except ValueError:
+        return ""

@@ -103,7 +103,8 @@ User (1) ──┬──< (N) SyncDevice
 | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | PK | Client-generated UUID (append-only, idempotent) |
 | `user_id` | `UUID` | NOT NULL, INDEX | |
-| `library_item_id` | `UUID` | FK -> `LibraryItem`, NOT NULL | |
+| library_item_id | UUID | FK → LibraryItem, NULL | Require exact save when saved. No synthetic record for unsaved public work. |
+| verified_article_id | UUID | FK → CanonicalArticle, NULL | Positively verified current work. Legacy rows remain NULL. |
 | `event_type` | `VARCHAR(24)` | NOT NULL | `opened` \| `read_session` \| `completed` \| `listened_session` |
 | `locator_id` | `VARCHAR(48)` | NULL | Position at session end |
 | `duration_seconds` | `INTEGER` | Default `0` | |
@@ -159,5 +160,10 @@ Extends `001`'s `GRDB.swift` database with:
 | `Highlight` | Additive by client UUID; overlapping ranges coexist; `deleted_at` tombstone | Zero highlight loss |
 | `LibraryItem.tags` | Tombstone-aware set union (add-wins on concurrent add/remove) | Zero unintended tag drop |
 | `LibraryItem.state`, `is_pinned`, `is_favorite`, `queue_order` | Field-level LWW using `(clamped_client_ts, device_id)` | Deterministic convergence |
-| `ReadingProgress` / `ListeningProgress` | Explicit seek (`is_explicit_seek: true`) wins by timestamp; otherwise furthest progress wins for active sessions | No stale regression |
-| `ReadingHistoryEvent` | Append-only by UUID | Zero history loss |
+| ReadingProgress | Strictly newer non-future observation and current revision. Seek may move back, not reset completion. | Reconcile stale or ambiguous commands |
+| `ListeningProgress` | Explicit seek (`is_explicit_seek: true`) wins by timestamp; otherwise furthest progress wins for active sessions | No stale regression |
+| ReadingHistoryEvent | Append once by session UUID. Retry never updates observation time. | Unverified legacy events cannot supply verified chronology |
+
+## Joined reading lifecycle
+
+Only verified sessions populate recent_read. Use the latest occurrence then UUID descending per work, scoped to one owner. Bind continuation to the private stream revision and an opaque preceding event boundary; a shifted prefix returns 409. A null save is JSON null, not a literal string. Existing deletion cascades remain unchanged. Archive is not deletion. The local outbox retains its originating owner and stable identities across retries.

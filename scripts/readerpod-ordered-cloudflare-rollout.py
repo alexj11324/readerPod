@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Held protected ReaderPod default-scheduler orchestration; never apply implicitly."""
+import argparse,json,os,re,secrets,sys,time,urllib.error,urllib.request
+from datetime import datetime
+from pathlib import Path
+import importlib.util
+P=Path(__file__).with_name("readerpod-paired-rollout-gate.py")
+spec=importlib.util.spec_from_file_location("pair_gate",P)
+gate=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+A=gate.ACCOUNT
+APP=gate.APP
+WORKER=gate.WORKER
+APIPREFIX="https://api.cloudflare.com/client/v4/accounts/"+A
+OPERATOR_HOST="api.getreaderpod.app"
+IMAGE_PREFIX="registry.cloudflare.com/"+A+"/"+APP+"@"
+
+class Fatal(RuntimeError): pass
+def require(p,m):
+    if not p:raise Fatal(m)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*a,**k):return None
+
+def cf(method,path,body=None):
+    require(method in ("GET","POST") and path.startswith("/"),"unsupported CF method/path")
+    require(not any(x in path for x in ("..","?","#","\r","\n")),"invalid API path")
+    tail=path.split("/")
+    require(path in (f"/workers/scripts/{WORKER}/deployments","/containers/applications")
+            or (len(tail) in (4,5) and tail[:3]==["","containers","applications"] and gate.VERSION.fullmatch(tail[3])
+                and (len(tail)==4 or tail[4] in ("rollouts","instances-v2"))),"API scope mismatch")
+    if method=="POST":require(len(tail)==5 and tail[4]=="rollouts","mutations limited to scoped Container scheduler")
+    token=os.environ.get("CLOUDFLARE_API_TOKEN","")
+    require(token and "\n" not in token and "\r" not in token,"missing protected operator token")
+    req=urllib.request.Request(APIPREFIX+path,data=json.dumps(body).encode() if body is not None else None,
+       headers={"Authorization":"Bearer "+token,"Accept":"application/json","Content-Type":"application/json"},
+       method=method)
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open(req,timeout=16) as reply:
+            require(reply.status==(201 if method=="POST" else 200),"unexpected CF status")
+            raw=reply.read(2_000_001)
+    except urllib.error.HTTPError as e:
+        raise Fatal("CF scoped control returned HTTP "+str(e.code)) from None
+    require(len(raw)<=2_000_000,"unbounded CF inventory")
+    d=json.loads(raw)
+    require(d.get("success") is True,"CF did not accept scoped call")
+    paging=d.get("result_info") or {}
+    require(paging.get("total_pages",1)<=1 and not paging.get("cursor"),"must implement full inventory before mutation")
+    return d["result"]
+
+def active_deployment(deployments):
+    require(isinstance(deployments, list) and bool(deployments), "missing observed Worker deployments")
+    ranked = []
+    for deployment in deployments:
+        created = deployment.get("created_on")
+        require(isinstance(created, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", created),
+                "invalid Worker deployment clock")
+        ranked.append((datetime.fromisoformat(created.replace("Z", "+00:00")), deployment))
+    newest = max(t for t, _ in ranked)
+    selected = [row for t, row in ranked if t == newest]
+    require(len(selected) == 1, "ambiguous latest Worker deployment")
+    return selected[0]
+
+def authority(get):
+    apps=get("GET","/containers/applications")
+    require(isinstance(apps,list),"unexpected app inventory")
+    matched=[x for x in apps if x.get("name")==APP]
+    require(len(matched)==1,"exact production Container name must be unique")
+    identifier=matched[0].get("id","")
+    require(gate.VERSION.fullmatch(identifier),"invalid app UUID")
+    path="/containers/applications/"+identifier
+    app=get("GET",path)
+    require(app.get("id")==identifier and app.get("name")==APP and app.get("scheduling_policy")=="default","not exact scheduler-backed app")
+    configured=app.get("configuration",{}).get("image","")
+    require(configured.startswith(IMAGE_PREFIX) and gate.DIGEST.fullmatch(configured[len(IMAGE_PREFIX):]),"unexpected previous image repository/digest")
+    d=get("GET",f"/workers/scripts/{WORKER}/deployments")
+    deployed=active_deployment(d.get("deployments"))
+    v=deployed["versions"]
+    require(len(v)==1 and v[0]["percentage"]==100 and gate.VERSION.fullmatch(v[0]["version_id"]),"unexpected split Worker fleet")
+    return path,app,deployed
+
+def snapshot(get):
+    path,app,w=authority(get)
+    return {"account_id":A,"worker":WORKER,"app_path":path,"worker_version":w["versions"][0]["version_id"],
+       "container_image":app["configuration"]["image"],"active_rollout_id":app.get("active_rollout_id")}
+
+def rollout_body(before,plan,stage,change):
+    require(re.fullmatch(r"[A-Za-z0-9._-]{8,56}",change) and plan.get("change_id")==change,"approved manifest change ID required")
+    require(before["active_rollout_id"] is None,"another Container rollout is active")
+    expected=plan["expected_worker_in_phase"]
+    require(before["worker_version"]==expected,"unexpected Worker before image mutation")
+    source=plan["from_digest"]
+    out=plan["to_digest"]
+    require(gate.DIGEST.fullmatch(source) and gate.DIGEST.fullmatch(out) and source!=out,"invalid protected digest transition")
+    require(before["container_image"]==IMAGE_PREFIX+source,"current image changed after protected snapshot")
+    require(plan["app_path"]==before["app_path"] and plan["account_id"]==A and plan["worker_name"]==WORKER,"manifest scope mismatch")
+    require(stage in ("django-first","rollback-django"),"wrong rollout phase")
+    return {"description":"ReaderPod protected "+stage+" "+change,"strategy":"rolling","kind":"full_auto",
+            "step_percentage":100,"target_configuration":{"image":IMAGE_PREFIX+out}}
+
+def operator_proof(nonce,expected_host=OPERATOR_HOST):
+    require(expected_host==OPERATOR_HOST,"operator route host must be existing production ingress")
+    key=os.environ.get("RELEASE_VERIFY_SECRET","")
+    require(re.fullmatch(r"[a-f0-9]{64}",key),"missing ephemeral operator proof transport")
+    req=urllib.request.Request("https://"+expected_host+"/v1/ops/release-ready?nonce="+nonce,
+       headers={"X-ReaderPod-Release-Verify":key,"Accept":"application/json"})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open(req,timeout=45) as r:
+            require(r.status==200 and r.headers.get("Cache-Control")=="private, no-store","not private readiness")
+            raw=r.read(4097)
+    except urllib.error.HTTPError as e:
+        raise Fatal("protected route not ready HTTP "+str(e.code)) from None
+    require(len(raw)<=4096,"oversize proof")
+    return json.loads(raw)
+
+def verify(plan,get=cf,probe=operator_proof):
+    path,a,w=authority(get)
+    require(plan["app_path"]==path,"protected Container UUID changed")
+    now=secrets.token_hex(16)
+    proof=probe(now)
+    # Fetch actual application/Worker/instance state after the live nonce response.
+    follow,b,q=authority(get)
+    require(path==follow and a["configuration"]["image"]==b["configuration"]["image"] and w["versions"]==q["versions"],
+       "pair shifted during proof")
+    inventory=get("GET",follow+"/instances-v2")
+    return gate.evaluate(plan,gate.normalize(A,WORKER,q,b,inventory),proof,now)
+
+def apply(change,plan,stage,get=cf):
+    # Only a protected production workflow with owner-approved deployment inputs
+    # may call this; never decide from a public fixture or opt-out shell.
+    require(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("READERPOD_PROTECTED_RELEASE")=="production-approved",
+       "mutation allowed only in reviewed protected CI job")
+    snap=snapshot(get)
+    body=rollout_body(snap,plan,stage,change)
+    out=get("POST",snap["app_path"]+"/rollouts",body)
+    require(gate.VERSION.fullmatch(out.get("id","")),"expected exact rollout receipt")
+    return {"rollout_id":out["id"],"before":snap,"requested_image":body["target_configuration"]["image"]}
+
+def selftest():
+    cid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    w0="eeeeeeee-ffff-1111-2222-333333333333"
+    old="sha256:"+"3"*64; digest="sha256:"+"d"*64
+    path="/containers/applications/"+cid; trace=[]
+    application={"id":cid,"name":APP,"scheduling_policy":"default","configuration":{"image":IMAGE_PREFIX+digest}}
+    deployment={"created_on":"2026-12-14T10:44:22.087491Z","versions":[{"version_id":w0,"percentage":100}]}
+    old_deployment={"created_on":"2026-12-13T02:12:47Z","versions":[{"version_id":"1"*32,"percentage":100}]}
+    assert active_deployment([deployment, old_deployment]) == deployment
+    assert active_deployment([old_deployment, deployment]) == deployment
+    try:active_deployment([deployment, deployment]);assert False
+    except Fatal:pass
+    plan=dict(change_id="RPOD-release-verified",account_id=A,worker_name=WORKER,app_path=path,source="a"*40,worker_version=w0,artifact_id="e"*64,
+              migration_leaf_digest="sha256:"+"c"*64,container_digest=digest,from_digest=old,to_digest=digest,expected_worker_in_phase=w0)
+    def read(method,p):
+        assert method=="GET"
+        trace.append(p)
+        if p=="/containers/applications":return [application]
+        if p==path:return application
+        if p==path+"/instances-v2":return [{"image":IMAGE_PREFIX+digest,"status":{"state":"running"}}]
+        return {"deployments":[old_deployment,deployment]}
+    def probe(n):return dict(nonce=n,workerVersion=w0,djangoSource=plan["source"],djangoArtifact=plan["artifact_id"],
+                migrationLeafDigest=plan["migration_leaf_digest"],pendingMigrations=0,dbVendor="postgresql")
+    baseline={**snapshot(read),"container_image":IMAGE_PREFIX+old}
+    payload=rollout_body(baseline,plan,"django-first","RPOD-release-verified")
+    assert payload["target_configuration"]=={"image":IMAGE_PREFIX+digest} and payload["step_percentage"]==100
+    assert verify(plan,read,probe)["container_digest"]==digest
+    for k,v in (("worker_version","other"),("active_rollout_id","existing"),("container_image",IMAGE_PREFIX+digest)):
+        try:rollout_body({**baseline,k:v},plan,"django-first","RPOD-release-verified");assert False
+        except Fatal:pass
+    try:verify(plan,read,lambda n:{**probe(n),"djangoArtifact":None});assert False
+    except ValueError:pass
+    assert all(p != path+"/rollouts" for p in trace)
+    print("D/W protected plan PASS: exact old digest/Worker changed-state refusals, live running-digest + nonce, no API writes in fixture")
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("operation",choices=("self-test","snapshot","render-rollout","apply-rollout","verify"))
+    p.add_argument("--plan",type=Path);p.add_argument("--change");p.add_argument("--phase",choices=("django-first","rollback-django"))
+    x=p.parse_args()
+    try:
+        if x.operation=="self-test":return selftest()
+        if x.operation=="snapshot":return print(json.dumps(snapshot(cf)))
+        require(x.plan,"missing protected plan")
+        plan=json.loads(x.plan.read_text())
+        if x.operation=="verify":return print(json.dumps(verify(plan)))
+        require(x.phase and x.change,"explicit rollout approval inputs missing")
+        if x.operation=="render-rollout":
+            return print(json.dumps(rollout_body(snapshot(cf),plan,x.phase,x.change)))
+        return print(json.dumps(apply(x.change,plan,x.phase)))
+    except (Fatal,ValueError,KeyError,TypeError,OSError) as e:
+        # Documented exceptions are controlled text; never print any request/header.
+        raise SystemExit("ReaderPod protected pair hold: "+str(e))
+if __name__=="__main__":main()

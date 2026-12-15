@@ -47,6 +47,7 @@ function assessed(summary = "", depth = 2.6, standalone = 0.9) {
   const decision = evaluateDiscoverArticleJevAnswers(answers, {hasSummary: !!summary});
   return {
     canonical_url:url, source_domain:"aeon.co", source_slug:"aeon", source_name:"Aeon", content_kind:"article",
+    daily_feed_key:createHash("sha256").update(JSON.stringify(["https://aeon.co/feed.rss","aeon.co","rss"])).digest("hex"),
     title,summary,jev_assessed:true,jev_assessed_at:new Date().toISOString(),jev_intel_version:JEV_ARTICLE_INTEL_VERSION,
     jev_triage_action:decision.triageAction, jev_content_format:decision.contentFormat,
     jev_standalone_prob:decision.standaloneProbability,jev_composite_score:decision.compositeScore,jev_answers:answers,
@@ -480,4 +481,22 @@ test("a plain-text 429 stops balance checks and preserves the real status withou
   const report=f.store.get(prefix+"balances.json");
   assert.deepEqual((await report.json()).results,[{slot:0,status:429,remaining:null,plan:null}]);
   assert.doesNotMatch(report.value,/provider private diagnostic/);
+});
+
+for(const stage of ["legacy", "cached", "conditional", "changed"])
+test("operator recovery reuses the same enrollment gate, not a prior approval: "+stage,async t=>{
+  const f=setup(t);
+  if(stage==="legacy"){
+    delete f.item.daily_feed_key;
+    f.catalog();
+  } else if(stage==="cached"){
+    f.directory=()=>Response.json({sources:[f.source]},{headers:{"CF-Cache-Status":"HIT"}});
+  } else if(stage==="conditional"){
+    f.directory=()=>new Response(null,{status:304});
+  } else {
+    f.source.feed_url="https://aeon.co/other.rss";
+  }
+  await f.run();
+  assert.equal(f.calls.length,0);
+  assert.equal(f.origins.length,0);
 });

@@ -1016,20 +1016,10 @@ _BIBLIOGRAPHY_BATCH_SIZE = 250
 
 def editorial_candidates():
     # The service imports registry helpers for ordinary Discover reads.
-    from apps.discovery.service import _active_discover_base_qs
+    from apps.discovery.service import _public_discover_inventory_qs
 
     manual = ArticleDecision.objects.filter(catalog_item_id=OuterRef("pk"), manually_overridden=True)
-    return (
-        _active_discover_base_qs()
-        .select_related(None)
-        .filter(~Exists(manual))
-        .filter(Q(source__isnull=True) | Q(source__is_active=True, source__is_withdrawn=False))
-        .filter(rights_state__in=[
-            CatalogItem.RightsState.METADATA_ONLY,
-            CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL,
-            CatalogItem.RightsState.PARTIAL_PREVIEW,
-        ])
-    )
+    return _public_discover_inventory_qs().select_related(None).filter(~Exists(manual))
 
 
 @transaction.atomic

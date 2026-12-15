@@ -6,6 +6,10 @@ from django.db.models.functions import Now
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
+from apps.discovery.viewport_history_models import (  # noqa: F401
+    DiscoverViewportFact,
+    DiscoverViewportScope,
+)
 from apps.library.models import CanonicalArticle
 
 # Author/media bibliography ingestion is an independent bounded retention channel. It is
@@ -326,6 +330,9 @@ class UserSignal(models.Model):
     )
     event_type = models.CharField(max_length=24, choices=EventType.choices)
     dwell_seconds = models.PositiveIntegerField(null=True, blank=True)
+    # A first-party, currently published full body was verified for this
+    # measured reading. NULL is unknown; never an article-display permission.
+    published_body_verified = models.BooleanField(null=True, editable=False)
     is_anomaly_flagged = models.BooleanField(default=False, db_index=True)
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 

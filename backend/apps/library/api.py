@@ -37,12 +37,19 @@ from apps.extraction.security import (
 )
 from apps.library.import_processing import article_has_stored_content, mark_import_job_extracted
 from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.reading import (
+    ProgressConflict,
+    apply_reading_change,
+    completed_items,
+    completion_fields,
+)
 from apps.library.storage import (
     TenantIsolationError,
     article_content_repo,
     assert_can_read_article,
     content_store,
 )
+from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
 
 router = Router(tags=["library"])
 
@@ -124,6 +131,8 @@ class LibraryItemSchema(Schema):
     note: str
     progress_locator_id: str | None = None
     progress_ratio: float
+    is_completed: bool
+    read_revision: int
     saved_via: SavedViaLiteral
     import_status: ImportStatusLiteral
     saved_at: datetime
@@ -208,7 +217,9 @@ class UpdateLibraryItemRequestSchema(Schema):
     tags: list[str] | None = None
     note: str | None = Field(default=None, max_length=4000)
     progress_locator_id: str | None = None
-    progress_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    progress_ratio: float | None = Field(default=None, ge=0.0, le=1.0, strict=True)
+    read_action: Literal["mark_read", "mark_unread"] | None = None
+    read_revision: int | None = Field(default=None, ge=0, strict=True)
 
 
 class BulkLibraryActionRequestSchema(Schema):
@@ -573,6 +584,7 @@ def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
         note=item.note or "",
         progress_locator_id=item.progress_locator_id,
         progress_ratio=item.progress_ratio,
+        **completion_fields(item),
         saved_via=item.saved_via,  # type: ignore[arg-type]
         import_status=item.import_status,  # type: ignore[arg-type]
         saved_at=item.saved_at,
@@ -863,11 +875,11 @@ def list_library_items(
     if favorite is not None:
         qs = qs.filter(is_favorite=favorite)
     if read_status == "unread":
-        qs = qs.filter(progress_ratio__lte=0.0)
+        qs = qs.exclude(completed_items()).filter(progress_ratio__lte=0.0)
     elif read_status == "in_progress":
-        qs = qs.filter(progress_ratio__gt=0.0, progress_ratio__lt=1.0)
+        qs = qs.exclude(completed_items()).filter(progress_ratio__gt=0.0)
     elif read_status == "read":
-        qs = qs.filter(progress_ratio__gte=1.0)
+        qs = qs.filter(completed_items())
 
     items = list(qs)
 
@@ -963,16 +975,23 @@ def bulk_update_library_items(request: Any, payload: BulkLibraryActionRequestSch
 
 @router.patch(
     "/items/{item_id}",
-    response={200: LibraryItemSchema, 404: ErrorResponseSchema},
+    response={200: LibraryItemSchema, 404: ErrorResponseSchema, 409: ErrorResponseSchema},
     operation_id="updateLibraryItem",
 )
+@transaction.atomic
 def update_library_item(request: Any, item_id: UUID, payload: UpdateLibraryItemRequestSchema):
     user = _get_current_user(request)
-    item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
+    fields_set = payload.model_fields_set
+    if fields_set & {"read_action", "progress_ratio", "progress_locator_id"}:
+        lock_change_stream(user)
+    item = (
+        LibraryItem.objects.select_for_update(of=("self",))
+        .select_related("article").filter(id=item_id, user=user).first()
+    )
     if item is None:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
 
-    fields_set = payload.model_fields_set
+    before = reading_projection(item)
     update_fields: list[str] = []
 
     if "state" in fields_set and payload.state is not None:
@@ -1004,16 +1023,16 @@ def update_library_item(request: Any, item_id: UUID, payload: UpdateLibraryItemR
         item.note = payload.note
         update_fields.append("note")
 
-    if "progress_locator_id" in fields_set:
-        item.progress_locator_id = payload.progress_locator_id
-        update_fields.append("progress_locator_id")
-
-    if "progress_ratio" in fields_set and payload.progress_ratio is not None:
-        item.progress_ratio = payload.progress_ratio
-        update_fields.append("progress_ratio")
+    try:
+        update_fields.extend(apply_reading_change(
+            item, payload.model_dump(exclude_unset=True), positional=True,
+        ))
+    except ProgressConflict as exc:
+        return Status(409, ErrorResponseSchema(code=str(exc), message="Reload this item and try again."))
 
     if update_fields:
         item.save(update_fields=update_fields)
+        append_direct_progress(item, before)
 
     return Status(200, _serialize_library_item(item))
 

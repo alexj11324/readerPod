@@ -680,3 +680,82 @@ def test_import_ignores_untrusted_preextracted_content_without_worker_secret(
     assert body["library_item"]["article"]["title"] != "Spoofed Title"
     item_id = body["library_item"]["id"]
     assert auth_client.get(f"/v1/library/items/{item_id}/content", **_headers("tok-alice")).status_code == 404
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("push", "pull"),
+    [("/v1/sync", "/v1/sync/sync"), ("/v1/sync/sync", "/v1/sync")],
+)
+def test_root_sync_queue_retry_and_second_device(auth_client, users, push, pull):
+    """Exercise the mounted API, not a detached Router test double (D-Q02)."""
+    article = CanonicalArticle.objects.create(
+        source_type="web", canonical_url="https://example.org/sync-queue",
+        url_hash="d" * 64, source_domain="example.org", title="Synthetic saved essay",
+    )
+    item = LibraryItem.objects.create(
+        user=users["alice"], article=article, state="queue", note="Preserve me",
+        tags=["science"], progress_ratio=0.45, progress_locator_id="paragraph7",
+    )
+    phone, tablet = auth_client, Client()
+    paths = phone.get("/v1/openapi.json").json()["paths"]
+    for name in ("push", "pull", "snapshot"):
+        assert f"/v1/sync/{name}" in paths
+        assert f"/v1/sync/sync/{name}" not in paths
+    alice = _headers("tok-alice")
+    second_query = {"cursor": 0, "device_id": "test-tablet"}
+    for prefix in (push, pull):
+        assert phone.post(f"{prefix}/push", data={}, content_type="application/json").status_code == 401
+        assert phone.get(f"{prefix}/pull", second_query).status_code == 401
+        assert phone.get(f"{prefix}/snapshot", {"entity_type": "library_item"}).status_code == 401
+
+    def write(prefix, token, mutation_id, state):
+        response = phone.post(
+            f"{prefix}/push",
+            data={
+                "device_id": "test-phone", "platform": "ios", "app_version": "1.0",
+                "mutations": [{
+                    "mutation_id": mutation_id, "entity_type": "library_item",
+                    "entity_id": str(item.id), "operation": "upsert",
+                    "client_ts": "2026-12-14T11:00:00Z", "payload": {"state": state},
+                }],
+            },
+            content_type="application/json",
+            **_headers(token),
+        )
+        assert response.status_code == 200
+        return response.json()["results"][0]
+
+    mutation = "a1a1a1a1-abcd-41aa-addd-000000000001"
+    assert write(push, "tok-bob", mutation, "archive")["status"] == "rejected"
+    original = write(push, "tok-alice", mutation, "archive")
+    assert original["status"] == "applied"
+    item.refresh_from_db()
+    first_archive = item.archived_at
+    assert first_archive is not None
+    # Simulate a dropped acknowledgement: retry the *same* command via the other route.
+    retry = write(pull, "tok-alice", mutation, "archive")
+    assert retry["status"] == "duplicate_ignored"
+    assert retry["server_seq"] == original["server_seq"]
+    item.refresh_from_db()
+    assert item.archived_at == first_archive
+    refreshed = phone.get("/v1/library/items", {"state": "archive"}, **alice)
+    assert [row["id"] for row in refreshed.json()["items"]] == [str(item.id)]
+    first_page = tablet.get(f"{pull}/pull", second_query, **alice).json()
+    assert [(row["entity_id"], row["payload"]["state"]) for row in first_page["changes"]] == [
+        (str(item.id), "archive")
+    ]
+    snap = tablet.get(f"{pull}/snapshot", {"entity_type": "library_item"}, **alice)
+    assert [row["state"] for row in snap.json()["items"]] == ["archive"]
+    assert tablet.get(f"{pull}/pull", second_query, **_headers("tok-bob")).json()["changes"] == []
+    second_query["cursor"] = first_page["next_cursor"]
+    assert tablet.get(f"{pull}/pull", second_query, **alice).json()["changes"] == []
+    requeue = write(push, "tok-alice", "a1a1a1a1-abcd-41aa-addd-000000000002", "queue")
+    assert requeue["status"] == "applied"
+    assert write(push, "tok-alice", mutation, "archive")["status"] == "duplicate_ignored"
+    final = tablet.get(f"{pull}/pull", second_query, **alice).json()["changes"]
+    assert [row["payload"]["state"] for row in final] == ["queue"]
+    item.refresh_from_db()
+    assert item.state == "queue" and item.archived_at is None
+    assert item.note == "Preserve me" and item.tags == ["science"]
+    assert item.progress_ratio == 0.45 and item.progress_locator_id == "paragraph7"

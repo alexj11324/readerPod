@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from django.db.models import Case, CharField, F, Q, When, Window
+from django.db.models import Case, CharField, F, Q, QuerySet, When, Window
 from django.db.models.functions import Lower, RowNumber, Substr
 from django.utils import timezone
 from ninja import Schema
@@ -31,16 +32,27 @@ from apps.library.models import CanonicalArticle
 _PAGE_SIZE = 250
 
 
-class ReadingCandidateRequest(Schema):
+class _PublicReadingWindow(Schema):
     model_config = ConfigDict(extra="forbid")
 
-    lane: Literal["recent", "priority", "archive", "verify"]
     cursor: str = Field(default="", max_length=36)
     limit: int = Field(default=100, ge=1, le=_PAGE_SIZE, strict=True)
-    ids: list[UUID] = Field(default_factory=list, max_length=_PAGE_SIZE)
     exclude_domains: list[Annotated[str, Field(max_length=253)]] = Field(
         default_factory=list, max_length=100
     )
+
+    @model_validator(mode="after")
+    def check_window(self) -> Self:
+        if self.cursor and str(UUID(self.cursor)) != self.cursor:
+            raise ValueError("Expected a canonical UUID cursor.")
+        if any(not publisher_domain(domain) for domain in self.exclude_domains):
+            raise ValueError("Expected bare domain names.")
+        return self
+
+
+class ReadingCandidateRequest(_PublicReadingWindow):
+    lane: Literal["recent", "priority", "archive", "verify"]
+    ids: list[UUID] = Field(default_factory=list, max_length=_PAGE_SIZE)
     limited_domains: list[Annotated[str, Field(max_length=253)]] = Field(
         default_factory=list, max_length=50
     )
@@ -54,11 +66,9 @@ class ReadingCandidateRequest(Schema):
             raise ValueError("IDs are only accepted for verification.")
         if self.lane == "recent" and self.cursor:
             raise ValueError("Recent arrivals do not accept a continuation.")
-        if self.cursor and str(UUID(self.cursor)) != self.cursor:
-            raise ValueError("Expected a canonical UUID cursor.")
         if self.limited_domains and self.lane != "recent":
             raise ValueError("Only recent reviews accept limited domains.")
-        for domain in (*self.exclude_domains, *self.limited_domains):
+        for domain in self.limited_domains:
             if not publisher_domain(domain):
                 raise ValueError("Expected bare domain names.")
         return self
@@ -161,10 +171,10 @@ def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
     )
 
 
-def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidatePage:
-    """Verification and discovery share the same fail-closed eligibility checks."""
-    now = timezone.now()
-    cutoff = now - timedelta(days=7)
+def _public_reading_rows(
+    payload: _PublicReadingWindow, now: datetime
+) -> tuple[QuerySet[CatalogItem], set[str]]:
+    """All lanes and shadow inventory must start from the same public safeguards."""
     excluded = (
         set(get_extraction_blocklist_domains(payload.exclude_domains)) | KNOWN_PAYWALLED_DOMAINS
     )
@@ -190,6 +200,144 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
         .exclude(Q(source_domain="substack.com") | Q(source_domain__endswith=".substack.com"))
         .filter(Q(quality_score__isnull=True) | Q(quality_score__range=(0.0, 1.0)))
     )
+    return rows, excluded
+
+
+def _full_reading_rows(
+    window: _PublicReadingWindow, now: datetime,
+) -> tuple[QuerySet[CatalogItem], set[str]]:
+    """Keep lawful previews in the metadata catalog, never as full-read verification."""
+    rows, excluded = _public_reading_rows(window, now)
+    return rows.exclude(
+        Q(rights_state=CatalogItem.RightsState.PARTIAL_PREVIEW)
+        | Q(article__access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW)
+    ), excluded
+
+
+def _inventory_through(value: datetime, now: datetime) -> datetime:
+    if timezone.is_naive(value) or value > now:
+        raise ValueError("Discovery watermark must be an observed timezone-aware instant.")
+    return value
+
+
+class InventoryCoveragePage(Schema):
+    """Private aggregate and opaque progress only. Distinct from a serving count."""
+
+    scanned: int
+    next_cursor: str
+    counts: dict[str, int]
+
+
+def _first_hold(row: dict, now: datetime) -> str:
+    """Explain an excluded public metadata row without authorizing it."""
+    if row["content_kind"] != CatalogItem.ContentKind.ARTICLE:
+        return "other_kind"
+    if row["canonical_duplicate_of_id"]:
+        return "duplicate"
+    if row["is_dead_link"] or row["is_suppressed"]:
+        return "dead_or_hidden"
+    if not row["source__is_active"] or row["source__is_withdrawn"]:
+        return "inactive_source"
+    if row["rights_state"] not in (
+        CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL, CatalogItem.RightsState.METADATA_ONLY,
+    ) or row["article__access_state"] not in (
+        CanonicalArticle.AccessState.PUBLIC_FULL, CanonicalArticle.AccessState.METADATA_ONLY,
+    ):
+        return "rights_or_access_hold"
+    if row["triage_action"] != CatalogItem.TriageAction.PASS:
+        return "triage_hold"
+    if row["published_at"] and row["published_at"] > now:
+        return "not_yet_published"
+    return "other_editorial_or_provenance_hold"
+
+
+def _review_window(
+    window: _PublicReadingWindow, now: datetime, through: datetime, after: datetime | None = None,
+) -> tuple[list[dict], ReadingCandidatePage]:
+    # Select the bounded ownerless keyset BEFORE the larger editorial joins.
+    # A run of withheld records still consumes budget and advances progress.
+    span = Q(discovered_at__lte=through)
+    if after is not None:
+        span &= Q(discovered_at__gt=after)
+    public = CatalogItem.objects.filter(
+        span,
+        article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        article__owner_user__isnull=True,
+    )
+    if window.cursor:
+        public = public.filter(pk__gt=window.cursor)
+    page = list(public.order_by("pk").values(
+        "id", "content_kind", "canonical_duplicate_of_id", "is_dead_link", "is_suppressed",
+        "source__is_active", "source__is_withdrawn", "rights_state", "article__access_state",
+        "triage_action", "published_at",
+    )[: window.limit + 1])
+    next_cursor = str(page[window.limit - 1]["id"]) if len(page) > window.limit else ""
+    page = page[:window.limit]
+    items: list[ReadingCandidate] = []
+    if page:
+        rows, excluded = _full_reading_rows(window, now)
+        current = rows.filter(span, pk__in=[row["id"] for row in page]).order_by("pk")
+        items = _public_page(current, excluded, limit=window.limit, paged=False).items
+    return page, ReadingCandidatePage(items=items, scanned=len(page), next_cursor=next_cursor)
+
+
+def review_inventory_coverage(
+    *,
+    discovered_through: datetime,
+    cursor: str = "",
+    limit: int = 64,
+    exclude_domains: list[str] | None = None,
+) -> InventoryCoveragePage:
+    """Bounded background diagnostics; this is not a feed or permission decision.
+
+    Keep the same observed discovery cutoff for the whole walk. Later edits
+    can change observed holds: this is not a transaction-wide database snapshot.
+    """
+    window = _PublicReadingWindow(cursor=cursor, limit=limit, exclude_domains=exclude_domains or [])
+    if window.limit > 64:
+        raise ValueError("Coverage pages cannot exceed 64 records.")
+    now = timezone.now()
+    page, approved = _review_window(window, now, _inventory_through(discovered_through, now))
+    ready = {item.id for item in approved.items}
+    counts = Counter(
+        "metadata_ready" if row["id"] in ready else _first_hold(row, now) for row in page
+    )
+    return InventoryCoveragePage(scanned=approved.scanned, next_cursor=approved.next_cursor, counts=dict(counts))
+
+
+def review_inventory_page(
+    *,
+    cursor: str = "",
+    limit: int = 100,
+    exclude_domains: list[str] | None = None,
+    discovered_after: datetime | None = None,
+    discovered_through: datetime | None = None,
+) -> ReadingCandidatePage:
+    """Private bounded sweep, independent of the daily work lanes, never a serving grant.
+
+    New arrivals and archive imports both enter this walk. Resume using next_cursor
+    even on an empty page; once exhausted, a new sweep also sees late lower UUIDs.
+    The caller still needs current text, rubric and publication authority.
+    """
+    window = _PublicReadingWindow(cursor=cursor, limit=limit, exclude_domains=exclude_domains or [])
+    now = timezone.now()
+    through = _inventory_through(discovered_through or now, now)
+    if discovered_after is not None and (
+        timezone.is_naive(discovered_after) or discovered_after >= through
+    ):
+        raise ValueError("The lower discovery watermark must precede the upper bound.")
+    _, page = _review_window(window, now, through, discovered_after)
+    return page
+
+
+def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidatePage:
+    """Verification and discovery share the same fail-closed eligibility checks."""
+    now = timezone.now()
+    cutoff = now - timedelta(days=7)
+    # A preview can still be reviewed as public metadata during acquisition.
+    # Final publication and hourly revalidation must respect any downgrade.
+    gate = _full_reading_rows if payload.lane == "verify" else _public_reading_rows
+    rows, excluded = gate(payload, now)
     paged = payload.lane in ("priority", "archive")
     if payload.lane == "recent":
         # UUID order can skip the entire overnight intake. Rebuild the bounded
@@ -224,6 +372,12 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
         if payload.cursor:
             rows = rows.filter(pk__gt=payload.cursor)
     limit = len(payload.ids) if payload.lane == "verify" else payload.limit
+    return _public_page(rows, excluded, limit=limit, paged=paged)
+
+
+def _public_page(
+    rows: QuerySet[CatalogItem], excluded: set[str], *, limit: int, paged: bool
+) -> ReadingCandidatePage:
     scan_limit = limit + 1 if paged else limit
     page = list(
         rows.values(
@@ -247,7 +401,7 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
             "quality_score",
         )[:scan_limit]
     )
-    # Only historical scans read a lookahead row. Their progress tracks examined
+    # Keyset scans read one lookahead row. Their progress tracks examined
     # rows even when every destination fails verification.
     next_cursor = str(page[limit - 1]["id"]) if len(page) > limit else ""
     page = page[:limit]

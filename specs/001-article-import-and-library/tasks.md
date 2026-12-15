@@ -112,3 +112,8 @@ description: "Actionable, user-story-sliced implementation tasks for 001-article
 - [x] T035 Wire `ReaderPodAppStore` (`ios/Apps/ReaderPodApp/SharedUI/LibraryViewModel.swift`) to live `ReaderPodDatabase` (`GRDB.swift` App Group WAL + FTS5), `ReaderPodAPIClient`, and `OfflineImportSyncEngine` so URL imports, Queue triage, and offline reading persist end-to-end per FR-001 / FR-009 / FR-010
 - [x] T036 Execute real iPhone & iPad simulator acceptance (`verification-plan.md`) including iPad `NavigationSplitView` screenshot, real English long-form article E2E import, and recorded local latency baselines in `specs/ACCEPTANCE_REPORT.md`
 - [ ] T037 Staging cloud verification gate (deferred until staging credentials are provisioned): wire live Clerk/PostHog/RevenueCat production keys + measure live Cloudflare Containers / PlanetScale cold-start & p95 baselines
+
+## Joined reading lifecycle
+
+- [x] Define the joined acceptance contract and add deterministic offline regression cases.
+- [ ] Prove save and note conflict handling and second-device status consistency in the joined gate.

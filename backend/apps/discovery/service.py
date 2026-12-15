@@ -1,4 +1,4 @@
-import base64
+import hashlib
 import json
 import logging
 import math
@@ -13,7 +13,7 @@ from uuid import UUID
 import feedparser
 import httpx
 from django.db import DatabaseError, connection, transaction
-from django.db.models import Q, QuerySet
+from django.db.models import Count, Exists, OuterRef, Q, QuerySet
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -49,6 +49,7 @@ from apps.extraction.security import (
     detect_source_type,
 )
 from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.reading import completed_items
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,8 @@ def _upsert_public_catalog_item(
     audio_enclosure_url: str = "",
     article_access_state: str = CanonicalArticle.AccessState.PUBLIC_FULL,
     fill_missing_metadata: bool = True,
+    initial_rights_basis: str = "",
+    initial_triage: str = CatalogItem.TriageAction.PASS,
 ) -> CatalogItem:
     """Create or update a Zone A public CanonicalArticle + CatalogItem with SSRF & dedup guards.
 
@@ -260,9 +263,14 @@ def _upsert_public_catalog_item(
                 "content_kind": content_kind,
                 "rights_state": (
                     CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL
-                    if article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+                    if article.access_state == article_access_state == CanonicalArticle.AccessState.PUBLIC_FULL
                     else CatalogItem.RightsState.METADATA_ONLY
                 ),
+                # An observation can seed metadata for a new URL. It cannot
+                # import a public-text grant from a cached article, or replace
+                # a private, withdrawn or separately authorized catalog row.
+                "rights_basis": initial_rights_basis,
+                "triage_action": initial_triage,
                 "content_hash": url_hash,
                 "audio_enclosure_url": audio_enclosure_url,
                 "is_timeless_classic": is_timeless_classic,
@@ -428,6 +436,34 @@ def ingest_editorial_seed(
     return picks
 
 
+_READ_EVENTS = (UserSignal.EventType.VALID_READ, UserSignal.EventType.COMPLETION)
+_WRITTEN_CONTENT = (CatalogItem.ContentKind.ARTICLE, CatalogItem.ContentKind.X_ARTICLE, CatalogItem.ContentKind.X_POST)
+# A metadata row alone never certifies a reading. Full public text may
+# instead be proven, at read time, by the reviewed first-party publication.
+_COMPLETION_METADATA_RIGHTS = (CatalogItem.RightsState.METADATA_ONLY, CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL)
+
+
+def _qualified_signals() -> QuerySet[UserSignal]:
+    """Exclude legacy bare opens before limits, aggregation or ranking.
+
+    Old URL opens and real reads shared the same dedup key. A missing dwell
+    value proves neither reading nor disinterest and must not decide exposure.
+    """
+    written_completion = Q(
+        event_type=UserSignal.EventType.COMPLETION, catalog_item__content_kind__in=_WRITTEN_CONTENT,
+    )
+    confirmed_body = Q(catalog_item__article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL) | Q(
+        catalog_item__article__access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+        published_body_verified=True,
+        dwell_seconds__gte=MIN_VALID_DWELL_SECONDS,
+    )
+    return UserSignal.objects.filter(
+        ~Q(event_type=UserSignal.EventType.VALID_READ) | Q(dwell_seconds__gte=MIN_VALID_DWELL_SECONDS),
+        ~written_completion | confirmed_body,
+        is_anomaly_flagged=False,
+    )
+
+
 def _recompute_platform_engagement(
     catalog_item: CatalogItem,
     *,
@@ -443,11 +479,7 @@ def _recompute_platform_engagement(
     for bucket, delta, half_life_hours in windows:
         cutoff = ts - delta
         signals = list(
-            UserSignal.objects.filter(
-                catalog_item=catalog_item,
-                is_anomaly_flagged=False,
-                created_at__gte=cutoff,
-            )
+            _qualified_signals().filter(catalog_item=catalog_item, created_at__gt=cutoff, created_at__lte=ts)
         )
         counts: dict[str, set[UUID]] = {et: set() for et in EVENT_WEIGHTS}
         unique_users: set[UUID] = set()
@@ -489,6 +521,56 @@ def _invalidate_user_snapshots(user: UserProfile | None) -> None:
 
 
 
+@transaction.atomic
+def record_published_reading_event(
+    *, user: UserProfile, digest: str, event_type: str, dwell_seconds: int,
+    session_id: UUID | None = None, occurred_at: datetime | None = None,
+) -> bool:
+    """Bind a single Worker-approved article to its canonical DB identity, not to the display id."""
+    from apps.sync.service import append_published_session, lock_change_stream
+
+    if (session_id is None) != (occurred_at is None):
+        return False
+    if (
+        not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or event_type not in {UserSignal.EventType.VALID_READ, UserSignal.EventType.COMPLETION}
+        or type(dwell_seconds) is not int
+        or not MIN_VALID_DWELL_SECONDS <= dwell_seconds <= 86400
+    ):
+        return False
+    if session_id is not None:
+        lock_change_stream(user)
+    try:
+        item = _active_discover_base_qs().select_for_update(of=("self", "article")).get(
+            url_hash=digest, article__url_hash=digest,
+            article__access_state__in=[
+                CanonicalArticle.AccessState.PUBLIC_FULL, CanonicalArticle.AccessState.METADATA_ONLY,
+            ],
+            content_kind__in=_WRITTEN_CONTENT, rights_state__in=_COMPLETION_METADATA_RIGHTS,
+        )
+    except CatalogItem.DoesNotExist:
+        return False
+
+    # A preview may have been saved or explicitly reset in the meantime.
+    # Its Library status must then go through the normal revisioned command.
+    if LibraryItem.objects.filter(user=user, article_id=item.article_id).exists():
+        return False
+    accepted = _record_engagement_event(
+        user=user, catalog_item_id=item.id, event_type=event_type, dwell_seconds=dwell_seconds,
+        published_body_verified=True,
+    )
+    if not accepted or session_id is None or occurred_at is None:
+        return accepted
+    if not append_published_session(
+        user=user, article=item.article, session_id=session_id, occurred_at=occurred_at, duration=dwell_seconds,
+        completed=event_type == UserSignal.EventType.COMPLETION,
+    ):
+        # Neither timeline nor engagement can get ahead of the other on failure.
+        transaction.set_rollback(True)
+        return False
+    return True
+
+
 def record_engagement_event(
     *,
     user: UserProfile,
@@ -499,11 +581,30 @@ def record_engagement_event(
     min_unique_users: int = MIN_TRENDING_UNIQUE_USERS,
 ) -> bool:
     """Record a deduplicated, bot-filtered Zone A engagement signal."""
+    return _record_engagement_event(
+        user=user, catalog_item_id=catalog_item_id, event_type=event_type, dwell_seconds=dwell_seconds,
+        now=now, min_unique_users=min_unique_users, published_body_verified=False,
+    )
+
+
+def _record_engagement_event(
+    *,
+    published_body_verified: bool,
+    user: UserProfile,
+    catalog_item_id: UUID,
+    event_type: str,
+    dwell_seconds: int | None = None,
+    now: datetime | None = None,
+    min_unique_users: int = MIN_TRENDING_UNIQUE_USERS,
+) -> bool:
+    """Only the internal, paired Worker receipt may certify a metadata-only row."""
     ts = now or timezone.now()
     if event_type not in EVENT_WEIGHTS:
         return False
 
-    # Dwell threshold guard for valid_read / valid_listen
+    # "valid_read" is measured engagement, not a compatibility URL open.
+    if event_type == UserSignal.EventType.VALID_READ and dwell_seconds is None:
+        return False
     if (
         event_type in {UserSignal.EventType.VALID_READ, UserSignal.EventType.VALID_LISTEN}
         and dwell_seconds is not None
@@ -530,6 +631,16 @@ def record_engagement_event(
         or item.article.access_state not in allowed_access_states
     ):
         return False
+    if event_type == UserSignal.EventType.COMPLETION and item.content_kind in _WRITTEN_CONTENT:
+        if (
+            item.article.owner_user_id is not None
+            or not (
+                item.article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+                or (published_body_verified and item.article.access_state == CanonicalArticle.AccessState.METADATA_ONLY)
+            )
+            or item.rights_state not in _COMPLETION_METADATA_RIGHTS
+        ):
+            return False
 
     # Bot / burst anomaly detection
     burst_cutoff = ts - timedelta(seconds=BOT_BURST_WINDOW_SECONDS)
@@ -537,26 +648,43 @@ def record_engagement_event(
     is_anomaly = recent_count >= BOT_BURST_MAX_EVENTS
 
     with transaction.atomic():
-        _, created = UserSignal.objects.get_or_create(
+        signal, created = UserSignal.objects.get_or_create(
             user=user,
             catalog_item=item,
             event_type=event_type,
             defaults={
                 "dwell_seconds": dwell_seconds,
                 "is_anomaly_flagged": is_anomaly,
+                "published_body_verified": True if published_body_verified and not is_anomaly else None,
                 "created_at": ts,
             },
         )
-        if created and not is_anomaly:
+        changed = created
+        if not created and not is_anomaly and event_type == UserSignal.EventType.VALID_READ:
+            # Compare-and-set on the exact existing key. Only one measured
+            # delivery may upgrade a legacy tap; later retries do not refresh it.
+            changed = bool(UserSignal.objects.filter(
+                Q(dwell_seconds__isnull=True) | Q(dwell_seconds__lt=MIN_VALID_DWELL_SECONDS),
+                pk=signal.pk, user=user, catalog_item=item, event_type=event_type,
+                created_at__lte=ts, is_anomaly_flagged=False,
+            ).update(dwell_seconds=dwell_seconds, created_at=ts))
+        if not created and not is_anomaly and published_body_verified and not signal.is_anomaly_flagged:
+            # New positive proof, never the age or shape of a historical
+            # signal, may certify this key. Do not bump time on a replay.
+            certified = UserSignal.objects.filter(
+                pk=signal.pk, user=user, catalog_item=item, event_type=event_type,
+                published_body_verified__isnull=True, is_anomaly_flagged=False, created_at__lte=ts,
+            ).update(published_body_verified=True, dwell_seconds=dwell_seconds)
+            changed = changed or bool(certified)
+        if changed and not is_anomaly:
             _recompute_platform_engagement(item, now=ts, min_unique_users=min_unique_users)
             UserPreference.objects.get_or_create(user=user)
             _invalidate_user_snapshots(user)
 
-    return not is_anomaly
+    return not is_anomaly and not signal.is_anomaly_flagged
 
 
 _POSITIVE_URL_SIGNAL_EVENT_TYPES: dict[str, str] = {
-    "open": UserSignal.EventType.VALID_READ,
     "save": UserSignal.EventType.FAVORITE,
     "thumbs_up": UserSignal.EventType.FAVORITE,
 }
@@ -576,7 +704,8 @@ def record_discover_url_signal(
     """Record an Edge Discover URL signal against the canonical PostgreSQL catalog item."""
     normalized_signal = signal.strip().lower()
     if (
-        normalized_signal not in _POSITIVE_URL_SIGNAL_EVENT_TYPES
+        normalized_signal != "open"
+        and normalized_signal not in _POSITIVE_URL_SIGNAL_EVENT_TYPES
         and normalized_signal not in _NEGATIVE_URL_SIGNALS
         and normalized_signal not in _UNDO_URL_SIGNALS
     ):
@@ -598,6 +727,14 @@ def record_discover_url_signal(
     )
     if item is None:
         return False
+
+    if normalized_signal == "open":
+        # Acknowledge known public URLs to drain old replication queues. The
+        # signal is still a weak Edge tap: this endpoint has no dwell evidence.
+        return (
+            item.article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+            and item.article.owner_user_id is None
+        )
 
     if normalized_signal in _NEGATIVE_URL_SIGNALS:
         return submit_feedback(
@@ -812,39 +949,40 @@ def _load_suppression_filter(user: UserProfile | None) -> _SuppressionFilter:
     return _SuppressionFilter(articles, authors, sources, topics)
 
 
-def _apply_diversity_cap(
+def _diversified_windows(
     candidates: list[tuple[CatalogItem, dict[str, Any]]],
     limit: int,
-    max_per_bucket: int = MAX_PER_DOMAIN_OR_AUTHOR,
-) -> list[tuple[CatalogItem, dict[str, Any]]]:
-    """Cap cards per source_domain and primary author within a single carousel."""
-    domain_counts: dict[str, int] = {}
-    author_counts: dict[str, int] = {}
-    selected: list[tuple[CatalogItem, dict[str, Any]]] = []
-    seen_ids: set[UUID] = set()
-
+) -> list[list[tuple[CatalogItem, dict[str, Any]]]]:
+    """Place each story in its earliest available window, never drop overflow."""
+    windows: list[list[tuple[CatalogItem, dict[str, Any]]]] = []
+    latest: dict[tuple[str, str], tuple[int, int]] = {}
+    seen: set[UUID] = set()
+    first_open = 0
     for item, reason in candidates:
-        if item.id in seen_ids:
+        if item.article_id in seen:
             continue
-        domain = item.source_domain.lower()
-        primary_author = None
+        seen.add(item.article_id)
+        buckets = [("source", item.source_domain.lower())]
         if item.authors:
             first = item.authors[0]
-            primary_author = first.get("slug") if isinstance(first, dict) else slugify_token(str(first))
-
-        if domain_counts.get(domain, 0) >= max_per_bucket:
-            continue
-        if primary_author and author_counts.get(primary_author, 0) >= max_per_bucket:
-            continue
-
-        seen_ids.add(item.id)
-        domain_counts[domain] = domain_counts.get(domain, 0) + 1
-        if primary_author:
-            author_counts[primary_author] = author_counts.get(primary_author, 0) + 1
-        selected.append((item, reason))
-        if len(selected) >= limit:
-            break
-    return selected
+            author = first.get("slug") if isinstance(first, dict) else slugify_token(str(first))
+            if author:
+                buckets.append(("author", author))
+        index = first_open
+        for bucket in buckets:
+            previous, count = latest.get(bucket, (0, 0))
+            index = max(index, previous + int(count == MAX_PER_DOMAIN_OR_AUTHOR))
+        while index < len(windows) and len(windows[index]) == limit:
+            index += 1
+        if index == len(windows):
+            windows.append([])
+        windows[index].append((item, reason))
+        for bucket in buckets:
+            previous, count = latest.get(bucket, (0, 0))
+            latest[bucket] = index, 1 + (count if previous == index else 0)
+        while first_open < len(windows) and len(windows[first_open]) == limit:
+            first_open += 1
+    return windows
 
 
 def _lookup_card_translations(
@@ -1027,14 +1165,29 @@ def _serialize_card(
     }
 
 
-def _get_user_recent_signals(user: UserProfile, pref: UserPreference) -> list[UserSignal]:
-    qs = UserSignal.objects.select_related("catalog_item").filter(
+def _reader_signals(user: UserProfile) -> QuerySet[UserSignal]:
+    # Explicit Mark Unread takes precedence over old read-derived ranking
+    # suppression. Keep aggregate observations and explicit dismissals intact.
+    reset = LibraryItem.objects.filter(
         user=user,
-        is_anomaly_flagged=False,
+        article_id=OuterRef("catalog_item__article_id"),
+        read_revision__gt=0,
+        read_completed=False,
+    )
+    return _qualified_signals().filter(user=user).exclude(
+        Exists(reset), event_type__in=_READ_EVENTS,
+    )
+
+
+def _get_user_recent_signals(user: UserProfile, pref: UserPreference) -> list[UserSignal]:
+    if not pref.personalization_enabled:
+        return []
+    qs = _reader_signals(user).select_related("catalog_item").filter(
+        catalog_item_id__in=_active_discover_base_qs().values("id"),
     )
     if pref.last_reset_at is not None:
         qs = qs.filter(created_at__gt=pref.last_reset_at)
-    return list(qs.order_by("-created_at")[:50])
+    return list(qs.order_by("-created_at", "-pk")[:50])
 
 
 STAGE1_RECALL_LIMIT = 100
@@ -1122,6 +1275,7 @@ def _bm25_candidate_recall(
     exclude_ids: set[UUID],
     suppression: _SuppressionFilter,
     limit: int = SQL_BOUNDED_RECALL_LIMIT,
+    reader: UserProfile | None = None,
 ) -> list[BM25RecallHit]:
     """Recall qualified historical catalog rows through PlanetScale TIN BM25 (managed inverted index).
 
@@ -1147,19 +1301,43 @@ def _bm25_candidate_recall(
                   AND c.is_dead_link = FALSE
                   AND c.is_suppressed = FALSE
                   AND c.canonical_duplicate_of_id IS NULL
-                  AND c.triage_action IN ('pass', 'downrank', 'uncertain')
-                  AND c.rights_state <> 'withdrawn'
+                  AND c.triage_action = 'pass'
+                  AND c.rights_state IN ('metadata_only', 'public_or_licensed_full', 'partial_preview')
+                  AND (c.source_id IS NULL OR EXISTS (
+                      SELECT 1 FROM discovery_source src
+                      WHERE src.id = c.source_id AND src.is_active AND NOT src.is_withdrawn
+                  ))
+                  AND a.owner_user_id IS NULL
                   AND a.visibility_zone = 'public'
                   AND a.access_state IN ('public_full', 'paywall_preview', 'metadata_only')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM library_item li
+                      WHERE li.user_id = %s AND li.article_id = c.article_id
+                        AND COALESCE(li.read_completed, li.progress_ratio = 1.0)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM discovery_engagement_dedup e
+                      WHERE e.user_id = %s AND e.catalog_item_id = c.id
+                        AND e.event_type = 'completion' AND NOT e.is_anomaly_flagged
+                        AND c.content_kind IN ('article', 'x_article', 'x_post')
+                        AND c.rights_state IN ('metadata_only', 'public_or_licensed_full')
+                        AND a.access_state = 'public_full'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM library_item reset_item
+                            WHERE reset_item.user_id = e.user_id AND reset_item.article_id = c.article_id
+                              AND reset_item.read_revision > 0 AND reset_item.read_completed = FALSE
+                        )
+                  )
                 ORDER BY bm25_score DESC, c.id
                 LIMIT %s
                 """,
-                [tinql, tinql, raw_limit],
+                [tinql, tinql, reader.id if reader is not None else None,
+                 reader.id if reader is not None else None, raw_limit],
             )
             rows = cursor.fetchall()
     except DatabaseError as exc:
         logger.warning(
-            "Discover BM25 recall unavailable; falling back to indexed SQL recall: %s", exc
+            "Discover BM25 recall unavailable; falling back to indexed SQL recall: %s", type(exc).__name__
         )
         return []
 
@@ -1199,9 +1377,58 @@ def _merge_recall_items(
     return merged
 
 
-def _active_discover_base_qs() -> QuerySet[CatalogItem]:
-    """Indexed Zone A active catalog queryset excluding suppressed, dead, withdrawn, and folded duplicates."""
+def _completion_keys(user: UserProfile, *, url_hashes: list[str] | None = None) -> QuerySet:
+    """One actor's written completions plus saved-item facts, never all users or all stories.
+
+    A measured open may inform ranking but is NOT a completion. Restrict
+    each side to the requested public window before projecting URL keys.
+    SQL membership and the caller's set both tolerate duplicate facts.
+    """
+    saved = LibraryItem.objects.filter(
+        completed_items(), user=user, article__owner_user__isnull=True,
+        article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+    ).order_by()
+    finished = _reader_signals(user).filter(
+        event_type=UserSignal.EventType.COMPLETION,
+        catalog_item__content_kind__in=_WRITTEN_CONTENT,
+        catalog_item__rights_state__in=_COMPLETION_METADATA_RIGHTS,
+        catalog_item__article__owner_user__isnull=True,
+        catalog_item__article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+    ).order_by()
+    if url_hashes is not None:
+        saved = saved.filter(article__url_hash__in=url_hashes)
+        finished = finished.filter(catalog_item__article__url_hash__in=url_hashes)
+        return saved.values_list("article__url_hash", flat=True).union(
+            finished.values_list("catalog_item__article__url_hash", flat=True), all=True,
+        )
+    return saved.values_list("article_id", flat=True).union(
+        finished.values_list("catalog_item__article_id", flat=True), all=True,
+    )
+
+
+def completed_window_positions(user: UserProfile, window: str) -> str | None:
+    """Return only the overlap with this request's bounded public shortlist."""
+    if not window or len(window) > 96 * 65 - 1:
+        return None
+    keys = window.split(",")
+    if len(set(keys)) != len(keys) or not all(re.fullmatch(r"[0-9a-f]{64}", key) for key in keys):
+        return None
+    matches = set(
+        _completion_keys(user, url_hashes=keys)
+    )
+    return ",".join(str(index) for index, key in enumerate(keys) if key in matches)
+
+
+def _public_discover_inventory_qs() -> QuerySet[CatalogItem]:
+    """Public metadata for review. Pending review is NOT permission to display a card."""
     return CatalogItem.objects.select_related("article").filter(
+        Q(source__isnull=True) | Q(source__is_active=True, source__is_withdrawn=False),
+        article__owner_user__isnull=True,
+        rights_state__in=[
+            CatalogItem.RightsState.METADATA_ONLY,
+            CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL,
+            CatalogItem.RightsState.PARTIAL_PREVIEW,
+        ],
         is_dead_link=False,
         is_suppressed=False,
         canonical_duplicate_of__isnull=True,
@@ -1216,7 +1443,16 @@ def _active_discover_base_qs() -> QuerySet[CatalogItem]:
             CanonicalArticle.AccessState.PAYWALL_PREVIEW,
             CanonicalArticle.AccessState.METADATA_ONLY,
         ],
-    ).exclude(rights_state=CatalogItem.RightsState.WITHDRAWN)
+    )
+
+
+def _active_discover_base_qs() -> QuerySet[CatalogItem]:
+    """Only affirmative triage participates in serving, including thin and historical rails.
+
+    This is the public metadata boundary. The reading publication still requires
+    current editorial evidence, body authorization and expiry checks.
+    """
+    return _public_discover_inventory_qs().filter(triage_action=CatalogItem.TriageAction.PASS)
 
 
 def _sql_bounded_candidate_recall(
@@ -1308,6 +1544,8 @@ def _assemble_section_candidates(
     # Keep the canonical visibility/access predicates, but do not fetch article
     # bodies for every ranking candidate. Cards use only the foreign key.
     base_qs = _active_discover_base_qs().select_related(None)
+    if user is not None:
+        base_qs = base_qs.exclude(article_id__in=_completion_keys(user))
 
     def recency(excluded: set[UUID]) -> list[CatalogItem]:
         # Bound to a single build, same user, suppression, timestamp and SQL limit.
@@ -1329,6 +1567,7 @@ def _assemble_section_candidates(
     if section_key == "top_picks":
         picks = (
             EditorialPick.objects.select_related("catalog_item", "catalog_item__article")
+            .filter(catalog_item_id__in=base_qs.values("id"))
             .filter(
                 section_key=EditorialPick.SectionKey.TOP_PICKS,
                 is_active=True,
@@ -1356,6 +1595,7 @@ def _assemble_section_candidates(
     if section_key == "timeless_classics":
         picks = (
             EditorialPick.objects.select_related("catalog_item", "catalog_item__article")
+            .filter(catalog_item_id__in=base_qs.values("id"))
             .filter(
                 section_key=EditorialPick.SectionKey.TIMELESS_CLASSICS,
                 is_active=True,
@@ -1396,13 +1636,28 @@ def _assemble_section_candidates(
         return candidates, None
 
     if section_key == "trending":
+        # Stored rollups can predate this evidence policy, outlive a 24-hour
+        # window or lose a reader. SQL verifies distinct readers privately:
+        # never expose their IDs or rewrite a rollup from a GET.
+        since = now - timedelta(hours=24)
+        current_quorum = (
+            _qualified_signals()
+            .filter(catalog_item_id=OuterRef("catalog_item_id"), created_at__gt=since, created_at__lte=now)
+            .values("catalog_item_id")
+            .annotate(reader_count=Count("user_id", distinct=True))
+            .filter(reader_count__gte=MIN_TRENDING_UNIQUE_USERS)
+        )
         platform_rows = (
             PlatformEngagementSignal.objects.select_related("catalog_item", "catalog_item__article")
+            .filter(catalog_item_id__in=base_qs.values("id"))
             .filter(
+                Exists(current_quorum),
                 window_bucket=PlatformEngagementSignal.WindowBucket.HOURS_24,
+                computed_at__gt=since,
+                computed_at__lte=now,
                 meets_min_threshold=True,
             )
-            .order_by("-decayed_score")[:40]
+            .order_by("-decayed_score", "catalog_item_id")[:40]
         )
         candidates = []
         seen = set()
@@ -1423,7 +1678,9 @@ def _assemble_section_candidates(
 
         ext_rows = (
             ExternalTrendSignal.objects.select_related("catalog_item", "catalog_item__article")
-            .order_by("external_rank", "-external_score", "-captured_at")[:50]
+            .filter(catalog_item_id__in=base_qs.values("id"))
+            .filter(captured_at__gt=since, captured_at__lte=now)
+            .order_by("external_rank", "-external_score", "-captured_at", "catalog_item_id")[:50]
         )
         for ext in ext_rows:
             if ext.catalog_item.id not in seen and not suppression.is_suppressed(ext.catalog_item):
@@ -1451,7 +1708,11 @@ def _assemble_section_candidates(
     if (user is None or pref is None or not pref.personalization_enabled) and not explicit_topics:
         return [], None
 
-    read_item_ids = {sig.catalog_item_id for sig in recent_signals}
+    reads = [
+        sig.catalog_item for sig in recent_signals
+        if sig.event_type in _READ_EVENTS and sig.catalog_item.content_kind in _WRITTEN_CONTENT
+    ]
+    read_item_ids = {item.pk for item in reads}
 
     if section_key == "for_you":
         preferred_topics = explicit_topics or set(normalize_topics(pref.preferred_topics if pref else []))
@@ -1483,6 +1744,7 @@ def _assemble_section_candidates(
         for sig in recent_signals[:5]:
             interest_texts.extend([sig.catalog_item.title, sig.catalog_item.summary[:400]])
         bm25_hits = _bm25_candidate_recall(
+            reader=user,
             base_qs=base_qs,
             query_texts=interest_texts,
             exclude_ids=read_item_ids,
@@ -1514,8 +1776,6 @@ def _assemble_section_candidates(
             ]
             author_score = sum(author_affinity[a["slug"]] for a in matched_authors)
             lexical_score = bm25_by_id.get(item.id, 0.0)
-            if topic_score <= 0.0 and author_score <= 0.0 and lexical_score <= 0.0:
-                continue
 
             rf = item.ranking_features or {}
             score = compute_discover_rank_score(
@@ -1544,16 +1804,23 @@ def _assemble_section_candidates(
                     "is_external_signal": False,
                     "anchor_article_id": None,
                 }
-            else:
+            elif lexical_score > 0:
                 reason = {
                     "reason_type": "lexical_interest_match",
                     "label": "Matches your long-term reading interests",
                     "is_external_signal": False,
                     "anchor_article_id": None,
                 }
+            else:
+                reason = {
+                    "reason_type": "editorial_pick",
+                    "label": "Discover pick",
+                    "is_external_signal": False,
+                    "anchor_article_id": None,
+                }
             pre_ranked.append((score, item, reason))
 
-        pre_ranked.sort(key=lambda row: row[0], reverse=True)
+        pre_ranked.sort(key=lambda row: (-row[0], row[1].id))
 
         # Optional selective Jev personalized rerank on top candidates (anonymized topics only, budget-capped)
         if jev_client is not None and jev_client.is_configured and pre_ranked:
@@ -1571,18 +1838,40 @@ def _assemble_section_candidates(
                     (score + rerank_scores.get(item.id, 0.0) * 1.5, item, reason)
                     for score, item, reason in pre_ranked
                 ]
-                pre_ranked.sort(key=lambda row: row[0], reverse=True)
+                pre_ranked.sort(key=lambda row: (-row[0], row[1].id))
 
-        diversified = apply_publisher_diversity_cap(
-            [(item, reason) for _, item, reason in pre_ranked],
-            max_per_publisher=MAX_PER_DOMAIN_OR_AUTHOR,
-        )
-        return diversified, None
+        # Reserve one near-top interest result even when a very fresh source
+        # would consume both slots for its author before a BM25 long read.
+        # No affinity is strong enough to force a substantially weaker item.
+        if pre_ranked and pre_ranked[0][2]["reason_type"] == "editorial_pick":
+            floor = pre_ranked[0][0] * 0.9
+            for index, (score, _, reason) in enumerate(pre_ranked):
+                if score < floor:
+                    break
+                if reason["reason_type"] != "editorial_pick":
+                    pre_ranked.insert(0, pre_ranked.pop(index))
+                    break
+
+        # Make room for one strong discovery after three affinity results.
+        # A single preferred topic contributes 1.5 * 0.45 to this ranker;
+        # remove that boost, not the underlying quality/freshness requirement.
+        if len(pre_ranked) > 4 and all(row[2]["reason_type"] == "topic_match" for row in pre_ranked[:4]):
+            floor = pre_ranked[3][0] - 1.5 * 0.45
+            for index, (score, _, reason) in enumerate(pre_ranked[4:32], start=4):
+                if score < floor:
+                    break
+                if reason["reason_type"] == "editorial_pick":
+                    pre_ranked.insert(3, pre_ranked.pop(index))
+                    break
+
+        # Keep off-topic work from the same qualified, bounded pool, rather
+        # than turning affinity into a mandatory admission test.
+        return [(item, reason) for _, item, reason in pre_ranked], None
 
     if section_key == "because_you_read":
-        if not recent_signals:
+        anchor = next((item for item in reads if not suppression.is_suppressed(item)), None)
+        if anchor is None:
             return [], None
-        anchor = recent_signals[0].catalog_item
         anchor_topics = set(normalize_topics(anchor.topics))
         anchor_tokens = _tokenize_text(f"{anchor.title} {anchor.summary}")
         exclude_ids = read_item_ids | {anchor.id}
@@ -1598,6 +1887,7 @@ def _assemble_section_candidates(
         }
         bounded_pool = recency(exclude_ids)
         bm25_hits = _bm25_candidate_recall(
+            reader=user,
             base_qs=base_qs,
             query_texts=[anchor.title, anchor.summary[:600]],
             exclude_ids=exclude_ids,
@@ -1649,13 +1939,9 @@ def _assemble_section_candidates(
                     },
                 )
             )
-        scored_related.sort(key=lambda row: row[0], reverse=True)
-        diversified = apply_publisher_diversity_cap(
-            [(item, reason) for _, item, reason in scored_related],
-            max_per_publisher=MAX_PER_DOMAIN_OR_AUTHOR,
-        )
+        scored_related.sort(key=lambda row: (-row[0], row[1].id))
         subtitle = f"Because you read {anchor.title}"
-        return diversified, subtitle
+        return [(item, reason) for _, item, reason in scored_related], subtitle
 
     if section_key == "favorite_authors":
         if not recent_signals:
@@ -1748,13 +2034,9 @@ def build_discover_feed(
             preferred_topics_override=query_topics,
             recency_cache=recency_cache,
         )
-        capped = _apply_diversity_cap(
-            candidates,
-            limit=limit_per_section + 1,
-            max_per_bucket=MAX_PER_DOMAIN_OR_AUTHOR,
-        )
-        has_more = len(capped) > limit_per_section
-        page_items = capped[:limit_per_section]
+        windows = _diversified_windows(candidates, limit_per_section)
+        page_items = windows[0] if windows else []
+        has_more = len(windows) > 1
         if not page_items:
             continue
         title, default_subtitle, layout = SECTION_META[section_key]
@@ -1843,22 +2125,25 @@ def build_discover_feed(
     return result
 
 
-def _encode_cursor(offset: int) -> str:
-    raw = json.dumps({"offset": offset}).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii")
+def _cursor_consistency_tag(offset: int, scope: str) -> str:
+    # Opaque continuity hint only; never a credential. Current access is
+    # checked afresh above the page boundary, even for a matching tag.
+    return hashlib.sha256(f"{scope}:{offset}".encode()).hexdigest()[:24]
 
 
-def _decode_cursor(cursor: str | None) -> int:
-    if not cursor:
-        return 0
-    try:
-        payload = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8"))
-        offset = int(payload["offset"])
-        if offset < 0:
-            raise ValueError("negative offset")
-        return offset
-    except Exception as exc:
-        raise ValueError("Invalid pagination cursor") from exc
+def _encode_cursor(offset: int, scope: str) -> str:
+    return f"pg.1.{_cursor_consistency_tag(offset, scope)}.{offset}"
+
+
+def _decode_cursor(cursor: str | None) -> tuple[int, str | None]:
+    # Opaque continuation only. An old offset says nothing about the edition
+    # that generated it, so accepting it can silently skip or repeat a story.
+    if not cursor or cursor == "0":
+        return 0, None
+    match = re.fullmatch(r"pg[.]1[.]([0-9a-f]{24})[.]([1-9][0-9]{0,14})", cursor)
+    if not match:
+        raise ValueError("Invalid pagination cursor; refresh this selection")
+    return int(match[2]), match[1]
 
 
 def get_discover_section_page(
@@ -1876,7 +2161,7 @@ def get_discover_section_page(
     """Return a paginated 'See All' list for a single Discover section with diversity cap."""
     if section_key not in SECTION_META:
         raise KeyError(f"Unknown section_key: {section_key}")
-    offset = _decode_cursor(cursor)
+    offset, expected_edition = _decode_cursor(cursor)
     ts = now or timezone.now()
     pref = get_or_create_preferences(user) if user is not None else None
     recent_signals = _get_user_recent_signals(user, pref) if (user and pref) else []
@@ -1892,20 +2177,38 @@ def get_discover_section_page(
         jev_client=jev_client,
         preferred_topics_override=query_topics,
     )
-    capped_candidates = _apply_diversity_cap(
-        candidates,
-        limit=max(len(candidates), offset + limit + 1),
-        max_per_bucket=MAX_PER_DOMAIN_OR_AUTHOR,
-    )
-    page_slice = capped_candidates[offset : offset + limit]
-    next_cursor = (
-        _encode_cursor(offset + limit) if (offset + limit) < len(capped_candidates) else None
-    )
+    windows = _diversified_windows(candidates, limit)
+    ordered_ids = [[str(item.article_id) for item, _ in window] for window in windows]
+    scope = [
+        "private-section-v2",
+        str(user.pk) if user is not None else None,
+        section_key,
+        limit,
+        sorted(normalize_topics(query_topics)),
+        (preferred_lang or "").strip().casefold(),
+        bool(pref and pref.personalization_enabled),
+        sorted(normalize_topics(pref.preferred_topics if pref else [])),
+        ordered_ids,
+    ]
+    edition = hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
+    if expected_edition is not None and expected_edition != _cursor_consistency_tag(offset, edition):
+        raise ValueError("Outdated pagination cursor; refresh this selection")
+    # All continuations are checked against current membership and ordering.
+    position = offset
+    page_slice = []
+    for window in windows:
+        if position < len(window):
+            page_slice = window[position:]
+            break
+        position -= len(window)
+    end = offset + len(page_slice)
+    next_cursor = _encode_cursor(end, edition) if end < sum(map(len, windows)) else None
 
     saved_article_ids: set[UUID] = set()
     if user is not None:
         saved_article_ids = set(
-            LibraryItem.objects.filter(user=user).values_list("article_id", flat=True)
+            LibraryItem.objects.filter(user=user, article_id__in=[row.article_id for row, _ in page_slice])
+            .values_list("article_id", flat=True)
         )
     translations = (
         _lookup_card_translations([item.id for item, _ in page_slice], preferred_lang)
@@ -1967,11 +2270,19 @@ def get_related_catalog_items(
     suppression = _load_suppression_filter(user)
     exclude_ids = {anchor.id}
     if user is not None:
-        exclude_ids |= set(
-            UserSignal.objects.filter(user=user, is_anomaly_flagged=False).values_list(
-                "catalog_item_id", flat=True
+        # An explicit completion can arrive without a ranking event. Apply the
+        # same per-account exclusion before either bounded recall as on Home.
+        base_qs = base_qs.exclude(article_id__in=_completion_keys(user))
+        # Keep this as a SQL anti-join, not an unbounded list of every past
+        # tap, save or reaction. A history reset leaves Library state intact.
+        pref = UserPreference.objects.filter(user=user).first()
+        if pref is None or pref.personalization_enabled:
+            reads = _reader_signals(user).filter(
+                event_type__in=_READ_EVENTS, catalog_item__content_kind__in=_WRITTEN_CONTENT,
             )
-        )
+            if pref is not None and pref.last_reset_at is not None:
+                reads = reads.filter(created_at__gt=pref.last_reset_at)
+            base_qs = base_qs.exclude(pk__in=reads.values("catalog_item_id"))
 
     persisted_related = {
         rel.target_item_id: rel
@@ -1991,6 +2302,7 @@ def get_related_catalog_items(
     bm25_hits = _bm25_candidate_recall(
         base_qs=base_qs,
         query_texts=[anchor.title, anchor.summary],
+        reader=user,
         exclude_ids=exclude_ids,
         suppression=suppression,
         limit=SQL_BOUNDED_RECALL_LIMIT,
@@ -2050,8 +2362,8 @@ def get_related_catalog_items(
             }
         else:
             reason = {
-                "reason_type": "because_you_read",
-                "label": f"Because you read {anchor.title}",
+                "reason_type": "topic_match" if matched_topics else "lexical_interest_match",
+                "label": f"Related to {anchor.title}",
                 "is_external_signal": False,
                 "anchor_article_id": anchor.article_id,
             }

@@ -204,7 +204,13 @@ paths:
   /library/items/{item_id}:
     patch:
       operationId: updateLibraryItem
-      summary: Update state, queue_order, pin, favorite, tags, note, or reading progress
+      summary: Edit a save, update position or explicitly mark it read or unread
+      description: >
+        A save is scoped to this account. A status command needs the observed read_revision,
+        never a locator or ratio. On success it advances that revision once. mark_read keeps
+        position; mark_unread resets completion, position and locator without erasing history.
+        A seek never clears completion. Position writers need the current revision after
+        the first explicit mark. Use sync for retryable offline commands.
       parameters:
         - name: item_id
           in: path
@@ -218,7 +224,20 @@ paths:
           application/json:
             schema:
               type: object
+              dependentRequired:
+                read_action: [read_revision]
+              if:
+                required: [read_action]
+              then:
+                not:
+                  anyOf:
+                    - required: [progress_locator_id]
+                    - required: [progress_ratio]
               properties:
+                read_action:
+                  type: string
+                  enum: [mark_read, mark_unread]
+                read_revision: {type: integer, minimum: 0}
                 state:
                   type: string
                   enum: [inbox, queue, archive]
@@ -236,8 +255,8 @@ paths:
                   type: string
                   maxLength: 4000
                 progress_locator_id:
-                  type: string
-                  nullable: true
+                  type: [string, 'null']
+                  maxLength: 48
                 progress_ratio:
                   type: number
                   minimum: 0
@@ -255,6 +274,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflicting reading intent, revision or position. Reload before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Invalid input
     delete:
       operationId: deleteLibraryItem
       summary: Permanently remove a library item (and user-owned Zone C artifacts if unreferenced)
@@ -552,7 +579,7 @@ components:
 
     LibraryItem:
       type: object
-      required: [id, article_id, state, queue_order, is_pinned, is_favorite, tags, saved_via, import_status, saved_at, article]
+      required: [id, article_id, state, queue_order, is_pinned, is_favorite, tags, note, progress_ratio, is_completed, read_revision, saved_via, import_status, saved_at, article]
       properties:
         id:
           type: string
@@ -575,9 +602,15 @@ components:
             type: string
         note:
           type: string
+        is_completed:
+          type: boolean
+          description: Completion independent of position. Only exact legacy progress of 1 counts before the first authoritative write.
+        read_revision:
+          type: integer
+          minimum: 0
+          description: Compare on explicit read and unread. Not a resume-position timestamp.
         progress_locator_id:
-          type: string
-          nullable: true
+          type: [string, 'null']
         progress_ratio:
           type: number
           minimum: 0

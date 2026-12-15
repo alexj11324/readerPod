@@ -132,7 +132,7 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
 - **Highlight**: User-owned annotation (`id` UUID PK, `user_id`, `library_item_id`, `article_id`, `locator_id`, `start_offset`, `end_offset`, `quoted_text`, `color`, `version`, `created_at`, `updated_at`, `deleted_at`).
 - **Note**: User-owned note attached to a `LibraryItem` or `Highlight` (`id` UUID PK, `user_id`, `library_item_id`, `highlight_id` NULLABLE, `body`, `version`, `has_conflict`, `conflict_merged_at`, `created_at`, `updated_at`, `deleted_at`).
 - **ListeningProgress**: User-owned audio playback state (`id`, `user_id`, `library_item_id`, `locator_id`, `audio_language`, `audio_position_ms`, `playback_rate`, `explicit_seek_at`, `updated_at`).
-- **ReadingHistoryEvent**: Append-only user reading/listening session record (`id`, `user_id`, `library_item_id`, `event_type`: `opened|completed|listened`, `locator_id`, `duration_seconds`, `occurred_at`).
+- **ReadingHistoryEvent**: Private observation (id, user_id, optional library_item_id, optional verified_article_id, event_type, locator_id, duration_seconds, occurred_at). Only verified work-backed reading enters Recently read.
 - **UserEntitlement**: Authoritative server entitlement state (`user_id` PK, `tier`: `free|pro`, `status`: `active|grace_period|billing_retry|expired|revoked`, `revenuecat_app_user_id`, `product_id`, `store`: `app_store`, `expires_at`, `last_event_id`, `last_event_timestamp_ms`, `updated_at`).
 - **ExportJob**: Async personal data export record (`id` UUID PK, `user_id`, `idempotency_key`, `format`: `zip_json_markdown`, `status`: `queued|running|ready|expired|failed`, `r2_object_key`, `file_size_bytes`, `sha256_checksum`, `expires_at`, `created_at`, `completed_at`).
 - **ErasureRequest & ErasureAuditReceipt**: Two-step deletion job (`id` UUID PK, `user_id_sha256`, `status`: `pending|purging_pg|purging_r2|verifying_r2|deleting_clerk|completed|failed`, `pg_rows_deleted_json`, `r2_objects_deleted`, `r2_verified_empty`, `clerk_deleted`, `requested_at`, `completed_at`).
@@ -154,3 +154,9 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
 - `004-native-reader-audio-and-locator` establishes `Highlight`, `Note`, and TTS/audio `locator_id` playback semantics that this spec synchronizes across devices.
 - macOS sync validation is explicitly out of scope for `006` and deferred to a separate post-MVP native macOS spec (Constitution Principle II).
 - Multi-user collaborative editing or shared highlight folders are out of scope for P0.
+
+## Joined reading lifecycle
+
+A signed-in reader must recover the latest genuine visits on another device, including unsaved articles. A glance, automatic scroll, manual read flag and unverified old event are not visits. Re-reading moves recency; a retry does not.
+
+Acceptance: order newest observation first, one row per work. No data for another reader or guest. Do not send pending work under a replacement login. Delta replay and fresh snapshot must agree with the authoritative save. If a previous page is no longer valid, require a fresh first page.

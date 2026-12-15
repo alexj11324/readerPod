@@ -29,6 +29,7 @@ from apps.audio.service import (
     update_reading_progress,
 )
 from apps.library.models import LibraryItem
+from apps.library.reading import ProgressConflict, completion_fields
 
 logger = logging.getLogger(__name__)
 router = Router(tags=["reader-audio"])
@@ -106,7 +107,8 @@ class NotebookListResponseSchema(Schema):
 
 class ProgressUpdateRequestSchema(Schema):
     progress_locator_id: str
-    progress_ratio: float = Field(ge=0.0, le=1.0)
+    progress_ratio: float = Field(ge=0.0, le=1.0, strict=True)
+    read_revision: int | None = Field(default=None, ge=0, strict=True)
     audio_track_id: UUID | None = None
     audio_offset_ms: int | None = Field(default=None, ge=0)
 
@@ -114,6 +116,8 @@ class ProgressUpdateRequestSchema(Schema):
 class ProgressUpdateResponseSchema(Schema):
     progress_locator_id: str
     progress_ratio: float
+    read_revision: int
+    is_completed: bool
     audio_offset_ms: int | None = None
     updated_at: datetime
 
@@ -467,7 +471,7 @@ def list_notebook_annotations(
 
 @router.patch(
     "/library/items/{item_id}/progress",
-    response={200: ProgressUpdateResponseSchema, 400: ErrorResponseSchema, 404: ErrorResponseSchema},
+    response={200: ProgressUpdateResponseSchema, 400: ErrorResponseSchema, 404: ErrorResponseSchema, 409: ErrorResponseSchema},
     operation_id="updateReadingListeningProgress",
 )
 def update_reading_listening_progress(
@@ -482,9 +486,12 @@ def update_reading_listening_progress(
             library_item_id=item_id,
             progress_locator_id=payload.progress_locator_id,
             progress_ratio=payload.progress_ratio,
+            read_revision=payload.read_revision,
             audio_track_id=payload.audio_track_id,
             audio_offset_ms=payload.audio_offset_ms,
         )
+    except ProgressConflict as exc:
+        return Status(409, ErrorResponseSchema(code=str(exc), message="Reload this item and try again."))
     except AudioValidationError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_locator", message=str(exc)))
     except AudioNotFoundError as exc:
@@ -495,6 +502,7 @@ def update_reading_listening_progress(
         ProgressUpdateResponseSchema(
             progress_locator_id=item.progress_locator_id or payload.progress_locator_id,
             progress_ratio=item.progress_ratio,
+            **completion_fields(item),
             audio_offset_ms=offset_ms,
             updated_at=timezone.now(),
         ),

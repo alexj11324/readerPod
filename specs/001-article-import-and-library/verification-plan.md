@@ -34,3 +34,7 @@ Populate during `T026` before locking hard production SLAs:
 | Local offline cold-open latency | *TBD in T026* | 20 real EN articles | iPhone & iPad |
 | Offline full-text search latency | *TBD in T026* | 500 cached articles | EN + `zh-Hans` |
 | Average R2 payload size / article | *TBD in T026* | 20 real EN articles | JSON blocks + cached images |
+
+## Joined reading lifecycle
+
+Run the [joint scenarios](../002-discover-and-cold-start/verification-plan.md) against saved, offline and unsaved paths. Verify actual second-device readback, not just optimistic state.

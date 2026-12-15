@@ -101,3 +101,8 @@ description: "Actionable, user-story-sliced implementation tasks for 006-ios-ipa
 
 - [ ] T027 Execute real iPhone + iPad two-device offline-conflict sync acceptance, sandbox StoreKit 2 RevenueCat lifecycle test, ZIP export schema verification, and full Zone B/C PG + R2 erasure audit; record baselines in PostHog (zero PII logged)
 - [ ] T028 Run `/speckit-converge` to verify zero drift between `spec.md`, `contracts/sync-portability-api.yaml`, and implementation
+
+## Joined reading lifecycle
+
+- [x] Define the joined acceptance contract and add deterministic offline regression cases.
+- [ ] Run PostgreSQL transaction, erasure/export, replay, old-client and iPhone↔iPad [acceptance](../002-discover-and-cold-start/verification-plan.md).

@@ -101,3 +101,7 @@ infra/
 ## Complexity Tracking
 
 No Constitution violations requiring exception justification. All dependencies align with accepted ADRs `0001`–`0005`.
+
+## Joined reading lifecycle
+
+Use the existing private history and authenticated snapshot. A verified work reference can stand alone without creating a Queue entry. Record visit and status independently. Check typed receipts under the current reader session before acknowledging a local intent. Follow the [joint contract](../002-discover-and-cold-start/contracts/reading-lifecycle.md).

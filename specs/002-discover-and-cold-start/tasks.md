@@ -189,3 +189,8 @@ Check anonymous Worker outcomes, retire failed endpoints and align Django source
 - [x] D15 [US2] Preserve first-party feed permalinks and validate exact public publisher aliases without altering stored identity. Verify the bounded redirects, free and paid paths, and released body keys.
 
 The live cutover follows the production checks in [verification-plan.md](verification-plan.md). No manual queue activation is required.
+
+## Joined reading lifecycle
+
+- [x] Define the joined acceptance contract and add deterministic offline regression cases.
+- [ ] Validate durable eligibility, observed refresh latency, matched deployment/rollback, PostgreSQL and native interoperability; do not publish from shadow.

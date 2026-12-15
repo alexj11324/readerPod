@@ -24,7 +24,7 @@ import {
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import {
-  activeReadingSources, canReadLink, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
+  acquisitionEvidence, activeReadingSources, canReadLink, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
   type CatalogLane, type HistoryCursors,
 } from "./reading-catalog";
 import type { WebExtractResponse } from "./extract";
@@ -102,8 +102,10 @@ export async function scheduleDailyReading(env: RecoveryEnv, at: Date, ctx?: Exe
     if (!await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY)) {
       const prior = await publishedReading(env);
       if (prior && !prior.automated) {
-        const items = prior.items.map(i => ({ ...i, jev_answers: undefined }));
-        await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify({ ...prior, items, automated: true }), createOnce);
+        // A legacy chart entry has no verified episode directory yet.
+        const items = prior.items.filter(i => i.content_kind !== "podcast_episode")
+          .map(i => ({ ...i, jev_answers: undefined }));
+        await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify({ ...prior, items, item_count: items.length, podcast_item_count: 0, automated: true }), createOnce);
       }
     }
     const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
@@ -270,7 +272,9 @@ async function fanOut(env: DailyEnv, selection: Selection, stage: Stage, pending
     { delaySeconds: last + 60 });
 }
 
-async function freeReading(env: DailyEnv, item: Item, attempt: number) {
+async function freeReading(
+  env: DailyEnv, item: Item, attempt: number, stillEligible: () => Promise<boolean>,
+) {
   const url = item.canonical_url;
   const bucket = env.CONTENT_BUCKET;
   const key = readingKey(url);
@@ -278,12 +282,16 @@ async function freeReading(env: DailyEnv, item: Item, attempt: number) {
   // Revalidate yesterday's proofs even during the two-hour expiration overlap.
   if (existing && recentlyVerified(existing.uploaded) &&
       validPublicText(await existing.json<WebExtractResponse>().catch(() => null), url)) return "cached";
+  // Selection is not an enduring permission. The existing origin cache does
+  // not call a third party. Authorize network-bound work at its point of use.
+  if (!await stillEligible()) return "eligibility_changed";
   const origin = await inspectRecoveryOrigin(url, env, {
-    stage: "free",
+    stage: "free", beforeRedirect: stillEligible,
     sourceDomain: item.catalog_source_id || item.direct_publisher ? item.source_domain : undefined,
     feedTrailingSlash: item.feed_trailing_slash,
   });
   if (origin.reason === "public_full") {
+    if (!await stillEligible()) return "eligibility_changed";
     if (existing && !existing.etag) throw new Error("missing_proof_etag");
     const saved = await bucket.put(key, JSON.stringify(origin.article), {
       ...objectOptions, onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
@@ -308,6 +316,8 @@ async function acquire(env: DailyEnv, job: Extract<DailyReadingJob, { kind: "dis
   if (await env.CONTENT_BUCKET.get(receipt)) return;
   const item = await lookup<Item>(env, day, "reading", digest);
   if (!item || digestOf(item) !== digest) return;
+  const verify = acquisitionEvidence(env, day, item);
+  const stillEligible = async () => day === today() && await verify() && day === today();
   let result: string;
   if (stage === "free" && !await qualifiesForPublication(item)) {
     // Keep a complete ledger and permit catalog feedback without requesting
@@ -316,14 +326,14 @@ async function acquire(env: DailyEnv, job: Extract<DailyReadingJob, { kind: "dis
   } else if (!canReadLink(item, env) || rssOnlyItem(item, await rssOnlyOrigins(env.CONTENT_BUCKET))) {
     result = "ineligible";
   } else if (stage === "free") {
-    result = await freeReading(env, item, attempt);
+    result = await freeReading(env, item, attempt, stillEligible);
   } else {
     const allowed = await read<RecoveryPlan>(env, prefix(day) + "recovery.json");
     if (!allowed?.selected.includes(digest)) return;
     // Only the stored plan grants a recheck. The common recovery function
     // re-reads source status, proof, allowance and evidence before any POST.
     result = await recoverScheduledArticle(env, day, {
-      item, stillEligible: async () => (await revalidateArticles(env, day, [item])).has(item.canonical_url),
+      item, stillEligible,
     });
     // This retries only a lost reservation race. An ambiguous POST is never replayed.
     if (result === "duplicate_or_capped" && attempt < 3) {
@@ -400,19 +410,23 @@ async function publish(
   // PostgreSQL cannot recheck a supplemental row. Retry the missing verification
   // before finalizing any cursors or claiming a complete day.
   const media = candidates.filter(item => !item.catalog_source_id);
-  const approved = await revalidateArticles(env, day, media);
+  const episodes = catalog.items.filter(i => i.content_kind === "podcast_episode");
+  const directory = episodes.length ? await activeReadingSources(env) : undefined;
+  const approved = await revalidateArticles(env, day, media, directory);
   const supplemental = await revalidateArticles(env, day, candidates.filter(item => item.catalog_source_id))
     .catch(() => null);
   if (!supplemental && !approved.size) throw new Error("catalog_verification_unavailable");
   for (const url of supplemental ?? []) approved.add(url);
   const articles = candidates.filter(item => approved.has(item.canonical_url));
-  const podcasts = catalog.items.filter(i => i.content_kind === "podcast_episode" && i.jev_triage_action !== "suppress_from_discover");
+  const podcasts = episodes.filter(i => directory?.(i) && !approved.has(i.canonical_url));
   const ready = [...articles, ...podcasts];
   const current = await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY);
   if (current && !current.etag) throw new Error("missing_publication_etag");
   if (day !== today()) throw new Error("cycle_expired");
   const released: DiscoverCatalogSnapshot = {
-    ...catalog, items: ready, item_count: ready.length, automated: true, collection_only: undefined,
+    ...catalog, items: ready, item_count: ready.length, podcast_item_count: podcasts.length,
+    podcast_sources_checked: podcasts.length > 0,
+    automated: true, collection_only: undefined,
     jev_last_error: selection.error, generated_at: stamp(),
   };
   const written = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify(released), {
@@ -435,13 +449,19 @@ async function retractInactive(env: DailyEnv) {
   if (!current?.etag) return;
   const release = await current.json<DiscoverCatalogSnapshot>();
   const day = release.daily_run_date;
-  if (!day || Date.now() - Date.parse(release.run_completed_at || "") >= READING_TTL) return;
+  if (!day || !isFreshProof(new Date(release.run_completed_at || ""))) return;
   const articles = release.items.filter(i => i.content_kind === "article");
-  const valid = await revalidateArticles(env, day, articles);
-  const items = release.items.filter(i => i.content_kind === "podcast_episode" || valid.has(i.canonical_url));
-  if (items.length !== release.items.length) {
+  const directory = release.items.some(i => i.content_kind === "podcast_episode")
+    ? await activeReadingSources(env) : undefined;
+  const valid = await revalidateArticles(env, day, articles, directory);
+  const items = release.items.filter(i => i.content_kind === "podcast_episode"
+    ? directory?.(i) && !valid.has(i.canonical_url)
+    : i.content_kind === "article" && valid.has(i.canonical_url));
+  const podcastCount = items.filter(i => i.content_kind === "podcast_episode").length;
+  if (items.length !== release.items.length || (podcastCount && !release.podcast_sources_checked)) {
     await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY,
-      JSON.stringify({ ...release, items, item_count: items.length, generated_at: stamp() }),
+      JSON.stringify({ ...release, items, item_count: items.length, generated_at: stamp(),
+        podcast_item_count: podcastCount, podcast_sources_checked: podcastCount > 0 }),
       { ...objectOptions, onlyIf: { etagMatches: current.etag } });
   }
 }
@@ -552,7 +572,7 @@ export async function runDailyReading(env: RecoveryEnv, job: DailyReadingJob, at
   if (job.kind === "discover_cycle") return advance(env, job.day);
   if (!/^[0-9a-f]{64}$/.test(job.digest)) return;
   if (job.kind === "discover_author_feed") {
-    return withJobLease(env, job.day, "author", job.digest, () => runAuthorFeed(env, job, attempt));
+    return runAuthorFeed(env, job, attempt);
   }
   if (job.kind === "discover_acquire" && (job.stage === "free" || job.stage === "recovery")) {
     return withJobLease(env, job.day, job.stage, job.digest, () => acquire(env, job, attempt));

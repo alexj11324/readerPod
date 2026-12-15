@@ -1,20 +1,20 @@
 import { getContainer } from "@cloudflare/containers";
 import {
   CURATED_DISCOVER_SOURCES, isNonEssayDiscoverCandidate, mergeDiscoverSourceDirectories,
-  normalizeDiscoverDirectoryFeedKey, slugify, withdrawn, withdrawnHosts,
+  normalizeDiscoverDirectoryFeedKey, slugify, sourceStateDigest, withdrawn, withdrawnHosts,
   type DiscoverCatalogArticle, type DiscoverEnv, type DiscoverCatalogSnapshot,
 } from "./discover";
 import { fetchDiscoverCatalogSourceDirectory, itemPayload } from "./discover-catalog-sync";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import { evaluatePaywallPolicy, KNOWN_PAYWALLED_DOMAINS } from "./extract";
-import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, READING_TTL } from "./public-reading";
+import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL } from "./public-reading";
 import { matchesCatalogJevEvidence } from "./jev";
 import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 
 export type CatalogLane = "recent" | "priority" | "archive";
 export type HistoryCursors = Record<Exclude<CatalogLane, "recent">, string>;
 
-interface PublicCatalogRow {
+export interface PublicCatalogRow {
   id: string;
   source_id: string;
   canonical_url: string;
@@ -31,7 +31,7 @@ interface PublicCatalogRow {
   detected_language: string;
 }
 
-interface PublicPage {
+export interface PublicPage {
   items: PublicCatalogRow[];
   next_cursor: string;
   scanned: number;
@@ -52,15 +52,24 @@ export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
 // Daily feeds can have different database aliases. An inactive directory row
 // always wins. A curator cannot authorize a new host by describing it as its own.
 export async function activeReadingSources(env: DiscoverEnv) {
-  const rows = await fetchDiscoverCatalogSourceDirectory(env);
+  const rows = await fetchDiscoverCatalogSourceDirectory(env, "current");
   if (!rows.length) return null;
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
-  const current = new Map(rows.map(r => [normalizeDiscoverDirectoryFeedKey(r.feed_url),
-    r.is_active === true && r.is_withdrawn === false]));
+  const current = new Map<string, boolean>();
+  for (const row of rows) {
+    const key = normalizeDiscoverDirectoryFeedKey(row.feed_url);
+    current.set(key, current.get(key) !== false && row.is_active === true && row.is_withdrawn === false);
+  }
   const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
     .filter(s => s.sourceCategory !== "substack" && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
   return (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) && sources.some(s => {
-    if (s.slug !== item.source_slug) return false;
+    // The same label or host can designate a replacement feed. A stale
+    // selection cannot acquire, authorize recovery or survive withdrawal.
+    if (s.slug !== item.source_slug || sourceStateDigest(s) !== item.daily_feed_key) return false;
+    if (item.content_kind === "podcast_episode") {
+      return s.adapter === "apple_podcasts_episodes" && s.kind === "podcast" &&
+        s.domain === item.source_domain && chartEpisode(item);
+    }
     if (s.domain === item.source_domain && (firstPartyArticle(item.canonical_url, s.domain) ||
         reviewedArticle(item.canonical_url))) return true;
     return !directOnly && s.isLinkAggregator && reviewedArticle(item.canonical_url);
@@ -130,26 +139,79 @@ export async function scanCatalog(
   };
 }
 
+// Per acquire() only. Never cache an authorization decision: an unchanged
+// raw catalog says nothing about current enrollment, denials or eligibility.
+type CatalogPin = { prior?: {
+  version: string; etag: string; size: number; snapshot: DiscoverCatalogSnapshot;
+} };
+
+function strongCatalogObject(value: R2Object): value is R2Object & { version: string; etag: string; size: number } {
+  return value.key === DISCOVER_CATALOG_R2_KEY && !value.range &&
+    typeof value.version === "string" && !!value.version.trim() &&
+    typeof value.etag === "string" && /^[a-f0-9]{32}(?:-[1-9][0-9]{0,4})?$/i.test(value.etag) &&
+    value.httpEtag === '"' + value.etag + '"' && typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size > 0;
+}
+
+export function acquisitionEvidence(env: DiscoverEnv, day: string, item: DiscoverCatalogArticle) {
+  const pin: CatalogPin = {};
+  return async () => (await verifyArticles(env, day, [item], undefined, pin)).has(item.canonical_url);
+}
+
 export async function readDailyCatalog(env: DiscoverEnv, day: string) {
-  const snapshot = await (await env.CONTENT_BUCKET?.get(DISCOVER_CATALOG_R2_KEY))?.json<DiscoverCatalogSnapshot>();
+  return readCatalogEvidence(env, day);
+}
+
+async function readCatalogEvidence(env: DiscoverEnv, day: string, pin?: CatalogPin) {
+  const prior = pin?.prior;
+  if (pin) pin.prior = undefined;
+  const bucket = env.CONTENT_BUCKET;
+  const object = prior
+    ? await bucket?.get(DISCOVER_CATALOG_R2_KEY, { onlyIf: { etagDoesNotMatch: prior.etag } })
+    : await bucket?.get(DISCOVER_CATALOG_R2_KEY);
+  // R2 returns metadata, not an HTTP 304 response, when a precondition fails.
+  // The raw ETag alone is insufficient: require the very same upload.
+  let snapshot: DiscoverCatalogSnapshot | undefined;
+  if (object && "json" in object && typeof object.json === "function") {
+    if (object.range || (object.key && object.key !== DISCOVER_CATALOG_R2_KEY)) {
+      throw new Error("invalid_catalog_object");
+    }
+    snapshot = await object.json<DiscoverCatalogSnapshot>();
+  } else if (prior && object && !("body" in object && object.body != null) &&
+      strongCatalogObject(object) && prior.version === object.version &&
+      prior.etag === object.etag && prior.size === object.size) {
+    snapshot = prior.snapshot;
+  }
   const age = Date.now() - Date.parse(snapshot?.run_completed_at || "");
   if (!snapshot?.items?.length || snapshot.daily_run_date !== day || !(age >= 0 && age < READING_TTL)) {
     throw new Error("reading_catalog_not_current");
+  }
+  if (pin && object && strongCatalogObject(object)) {
+    pin.prior = { version: object.version, etag: object.etag, size: object.size, snapshot };
   }
   return snapshot;
 }
 
 // Verify the particular source and article at the point of use. Unrelated cover
 // edits can change the whole catalog's ETag without invalidating this decision.
-export async function revalidateArticles(env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[]) {
+export async function revalidateArticles(
+  env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
+  directory?: Awaited<ReturnType<typeof activeReadingSources>>,
+) {
+  return verifyArticles(env, day, articles, directory);
+}
+
+async function verifyArticles(
+  env: DiscoverEnv, day: string, articles: DiscoverCatalogArticle[],
+  directory?: Awaited<ReturnType<typeof activeReadingSources>>, pin?: CatalogPin,
+) {
   const valid = new Set<string>();
   if (!articles.length) return valid;
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const candidates = articles.filter(i => !rssOnlyItem(i, facts));
   const imported = candidates.filter(x => x.catalog_source_id);
   if (imported.length !== candidates.length) {
-    const snapshot = await readDailyCatalog(env, day);
-    const active = await activeReadingSources(env);
+    const snapshot = await readCatalogEvidence(env, day, pin);
+    const active = directory === undefined ? await activeReadingSources(env) : directory;
     if (!active) throw new Error("reading_sources_unavailable");
     const current = new Map(snapshot.items.map(i => [i.canonical_url, i]));
     for (const item of candidates) {
@@ -157,6 +219,7 @@ export async function revalidateArticles(env: DiscoverEnv, day: string, articles
       const latest = current.get(item.canonical_url);
       if (!latest && item.carried_from) valid.add(item.canonical_url);
       if (latest && canReadLink(latest, env) && isAcceptedReading(latest) &&
+          latest.daily_feed_key === item.daily_feed_key &&
           latest.source_slug === item.source_slug && latest.source_domain === item.source_domain &&
           latest.jev_intel_version === item.jev_intel_version && latest.jev_assessed_at === item.jev_assessed_at &&
           latest.jev_composite_score === item.jev_composite_score && latest.jev_standalone_prob === item.jev_standalone_prob &&
