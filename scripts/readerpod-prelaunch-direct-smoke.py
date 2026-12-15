@@ -94,12 +94,12 @@ trial("rollback_failure")
 
 def pair_trial(failures, competing=False):
     calls=[]
-    def verify(expected,probe):
+    def verify(expected,probe,get):
         assert expected["worker_version"]==w1 and expected["container_digest"]==d1
         calls.append("typed")
         if failures: raise failures.pop(0)
         return {"worker":w1}
-    def position(*args):
+    def position(*args,**kwargs):
         calls.append("recheck")
         if competing: raise m.ReleaseStepError(m.Reason.POSITION)
     with patch.object(m,"check_position",side_effect=position),patch.object(m.time,"sleep") as wait:
@@ -114,6 +114,9 @@ assert pair_trial([m.urllib.error.URLError(ConnectionResetError("fixture hidden"
 assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_404)])==(["typed"],0,(m.Reason.PROBE_404,m.Reason.PROBE_404))
 assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_503)])==(["typed"],0,(m.Reason.PROBE_503,m.Reason.PROBE_503))
 assert pair_trial([m.json.JSONDecodeError("fixture hidden","not JSON",0)])==(["typed"],0,(m.Reason.JSON,m.Reason.JSON))
+assert pair_trial([m.urllib.error.URLError(m.ssl.SSLCertVerificationError("fixture cert"))])==(["typed"],0,(m.Reason.TLS,m.Reason.TLS))
+assert pair_trial([m.urllib.error.URLError("policy rejection")])==(["typed"],0,(m.Reason.FAILED,m.Reason.FAILED))
+assert pair_trial([m.urllib.error.URLError(PermissionError("fixture permission"))])==(["typed"],0,(m.Reason.FAILED,m.Reason.FAILED))
 bad=ValueError("nonce/protocol/actual Django build/schema mismatch")
 assert pair_trial([TimeoutError(),bad])==(["typed","recheck","typed"],1,(m.Reason.TIMEOUT,m.Reason.PROBE_PAIR))
 assert pair_trial([TimeoutError()],competing=True)==(["typed","recheck"],1,(m.Reason.TIMEOUT,m.Reason.POSITION))
@@ -131,7 +134,7 @@ def retry_actual_transport(wrap):
             raise m.urllib.error.URLError(TimeoutError("private")) if wrap else TimeoutError("private")
         yield SimpleNamespace(status=200,headers={"Cache-Control":"private, no-store"},
                               read=lambda n:m.json.dumps({"nonce":challenges[-1]}).encode())
-    def verify(expected,probe):
+    def verify(expected,probe,get):
         nonce="a"*31+str(len(challenges))
         challenges.append(nonce)
         assert probe(nonce)=={"nonce":nonce}
@@ -146,5 +149,35 @@ def retry_actual_transport(wrap):
 
 retry_actual_transport(False)
 retry_actual_transport(True)
+
+def deadline_trial():
+    clock=[0]
+    timeouts=[]
+    def control(method,path,*,timeout):
+        assert method=="GET"
+        timeouts.append(timeout)
+        clock[0] += timeout
+        return {}
+    def verify(expected,probe,get):
+        for i in range(7):
+            get("GET","/synthetic")
+        raise AssertionError("late success must not be considered")
+    gate=SimpleNamespace(verify=verify,cf=control)
+    with patch.object(m.time,"monotonic",side_effect=lambda:clock[0]),patch.object(m.time,"sleep") as wait:
+        try:m.pair(gate,plan,object(),"W-D",w1,direct=True);assert False
+        except m.ReleaseStepError as error:
+            assert error.reason==error.latest==m.Reason.DEADLINE
+    assert clock[0]==100 and timeouts==[16,16,16,16,16,16,4] and wait.call_count==0
+
+deadline_trial()
+
+# Actual interruption, not only simulated per-call budget.
+with patch.object(m,"DIRECT_PROOF_SECONDS",0.02):
+    try:
+        m.pair(SimpleNamespace(verify=lambda *args,**kwargs:m.time.sleep(2)),plan,object(),"W-D",w1,direct=True)
+        assert False
+    except m.ReleaseStepError as error:
+        assert error.reason==m.Reason.DEADLINE
+assert m.signal.getitimer(m.signal.ITIMER_REAL)==(0,0)
 
 print("direct replacement controls passed: typed forward/rollback, bounded retry and fail-hard proof")

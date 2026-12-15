@@ -1,11 +1,16 @@
 """Run the reviewed release as one process so its diagnostic signer never leaves RAM."""
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 import argparse
+import errno
 import importlib.util
 import json
 import os
 import re
+import signal
+import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -27,6 +32,8 @@ def need(ok, message):
 class Reason(StrEnum):
     FAILED = "operation_failed"
     TIMEOUT = "timeout"
+    DEADLINE = "proof_deadline_exhausted"
+    TLS = "tls_identity_or_protocol_failure"
     NETWORK = "network_unavailable"
     JSON = "invalid_json"
     SHAPE = "invalid_shape"
@@ -62,15 +69,34 @@ def step_need(condition, reason):
         raise ReleaseStepError(reason)
 
 
+TRANSIENT_NETWORK_ERRNO = frozenset({
+    errno.ECONNRESET, errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN,
+})
+
+
+def network_reason(error):
+    if isinstance(error, ssl.SSLError):
+        return Reason.TLS
+    if isinstance(error, TimeoutError):
+        return Reason.TIMEOUT
+    if isinstance(error, (ConnectionResetError, ConnectionRefusedError)):
+        return Reason.NETWORK
+    if isinstance(error, socket.gaierror):
+        return Reason.NETWORK if error.errno == socket.EAI_AGAIN else Reason.FAILED
+    if isinstance(error, OSError) and error.errno in TRANSIENT_NETWORK_ERRNO:
+        return Reason.NETWORK
+    return Reason.FAILED
+
+
 def safe_reason(error):
     if isinstance(error, ReleaseStepError):
         return error.reason
     if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         return Reason.TIMEOUT
     if isinstance(error, urllib.error.URLError):
-        return Reason.TIMEOUT if isinstance(error.reason, TimeoutError) else Reason.NETWORK
-    if isinstance(error, ConnectionError):
-        return Reason.NETWORK
+        return network_reason(error.reason)
+    if isinstance(error, OSError):
+        return network_reason(error)
     if isinstance(error, json.JSONDecodeError):
         return Reason.JSON
     if isinstance(error, (KeyError, TypeError)):
@@ -126,7 +152,7 @@ def direct_failure(stage, first, latest=None, rollback="not_needed"):
     )
 
 
-def signed_proof(signer, phase, worker, nonce, gate):
+def signed_proof(signer, phase, worker, nonce, gate, *, budget=None):
     url, checked, ticket = signer.next_request(phase, worker, nonce=nonce)
     step_need(checked == nonce, Reason.PROBE_NONCE)
     request = urllib.request.Request(url, headers={
@@ -134,16 +160,18 @@ def signed_proof(signer, phase, worker, nonce, gate):
     })
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
     try:
-        with opener.open(request, timeout=18) as response:
+        with opener.open(request, timeout=budget.timeout(18) if budget else 18) as response:
             step_need(response.status == 200 and response.headers.get("Cache-Control") == "private, no-store", Reason.PROBE_PRIVATE)
             data = response.read(4097)
+            if budget:
+                budget.remaining()
             step_need(len(data) <= 4096, Reason.SHAPE)
             return json.loads(data)
     except urllib.error.HTTPError as error:
         raise ReleaseStepError(proof_http(error.code)) from None
 
-def check_position(gate, plan, worker, digest):
-    snap = gate.snapshot(gate.cf)
+def check_position(gate, plan, worker, digest, *, get=None):
+    snap = gate.snapshot(gate.cf if get is None else get)
     step_need(snap["worker_version"] == worker and snap["app_path"] == plan["app_path"] and
          snap["container_image"] == gate.IMAGE_PREFIX + digest and snap["active_rollout_id"] is None,
          Reason.POSITION)
@@ -195,26 +223,90 @@ DIRECT_PROOF_TRANSIENT = frozenset({
 })
 
 
+DIRECT_PROOF_SECONDS = 100
+
+
+class ProofBudget:
+    def __init__(self, seconds):
+        self.deadline = time.monotonic() + seconds
+
+    def remaining(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise ReleaseStepError(Reason.DEADLINE)
+        return left
+
+    def timeout(self, maximum):
+        return min(maximum, self.remaining())
+
+    def backoff(self):
+        # Do not sleep away a whole remaining budget only to retry zero reads.
+        if self.remaining() <= 8:
+            raise ReleaseStepError(Reason.DEADLINE)
+        time.sleep(8)
+
+
+@contextmanager
+def enforce_proof_deadline(budget):
+    # Protected CLI is a single main-thread process on Ubuntu. Socket timeouts
+    # alone do not bound DNS or a slowly streamed response body.
+    step_need(signal.getitimer(signal.ITIMER_REAL) == (0, 0), Reason.SCOPE)
+    def expired(_signum, _frame):
+        raise ReleaseStepError(Reason.DEADLINE)
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, budget.remaining())
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def pair(gate, plan, signer, phase, worker, *, direct=False):
+    if not direct:
+        return _pair(gate, plan, signer, phase, worker, budget=None)
+    budget = ProofBudget(DIRECT_PROOF_SECONDS)
+    with enforce_proof_deadline(budget):
+        return _pair(gate, plan, signer, phase, worker, budget=budget)
+
+
+def _pair(gate, plan, signer, phase, worker, *, budget):
+    direct = budget is not None
     expected = {**plan, "worker_version": worker, "container_digest": plan["to_digest"]}
     first = None
+
+    def scoped_read(method, path):
+        step_need(method == "GET", Reason.SCOPE)
+        readback = gate.cf(method, path, timeout=budget.timeout(16))
+        budget.remaining()
+        return readback
+
     for attempt in range(7):
         try:
-            if direct and attempt:
-                check_position(gate,plan,worker,plan["to_digest"])
-            return gate.verify(expected, probe=lambda nonce: signed_proof(signer, phase, worker, nonce, gate))
+            if budget and attempt:
+                check_position(gate, plan, worker, plan["to_digest"], get=scoped_read)
+            kwargs = {"get": scoped_read} if budget else {}
+            ready = gate.verify(expected, **kwargs,
+                probe=lambda nonce: signed_proof(signer, phase, worker, nonce, gate, budget=budget))
+            if budget:
+                budget.remaining()
+            return ready
         except (RuntimeError, ValueError, OSError) as error:
-            # Preserve the older paired controller's original timeout/network semantics.
             if not direct and not isinstance(error, (RuntimeError, ValueError)):
                 raise
             latest = safe_reason(error)
             if first is None:
                 first = latest
             # A private 503 also represents an explicit build/schema rejection.
-            # Do not assume propagation or retry that ambiguous status.
             if attempt == 6 or (direct and latest not in DIRECT_PROOF_TRANSIENT):
                 raise ReleaseStepError(first, latest) from None
-            time.sleep(8)
+            if budget:
+                try:
+                    budget.backoff()
+                except ReleaseStepError:
+                    raise ReleaseStepError(first, Reason.DEADLINE) from None
+            else:
+                time.sleep(8)
 
 PRELAUNCH_INCUMBENT = "bc037095-0b54-4ef3-abe3-183ffde0f0e4"
 PRELAUNCH_SOURCE = "13712596d91f66f28e3ddab3b3b4bf6d8ee5cb26"
