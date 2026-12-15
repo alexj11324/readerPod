@@ -5758,8 +5758,12 @@ export async function handleDiscoverFeed(
   // Scope the live decision to this post-auth window. Never remove rows
   // before taking its continuation offset: a sparse page must still advance.
   const checkWholeWindow = canCheckTogether(homeItems);
-  const authority = checkWholeWindow ? await servingAuthority(env, snapshot, homeItems) : undefined;
+  const unresolved = new Set<string>();
+  const authority = checkWholeWindow ? await servingAuthority(env, snapshot, homeItems, unresolved) : undefined;
   if (authority === null) return selectionUnavailable();
+  // Check before merging public denials into excluded: an independently
+  // completed or hidden story can never fill this owner's window.
+  for (const url of unresolved) if (excluded.has(canonicalizeUrl(url)!)) unresolved.delete(url);
   if (authority) {
     for (const item of homeItems) if (!authority(item)) excluded.add(canonicalizeUrl(item.canonical_url)!);
     homeItems = homeItems.filter(authority);
@@ -5951,7 +5955,7 @@ export async function handleDiscoverFeed(
   // Guest ranking still spans the full inventory. Recheck only the final
   // candidates, including every reserve. Never expose an unchecked alternate.
   const visible = [...sections.flatMap(sec => sec.cards), ...topAlternates];
-  const clear = authority ?? await servingAuthority(env, snapshot, visible);
+  const clear = authority ?? await servingAuthority(env, snapshot, visible, unresolved);
   if (!clear) return selectionUnavailable();
   const blocked = new Set((authority ? top.map(x => x.item) : visible).filter(c => !clear(c)).map(c => c.canonical_url));
   if (blocked.size) readableItems = readableItems.filter(i => !blocked.has(i.canonical_url));
@@ -6042,7 +6046,7 @@ export async function handleDiscoverFeed(
   } : {};
   // An old client cannot distinguish an unfinished search from a real
   // empty result. Never imply completion and never include an unchecked card.
-  if (more && !served.size && !receipt) return selectionUnavailable();
+  if (!served.size && (unresolved.size || (more && !receipt))) return selectionUnavailable();
   let viewport: { ticket: string; tags: Record<string,string> } | null = null;
   if (impression) {
     const tags: Record<string,string> = Object.create(null);

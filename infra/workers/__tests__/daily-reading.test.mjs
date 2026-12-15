@@ -2754,10 +2754,40 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   await display([daily,imported]);
   const count=()=>[f.calls.length,f.posts.length,f.assessments.length];
   const baseline=count();
+  const signed=async (done,expected)=>{
+    const response=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed?user_id=fixture-sparse",{
+      headers:{Authorization:"Bearer synthetic-only","X-ReaderPod-Discover-Scan":"start"},
+    }),f.env,undefined,async window=>{
+      const keys=window.split(",");
+      assert.equal(keys.length,2);
+      const hidden=done.map(i=>keys.indexOf(readingDigest(i.canonical_url)));
+      assert.ok(hidden.every(i=>i>=0));
+      return Response.json({sections:[]},{headers:{
+        "X-ReaderPod-Discover-Policy":"completed-v3",
+        "X-ReaderPod-Discover-Completed-V3":hidden.join(",")||"-",
+      }});
+    });
+    assert.equal(response.headers.get("Cache-Control"),"private, no-store");
+    assert.equal(response.headers.get("Vary"),"Authorization");
+    const data=await response.json();
+    if(!expected){
+      assert.equal(response.status,503);
+      assert.deepEqual(data,{code:"discover_selection_unavailable"});
+      return;
+    }
+    assert.equal(response.status,200);
+    assert.equal(data.home_scan.state,"end");
+    assert.deepEqual([...new Set(data.sections.flatMap(s=>s.cards).map(c=>c.canonical_url))].sort(),
+      expected.map(r=>r.canonical_url).sort());
+  };
+  await signed([imported],[daily]);
   const previousDay=f.snapshot.daily_run_date;
   f.snapshot.daily_run_date=new Date(Date.now()+86400_000).toISOString().slice(0,10);
   await f.save();
   await display([imported]);
+  await signed([],[imported]);
+  await signed([imported],null);
+  await signed([daily,imported],[]);
   assert.equal(await open(daily),503);
   assert.equal(await open(imported),200);
   f.verifyDown=true;
@@ -2765,12 +2795,14 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   f.snapshot.daily_run_date=previousDay;
   await f.save();
   await display([daily]);
+  await signed([daily],null);
   assert.equal(await open(imported),503);
   assert.equal(await open(daily),200);
   f.directory.is_withdrawn=true;
   await display(null);
   f.verifyDown=false;
   await display([imported]);
+  await signed([imported],[]);
   assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
   assert.deepEqual(count(),baseline);
 });

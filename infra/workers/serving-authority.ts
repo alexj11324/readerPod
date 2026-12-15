@@ -22,6 +22,9 @@ function exactUrl(card: Card) {
 // null = unknown authority (retry); an affirmed empty set = exclude all.
 export async function servingAuthority(
   env: DiscoverEnv, snapshot: Snapshot, candidates: Card[],
+  // Home must combine unknown public results with independent reader
+  // exclusions before it can say a sparse recommendation set is exhausted.
+  unresolved?: Set<string>,
 ): Promise<ReadingFilter | null> {
   if (env.DISCOVER_AUTOMATIC_READING !== "true") return () => true;
   try {
@@ -50,26 +53,30 @@ export async function servingAuthority(
     // make an independently provable work disappear. The checks share no
     // authority: the directory cannot clear an imported row or vice versa.
     const day = snapshot.daily_run_date || "";
-    const lanes: Promise<Set<string>>[] = [];
-    if (imported.length) lanes.push(revalidateArticles(env, day, imported));
+    const lanes: { items: Item[]; response: Promise<Set<string>> }[] = [];
+    if (imported.length) lanes.push({ items: imported, response: revalidateArticles(env, day, imported) });
     if (daily.length || episodes.length) {
       const directory = activeReadingSources(env).then(check => {
         if (!check) throw new Error("reading_sources_unavailable");
         return check;
       });
-      if (daily.length) lanes.push(directory.then(check => revalidateArticles(env, day, daily, check)));
-      if (episodes.length) lanes.push(directory.then(check => new Set(episodes
-        .filter(item => check(item)).map(item => item.canonical_url))));
+      if (daily.length) lanes.push({ items: daily,
+        response: directory.then(check => revalidateArticles(env, day, daily, check)) });
+      if (episodes.length) lanes.push({ items: episodes, response: directory.then(check => new Set(episodes
+        .filter(item => check(item)).map(item => item.canonical_url))) });
     }
     const approved = new Set<string>();
     let unknown = false;
-    for (const result of await Promise.allSettled(lanes)) {
-      if (result.status === "rejected") unknown = true;
-      else for (const url of result.value) approved.add(url);
+    const results = await Promise.allSettled(lanes.map(lane => lane.response));
+    for (const [position, result] of results.entries()) {
+      if (result.status === "rejected") {
+        unknown = true;
+        if (unresolved) for (const item of lanes[position].items) unresolved.add(item.canonical_url);
+      } else for (const url of result.value) approved.add(url);
     }
     // If no positive could be returned, distinguish unavailable from a
     // definitive negative. Single-body reads always check exactly one lane.
-    if (unknown && !approved.size) return null;
+    if (!unresolved && unknown && !approved.size) return null;
     return card => approved.has(exactUrl(card));
   } catch {
     // No fallback to the cached edition, guest inventory or a fresh scrape.
