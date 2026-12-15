@@ -519,9 +519,17 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         canonical_url: "https://www.quantamagazine.org/withdrawn-fixture/" };
       await bucket.put("discover/catalog_v1.json", JSON.stringify({ ...seed, items: [...retained, withdrawn] }));
       resetDiscoverCacheForTests();
-      globalThis.fetch = async input => feed(input) === source.feedUrl
-        ? new Response(null, { status: 304 }) : new Response("Not Found", { status: 404 });
+      const observedValidators = [];
+      globalThis.fetch = async (input, init) => {
+        if (feed(input) !== source.feedUrl) return new Response("Not Found", { status: 404 });
+        const validator = new Headers(init?.headers ?? input?.headers).get("If-None-Match");
+        observedValidators.push(validator);
+        // A server must not return Not Modified without the expected validator.
+        return validator === '"initial"'
+          ? new Response(null, { status: 304 }) : new Response(SAMPLE_RSS_XML, { status: 200 });
+      };
       const result = await refreshDiscoverCatalog({ CONTENT_BUCKET: bucket }, undefined, [source], options);
+      assert.deepEqual(observedValidators, ['"initial"']);
       const expected = [retained[2], ...retained.filter((_, i) => i !== 2)].map(x => x.id);
       assert.deepEqual(result.items.map(x => x.id), expected, "newest first, stable ties, lawful old tail preserved, unusable lineage removed");
       const saved = await (await bucket.get("discover/catalog_v1.json")).json();
