@@ -200,7 +200,7 @@ def test_directory_rejects_unsupported_unattributed_unsafe_and_blocked_channels(
         ("home.local", "https://home.local/feed"),
         ("intranet.internal", "https://intranet.internal/feed"),
         ("news.blocked.example", "https://news.blocked.example/feed"),
-        ("nytimes.com", "https://nytimes.com/rss"),
+        ("wired.com", "https://wired.com/rss"),
         ("x.com", "https://x.com/profile/feed"),
         ("writer.substack.com", "https://writer.substack.com/api/v1/archive"),
     ]:
@@ -599,3 +599,19 @@ def test_channel_evidence_can_only_tighten_the_author_feed(client):
     DiscoverySource.objects.update(source_category=DiscoverySource.SourceCategory.SUBSTACK)
     batch["is_substack"] = False
     assert receive(client, batch)["accepted"] == 0
+
+
+def test_trusted_former_roster_author_feed_allows_metadata_not_body(client):
+    domain = "nytimes.com"
+    profile = author(domain, feed=f"https://{domain}/rss")
+    source = provenance(profile)
+    assert [row["source_id"] for row in feeds(client)] == [str(source.pk)]
+    url = f"https://{domain}/articles/synthetic-excerpt"
+    assert receive(client, payload(profile, source, item(canonical_url=url))) == {
+        "accepted": 1, "skipped": 0,
+    }
+    assert client.post(READINGS, headers=AUTH, json={"lane": "recent"}).json()["items"] == []
+    rows = client.post(
+        READINGS, headers=AUTH, json={"lane": "recent", "purpose": "metadata"},
+    ).json()["items"]
+    assert [row["canonical_url"] for row in rows] == [url]

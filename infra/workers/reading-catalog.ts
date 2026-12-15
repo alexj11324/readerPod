@@ -96,7 +96,8 @@ export async function postReadingCatalog(env: DiscoverEnv, route: "author-arriva
 }
 
 async function readPage(env: DiscoverEnv, request:
-  { lane: CatalogLane; cursor: string; limit: number; limited_domains?: string[] } | { lane: "verify"; ids: string[] },
+  { lane: CatalogLane; cursor: string; limit: number; limited_domains?: string[]; purpose?: "metadata" }
+  | { lane: "verify"; ids: string[]; purpose?: "metadata" },
   facts: ReadonlySet<string>): Promise<PublicPage> {
   // Exclude common hosts before the database LIMIT. The complete admission
   // check below remains authoritative even if the bounded hint list fills up.
@@ -132,7 +133,7 @@ function fromRow(r: PublicCatalogRow, lane: CatalogLane): DiscoverCatalogArticle
 // allowance. An inventory row alone is neither candidacy nor a body grant.
 export async function currentReviewRows(env: DiscoverEnv, ids: string[]) {
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
-  const page = await readPage(env, {lane:"verify", ids}, facts);
+  const page = await readPage(env, {lane:"verify", ids, purpose:"metadata"}, facts);
   const expected = new Set(ids);
   if (page.items.some(item => !expected.delete(item.id))) throw new Error("unbound_review_row");
   return page.items.map(row => fromRow(row, row.published_at &&
@@ -146,7 +147,7 @@ export async function scanCatalog(
 ) {
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const cursor = lane === "recent" ? "" : from[lane];
-  const page = await readPage(env, { lane, cursor, limit,
+  const page = await readPage(env, { lane, cursor, limit, purpose: "metadata",
     limited_domains: lane === "recent" && limited.length ? limited : undefined,
   }, facts);
   return {

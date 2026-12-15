@@ -1653,7 +1653,8 @@ def test_observation_does_not_promote_existing_article(catalog_sync_client):
     assert row.article.access_state == "public_full"
 
 
-def test_publisher_metadata_before_sampling(catalog_sync_client):
+@pytest.mark.parametrize("domain", ["research-journal.example.org", "wsj.com", "wired.com"])
+def test_publisher_metadata_before_sampling(catalog_sync_client, domain):
     import hashlib
     import json
 
@@ -1662,7 +1663,6 @@ def test_publisher_metadata_before_sampling(catalog_sync_client):
     from apps.discovery.publisher_observations import PublisherScope, observe_publisher_metadata
     from apps.discovery.reading_candidates import review_inventory_coverage
 
-    domain = "research-journal.example.org"
     source = DiscoverySource.objects.create(
         name="Journal", site_domain=domain, feed_url=f"https://{domain}/news.xml",
         feed_verified_at=timezone.now(), daily_candidate_budget=10,
@@ -1683,6 +1683,11 @@ def test_publisher_metadata_before_sampling(catalog_sync_client):
         return observe_publisher_metadata(body, authority=lambda s: scope if s.pk == source.pk else None)
 
     first, middle, last = raw(range(25)), raw(range(25, 50)), raw([50])
+    if domain == "wired.com":
+        with pytest.raises(ValueError, match="publisher_authority_changed"):
+            receive(first)
+        assert not CanonicalArticle.objects.exists() and not CatalogItem.objects.exists()
+        return
     with pytest.raises(ValueError, match="publisher_authority_changed"):
         receive(first, None)
     with pytest.raises(ValueError, match="publisher_authority_changed"):

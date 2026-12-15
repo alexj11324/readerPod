@@ -80,5 +80,6 @@ test("real sweep and verify RPC send no obsolete publisher hints and still fail 
     const verify=await currentReviewRows(env,old.map((_,n)=>`00000000-0000-4000-8000-${String(n+1).padStart(12,"0")}`));
     assert.deepEqual(verify.map(it=>it.source_domain),scanned.items.map(it=>it.source_domain));
     assert.deepEqual(calls.map(c=>c.lane),["archive","verify"]);
+    assert.ok(calls.every(c=>c.purpose==="metadata"));
   } finally {globalThis.fetch=orig;}
 });
