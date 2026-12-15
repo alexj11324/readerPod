@@ -1,19 +1,6 @@
 name: Deploy Cloudflare Worker & Django Container
 
 on:
-  push:
-    branches: ["main"]
-    paths:
-      - "infra/**"
-      - "backend/**"
-      - "evals/**"
-      - "scripts/extraction-regression-gate.sh"
-      - "scripts/contract-check.sh"
-      - "scripts/django-migration-safety-guard.py"
-      - "scripts/ai-eval-gate.mjs"
-      - "scripts/adr-governance-check.sh"
-      - "scripts/synthetic-canary.sh"
-      - ".github/workflows/deploy-cloudflare.yml"
   workflow_dispatch:
     inputs:
       deploy_container:
