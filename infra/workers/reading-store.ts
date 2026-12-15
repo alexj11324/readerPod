@@ -27,6 +27,39 @@ export async function claim(env: DailyEnv, day: string, stage: string, seconds: 
   return Boolean(await tryClaim(env, day, stage, seconds));
 }
 
+// This claim coalesces only *outstanding* wakeups. It is not a time
+// window on approval or on visibility. Hand off before reading any receipts:
+// a racing write is then either in this scan or causes another queued scan.
+const APPROVAL_WAKE = "publication-wake";
+
+async function releaseClaim(bucket: R2Bucket, claim: {key: string; etag?: string}) {
+  if (!claim.etag) return;
+  await bucket.put(claim.key, crypto.randomUUID(), {
+    onlyIf: { etagMatches: claim.etag }, customMetadata: { released: "true" },
+  });
+}
+
+export async function requestProjection(env: DailyEnv, day: string) {
+  const lease = await tryClaim(env, day, APPROVAL_WAKE, 60);
+  if (!lease) return;
+  try {
+    await env.IMPORT_QUEUE.send({kind: "discover_publish", day});
+  } catch (error) {
+    // The exact binding is already durable. Redelivery may signal again
+    // but must never repeat extraction, recovery or a provider charge.
+    await releaseClaim(env.CONTENT_BUCKET, lease);
+    throw error;
+  }
+}
+
+export async function consumeProjectionWake(env: DailyEnv, day: string) {
+  const key = prefix(day) + "claims/" + APPROVAL_WAKE;
+  const pending = await env.CONTENT_BUCKET.head(key);
+  if (pending && pending.customMetadata?.released !== "true") {
+    await releaseClaim(env.CONTENT_BUCKET, {key, etag: pending.etag});
+  }
+}
+
 // An overlapping delivery must not finalize the first consumer's result. A
 // failed owner hands off by ETag. A crashed owner is recovered by the watchdog.
 export async function withJobLease(
@@ -48,10 +81,15 @@ export async function withJobLease(
 
 export async function objects(bucket: R2Bucket, path: string) {
   const entries = new Map<string, R2Object>();
+  const seen = new Set<string>();
   let cursor: string | undefined;
   do {
     const page = await bucket.list({ prefix: path, cursor, include: ["customMetadata"] });
     for (const obj of page.objects) entries.set(obj.key.slice(path.length), obj);
+    if (typeof page.truncated !== "boolean" || (page.truncated && (!page.cursor || seen.has(page.cursor)))) {
+      throw Error("incomplete_proof_page");
+    }
+    if (page.truncated && page.cursor) seen.add(page.cursor);
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return entries;
