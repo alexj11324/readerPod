@@ -22,6 +22,7 @@ from apps.discovery.author_arrivals import (
     AuthorArrivalBatch,
     AuthorArrivalResult,
     AuthorFeedDirectory,
+    AuthorFeedTarget,
     append_author_arrivals,
     author_feed_directory,
 )
@@ -693,6 +694,21 @@ def get_public_author_feeds(request: Any):
 
 
 @router.post(
+    "/catalog/manual-author-feed",
+    auth=worker_secret_auth,
+    response=AuthorFeedDirectory,
+    operation_id="getManualAuthorFeedAuthority",
+)
+def get_manual_author_feed_authority(request: Any, target: AuthorFeedTarget):
+    """Current exact attribution, through existing scoped catalog checks."""
+    current = author_feed_directory(target)
+    return AuthorFeedDirectory(feeds=[
+        row for row in current.feeds
+        if (row.author_id, row.source_id, row.feed_url) == (target.author_id, target.source_id, target.feed_url)
+    ])
+
+
+@router.post(
     "/catalog/author-arrivals",
     auth=worker_secret_auth,
     response={200: AuthorArrivalResult, 409: ErrorResponseSchema},
@@ -881,7 +897,7 @@ def _add_missing_assessment(existing: CatalogItem, item: DiscoverCatalogSyncItem
 
 def _refresh_existing_topics(
     item: DiscoverCatalogSyncItemSchema, source: DiscoverySource | None, *, jev_refresh: bool,
-    reading_refresh: bool = False,
+    reading_refresh: bool = False, manual_refresh: bool = False,
 ) -> CatalogItem | Literal[False] | None:
     """Return the accepted row, False for a blocked row, None for a new URL."""
     if source is not None and (not source.is_active or source.is_withdrawn):
@@ -927,6 +943,11 @@ def _refresh_existing_topics(
         or (existing.source_id and (not existing.source.is_active or existing.source.is_withdrawn))
     ):
         return False
+    if manual_refresh:
+        if not source or existing.source_id != source.pk:
+            return False
+        if source.display_scope == DiscoverySource.DisplayScope.METADATA_ONLY:
+            CatalogItem.objects.filter(pk=existing.pk).update(summary="", cover_image_url=None)
     if jev_refresh:
         _add_missing_assessment(existing, item)
     elif not existing.topics:
@@ -1044,7 +1065,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 if selective_refresh:
                     accepted = _refresh_existing_topics(
                         item_payload, declared_source,
-                        jev_refresh=jev_refresh, reading_refresh=reading_refresh,
+                        jev_refresh=jev_refresh, reading_refresh=reading_refresh, manual_refresh=manual_refresh,
                     )
                     if accepted is not None:
                         if accepted:

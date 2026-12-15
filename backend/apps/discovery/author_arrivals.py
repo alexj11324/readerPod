@@ -84,12 +84,15 @@ class AuthorArrival(Schema):
     published_at: str = Field(max_length=48)
 
 
-class AuthorArrivalBatch(Schema):
+class AuthorFeedTarget(Schema):
     model_config = ConfigDict(extra="forbid")
 
     author_id: UUID
     source_id: UUID
     feed_url: str = Field(max_length=2048)
+
+
+class AuthorArrivalBatch(AuthorFeedTarget):
     items: list[AuthorArrival] = Field(min_length=1, max_length=10)
     is_substack: bool = Field(default=False, strict=True)
 
@@ -136,7 +139,7 @@ def _site_scope(domain: str, field: str) -> Q:
     )
 
 
-def author_feed_directory(target: AuthorArrivalBatch | None = None) -> AuthorFeedDirectory:
+def author_feed_directory(target: AuthorFeedTarget | None = None) -> AuthorFeedDirectory:
     """Project existing channels only, with a fixed number of registry queries.
 
     Receipt revalidation uses exactly the same rules scoped to the target site.

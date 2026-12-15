@@ -8,6 +8,7 @@ import { parseAuthorFeed, readFeedEnvelope, type AuthorFeedDocument } from "./fe
 import { rssOnly, rssOnlyOrigins, substackChannel } from "./rss-only";
 import { retryAfterMs } from "./origin-throttle";
 import { readingDigest } from "./public-reading";
+import { matchesPairedDjango } from "./release-readiness";
 import { postReadingCatalog } from "./reading-catalog";
 import {
   claim, createOnce, dispatch, indexSelection, lookup, objects, objectOptions,
@@ -30,7 +31,7 @@ interface Plan { entries: Feed[]; directory_count: number; started_at: string }
 interface Validators { etag?: string; modified?: string }
 interface Result { outcome: string; accepted?: number; skipped?: number }
 
-const digestOf = (f: Feed) => readingDigest(f.author_id + "\n" + f.source_id + "\n" + f.feed_url);
+const digestOf = (f: Pick<Feed, "author_id" | "source_id" | "feed_url">) => readingDigest(f.author_id + "\n" + f.source_id + "\n" + f.feed_url);
 const channel = (f: Feed) => f.is_substack ? "substack.com" : f.source_domain;
 const receiptPrefix = (day: string) => prefix(day) + "author-receipts/";
 const summaryKey = (day: string) => prefix(day) + "author-summary.json";
@@ -223,10 +224,11 @@ async function stage(env: DailyEnv, job: AuthorFeedJob, items: Arrival[], namesp
   return chunks;
 }
 
+class ManualAuthorExpired extends Error {}
 const checkpointKey = (job: AuthorFeedJob) => "discover/author-feed-state/v1/" + job.digest;
 
 async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: number,
-  current: R2ObjectBody | null, namespace?: string, manualContinue?: () => boolean, beforeOrigin?: () => Promise<void>): Promise<Result | "continue"> {
+  current: R2ObjectBody | null, namespace?: string, manualContinue?: () => boolean, beforeOrigin?: () => Promise<boolean>): Promise<Result | "continue"> {
   const bucket = env.CONTENT_BUCKET;
   const canContinue = () => manualContinue ? manualContinue() : job.day === today();
   if (manualContinue && !canContinue()) return { outcome: "expired" };
@@ -244,7 +246,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
       ? { coverage: 2, scope, etag: normal.etag, modified: normal.modified } satisfies FeedState : undefined;
 
   async function persist(update: Omit<FeedState, "coverage" | "scope">) {
-    if (manualContinue && !canContinue()) throw new Error("manual_author_expired");
+    if (manualContinue && !canContinue()) throw new ManualAuthorExpired();
     const next: FeedState = { coverage: 2, scope, ...update };
     const result = await bucket.put(stateKey, JSON.stringify(next), { ...objectOptions,
       onlyIf: version ? { etagMatches: version } : { etagDoesNotMatch: "*" },
@@ -307,7 +309,8 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   });
   if (state?.etag) headers.set("If-None-Match", state.etag);
   if (state?.modified) headers.set("If-Modified-Since", state.modified);
-  await beforeOrigin?.();
+  if (beforeOrigin && !await beforeOrigin()) return { outcome: "inactive" };
+  if (manualContinue && !canContinue()) return { outcome: "expired" };
   const response = await fetch(feed.feed_url, {
     method: "GET", credentials: "omit", redirect: "manual", headers, signal: AbortSignal.timeout(10_000),
   });
@@ -392,19 +395,52 @@ export async function runAuthorFeed(env: DailyEnv, job: AuthorFeedJob, attempt: 
 
 // Reuse the exact author parser, server receipt and staged cursor. Only
 // current directory digests originating in a protected manual plan reach here.
-export async function currentManualAuthorRefs(env: DailyEnv): Promise<string[]> {
+export type ManualAuthorTarget = Pick<Feed, "author_id" | "source_id" | "feed_url">;
+export async function currentManualAuthorRefs(env: DailyEnv) {
   if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true") return [];
   const { entries } = await currentAuthorDirectory(env);
-  return entries.map(digestOf);
+  return entries.map(feed => ({
+    reference: digestOf(feed),
+    target: { author_id: feed.author_id, source_id: feed.source_id, feed_url: feed.feed_url },
+  }));
+}
+
+async function currentManualAuthor(env: DailyEnv, digest: string, target?: ManualAuthorTarget) {
+  // Incomplete mixed-version legacy plans still revalidate; no old plan
+  // can invent an exact identity or authorize a poll from cached metadata.
+  if (!target) return (await currentAuthorDirectory(env)).entries.find(row => digestOf(row) === digest);
+  if (!uuid.test(target.author_id) || !uuid.test(target.source_id) ||
+      typeof target.feed_url !== "string" || digestOf(target) !== digest) throw new Error("invalid_manual_author_target");
+  const response = await postReadingCatalog(env, "manual-author-feed", target);
+  if (!response.ok || response.redirected || !matchesPairedDjango(env, response.headers.get("X-ReaderPod-Django-Artifact"))) {
+    throw new Error("author_directory_unavailable");
+  }
+  const value = await response.json<{ feeds?: Feed[] }>();
+  if (!Array.isArray(value?.feeds) || value.feeds.length > 1) throw new Error("author_directory_unavailable");
+  const feed = value.feeds[0];
+  if (!feed || digestOf(feed) !== digest || !eligible(feed, env)) return;
+  const learned = await rssOnlyOrigins(env.CONTENT_BUCKET, feed.is_substack ? [feed.source_domain] : []);
+  const current = rssOnly(feed.source_domain, learned) ? { ...feed, is_substack: true, requires_byline: true } : feed;
+  return current.is_substack && new URL(current.feed_url).pathname.replace(/\/+$/, "") !== "/feed" ? undefined : current;
 }
 
 export async function collectManualAuthorStep(env: DailyEnv, day: string, digest: string, namespace: string,
-  attempt: number, canContinue: () => boolean, beforeOrigin: () => Promise<void>): Promise<Result | "continue"> {
+  attempt: number, canContinue: () => boolean, beforeOrigin: () => Promise<void>, target?: ManualAuthorTarget): Promise<Result | "continue"> {
   if (!canContinue()) return { outcome: "expired" };
   if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true" || !/^[0-9a-f]{64}$/.test(digest)) return { outcome: "inactive" };
-  const { entries } = await currentAuthorDirectory(env);
-  const feed = entries.find(row => digestOf(row) === digest);
+  const feed = await currentManualAuthor(env, digest, target);
   if (!feed || !eligible(feed, env)) return { outcome: "inactive" };
   const current = await env.CONTENT_BUCKET.get(namespace + "author-checkpoint/" + digest);
-  return collect(env, { kind:"discover_author_feed", day, digest }, feed, attempt, current, namespace, canContinue, beforeOrigin);
+  try {
+    return await collect(env, { kind:"discover_author_feed", day, digest }, feed, attempt, current, namespace, canContinue, async () => {
+      await beforeOrigin();
+      const fresh = await currentManualAuthor(env, digest, target);
+      return !!fresh && eligible(fresh, env) && fresh.source_domain === feed.source_domain &&
+        fresh.author_name === feed.author_name && fresh.is_substack === feed.is_substack &&
+        fresh.requires_byline === feed.requires_byline;
+    });
+  } catch (error) {
+    if (error instanceof ManualAuthorExpired) return { outcome: "expired" };
+    throw error;
+  }
 }

@@ -1763,9 +1763,9 @@ def test_manual_metadata_sync_requires_exact_current_feed_and_never_creates_a_so
         display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
     )
 
-    def send(suffix, feed_url):
+    def send(suffix, feed_url, attempt="initial"):
         data = _unassessed_catalog_payload(f"https://{host}/reports/{suffix}")
-        data.update(sync_key=f"free-refresh:manual:fixture:{suffix}", sources=[])
+        data.update(sync_key=f"free-refresh:manual:fixture:{suffix}:{attempt}", sources=[])
         data["items"][0].update(manual_feed_url=feed_url, summary="do not promote an unlicensed excerpt")
         return catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=data)
 
@@ -1778,6 +1778,20 @@ def test_manual_metadata_sync_requires_exact_current_feed_and_never_creates_a_so
     assert item.source_id == source.id and item.summary == ""
     assert item.rights_state == CatalogItem.RightsState.METADATA_ONLY
     assert item.article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+    CatalogItem.objects.filter(pk=item.pk).update(summary="Old source excerpt", cover_image_url=f"https://{host}/old.png")
+    other = DiscoverySource.objects.create(
+        name="Different current exact feed", site_domain=host, feed_url=f"https://{host}/other-rss",
+        display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
+    )
+    assert send("captured", other.feed_url, "wrong-source").json()["blocked_items"] == 1
+    item.refresh_from_db()
+    assert item.summary == "Old source excerpt"
+    assert send("captured", source.feed_url, "recapture").json()["items_upserted"] == 1
+    item.refresh_from_db()
+    item.article.refresh_from_db()
+    assert item.source_id == source.id and item.summary == "" and item.cover_image_url is None
+    assert item.article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+
     source.is_withdrawn = True
     source.save(update_fields=["is_withdrawn"])
     late = send("late-arrival", source.feed_url)

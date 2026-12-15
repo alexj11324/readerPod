@@ -28,7 +28,12 @@ export async function inspectManualReceipt({ day, run, read }) {
     if (!Number.isSafeInteger(receipt[name]) || receipt[name]<0) throw new Error("Invalid receipt counters");
   }
   if (receipt.cursor>plan.entries.length||receipt.acknowledged>receipt.observed) throw new Error("Inconsistent counters");
-  if (complete && (receipt.cursor!==plan.entries.length||receipt.offset!==0||
+  const edition = value => value === null || (typeof value === "string" && value.trim().length > 0 && value.length <= 128);
+  const stamp = value => typeof value === "string" && Number.isFinite(Date.parse(value));
+  if (complete && (!edition(receipt.current_edition) || !edition(receipt.previous_edition) ||
+      !edition(plan.previous_edition) || receipt.previous_edition !== plan.previous_edition ||
+      !stamp(plan.queued_at) || receipt.prepared_at !== plan.queued_at || !stamp(receipt.completed_at) ||
+      Date.parse(receipt.completed_at) < Date.parse(receipt.prepared_at) || receipt.cursor!==plan.entries.length||receipt.offset!==0||
       receipt.acknowledged!==receipt.observed||receipt.paid_dispatches!==0||
       receipt.published_by_this_run!==false||receipt.catalog_metadata_only!==true||
       receipt.qualification!=="normal_pool_only"||receipt.paid_review!=="not_requested")) {

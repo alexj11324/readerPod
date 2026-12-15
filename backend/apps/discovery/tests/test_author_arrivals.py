@@ -614,3 +614,22 @@ def test_trusted_former_roster_author_feed_allows_metadata_not_body(client, doma
         READINGS, headers=AUTH, json={"lane": "recent", "purpose": "metadata"},
     ).json()["items"]
     assert [row["canonical_url"] for row in rows] == [url]
+
+
+def test_manual_author_current_private_evidence_uses_exact_target(client):
+    route = "/discover/catalog/manual-author-feed"
+    profile = author()
+    source = provenance(profile)
+    outside = author("unrelated.example", name="Different Writer")
+    provenance(outside)
+    exact = {"author_id": str(profile.pk), "source_id": str(source.pk), "feed_url": profile.feed_url}
+    assert client.post(route, json=exact).status_code == 401
+    got = client.post(route, headers=AUTH, json=exact)
+    assert got.status_code == 200
+    assert [row["author_id"] for row in got.json()["feeds"]] == [str(profile.pk)]
+    for change in ({"source_id": str(uuid4())}, {"feed_url": profile.feed_url.rstrip("/")}, {"author_id": str(outside.pk)}):
+        assert client.post(route, headers=AUTH, json={**exact, **change}).json() == {"feeds": []}
+    source.is_withdrawn = True
+    source.save(update_fields=["is_withdrawn"])
+    assert client.post(route, headers=AUTH, json=exact).json() == {"feeds": []}
+    assert not CatalogItem.objects.exists()

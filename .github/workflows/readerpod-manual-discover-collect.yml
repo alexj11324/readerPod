@@ -28,6 +28,7 @@ jobs:
           export OP_STARTED
           python3 - <<'PY'
           import hashlib
+          import http.client
           import json
           import os
           import re
@@ -86,7 +87,7 @@ jobs:
 
           try:
               checked = call("GET", queue_url)
-          except (OSError, ValueError):
+          except (OSError, ValueError, http.client.HTTPException):
               raise SystemExit("Existing queue metadata read failed; no message was submitted") from None
           exact = checked.get("result")
           if (checked.get("success") is not True or not isinstance(exact, dict)
@@ -97,7 +98,7 @@ jobs:
 
           try:
               accepted = call("POST", queue_url + "/messages", dict(content_type="json", body=body)).get("success") is True
-          except (OSError, ValueError):
+          except (OSError, ValueError, http.client.HTTPException):
               raise SystemExit("Queue receipt unavailable; inspect the same protected run before any retry") from None
           if not accepted:
               raise SystemExit("Queue did not acknowledge admission")

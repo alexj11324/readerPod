@@ -1,5 +1,5 @@
 import { captureManualDiscoverSource, currentManualDiscoverSources, type DiscoverCatalogArticle } from "./discover";
-import { collectManualAuthorStep, currentManualAuthorRefs } from "./daily-author-feeds";
+import { collectManualAuthorStep, currentManualAuthorRefs, type ManualAuthorTarget } from "./daily-author-feeds";
 import { enqueueDiscoverCatalogPgSync, readCatalogSyncSuccessRecord } from "./discover-catalog-sync";
 import { PUBLISHED_READING_KEY } from "./public-reading";
 import { createOnce, objectOptions, read, stamp, type DailyEnv } from "./reading-store";
@@ -27,7 +27,7 @@ export interface ManualDiscoverCollectionJob {
   issued_at: string;
   head_sha: string;
 }
-type Entry = { kind: "source" | "author"; reference: string };
+type Entry = { kind: "source"; reference: string } | { kind: "author"; reference: string; target?: ManualAuthorTarget };
 type Plan = { queued_at: string; previous_edition: string | null; entries: Entry[] };
 type Position = {
   cursor: number; offset: number; acknowledged: number; observed: number; unsuccessful: number;
@@ -230,7 +230,11 @@ async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
         if (!await terminalOriginHoldReleased(env, owner, prior.etag, hold, lease)) {
           throw new Error("manual_terminal_checkpoint_unverified");
         }
-      } else if (resumeOpen(owner) || workInFlight) throw new Error("manual_day_already_running");
+      } else {
+        if (resumeOpen(owner) || workInFlight) throw new Error("manual_day_already_running");
+        // Expiry stops new work; it does not attest a clean old outbox.
+        throw new Error("manual_terminal_checkpoint_unverified");
+      }
     }
   }
   return !!await env.CONTENT_BUCKET.put(ACTIVE_KEY, JSON.stringify(job), {
@@ -281,7 +285,7 @@ async function planCollection(env: Env, key: string): Promise<Plan> {
   ]);
   const entries: Entry[] = [
     ...sources.map(({ reference }) => ({ kind: "source" as const, reference })),
-    ...authors.map(reference => ({ kind: "author" as const, reference })),
+    ...authors.map(row => ({ kind: "author" as const, ...row })),
   ];
   const unique = [...new Map(entries.map(entry => [entry.kind + ":" + entry.reference, entry])).values()];
   const plan = { queued_at: stamp(), previous_edition: edition?.etag ?? null, entries: unique };
@@ -340,7 +344,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
     if (!resumeOpen(job)) return "expired";
     if (entry.kind === "author") {
       const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt,
-        () => resumeOpen(job), () => authorizeFreshOrigin(env, job, prefix));
+        () => resumeOpen(job), () => authorizeFreshOrigin(env, job, prefix), entry.target);
       if (result !== "continue") {
         position.cursor++;
         position.authorsAccepted += result.accepted ?? 0;
@@ -351,7 +355,8 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       const captureKey = prefix + "capture-" + position.cursor + ".json";
       let capture = await read<Capture>(env, captureKey);
       if (!capture) {
-        capture = await captureManualDiscoverSource(env, entry.reference, () => authorizeFreshOrigin(env, job, prefix));
+        capture = await captureManualDiscoverSource(env, entry.reference,
+          () => authorizeFreshOrigin(env, job, prefix), () => resumeOpen(job));
         if (!resumeOpen(job)) return "expired";
         if (!await bucket.put(captureKey, JSON.stringify(capture), createOnce)) throw new Error("manual_capture_race");
       }
@@ -433,7 +438,21 @@ export async function resumeManualDiscoverCollection(env: Env) {
   const job = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
   if (job && wellFormed(env, job) && resumeOpen(job) && !await env.CONTENT_BUCKET.get(runKey(job) + "complete.json") &&
       !await env.CONTENT_BUCKET.get(runKey(job) + "hold.json")) {
-    const bound = await read<ManualDiscoverCollectionJob>(env, runKey(job) + "request.json");
-    if (!bound || same(bound, job)) await env.IMPORT_QUEUE.send(job);
+    const prefix = runKey(job);
+    const [bound, lease, position] = await Promise.all([
+      read<ManualDiscoverCollectionJob>(env, prefix + "request.json"),
+      env.CONTENT_BUCKET.get(prefix + "lease"), env.CONTENT_BUCKET.get(prefix + "position.json"),
+    ]);
+    if (bound && !same(bound, job)) return;
+    const newest = Math.max(lease?.uploaded.getTime() ?? 0, position?.uploaded.getTime() ?? 0);
+    if (Date.now() - newest < LEASE_SECONDS * 1000) return;
+    if (!resumeOpen(job) || await env.CONTENT_BUCKET.get(prefix + "hold.json") ||
+        await env.CONTENT_BUCKET.get(prefix + "complete.json")) return;
+    // One watchdog nudge per cron interval; keep the original run ID. A
+    // lost watchdog send can be retried by the next independent tick.
+    const tick = Math.floor(Date.now() / 900_000);
+    if (await env.CONTENT_BUCKET.put(prefix + "watchdog-" + tick, "", createOnce)) {
+      await env.IMPORT_QUEUE.send(job);
+    }
   }
 }
