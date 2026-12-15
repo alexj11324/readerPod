@@ -52,6 +52,17 @@ async function deterministicRunID(id: string) {
   return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join("-");
 }
 
+export function observeManualIntakeAdmission(
+  job: ManualDiscoverCollectionJob, attempt: number,
+  outcome: "denied" | "throttled_retry" | "transient_retry" | "retry_window_closed" | "retrying_failure",
+) {
+  if (!ID.test(job.run_id) || !/^\d{4}-\d\d-\d\d$/.test(job.day) ||
+      !Number.isSafeInteger(attempt) || attempt < 1) return;
+  // Run UUID only correlates this producer receipt; do not emit actor/workflow IDs,
+  // upstream data, source endpoints, response headers, exceptions or credentials.
+  console.info("discover_manual_intake_admission", { run: job.run_id, day: job.day, attempt, outcome });
+}
+
 function wellFormed(env: Env, job: ManualDiscoverCollectionJob) {
   return env.DISCOVER_MANUAL_COLLECTION_ENABLED === "true" &&
     job && typeof job === "object" && Object.keys(job).sort().join(",") ===
@@ -64,9 +75,49 @@ function wellFormed(env: Env, job: ManualDiscoverCollectionJob) {
     Date.parse(job.issued_at) <= Date.now() + 30_000;
 }
 
-function protectedOwnerProofPending(response: Response) {
-  return response.status === 404 || response.status === 408 || response.status === 429 ||
-    response.status >= 500 && response.status <= 599;
+export class ManualOwnerProofPending extends Error {
+  readonly retryAfter: number;
+  readonly retryKind: "transient" | "throttled";
+  constructor(retryAfter: number, retryKind: "transient" | "throttled" = "transient") {
+    super("manual_owner_proof_pending");
+    this.retryAfter = retryAfter;
+    this.retryKind = retryKind;
+  }
+}
+
+function positiveDeltaSeconds(header: string | null, now: number, asEpoch = false): number | null {
+  if (!header) return null;
+  const raw = header.trim();
+  if (/^[0-9]{1,12}$/.test(raw)) {
+    const value = Number(raw);
+    return asEpoch ? (value * 1000 > now ? Math.ceil((value * 1000 - now) / 1000) : null) : Math.max(1, value);
+  }
+  if (asEpoch || !/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(raw)) {
+    return null;
+  }
+  const date = Date.parse(raw);
+  return Number.isFinite(date) && date > now ? Math.ceil((date - now) / 1000) : null;
+}
+
+function confirmOwnerReadStatus(response: Response) {
+  const now = Date.now();
+  const retryAfter = positiveDeltaSeconds(response.headers.get("Retry-After"), now);
+  const rateExhausted = response.headers.get("X-RateLimit-Remaining") === "0";
+  // Ordinary forbidden responses remain hard. Never inspect response text.
+  const throttled = response.status === 429 || response.status === 403 && (retryAfter !== null || rateExhausted);
+  if (throttled) {
+    const reset = rateExhausted ? positiveDeltaSeconds(response.headers.get("X-RateLimit-Reset"), now, true) : null;
+    throw new ManualOwnerProofPending(Math.max(retryAfter ?? 0, reset ?? 0) || 60, "throttled");
+  }
+  if (response.status === 404 || response.status === 408 || response.status >= 500 && response.status <= 599) {
+    throw new ManualOwnerProofPending(45);
+  }
+}
+
+export function manualOwnerProofRetryDelay(job: ManualDiscoverCollectionJob, error: ManualOwnerProofPending) {
+  const remaining = Math.floor((Date.parse(job.issued_at) + 15 * 60_000 - Date.now()) / 1000);
+  return job.day === today() && Number.isFinite(remaining) && error.retryAfter > 0 && error.retryAfter < remaining
+    ? error.retryAfter : null;
 }
 
 async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob) {
@@ -79,7 +130,7 @@ async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob) {
   const options: RequestInit = { redirect:"error", credentials:"omit", signal:AbortSignal.timeout(5000),
     headers:{Accept:"application/vnd.github+json", "User-Agent":"ReaderPod/1.0"} };
   const response = await fetch(url, options);
-  if (protectedOwnerProofPending(response)) throw new Error("manual_owner_proof_pending");
+  confirmOwnerReadStatus(response);
   if (!response.ok) return false;
   const run = await response.json() as {
     id: number; head_sha: string; head_branch: string; path: string; event: string; created_at: string; status?: string;
@@ -91,13 +142,13 @@ async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob) {
       String(run.repository?.owner.id) !== job.actor_id || String(run.actor?.id) !== job.actor_id ||
       String(run.triggering_actor?.id) !== job.actor_id) return false;
   const responseJobs = await fetch(url + "/jobs?per_page=10", {...options, signal:AbortSignal.timeout(5000)});
-  if (protectedOwnerProofPending(responseJobs)) throw new Error("manual_owner_proof_pending");
+  confirmOwnerReadStatus(responseJobs);
   if (!responseJobs.ok) return false;
   const listing = await responseJobs.json() as {jobs?: {name:string; steps?: {name:string;status:string;conclusion:string}[]}[]};
   const authorized = listing?.jobs?.some(candidate => candidate.name === "collect" && candidate.steps?.some(step =>
     step.name === SUBMIT_STEP && (step.status === "in_progress" || step.conclusion === "success"))) === true;
   if (!authorized && (run.status === "queued" || run.status === "in_progress" || run.status === "waiting")) {
-    throw new Error("manual_owner_proof_pending");
+    throw new ManualOwnerProofPending(45);
   }
   return authorized;
 }

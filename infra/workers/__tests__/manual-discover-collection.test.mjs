@@ -106,6 +106,50 @@ test("temporary GitHub owner proof lag retries privately without writing or coll
   assert.equal(lookups,4);
 });
 
+test("GitHub throttle hints are bounded; ordinary forbidden never retries or admits", async t=>{
+  const now=Date.parse(issued);
+  t.mock.method(Date,"now",()=>now);
+  const cases=[
+    [403,{},null],
+    [403,{"X-RateLimit-Reset":String(now/1000+120)},null], // Common quota header alone is not throttle evidence.
+    [403,{"Retry-After":"not a date"},null],
+    [403,{"Retry-After":"90"},90],
+    [403,{"X-RateLimit-Remaining":"0","X-RateLimit-Reset":String(now/1000+120)},120],
+    [403,{"X-RateLimit-Remaining":"0"},60],
+    [429,{"Retry-After":new Date(now+75_000).toUTCString()},75],
+    [429,{"Retry-After":"3","X-RateLimit-Remaining":"0","X-RateLimit-Reset":String(now/1000+120)},120],
+    [429,{},60],
+    [429,{"Retry-After":"1000"},null],
+    [429,{"Retry-After":"60"},null,870],
+  ];
+  let status,headers;
+  const safeEvents=[];
+  t.mock.method(console,"info",(event,payload)=>safeEvents.push([event,payload]));
+  t.mock.method(globalThis,"fetch",async input=>{
+    assert.ok(String(input).startsWith("https://api.github.com/"));
+    return new Response("private provider body ignored",{status,headers});
+  });
+  for (const [code,raw,delay,age] of cases) {
+    status=code;headers=raw;
+    const {env,queued,bucket}=fixture();
+    const req=request("2005",age ? {issued_at:new Date(now-age*1000).toISOString().replace(/\.\d+Z$/,"Z")} : {});
+    let retry=null,ack=0;
+    await worker.queue({queue:"readerpod-import-jobs",messages:[{
+      body:req,attempts:1,ack(){ack++;},retry(options){retry=options.delaySeconds;},
+    }]},env,{waitUntil(){}});
+    assert.equal(retry,delay);
+    assert.equal(ack,delay===null ? 1 : 0);
+    assert.equal(bucket.records.size,0);
+    assert.deepEqual(queued,[]);
+    const [event,payload]=safeEvents.at(-1);
+    assert.equal(event,"discover_manual_intake_admission");
+    assert.deepEqual(Object.keys(payload).sort(),["attempt","day","outcome","run"]);
+    assert.equal(payload.run,req.run_id);
+    assert.equal(payload.outcome,delay===null ?
+      (code===403 ? "denied" : "retry_window_closed") : "throttled_retry");
+  }
+});
+
 test("immediate manual run keeps completed daily and edition untouched; 51 rows, durable receipts and no repeats",async t=>{
   const {env,bucket,queued}=fixture(), origin="https://publisher.example.org", feed=origin+"/rss.xml";
   const req=process.env.READERPOD_TEST_EXACT_MANUAL_PRODUCER === "1"

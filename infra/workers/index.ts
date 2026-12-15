@@ -1,4 +1,4 @@
-import { MANUAL_COLLECTION_QUEUE, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionJob } from "./manual-discover-collection";
+import { MANUAL_COLLECTION_QUEUE, ManualOwnerProofPending, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionJob } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
 } from "./daily-reading";
@@ -3800,11 +3800,26 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         message.ack();
       } else if (body?.kind === "discover_manual_collect") {
         if (batch.queue !== MANUAL_COLLECTION_QUEUE) { message.ack(); continue; }
+        const job = message.body as ManualDiscoverCollectionJob;
         try {
-          await runManualDiscoverCollection(env, message.body as ManualDiscoverCollectionJob, message.attempts);
+          const outcome = await runManualDiscoverCollection(env, job, message.attempts);
+          if (outcome === "denied") observeManualIntakeAdmission(job, message.attempts, "denied");
           message.ack();
-        } catch {
-          message.retry({ delaySeconds: 45 });
+        } catch (error) {
+          if (error instanceof ManualOwnerProofPending) {
+            const delay = manualOwnerProofRetryDelay(job, error);
+            if (delay === null) {
+              observeManualIntakeAdmission(job, message.attempts, "retry_window_closed");
+              message.ack();
+            } else {
+              observeManualIntakeAdmission(job, message.attempts,
+                error.retryKind === "throttled" ? "throttled_retry" : "transient_retry");
+              message.retry({ delaySeconds: delay });
+            }
+          } else {
+            observeManualIntakeAdmission(job, message.attempts, "retrying_failure");
+            message.retry({ delaySeconds: 45 });
+          }
         }
       } else if (body?.kind === "discover_reading" || body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
           body?.kind === "author_catalog_jev" || body?.kind === "editorial_backfill") {
