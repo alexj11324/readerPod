@@ -643,3 +643,30 @@ def test_d_a06_empty_public_windows_advance_without_projecting_withheld_rows(cli
     assert tail.scanned == 1 and not tail.next_cursor
     assert ids(tail.model_dump(mode="json")) == [130]
     assert ids(page(client, "verify", ids=[str(UUID(int=n)) for n in [1, 2, 66, 130]])) == [130]
+
+
+def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(client):
+    from apps.discovery.reading_candidates import review_inventory_page
+    from apps.extraction.policy import KNOWN_PAYWALLED_DOMAINS, evaluate_extraction_policy
+
+    domains = sorted(KNOWN_PAYWALLED_DOMAINS)
+    for key, host in enumerate(domains, start=1):
+        make_articles(1, host, start=key)
+    expected = [key for key, domain in enumerate(domains, start=1) if domain != "wired.com"]
+    requested = [str(UUID(int=i)) for i in range(1, len(domains) + 1)]
+    assert ids(page(client, "archive", purpose="metadata")) == expected
+    assert ids(page(client, "verify", ids=requested, purpose="metadata")) == expected
+    assert ids(review_inventory_page().model_dump(mode="json")) == expected
+    assert ids(page(client, "verify", ids=requested)) == []  # old Worker/body check
+    assert ids(page(client, "archive")) == []
+    assert evaluate_extraction_policy("https://www.wsj.com/article/example").decision == "paywall_handoff"
+
+    CatalogItem.objects.filter(pk=UUID(int=expected[0])).update(
+        rights_state=CatalogItem.RightsState.WITHDRAWN,
+    )
+    retired = CatalogItem.objects.get(pk=UUID(int=expected[1])).source
+    retired.is_active = False
+    retired.save(update_fields=["is_active"])
+    assert ids(page(client, "verify", ids=requested, purpose="metadata")) == expected[2:]
+    assert expected[2] not in ids(page(client, "verify", ids=requested, purpose="metadata",
+                                        exclude_domains=[domains[expected[2] - 1]]))

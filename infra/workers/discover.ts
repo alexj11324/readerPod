@@ -41,7 +41,7 @@ export {
 } from "./discover-media";
 import { readingDigest, prepareReadingFilter, reviewedArticle, publishedReading, isRecentPublication, firstPartyArticle, isAcceptedReading, passesArticleReview, type ReadingFilter } from "./public-reading";
 import { isFreshProof, publicArticleUrl, readingKey, validPublicText } from "./public-reading";
-import { type WebExtractResponse, isKnownPaywalledDomain, isBlocklistedDomain } from "./extract";
+import { type WebExtractResponse, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CATALOG_R2_KEY,
   prepareDiscoverMetadataTasks,
@@ -2600,13 +2600,36 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
 // Retain inactive records so a PostgreSQL mirror cannot re-enable a retired endpoint.
 const verifiedFeeds = new Set(["techcrunch", "index-cnbc", "time-magazine", "al-jazeera",
   "new-republic", "guardian-technology", "index-national-geographic"]);
-export const withdrawnHosts = [...PUBLISHER_FEEDS, ...PUBLICATION_INDEXES]
-  .filter(source => !verifiedFeeds.has(source.slug)).map(source => source.domain);
+// Preserve the exact unverified embedded adapters, not a second publisher-wide
+// paywall roster. An independently enrolled endpoint on these hosts still needs
+// the current directory and normal metadata checks.
+const pausedLegacyAdapters = [...PUBLISHER_FEEDS, ...PUBLICATION_INDEXES]
+  .filter(source => !verifiedFeeds.has(source.slug));
+const adapterOnlyPause = new Set([
+  "wsj.com", "washingtonpost.com", "ft.com", "bloomberg.com", "barrons.com", "scmp.com",
+]);
+const pausedEmbeddedSlugs = new Set([
+  "nytimes-homepage", "new-yorker-everything", "the-atlantic-all", "stratechery", "financial-times",
+]);
+const pausedAdapterUrls = new Set([
+  ...pausedLegacyAdapters,
+  ...sourceDirectory.filter(source => pausedEmbeddedSlugs.has(source.slug)),
+].map(source => source.feedUrl));
+const wiredDomain = "wired.com";
+export const withdrawnHosts = [...new Set([wiredDomain,
+  ...pausedLegacyAdapters.filter(source => !adapterOnlyPause.has(source.domain)).map(source => source.domain),
+])];
 export function withdrawn(host: string): boolean {
-  return isKnownPaywalledDomain(host) || withdrawnHosts.some(d => host === d || host.endsWith("." + d));
+  const normalized = host.toLowerCase().replace(/\.$/, "");
+  return withdrawnHosts.some(d => normalized === d || normalized.endsWith("." + d));
 }
-export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = sourceDirectory.map(source =>
-  withdrawn(source.domain) ? { ...source, isActive: false, blockerNote: "No verified free public reading path" } : source);
+export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = sourceDirectory.map(source => {
+  if (source.domain === wiredDomain) {
+    return { ...source, isActive: false, blockerNote: "WIRED is excluded from Discover." };
+  }
+  return withdrawn(source.domain) || pausedAdapterUrls.has(source.feedUrl)
+    ? { ...source, isActive: false, blockerNote: "No verified free public reading path" } : source;
+});
 
 
 const STOPWORDS = new Set([

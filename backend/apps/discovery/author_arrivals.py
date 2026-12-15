@@ -15,6 +15,7 @@ from ninja import Schema
 from ninja.errors import HttpError
 from pydantic import ConfigDict, Field
 
+from apps.discovery.metadata_policy import DISCOVER_EXPLICIT_EXCLUSIONS
 from apps.discovery.models import (
     AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     AuthorIdentity,
@@ -34,7 +35,6 @@ from apps.discovery.registry import (
     upsert_author_articles,
 )
 from apps.extraction.security import (
-    KNOWN_PAYWALLED_DOMAINS,
     detect_source_type,
     get_extraction_blocklist_domains,
 )
@@ -260,7 +260,7 @@ def author_feed_directory(target: AuthorArrivalBatch | None = None) -> AuthorFee
         ):
             active[source.feed_url] = source
 
-    excluded = KNOWN_PAYWALLED_DOMAINS | get_extraction_blocklist_domains(withdrawn)
+    excluded = DISCOVER_EXPLICIT_EXCLUSIONS | get_extraction_blocklist_domains(withdrawn)
     feeds = []
     for url in sorted(entrances):
         key = feed_identity_key(url)

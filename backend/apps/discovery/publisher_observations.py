@@ -13,12 +13,12 @@ from django.utils import timezone
 from pydantic import BaseModel, ConfigDict, Field
 
 from apps.discovery.author_arrivals import _public_path_host
+from apps.discovery.metadata_policy import DISCOVER_EXPLICIT_EXCLUSIONS
 from apps.discovery.models import CatalogItem, DiscoverySource
 from apps.discovery.public_metadata import feed_identity_key, public_host, publisher_domain
 from apps.discovery.registry import is_substack_host
 from apps.discovery.service import _upsert_public_catalog_item
 from apps.extraction.security import (
-    KNOWN_PAYWALLED_DOMAINS,
     canonicalize_url,
     get_extraction_blocklist_domains,
 )
@@ -87,7 +87,7 @@ def observe_publisher_metadata(
         ],
         display_scope=scope.display_scope,
     ).first()
-    denied = get_extraction_blocklist_domains() | KNOWN_PAYWALLED_DOMAINS
+    denied = get_extraction_blocklist_domains() | DISCOVER_EXPLICIT_EXCLUSIONS
     if (
         not source or not scope.domain or publisher_domain(source.site_domain) != scope.domain
         or public_host(source.feed_url.removesuffix("/")) != scope.domain

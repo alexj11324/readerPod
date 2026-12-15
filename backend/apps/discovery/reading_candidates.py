@@ -13,6 +13,7 @@ from django.utils import timezone
 from ninja import Schema
 from pydantic import ConfigDict, Field, model_validator
 
+from apps.discovery.metadata_policy import DISCOVER_EXPLICIT_EXCLUSIONS
 from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.public_metadata import public_host, publisher_domain
 from apps.discovery.registry import (
@@ -52,6 +53,7 @@ class _PublicReadingWindow(Schema):
 
 class ReadingCandidateRequest(_PublicReadingWindow):
     lane: Literal["recent", "priority", "archive", "verify"]
+    purpose: Literal["reading", "metadata"] = "reading"
     ids: list[UUID] = Field(default_factory=list, max_length=_PAGE_SIZE)
     limited_domains: list[Annotated[str, Field(max_length=253)]] = Field(
         default_factory=list, max_length=50
@@ -172,12 +174,13 @@ def _candidate(row: dict, excluded: set[str]) -> ReadingCandidate | None:
 
 
 def _public_reading_rows(
-    payload: _PublicReadingWindow, now: datetime
+    payload: _PublicReadingWindow, now: datetime, *, metadata: bool = False
 ) -> tuple[QuerySet[CatalogItem], set[str]]:
     """All lanes and shadow inventory must start from the same public safeguards."""
-    excluded = (
-        set(get_extraction_blocklist_domains(payload.exclude_domains)) | KNOWN_PAYWALLED_DOMAINS
-    )
+    excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | DISCOVER_EXPLICIT_EXCLUSIONS
+    if not metadata:
+        # Existing body gates and the mixed-version Worker remain fail closed.
+        excluded |= KNOWN_PAYWALLED_DOMAINS
     # Filter common blocked hosts in SQL, then check subdomains and stored host
     # provenance on each bounded page. Never project any article body or user data.
     rows = (
@@ -204,10 +207,10 @@ def _public_reading_rows(
 
 
 def _full_reading_rows(
-    window: _PublicReadingWindow, now: datetime,
+    window: _PublicReadingWindow, now: datetime, *, metadata: bool = False,
 ) -> tuple[QuerySet[CatalogItem], set[str]]:
     """Keep lawful previews in the metadata catalog, never as full-read verification."""
-    rows, excluded = _public_reading_rows(window, now)
+    rows, excluded = _public_reading_rows(window, now, metadata=metadata)
     return rows.exclude(
         Q(rights_state=CatalogItem.RightsState.PARTIAL_PREVIEW)
         | Q(article__access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW)
@@ -275,7 +278,7 @@ def _review_window(
     page = page[:window.limit]
     items: list[ReadingCandidate] = []
     if page:
-        rows, excluded = _full_reading_rows(window, now)
+        rows, excluded = _full_reading_rows(window, now, metadata=True)
         current = rows.filter(span, pk__in=[row["id"] for row in page]).order_by("pk")
         items = _public_page(current, excluded, limit=window.limit, paged=False).items
     return page, ReadingCandidatePage(items=items, scanned=len(page), next_cursor=next_cursor)
@@ -336,8 +339,11 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
     cutoff = now - timedelta(days=7)
     # A preview can still be reviewed as public metadata during acquisition.
     # Final publication and hourly revalidation must respect any downgrade.
-    gate = _full_reading_rows if payload.lane == "verify" else _public_reading_rows
-    rows, excluded = gate(payload, now)
+    if payload.purpose == "metadata":
+        rows, excluded = _public_reading_rows(payload, now, metadata=True)
+    else:
+        gate = _full_reading_rows if payload.lane == "verify" else _public_reading_rows
+        rows, excluded = gate(payload, now)
     paged = payload.lane in ("priority", "archive")
     if payload.lane == "recent":
         # UUID order can skip the entire overnight intake. Rebuild the bounded

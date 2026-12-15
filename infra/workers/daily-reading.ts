@@ -61,6 +61,8 @@ interface Selection {
   unavailable: CatalogLane[];
   recent_limited_origins?: string[];
   items: Item[];
+  // Reviewed metadata is not part of the acquisition set or publication proof.
+  metadataDecisions?: Item[];
   reused: number;
   classified: number;
   cost: number;
@@ -286,14 +288,15 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   const prior = previous && previous.day < day ?
     await read<Selection>(env, prefix(previous.day) + "selection.json") : undefined;
   const limited = await limitedRecentOrigins(env, day, prior).catch(() => []);
-  const byUrl = new Map(prior?.items.map(i => [i.canonical_url, i]));
+  const priorItems = [...prior?.items ?? [], ...prior?.metadataDecisions ?? []];
+  const byUrl = new Map(priorItems.map(i => [i.canonical_url, i]));
   const pending: Item[] = [];
   const ledger = await readJevBudgetLedger(env);
   const limits = supplementalLimits(day, resolveJevBudgetCapUsd(env) - ledger.estimated_cost_usd);
   // Limits pace new paid assessments. An exact recent decision is independent
   // of today's spending capacity. Keep the same bounded metadata windows for
   // known prior receipts, with no unqualified fetch or provider dispatch.
-  const hasReviews = !!prior?.items.some(item => item.catalog_source_id && item.jev_assessed)
+  const hasReviews = !!priorItems.some(item => item.catalog_source_id && item.jev_assessed)
     || !!priorQualification?.pending.length;
   const noBudget = !limits.recent;
   const available = isJevConfigured(env) && !isEdgeCostKillSwitchActive(env);
@@ -350,7 +353,7 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   // them. Their old article dates are irrelevant, but the assessment must be
   // fresh and source/version/metadata must still match the current authority.
   if ((noBudget || !available || debt.length) && prior) {
-    const reusableById = prior.items.filter(item => item.catalog_source_id && !seen.has(item.canonical_url) &&
+    const reusableById = priorItems.filter(item => item.catalog_source_id && !seen.has(item.canonical_url) &&
       item.jev_assessed && isRecentAssessment(item));
     for (let offset = 0; offset < reusableById.length; offset += 200) {
       const page = reusableById.slice(offset, offset + 200);
@@ -399,8 +402,12 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
       cursors[lane] = from[lane];
     }
   }
+  const qualified = items.filter(item => !undecided.has(item)).sort(compareValue);
+  const bodyEligible = qualified.filter(item => item.content_kind !== "article" || canReadLink(item, env));
+  const bodyIds = new Set(bodyEligible);
+  const metadataDecisions = qualified.filter(item => !bodyIds.has(item) && item.catalog_source_id);
   return { day, started, cursors, scanned, unavailable, recent_limited_origins: limited,
-    items: items.filter(item => !undecided.has(item)).sort(compareValue), reused, qualification,
+    items: bodyEligible, ...(metadataDecisions.length ? { metadataDecisions } : {}), reused, qualification,
     classified: result?.jevEnrichedCount ?? 0, cost: result?.jevEstimatedCostUsd ?? 0,
     error: noBudget ? "budget_reserved_for_fresh" :
       undecided.size && !available ? "jev_unavailable" :
@@ -648,8 +655,8 @@ async function discardExpiredWork(env: DailyEnv, day: string) {
 }
 
 async function persistDecisions(env: DailyEnv, selection: Selection) {
-  const { day, items } = selection;
-  const rows = items.filter(i => i.catalog_source_id && i.jev_assessed && i.jev_assessed_at &&
+  const { day, items, metadataDecisions = [] } = selection;
+  const rows = [...items, ...metadataDecisions].filter(i => i.catalog_source_id && i.jev_assessed && i.jev_assessed_at &&
     Date.parse(i.jev_assessed_at) >= Date.parse(selection.started));
   const totals = { accepted: 0, blocked: 0 };
   for (let offset = 0; offset < rows.length; offset += 25) {
