@@ -1,6 +1,6 @@
 import {
   ROOT, prefix, stamp, today, objectOptions, createOnce, claim, read, objects, dispatch, lookup,
-  indexSelection, withJobLease, type DailyEnv,
+  indexSelection, requestProjection, consumeProjectionWake, withJobLease, type DailyEnv,
 } from "./reading-store";
 import { scheduleAuthorFeeds, runAuthorFeed, type AuthorFeedJob } from "./daily-author-feeds";
 // The scheduler owns intake. Queue messages carry only day, stage and digest.
@@ -20,7 +20,7 @@ import {
   matchesCatalogJevEvidence, readJevBudgetLedger, resolveJevBudgetCapUsd,
 } from "./jev";
 import {
-  isArchive, isFreshProof, recentlyVerified, publishedReading, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
+  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, publishedReading, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import {
@@ -36,6 +36,7 @@ type Item = DiscoverCatalogArticle & { direct_publisher?: boolean };
 export type DailyReadingJob =
   | AuthorFeedJob
   | { kind: "discover_cycle"; day: string }
+  | { kind: "discover_publish"; day: string }
   | { kind: "discover_acquire"; day: string; stage: Stage; digest: string };
 
 // Eligibility work and acquisition receipts have different completion rules.
@@ -477,7 +478,11 @@ async function acquire(env: DailyEnv, job: Extract<DailyReadingJob, { kind: "dis
   const { day, stage, digest } = job;
   if (!/^[0-9a-f]{64}$/.test(digest) || (stage !== "free" && stage !== "recovery")) return;
   const receipt = receiptKey(day, stage) + digest;
-  if (await env.CONTENT_BUCKET.get(receipt)) return;
+  const existing = await env.CONTENT_BUCKET.get(receipt);
+  if (existing) {
+    if (["cached", "saved"].includes(outcome(existing))) await requestProjection(env, day);
+    return;
+  }
   const item = await lookup<Item>(env, day, "reading", digest);
   if (!item || digestOf(item) !== digest) return;
   const verify = acquisitionEvidence(env, day, item);
@@ -509,6 +514,7 @@ async function acquire(env: DailyEnv, job: Extract<DailyReadingJob, { kind: "dis
   await env.CONTENT_BUCKET.put(receipt, JSON.stringify({ at: stamp(), result }), {
     ...createOnce, customMetadata: { outcome: result },
   });
+  if (["saved", "cached"].includes(result) && day === today()) await requestProjection(env, day);
 }
 
 async function chooseRecovery(env: DailyEnv, day: string, items: Item[], receipts: Map<string, R2Object>) {
@@ -556,6 +562,13 @@ async function publish(
   free: Map<string, R2Object>, paid: Map<string, R2Object>,
 ) {
   const { day, items } = selection;
+  // One authority: read its CAS parent BEFORE collecting evidence. A slower
+  // reconciliation must never erase another worker's newly admitted items.
+  const current = await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY);
+  if (current && !current.etag) throw new Error("missing_publication_etag");
+  const previous = await current?.json<DiscoverCatalogSnapshot>();
+  if (previous && (!previous.automated || !Array.isArray(previous.items))) throw Error("invalid_reading_publication");
+  if (previous?.daily_run_date && previous.daily_run_date > day) throw Error("cycle_expired");
   const proofs = await objects(env.CONTENT_BUCKET, READING_PREFIX);
   const candidates: Item[] = [];
   for (const item of items) {
@@ -570,9 +583,22 @@ async function publish(
     // response is copied into the serving index.
     candidates.push({ ...item, ...enriched, jev_answers: undefined, direct_publisher: undefined, feed_trailing_slash: undefined });
   }
+  // An admission is not a daily shortlist. Carry forward ONLY existing
+  // approvals, never raw catalog rows, receipts alone or inferred source IDs.
+  // A pending new attempt cannot evict an independently current approval.
+  const retained: Item[] = [];
+  for (const item of previous?.items ?? []) {
+    if (!isAcceptedReading(item) || !canReadLink(item, env) ||
+        (!item.catalog_source_id && !item.daily_feed_key) || !await reusable(item)) continue;
+    const proof = proofs.get(digestOf(item));
+    if (!proof || !isFreshProof(proof.uploaded) || proof.uploaded.getTime() > Date.parse(previous!.generated_at)) continue;
+    retained.push({ ...item, carried_from: item.carried_from || previous!.generated_at });
+  }
   // Independent sources must not withhold the verified media release when
   // PostgreSQL cannot recheck a supplemental row. Retry the missing verification
   // before finalizing any cursors or claiming a complete day.
+  // Keep the two provenance checks separate. An attempted replacement
+  // approval must never authorize a different retained row by URL alone.
   const media = candidates.filter(item => !item.catalog_source_id);
   const episodes = catalog.items.filter(i => i.content_kind === "podcast_episode");
   const directory = episodes.length ? await activeReadingSources(env) : undefined;
@@ -582,8 +608,12 @@ async function publish(
   if (!supplemental && !approved.size) throw new Error("catalog_verification_unavailable");
   for (const url of supplemental ?? []) approved.add(url);
   const articles = candidates.filter(item => approved.has(item.canonical_url));
-  const podcasts = episodes.filter(i => directory?.(i) && !approved.has(i.canonical_url));
-  const ready = [...articles, ...podcasts];
+  const carry = retained.filter(i => !approved.has(i.canonical_url));
+  const valid = await revalidateArticles(env, day, carry, directory);
+  const pool = new Map(articles.map(i => [i.canonical_url, i]));
+  for (const item of carry) if (valid.has(item.canonical_url)) pool.set(item.canonical_url, item);
+  const podcasts = episodes.filter(i => directory?.(i) && !pool.has(i.canonical_url));
+  const ready = [...pool.values(), ...podcasts];
   // A model outage is not a withdrawal. If there is no new positive, do
   // not replace a current edition with an empty pointer or extend its TTL.
   // The separate hourly withdrawal pass remains active.
@@ -591,8 +621,6 @@ async function publish(
     return { articles: 0, podcasts: 0, new_articles: 0, archive_articles: 0,
       excluded_at_release: candidates.length, held: true };
   }
-  const current = await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY);
-  if (current && !current.etag) throw new Error("missing_publication_etag");
   if (day !== today()) throw new Error("cycle_expired");
   const released: DiscoverCatalogSnapshot = {
     ...catalog, items: ready, item_count: ready.length, podcast_item_count: podcasts.length,
@@ -607,6 +635,7 @@ async function publish(
   if (!supplemental) throw new Error("catalog_verification_unavailable");
   return {
     articles: articles.length, podcasts: podcasts.length,
+    pool_articles: pool.size, retained_articles: pool.size - articles.length,
     new_articles: articles.filter(i => !isArchive(i)).length,
     archive_articles: articles.filter(isArchive).length,
     excluded_at_release: candidates.length - articles.length,
@@ -745,7 +774,11 @@ async function advance(env: DailyEnv, day: string) {
   }
   const free = await objects(env.CONTENT_BUCKET, receiptKey(day, "free"));
   const pending = selection.items.filter(i => !free.has(digestOf(i)));
-  if (pending.length) return fanOut(env, selection, "free", pending);
+  if (pending.length) {
+    await fanOut(env, selection, "free", pending);
+    if (free.size) await publishApproved(env, catalog, selection, free);
+    return;
+  }
 
   const planKey = prefix(day) + "recovery.json";
   let plan = await read<RecoveryPlan>(env, planKey);
@@ -767,9 +800,34 @@ async function advance(env: DailyEnv, day: string) {
   await finish(env, selection, free, plan, paid, released);
 }
 
+// This route has no selector, feed fetch, classifier, allowance or paid
+// recovery side effects. A wake is not a grant; trust only stored work.
+async function publishApproved(
+  env: DailyEnv, catalog: DiscoverCatalogSnapshot, selection: Selection, free: Map<string, R2Object>,
+) {
+  const day = selection.day;
+  const plan = await read<RecoveryPlan>(env, prefix(day) + "recovery.json");
+  const paid = plan ? await objects(env.CONTENT_BUCKET, receiptKey(day, "recovery")) : new Map<string,R2Object>();
+  const authorized = new Set(plan?.selected || []);
+  for (const key of paid.keys()) if (!authorized.has(key)) paid.delete(key);
+  if (![...free.values(), ...paid.values()].some(r => ["saved", "cached"].includes(outcome(r)))) return;
+  await publish(env, catalog, selection, free, paid);
+}
+
+async function reconcileApproved(env: DailyEnv, day: string) {
+  await consumeProjectionWake(env, day);
+  if (await publicationFinished(env, day)) return;
+  const selection = await read<Selection>(env, prefix(day) + "selection.json");
+  if (selection?.day !== day) return;
+  const catalog = await readDailyCatalog(env, day);
+  const free = await objects(env.CONTENT_BUCKET, receiptKey(day, "free"));
+  await publishApproved(env, catalog, selection, free);
+}
+
 export async function runDailyReading(env: RecoveryEnv, job: DailyReadingJob, attempt = 1) {
   if (!enabled(env) || job.day !== today()) return;
   if (job.kind === "discover_cycle") return advance(env, job.day);
+  if (job.kind === "discover_publish") return reconcileApproved(env, job.day);
   if (!/^[0-9a-f]{64}$/.test(job.digest)) return;
   if (job.kind === "discover_author_feed") {
     return runAuthorFeed(env, job, attempt);
