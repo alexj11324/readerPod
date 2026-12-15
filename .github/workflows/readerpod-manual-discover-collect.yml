@@ -37,7 +37,7 @@ jobs:
           from datetime import datetime, timezone
 
           account, queue = os.environ["CF_ACCOUNT_ID"], os.environ["CF_QUEUE_ID"]
-          if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[0-9a-f]{32}", queue):
+          if account != "d8f6630c7869111a5139bc5ed4d24ace" or not re.fullmatch(r"[0-9a-f]{32}", queue):
               raise SystemExit("Approved queue/account binding is absent")
           actor, action_run = os.environ["GITHUB_ACTOR_ID"], os.environ["GITHUB_RUN_ID"]
           if not all(re.fullmatch(r"[1-9][0-9]{0,19}", x) for x in (actor, action_run)):
@@ -55,21 +55,50 @@ jobs:
               raise SystemExit("Existing protected Cloudflare queue writer is unavailable")
           body = dict(kind="discover_manual_collect", run_id=run_id, day=day, actor_id=actor,
                       workflow_run_id=action_run, issued_at=issued, head_sha=os.environ["GITHUB_SHA"])
-          request = urllib.request.Request(
-              f"https://api.cloudflare.com/client/v4/accounts/{account}/queues/{queue}/messages",
-              data=json.dumps(dict(content_type="json", body=body)).encode(), method="POST",
-              headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
-          )
+          queue_url = f"https://api.cloudflare.com/client/v4/accounts/{account}/queues/{queue}"
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args, **kwargs):
                   return None
 
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+          headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+
+          def call(method, url, payload=None):
+              request = urllib.request.Request(
+                  url, data=json.dumps(payload).encode() if payload is not None else None,
+                  method=method, headers=headers,
+              )
+              with opener.open(request, timeout=15) as response:
+                  raw = response.read(65537)
+                  if response.status != 200 or len(raw) > 65536:
+                      raise ValueError("invalid bounded queue response")
+              result = json.loads(raw)
+              if not isinstance(result, dict):
+                  raise ValueError("invalid queue response envelope")
+              return result
+
+          def exact_worker(items, total):
+              return (type(total) is int and total == 1 and isinstance(items, list) and len(items) == 1
+                      and isinstance(items[0], dict) and items[0].get("type") == "worker"
+                      and items[0].get("script") == "readerpod-edge-gateway"
+                      and items[0].get("environment") in (None, "production"))
+
           try:
-              with urllib.request.build_opener(NoRedirect).open(request, timeout=15) as response:
-                  accepted = json.load(response).get("success") is True
-          except (urllib.error.URLError, TimeoutError, ValueError):
-              raise SystemExit("Queue receipt unavailable: verify existing token has Queue Write and rerun the same protected workflow identity")
+              checked = call("GET", queue_url)
+          except (OSError, ValueError):
+              raise SystemExit("Existing queue metadata read failed; no message was submitted") from None
+          exact = checked.get("result")
+          if (checked.get("success") is not True or not isinstance(exact, dict)
+              or exact.get("queue_id") != queue or exact.get("queue_name") != "readerpod-import-jobs"
+              or not exact_worker(exact.get("producers"), exact.get("producers_total_count"))
+              or not exact_worker(exact.get("consumers"), exact.get("consumers_total_count"))):
+              raise SystemExit("Configured queue is not the exact ReaderPod production import queue; no message was submitted")
+
+          try:
+              accepted = call("POST", queue_url + "/messages", dict(content_type="json", body=body)).get("success") is True
+          except (OSError, ValueError):
+              raise SystemExit("Queue receipt unavailable; inspect the same protected run before any retry") from None
           if not accepted:
               raise SystemExit("Queue did not acknowledge admission")
           print(f"Queued manual collection {run_id}; collector and publication have not yet been verified")

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import worker from "../index.ts";
 import test from "node:test";
@@ -75,7 +77,12 @@ test("unverified actor/run, expired day or disabled messages never mutate discov
 
 test("immediate manual run keeps completed daily and edition untouched; 51 rows, durable receipts and no repeats",async t=>{
   const {env,bucket,queued}=fixture(), origin="https://publisher.example.org", feed=origin+"/rss.xml";
-  const req=request();
+  const req=process.env.READERPOD_TEST_EXACT_MANUAL_PRODUCER === "1"
+    ? JSON.parse(execFileSync("python3",[
+        "-B",fileURLToPath(new URL("../../../scripts/readerpod-manual-discover-producer-smoke.py",import.meta.url)),"--body",
+      ],{env:{...process.env,MANUAL_FIXTURE_TIME:issued},encoding:"utf8"}))
+    : request();
+  assert.deepEqual(req,request());
   const prefix="discover/manual-collection/v1/"+req.day+"/"+req.run_id+"/";
   const oldDay="discover/acquisition/v1/"+today()+"/complete.json", edition="discover/publication/v1/current.json";
   await bucket.put(oldDay,'{"completed":true}');
@@ -118,12 +125,17 @@ test("immediate manual run keeps completed daily and edition untouched; 51 rows,
   assert.equal(bucket.records.size,beforeRefresh);
   assert.equal(origins,0);
   assert.deepEqual(queued,[]);
-  const task=runManualDiscoverCollection(env,req);
+  let starterAck=0, starterRetries=0;
+  const task=worker.queue({queue:"readerpod-import-jobs",messages:[{
+    body:req,attempts:1,ack(){starterAck++;},retry(){starterRetries++;},
+  }]},env,{waitUntil(){}});
   await startedOrigin;
   await assert.rejects(runManualDiscoverCollection(env,req),/manual_step_busy/);
   await assert.rejects(runManualDiscoverCollection(env,request("2002")),/manual_day_already_running/);
   permitOrigin();
-  assert.equal(await task,"awaiting_catalog");
+  await task;
+  assert.equal(starterAck,1);
+  assert.equal(starterRetries,0);
   assert.equal((await (await bucket.get(prefix+"capture-0.json")).json()).items.length,51);
   assert.equal(await bucket.get(prefix+"position.json"),null);
   await resumeManualDiscoverCollection(env);
