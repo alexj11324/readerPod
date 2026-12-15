@@ -1,4 +1,4 @@
-name: ReaderPod resume paired Worker only
+name: ReaderPod repair catalog Worker only
 on:
   workflow_dispatch:
     inputs:
@@ -42,12 +42,21 @@ jobs:
         run: |
           set -euo pipefail
           test "$BUILD_RUN" = 49464130205
-          test "$CURRENT_WORKER" = b3fa31a5-6cad-4d03-81b4-78d778f78d1d
+          test "$CURRENT_WORKER" = 6bfb8d3b-1eef-4c58-89de-7a1d3172e409
           IMAGE_SOURCE=d1448d53e4af99747726d2477418f61487f39610
           W0=8a8f1b0c6349569facfc5d432446314191f5a36e
           git merge-base --is-ancestor "$IMAGE_SOURCE" "$GITHUB_SHA"
           git merge-base --is-ancestor "$W0" "$IMAGE_SOURCE"
-          git diff --quiet "$IMAGE_SOURCE" "$GITHUB_SHA" -- backend infra
+          # Keep the original image build and W0 provenance below, but roll back
+          # only to the *serving* d144 Worker, never to that older stock bridge.
+          DEPLOYED_SOURCE=c81c9629c73a707a677cd4ff58706e55ac9ddec6
+          git merge-base --is-ancestor "$DEPLOYED_SOURCE" "$GITHUB_SHA"
+          git diff --quiet "$IMAGE_SOURCE" "$DEPLOYED_SOURCE" -- backend infra
+          git diff --quiet "$IMAGE_SOURCE" "$GITHUB_SHA" -- backend
+          test "$(git rev-parse "$GITHUB_SHA:infra")" = 343e9366c8266745a3dfcbbfa5508f43c9a65c1e
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49468900772" | jq -e --arg sha "$DEPLOYED_SOURCE" '
+            .event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and
+            .path==".github/workflows/resume-readerpod-worker.yml" and .conclusion=="success"' >/dev/null
           mkdir -m 700 .readerpod-resume
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" > .readerpod-resume/build.json
           jq -e --arg sha "$IMAGE_SOURCE" '.event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and .path==".github/workflows/build-readerpod-release.yml" and .conclusion=="success"' .readerpod-resume/build.json >/dev/null
@@ -63,14 +72,22 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA&event=push&status=success" \
               | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | any(.head_sha==$sha and .conclusion=="success")' >/dev/null
           done
-          git worktree add --detach .readerpod-resume/w0 "$W0"
+          git worktree add --detach .readerpod-resume/w0 "$IMAGE_SOURCE"
       - name: Install locked dependencies
         run: |
           set -euo pipefail
           (cd .readerpod-resume/w0/infra && npm ci --no-audit --no-fund)
           (cd infra && npm ci --no-audit --no-fund)
           python -m pip install -e backend
-      - name: Refresh only stock Worker proof, then activate exact W1
+      - name: Refuse stale or locally changed release sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          git diff --exit-code "$GITHUB_SHA" -- backend infra scripts
+          git -C .readerpod-resume/w0 diff --exit-code HEAD -- infra
+      - name: Verify current Worker behavior, then activate the pinned catalog correction
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: d8f6630c7869111a5139bc5ed4d24ace

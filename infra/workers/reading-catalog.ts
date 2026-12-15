@@ -145,8 +145,19 @@ type CatalogPin = { prior?: {
   version: string; etag: string; size: number; snapshot: DiscoverCatalogSnapshot;
 } };
 
+// R2's range metadata can describe a full read even when no range was requested.
+// Only accept an explicit range if it covers precisely the entire object.
+function coversCatalog(value: R2Object) {
+  const range = value.range;
+  return range === undefined || (typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size > 0 &&
+    value.key === DISCOVER_CATALOG_R2_KEY && typeof range === "object" &&
+    range !== null && !Array.isArray(range) && !("suffix" in range) &&
+    "offset" in range && range.offset === 0 &&
+    "length" in range && range.length === value.size);
+}
+
 function strongCatalogObject(value: R2Object): value is R2Object & { version: string; etag: string; size: number } {
-  return value.key === DISCOVER_CATALOG_R2_KEY && !value.range &&
+  return value.key === DISCOVER_CATALOG_R2_KEY && coversCatalog(value) &&
     typeof value.version === "string" && !!value.version.trim() &&
     typeof value.etag === "string" && /^[a-f0-9]{32}(?:-[1-9][0-9]{0,4})?$/i.test(value.etag) &&
     value.httpEtag === '"' + value.etag + '"' && typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size > 0;
@@ -172,10 +183,17 @@ async function readCatalogEvidence(env: DiscoverEnv, day: string, pin?: CatalogP
   // The raw ETag alone is insufficient: require the very same upload.
   let snapshot: DiscoverCatalogSnapshot | undefined;
   if (object && "json" in object && typeof object.json === "function") {
-    if (object.range || (object.key && object.key !== DISCOVER_CATALOG_R2_KEY)) {
+    if (!coversCatalog(object) || (object.key && object.key !== DISCOVER_CATALOG_R2_KEY)) {
       throw new Error("invalid_catalog_object");
     }
-    snapshot = await object.json<DiscoverCatalogSnapshot>();
+    if (object.range !== undefined) {
+      // Check the received length independently of the reported coverage.
+      const bytes = await object.arrayBuffer();
+      if (bytes.byteLength !== object.size) throw new Error("invalid_catalog_object");
+      snapshot = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as DiscoverCatalogSnapshot;
+    } else {
+      snapshot = await object.json<DiscoverCatalogSnapshot>();
+    }
   } else if (prior && object && !("body" in object && object.body != null) &&
       strongCatalogObject(object) && prior.version === object.version &&
       prior.etag === object.etag && prior.size === object.size) {
