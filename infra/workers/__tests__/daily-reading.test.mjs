@@ -2314,3 +2314,140 @@ test("a full R2 response resumes only outstanding work and rechecks membership",
   assert.equal(f.bucket.store.get(base + "selection.json"), selection);
   for (const [key, receipt] of prior) assert.equal(f.bucket.store.get(key), receipt);
 });
+
+for (const mode of ["alone","offline","disabled","zero","transport","changed","revoked","expired","source","identifier","unbound","byline"]) {
+  test("FR-020b independent eligibility: reused 320-day work vs later review "+mode,async t=>{
+    const {scanCatalog}=await import("../reading-catalog.ts");
+    const f=await setup(t,["suppressed"]);
+    f.items[0].jev_triage_action="suppress_from_discover";await f.save();
+    const a=article("approved-320",{published_at:aged(320)});
+    const b=article("pending-311",{published_at:aged(311)});
+    f.history.priority.push(a);
+    const {items:[approved]}=await scanCatalog(f.env,"priority",{priority:"",archive:""},1);
+    await assessCatalogBatch(f.env,[approved]);
+    assert.ok(approved.jev_assessed);
+    if(mode==="expired")approved.jev_assessed_at=aged(8);
+    const yesterday=aged(1).slice(0,10);
+    const previous={day:yesterday,cursors:{priority:"",archive:""},deferred:[]};
+    await f.bucket.put(progressKey,JSON.stringify(previous));
+    await f.bucket.put(dayRoot+yesterday+"/selection.json",JSON.stringify({day:yesterday,items:[approved]}));
+    if(mode!=="alone")f.history.priority.push(b);
+    f.cursor=b.id;
+    const licensed=!["changed","revoked","expired","source","identifier","unbound","byline"].includes(mode);
+    if(mode==="changed")a.title+=" (different headline)";
+    if(mode==="byline")a.author_name="Changed author";
+    if(mode==="unbound"){
+      delete approved.catalog_source_id;
+      await f.bucket.put(dayRoot+yesterday+"/selection.json",JSON.stringify({day:yesterday,items:[approved]}));
+    }
+    if(mode==="source")a.source_id=randomUUID();
+    if(mode==="identifier")a.id=randomUUID();
+    if(mode==="revoked")f.history.priority.shift();
+    const count=f.assessments.length;
+    if(mode==="zero")f.env.JEV_MONTHLY_BUDGET_USD="0";
+    else if(mode==="transport")f.env.AI.run=async()=>{throw Error("offline fixture")};
+    else if(mode==="disabled")f.env.COST_KILL_SWITCH="true";
+    else delete f.env.AI;
+    await f.execute(cycle);
+    const selection=await f.read(base+"selection.json");
+    assert.deepEqual(selection.items.map(i=>i.id),licensed?[a.id]:[]);
+    assert.equal(selection.reused,Number(licensed));
+    assert.equal(f.assessments.length,count);
+    assert.equal(f.posts.length,0);
+    if(mode!=="alone"){
+      assert.equal(selection.cursors.priority,"");
+      assert.ok(selection.qualification?.pending.includes(b.id));
+      assert.equal(selection.qualification?.status,"pending");
+    }
+    if(!licensed)return;
+    assert.equal(f.tasks.filter(task=>task.body.kind==="discover_acquire").length,1);
+    await f.drain();
+    assert.deepEqual((await f.read(PUBLISHED_READING_KEY)).items.map(x=>x.id),[a.id]);
+    if(mode!=="alone"){
+      assert.equal(await f.read(base+"complete.json"),undefined);
+      const released=await f.read(base+"released.json");
+      assert.equal(released.pending_qualification,1);
+      assert.equal(released.published.articles,1);
+      assert.deepEqual((await f.read(progressKey)).qualification.pending,[b.id]);
+      await f.execute(cycle);
+      assert.equal(f.assessments.length,count);
+      assert.equal(f.tasks.length,0);
+    }
+  });
+}
+
+test("FR-020b independent eligibility: rotated recent head does not discard an unresolved ID or charge already qualified work",async t=>{
+  const f=await setup(t,["free"]);
+  const old=article("carried",{published_at:aged(320)});
+  // This record is no longer on the ranked page, but is still current at PG.
+  f.history.held=[old];
+  const d=aged(1).slice(0,10);
+  await f.bucket.put(progressKey,JSON.stringify({day:d,cursors:{priority:"",archive:""},deferred:[],
+    qualification:{status:"pending",pending:[old.id]}}));
+  const before=f.assessments.length;
+  await f.execute(cycle);
+  const selection=await f.read(base+"selection.json");
+  assert.equal(selection.qualification.status,"complete");
+  assert.deepEqual(selection.qualification.pending,[]);
+  assert.equal(f.assessments.length,before+1);
+  assert.ok(selection.items.some(i=>i.id===old.id));
+  await f.drain();
+  assert.equal((await f.read(base+"complete.json")).published.articles,2);
+  await f.execute(cycle);
+  assert.equal(f.assessments.length,before+1);
+});
+
+test("FR-020b independent eligibility: newer progress wins a delayed prior worker CAS",async t=>{
+  const f=await setup(t,["free"]);
+  const job=(await startFree(f))[0];
+  await f.execute(job.body);
+  const original=f.bucket.put.bind(f.bucket),newer={day:new Date(Date.now()+86400_000).toISOString().slice(0,10),
+    cursors:{priority:randomUUID(),archive:""},deferred:[]};
+  let injected=false;
+  f.bucket.put=async(k,v,o)=>{
+    if(k===progressKey&&!injected){injected=true;await original(k,JSON.stringify(newer));}
+    return original(k,v,o);
+  };
+  await assert.rejects(f.execute(cycle),/progress_conflict/);
+  assert.ok(injected);
+  assert.deepEqual(await f.read(progressKey),newer);
+  assert.equal(await f.read(base+"complete.json"),undefined);
+});
+
+test("FR-020b independent eligibility: lost selection ACK cannot duplicate provider dispatch",async t=>{
+  const f=await setup(t,["free"]);
+  const held=article("pending",{published_at:aged(21)});
+  f.history.priority.push(held);
+  const calls=f.assessments.length;
+  const original=f.bucket.put.bind(f.bucket);
+  let interrupted=false;
+  f.bucket.put=async(k,v,o)=>{
+    if(k===base+"selection.json"&&!interrupted){interrupted=true;throw Error("lost after assessment");}
+    return original(k,v,o);
+  };
+  await assert.rejects(f.execute(cycle),/lost after assessment/);
+  assert.equal(f.assessments.length,calls+1);
+  f.bucket.store.get(base+"claims/select").uploaded=new Date(aged());
+  await f.execute(cycle);
+  assert.equal(f.assessments.length,calls+1);
+  const selection=await f.read(base+"selection.json");
+  assert.deepEqual(selection.qualification.pending,[held.id]);
+  assert.deepEqual(selection.items.map(i=>i.canonical_url),[f.items[0].canonical_url]);
+});
+
+test("FR-020b independent eligibility: missing model never blanks or re-dates the only incumbent source",async t=>{
+  const f=await setup(t,["suppressed"]);
+  const incumbent=structuredClone({...f.snapshot,automated:true,generated_at:aged(.25)});
+  await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify(incumbent));
+  const prior=await f.bucket.get(PUBLISHED_READING_KEY);
+  f.items[0].jev_triage_action="suppress_from_discover";
+  await f.save();
+  f.history.priority.push(article("later",{published_at:aged(34)}));
+  delete f.env.AI;
+  await f.execute(cycle);
+  assert.equal((await f.bucket.get(PUBLISHED_READING_KEY)).etag,prior.etag);
+  assert.deepEqual(await f.read(PUBLISHED_READING_KEY),incumbent);
+  assert.equal((await f.read(base+"released.json")).published.held,true);
+  assert.equal(await f.read(base+"complete.json"),undefined);
+  assert.equal(f.posts.length,0);
+});

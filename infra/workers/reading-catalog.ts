@@ -124,6 +124,19 @@ function fromRow(r: PublicCatalogRow, lane: CatalogLane): DiscoverCatalogArticle
   };
 }
 
+// Re-read today's metadata and source before spending any classification
+// allowance. An inventory row alone is neither candidacy nor a body grant.
+export async function currentReviewRows(env: DiscoverEnv, ids: string[]) {
+  const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
+  const page = await readPage(env, {lane:"verify", ids}, facts);
+  const expected = new Set(ids);
+  if (page.items.some(item => !expected.delete(item.id))) throw new Error("unbound_review_row");
+  return page.items.map(row => fromRow(row, row.published_at &&
+    Date.now() - Date.parse(row.published_at) < 7 * 86400_000 ? "recent" : "archive"))
+    .filter(item => !rssOnlyItem(item, facts) && canReadLink(item, env) &&
+      firstPartyArticle(item.canonical_url, item.source_domain));
+}
+
 export async function scanCatalog(
   env: DiscoverEnv, lane: CatalogLane, from: HistoryCursors, limit: number, limited: string[] = [],
 ) {
