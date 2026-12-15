@@ -1,4 +1,6 @@
-import { runDailyReading, scheduleDailyReading, type DailyReadingJob } from "./daily-reading";
+import {
+  dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
+} from "./daily-reading";
 import { runReadingJob, type ReadingJob } from "./discover-reading";
 import { runFirecrawlOperator, type FirecrawlOperatorJob } from "./firecrawl-recovery";
 import { runEditorialBackfill, type EditorialBackfillMessage } from "./editorial-backfill";
@@ -3658,10 +3660,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     if (env.DISCOVER_AUTOMATIC_READING === "true") {
       // The quarter-hour poll also repairs missed and partially completed days.
       // Keep inbox polling independent from acquisition failures.
+      let phase: DailyReadingPhase = "start";
       try {
-        await scheduleDailyReading(env, scheduledDate, ctx);
+        await scheduleDailyReading(env, scheduledDate, ctx, next => { phase = next; });
       } catch (error) {
-        console.error("discover_cycle_failed", todayUtc, error instanceof Error ? error.name : "unknown");
+        console.error("discover_cycle_failed", phase, dailyReadingFailureCode(error));
       }
       if (isDailyDiscoverTick) return;
     } else if (isDailyDiscoverTick) {

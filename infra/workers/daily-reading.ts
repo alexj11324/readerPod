@@ -78,25 +78,56 @@ function classificationUnavailable(catalog: DiscoverCatalogSnapshot) {
     !catalog.items.some(i => i.content_kind === "article" && i.jev_assessed && isRecentAssessment(i));
 }
 
+export type DailyReadingPhase = "start" | "completion" | "retraction" | "marker" |
+  "catalog" | "lease" | "prior" | "collection" | "enqueue";
+
+// Never send an arbitrary exception message, name, body, key, or request.
+export function dailyReadingFailureCode(error: unknown) {
+  if (error instanceof Error) {
+    switch (error.message) {
+      case "invalid_catalog_object":
+        switch (error.cause) {
+          case "key": return "catalog_key";
+          case "range": return "catalog_range";
+          case "bytes": return "catalog_bytes";
+          default: return "invalid_catalog_object";
+        }
+      case "empty_daily_catalog": return "empty_daily_catalog";
+      case "daily_classifier_unavailable": return "daily_classifier_unavailable";
+    }
+    if (error instanceof SyntaxError) return "invalid_format";
+    if (error instanceof TypeError) return "type_error";
+  }
+  return "unavailable";
+}
+
 // The existing quarter-hour tick is a watchdog. It never re-runs completed
 // collection, a successful charge, or a finished day's publication.
-export async function scheduleDailyReading(env: RecoveryEnv, at: Date, ctx?: ExecutionContext) {
+export async function scheduleDailyReading(
+  env: RecoveryEnv, at: Date, ctx?: ExecutionContext, phase?: (stage: DailyReadingPhase) => void,
+) {
   const day = at.toISOString().slice(0, 10);
   if (!enabled(env) || day !== today()) return;
   if (at.getUTCHours() >= 4 && env.DISCOVER_DAILY_AUTHOR_RSS === "true") {
     await scheduleAuthorFeeds(env, day).catch(() => console.warn("discover_author_intake_unavailable", day));
   }
+  phase?.("completion");
   if (at.getUTCHours() < 5 || await env.CONTENT_BUCKET.get(prefix(day) + "complete.json")) {
+    phase?.("retraction");
     if (at.getUTCMinutes() === 0) await retractInactive(env);
     return;
   }
+  phase?.("marker");
   const due = await isDailyDiscoverRunDue(env, day);
+  phase?.("catalog");
   const current = due ? null : await readDailyCatalog(env, day).catch((error: Error) => {
     if (error.message !== "reading_catalog_not_current") throw error;
     return null;
   });
   if (!current || classificationUnavailable(current)) {
+    phase?.("lease");
     if (!await claim(env, day, "collection", 14 * 60)) return;
+    phase?.("prior");
     // Freeze the previous reviewed set before overwriting the raw collection
     // on first deployment. No reader can observe a partially built release.
     if (!await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY)) {
@@ -108,10 +139,12 @@ export async function scheduleDailyReading(env: RecoveryEnv, at: Date, ctx?: Exe
         await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify({ ...prior, items, item_count: items.length, podcast_item_count: 0, automated: true }), createOnce);
       }
     }
+    phase?.("collection");
     const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
     if (!catalog.items.length) throw new Error("empty_daily_catalog");
     if (classificationUnavailable(catalog)) throw new Error("daily_classifier_unavailable");
   }
+  phase?.("enqueue");
   if (day === today()) await env.IMPORT_QUEUE.send({ kind: "discover_cycle", day } satisfies DailyReadingJob);
 }
 

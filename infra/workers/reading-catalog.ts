@@ -151,7 +151,9 @@ function coversCatalog(value: R2Object) {
   const range = value.range;
   return range === undefined || (typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size > 0 &&
     value.key === DISCOVER_CATALOG_R2_KEY && typeof range === "object" &&
-    range !== null && !Array.isArray(range) && !("suffix" in range) &&
+    // Native workerd defines the optional suffix field even on an absolute
+    // range. Only undefined means omitted; null, zero and every value fail.
+    range !== null && !Array.isArray(range) && (!("suffix" in range) || range.suffix === undefined) &&
     "offset" in range && range.offset === 0 &&
     "length" in range && range.length === value.size);
 }
@@ -183,13 +185,14 @@ async function readCatalogEvidence(env: DiscoverEnv, day: string, pin?: CatalogP
   // The raw ETag alone is insufficient: require the very same upload.
   let snapshot: DiscoverCatalogSnapshot | undefined;
   if (object && "json" in object && typeof object.json === "function") {
-    if (!coversCatalog(object) || (object.key && object.key !== DISCOVER_CATALOG_R2_KEY)) {
-      throw new Error("invalid_catalog_object");
+    if ((object.range !== undefined || object.key) && object.key !== DISCOVER_CATALOG_R2_KEY) {
+      throw new Error("invalid_catalog_object", { cause: "key" });
     }
+    if (!coversCatalog(object)) throw new Error("invalid_catalog_object", { cause: "range" });
     if (object.range !== undefined) {
       // Check the received length independently of the reported coverage.
       const bytes = await object.arrayBuffer();
-      if (bytes.byteLength !== object.size) throw new Error("invalid_catalog_object");
+      if (bytes.byteLength !== object.size) throw new Error("invalid_catalog_object", { cause: "bytes" });
       snapshot = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as DiscoverCatalogSnapshot;
     } else {
       snapshot = await object.json<DiscoverCatalogSnapshot>();
