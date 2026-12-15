@@ -1,7 +1,7 @@
 """Join the actual Worker test transport to isolated PostgreSQL over loopback only."""
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import pytest
 
