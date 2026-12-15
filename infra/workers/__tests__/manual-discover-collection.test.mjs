@@ -467,7 +467,7 @@ test("published-edition proof rejects absent or unbound completion fields",async
   const {day,run_id:run}=request();
   const queuedAt=new Date().toISOString();
   const plan={entries:[],previous_edition:null,queued_at:queuedAt};
-  const completion={cursor:0,offset:0,acknowledged:0,observed:0,unsuccessful:0,authorsAccepted:0,authorsSkipped:0,
+  const completion={position_etag:null,cursor:0,offset:0,acknowledged:0,observed:0,unsuccessful:0,authorsAccepted:0,authorsSkipped:0,
     paid_dispatches:0,published_by_this_run:false,catalog_metadata_only:true,qualification:"normal_pool_only",
     paid_review:"not_requested",previous_edition:null,current_edition:null,prepared_at:queuedAt,completed_at:queuedAt};
   const inspect=(complete)=>inspectManualReceipt({day,run,read:async key=>({
@@ -511,4 +511,105 @@ test("manual author direct authority is not publicly dispatched",async t=>{
   assert.equal(response.status,404);
   assert.equal(response.headers.get("Cache-Control"),"private, no-store");
   assert.deepEqual(attempts,[]);
+});
+
+test("fresh authorized owner can stop exactly released expired work only after bound catalog reconciliation",async t=>{
+  const { catalogItemsFingerprint }=await import("../discover-catalog-sync.ts");
+  const {env,bucket,queued}=fixture();
+  const start=Date.parse(issued.slice(0,10)+"T01:00:00Z");
+  t.mock.timers.enable({apis:["Date"],now:new Date(start)});
+  const old=request("2090",{issued_at:new Date(start).toISOString().replace(/\.\d+Z$/,"Z")});
+  const root="discover/manual-collection/v1/";
+  const prefix=root+old.day+"/"+old.run_id+"/";
+  const oldScope={kind:"source",reference:"a".repeat(64)};
+  await bucket.put(root+"active.json",JSON.stringify(old));
+  await bucket.put(prefix+"request.json",JSON.stringify(old));
+  await bucket.put(prefix+"plan.json",JSON.stringify({queued_at:old.issued_at,previous_edition:null,entries:[oldScope]}));
+  const row={canonical_url:"https://publisher.example.org/story",title:"Durable fixture article",source_domain:"publisher.example.org"};
+  await bucket.put(prefix+"capture-0.json",JSON.stringify({outcome:"captured",items:[row]}));
+  await bucket.put(prefix+"sent-0-0","immutable old submission");
+  await bucket.put(prefix+"lease","",{customMetadata:{released:"true",released_from:"earlier-lease-etag"}});
+  t.mock.timers.setTime(start+6*3600_000+2000);
+  const now=new Date().toISOString().replace(/\.\d+Z$/,"Z");
+  let egress=0;
+  const source={slug:"new-fixture",name:"Synthetic Publisher",domain:"publisher.example.org",feed_url:"https://publisher.example.org/rss",
+    is_active:true,is_withdrawn:false,kind:"publisher",adapter:"rss"};
+  t.mock.method(globalThis,"fetch",async input=>{
+    const url=String(input.url||input);
+    const proof=github(url,actor,now);
+    if(proof) return proof;
+    if(url.endsWith("/catalog/source-directory")||url.endsWith("/catalog/source-states"))
+      return Response.json({sources:[source]});
+    egress++;
+    return new Response("<rss><channel><title>Synthetic</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
+  });
+  const fresh=request("2091",{issued_at:now});
+  const sync="free-refresh:manual:"+old.run_id+":0:0";
+  const successKey="discover/pg_sync_success/"+encodeURIComponent(sync)+".json";
+  await assert.rejects(runManualDiscoverCollection(env,fresh),/manual_terminal_checkpoint_unverified/);
+  const good=await catalogItemsFingerprint([row]);
+  const receipt={kind:"discover_catalog_pg_sync_success",sync_key:sync,run_date:old.day,item_count:1,items_fingerprint:"f".repeat(64)};
+  await bucket.put(successKey,JSON.stringify(receipt));
+  await assert.rejects(runManualDiscoverCollection(env,fresh),/manual_terminal_checkpoint_unverified/);
+  assert.equal(await bucket.get(prefix+"hold.json"),null);
+  assert.equal(egress,0);
+  await bucket.put(successKey,JSON.stringify({...receipt,items_fingerprint:good}));
+  const others=request("2092",{issued_at:now});
+  const raced=await Promise.allSettled([runManualDiscoverCollection(env,fresh),runManualDiscoverCollection(env,others)]);
+  assert.equal(raced.filter(r=>r.status==="fulfilled"&&r.value==="advanced").length,1);
+  const checkpoint=await (await bucket.get(prefix+"hold.json")).json();
+  assert.equal(checkpoint.kind,"expired_reconciled");
+  assert.equal(checkpoint.run_id,old.run_id);
+  assert.equal(egress,1);
+  assert.equal(await runManualDiscoverCollection(env,old),"denied");
+  assert.equal(egress,1);
+  assert.equal(await bucket.get(prefix+"complete.json"),null);
+  assert.equal(await (await bucket.get(prefix+"sent-0-0")).text(),"immutable old submission");
+  assert.ok(queued.every(message=>message.run_id!==old.run_id));
+});
+
+test("thin completion without exact terminal position cannot reclaim ownership",async t=>{
+  const {env,bucket}=fixture();
+  const job=request("2093");
+  const prefix="discover/manual-collection/v1/"+job.day+"/"+job.run_id+"/";
+  await bucket.put(prefix+"request.json",JSON.stringify(job));
+  await bucket.put(prefix+"plan.json",JSON.stringify({queued_at:job.issued_at,previous_edition:null,
+    entries:[{kind:"source",reference:"b".repeat(64)}]}));
+  await bucket.put(prefix+"complete.json",JSON.stringify({position_etag:"unproven",cursor:1,offset:0,acknowledged:1,observed:1,
+    unsuccessful:0,authorsAccepted:0,authorsSkipped:0,paid_dispatches:0,published_by_this_run:false,
+    catalog_metadata_only:true,qualification:"normal_pool_only",paid_review:"not_requested",
+    previous_edition:null,current_edition:null,prepared_at:job.issued_at,completed_at:new Date().toISOString()}));
+  const attempts=[];
+  t.mock.method(globalThis,"fetch",async input=>{attempts.push(input);throw new Error("unexpected origin");});
+  await assert.rejects(runManualDiscoverCollection(env,job),/manual_terminal_checkpoint_unverified/);
+  assert.deepEqual(attempts,[]);
+});
+
+test("expired author checkpoint with unstated batch outcome cannot be sealed or overwritten",async t=>{
+  const {env,bucket}=fixture();
+  const start=Date.parse(issued.slice(0,10)+"T01:00:00Z");
+  t.mock.timers.enable({apis:["Date"],now:new Date(start)});
+  const original=request("2095",{issued_at:new Date(start).toISOString().replace(/\.\d+Z$/,"Z")});
+  const root="discover/manual-collection/v1/";
+  const prefix=root+original.day+"/"+original.run_id+"/";
+  const digest="a".repeat(64);
+  await bucket.put(root+"active.json",JSON.stringify(original));
+  await bucket.put(prefix+"request.json",JSON.stringify(original));
+  await bucket.put(prefix+"plan.json",JSON.stringify({queued_at:original.issued_at,previous_edition:null,
+    entries:[{kind:"author",reference:digest}]}));
+  await bucket.put(prefix+"author-input/"+digest+"/partial","durably staged without terminal ACK");
+  await bucket.put(prefix+"lease","",{customMetadata:{released:"true",released_from:"cleared-owner-lease"}});
+  t.mock.timers.setTime(start+6*3600_000+2000);
+  const now=new Date().toISOString().replace(/\.\d+Z$/,"Z");
+  const egress=[];
+  t.mock.method(globalThis,"fetch",async input=>{
+    const url=String(input.url||input);
+    const proof=github(url,actor,now);
+    if(proof) return proof;
+    egress.push(url); throw new Error("unexpected origin");
+  });
+  await assert.rejects(runManualDiscoverCollection(env,request("2096",{issued_at:now})),/manual_terminal_checkpoint_unverified/);
+  assert.equal(await bucket.get(prefix+"hold.json"),null);
+  assert.equal((await (await bucket.get(root+"active.json")).json()).run_id,original.run_id);
+  assert.deepEqual(egress,[]);
 });
