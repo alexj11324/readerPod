@@ -150,6 +150,10 @@ export interface Env
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RELEASE_VERIFY_HOST?: string;
   RELEASE_VERIFY_SECRET?: string;
+  RELEASE_VERIFY_PUBLIC_KEY?: string;
+  RELEASE_VERIFY_EXPIRES_AT?: string;
+  RELEASE_VERIFY_PHASE?: string;
+  RELEASE_VERIFY_DJANGO_SOURCE?: string;
   RELEASE_VERSION?: { id: string };
   RELEASE_PAIR_MODE?: string;
   RELEASE_EXPECTED_DJANGO_ARTIFACT?: string;
