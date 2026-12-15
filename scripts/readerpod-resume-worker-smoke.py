@@ -126,3 +126,8 @@ with patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace
         assert str(e) == "private release receipt not ready: HTTP 403"
 assert out.getvalue().strip() == "Public deep probe returned HTTP 403"
 print("Safe release HTTP identity: public/typed headers and 403 rejection; no route or auth change")
+@contextmanager
+def non_object(req, timeout):
+    yield SimpleNamespace(status=200, read=lambda n: b'["ok"]')
+with patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=non_object)):
+    assert m.public_deep(transport_gate) is False
