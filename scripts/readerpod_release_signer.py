@@ -15,6 +15,9 @@ _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 _ROUTE = "/v1/ops/release-ready"
 
 
+OPERATOR_USER_AGENT = "ReaderPod-Release-Verification/1.0"
+
+
 @dataclass
 class ReleaseSigner:
     host: str

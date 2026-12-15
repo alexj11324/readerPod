@@ -86,3 +86,43 @@ assert trial("unrelated")[0]["worker"]=="externally-changed"
 assert m.reason(RuntimeError("private release receipt not ready: HTTP 404"))=="readiness_http_404"
 assert m.reason(RuntimeError("internal request or header that should not appear"))=="transport_held"
 print("Worker-only resume: seven ordered success/deny/rollback scenarios, no mutation API or Django credentials available")
+
+# Exercise the actual HTTP request constructors and deny behavior without egress.
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
+from urllib.error import HTTPError
+
+ua = "ReaderPod-Release-Verification/1.0"
+actual_pair = m.load_pair()
+transport_gate = SimpleNamespace(OPERATOR_HOST="ops.example.test", NoRedirect=object)
+@contextmanager
+def http_ok(req, timeout):
+    assert req.get_header("User-agent") == ua and req.get_header("Accept") == "application/json"
+    assert req.full_url.startswith("https://ops.example.test/v1/")
+    assert req.get_method() == "GET"
+    body = b'{"status":"ok"}'
+    if req.full_url.endswith("/health/deep"):
+        assert timeout == 45 and req.get_header("X-readerpod-release-ticket") is None
+    else:
+        assert timeout == 18 and req.get_header("X-readerpod-release-ticket") == "unit-test-ticket"
+        body = b'{"nonce":"unit-test"}'
+    yield SimpleNamespace(status=200, headers={"Cache-Control": "private, no-store"}, read=lambda n: body)
+
+signer = SimpleNamespace(next_request=lambda *a, **k: (
+    "https://ops.example.test/v1/ops/release-ready", "unit-test", "unit-test-ticket"))
+with patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=http_ok)):
+    assert m.public_deep(transport_gate)
+    assert actual_pair.signed_proof(signer, "W0-D", w0, "unit-test", transport_gate) == {"nonce": "unit-test"}
+def forbidden(req, timeout):
+    assert req.get_header("User-agent") == ua
+    raise HTTPError(req.full_url, 403, "sample untrusted response", {}, None)
+out = StringIO()
+with patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=forbidden)), redirect_stdout(out):
+    assert m.public_deep(transport_gate) is False
+    try:
+        actual_pair.signed_proof(signer, "W0-D", w0, "unit-test", transport_gate)
+        raise AssertionError("403 was not rejected")
+    except RuntimeError as e:
+        assert str(e) == "private release receipt not ready: HTTP 403"
+assert out.getvalue().strip() == "Public deep probe returned HTTP 403"
+print("Safe release HTTP identity: public/typed headers and 403 rejection; no route or auth change")

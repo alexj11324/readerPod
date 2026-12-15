@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
-from readerpod_release_signer import ReleaseSigner
+from readerpod_release_signer import ReleaseSigner, OPERATOR_USER_AGENT
 
 
 def load_pair():
@@ -37,10 +37,16 @@ def public_deep(gate):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
     url = "https://" + gate.OPERATOR_HOST + "/v1/health/deep"
     try:
-        with opener.open(url, timeout=45) as response:
+        request = urllib.request.Request(url, headers={"User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json"})
+        with opener.open(request, timeout=45) as response:
             data = response.read(4097)
-            return (response.status == 200 and len(data) <= 4096 and json.loads(data).get("status") == "ok")
+            return (response.status == 200 and len(data) <= 4096 and isinstance(body := json.loads(data), dict)
+                    and body.get("status") == "ok")
+    except urllib.error.HTTPError as exc:
+        print(f"Public deep probe returned HTTP {exc.code}", flush=True)
+        return False
     except (OSError, ValueError):
+        print("Public deep probe had a transport or JSON error", flush=True)
         return False
 
 

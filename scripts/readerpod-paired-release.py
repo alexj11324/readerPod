@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.request
 
-from readerpod_release_signer import ReleaseSigner
+from readerpod_release_signer import ReleaseSigner, OPERATOR_USER_AGENT
 
 def load_gate():
     spec = importlib.util.spec_from_file_location("ordered", Path(__file__).with_name("readerpod-ordered-cloudflare-rollout.py"))
@@ -25,7 +25,9 @@ def need(ok, message):
 def signed_proof(signer, phase, worker, nonce, gate):
     url, checked, ticket = signer.next_request(phase, worker, nonce=nonce)
     need(checked == nonce, "nonce is not current")
-    request = urllib.request.Request(url, headers={"X-ReaderPod-Release-Ticket": ticket})
+    request = urllib.request.Request(url, headers={
+        "X-ReaderPod-Release-Ticket": ticket, "User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json",
+    })
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
     try:
         with opener.open(request, timeout=18) as response:
