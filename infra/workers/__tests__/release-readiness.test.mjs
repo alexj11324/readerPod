@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { privateReleaseProbe } from "../release-readiness.ts";
 
-test("protected artifact readiness requires a matching, expiring Ed25519 ticket", async () => {
+test("protected artifact readiness requires a matching, expiring Ed25519 ticket", async t => {
+  const events=[];t.mock.method(console,"info",(...args)=>events.push(args));
   const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
   const hex = bytes => Buffer.from(bytes).toString("hex");
   const key = hex(await crypto.subtle.exportKey("raw", pair.publicKey));
@@ -36,10 +37,37 @@ test("protected artifact readiness requires a matching, expiring Ed25519 ticket"
   assert.equal((await probe("", artifact, { RELEASE_VERIFY_SECRET: "a".repeat(64) })).status, 404);
   assert.equal((await probe(await ticket("f".repeat(32)))).status, 404);
   assert.equal((await probe(await ticket(), artifact, { RELEASE_VERIFY_EXPIRES_AT: String(issued) })).status, 404);
-  assert.equal(forwarded, 0);
+  assert.equal(forwarded, 0);assert.deepEqual(events,[]);
   assert.equal((await probe(await ticket(), "0".repeat(64))).status, 503);
   const ready = await probe(await ticket());
   assert.equal(ready.status, 200);
   assert.equal(ready.headers.get("cache-control"), "private, no-store");
   assert.equal((await ready.json()).djangoArtifact, artifact);
+  assert.deepEqual(events.map(e=>e[1]?.stage),["forward_begin","forward_http","response_rejected","forward_begin","forward_http","proof_ok"]);
+  assert(events.every(e=>e.length===2&&e[0]==="readerpod_release_proof"&&Object.keys(e[1]).sort().join(",")==="elapsed_ms,stage"&&Number.isSafeInteger(e[1].elapsed_ms)));
+  const startEvents=events.length;
+  for (const ignoresAbort of [false,true]){
+    const outer=new AbortController();
+    const signed=await ticket();
+    let enter;
+    const forwarded=new Promise(resolve=>enter=resolve);
+    const p=privateReleaseProbe(new Request(`https://${host}${route}?nonce=${nonce}`,
+      {headers:{"X-ReaderPod-Release-Ticket":signed,"Cookie":"nope"},signal:outer.signal}),env,
+      "fixture-only-service-secret",async req=>{
+        assert.deepEqual([...req.headers.keys()],["x-worker-secret"]);
+        assert(!req.signal.aborted);
+        const done=new Promise((resolve,reject)=>req.signal.addEventListener("abort",()=>{
+          if(ignoresAbort) resolve(Response.json({nonce,djangoSource:source,migrationLeafDigest:"sha256:"+"e".repeat(64),
+              pendingMigrations:0,dbVendor:"postgresql",djangoArtifact:artifact},{headers:{"cache-control":"private, no-store"}}));
+          else reject(Error("offline-private-abort-message"));
+        },{once:true}));
+        enter();
+        return done;
+      });
+    await forwarded;outer.abort();
+    const response=await p;assert.equal(response.status,503);
+    assert.deepEqual(await response.json(),{code:"release_pair_unavailable"});
+  }
+  assert.deepEqual(events.slice(startEvents).map(e=>e[1].stage),["forward_begin","request_aborted","forward_begin","request_aborted"]);
+  assert(!JSON.stringify(events).includes("offline-private-abort-message"));
 });
