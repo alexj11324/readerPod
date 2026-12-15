@@ -44,6 +44,16 @@ def public_deep(gate):
         return False
 
 
+def await_public_deep(gate):
+    # A healthy on-demand instance can go idle before this reviewed resume.
+    for attempt in range(5):
+        if public_deep(gate):
+            return True
+        if attempt < 4:
+            time.sleep(8)
+    return False
+
+
 def reason(exc):
     # Surface safe reason enums only; no response bodies, headers, or nonces.
     message = str(exc)
@@ -95,7 +105,7 @@ def run(plan, current, w0_infra, w1_infra):
               "reviewed predecessor ticket capability has not expired")
     # Check the immutable control plane first. Public readiness may wake a cold slot.
     pair.check_position(gate, plan, current, stable)
-    pair.need(public_deep(gate), "existing W0/D public deep health did not prove ready")
+    pair.need(await_public_deep(gate), "existing W0/D public deep health did not prove ready")
     require_running(gate, plan, current)
     print("Current stock Worker plus already-running exact Django verified", flush=True)
 
@@ -118,7 +128,7 @@ def run(plan, current, w0_infra, w1_infra):
                     state["container_image"] == gate.IMAGE_PREFIX + stable and state["worker_version"] == w1):
                 pair.activate(w0_infra, w0)
                 pair.check_position(gate, plan, w0, stable)
-                pair.need(public_deep(gate), "stock Worker restore did not prove deep readiness")
+                pair.need(await_public_deep(gate), "stock Worker restore did not prove deep readiness")
                 print("Restored only the compatible stock Worker; Django was not changed", flush=True)
             raise RuntimeError("worker-only resume held; no Django or database mutation was attempted") from None
 

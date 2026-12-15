@@ -66,7 +66,7 @@ def trial(fault=None):
         a,b=Path(tmp)/"w0",Path(tmp)/"w1"
         a.mkdir(); b.mkdir()
         (a/"wrangler.jsonc").write_text(json.dumps({"vars":{"CLERK_ISSUER":"https://existing.clerk.accounts.dev"}}))
-        with patch.object(m.time,"time",return_value=1797310751-1 if fault=="cutoff" else 1797310751+1),patch.object(m,"load_pair",return_value=pair),patch.object(m,"public_deep",side_effect=health),patch.object(m,"require_running",side_effect=require_running),patch.object(m,"prove",side_effect=prove):
+        with patch.object(m.time,"sleep",return_value=None),patch.object(m.time,"time",return_value=1797310751-1 if fault=="cutoff" else 1797310751+1),patch.object(m,"load_pair",return_value=pair),patch.object(m,"public_deep",side_effect=health),patch.object(m,"require_running",side_effect=require_running),patch.object(m,"prove",side_effect=prove):
             try:
                 receipt=m.run(plan,old,a,b)
                 assert not fault and receipt["worker"]==w1
@@ -75,7 +75,7 @@ def trial(fault=None):
     return state,calls
 
 assert trial()[1]==["health","running:b","upload:W0-D","upload:W-D","running:b","activate:2","paired:W0-D","running:2","activate:3","paired:W-D"]
-assert trial("deep")[1]==["health"]
+assert trial("deep")[1]==["health"] * 5
 assert trial("no-running")[1]==["health","running:b"]
 assert trial("cutoff")[1]==[]
 s,c=trial("W0-D")
