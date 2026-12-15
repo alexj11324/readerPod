@@ -17,7 +17,7 @@ jobs:
       - name: Verify approved main run and submit one existing-queue request
         env:
           GH_TOKEN: ${{ github.token }}
-          CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CF_QUEUE_ID: ${{ vars.READERPOD_IMPORT_QUEUE_ID }}
           CF_QUEUE_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
