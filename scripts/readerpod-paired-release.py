@@ -160,7 +160,7 @@ def signed_proof(signer, phase, worker, nonce, gate, *, budget=None):
     })
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
     try:
-        with opener.open(request, timeout=budget.timeout(18) if budget else 18) as response:
+        with opener.open(request, timeout=budget.timeout(DIRECT_ATTEMPT_HTTP_SECONDS) if budget else 18) as response:
             step_need(response.status == 200 and response.headers.get("Cache-Control") == "private, no-store", Reason.PROBE_PRIVATE)
             data = response.read(4097)
             if budget:
@@ -224,6 +224,9 @@ DIRECT_PROOF_TRANSIENT = frozenset({
 
 
 DIRECT_PROOF_SECONDS = 100
+# Permit the installed Container SDK to finish cold allocation/port startup
+# before discarding a proof. The overall signed direct proof is still capped.
+DIRECT_ATTEMPT_HTTP_SECONDS = 32
 DIRECT_EDGE_GRACE_SECONDS = 8
 
 
