@@ -13,7 +13,7 @@ from django.utils import timezone
 from ninja import Schema
 from pydantic import ConfigDict, Field, model_validator
 
-from apps.discovery.metadata_policy import DISCOVER_EXPLICIT_EXCLUSIONS
+from apps.discovery.metadata_policy import DISCOVER_OWNER_PAYWALL_DOMAINS
 from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.public_metadata import public_host, publisher_domain
 from apps.discovery.registry import (
@@ -177,7 +177,7 @@ def _public_reading_rows(
     payload: _PublicReadingWindow, now: datetime, *, metadata: bool = False
 ) -> tuple[QuerySet[CatalogItem], set[str]]:
     """All lanes and shadow inventory must start from the same public safeguards."""
-    excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | DISCOVER_EXPLICIT_EXCLUSIONS
+    excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | DISCOVER_OWNER_PAYWALL_DOMAINS
     if not metadata:
         # Existing body gates and the mixed-version Worker remain fail closed.
         excluded |= KNOWN_PAYWALLED_DOMAINS

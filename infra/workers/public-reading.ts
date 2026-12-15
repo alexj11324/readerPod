@@ -1,3 +1,4 @@
+import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
 import type { WebExtractResponse } from "./extract";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
@@ -111,7 +112,7 @@ interface ReadingEnv {
   DISCOVER_PUBLIC_READING?: string;
 }
 
-export type ReadingFilter = (card: {canonical_url?: unknown; url?: unknown; content_kind?: unknown}) => boolean;
+export type ReadingFilter = (card: {canonical_url?: unknown; url?: unknown; content_kind?: unknown; source_domain?: unknown}) => boolean;
 
 export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalogSnapshot | null> {
   if (env.DISCOVER_AUTOMATIC_READING !== "true" || !env.CONTENT_BUCKET) return null;
@@ -121,15 +122,17 @@ export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalog
     // editorial predicate for feeds, personalized results and direct opens.
     const prior = await (await env.CONTENT_BUCKET.get(DISCOVER_CATALOG_R2_KEY))?.json<DiscoverCatalogSnapshot>();
     if (!Array.isArray(prior?.items) || prior.collection_only) return null;
-    const items = prior.items.filter(i => i.content_kind === "podcast_episode" ||
-      (reviewedArticle(i.canonical_url) && isAcceptedReading(i) && !rssOnlyItem(i, facts)));
+    const items = prior.items.filter(i => !discoverOwnerPaywallHeld(i.source_domain) &&
+      !discoverOwnerPaywallUrl(i.canonical_url) && (i.content_kind === "podcast_episode" ||
+      (reviewedArticle(i.canonical_url) && isAcceptedReading(i) && !rssOnlyItem(i, facts))));
     return { ...prior, items, item_count: items.length, automated: false };
   }
   const result = await obj.json<DiscoverCatalogSnapshot>();
   if (!result.automated || !Array.isArray(result.items)) throw new Error("invalid_reading_publication");
   const recent = currentEdition(result);
-  const items = result.items.filter(i => i.content_kind === "podcast_episode"
-    ? recent && chartEpisode(i) : !rssOnlyItem(i, facts));
+  const items = result.items.filter(i => !discoverOwnerPaywallHeld(i.source_domain) &&
+    !discoverOwnerPaywallUrl(i.canonical_url) && (i.content_kind === "podcast_episode"
+    ? recent && chartEpisode(i) : !rssOnlyItem(i, facts)));
   return { ...result, items, item_count: items.length,
     podcast_item_count: items.filter(i => i.content_kind === "podcast_episode").length };
 }
@@ -144,7 +147,10 @@ export async function prepareReadingFilter(
   env: ReadingEnv, snapshot?: DiscoverCatalogSnapshot,
   observation?: { listStarted(): void; listed(n: number): void; proofFailed(error?: unknown): void },
 ): Promise<{ ready: boolean; eligible: ReadingFilter }> {
-  if (env.DISCOVER_PUBLIC_READING !== "true") return { ready: true, eligible: () => true };
+  const ownerPermits: ReadingFilter = card =>
+    !(typeof card.source_domain === "string" && discoverOwnerPaywallHeld(card.source_domain)) &&
+    !(typeof (card.canonical_url || card.url) === "string" && discoverOwnerPaywallUrl(String(card.canonical_url || card.url)));
+  if (env.DISCOVER_PUBLIC_READING !== "true") return { ready: true, eligible: ownerPermits };
   let ready = false;
   const keys = new Set<string>();
   const episodes = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set<string>() : undefined;
@@ -189,6 +195,7 @@ export async function prepareReadingFilter(
   }
   const eligible: ReadingFilter = card => {
     const url = card.canonical_url || card.url;
+    if (!ownerPermits(card)) return false;
     if (card.content_kind === "podcast_episode") {
       return !episodes || (typeof url === "string" && episodes.has(url) && (!card.url || card.url === url));
     }

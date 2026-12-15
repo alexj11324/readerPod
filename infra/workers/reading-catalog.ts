@@ -1,7 +1,8 @@
+import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
 import { getContainer } from "@cloudflare/containers";
 import {
   CURATED_DISCOVER_SOURCES, isNonEssayDiscoverCandidate, mergeDiscoverSourceDirectories,
-  normalizeDiscoverDirectoryFeedKey, slugify, sourceStateDigest, withdrawn, withdrawnHosts,
+  normalizeDiscoverDirectoryFeedKey, slugify, sourceStateDigest,
   type DiscoverCatalogArticle, type DiscoverEnv, type DiscoverCatalogSnapshot,
 } from "./discover";
 import { fetchDiscoverCatalogSourceDirectory, itemPayload } from "./discover-catalog-sync";
@@ -41,8 +42,8 @@ const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 // This predicate considers metadata only. It must never grant body acquisition.
 export function canConsiderDiscoverMetadata(item: DiscoverCatalogArticle, env: DiscoverEnv) {
   if (!item.source_domain || !item.title?.trim() || item.content_kind !== "article" ||
-      !publicArticleUrl(item.canonical_url) || withdrawn(item.source_domain) ||
-      withdrawn(new URL(item.canonical_url).hostname) ||
+      !publicArticleUrl(item.canonical_url) || discoverOwnerPaywallHeld(item.source_domain) ||
+      discoverOwnerPaywallHeld(new URL(item.canonical_url).hostname) ||
       isBlocklistedDomain(item.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
       isNonEssayDiscoverCandidate(item) || item.jev_triage_action === "suppress_from_discover") return false;
   return firstPartyArticle(item.canonical_url, item.source_domain) || reviewedArticle(item.canonical_url);
@@ -65,7 +66,7 @@ export async function activeReadingSources(env: DiscoverEnv) {
     current.set(key, current.get(key) !== false && row.is_active === true && row.is_withdrawn === false);
   }
   const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
-    .filter(s => s.sourceCategory !== "substack" && !withdrawn(s.domain) && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
+    .filter(s => s.sourceCategory !== "substack" && !discoverOwnerPaywallHeld(s.domain) && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
   return (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) && sources.some(s => {
     // The same label or host can designate a replacement feed. A stale
     // selection cannot acquire, authorize recovery or survive withdrawal.
@@ -101,7 +102,7 @@ async function readPage(env: DiscoverEnv, request:
   facts: ReadonlySet<string>): Promise<PublicPage> {
   // Exclude common hosts before the database LIMIT. The complete admission
   // check below remains authoritative even if the bounded hint list fills up.
-  const exclude_domains = [...new Set([...withdrawnHosts, ...facts])].slice(0, 100);
+  const exclude_domains = [...facts].slice(0, 100);
   const response = await postReadingCatalog(env, "reading-candidates", { ...request, exclude_domains });
   if (!response.ok) throw new Error("reading_catalog_http_" + response.status);
   const page: PublicPage = await response.json<PublicPage>();

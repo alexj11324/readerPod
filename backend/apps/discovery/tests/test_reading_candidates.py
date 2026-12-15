@@ -652,7 +652,7 @@ def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(clie
     domains = sorted(KNOWN_PAYWALLED_DOMAINS)
     for key, host in enumerate(domains, start=1):
         make_articles(1, host, start=key)
-    expected = [key for key, domain in enumerate(domains, start=1) if domain != "wired.com"]
+    expected = list(range(1, len(domains) + 1))
     requested = [str(UUID(int=i)) for i in range(1, len(domains) + 1)]
     assert ids(page(client, "archive", purpose="metadata")) == expected
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == expected
@@ -670,3 +670,45 @@ def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(clie
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == expected[2:]
     assert expected[2] not in ids(page(client, "verify", ids=requested, purpose="metadata",
                                         exclude_domains=[domains[expected[2] - 1]]))
+
+
+def test_ordinary_publishers_remain_eligible_when_current_source_is_active(client, monkeypatch):
+    from apps.discovery import metadata_policy
+    from apps.discovery.service import _active_discover_base_qs
+
+    owners = ["reuters.com", "apnews.com", "bbc.com", "cnn.com", "axios.com", "wired.com", "unrelated.example"]
+    for key, domain in enumerate(owners, start=1):
+        make_articles(1, domain, start=key)
+    assert ids(page(client, "archive", purpose="metadata")) == list(range(1, 8))
+    assert list(_active_discover_base_qs().order_by("pk").values_list("pk", flat=True)) == [
+        UUID(int=i) for i in range(1, 8)
+    ]
+
+    # Exercise the deployed query's single policy boundary with temporary
+    # synthetic review input, never by modifying the owner reset artifact.
+    policy = metadata_policy.validate_owner_paywall_projection({"version": 1, "domains": ["cnn.com"]})
+    monkeypatch.setattr(metadata_policy, "DISCOVER_OWNER_PAYWALL_DOMAINS", policy)
+    assert ids(page(client, "archive", purpose="metadata")) == [1, 2, 3, 5, 6, 7]
+
+    source = CatalogItem.objects.get(pk=UUID(int=1)).source
+    source.is_active = False
+    source.save(update_fields=["is_active"])
+    source = CatalogItem.objects.get(pk=UUID(int=2)).source
+    source.is_withdrawn = True
+    source.save(update_fields=["is_withdrawn"])
+    assert ids(page(client, "archive", purpose="metadata")) == [3, 5, 6, 7]
+
+
+@pytest.mark.parametrize("malformed", [
+    None, {}, {"version": True, "domains": []}, {"version": 2, "domains": []},
+    {"version": 1, "domains": ["https://some.example"]},
+    {"version": 1, "domains": ["some.example", "some.example"]},
+    {"version": 1, "domains": ["some.example\n"]},
+    {"version": 1, "domains": ["some.example-"]},
+    {"version": 1, "domains": [], "alternate_list": []},
+])
+def test_owner_paywall_projection_is_single_strict_authority(malformed):
+    from apps.discovery.metadata_policy import validate_owner_paywall_projection
+
+    with pytest.raises(ValueError, match="Invalid Discover owner paywall"):
+        validate_owner_paywall_projection(malformed)

@@ -20,6 +20,7 @@ from django.utils import timezone
 from apps.accounts.models import UserProfile
 from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.jev.scoring import compute_discover_rank_score
+from apps.discovery.metadata_policy import exclude_owner_paywall_domains
 from apps.discovery.models import (
     ArticlePairRelation,
     AuthorIdentity,
@@ -1421,7 +1422,7 @@ def completed_window_positions(user: UserProfile, window: str) -> str | None:
 
 def _public_discover_inventory_qs() -> QuerySet[CatalogItem]:
     """Public metadata for review. Pending review is NOT permission to display a card."""
-    return CatalogItem.objects.select_related("article").filter(
+    rows = CatalogItem.objects.select_related("article").filter(
         Q(source__isnull=True) | Q(source__is_active=True, source__is_withdrawn=False),
         article__owner_user__isnull=True,
         rights_state__in=[
@@ -1444,6 +1445,7 @@ def _public_discover_inventory_qs() -> QuerySet[CatalogItem]:
             CanonicalArticle.AccessState.METADATA_ONLY,
         ],
     )
+    return exclude_owner_paywall_domains(rows)
 
 
 def _active_discover_base_qs() -> QuerySet[CatalogItem]:

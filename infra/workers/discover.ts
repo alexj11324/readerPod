@@ -1,3 +1,4 @@
+import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain } from "./publication-index";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import { timeFeedIO, type DiscoverResponseObservation } from "./discover-observability";
@@ -169,6 +170,7 @@ export interface DiscoverSourceDef {
   validationProvenance?: string;
   termsUrl?: string;
   blockerNote?: string;
+  advisoryNote?: string;
 }
 
 export interface DiscoverCatalogArticle {
@@ -2597,39 +2599,12 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
   ...PUBLICATION_INDEXES,
 ];
 
-// Retain inactive records so a PostgreSQL mirror cannot re-enable a retired endpoint.
-const verifiedFeeds = new Set(["techcrunch", "index-cnbc", "time-magazine", "al-jazeera",
-  "new-republic", "guardian-technology", "index-national-geographic"]);
-// Preserve the exact unverified embedded adapters, not a second publisher-wide
-// paywall roster. An independently enrolled endpoint on these hosts still needs
-// the current directory and normal metadata checks.
-const pausedLegacyAdapters = [...PUBLISHER_FEEDS, ...PUBLICATION_INDEXES]
-  .filter(source => !verifiedFeeds.has(source.slug));
-const adapterOnlyPause = new Set([
-  "wsj.com", "washingtonpost.com", "ft.com", "bloomberg.com", "barrons.com", "scmp.com",
-]);
-const pausedEmbeddedSlugs = new Set([
-  "nytimes-homepage", "new-yorker-everything", "the-atlantic-all", "stratechery", "financial-times",
-]);
-const pausedAdapterUrls = new Set([
-  ...pausedLegacyAdapters,
-  ...sourceDirectory.filter(source => pausedEmbeddedSlugs.has(source.slug)),
-].map(source => source.feedUrl));
-const wiredDomain = "wired.com";
-export const withdrawnHosts = [...new Set([wiredDomain,
-  ...pausedLegacyAdapters.filter(source => !adapterOnlyPause.has(source.domain)).map(source => source.domain),
-])];
-export function withdrawn(host: string): boolean {
-  const normalized = host.toLowerCase().replace(/\.$/, "");
-  return withdrawnHosts.some(d => normalized === d || normalized.endsWith("." + d));
-}
-export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = sourceDirectory.map(source => {
-  if (source.domain === wiredDomain) {
-    return { ...source, isActive: false, blockerNote: "WIRED is excluded from Discover." };
-  }
-  return withdrawn(source.domain) || pausedAdapterUrls.has(source.feedUrl)
-    ? { ...source, isActive: false, blockerNote: "No verified free public reading path" } : source;
-});
+// Lifecycle is exact-feed data from the current directory, not a domain
+// blacklist. A publisher advisory is information, never an admission gate.
+export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = sourceDirectory.map(source =>
+  source.domain === "wired.com"
+    ? { ...source, advisoryNote: "WIRED availability varies by article; some links require a subscription." }
+    : source);
 
 
 const STOPWORDS = new Set([
@@ -4055,6 +4030,7 @@ export function mergeDiscoverSourceDirectories(
       validationProvenance: fallback?.validationProvenance,
       termsUrl: fallback?.termsUrl,
       blockerNote: fallback?.blockerNote,
+      advisoryNote: fallback?.advisoryNote,
     });
   }
   return Array.from(merged.values()).filter((source) => source.feedUrl && source.domain);
@@ -4178,11 +4154,12 @@ export async function refreshDiscoverCatalog(
 
     const scheduled = env.DISCOVER_AUTOMATIC_READING === "true" && !!options?.dailyRunDate && !options.isolated;
     const shouldReadPostgresDirectory = sources === CURATED_DISCOVER_SOURCES;
+    const requiresDirectoryAuthority = env.DISCOVER_AUTOMATIC_READING === "true" && shouldReadPostgresDirectory;
     const [lifecycleStates, postgresDirectory] = await Promise.all([
       fetchDiscoverCatalogSourceStates(env),
       shouldReadPostgresDirectory ? fetchDiscoverCatalogSourceDirectory(env) : Promise.resolve([]),
     ]);
-    if ((options?.isolated || (scheduled && shouldReadPostgresDirectory)) && (!lifecycleStates.size || !postgresDirectory.length)) {
+    if ((options?.isolated || requiresDirectoryAuthority) && (!lifecycleStates.size || !postgresDirectory.length)) {
       throw new Error("free_refresh_directory_unavailable");
     }
     const directorySources = shouldReadPostgresDirectory
@@ -4196,7 +4173,7 @@ export async function refreshDiscoverCatalog(
       if (options?.isolated && options.retrySlugs && !options.retrySlugs.has(src.slug)) continue;
       const lifecycle = lifecycleStates.get(directoryFeedKey(src.feedUrl));
       const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
-      if (src.isActive !== false && !lifecycleInactive && !withdrawn(src.domain) && (!scheduled || !shouldReadPostgresDirectory || !!lifecycle)) {
+      if (src.isActive !== false && !lifecycleInactive && !discoverOwnerPaywallHeld(src.domain) && (!requiresDirectoryAuthority || !!lifecycle)) {
         activeSources.push(src);
       } else {
         skippedInactiveSources.push(src.slug);
@@ -4272,7 +4249,7 @@ export async function refreshDiscoverCatalog(
           (latest?.publisherOwned && (!latest.ok || !latest.publisherBinding)) ||
           conditional?.publisherBinding !== latest?.publisherBinding ||
           isBlocklistedDomain(oldItem.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
-          withdrawn(oldItem.source_domain) || withdrawn(new URL(oldItem.canonical_url).hostname) || isNonEssayDiscoverCandidate(oldItem)) {
+          discoverOwnerPaywallHeld(oldItem.source_domain) || discoverOwnerPaywallHeld(new URL(oldItem.canonical_url).hostname) || isNonEssayDiscoverCandidate(oldItem)) {
         continue;
       }
       priorByUrl.set(oldItem.canonical_url, oldItem);
@@ -4305,7 +4282,7 @@ export async function refreshDiscoverCatalog(
         failures.set(res.source.slug, res.failure ?? "unavailable");
       }
       for (const item of res.items) {
-        if (withdrawn(item.source_domain) || withdrawn(new URL(item.canonical_url).hostname)) continue;
+        if (discoverOwnerPaywallHeld(item.source_domain) || discoverOwnerPaywallHeld(new URL(item.canonical_url).hostname)) continue;
         if (
           isBlocklistedDomain(
             item.canonical_url,
@@ -5276,7 +5253,8 @@ export function isVideoOnlyUrl(url: string): boolean {
 
 /** Editorial review is a property of the work, never of its reader or the number left. */
 function approvedEditorialItem(item: DiscoverCatalogArticle): boolean {
-  if (isNonEssayDiscoverCandidate(item)) return false;
+  if (discoverOwnerPaywallHeld(item.source_domain) || discoverOwnerPaywallUrl(item.canonical_url) ||
+      isNonEssayDiscoverCandidate(item)) return false;
   // Podcast playback is separately curated. Do not turn it into a prose review.
   if (item.content_kind === "podcast_episode") return item.jev_triage_action !== "suppress_from_discover";
   return passesArticleReview(item) && isRecentAssessment(item);

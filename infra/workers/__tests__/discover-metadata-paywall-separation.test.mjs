@@ -1,6 +1,7 @@
+import { discoverOwnerPaywallHeld, validateOwnerPaywallProjection } from "../discover-owner-paywall.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CURATED_DISCOVER_SOURCES, mergeDiscoverSourceDirectories, sourceStateDigest, withdrawn } from "../discover.ts";
+import { CURATED_DISCOVER_SOURCES, mergeDiscoverSourceDirectories, sourceStateDigest } from "../discover.ts";
 import { evaluatePaywallPolicy, KNOWN_PAYWALLED_DOMAINS } from "../extract.ts";
 import { activeReadingSources, canConsiderDiscoverMetadata, canReadLink, currentReviewRows, scanCatalog } from "../reading-catalog.ts";
 
@@ -23,8 +24,8 @@ test("old extraction roster is unchanged; Discover metadata is not denied by tha
   for (const host of old) {
     for (const hostname of [host, "www."+host, "edition."+host]) {
       const item = sample(host,hostname);
-      assert.equal(withdrawn(hostname),host === "wired.com",hostname);
-      assert.equal(canConsiderDiscoverMetadata(item,policyEnv),host !== "wired.com",hostname);
+      assert.equal(discoverOwnerPaywallHeld(hostname),false,hostname);
+      assert.equal(canConsiderDiscoverMetadata(item,policyEnv),true,hostname);
       assert.equal(canReadLink(item,policyEnv),false,hostname);
       assert.notEqual(evaluatePaywallPolicy(item.canonical_url).decision,"open",hostname);
     }
@@ -36,22 +37,26 @@ test("old extraction roster is unchanged; Discover metadata is not denied by tha
   assert.equal(canConsiderDiscoverMetadata({...ordinary,jev_triage_action:"suppress_from_discover"},policyEnv),false);
   assert.equal(canConsiderDiscoverMetadata({...ordinary,canonical_url:"https://ordinary.example.org/subscribe/example"},policyEnv),false);
   assert.equal(canConsiderDiscoverMetadata({...ordinary,canonical_url:"https://other.example.org/article/no-authority"},policyEnv),false);
-  assert.equal(withdrawn("apnews.com"),true); // unrelated embedded withdrawal
-  assert.equal(withdrawn("notwired.com"),false);
+  for (const hostname of ["apnews.com","bbc.com","cnn.com","axios.com","reuters.com","wired.com"]) {
+    assert.equal(discoverOwnerPaywallHeld(hostname),false);
+    assert.equal(canConsiderDiscoverMetadata(sample(hostname),policyEnv),true);
+  }
   const wired = CURATED_DISCOVER_SOURCES.find(x=>x.domain==="wired.com");
-  assert.equal(wired.isActive,false);
-  assert.match(wired.blockerNote,/WIRED.*excluded/);
+  assert.notEqual(wired.isActive,false);
+  assert.equal(wired.blockerNote,undefined);
+  assert.match(wired.advisoryNote,/WIRED.*some links require/);
 });
 
-test("old adapter stays paused; distinct trusted directory enrollment can qualify metadata",async()=>{
+test("explicit current feed pauses preserve ordinary admission on neighboring endpoints",async()=>{
   const legacy=CURATED_DISCOVER_SOURCES.filter(x=>overlaps.includes(x.domain));
   assert.equal(new Set(legacy.map(x=>x.domain)).size,6);
-  assert.ok(legacy.every(x=>x.isActive===false));
+  assert.ok(legacy.every(x=>x.isActive!==false));
   const fresh=overlaps.map((domain,i)=>({slug:`synthetic-${i}`,name:"Synthetic feed",domain,
     feed_url:`https://${domain}/identity-controlled-new-feed.xml`,is_active:true,is_withdrawn:false}));
   const paused=fresh.map((row,i)=>({...row,slug:"paused-"+i,feed_url:row.feed_url+"/paused",is_active:false}));
   const retired=fresh.map((row,i)=>({...row,slug:"retired-"+i,feed_url:row.feed_url+"/retired",is_withdrawn:true}));
-  const mirror=legacy.map(x=>({slug:x.slug,name:x.name,domain:x.domain,feed_url:x.feedUrl,is_active:true,is_withdrawn:false}));
+  // Current operator states win even though embedded aliases no longer deny by host.
+  const mirror=legacy.map(x=>({slug:x.slug,name:x.name,domain:x.domain,feed_url:x.feedUrl,is_active:false,is_withdrawn:false}));
   const merged=mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES,[...mirror,...fresh,...paused,...retired]);
   const current = new Map(merged.map(x=>[x.feedUrl,x.isActive]));
   for (const row of fresh) assert.equal(current.get(row.feed_url),true);
@@ -80,7 +85,7 @@ test("old adapter stays paused; distinct trusted directory enrollment can qualif
   } finally {globalThis.fetch=orig;}
 });
 
-test("real sweep and verify RPC send no obsolete publisher hints and still fail closed for WIRED",async()=>{
+test("real sweep and verify RPC give all formerly listed publishers ordinary metadata admission",async()=>{
   const orig=globalThis.fetch;
   const calls=[];
   const expectedIDs=[16,2,4].map(n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`);
@@ -88,7 +93,7 @@ test("real sweep and verify RPC send no obsolete publisher hints and still fail 
   globalThis.fetch = async (url,init)=>{
     assert.equal(url,"https://offline-backend.invalid/v1/discover/catalog/reading-candidates");
     const body=JSON.parse(init.body); calls.push(body);
-    assert.deepEqual(old.filter(host=>body.exclude_domains.includes(host)),["wired.com"]);
+    assert.deepEqual(old.filter(host=>body.exclude_domains.includes(host)),[]);
     const items=old.map((host,n)=>({
       id:`00000000-0000-4000-8000-${String(n+1).padStart(12,"0")}`,
       source_id:"00000000-0000-4000-8000-999999999999", ...sample(host),
@@ -106,7 +111,7 @@ test("real sweep and verify RPC send no obsolete publisher hints and still fail 
     const env={WORKER_SHARED_SECRET:"local-only",BACKEND_ORIGIN:"https://offline-backend.invalid"};
     const scanned=await scanCatalog(env,"archive",{priority:"",archive:""},17);
     assert.equal(scanned.scanned,17);
-    assert.deepEqual(scanned.items.map(it=>it.source_domain),old.filter(host=>host!=="wired.com"));
+    assert.deepEqual(scanned.items.map(it=>it.source_domain),old);
     const verify=await currentReviewRows(env,expectedIDs);
     assert.deepEqual(verify.map(it=>it.id),expectedIDs);
     wrongResponse=true;
@@ -114,4 +119,18 @@ test("real sweep and verify RPC send no obsolete publisher hints and still fail 
     assert.deepEqual(calls.map(c=>c.lane),["archive","verify","verify"]);
     assert.ok(calls.every(c=>c.purpose==="metadata"));
   } finally {globalThis.fetch=orig;}
+});
+
+
+test("one projection owns canonical and subdomain matching; malformed projections fail closed",()=>{
+  const owner=validateOwnerPaywallProjection({version:1,domains:["owned-policy.example"]});
+  assert.ok(discoverOwnerPaywallHeld("Owned-Policy.Example.",owner));
+  assert.ok(discoverOwnerPaywallHeld("edition.owned-policy.example",owner));
+  assert.ok(!discoverOwnerPaywallHeld("owned-policy.example.attacker.invalid",owner));
+  assert.ok(!discoverOwnerPaywallHeld("notowned-policy.example",owner));
+  for (const value of [null,{}, {version:2,domains:[]},
+    {version:1,domains:["https://some.example"]},{version:1,domains:["foo.example","foo.example"]},
+    {version:1,domains:[],unapproved:[]},{version:1,domains:["foo.example\n"]}]) {
+    assert.throws(()=>validateOwnerPaywallProjection(value),/invalid_discover_owner_paywall/);
+  }
 });
