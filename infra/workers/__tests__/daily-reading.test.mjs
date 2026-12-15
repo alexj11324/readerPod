@@ -2724,3 +2724,53 @@ test("a daily source can revoke an exact published cache hit before the schedule
   assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
   assert.deepEqual(count(),baseline);
 });
+
+test("rolling raw intake cannot authorize an older daily row or withhold a current independent catalog neighbor",async t=>{
+  const f=await setup(t,["daily-one"]);
+  f.history.archive.push(article("inside-pg",{published_at:"2020-03-04T00:00:00Z"}));
+  await f.start();
+  await f.drain();
+  const previous=await f.read(PUBLISHED_READING_KEY);
+  const daily=previous.items.find(i=>!i.catalog_source_id);
+  const imported=previous.items.find(i=>i.catalog_source_id);
+  assert.equal(previous.items.length,2);
+  assert.ok(daily && imported && daily.daily_feed_key);
+  const open=async item=>(await handleWebExtract(new Request("https://api.example/v1/extract",{
+    method:"POST",body:JSON.stringify({url:item.canonical_url,context:"discover"}),
+  }),f.env)).status;
+  const display=async(expected)=>{
+    for(const path of ["feed","sections/top_picks?limit=8"]){
+      const response=await worker.fetch(new Request("https://api.example/v1/discover/"+path),f.env,context);
+      if(!expected){
+        assert.equal(response.status,503);
+        continue;
+      }
+      assert.equal(response.status,200);
+      const data=await response.json();
+      const rows=data.sections?.flatMap(s=>s.cards)??data.cards;
+      assert.deepEqual([...new Set(rows.map(r=>r.canonical_url))].sort(),expected.map(r=>r.canonical_url).sort());
+    }
+  };
+  await display([daily,imported]);
+  const count=()=>[f.calls.length,f.posts.length,f.assessments.length];
+  const baseline=count();
+  const previousDay=f.snapshot.daily_run_date;
+  f.snapshot.daily_run_date=new Date(Date.now()+86400_000).toISOString().slice(0,10);
+  await f.save();
+  await display([imported]);
+  assert.equal(await open(daily),503);
+  assert.equal(await open(imported),200);
+  f.verifyDown=true;
+  await display(null);
+  f.snapshot.daily_run_date=previousDay;
+  await f.save();
+  await display([daily]);
+  assert.equal(await open(imported),503);
+  assert.equal(await open(daily),200);
+  f.directory.is_withdrawn=true;
+  await display(null);
+  f.verifyDown=false;
+  await display([imported]);
+  assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
+  assert.deepEqual(count(),baseline);
+});

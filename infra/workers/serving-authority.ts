@@ -32,7 +32,7 @@ export async function servingAuthority(
       const url = row.canonical_url;
       if (wanted.has(url)) selected.set(url, selected.has(url) ? null : row);
     }
-    const articles: Item[] = [], episodes: Item[] = [];
+    const daily: Item[] = [], imported: Item[] = [], episodes: Item[] = [];
     for (const row of selected.values()) {
       if (!row) continue;
       if (row.content_kind === "podcast_episode") {
@@ -43,12 +43,33 @@ export async function servingAuthority(
       if (row.catalog_source_id
         ? !uuid.test(row.id) || !uuid.test(row.catalog_source_id)
         : !row.daily_feed_key || !row.source_slug || !snapshot.daily_run_date) continue;
-      if (await matchesCatalogJevEvidence(row, row)) articles.push(row);
+      if (await matchesCatalogJevEvidence(row, row)) (row.catalog_source_id ? imported : daily).push(row);
     }
-    const directory = episodes.length ? await activeReadingSources(env) : undefined;
-    if (episodes.length && !directory) return null;
-    const approved = await revalidateArticles(env, snapshot.daily_run_date || "", articles, directory);
-    for (const item of episodes) if (directory?.(item)) approved.add(item.canonical_url);
+    // Intake can advance its raw day before publication catches up. Never
+    // substitute the new raw day for old evidence, or let a missing witness
+    // make an independently provable work disappear. The checks share no
+    // authority: the directory cannot clear an imported row or vice versa.
+    const day = snapshot.daily_run_date || "";
+    const lanes: Promise<Set<string>>[] = [];
+    if (imported.length) lanes.push(revalidateArticles(env, day, imported));
+    if (daily.length || episodes.length) {
+      const directory = activeReadingSources(env).then(check => {
+        if (!check) throw new Error("reading_sources_unavailable");
+        return check;
+      });
+      if (daily.length) lanes.push(directory.then(check => revalidateArticles(env, day, daily, check)));
+      if (episodes.length) lanes.push(directory.then(check => new Set(episodes
+        .filter(item => check(item)).map(item => item.canonical_url))));
+    }
+    const approved = new Set<string>();
+    let unknown = false;
+    for (const result of await Promise.allSettled(lanes)) {
+      if (result.status === "rejected") unknown = true;
+      else for (const url of result.value) approved.add(url);
+    }
+    // If no positive could be returned, distinguish unavailable from a
+    // definitive negative. Single-body reads always check exactly one lane.
+    if (unknown && !approved.size) return null;
     return card => approved.has(exactUrl(card));
   } catch {
     // No fallback to the cached edition, guest inventory or a fresh scrape.
