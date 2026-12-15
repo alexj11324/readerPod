@@ -2623,7 +2623,7 @@ test("one pool: 498 of 540 receipts become readable before the pending 42, no pr
   assert.equal(f.posts.length,0);
 });
 
-test("one pool: a pending repeated URL cannot displace a still-current approval; stale projection loses CAS",async t=>{
+test("one pool: a disjoint addition coexists with six pending repeats; stale projection loses CAS",async t=>{
   const from=await priorPool(t,6);
   const f=await nextPool(t,from,1);
   f.items.push(...from.f.items);
@@ -2649,4 +2649,46 @@ test("one pool: a pending repeated URL cannot displace a still-current approval;
   await f.execute({...projection,day:aged(1).slice(0,10)});
   assert.equal((await f.read(PUBLISHED_READING_KEY)).concurrent,true);
   assert.equal(f.calls.length,1);
+});
+
+test("one pool: repeated canonical URL with a pending alternate review never replaces the original approved tuple",async t=>{
+  const from=await priorPool(t,6);
+  const f=await nextPool(t,from,0);
+  const [original,neighbor]=from.f.items;
+  const pending={...original,id:randomUUID(),title:"Updated evidence about the geometry of the solar system"};
+  await assessCatalogBatch(f.env,[pending]);
+  assert.notEqual(pending.jev_evidence_hash,original.jev_evidence_hash);
+  f.items.push(pending,neighbor);
+  f.snapshot.item_count=f.items.length;
+  await f.save();
+  const jobs=await startFree(f);
+  const repeated=jobs.find(j=>j.body.digest===readingDigest(original.canonical_url));
+  const independent=jobs.find(j=>j.body.digest===readingDigest(neighbor.canonical_url));
+  assert.ok(repeated && independent && repeated!==independent);
+  const selection=await f.read(base+"selection.json");
+  assert.equal(selection.items.find(i=>i.canonical_url===original.canonical_url).id,pending.id);
+  // Simulate a fresh authoritative response restoring only the approved
+  // revision while the different review remains in the immutable work list.
+  f.items[0]=original;
+  await f.save();
+  const proof=await f.bucket.get(readingKey(original.canonical_url));
+  const tuple=i=>[i.canonical_url,i.id,i.title,i.source_slug,i.source_domain,i.daily_feed_key,
+    i.jev_evidence_hash,i.jev_assessed_at,i.jev_intel_version,i.jev_triage_action];
+  const assertOriginal=async()=>{
+    const pool=await f.read(PUBLISHED_READING_KEY);
+    assert.equal(pool.item_count,6);
+    assert.equal(new Set(pool.items.map(i=>i.canonical_url)).size,6);
+    assert.deepEqual(tuple(pool.items.find(i=>i.canonical_url===original.canonical_url)),tuple(original));
+    assert.equal(await f.bucket.get(readingKey(original.canonical_url)),proof);
+  };
+  await f.execute(independent.body);
+  await f.execute(cycle);
+  assert.equal(await f.read(base+"free/"+repeated.body.digest),undefined);
+  assert.equal(await f.read(base+"complete.json"),undefined);
+  await assertOriginal();
+  await f.execute(repeated.body);
+  await f.execute(cycle);
+  await assertOriginal();
+  assert.equal((await f.read(base+"complete.json")).published.articles,1);
+  assert.equal(f.posts.length+f.calls.length,0);
 });
