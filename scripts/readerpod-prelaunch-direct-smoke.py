@@ -113,6 +113,8 @@ assert pair_trial([TimeoutError("fixture hidden")])==(["typed","recheck","typed"
 assert pair_trial([m.urllib.error.URLError(ConnectionResetError("fixture hidden"))])==(["typed","recheck","typed"],1,None)
 assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_404)])==(["typed"],0,(m.Reason.PROBE_404,m.Reason.PROBE_404))
 assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_503)])==(["typed"],0,(m.Reason.PROBE_503,m.Reason.PROBE_503))
+for denial in (m.Reason.PROBE_401,m.Reason.PROBE_403):
+    assert pair_trial([m.ReleaseStepError(denial)])==(["typed"],0,(denial,denial))
 assert pair_trial([m.json.JSONDecodeError("fixture hidden","not JSON",0)])==(["typed"],0,(m.Reason.JSON,m.Reason.JSON))
 assert pair_trial([m.urllib.error.URLError(m.ssl.SSLCertVerificationError("fixture cert"))])==(["typed"],0,(m.Reason.TLS,m.Reason.TLS))
 assert pair_trial([m.urllib.error.URLError("policy rejection")])==(["typed"],0,(m.Reason.FAILED,m.Reason.FAILED))
@@ -122,7 +124,7 @@ assert pair_trial([TimeoutError(),bad])==(["typed","recheck","typed"],1,(m.Reaso
 assert pair_trial([TimeoutError()],competing=True)==(["typed","recheck"],1,(m.Reason.TIMEOUT,m.Reason.POSITION))
 assert pair_trial([TimeoutError() for _ in range(7)])[1:]==(6,(m.Reason.TIMEOUT,m.Reason.TIMEOUT))
 
-def retry_actual_transport(wrap):
+def retry_actual_transport(wrap, initial_404=False):
     from contextlib import contextmanager
     challenges=[]
     requests=[]
@@ -131,6 +133,8 @@ def retry_actual_transport(wrap):
         requests.append(req)
         assert timeout==18
         if len(requests)==1:
+            if initial_404:
+                raise m.urllib.error.HTTPError(req.full_url,404,"private",{},None)
             raise m.urllib.error.URLError(TimeoutError("private")) if wrap else TimeoutError("private")
         yield SimpleNamespace(status=200,headers={"Cache-Control":"private, no-store"},
                               read=lambda n:m.json.dumps({"nonce":challenges[-1]}).encode())
@@ -149,6 +153,19 @@ def retry_actual_transport(wrap):
 
 retry_actual_transport(False)
 retry_actual_transport(True)
+retry_actual_transport(False,initial_404=True)
+
+route_missing=lambda: m.ProofRouteMissing(m.Reason.PROBE_404)
+assert pair_trial([route_missing(),route_missing(),route_missing()])==(
+    ["typed","recheck","typed","recheck","typed"],2,(m.Reason.PROBE_404,m.Reason.PROBE_404))
+assert pair_trial([TimeoutError(),route_missing()])==(
+    ["typed","recheck","typed"],1,(m.Reason.TIMEOUT,m.Reason.PROBE_404))
+assert pair_trial([route_missing(),bad])==(
+    ["typed","recheck","typed"],1,(m.Reason.PROBE_404,m.Reason.PROBE_PAIR))
+assert pair_trial([route_missing()],competing=True)==(
+    ["typed","recheck"],1,(m.Reason.PROBE_404,m.Reason.POSITION))
+with patch.object(m.time,"monotonic",side_effect=[0,16.01]):
+    assert not m.ProofBudget(100).allows_initial_propagation_retry(0)
 
 def deadline_trial():
     clock=[0]
