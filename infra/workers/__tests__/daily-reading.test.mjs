@@ -2505,3 +2505,35 @@ test("FR-020b stop-only sentinel precedes selector exposure, lost ACK resumes im
   assert.equal(f.calls.length,before);
   assert.equal(f.tasks.length,0);
 });
+
+test("known extraction handoff is not a metadata hold and cannot dispatch a body job",async t=>{
+  const f=await setup(t,["control"]);
+  f.items[0].jev_triage_action="suppress_from_discover";
+  await f.save();
+  const host="www.wsj.com";
+  const item=article("metadata-policy",{
+    canonical_url:"https://"+host+"/articles/synthetic-metadata-policy",
+    source_domain:"wsj.com",source_name:"Bare metadata fixture",published_at:aged(320),
+  });
+  f.history.priority.push(item);
+  let persisted=0;
+  f.feedback=data=>{
+    assert.equal(data.items.length,1);
+    assert.equal(data.items[0].canonical_url,item.canonical_url);
+    assert.equal(data.items[0].markdown_body,undefined);
+    persisted++;
+    return Response.json({ok:true,sync_key:data.sync_key,items_upserted:1,blocked_items:0,skipped_items:0});
+  };
+  await f.execute({kind:"discover_cycle",day});
+  const sel=await f.read(base+"selection.json");
+  assert.equal(sel.items.length,0);
+  assert.deepEqual(sel.metadataDecisions.map(i=>i.canonical_url),[item.canonical_url]);
+  assert.equal(persisted,1);
+  assert.equal(f.assessments.length,2);
+  assert.equal(f.tasks.length,0);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.posts.length,0);
+  const completed=await f.read(base+"complete.json");
+  assert.equal(completed.selected,0);
+  assert.equal(completed.published.articles,0);
+});

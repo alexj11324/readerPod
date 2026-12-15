@@ -6,7 +6,7 @@ import {
 } from "./discover";
 import { fetchDiscoverCatalogSourceDirectory, itemPayload } from "./discover-catalog-sync";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
-import { evaluatePaywallPolicy, KNOWN_PAYWALLED_DOMAINS } from "./extract";
+import { evaluatePaywallPolicy, isBlocklistedDomain } from "./extract";
 import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL } from "./public-reading";
 import { matchesCatalogJevEvidence } from "./jev";
 import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
@@ -38,15 +38,19 @@ export interface PublicPage {
 }
 
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
-const excluded = [...new Set([...withdrawnHosts, ...KNOWN_PAYWALLED_DOMAINS])];
-
-export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
+// This predicate considers metadata only. It must never grant body acquisition.
+export function canConsiderDiscoverMetadata(item: DiscoverCatalogArticle, env: DiscoverEnv) {
   if (!item.source_domain || !item.title?.trim() || item.content_kind !== "article" ||
       !publicArticleUrl(item.canonical_url) || withdrawn(item.source_domain) ||
-      withdrawn(new URL(item.canonical_url).hostname.replace(/^www\./, "")) ||
-      isNonEssayDiscoverCandidate(item) || item.jev_triage_action === "suppress_from_discover" ||
-      evaluatePaywallPolicy(item.canonical_url, env).decision !== "open") return false;
+      withdrawn(new URL(item.canonical_url).hostname) ||
+      isBlocklistedDomain(item.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
+      isNonEssayDiscoverCandidate(item) || item.jev_triage_action === "suppress_from_discover") return false;
   return firstPartyArticle(item.canonical_url, item.source_domain) || reviewedArticle(item.canonical_url);
+}
+
+export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
+  return canConsiderDiscoverMetadata(item, env) &&
+    evaluatePaywallPolicy(item.canonical_url, env).decision === "open";
 }
 
 // Daily feeds can have different database aliases. An inactive directory row
@@ -61,7 +65,7 @@ export async function activeReadingSources(env: DiscoverEnv) {
     current.set(key, current.get(key) !== false && row.is_active === true && row.is_withdrawn === false);
   }
   const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
-    .filter(s => s.sourceCategory !== "substack" && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
+    .filter(s => s.sourceCategory !== "substack" && !withdrawn(s.domain) && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
   return (item: DiscoverCatalogArticle, directOnly = false) => !rssOnlyItem(item, facts) && sources.some(s => {
     // The same label or host can designate a replacement feed. A stale
     // selection cannot acquire, authorize recovery or survive withdrawal.
@@ -96,7 +100,7 @@ async function readPage(env: DiscoverEnv, request:
   facts: ReadonlySet<string>): Promise<PublicPage> {
   // Exclude common hosts before the database LIMIT. The complete admission
   // check below remains authoritative even if the bounded hint list fills up.
-  const exclude_domains = [...new Set([...excluded, ...facts])].slice(0, 100);
+  const exclude_domains = [...new Set([...withdrawnHosts, ...facts])].slice(0, 100);
   const response = await postReadingCatalog(env, "reading-candidates", { ...request, exclude_domains });
   if (!response.ok) throw new Error("reading_catalog_http_" + response.status);
   const page: PublicPage = await response.json<PublicPage>();
@@ -133,7 +137,7 @@ export async function currentReviewRows(env: DiscoverEnv, ids: string[]) {
   if (page.items.some(item => !expected.delete(item.id))) throw new Error("unbound_review_row");
   return page.items.map(row => fromRow(row, row.published_at &&
     Date.now() - Date.parse(row.published_at) < 7 * 86400_000 ? "recent" : "archive"))
-    .filter(item => !rssOnlyItem(item, facts) && canReadLink(item, env) &&
+    .filter(item => !rssOnlyItem(item, facts) && canConsiderDiscoverMetadata(item, env) &&
       firstPartyArticle(item.canonical_url, item.source_domain));
 }
 
@@ -147,7 +151,7 @@ export async function scanCatalog(
   }, facts);
   return {
     scanned: page.scanned, next: page.next_cursor,
-    items: page.items.map(row => fromRow(row, lane)).filter(item => !rssOnlyItem(item, facts) && canReadLink(item, env) &&
+    items: page.items.map(row => fromRow(row, lane)).filter(item => !rssOnlyItem(item, facts) && canConsiderDiscoverMetadata(item, env) &&
       firstPartyArticle(item.canonical_url, item.source_domain)),
   };
 }
