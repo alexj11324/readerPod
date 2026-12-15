@@ -1,3 +1,4 @@
+import { privateReleaseProbe } from "./release-readiness";
 import { readingFilter } from "./public-reading";
 import { runDailyReading, scheduleDailyReading, type DailyReadingJob } from "./daily-reading";
 import { runReadingJob, type ReadingJob } from "./discover-reading";
@@ -147,6 +148,11 @@ export interface Env
     | DiscoverUserSignalQueueMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
+  RELEASE_VERIFY_HOST?: string;
+  RELEASE_VERIFY_SECRET?: string;
+  RELEASE_VERSION?: { id: string };
+  RELEASE_PAIR_MODE?: string;
+  RELEASE_EXPECTED_DJANGO_ARTIFACT?: string;
   RSSHUB_CONTAINER?: DurableObjectNamespace<RssHubContainer>;
   RSSHUB_KEEP_WARM?: boolean;
   AI?: AiBindingLike;
@@ -2910,6 +2916,19 @@ export default {
 
   async handleFetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    // W0 is predecessor behavior. Only this operator-only read path is added.
+    const denied = () => Response.json({code:"not_found"}, {
+      status:404, headers:{"Cache-Control":"private, no-store"},
+    });
+    let decoded: string;
+    try { decoded=decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
+    catch { decoded=""; }
+    if (decoded==="/v1/internal/release-ready") return denied();
+    if (decoded==="/v1/ops/release-ready") {
+      if (url.pathname!==decoded || env.RELEASE_PAIR_MODE!=="artifact-v1") return denied();
+      return privateReleaseProbe(request, env, getConfiguredWorkerSecret(env),
+        (internal)=>fetchDjangoContainer(env,internal));
+    }
     if (url.pathname === "/health") {
       return Response.json({
         status: "ok",
