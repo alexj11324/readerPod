@@ -105,6 +105,15 @@ async function readPage(env: DiscoverEnv, request:
   const exclude_domains = [...facts].slice(0, 100);
   const response = await postReadingCatalog(env, "reading-candidates", { ...request, exclude_domains });
   if (!response.ok) throw new Error("reading_catalog_http_" + response.status);
+  if (request.lane === "verify") {
+    // Never use stale or redirected verification as a current receipt.
+    const status = response.headers.get("CF-Cache-Status")?.trim().toUpperCase();
+    if (response.status !== 200 || response.redirected || response.headers.has("Age") ||
+        response.headers.has("X-Cache") || response.headers.has("Warning") ||
+        (status && !["BYPASS", "DYNAMIC", "MISS", "NONE"].includes(status))) {
+      throw new Error("invalid_reading_catalog_verification");
+    }
+  }
   const page: PublicPage = await response.json<PublicPage>();
   const max = request.lane === "verify" ? request.ids.length : request.limit;
   if (!Array.isArray(page?.items) || page.items.length > max || !Number.isInteger(page.scanned) ||
@@ -114,6 +123,10 @@ async function readPage(env: DiscoverEnv, request:
       page.items.some(r => !UUID.test(r.id) || !UUID.test(r.source_id) || !r.source_name || !r.title ||
         !Array.isArray(r.topics) || !r.source_domain || typeof r.summary !== "string")) {
     throw new Error("invalid_reading_catalog_page");
+  }
+  if (request.lane === "verify") {
+    const expected = new Set(request.ids);
+    if (page.items.some(row => !expected.delete(row.id))) throw new Error("unbound_review_row");
   }
   return page;
 }
@@ -135,8 +148,6 @@ function fromRow(r: PublicCatalogRow, lane: CatalogLane): DiscoverCatalogArticle
 export async function currentReviewRows(env: DiscoverEnv, ids: string[]) {
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const page = await readPage(env, {lane:"verify", ids, purpose:"metadata"}, facts);
-  const expected = new Set(ids);
-  if (page.items.some(item => !expected.delete(item.id))) throw new Error("unbound_review_row");
   return page.items.map(row => fromRow(row, row.published_at &&
     Date.now() - Date.parse(row.published_at) < 7 * 86400_000 ? "recent" : "archive"))
     .filter(item => !rssOnlyItem(item, facts) && canConsiderDiscoverMetadata(item, env) &&

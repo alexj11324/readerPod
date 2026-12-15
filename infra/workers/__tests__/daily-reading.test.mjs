@@ -446,7 +446,9 @@ test("Rising needs a recent publication date even for legacy cards, podcasts and
     item.published_at=dates[index];
     await f.bucket.put(readingKey(item.canonical_url),"{}");
   }
-  f.items.push({...chartFixture().episodes[0],published_at:aged(11)});
+  const chart = chartFixture();
+  f.directoryRows = [f.directory, chart.directory];
+  f.items.push({...chart.episodes[0],published_at:aged(11)});
   await f.save();
   const readFeed=async()=> (await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context)).json();
   // Do not rely on an unverified legacy snapshot to authorize the chart.
@@ -1448,7 +1450,9 @@ test("Joint RC: a personal read or an eight-card edition cannot shrink durable q
     await bucket.put(PUBLISHED_READING_KEY, JSON.stringify({
       ...f.snapshot, automated:true, item_count:inventory.length, items:inventory,
     }));
-    return {DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true",CONTENT_BUCKET:bucket};
+    await bucket.put(DISCOVER_CATALOG_R2_KEY, JSON.stringify({...f.snapshot,items:qualified}));
+    return { DISCOVER_AUTOMATIC_READING:"true", DISCOVER_PUBLIC_READING:"true", CONTENT_BUCKET:bucket,
+      BACKEND_ORIGIN:f.env.BACKEND_ORIGIN, WORKER_SHARED_SECRET:f.env.WORKER_SHARED_SECRET };
   };
   const narrow=await makeEdition(main), horizon=await makeEdition(qualified);
   const rank = buildSectionItems("top_picks", qualified, {nowMs:at,preferredTopics:new Set(),profile:null});
@@ -2691,4 +2695,114 @@ test("one pool: repeated canonical URL with a pending alternate review never rep
   await assertOriginal();
   assert.equal((await f.read(base+"complete.json")).published.articles,1);
   assert.equal(f.posts.length+f.calls.length,0);
+});
+
+test("a daily source can revoke an exact published cache hit before the scheduled sweep",async t=>{
+  const f=await setup(t,["open","other"]);
+  await f.start();
+  await f.drain();
+  const previous=await f.read(PUBLISHED_READING_KEY);
+  assert.equal(previous.items.length,2);
+  const url=previous.items[0].canonical_url;
+  const open=()=>handleWebExtract(new Request("https://api.example/v1/extract",{
+    method:"POST",body:JSON.stringify({url,context:"discover"}),
+  }),f.env);
+  const count=()=>[f.calls.length,f.posts.length,f.assessments.length];
+  const baseline=count();
+  assert.equal((await open()).status,200);
+  f.directory.is_withdrawn=true;
+  assert.equal((await open()).status,404);
+  const home=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
+  assert.equal(home.status,200);
+  assert.equal((await home.json()).item_count,0);
+  f.directory.is_withdrawn=false;
+  const feed=f.directory.feed_url;
+  f.directory.feed_url=feed+"-repointed";
+  assert.equal((await open()).status,404);
+  f.directory.feed_url=feed;
+  assert.equal((await open()).status,200);
+  assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
+  assert.deepEqual(count(),baseline);
+});
+
+test("rolling raw intake cannot authorize an older daily row or withhold a current independent catalog neighbor",async t=>{
+  const f=await setup(t,["daily-one"]);
+  f.history.archive.push(article("inside-pg",{published_at:"2020-03-04T00:00:00Z"}));
+  await f.start();
+  await f.drain();
+  const previous=await f.read(PUBLISHED_READING_KEY);
+  const daily=previous.items.find(i=>!i.catalog_source_id);
+  const imported=previous.items.find(i=>i.catalog_source_id);
+  assert.equal(previous.items.length,2);
+  assert.ok(daily && imported && daily.daily_feed_key);
+  const open=async item=>(await handleWebExtract(new Request("https://api.example/v1/extract",{
+    method:"POST",body:JSON.stringify({url:item.canonical_url,context:"discover"}),
+  }),f.env)).status;
+  const display=async(expected)=>{
+    for(const path of ["feed","sections/top_picks?limit=8"]){
+      const response=await worker.fetch(new Request("https://api.example/v1/discover/"+path),f.env,context);
+      if(!expected){
+        assert.equal(response.status,503);
+        continue;
+      }
+      assert.equal(response.status,200);
+      const data=await response.json();
+      const rows=data.sections?.flatMap(s=>s.cards)??data.cards;
+      assert.deepEqual([...new Set(rows.map(r=>r.canonical_url))].sort(),expected.map(r=>r.canonical_url).sort());
+    }
+  };
+  await display([daily,imported]);
+  const count=()=>[f.calls.length,f.posts.length,f.assessments.length];
+  const baseline=count();
+  const signed=async (done,expected)=>{
+    const response=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed?user_id=fixture-sparse",{
+      headers:{Authorization:"Bearer synthetic-only","X-ReaderPod-Discover-Scan":"start"},
+    }),f.env,undefined,async window=>{
+      const keys=window.split(",");
+      assert.equal(keys.length,2);
+      const hidden=done.map(i=>keys.indexOf(readingDigest(i.canonical_url)));
+      assert.ok(hidden.every(i=>i>=0));
+      return Response.json({sections:[]},{headers:{
+        "X-ReaderPod-Discover-Policy":"completed-v3",
+        "X-ReaderPod-Discover-Completed-V3":hidden.join(",")||"-",
+      }});
+    });
+    assert.equal(response.headers.get("Cache-Control"),"private, no-store");
+    assert.equal(response.headers.get("Vary"),"Authorization");
+    const data=await response.json();
+    if(!expected){
+      assert.equal(response.status,503);
+      assert.deepEqual(data,{code:"discover_selection_unavailable"});
+      return;
+    }
+    assert.equal(response.status,200);
+    assert.equal(data.home_scan.state,"end");
+    assert.deepEqual([...new Set(data.sections.flatMap(s=>s.cards).map(c=>c.canonical_url))].sort(),
+      expected.map(r=>r.canonical_url).sort());
+  };
+  await signed([imported],[daily]);
+  const previousDay=f.snapshot.daily_run_date;
+  f.snapshot.daily_run_date=new Date(Date.now()+86400_000).toISOString().slice(0,10);
+  await f.save();
+  await display([imported]);
+  await signed([],[imported]);
+  await signed([imported],null);
+  await signed([daily,imported],[]);
+  assert.equal(await open(daily),503);
+  assert.equal(await open(imported),200);
+  f.verifyDown=true;
+  await display(null);
+  f.snapshot.daily_run_date=previousDay;
+  await f.save();
+  await display([daily]);
+  await signed([daily],null);
+  assert.equal(await open(imported),503);
+  assert.equal(await open(daily),200);
+  f.directory.is_withdrawn=true;
+  await display(null);
+  f.verifyDown=false;
+  await display([imported]);
+  await signed([imported],[]);
+  assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
+  assert.deepEqual(count(),baseline);
 });

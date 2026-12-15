@@ -1,3 +1,4 @@
+import { bodyAuthority, canCheckTogether, servingAuthority } from "./serving-authority";
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain } from "./publication-index";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
@@ -5301,7 +5302,10 @@ export async function publishedReadingEventKey(env: DiscoverEnv, url: string): P
   if (!proof || proof.key !== key || !isFreshProof(proof.uploaded) ||
       !Number.isSafeInteger(proof.size) || proof.size <= 0 || proof.size > 16 * 1024 * 1024) return null;
   const article = await proof.json<WebExtractResponse>();
-  return validPublicText(article, url) ? readingDigest(canonical) : null;
+  if (!validPublicText(article, url)) return null;
+  const allowed = await bodyAuthority(env, snapshot, url);
+  if (allowed === null) throw new Error("reading_receipt_unavailable");
+  return allowed ? readingDigest(canonical) : null;
 }
 
 function selectableArticles(items: DiscoverCatalogArticle[], hidden = new Set<string>()) {
@@ -5720,8 +5724,7 @@ export async function handleDiscoverFeed(
   const { ready, eligible } = await timeFeedIO(observation, "proof",
     () => prepareReadingFilter(env, snapshot, observation));
   if (!ready) return selectionUnavailable();
-  const readableItems = selectableArticles(snapshot.items).filter(eligible);
-  observation?.authorized(readableItems.length);
+  let readableItems = selectableArticles(snapshot.items).filter(eligible);
   const savedSet = new Set(profile?.saved_urls || []);
   const nowMs = Date.now();
   // Use the same authorization snapshot for both engines. The window is public
@@ -5744,7 +5747,7 @@ export async function handleDiscoverFeed(
   // Legacy deployments with no publication gate and a single cohort may
   // still admit Django's own, independently read-filtered archive recall.
   const scoped = !!loadProjection && (scanToken !== null || more || env.DISCOVER_PUBLIC_READING === "true");
-  const homeItems = scoped ? top.map(row => row.item) : readableItems;
+  let homeItems = scoped ? top.map(row => row.item) : readableItems;
   const shortlist = loadProjection ? top.filter(row => row.item.content_kind !== "podcast_episode")
     .map(row => canonicalizeUrl(row.item.canonical_url)!) : [];
   const projection = loadProjection ? await timeFeedIO(observation, "projection",
@@ -5752,6 +5755,19 @@ export async function handleDiscoverFeed(
   if (projection instanceof Response) return projection;
   const backend = projection?.backend;
   const excluded = hiddenKeys(profile, projection?.excluded);
+  // Scope the live decision to this post-auth window. Never remove rows
+  // before taking its continuation offset: a sparse page must still advance.
+  const checkWholeWindow = canCheckTogether(homeItems);
+  const unresolved = new Set<string>();
+  const authority = checkWholeWindow ? await servingAuthority(env, snapshot, homeItems, unresolved) : undefined;
+  if (authority === null) return selectionUnavailable();
+  // Check before merging public denials into excluded: an independently
+  // completed or hidden story can never fill this owner's window.
+  for (const url of unresolved) if (excluded.has(canonicalizeUrl(url)!)) unresolved.delete(url);
+  if (authority) {
+    for (const item of homeItems) if (!authority(item)) excluded.add(canonicalizeUrl(item.canonical_url)!);
+    homeItems = homeItems.filter(authority);
+  }
   const optedOut = backend?.personalization_state === "personalization_disabled";
   const personal = !optedOut && (!loadProjection || !!backend);
   if (scan?.previous !== undefined && scan.previous !== optedOut) return invalidDiscoverCursor();
@@ -5833,10 +5849,12 @@ export async function handleDiscoverFeed(
             .slice(0, 12)
             .map((entry) => entry.item)
         : rawForYouPool.slice(0, 12).map((entry) => entry.item);
+    const rerankGuard = authority ?? await servingAuthority(env, snapshot, rerankInputPool);
+    if (!rerankGuard) return selectionUnavailable();
     const rerankRes = await timeFeedIO(observation, "rerank", () => rerankCandidatesWithJev(
       env,
       Array.from(preferredTopics),
-      rerankInputPool,
+      rerankInputPool.filter(rerankGuard),
       8,
       ctx
     ));
@@ -5934,6 +5952,16 @@ export async function handleDiscoverFeed(
   }
 
   // Fast R2-only Author & Publisher Brand Registry hydration across all visible Discover cards (<100ms, non-blocking enqueue)
+  // Guest ranking still spans the full inventory. Recheck only the final
+  // candidates, including every reserve. Never expose an unchecked alternate.
+  const visible = [...sections.flatMap(sec => sec.cards), ...topAlternates];
+  const clear = authority ?? await servingAuthority(env, snapshot, visible, unresolved);
+  if (!clear) return selectionUnavailable();
+  const blocked = new Set((authority ? top.map(x => x.item) : visible).filter(c => !clear(c)).map(c => c.canonical_url));
+  if (blocked.size) readableItems = readableItems.filter(i => !blocked.has(i.canonical_url));
+  observation?.authorized(readableItems.length);
+  for (const section of sections) section.cards = section.cards.filter(clear);
+  for (let i = topAlternates.length - 1; i >= 0; i--) if (!clear(topAlternates[i])) topAlternates.splice(i, 1);
   const allVisibleCards = sections.flatMap((sec) => sec.cards);
   await timeFeedIO(observation, "registry", () => Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(allVisibleCards, env, request.url, ctx, {
@@ -5990,7 +6018,7 @@ export async function handleDiscoverFeed(
   };
   const cohort = scoped ? new Set(homeItems.map(item => canonicalizeUrl(item.canonical_url))) : undefined;
   const allowed = projectionFilter(snapshot, card => {
-    if (!eligible(card)) return false;
+    if (!eligible(card) || !clear(card)) return false;
     const url = card.canonical_url || card.url;
     return !cohort || (typeof url === "string" && cohort.has(canonicalizeUrl(url)));
   }, excluded);
@@ -6018,7 +6046,7 @@ export async function handleDiscoverFeed(
   } : {};
   // An old client cannot distinguish an unfinished search from a real
   // empty result. Never imply completion and never include an unchecked card.
-  if (more && !served.size && !receipt) return selectionUnavailable();
+  if (!served.size && (unresolved.size || (more && !receipt))) return selectionUnavailable();
   let viewport: { ticket: string; tags: Record<string,string> } | null = null;
   if (impression) {
     const tags: Record<string,string> = Object.create(null);
@@ -6219,7 +6247,11 @@ export async function handleDiscoverSectionPage(
   const continuation = hasMore ? prefix + ((checked?.start ?? 0) + next) : checked?.scan ?? null;
   const meta = SECTION_METADATA[slug];
 
-  const cards = pageItems.map((entry) =>
+  // Advance by the exact examined span even if a freshly revoked row
+  // cannot be rendered. Never reuse an earlier page as a replacement.
+  const clear = await servingAuthority(env, snapshot, pageItems.map(row => row.item));
+  if (!clear) return privateSectionError();
+  const cards = pageItems.filter(row => clear(row.item)).map((entry) =>
     toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
   );
   await Promise.all([
@@ -6240,7 +6272,7 @@ export async function handleDiscoverSectionPage(
       title: meta.title,
       subtitle: meta.subtitle,
       ranking_engine: "sql_rules_hybrid" as RankingEngineName,
-      total_count: checked ? checked.count : scored.length,
+      total_count: pageItems.length === cards.length ? (checked ? checked.count : scored.length) : undefined,
       next_cursor: continuation,
       ...(checked ? {
         continuation_state: hasMore ? "ready" : checked.scan ? "scan" : "end",
@@ -6370,7 +6402,15 @@ export function confirmsPersonalSelection(response: Response) {
   return response.headers.get(DISCOVER_POLICY) === "completed-v3";
 }
 
-export async function sectionProjectionFilter(env: DiscoverEnv, verifiedId?: string) {
+async function checkedProjectionFilter(
+  env: DiscoverEnv, snapshot: DiscoverCatalogSnapshot, rows: Record<string, unknown>, eligible: ReadingFilter,
+) {
+  const selected = normalizeBackendDiscoverSectionPayload(rows, eligible);
+  const check = await servingAuthority(env, snapshot, selected.cards as DiscoverApiCardPayload[]);
+  return check ? (card: DiscoverApiCardPayload) => eligible(card) && check(card) : null;
+}
+
+export async function sectionProjectionFilter(env: DiscoverEnv, rows: Record<string, unknown>, verifiedId?: string) {
   const [profile, snapshot] = await Promise.all([
     loadUserSignalProfile(env, sanitizeUserId(verifiedId)),
     env.DISCOVER_AUTOMATIC_READING === "true"
@@ -6380,7 +6420,7 @@ export async function sectionProjectionFilter(env: DiscoverEnv, verifiedId?: str
   if (!snapshot?.items || !Array.isArray(snapshot.items)) return null;
   const proof = await prepareReadingFilter(env, snapshot);
   if (!proof.ready) return null;
-  return projectionFilter(snapshot, proof.eligible, hiddenKeys(profile));
+  return checkedProjectionFilter(env, snapshot, rows, projectionFilter(snapshot, proof.eligible, hiddenKeys(profile)));
 }
 
 export async function handleDiscoverRelated(
@@ -6423,7 +6463,9 @@ export async function handleDiscoverRelated(
     try {
       const data = await backend.json() as Record<string, unknown>;
       if (Array.isArray(data.cards) || Array.isArray(data.items)) {
-        const rows = normalizeBackendDiscoverSectionPayload(data, projectionFilter(snapshot, eligible, hidden));
+        const check = await checkedProjectionFilter(env, snapshot, data, projectionFilter(snapshot, eligible, hidden));
+        if (!check) return selectionUnavailable();
+        const rows = normalizeBackendDiscoverSectionPayload(data, check);
         // Successful exhaustion, including all candidates being hidden, is final.
         return Response.json(rows, {
           headers: { ...privateHeaders, "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid" },
@@ -6435,12 +6477,15 @@ export async function handleDiscoverRelated(
   }
   if (authenticated) return selectionUnavailable();
   const readableItems = selectableArticles(snapshot.items).filter(eligible);
-  const relatedCards = rankRelatedArticles(readableItems, {
+  const ranked = rankRelatedArticles(readableItems, {
     url: articleUrl || undefined,
     title: title || undefined,
     topics,
     limit,
   }, hidden);
+  const check = await servingAuthority(env, snapshot, ranked);
+  if (!check) return selectionUnavailable();
+  const relatedCards = ranked.filter(check);
   await Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(relatedCards, env, request.url, ctx, {
       enqueueMissing: false,
