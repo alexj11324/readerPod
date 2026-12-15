@@ -437,7 +437,6 @@ export function allocateDiscoverSourceCandidateBudgets(
   }
   return allocations;
 }
-const MAX_CATALOG_ITEMS = 2_500; // Retain full qualified metadata catalog (never truncate to 20-30)
 const PUBLISHER_DIVERSITY_CAP = 2;
 export const DISCOVER_READER_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-v2-daily)";
 
@@ -4423,8 +4422,7 @@ export async function refreshDiscoverCatalog(
       Date.parse(item.published_at || item.discovered_at || "") || 0;
 
     const items = Array.from(byUrl.values())
-      .sort((a, b) => sortTimestamp(b) - sortTimestamp(a))
-      .slice(0, MAX_CATALOG_ITEMS);
+      .sort((a, b) => sortTimestamp(b) - sortTimestamp(a));
 
     // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.
     // Audits 100% of unassessed items (ZERO 24-item cap!) packing up to 10 articles per single Jev call

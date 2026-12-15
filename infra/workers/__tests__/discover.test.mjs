@@ -491,6 +491,47 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   });
 
 
+  it("retains the full lawful catalog past 2500 during a conditional refresh", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = makeMemoryR2Bucket();
+    const source = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine");
+    const originalFetch = globalThis.fetch;
+    const feed = request => (typeof request === "string" ? request : request.url ?? request.href);
+    const options = { force: true, enrichCovers: false };
+    globalThis.fetch = async (input) => {
+      if (feed(input) === source.feedUrl) {
+        return new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml", "ETag": '"initial"' } });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+    try {
+      const seed = await refreshDiscoverCatalog({ CONTENT_BUCKET: bucket }, undefined, [source], options);
+      assert.ok(seed.items.length > 0, "seed an existing source identity");
+      const older = "2019-01-01T12:00:00.000Z";
+      const newest = "2026-01-01T12:00:00.000Z";
+      const retained = Array.from({ length: 2503 }, (_, i) => ({
+        ...seed.items[0], id: `retained-${i}`,
+        canonical_url: `https://www.quantamagazine.org/archive-story-${i}/`,
+        published_at: i === 2 ? newest : older,
+        discovered_at: older,
+      }));
+      const withdrawn = { ...retained[0], id: "inactive-previous", source_slug: "withdrawn-fixture",
+        canonical_url: "https://www.quantamagazine.org/withdrawn-fixture/" };
+      await bucket.put("discover/catalog_v1.json", JSON.stringify({ ...seed, items: [...retained, withdrawn] }));
+      resetDiscoverCacheForTests();
+      globalThis.fetch = async input => feed(input) === source.feedUrl
+        ? new Response(null, { status: 304 }) : new Response("Not Found", { status: 404 });
+      const result = await refreshDiscoverCatalog({ CONTENT_BUCKET: bucket }, undefined, [source], options);
+      const expected = [retained[2], ...retained.filter((_, i) => i !== 2)].map(x => x.id);
+      assert.deepEqual(result.items.map(x => x.id), expected, "newest first, stable ties, lawful old tail preserved, unusable lineage removed");
+      const saved = await (await bucket.get("discover/catalog_v1.json")).json();
+      assert.deepEqual(saved.items.map(x => x.id), expected);
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetDiscoverCacheForTests();
+    }
+  });
+
   it("does not poll Edge sources whose PostgreSQL lifecycle state is paused or withdrawn", async () => {
     const bucket = makeMemoryR2Bucket();
     const originalFetch = globalThis.fetch;
