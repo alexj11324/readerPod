@@ -1,5 +1,5 @@
 import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
-import { readingKey, reviewedArticle, publicArticleUrl, isFreshProof, validPublicText, publishedReading, isAcceptedReading } from "./public-reading";
+import { readingKey, reviewedArticle, publicArticleUrl, isFreshProof, validPublicText, publishedReading } from "./public-reading";
 import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
 import Defuddle from "defuddle/full";
@@ -4531,6 +4531,14 @@ function scheduleExtractPublisherBrandHook(
   return task;
 }
 
+export function withheldReading(allowed: false | null) {
+  return Response.json({
+    code: allowed === null ? "READING_UNAVAILABLE" : "NO_PUBLIC_BODY",
+  }, { status: allowed === null ? 503 : 404, headers: {
+    "Cache-Control": "private, no-store", "X-Discover-Reading": "withheld",
+  } });
+}
+
 export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
@@ -4584,20 +4592,28 @@ export async function handleWebExtract(
       const automatic = env.DISCOVER_AUTOMATIC_READING === "true";
       if (activePolicy.decision === "open" && (automatic ? publicArticleUrl(rawUrl) : reviewedArticle(rawUrl)) &&
           (isDiscoverContext || (!body.force_refresh && !suppliedHtml.trim()))) {
-        const stored = await env.CONTENT_BUCKET?.get(readingKey(rawUrl)).catch(() => null);
+        let stored: R2ObjectBody | null | undefined;
+        try {
+          stored = await env.CONTENT_BUCKET?.get(readingKey(rawUrl));
+        } catch {
+          if (automatic) return withheldReading(null);
+        }
         if (stored && isFreshProof(stored.uploaded)) {
-          const article = await stored.json<WebExtractResponse>();
+          const article = await stored.json<WebExtractResponse>().catch(() => null);
           if (automatic ? validPublicText(article, rawUrl)
-            : article.canonical_url === rawUrl && article.access_state === "public_full" && article.blocks?.length) {
-            if (automatic && isDiscoverContext) {
-              const current = await publishedReading(env);
-              if (!current?.items.some(i => i.canonical_url === rawUrl && isAcceptedReading(i))) {
-                return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404 });
-              }
+            : article?.canonical_url === rawUrl && article.access_state === "public_full" && article.blocks?.length) {
+            if (automatic) {
+              // The same cached text also backs ordinary opens and public
+              // library imports. A failed check must not start a paid retry.
+              const { bodyAuthority } = await import("./serving-authority");
+              const allowed = await publishedReading(env).then(current =>
+                bodyAuthority(env, current, rawUrl)).catch(() => null);
+              if (!allowed) return withheldReading(allowed);
             }
             return Response.json(article, { headers: { "Cache-Control": "private, no-store", "X-Discover-Reading": "verified" } });
           }
         }
+        if (automatic && stored) return withheldReading(false);
       }
       if (isDiscoverContext) return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404 });
     }

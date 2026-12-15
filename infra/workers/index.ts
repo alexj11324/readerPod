@@ -43,7 +43,8 @@ import {
   handlePublisherBrandGet,
   type PublisherBrandEnrichQueueMessage,
 } from "./publisher-brand";
-import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse } from "./extract";
+import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse, withheldReading } from "./extract";
+import { readingKey } from "./public-reading";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import {
   extractPersonalApiToken,
@@ -735,6 +736,21 @@ export async function handleLibraryImportWithEdgeSSOT(
         timeoutPromise,
       ]);
 
+      if (!extractResp && env.DISCOVER_PUBLIC_READING === "true" &&
+          env.DISCOVER_AUTOMATIC_READING === "true" && env.CONTENT_BUCKET) {
+        // An unfinished cache check must not be mistaken for an ordinary
+        // cache miss. Only an actual miss may use the old import fallback.
+        try {
+          if (await env.CONTENT_BUCKET.head(readingKey(rawUrl))) return withheldReading(null);
+        } catch {
+          return withheldReading(null);
+        }
+      }
+      if (extractResp?.headers.get("X-Discover-Reading") === "withheld") {
+        // Do not transform a denial into either trusted preextracted text
+        // or a second unverified server-side extraction.
+        return extractResp;
+      }
       if (extractResp && extractResp.ok) {
         const extracted = (await extractResp.json()) as WebExtractResponse;
         const resolvedCanonicalUrl =
@@ -3506,7 +3522,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             const validNext = next === null || (typeof next === "string" && isBackendSectionCursor(next)
               && (!continuation || offset(next) > offset(continuation)));
             if (validNext && (Array.isArray(raw.cards) || Array.isArray(raw.items))) {
-              const filter = await sectionProjectionFilter(env, verifiedDiscoverUserId);
+              const filter = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
               if (!filter) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
               // [] with a null cursor is authoritative exhaustion, not a provider failure.
               const payload = normalizeBackendDiscoverSectionPayload(raw, filter);

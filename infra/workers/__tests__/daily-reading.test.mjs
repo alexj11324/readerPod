@@ -446,7 +446,9 @@ test("Rising needs a recent publication date even for legacy cards, podcasts and
     item.published_at=dates[index];
     await f.bucket.put(readingKey(item.canonical_url),"{}");
   }
-  f.items.push({...chartFixture().episodes[0],published_at:aged(11)});
+  const chart = chartFixture();
+  f.directoryRows = [f.directory, chart.directory];
+  f.items.push({...chart.episodes[0],published_at:aged(11)});
   await f.save();
   const readFeed=async()=> (await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context)).json();
   // Do not rely on an unverified legacy snapshot to authorize the chart.
@@ -1448,7 +1450,9 @@ test("Joint RC: a personal read or an eight-card edition cannot shrink durable q
     await bucket.put(PUBLISHED_READING_KEY, JSON.stringify({
       ...f.snapshot, automated:true, item_count:inventory.length, items:inventory,
     }));
-    return {DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true",CONTENT_BUCKET:bucket};
+    await bucket.put(DISCOVER_CATALOG_R2_KEY, JSON.stringify({...f.snapshot,items:qualified}));
+    return { DISCOVER_AUTOMATIC_READING:"true", DISCOVER_PUBLIC_READING:"true", CONTENT_BUCKET:bucket,
+      BACKEND_ORIGIN:f.env.BACKEND_ORIGIN, WORKER_SHARED_SECRET:f.env.WORKER_SHARED_SECRET };
   };
   const narrow=await makeEdition(main), horizon=await makeEdition(qualified);
   const rank = buildSectionItems("top_picks", qualified, {nowMs:at,preferredTopics:new Set(),profile:null});
@@ -2691,4 +2695,32 @@ test("one pool: repeated canonical URL with a pending alternate review never rep
   await assertOriginal();
   assert.equal((await f.read(base+"complete.json")).published.articles,1);
   assert.equal(f.posts.length+f.calls.length,0);
+});
+
+test("a daily source can revoke an exact published cache hit before the scheduled sweep",async t=>{
+  const f=await setup(t,["open","other"]);
+  await f.start();
+  await f.drain();
+  const previous=await f.read(PUBLISHED_READING_KEY);
+  assert.equal(previous.items.length,2);
+  const url=previous.items[0].canonical_url;
+  const open=()=>handleWebExtract(new Request("https://api.example/v1/extract",{
+    method:"POST",body:JSON.stringify({url,context:"discover"}),
+  }),f.env);
+  const count=()=>[f.calls.length,f.posts.length,f.assessments.length];
+  const baseline=count();
+  assert.equal((await open()).status,200);
+  f.directory.is_withdrawn=true;
+  assert.equal((await open()).status,404);
+  const home=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
+  assert.equal(home.status,200);
+  assert.equal((await home.json()).item_count,0);
+  f.directory.is_withdrawn=false;
+  const feed=f.directory.feed_url;
+  f.directory.feed_url=feed+"-repointed";
+  assert.equal((await open()).status,404);
+  f.directory.feed_url=feed;
+  assert.equal((await open()).status,200);
+  assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
+  assert.deepEqual(count(),baseline);
 });
