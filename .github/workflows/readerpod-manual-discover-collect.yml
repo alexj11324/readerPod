@@ -44,7 +44,7 @@ jobs:
               raise SystemExit("Invalid protected run attribution")
           start = datetime.fromisoformat(os.environ["OP_STARTED"].replace("Z", "+00:00"))
           now = datetime.now(timezone.utc)
-          if now.date() != start.date() or not (-30 <= (now - start).total_seconds() <= 900):
+          if not (-30 <= (now - start).total_seconds() < 900):
               raise SystemExit("Admission window closed; do not backdate collection")
           issued = start.strftime("%Y-%m-%dT%H:%M:%SZ")
           day = issued[:10]

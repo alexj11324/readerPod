@@ -226,8 +226,10 @@ async function stage(env: DailyEnv, job: AuthorFeedJob, items: Arrival[], namesp
 const checkpointKey = (job: AuthorFeedJob) => "discover/author-feed-state/v1/" + job.digest;
 
 async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: number,
-  current: R2ObjectBody | null, namespace?: string): Promise<Result | "continue"> {
+  current: R2ObjectBody | null, namespace?: string, manualContinue?: () => boolean): Promise<Result | "continue"> {
   const bucket = env.CONTENT_BUCKET;
+  const canContinue = () => manualContinue ? manualContinue() : job.day === today();
+  if (manualContinue && !canContinue()) return { outcome: "expired" };
   const stateKey = namespace ? namespace + "author-checkpoint/" + job.digest : checkpointKey(job);
   const scope = readingDigest(JSON.stringify([job.digest, feed.source_domain, normalizeByline(feed.author_name),
     feed.is_substack, feed.requires_byline]));
@@ -242,6 +244,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
       ? { coverage: 2, scope, etag: normal.etag, modified: normal.modified } satisfies FeedState : undefined;
 
   async function persist(update: Omit<FeedState, "coverage" | "scope">) {
+    if (manualContinue && !canContinue()) throw new Error("manual_author_expired");
     const next: FeedState = { coverage: 2, scope, ...update };
     const result = await bucket.put(stateKey, JSON.stringify(next), { ...objectOptions,
       onlyIf: version ? { etagMatches: version } : { etagDoesNotMatch: "*" },
@@ -256,6 +259,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   }
 
   async function deliver(snapshot: Snapshot): Promise<Result | "continue"> {
+    if (manualContinue && !canContinue()) return { outcome: "expired" };
     const { day, total, cursor, chunks } = snapshot;
     const shard = Math.floor(cursor / shardRows);
     const hash = chunks[shard];
@@ -268,7 +272,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
     const offset = cursor % shardRows;
     const items = batch.slice(offset, offset + batchRows);
     if (items.length !== Math.min(batchRows, total - cursor)) throw new Error("invalid_author_window");
-    if (job.day !== today()) return { outcome: "expired" };
+    if (!canContinue()) return { outcome: "expired" };
     // Current source, byline, age and ownership are rechecked by the existing
     // transactional route, never taken from a replay message or a prior ACK.
     if (items.some(row => !publicLocation(row.canonical_url, feed, env))) return finish({ outcome: "inactive" });
@@ -394,11 +398,12 @@ export async function currentManualAuthorRefs(env: DailyEnv): Promise<string[]> 
 }
 
 export async function collectManualAuthorStep(env: DailyEnv, day: string, digest: string, namespace: string,
-  attempt: number): Promise<Result | "continue"> {
+  attempt: number, canContinue: () => boolean): Promise<Result | "continue"> {
+  if (!canContinue()) return { outcome: "expired" };
   if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true" || !/^[0-9a-f]{64}$/.test(digest)) return { outcome: "inactive" };
   const { entries } = await currentAuthorDirectory(env);
   const feed = entries.find(row => digestOf(row) === digest);
   if (!feed || !eligible(feed, env)) return { outcome: "inactive" };
   const current = await env.CONTENT_BUCKET.get(namespace + "author-checkpoint/" + digest);
-  return collect(env, { kind:"discover_author_feed", day, digest }, feed, attempt, current, namespace);
+  return collect(env, { kind:"discover_author_feed", day, digest }, feed, attempt, current, namespace, canContinue);
 }

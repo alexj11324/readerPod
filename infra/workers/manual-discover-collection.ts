@@ -2,7 +2,7 @@ import { captureManualDiscoverSource, currentManualDiscoverSources, type Discove
 import { collectManualAuthorStep, currentManualAuthorRefs } from "./daily-author-feeds";
 import { enqueueDiscoverCatalogPgSync, readCatalogSyncSuccessRecord } from "./discover-catalog-sync";
 import { PUBLISHED_READING_KEY } from "./public-reading";
-import { createOnce, objectOptions, read, stamp, today, type DailyEnv } from "./reading-store";
+import { createOnce, objectOptions, read, stamp, type DailyEnv } from "./reading-store";
 
 const ROOT = "discover/manual-collection/v1/";
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -35,7 +35,11 @@ type Position = {
 };
 type Capture = { outcome: string; items: DiscoverCatalogArticle[] };
 const syncKey = (run: string, cursor: number, offset: number) => "free-refresh:manual:" + run + ":" + cursor + ":" + offset;
-const dayKey = (day: string) => ROOT + day + "/active.json";
+const ACTIVE_KEY = ROOT + "active.json";
+const ADMIT_MS = 15 * 60_000;
+const RESUME_MS = 6 * 60 * 60_000;
+const admissionOpen = (job: ManualDiscoverCollectionJob) => Date.now() - Date.parse(job.issued_at) < ADMIT_MS;
+const resumeOpen = (job: ManualDiscoverCollectionJob) => Date.now() - Date.parse(job.issued_at) < RESUME_MS;
 const runKey = (job: ManualDiscoverCollectionJob) => ROOT + job.day + "/" + job.run_id + "/";
 const encoder = new TextEncoder();
 
@@ -68,7 +72,7 @@ function wellFormed(env: Env, job: ManualDiscoverCollectionJob) {
     job && typeof job === "object" && Object.keys(job).sort().join(",") ===
       "actor_id,day,head_sha,issued_at,kind,run_id,workflow_run_id" &&
     job.kind === "discover_manual_collect" && Object.values(job).every(v => typeof v === "string") &&
-    ID.test(job.run_id) && job.day === today() && OPERATOR.test(job.actor_id) &&
+    ID.test(job.run_id) && OPERATOR.test(job.actor_id) &&
     OPERATOR.test(job.workflow_run_id) && SHA.test(job.head_sha) &&
     /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(job.issued_at) &&
     job.issued_at.slice(0,10) === job.day && Number.isFinite(Date.parse(job.issued_at)) &&
@@ -115,13 +119,13 @@ function confirmOwnerReadStatus(response: Response) {
 }
 
 export function manualOwnerProofRetryDelay(job: ManualDiscoverCollectionJob, error: ManualOwnerProofPending) {
-  const remaining = Math.floor((Date.parse(job.issued_at) + 15 * 60_000 - Date.now()) / 1000);
-  return job.day === today() && Number.isFinite(remaining) && error.retryAfter > 0 && error.retryAfter < remaining
+  const remaining = Math.floor((Date.parse(job.issued_at) + ADMIT_MS - Date.now()) / 1000);
+  return Number.isFinite(remaining) && error.retryAfter > 0 && error.retryAfter < remaining
     ? error.retryAfter : null;
 }
 
 async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob) {
-  if (Date.now() - Date.parse(job.issued_at) > 15 * 60_000 ||
+  if (!admissionOpen(job) ||
       await deterministicRunID(job.workflow_run_id) !== job.run_id) return false;
   // No GitHub credential is sent by the Worker. The production Queue is the
   // platform boundary, and this bounded public read independently checks the
@@ -164,16 +168,22 @@ async function acquireLease(env: Env, key: string) {
   return lease.etag;
 }
 
-async function admitDay(env: Env, job: ManualDiscoverCollectionJob) {
-  const key = dayKey(job.day);
-  const prior = await env.CONTENT_BUCKET.get(key);
+async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
+  const prior = await env.CONTENT_BUCKET.get(ACTIVE_KEY);
   const owner = await prior?.json<ManualDiscoverCollectionJob>();
-  if (owner?.run_id === job.run_id) return same(owner, job);
-  if (Date.now() - Date.parse(job.issued_at) > 15 * 60_000) return false;
-  if (prior && (!prior.etag || !owner || !await env.CONTENT_BUCKET.get(runKey(owner) + "complete.json"))) {
-    throw new Error("manual_day_already_running");
+  if (owner?.run_id === job.run_id) return same(owner, job) && resumeOpen(job);
+  if (!admissionOpen(job)) return false;
+  if (prior) {
+    if (!prior.etag || !owner || !wellFormed(env, owner)) throw new Error("manual_active_unbound");
+    const priorComplete = await env.CONTENT_BUCKET.get(runKey(owner) + "complete.json");
+    if (!priorComplete) {
+      const lease = await env.CONTENT_BUCKET.get(runKey(owner) + "lease");
+      const workInFlight = lease && lease.customMetadata?.released !== "true" &&
+        Date.now() - lease.uploaded.getTime() < LEASE_SECONDS * 1000;
+      if (resumeOpen(owner) || workInFlight) throw new Error("manual_day_already_running");
+    }
   }
-  return !!await env.CONTENT_BUCKET.put(key, JSON.stringify(job), {
+  return !!await env.CONTENT_BUCKET.put(ACTIVE_KEY, JSON.stringify(job), {
     ...objectOptions, onlyIf: prior ? { etagMatches: prior.etag } : { etagDoesNotMatch: "*" },
   });
 }
@@ -201,11 +211,14 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   const bucket = env.CONTENT_BUCKET;
   const prefix = runKey(job);
   const bound = await read<ManualDiscoverCollectionJob>(env, prefix + "request.json");
-  const verifiedActive = bound ? null : await read<ManualDiscoverCollectionJob>(env, dayKey(job.day));
-  if (bound ? !same(bound, job) :
-      !(verifiedActive && same(verifiedActive, job)) && !await confirmProtectedOwnerRun(job)) return "denied";
-  if (await bucket.get(prefix + "complete.json")) return bound ? "complete" : "denied";
-  if (!await admitDay(env, job)) return "denied";
+  const active = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
+  if (bound && !same(bound, job)) return "denied";
+  if (bound && await bucket.get(prefix + "complete.json")) return "complete";
+  if (!resumeOpen(job)) return "expired";
+  // The only record allowed to repair a lost write of request.json is the
+  // exact singleton owner CAS. Past partitions are never moved or renewed.
+  if (!(active && same(active, job)) && (bound || !await confirmProtectedOwnerRun(job))) return "denied";
+  if (!await claimActive(env, job)) return "denied";
   if (!bound && !await bucket.put(prefix + "request.json", JSON.stringify(job), createOnce)) {
     const winning = await read<ManualDiscoverCollectionJob>(env, prefix + "request.json");
     if (!winning || !same(winning, job)) return "denied";
@@ -213,6 +226,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   const leaseKey = prefix + "lease";
   const lease = await acquireLease(env, leaseKey);
   try {
+    if (!resumeOpen(job)) return "expired";
     const plan = await planCollection(env, prefix + "plan.json");
     const location = prefix + "position.json";
     const stored = await bucket.get(location);
@@ -224,7 +238,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
     const entry = plan.entries[position.cursor];
     if (!entry) {
       const edition = await bucket.get(PUBLISHED_READING_KEY);
-      if (job.day !== today()) return "expired";
+      if (!resumeOpen(job)) return "expired";
       await bucket.put(prefix + "complete.json", JSON.stringify({
         ...position, prepared_at: plan.queued_at, completed_at: stamp(),
         catalog_metadata_only: true, qualification: "normal_pool_only", paid_review: "not_requested",
@@ -233,9 +247,9 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       }), createOnce);
       return "complete";
     }
-    if (job.day !== today()) return "expired";
+    if (!resumeOpen(job)) return "expired";
     if (entry.kind === "author") {
-      const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt);
+      const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt, () => resumeOpen(job));
       if (result !== "continue") {
         position.cursor++;
         position.authorsAccepted += result.accepted ?? 0;
@@ -247,7 +261,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       let capture = await read<Capture>(env, captureKey);
       if (!capture) {
         capture = await captureManualDiscoverSource(env, entry.reference);
-        if (job.day !== today()) return "expired";
+        if (!resumeOpen(job)) return "expired";
         if (!await bucket.put(captureKey, JSON.stringify(capture), createOnce)) throw new Error("manual_capture_race");
       }
       if (!Array.isArray(capture.items) || position.offset > capture.items.length) throw new Error("invalid_manual_capture");
@@ -279,7 +293,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         position.offset = 0;
       }
     }
-    if (job.day !== today()) return "expired";
+    if (!resumeOpen(job)) return "expired";
     if (!await bucket.put(location, JSON.stringify(position), {
       ...objectOptions, onlyIf: stored ? { etagMatches: stored.etag } : { etagDoesNotMatch: "*" },
     })) throw new Error("manual_position_race");
@@ -293,11 +307,11 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
 }
 
 // Re-enqueue an unfinished trusted request after a lost send, without starting
-// a new run, rewinding the cursor, or repairing anything from another UTC day.
+// a new run or rewinding, refreshing or repartitioning its original cursor.
 export async function resumeManualDiscoverCollection(env: Env) {
   if (env.DISCOVER_MANUAL_COLLECTION_ENABLED !== "true") return;
-  const job = await read<ManualDiscoverCollectionJob>(env, dayKey(today()));
-  if (job && wellFormed(env, job) && !await env.CONTENT_BUCKET.get(runKey(job) + "complete.json")) {
+  const job = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
+  if (job && wellFormed(env, job) && resumeOpen(job) && !await env.CONTENT_BUCKET.get(runKey(job) + "complete.json")) {
     const bound = await read<ManualDiscoverCollectionJob>(env, runKey(job) + "request.json");
     if (!bound || same(bound, job)) await env.IMPORT_QUEUE.send(job);
   }

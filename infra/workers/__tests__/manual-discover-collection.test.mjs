@@ -18,7 +18,7 @@ function request(workflow="2001", extra) {
   return {kind:"discover_manual_collect",run_id:run,day:today(),actor_id:actor,workflow_run_id:workflow,
     issued_at:issued,head_sha:revision,...extra};
 }
-function github(url, expectedActor=actor) {
+function github(url, expectedActor=actor, issuedAt=issued) {
   const match=url.match(/^https:\/\/api\.github\.com\/repos\/alexj11324\/readerpod\/actions\/runs\/(\d+)(.*)$/);
   if(!match) return null;
   if(match[2]) {
@@ -28,7 +28,7 @@ function github(url, expectedActor=actor) {
   }
   const identity={id:Number(expectedActor)};
   return Response.json({id:Number(match[1]),head_sha:revision,head_branch:"main",event:"workflow_dispatch",
-    path:".github/workflows/readerpod-manual-discover-collect.yml",created_at:issued,
+    path:".github/workflows/readerpod-manual-discover-collect.yml",created_at:issuedAt,
     actor:identity,triggering_actor:identity,repository:{full_name:"alexj11324/readerPod",owner:{id:Number(actor)}}});
 }
 function store() {
@@ -150,20 +150,54 @@ test("GitHub throttle hints are bounded; ordinary forbidden never retries or adm
   }
 });
 
-test("immediate manual run keeps completed daily and edition untouched; 51 rows, durable receipts and no repeats",async t=>{
+test("an admitted run past six hours is not resumed, and a live lease prevents another owner taking over", async t=>{
+  const {env,bucket,queued}=fixture();
+  const y=issued.slice(0,10)+"T23:30:00Z";
+  const start=Date.parse(y);
+  t.mock.timers.enable({apis:["Date"],now:new Date(start+6*3600_000-1)});
+  const old=request("2019",{issued_at:y,day:y.slice(0,10)});
+  const root="discover/manual-collection/v1/";
+  const prefix=root+old.day+"/"+old.run_id+"/";
+  await bucket.put(root+"active.json",JSON.stringify(old));
+  await bucket.put(prefix+"request.json",JSON.stringify(old));
+  await bucket.put(prefix+"lease","inflight");
+  await resumeManualDiscoverCollection(env);
+  assert.deepEqual(queued,[old]);
+  t.mock.timers.setTime(start+6*3600_000);
+  await resumeManualDiscoverCollection(env);
+  assert.deepEqual(queued,[old]);
+  assert.equal(await runManualDiscoverCollection(env,old),"expired");
+  assert.equal(await bucket.get(prefix+"complete.json"),null);
+  const ownerTime=new Date().toISOString().replace(/\.\d+Z$/,"Z");
+  t.mock.method(globalThis,"fetch",async input=>github(String(input.url||input),actor,ownerTime) ?? assert.fail("no crawl before takeover"));
+  await assert.rejects(runManualDiscoverCollection(env,request("2020",{issued_at:ownerTime})),/manual_day_already_running/);
+  assert.equal((await (await bucket.get(root+"active.json")).json()).run_id,old.run_id);
+});
+
+for (const crossing of [false,true]) test(
+  crossing ? "verified manual collection resumes across UTC midnight without repeating or losing already captured rows" :
+    "immediate manual run keeps completed daily and edition untouched; 51 rows, durable receipts and no repeats",
+  async t=>{
+  const fixtureTime = crossing ? issued.slice(0,10) + "T23:59:30Z" : issued;
+  if (crossing) t.mock.timers.enable({apis:["Date"],now:new Date(fixtureTime)});
+  const originalDay=today();
   const {env,bucket,queued}=fixture(), origin="https://publisher.example.org", feed=origin+"/rss.xml";
-  const req=process.env.READERPOD_TEST_EXACT_MANUAL_PRODUCER === "1"
+  const req=!crossing && process.env.READERPOD_TEST_EXACT_MANUAL_PRODUCER === "1"
     ? JSON.parse(execFileSync("python3",[
         "-B",fileURLToPath(new URL("../../../scripts/readerpod-manual-discover-producer-smoke.py",import.meta.url)),"--body",
       ],{env:{...process.env,MANUAL_FIXTURE_TIME:issued},encoding:"utf8"}))
-    : request();
-  assert.deepEqual(req,request());
+    : request("2001",{issued_at:fixtureTime});
+  assert.deepEqual(req,request("2001",{issued_at:fixtureTime}));
   const prefix="discover/manual-collection/v1/"+req.day+"/"+req.run_id+"/";
   const oldDay="discover/acquisition/v1/"+today()+"/complete.json", edition="discover/publication/v1/current.json";
   await bucket.put(oldDay,'{"completed":true}');
   await bucket.put(edition,JSON.stringify({automated:true,items:[],original:true,generated_at:issued,run_completed_at:issued}));
   const before=[await bucket.get(oldDay),await bucket.get(edition)];
   let origins=0, posts=0, delivered=0;
+  const inserted=new Set();
+  const pairedD=crossing && process.env.READERPOD_TEST_LOCAL_MANUAL_D;
+  assert.ok(!pairedD || /^http:\/\/127\.0\.0\.1:[0-9]+$/.test(pairedD));
+  const localFetch=globalThis.fetch;
   const source={slug:"case-source",name:"Fixture journals",domain:"publisher.example.org",feed_url:feed,
     is_active:true,is_withdrawn:false,kind:"publisher",adapter:"rss",daily_candidate_budget:10};
   let permitOrigin;
@@ -172,7 +206,8 @@ test("immediate manual run keeps completed daily and edition untouched; 51 rows,
   const startedOrigin=new Promise(resolve=>{entered=resolve;});
   t.mock.method(globalThis,"fetch",async (input, init)=>{
     const u=String(input.url||input);
-    const proof=github(u);
+    const runId=/\/runs\/(\d+)/.exec(u)?.[1];
+    const proof=github(u,actor,runId==="2003"?new Date().toISOString().replace(/\.\d+Z$/,"Z"):fixtureTime);
     if(proof) return proof;
     if (u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-directory" ||
         u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-states") return Response.json({sources:[source]});
@@ -180,12 +215,23 @@ test("immediate manual run keeps completed daily and edition untouched; 51 rows,
       const data=JSON.parse(init.body);posts++;delivered+=data.items.length;
       assert.deepEqual(data.sources,[]);
       assert.ok(data.items.every(i=>i.manual_feed_url===feed));
-      assert.ok(!data.run && data.sync_key.startsWith("free-refresh:manual:"+req.run_id));
+      for (const row of data.items) {
+        assert.ok(!inserted.has(row.canonical_url));
+        inserted.add(row.canonical_url);
+      }
+      assert.ok(!data.run && data.run_date === originalDay && data.sync_key.startsWith("free-refresh:manual:"+req.run_id));
+      if (pairedD) {
+        const actual = await localFetch(pairedD + "/v1/discover/catalog/upsert-batch", init);
+        const counts = await actual.json();
+        assert.equal(actual.status,200);
+        assert.deepEqual([counts.items_upserted,counts.blocked_items,counts.skipped_items],[data.items.length,0,0]);
+        return Response.json(counts);
+      }
       return Response.json({ok:true,items_upserted:data.items.length,blocked_items:0,skipped_items:0});
     }
     assert.equal(u,feed);
     origins++;entered();await waitForOrigin;
-    const date=new Date().toUTCString();
+    const date=new Date(Date.now()-2*3600_000).toUTCString();
     return new Response("<rss><channel><title>Research Journal</title>"+
       Array.from({length:51},(_,i)=>"<item><title>Verified open public science report number "+i+"</title><link>"+origin+
         "/stories/item-"+i+"</link><description>Long-form background about clinical research and the observable natural world.</description>"+
@@ -206,14 +252,25 @@ test("immediate manual run keeps completed daily and edition untouched; 51 rows,
   }]},env,{waitUntil(){}});
   await startedOrigin;
   await assert.rejects(runManualDiscoverCollection(env,req),/manual_step_busy/);
-  await assert.rejects(runManualDiscoverCollection(env,request("2002")),/manual_day_already_running/);
+  await assert.rejects(runManualDiscoverCollection(env,request("2002",{issued_at:fixtureTime})),/manual_day_already_running/);
   permitOrigin();
   await task;
   assert.equal(starterAck,1);
   assert.equal(starterRetries,0);
   assert.equal((await (await bucket.get(prefix+"capture-0.json")).json()).items.length,51);
   assert.equal(await bucket.get(prefix+"position.json"),null);
-  await resumeManualDiscoverCollection(env);
+  assert.equal(inserted.size,0);
+  if (crossing) {
+    t.mock.timers.setTime(Date.parse(fixtureTime)+65_000);
+    assert.notEqual(today(),originalDay);
+    await assert.rejects(runManualDiscoverCollection(env,request("2003",{
+      issued_at:new Date().toISOString().replace(/\.\d+Z$/,"Z"),
+    })),/manual_day_already_running/);
+    const beforeWake=queued.length;
+    await resumeManualDiscoverCollection(env);
+    assert.equal(queued.length,beforeWake+1);
+    assert.deepEqual(queued.at(-1),req);
+  } else await resumeManualDiscoverCollection(env);
   const sent=new Set();
   let processed=0;
   while(queued.length){
@@ -232,6 +289,7 @@ test("immediate manual run keeps completed daily and edition untouched; 51 rows,
   assert.equal(receipt.published_by_this_run,false);
   assert.equal(receipt.paid_dispatches,0);
   assert.equal(origins,1);assert.equal(sent.size,3);assert.equal(posts,7);assert.equal(delivered,51);
+  assert.equal(inserted.size,51);
   assert.strictEqual(await bucket.get(oldDay),before[0]);
   assert.strictEqual(await bucket.get(edition),before[1]);
   assert.equal(await runManualDiscoverCollection(env,req),"complete");
