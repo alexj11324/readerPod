@@ -77,6 +77,46 @@ interface RecoveryPlan {
 }
 
 const PROGRESS = ROOT + "progress.json";
+const QUALIFICATION = ROOT + "qualification.json";
+const HOLD = "qualification-hold-v1";
+type Ledger = { day: string; qualification: Qualification };
+
+// The predecessor only recognizes the *presence* of complete.json. A hold is
+// a stop signal to it, explicitly NOT a publication receipt for operations.
+// Never claim all work finished while a signed-in reader can see a subset.
+function hold(day: string) {
+  return { day, schema: HOLD, complete: false, state: "qualification_pending", receipt: "released.json" };
+}
+
+async function persistQualification(env: DailyEnv, day: string, qualification: Qualification) {
+  const bucket = env.CONTENT_BUCKET;
+  const head = await bucket.get(QUALIFICATION);
+  const current = await head?.json<Ledger>();
+  const value = JSON.stringify({ day, qualification });
+  if ((current && current.day > day) || day !== today()) throw Error("cycle_expired");
+  if (current?.day === day) {
+    if (JSON.stringify(current) !== value) throw Error("qualification_conflict");
+    return;
+  }
+  if ((head && !head.etag) || !await bucket.put(QUALIFICATION, value, {
+    ...objectOptions, onlyIf: head ? { etagMatches: head.etag } : { etagDoesNotMatch: "*" },
+  })) throw Error("qualification_conflict");
+  if (JSON.stringify(await read<Ledger>(env, QUALIFICATION)) !== value) throw Error("qualification_conflict");
+}
+
+async function stagePending(env: DailyEnv, selection: Selection) {
+  const { day, qualification } = selection;
+  if (!qualification?.pending.length || qualification.status !== "pending") throw Error("qualification_conflict");
+  await persistQualification(env, day, qualification);
+  const stop = JSON.stringify(hold(day));
+  const key = prefix(day) + "complete.json";
+  if (!await env.CONTENT_BUCKET.put(key, stop, { ...createOnce, customMetadata: { barrier: HOLD } })) {
+    const previous = await env.CONTENT_BUCKET.get(key);
+    if (previous?.customMetadata?.barrier !== HOLD || await previous.text() !== stop) {
+      throw Error("publication_changed");
+    }
+  }
+}
 function enabled(env: RecoveryEnv): env is DailyEnv {
   return Boolean(env.CONTENT_BUCKET && env.IMPORT_QUEUE && env.DISCOVER_AUTOMATIC_READING === "true" &&
     env.DISCOVER_PUBLIC_READING === "true");
@@ -205,6 +245,11 @@ async function limitedRecentOrigins(env: DailyEnv, day: string, prior?: Selectio
 async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapshot): Promise<Selection> {
   const started = stamp();
   const previous = await read<Progress>(env, PROGRESS);
+  const independent = await read<Ledger>(env, QUALIFICATION);
+  if (independent && independent.day >= day) throw Error("qualification_conflict");
+  // A prior rollback may have overwritten progress with a legacy shape.
+  // The independent receipt is never a grant; only an ID retry hint.
+  const priorQualification = independent?.qualification ?? previous?.qualification;
   // Fresh arrivals are a rolling head. Persist continuations only for history,
   // ignoring any recent cursor from a previous version of the Worker.
   const from: HistoryCursors = {
@@ -249,7 +294,7 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   // of today's spending capacity. Keep the same bounded metadata windows for
   // known prior receipts, with no unqualified fetch or provider dispatch.
   const hasReviews = !!prior?.items.some(item => item.catalog_source_id && item.jev_assessed)
-    || !!previous?.qualification?.pending.length;
+    || !!priorQualification?.pending.length;
   const noBudget = !limits.recent;
   const available = isJevConfigured(env) && !isEdgeCostKillSwitchActive(env);
   let reused = 0;
@@ -283,7 +328,7 @@ async function select(env: DailyEnv, day: string, catalog: DiscoverCatalogSnapsh
   // retry log. Carry IDs (never old authorization) forward even when the
   // ranked page no longer contains them. A full retry page applies back
   // pressure to *new work*; it does not delete or cap the inventory.
-  const debt = previous?.qualification?.pending ?? [];
+  const debt = priorQualification?.pending ?? [];
   const capacity = lookup.recent + lookup.priority + lookup.archive;
   const reconsider = debt.slice(0, Math.min(64, capacity));
   const retry = new Set(debt.slice(reconsider.length));
@@ -648,6 +693,7 @@ async function finish(
     deferred: deferred.length, published,
   };
   if (day !== today()) throw new Error("cycle_expired");
+  if (selection.qualification && !pendingQualification) await persistQualification(env, day, selection.qualification);
   const last = await env.CONTENT_BUCKET.get(PROGRESS);
   const latest = await last?.json<Progress>();
   if ((latest && latest.day > day) || day !== today()) throw new Error("cycle_expired");
@@ -663,8 +709,10 @@ async function finish(
 }
 
 async function publicationFinished(env: DailyEnv, day: string) {
-  return await env.CONTENT_BUCKET.get(prefix(day) + "complete.json") ||
-    await env.CONTENT_BUCKET.get(prefix(day) + "released.json");
+  const marker = await env.CONTENT_BUCKET.get(prefix(day) + "complete.json");
+  if (marker && marker.customMetadata?.barrier !== HOLD) return true;
+  if (marker && await marker.text() !== JSON.stringify(hold(day))) throw Error("publication_changed");
+  return !!await env.CONTENT_BUCKET.get(prefix(day) + "released.json");
 }
 
 async function advance(env: DailyEnv, day: string) {
@@ -675,7 +723,17 @@ async function advance(env: DailyEnv, day: string) {
   let selection = await read<Selection>(env, key);
   if (!selection) {
     if (!await claim(env, day, "select", 12 * 60)) return;
-    selection = await select(env, day, catalog);
+    // A crash after writing the compatibility barrier must be recoverable
+    // without losing approved rows or entering the model again. This private
+    // provisional input is never accepted by an acquisition job.
+    const provisional = prefix(day) + "review-selection.json";
+    const staged = await read<Selection>(env, provisional);
+    selection = staged || await select(env, day, catalog);
+    if (selection.day !== day) throw Error("cycle_expired");
+    if (selection.qualification?.pending.length) {
+      if (!staged && !await env.CONTENT_BUCKET.put(provisional, JSON.stringify(selection), createOnce)) return;
+      await stagePending(env, selection);
+    }
     if (!await env.CONTENT_BUCKET.put(key, JSON.stringify(selection), createOnce)) return;
   }
   const free = await objects(env.CONTENT_BUCKET, receiptKey(day, "free"));

@@ -55,7 +55,7 @@ jobs:
           git diff --quiet "$IMAGE_SOURCE" "$DEPLOYED_SOURCE" -- backend
           git diff --quiet "$IMAGE_SOURCE" "$GITHUB_SHA" -- backend
           test "$(git rev-parse "$DEPLOYED_SOURCE:infra")" = bda4b8895ab0fd69f8b5dfe99fd0e7b355fe7104
-          test "$(git rev-parse "$GITHUB_SHA:infra")" = eb55c3562a34c2c0fccddd2a56a22b0310187f26
+          test "$(git rev-parse "$GITHUB_SHA:infra")" = ee810373b8267d19e877d1e20aadcad0e4d4d4c7
           git diff --quiet "$DEPLOYED_SOURCE" "$GITHUB_SHA" -- infra/wrangler.jsonc infra/package.json infra/package-lock.json
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/49603494100" | jq -e --arg sha "$DEPLOYED_SOURCE" '
             .event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and

@@ -2364,7 +2364,10 @@ for (const mode of ["alone","offline","disabled","zero","transport","changed","r
     await f.drain();
     assert.deepEqual((await f.read(PUBLISHED_READING_KEY)).items.map(x=>x.id),[a.id]);
     if(mode!=="alone"){
-      assert.equal(await f.read(base+"complete.json"),undefined);
+      assert.deepEqual(await f.read(base+"complete.json"),{
+        day,schema:"qualification-hold-v1",complete:false,state:"qualification_pending",receipt:"released.json"
+      });
+      assert.deepEqual((await f.read(dayRoot+"qualification.json")).qualification.pending,[b.id]);
       const released=await f.read(base+"released.json");
       assert.equal(released.pending_qualification,1);
       assert.equal(released.published.articles,1);
@@ -2448,6 +2451,57 @@ test("FR-020b independent eligibility: missing model never blanks or re-dates th
   assert.equal((await f.bucket.get(PUBLISHED_READING_KEY)).etag,prior.etag);
   assert.deepEqual(await f.read(PUBLISHED_READING_KEY),incumbent);
   assert.equal((await f.read(base+"released.json")).published.held,true);
-  assert.equal(await f.read(base+"complete.json"),undefined);
+  assert.equal((await f.read(base+"complete.json")).complete,false);
   assert.equal(f.posts.length,0);
+});
+
+test("FR-020b pending review survives a legacy progress overwrite and does not restart provider charges",async t=>{
+  const f=await setup(t,["free"]);
+  const old=article("roll",{published_at:aged(320)});
+  f.history.held=[old];
+  const previous=aged(2).slice(0,10);
+  await f.bucket.put(dayRoot+"qualification.json",JSON.stringify({
+    day:previous,qualification:{status:"pending",pending:[old.id]}
+  }));
+  await f.bucket.put(progressKey,JSON.stringify({
+    day:aged().slice(0,10),cursors:{priority:"",archive:""},deferred:[]
+  }));
+  const before=f.assessments.length;
+  await f.execute(cycle);
+  await f.drain();
+  assert.equal((await f.read(base+"complete.json")).published.articles,2);
+  assert.deepEqual((await f.read(dayRoot+"qualification.json")).qualification,{pending:[],status:"complete"});
+  assert.equal(f.assessments.length,before+1);
+});
+
+test("FR-020b stop-only sentinel precedes selector exposure, lost ACK resumes immutable staged work",async t=>{
+  const f=await setup(t,["free"]);
+  const old=article("offline",{published_at:aged(320)});
+  f.history.archive.push(old);
+  delete f.env.AI;
+  let lost=false;
+  const write=f.bucket.put.bind(f.bucket);
+  f.bucket.put=async(k,v,o)=>{
+    const result=await write(k,v,o);
+    if(k===base+"complete.json"&&!lost){
+      assert.equal(await f.read(base+"selection.json"),undefined);
+      assert.deepEqual((await f.read(dayRoot+"qualification.json")).qualification.pending,[old.id]);
+      lost=true;throw Error("sentinel ack lost");
+    }
+    return result;
+  };
+  await assert.rejects(f.execute(cycle),/sentinel ack lost/);
+  const stop=await f.read(base+"complete.json");
+  assert.equal(stop.complete,false);
+  assert.equal(stop.completed_at,undefined);
+  assert.equal(stop.published,undefined);
+  assert.equal((await f.read(base+"released.json")),undefined);
+  f.bucket.store.get(base+"claims/select").uploaded=new Date(aged());
+  await f.execute(cycle);await f.drain();
+  assert.equal((await f.read(base+"released.json")).published.articles,1);
+  assert.deepEqual(await f.read(base+"complete.json"),stop);
+  const before=f.calls.length;
+  await scheduleDailyReading(f.env,clock("05:15"));await f.execute(cycle);
+  assert.equal(f.calls.length,before);
+  assert.equal(f.tasks.length,0);
 });
