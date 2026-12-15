@@ -2,6 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "readerpod-edge-gateway",
   "main": "workers/index.ts",
+  "version_metadata": {"binding": "RELEASE_VERSION"},
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_als", "fetch_redirect_error"],
   "vars": {

@@ -1,0 +1,79 @@
+import { verifiesReleaseTicket } from "./release-ticket";
+
+type ReleaseEnv = {
+  RELEASE_VERIFY_HOST?: string;
+  RELEASE_VERIFY_STAGE?: string;
+  RELEASE_VERIFY_SECRET?: string;
+  RELEASE_VERIFY_PUBLIC_KEY?: string;
+  RELEASE_VERIFY_EXPIRES_AT?: string;
+  RELEASE_VERIFY_PHASE?: string;
+  RELEASE_VERIFY_DJANGO_SOURCE?: string;
+  RELEASE_VERSION?: { id: string };
+  RELEASE_PAIR_MODE?: string;
+  RELEASE_EXPECTED_DJANGO_ARTIFACT?: string;
+};
+
+export async function authorizedReleaseStage(request: Request, env: ReleaseEnv): Promise<boolean> {
+  if (new URL(request.url).hostname !== env.RELEASE_VERIFY_HOST) return false;
+  const configured = env.RELEASE_VERIFY_SECRET ?? "";
+  const presented = request.headers.get("X-ReaderPod-Release-Verify") ?? "";
+  if (!/^[0-9a-f]{64}$/.test(configured) || !/^[0-9a-f]{64}$/.test(presented)) return false;
+  const encode = new TextEncoder();
+  const hash = (value: string) => crypto.subtle.digest("SHA-256", encode.encode(value));
+  const [a, b] = await Promise.all([hash(configured), hash(presented)]);
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual(left: ArrayBuffer, right: ArrayBuffer): boolean;
+  };
+  return subtle.timingSafeEqual?.(a, b) === true;
+}
+
+export function matchesPairedDjango(
+  env: Pick<ReleaseEnv, "RELEASE_PAIR_MODE" | "RELEASE_EXPECTED_DJANGO_ARTIFACT">,
+  reported?: string | null,
+): boolean {
+  if (!env.RELEASE_PAIR_MODE) return !env.RELEASE_EXPECTED_DJANGO_ARTIFACT;
+  const expected=env.RELEASE_EXPECTED_DJANGO_ARTIFACT ?? "";
+  return env.RELEASE_PAIR_MODE === "artifact-v1" && /^[0-9a-f]{64}$/.test(expected) && expected === reported;
+}
+
+export async function privateReleaseProbe(
+  request: Request, env: ReleaseEnv,
+  workerServiceSecret: string, forward: (request: Request) => Promise<Response>,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const headers = { "Cache-Control": "private, no-store" };
+  const artifactMode = env.RELEASE_PAIR_MODE === "artifact-v1";
+  const authorized = artifactMode
+    ? await verifiesReleaseTicket(request, env)
+    : env.RELEASE_VERIFY_STAGE === "true" && await authorizedReleaseStage(request, env);
+  if (request.method !== "GET" || !authorized) {
+    return Response.json({ code: "not_found" }, { status: 404, headers });
+  }
+  const unready = () => Response.json({ code: "release_pair_unavailable" }, { status: 503, headers });
+  const nonce = url.searchParams.get("nonce") ?? "";
+  const workerVersion = env.RELEASE_VERSION?.id ?? "";
+  if (!/^[0-9a-f]{32}$/.test(nonce) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(workerVersion) ||
+      url.searchParams.getAll("nonce").length !== 1 || !workerServiceSecret) return unready();
+  const internal = new URL("/v1/internal/release-ready", url);
+  internal.searchParams.set("nonce", nonce);
+  try {
+    // Fresh request: discard every incoming credential, cookie and header.
+    const result = await forward(new Request(internal, { headers: { "X-Worker-Secret": workerServiceSecret } }));
+    if (result.status !== 200 || result.headers.get("cache-control") !== "private, no-store") return unready();
+    const proof: {
+      nonce?: string; djangoSource?: string; migrationLeafDigest?: string; djangoArtifact?: string;
+      pendingMigrations?: number; dbVendor?: string;
+    } = await result.json();
+    if (proof.nonce !== nonce || !/^[0-9a-f]{40}$/.test(proof.djangoSource ?? "") ||
+        (artifactMode && proof.djangoSource !== env.RELEASE_VERIFY_DJANGO_SOURCE) ||
+        !/^sha256:[0-9a-f]{64}$/.test(proof.migrationLeafDigest ?? "") ||
+        proof.pendingMigrations !== 0 || proof.dbVendor !== "postgresql" ||
+        !matchesPairedDjango(env, proof.djangoArtifact)) return unready();
+    return Response.json({ nonce, workerVersion, djangoSource: proof.djangoSource,
+      migrationLeafDigest: proof.migrationLeafDigest, pendingMigrations: 0, dbVendor: "postgresql",
+      ...(env.RELEASE_PAIR_MODE ? { djangoArtifact: proof.djangoArtifact } : {}),
+    }, { headers });
+  } catch {
+    return unready();
+  }
+}
