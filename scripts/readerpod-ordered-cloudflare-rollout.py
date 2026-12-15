@@ -36,7 +36,7 @@ def latest_worker_inventory(envelope):
     active_deployment(rows)
     return {"deployments":rows}
 
-def cf(method,path,body=None):
+def cf(method,path,body=None,*,timeout=16):
     require(method in ("GET","POST") and path.startswith("/"),"unsupported CF method/path")
     require(not any(x in path for x in ("..","?","#","\r","\n")),"invalid API path")
     tail=path.split("/")
@@ -52,7 +52,7 @@ def cf(method,path,body=None):
        headers={"Authorization":"Bearer "+token,"Accept":"application/json","Content-Type":"application/json"},
        method=method)
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open(req,timeout=16) as reply:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open(req,timeout=timeout) as reply:
             require(reply.status==(201 if method=="POST" else 200),"unexpected CF status")
             raw=reply.read(2_000_001)
     except urllib.error.HTTPError as e:

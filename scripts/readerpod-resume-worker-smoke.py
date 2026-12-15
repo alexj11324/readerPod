@@ -124,7 +124,8 @@ with patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace
         actual_pair.signed_proof(signer, "W0-D", w0, "unit-test", transport_gate)
         raise AssertionError("403 was not rejected")
     except RuntimeError as e:
-        assert str(e) == "private release receipt not ready: HTTP 403"
+        assert isinstance(e, actual_pair.ReleaseStepError) and e.reason == actual_pair.Reason.PROBE_403
+        assert "sample untrusted response" not in str(e)
 assert out.getvalue().strip() == "Public deep probe returned HTTP 403"
 print("Safe release HTTP identity: public/typed headers and 403 rejection; no route or auth change")
 @contextmanager
