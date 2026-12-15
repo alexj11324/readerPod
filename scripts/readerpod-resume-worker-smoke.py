@@ -11,7 +11,7 @@ path = Path(__file__).with_name("readerpod-resume-worker.py")
 spec = importlib.util.spec_from_file_location("resume", path)
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
-old="6bfb8d3b-1eef-4c58-89de-7a1d3172e409"
+old="c8e3e9ff-ad16-48b9-beb8-1268a7734f53"
 w0,w1 = [f"{c*8}-{c*4}-{c*4}-{c*4}-{c*12}" for c in "23"]
 digest = "sha256:" + "1"*64
 plan = dict(app_path="sample-app",source="a"*40,artifact_id="b"*64,to_digest=digest)
@@ -66,7 +66,7 @@ def trial(fault=None):
         a,b=Path(tmp)/"w0",Path(tmp)/"w1"
         a.mkdir(); b.mkdir()
         (a/"wrangler.jsonc").write_text(json.dumps({"vars":{"CLERK_ISSUER":"https://existing.clerk.accounts.dev"}}))
-        with patch.object(m.time,"sleep",return_value=None),patch.object(m.time,"time",return_value=1797312695-1 if fault=="cutoff" else 1797312695+1),patch.object(m,"load_pair",return_value=pair),patch.object(m,"public_deep",side_effect=health),patch.object(m,"require_running",side_effect=require_running),patch.object(m,"prove",side_effect=prove):
+        with patch.object(m.time,"sleep",return_value=None),patch.object(m.time,"time",return_value=1797355651-1 if fault=="cutoff" else 1797355651+1),patch.object(m,"load_pair",return_value=pair),patch.object(m,"public_deep",side_effect=health),patch.object(m,"require_running",side_effect=require_running),patch.object(m,"prove",side_effect=prove):
             try:
                 receipt=m.run(plan,w1 if fault=="wrong-version" else old,a,b)
                 assert not fault and receipt["worker"]==w1
@@ -74,9 +74,9 @@ def trial(fault=None):
                 assert fault
     return state,calls
 
-assert trial()[1]==["health","running:6","upload:W0-D","upload:W-D","running:6","activate:2","paired:W0-D","running:2","activate:3","paired:W-D"]
+assert trial()[1]==["health","running:c","upload:W0-D","upload:W-D","running:c","activate:2","paired:W0-D","running:2","activate:3","paired:W-D"]
 assert trial("deep")[1]==["health"] * 5
-assert trial("no-running")[1]==["health","running:6"]
+assert trial("no-running")[1]==["health","running:c"]
 assert trial("cutoff")[1]==[]
 assert trial("wrong-version")[1]==[]
 s,c=trial("W0-D")

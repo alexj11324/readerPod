@@ -42,19 +42,21 @@ jobs:
         run: |
           set -euo pipefail
           test "$BUILD_RUN" = 49464130205
-          test "$CURRENT_WORKER" = 6bfb8d3b-1eef-4c58-89de-7a1d3172e409
+          test "$CURRENT_WORKER" = c8e3e9ff-ad16-48b9-beb8-1268a7734f53
           IMAGE_SOURCE=d1448d53e4af99747726d2477418f61487f39610
           W0=8a8f1b0c6349569facfc5d432446314191f5a36e
           git merge-base --is-ancestor "$IMAGE_SOURCE" "$GITHUB_SHA"
           git merge-base --is-ancestor "$W0" "$IMAGE_SOURCE"
-          # Keep the original image build and W0 provenance below, but roll back
-          # only to the *serving* d144 Worker, never to that older stock bridge.
-          DEPLOYED_SOURCE=c81c9629c73a707a677cd4ff58706e55ac9ddec6
+          # The image source is unchanged; the last verified Worker includes
+          # the catalog byte-count guard. Preserve that Worker on rollback.
+          DEPLOYED_SOURCE=c9407425f6406ee68fecf7b72bfecd411d28e7e7
           git merge-base --is-ancestor "$DEPLOYED_SOURCE" "$GITHUB_SHA"
-          git diff --quiet "$IMAGE_SOURCE" "$DEPLOYED_SOURCE" -- backend infra
+          git merge-base --is-ancestor "$IMAGE_SOURCE" "$DEPLOYED_SOURCE"
+          git diff --quiet "$IMAGE_SOURCE" "$DEPLOYED_SOURCE" -- backend
           git diff --quiet "$IMAGE_SOURCE" "$GITHUB_SHA" -- backend
-          test "$(git rev-parse "$GITHUB_SHA:infra")" = 343e9366c8266745a3dfcbbfa5508f43c9a65c1e
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49468900772" | jq -e --arg sha "$DEPLOYED_SOURCE" '
+          test "$(git rev-parse "$DEPLOYED_SOURCE:infra")" = 343e9366c8266745a3dfcbbfa5508f43c9a65c1e
+          test "$(git rev-parse "$GITHUB_SHA:infra")" = bda4b8895ab0fd69f8b5dfe99fd0e7b355fe7104
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49598048033" | jq -e --arg sha "$DEPLOYED_SOURCE" '
             .event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and
             .path==".github/workflows/resume-readerpod-worker.yml" and .conclusion=="success"' >/dev/null
           mkdir -m 700 .readerpod-resume
@@ -72,13 +74,16 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA&event=push&status=success" \
               | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | any(.head_sha==$sha and .conclusion=="success")' >/dev/null
           done
-          git worktree add --detach .readerpod-resume/w0 "$IMAGE_SOURCE"
+          git worktree add --detach .readerpod-resume/w0 "$DEPLOYED_SOURCE"
       - name: Install locked dependencies
         run: |
           set -euo pipefail
           (cd .readerpod-resume/w0/infra && npm ci --no-audit --no-fund)
           (cd infra && npm ci --no-audit --no-fund)
           python -m pip install -e backend
+      - name: Exercise native R2 metadata and Discover schedule with an isolated local bucket
+        run: |
+          npm exec --yes --package=wrangler@4.173.1 --call 'node infra/scripts/check-reading-catalog-r2.mjs "$(command -v wrangler)"'
       - name: Refuse stale or locally changed release sources
         env:
           GH_TOKEN: ${{ github.token }}
