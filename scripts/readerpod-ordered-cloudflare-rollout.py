@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Held protected ReaderPod default-scheduler orchestration; never apply implicitly."""
-import argparse,json,os,re,secrets,sys,time,urllib.error,urllib.request
+import argparse,json,os,re,secrets,urllib.error,urllib.request
 from datetime import datetime
 from pathlib import Path
 import importlib.util
@@ -21,6 +21,21 @@ def require(p,m):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*a,**k):return None
 
+def latest_worker_inventory(envelope):
+    """Cloudflare's documented first raw deployment is the actively serving one."""
+    paging=envelope.get("result_info") or {}
+    rows=envelope.get("result",{}).get("deployments")
+    total=paging.get("total_count")
+    require(type(total) is int and total >= 1 and not paging.get("cursor") and
+            all(type(paging.get(k)) is int and paging[k] == 1 for k in ("page","per_page","count")) and
+            type(paging.get("total_pages")) is int and paging["total_pages"] == total and
+            isinstance(rows,list) and len(rows) == 1 and isinstance(rows[0],dict) and
+            isinstance(rows[0].get("id"),str) and gate.VERSION.fullmatch(rows[0]["id"]),
+            "missing authoritative Worker active deployment page")
+    # The rest of the paginated records are history, not fleet or rollback authority.
+    active_deployment(rows)
+    return {"deployments":rows}
+
 def cf(method,path,body=None):
     require(method in ("GET","POST") and path.startswith("/"),"unsupported CF method/path")
     require(not any(x in path for x in ("..","?","#","\r","\n")),"invalid API path")
@@ -31,7 +46,9 @@ def cf(method,path,body=None):
     if method=="POST":require(len(tail)==5 and tail[4]=="rollouts","mutations limited to scoped Container scheduler")
     token=os.environ.get("CLOUDFLARE_API_TOKEN","")
     require(token and "\n" not in token and "\r" not in token,"missing protected operator token")
-    req=urllib.request.Request(APIPREFIX+path,data=json.dumps(body).encode() if body is not None else None,
+    worker_current=method=="GET" and path==f"/workers/scripts/{WORKER}/deployments"
+    query="?page=1&per_page=1" if worker_current else ""
+    req=urllib.request.Request(APIPREFIX+path+query,data=json.dumps(body).encode() if body is not None else None,
        headers={"Authorization":"Bearer "+token,"Accept":"application/json","Content-Type":"application/json"},
        method=method)
     try:
@@ -43,6 +60,8 @@ def cf(method,path,body=None):
     require(len(raw)<=2_000_000,"unbounded CF inventory")
     d=json.loads(raw)
     require(d.get("success") is True,"CF did not accept scoped call")
+    if worker_current:
+        return latest_worker_inventory(d)
     paging=d.get("result_info") or {}
     require(paging.get("total_pages",1)<=1 and not paging.get("cursor"),"must implement full inventory before mutation")
     return d["result"]
@@ -143,6 +162,17 @@ def selftest():
     application={"id":cid,"name":APP,"scheduling_policy":"default","configuration":{"image":IMAGE_PREFIX+digest}}
     deployment={"created_on":"2026-12-14T10:44:22.087491Z","versions":[{"version_id":w0,"percentage":100}]}
     old_deployment={"created_on":"2026-12-13T02:12:47Z","versions":[{"version_id":"1"*32,"percentage":100}]}
+    only={**deployment,"id":"f53c3292-cf08-4e41-bd99-8f38a0c8528f"}
+    page={"page":1,"per_page":1,"count":1,"total_count":202,"total_pages":202}
+    envelope={"result":{"deployments":[only]},"result_info":page}
+    assert latest_worker_inventory(envelope)["deployments"] == [only]
+    for malformed in ({**envelope,"result_info":{**page,"page":2}},
+                      {**envelope,"result_info":{**page,"total_pages":201}},
+                      {**envelope,"result_info":{**page,"cursor":"unexpected"}},
+                      {**envelope,"result":{"deployments":[]}},
+                      {**envelope,"result":{"deployments":[{**only,"id":"unverified"}]}}):
+        try:latest_worker_inventory(malformed);assert False
+        except Fatal:pass
     assert active_deployment([deployment, old_deployment]) == deployment
     assert active_deployment([old_deployment, deployment]) == deployment
     try:active_deployment([deployment, deployment]);assert False
