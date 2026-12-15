@@ -143,6 +143,7 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Protected ReaderPod Worker inventory offline gate
+        working-directory: .
         run: python -B scripts/readerpod-ordered-cloudflare-rollout.py self-test
       - name: Ruff lint
         run: ruff check .
