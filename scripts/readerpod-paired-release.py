@@ -1,4 +1,5 @@
 """Run the reviewed release as one process so its diagnostic signer never leaves RAM."""
+from enum import StrEnum
 from pathlib import Path
 import argparse
 import importlib.util
@@ -23,27 +24,129 @@ def need(ok, message):
     if not ok:
         raise RuntimeError(message)
 
+class Reason(StrEnum):
+    FAILED = "operation_failed"
+    TIMEOUT = "timeout"
+    NETWORK = "network_unavailable"
+    JSON = "invalid_json"
+    SHAPE = "invalid_shape"
+    SCOPE = "scope_mismatch"
+    POSITION = "serving_position_mismatch"
+    COMPETING = "competing_rollout"
+    RECEIPT = "invalid_control_receipt"
+    UNCHANGED = "rollback_not_owned"
+    PROBE_PRIVATE = "proof_not_private"
+    PROBE_401 = "proof_http_401"
+    PROBE_403 = "proof_http_403"
+    PROBE_404 = "proof_http_404"
+    PROBE_409 = "proof_http_409"
+    PROBE_429 = "proof_http_429"
+    PROBE_503 = "proof_http_503"
+    PROBE_EDGE_TRANSIENT = "proof_http_edge_transient"
+    PROBE_5XX = "proof_http_5xx"
+    PROBE_HTTP = "proof_http_other"
+    PROBE_NONCE = "proof_nonce_mismatch"
+    PROBE_PAIR = "proof_artifact_schema_or_nonce_mismatch"
+    FLEET = "running_digest_not_proven"
+    WRANGLER = "wrangler_operation_failed"
+
+
+class ReleaseStepError(RuntimeError):
+    def __init__(self, reason: Reason, latest: Reason | None = None):
+        self.reason, self.latest = reason, latest
+        super().__init__(reason.value)
+
+
+def step_need(condition, reason):
+    if not condition:
+        raise ReleaseStepError(reason)
+
+
+def safe_reason(error):
+    if isinstance(error, ReleaseStepError):
+        return error.reason
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        return Reason.TIMEOUT
+    if isinstance(error, urllib.error.URLError):
+        return Reason.TIMEOUT if isinstance(error.reason, TimeoutError) else Reason.NETWORK
+    if isinstance(error, ConnectionError):
+        return Reason.NETWORK
+    if isinstance(error, json.JSONDecodeError):
+        return Reason.JSON
+    if isinstance(error, (KeyError, TypeError)):
+        return Reason.SHAPE
+    # Static literals emitted by the in-repository gate; never use the matched text as output.
+    if type(error) is ValueError and error.args:
+        return {
+            "nonce/protocol/actual Django build/schema mismatch": Reason.PROBE_PAIR,
+            "container fleet not yet converged or no running digest proof": Reason.FLEET,
+            "running image identity unverified": Reason.FLEET,
+            "unexpected Worker carries traffic": Reason.POSITION,
+            "unexpected configured Container digest": Reason.POSITION,
+        }.get(error.args[0], Reason.FAILED) if isinstance(error.args[0], str) else Reason.FAILED
+    return Reason.FAILED
+
+
+def proof_http(status):
+    return {
+        401: Reason.PROBE_401, 403: Reason.PROBE_403, 404: Reason.PROBE_404,
+        409: Reason.PROBE_409, 429: Reason.PROBE_429, 503: Reason.PROBE_503,
+        **dict.fromkeys((502, 504, 522, 523, 524), Reason.PROBE_EDGE_TRANSIENT),
+    }.get(status, Reason.PROBE_5XX if 500 <= status <= 599 else Reason.PROBE_HTTP)
+
+
+class Stage(StrEnum):
+    INITIALIZE = "initialize_controller"
+    PREFLIGHT = "protected_preflight"
+    INCUMBENT = "incumbent_position"
+    SIGNER = "initialize_signer"
+    RENDER = "render_candidate"
+    UPLOAD = "upload_candidate_worker"
+    PRE_CONTAINER = "pre_container_position"
+    APPLY = "apply_django"
+    CONVERGE = "converge_django"
+    PRE_ACTIVATE = "pre_worker_position"
+    ACTIVATE = "activate_worker"
+    ACTIVE = "verify_serving_position"
+    PAIR = "verify_signed_pair"
+    SNAPSHOT = "rollback_snapshot"
+    RESTORE_WORKER = "restore_worker"
+    CHECK_WORKER = "verify_restored_worker"
+    RESTORE_IMAGE = "restore_django"
+    WAIT_IMAGE = "converge_restored_django"
+    CHECK_IMAGE = "verify_restored_position"
+    DEEP = "prove_restored_deep_readiness"
+
+
+def direct_failure(stage, first, latest=None, rollback="not_needed"):
+    final = f" latest_reason={latest.value}" if latest is not None else ""
+    return DirectReleaseHold(
+        f"direct release held; stage={stage.value} reason={first.value}{final} "
+        f"rollback={rollback}; no schema mutation was attempted"
+    )
+
+
 def signed_proof(signer, phase, worker, nonce, gate):
     url, checked, ticket = signer.next_request(phase, worker, nonce=nonce)
-    need(checked == nonce, "nonce is not current")
+    step_need(checked == nonce, Reason.PROBE_NONCE)
     request = urllib.request.Request(url, headers={
         "X-ReaderPod-Release-Ticket": ticket, "User-Agent": OPERATOR_USER_AGENT, "Accept": "application/json",
     })
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), gate.NoRedirect())
     try:
         with opener.open(request, timeout=18) as response:
-            need(response.status == 200 and response.headers.get("Cache-Control") == "private, no-store", "private receipt missing")
+            step_need(response.status == 200 and response.headers.get("Cache-Control") == "private, no-store", Reason.PROBE_PRIVATE)
             data = response.read(4097)
-            need(len(data) <= 4096, "oversize private receipt")
+            step_need(len(data) <= 4096, Reason.SHAPE)
             return json.loads(data)
     except urllib.error.HTTPError as error:
-        raise RuntimeError("private release receipt not ready: HTTP "+str(error.code)) from None
+        raise ReleaseStepError(proof_http(error.code)) from None
 
 def check_position(gate, plan, worker, digest):
     snap = gate.snapshot(gate.cf)
-    need(snap["worker_version"] == worker and snap["app_path"] == plan["app_path"] and
+    step_need(snap["worker_version"] == worker and snap["app_path"] == plan["app_path"] and
          snap["container_image"] == gate.IMAGE_PREFIX + digest and snap["active_rollout_id"] is None,
-         "unexpected serving Worker, image, rollout or application")
+         Reason.POSITION)
 
 def rendered(infra, actor_vars, phase, signer, digest, gate):
     path = infra / "wrangler.jsonc"
@@ -68,7 +171,7 @@ def command(infra, args, *, output=None):
     p = subprocess.run(["npm", "exec", "--yes", "--package=wrangler@4.173.1", "--", "wrangler", *args],
                        cwd=infra, env=env, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=100, check=False)
-    need(p.returncode == 0, "pinned Wrangler operation failed")
+    step_need(p.returncode == 0, Reason.WRANGLER)
 
 def upload(infra, config, gate):
     with tempfile.TemporaryDirectory(prefix="readerpod-upload-") as pickup:
@@ -87,16 +190,31 @@ def upload(infra, config, gate):
 def activate(infra, worker):
     command(infra, ["versions", "deploy", worker+"@100%", "--yes"])
 
-def pair(gate, plan, signer, phase, worker):
+DIRECT_PROOF_TRANSIENT = frozenset({
+    Reason.TIMEOUT, Reason.NETWORK, Reason.PROBE_429, Reason.PROBE_EDGE_TRANSIENT,
+})
+
+
+def pair(gate, plan, signer, phase, worker, *, direct=False):
     expected = {**plan, "worker_version": worker, "container_digest": plan["to_digest"]}
+    first = None
     for attempt in range(7):
         try:
+            if direct and attempt:
+                check_position(gate,plan,worker,plan["to_digest"])
             return gate.verify(expected, probe=lambda nonce: signed_proof(signer, phase, worker, nonce, gate))
-        except (RuntimeError, ValueError):
-            if attempt == 6:
-                break
+        except (RuntimeError, ValueError, OSError) as error:
+            # Preserve the older paired controller's original timeout/network semantics.
+            if not direct and not isinstance(error, (RuntimeError, ValueError)):
+                raise
+            latest = safe_reason(error)
+            if first is None:
+                first = latest
+            # A private 503 also represents an explicit build/schema rejection.
+            # Do not assume propagation or retry that ambiguous status.
+            if attempt == 6 or (direct and latest not in DIRECT_PROOF_TRANSIENT):
+                raise ReleaseStepError(first, latest) from None
             time.sleep(8)
-    raise RuntimeError("new exact same-source Worker and Django pair did not prove ready")
 
 PRELAUNCH_INCUMBENT = "bc037095-0b54-4ef3-abe3-183ffde0f0e4"
 PRELAUNCH_SOURCE = "13712596d91f66f28e3ddab3b3b4bf6d8ee5cb26"
@@ -112,11 +230,11 @@ def wait_container(gate, plan, worker, image, rollout, seconds=210):
              current["container_image"] in {gate.IMAGE_PREFIX + plan["from_digest"],
                                             gate.IMAGE_PREFIX + plan["to_digest"]},
              "unexpected rollout position")
-        need(current["active_rollout_id"] in (None,rollout), "another rollout owns convergence")
+        step_need(current["active_rollout_id"] in (None,rollout), Reason.COMPETING)
         if current["active_rollout_id"] is None and current["container_image"] == gate.IMAGE_PREFIX + image:
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError("known image did not converge inside the release window")
+            raise ReleaseStepError(Reason.TIMEOUT)
         time.sleep(5)
 
 
@@ -131,49 +249,86 @@ def prove_restored_incumbent(gate,plan,worker,digest):
     probe.require_running(gate,{**plan,"to_digest":digest},worker)
 
 
+class DirectReleaseHold(RuntimeError):
+    pass
+
+
 def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
-    gate = load_gate()
-    need(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == "refs/heads/main" and
-         os.environ.get("READERPOD_PROTECTED_RELEASE") == "production-approved" and
-         os.environ.get("READERPOD_PRELAUNCH_DIRECT") == "explicitly-approved" and
-         plan["source"] == os.environ.get("GITHUB_SHA") and plan["change_id"] == change,
-         "not the reviewed protected prelaunch release")
-    old, d0, d1 = plan["original_worker"],plan["from_digest"],plan["to_digest"]
-    need(old == PRELAUNCH_INCUMBENT and plan["w0_source"] == PRELAUNCH_SOURCE and d0 == PRELAUNCH_OLD_IMAGE and
-         d1 != d0 and gate.gate.DIGEST.fullmatch(d1) and time.time() >= PRELAUNCH_PREVIOUS_TICKET_EXPIRY and
-         re.fullmatch(r"sha256:[a-f0-9]{64}",plan["migration_leaf_digest"]),
-         "unverified direct predecessor, artifact, schema or ticket expiry")
-    base = json.loads((incumbent_infra / "wrangler.jsonc").read_text())["vars"]
-    need(base["CLERK_ISSUER"].endswith(".clerk.accounts.dev"), "release must preserve existing issuer")
-    check_position(gate,plan,old,d0)
-    with ReleaseSigner(gate.OPERATOR_HOST,plan["source"],plan["artifact_id"],timeout_seconds=1200) as signer:
-        w1 = upload(w1_infra,rendered(w1_infra,base,"W-D",signer,d1,gate),gate)
+    try:
+        stage = Stage.INITIALIZE
+        gate = load_gate()
+        stage = Stage.PREFLIGHT
+        need(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == "refs/heads/main" and
+             os.environ.get("READERPOD_PROTECTED_RELEASE") == "production-approved" and
+             os.environ.get("READERPOD_PRELAUNCH_DIRECT") == "explicitly-approved" and
+             plan["source"] == os.environ.get("GITHUB_SHA") and plan["change_id"] == change,
+             "not the reviewed protected prelaunch release")
+        old, d0, d1 = plan["original_worker"],plan["from_digest"],plan["to_digest"]
+        need(old == PRELAUNCH_INCUMBENT and plan["w0_source"] == PRELAUNCH_SOURCE and d0 == PRELAUNCH_OLD_IMAGE and
+             d1 != d0 and gate.gate.DIGEST.fullmatch(d1) and time.time() >= PRELAUNCH_PREVIOUS_TICKET_EXPIRY and
+             re.fullmatch(r"sha256:[a-f0-9]{64}",plan["migration_leaf_digest"]),
+             "unverified direct predecessor, artifact, schema or ticket expiry")
+        base = json.loads((incumbent_infra / "wrangler.jsonc").read_text())["vars"]
+        need(base["CLERK_ISSUER"].endswith(".clerk.accounts.dev"), "release must preserve existing issuer")
+        stage = Stage.INCUMBENT
         check_position(gate,plan,old,d0)
-        known_rollout = None
-        try:
-            known_rollout = gate.apply(change,{**plan,"expected_worker_in_phase":old},"django-first")
-            need(gate.gate.VERSION.fullmatch(known_rollout.get("rollout_id","")), "missing direct image receipt")
-            wait_container(gate,plan,old,d1,known_rollout["rollout_id"])
-            check_position(gate,plan,old,d1)
-            activate(w1_infra,w1)
-            check_position(gate,plan,w1,d1)
-            return pair(gate,plan,signer,"W-D",w1)
-        except Exception:
-            state=gate.snapshot(gate.cf)
-            known = isinstance(known_rollout,dict) and gate.gate.VERSION.fullmatch(known_rollout.get("rollout_id",""))
-            if (known and state["app_path"]==plan["app_path"] and state["active_rollout_id"] is None and
-                    state["container_image"]==gate.IMAGE_PREFIX+d1 and state["worker_version"] in (old,w1)):
-                if state["worker_version"]==w1:
-                    activate(incumbent_infra,old)
+        stage = Stage.SIGNER
+        with ReleaseSigner(gate.OPERATOR_HOST,plan["source"],plan["artifact_id"],timeout_seconds=1200) as signer:
+            stage = Stage.RENDER
+            candidate = rendered(w1_infra,base,"W-D",signer,d1,gate)
+            stage = Stage.UPLOAD
+            w1 = upload(w1_infra,candidate,gate)
+            stage = Stage.PRE_CONTAINER
+            check_position(gate,plan,old,d0)
+            known_rollout = None
+            try:
+                stage = Stage.APPLY
+                known_rollout = gate.apply(change,{**plan,"expected_worker_in_phase":old},"django-first")
+                step_need(gate.gate.VERSION.fullmatch(known_rollout.get("rollout_id","")), Reason.RECEIPT)
+                stage = Stage.CONVERGE
+                wait_container(gate,plan,old,d1,known_rollout["rollout_id"])
+                stage = Stage.PRE_ACTIVATE
                 check_position(gate,plan,old,d1)
-                reverse={**plan,"from_digest":d1,"to_digest":d0,"expected_worker_in_phase":old}
-                receipt=gate.apply(change,reverse,"rollback-django")
-                need(gate.gate.VERSION.fullmatch(receipt.get("rollout_id","")), "missing rollback receipt")
-                wait_container(gate,plan,old,d0,receipt["rollout_id"])
-                check_position(gate,plan,old,d0)
-                prove_restored_incumbent(gate,plan,old,d0)
-                print("Restored exact incumbent Worker and running Django; deep readiness passed",flush=True)
-            raise RuntimeError("direct release held; no schema mutation was attempted") from None
+                stage = Stage.ACTIVATE
+                activate(w1_infra,w1)
+                stage = Stage.ACTIVE
+                check_position(gate,plan,w1,d1)
+                stage = Stage.PAIR
+                return pair(gate,plan,signer,"W-D",w1,direct=True)
+            except Exception as forward:
+                first = safe_reason(forward)
+                latest = forward.latest if isinstance(forward, ReleaseStepError) else None
+                rstage = Stage.SNAPSHOT
+                outcome = Reason.UNCHANGED.value
+                try:
+                    state=gate.snapshot(gate.cf)
+                    known = isinstance(known_rollout,dict) and gate.gate.VERSION.fullmatch(known_rollout.get("rollout_id",""))
+                    if (known and state["app_path"]==plan["app_path"] and state["active_rollout_id"] is None and
+                            state["container_image"]==gate.IMAGE_PREFIX+d1 and state["worker_version"] in (old,w1)):
+                        if state["worker_version"]==w1:
+                            rstage = Stage.RESTORE_WORKER
+                            activate(incumbent_infra,old)
+                        rstage = Stage.CHECK_WORKER
+                        check_position(gate,plan,old,d1)
+                        reverse={**plan,"from_digest":d1,"to_digest":d0,"expected_worker_in_phase":old}
+                        rstage = Stage.RESTORE_IMAGE
+                        receipt=gate.apply(change,reverse,"rollback-django")
+                        step_need(gate.gate.VERSION.fullmatch(receipt.get("rollout_id","")), Reason.RECEIPT)
+                        rstage = Stage.WAIT_IMAGE
+                        wait_container(gate,plan,old,d0,receipt["rollout_id"])
+                        rstage = Stage.CHECK_IMAGE
+                        check_position(gate,plan,old,d0)
+                        rstage = Stage.DEEP
+                        prove_restored_incumbent(gate,plan,old,d0)
+                        outcome = "exact_incumbent_deep_ready"
+                        print("Restored exact incumbent Worker and running Django; deep readiness passed",flush=True)
+                except Exception as recovery:
+                    outcome = f"failed rollback_stage={rstage.value} rollback_reason={safe_reason(recovery).value}"
+                raise direct_failure(stage, first, latest, outcome) from None
+    except DirectReleaseHold:
+        raise
+    except Exception as error:
+        raise direct_failure(stage, safe_reason(error)) from None
 
 
 def run(plan, change, w0_infra, w1_infra, migrate):
