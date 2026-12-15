@@ -1,0 +1,82 @@
+name: ReaderPod resume paired Worker only
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful build for the already-serving Django OCI
+        required: true
+        type: string
+      current_worker:
+        description: Verified compatible Worker currently at 100%
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: deploy-cloudflare-production
+  cancel-in-progress: false
+jobs:
+  resume:
+    if: github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    environment: production
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      - name: Verify reviewed source, existing image and exact CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run_id }}
+          CURRENT_WORKER: ${{ inputs.current_worker }}
+        run: |
+          set -euo pipefail
+          test "$BUILD_RUN" = 49464130205
+          test "$CURRENT_WORKER" = b3fa31a5-6cad-4d03-81b4-78d778f78d1d
+          IMAGE_SOURCE=d1448d53e4af99747726d2477418f61487f39610
+          W0=8a8f1b0c6349569facfc5d432446314191f5a36e
+          git merge-base --is-ancestor "$IMAGE_SOURCE" "$GITHUB_SHA"
+          git merge-base --is-ancestor "$W0" "$IMAGE_SOURCE"
+          git diff --quiet "$IMAGE_SOURCE" "$GITHUB_SHA" -- backend infra
+          mkdir -m 700 .readerpod-resume
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" > .readerpod-resume/build.json
+          jq -e --arg sha "$IMAGE_SOURCE" '.event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and .path==".github/workflows/build-readerpod-release.yml" and .conclusion=="success"' .readerpod-resume/build.json >/dev/null
+          gh run download "$BUILD_RUN" --name readerpod-paired-release-manifest --dir .readerpod-resume
+          jq -e --arg source "$IMAGE_SOURCE" --arg w0 "$W0" '
+            .source==$source and .w0_source==$w0 and
+            .change_id=="RPOD-258-20261215" and .original_worker=="35e40fa1-c85a-446d-8bea-0d74f191f4d3" and
+            .app_path=="/containers/applications/a03c8db2-aa89-47ab-939a-b02854a3196d" and
+            .from_digest=="sha256:30f2f54552665564c434732f0278c4582c6be6b73b4df9286b24bd1c3c514d8d" and
+            .to_digest=="sha256:1ed233ac1d4dc79ecbcde1a488ef822c7a13d45158f2c42b65385d835ba44868"
+          ' .readerpod-resume/manifest.json >/dev/null
+          for workflow in backend-ci.yml security-ci.yml; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA&event=push&status=success" \
+              | jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | any(.head_sha==$sha and .conclusion=="success")' >/dev/null
+          done
+          git worktree add --detach .readerpod-resume/w0 "$W0"
+      - name: Install locked dependencies
+        run: |
+          set -euo pipefail
+          (cd .readerpod-resume/w0/infra && npm ci --no-audit --no-fund)
+          (cd infra && npm ci --no-audit --no-fund)
+          python -m pip install -e backend
+      - name: Refresh only stock Worker proof, then activate exact W1
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: d8f6630c7869111a5139bc5ed4d24ace
+          READERPOD_PROTECTED_RELEASE: production-approved
+          CURRENT_WORKER: ${{ inputs.current_worker }}
+        run: |
+          set -euo pipefail
+          python scripts/readerpod-resume-worker.py --manifest .readerpod-resume/manifest.json \
+            --current-worker "$CURRENT_WORKER" --w0-infra .readerpod-resume/w0/infra --w1-infra infra
