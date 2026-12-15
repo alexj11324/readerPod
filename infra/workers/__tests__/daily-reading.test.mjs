@@ -7,7 +7,7 @@ import { DISCOVER_CATALOG_R2_KEY } from "../discover-metadata.ts";
 import { PUBLISHED_READING_KEY, READING_TTL, readingKey, readingFilter, firstPartyArticle, readingDigest } from "../public-reading.ts";
 import { handleWebExtract } from "../extract.ts";
 import { canReadLink } from "../reading-catalog.ts";
-import worker from "../index.ts";
+import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 
 const day = new Date().toISOString().slice(0,10);
 const now = new Date().toISOString();
@@ -143,6 +143,7 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
       assert.equal(init.redirect,"manual");
       const r=JSON.parse(init.body);
       pages.push(r);
+      if(r.lane==="verify" && f.verifyTimeout)throw new DOMException("local proof timeout","TimeoutError");
       if(history[r.lane]===null || (r.lane==="verify" && f.verifyDown))return new Response(null,{status:503});
       const rows=r.lane==="verify"?Object.values(history).flat().filter(x=>x&&r.ids.includes(x.id)):history[r.lane];
       const next = {priority:f.cursor, recent:f.recentCursor};
@@ -2738,17 +2739,18 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   const open=async item=>(await handleWebExtract(new Request("https://api.example/v1/extract",{
     method:"POST",body:JSON.stringify({url:item.canonical_url,context:"discover"}),
   }),f.env)).status;
-  const display=async(expected)=>{
+  const display=async(expected,sectionExpected=expected)=>{
     for(const path of ["feed","sections/top_picks?limit=8"]){
+      const expectedRows=path==="feed"?expected:sectionExpected;
       const response=await worker.fetch(new Request("https://api.example/v1/discover/"+path),f.env,context);
-      if(!expected){
+      if(!expectedRows){
         assert.equal(response.status,503);
         continue;
       }
       assert.equal(response.status,200);
       const data=await response.json();
       const rows=data.sections?.flatMap(s=>s.cards)??data.cards;
-      assert.deepEqual([...new Set(rows.map(r=>r.canonical_url))].sort(),expected.map(r=>r.canonical_url).sort());
+      assert.deepEqual([...new Set(rows.map(r=>r.canonical_url))].sort(),expectedRows.map(r=>r.canonical_url).sort());
     }
   };
   await display([daily,imported]);
@@ -2784,17 +2786,21 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   const previousDay=f.snapshot.daily_run_date;
   f.snapshot.daily_run_date=new Date(Date.now()+86400_000).toISOString().slice(0,10);
   await f.save();
-  await display([imported]);
+  await display([imported],null);
   await signed([],[imported]);
   await signed([imported],null);
   await signed([daily,imported],[]);
   assert.equal(await open(daily),503);
   assert.equal(await open(imported),200);
+  f.directory.is_withdrawn=true;
+  await display([imported]);
+  assert.equal(await open(daily),404);
+  f.directory.is_withdrawn=false;
   f.verifyDown=true;
   await display(null);
   f.snapshot.daily_run_date=previousDay;
   await f.save();
-  await display([daily]);
+  await display([daily],null);
   await signed([daily],null);
   assert.equal(await open(imported),503);
   assert.equal(await open(daily),200);
@@ -2805,4 +2811,117 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   await signed([imported],[]);
   assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
   assert.deepEqual(count(),baseline);
+});
+
+for (const scope of ["guest Edge","signed Edge","signed PG"])
+test("Section continuation honors the examined page's authority: " + scope, async t=>{
+  const f=await setup(t,["first-one","first-two","old-daily"]);
+  f.items[2].published_at="2021-03-04T00:00:00Z";
+  await f.save();
+  const pg=article("old-imported",{published_at:"2020-03-04T00:00:00Z"});
+  f.history.archive.push(pg);
+  await f.start();
+  await f.drain();
+  const release=await f.read(PUBLISHED_READING_KEY);
+  assert.equal(release.items.length,4);
+  const qualified=release.items.find(i=>i.catalog_source_id && i.canonical_url===pg.canonical_url);
+  assert.ok(qualified);
+  const ordered=buildSectionItems("top_picks",release.items,{
+    nowMs:Date.now(),preferredTopics:new Set(),profile:null,
+  }).map(row=>row.item);
+  assert.deepEqual(new Set(ordered.slice(2).map(i=>i.canonical_url)),
+    new Set([f.items[2].canonical_url,pg.canonical_url]),"last page contains both authorities");
+  const policy={"X-ReaderPod-Discover-Policy":"completed-v3"};
+  const pgCursor="pg.1.0123456789abcdef01234567.2";
+  const slug=scope==="signed PG"?"for_you":"top_picks";
+  const auth=scope==="guest Edge"?{}:{Authorization:"Bearer fixture-read"};
+  try {
+    setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-read",sub:"owner_fixture"}));
+    setContainerFetchForTests(async req=>{
+      const endpoint=new URL(req.url);
+      if(scope==="signed Edge"){
+        assert.equal(endpoint.pathname,"/v1/discover/sections/top_picks");
+        assert.equal(req.headers.get("X-ReaderPod-Discover-Projection"),"completed");
+        return new Response(null,{status:204,headers:{...policy,"X-ReaderPod-Discover-Completed-V3":"-"}});
+      }
+      assert.equal(scope,"signed PG");
+      assert.equal(endpoint.pathname,"/v1/discover/sections/for_you");
+      const continuing=endpoint.searchParams.get("cursor");
+      assert.ok(!continuing||continuing===pgCursor);
+      return Response.json({cards:continuing?ordered.slice(2):ordered.slice(0,2),
+        next_cursor:continuing?null:pgCursor},{headers:policy});
+    });
+    const visit=cursor=>worker.fetch(new Request("https://api.example/v1/discover/sections/"+slug+"?limit=2"+
+      (cursor?"&cursor="+encodeURIComponent(cursor):""),{headers:auth}),f.env,context);
+    const first=await visit();
+    assert.equal(first.status,200);
+    const prefix=await first.json();
+    assert.equal(prefix.cards.length,2);
+    const cursor=prefix.next_cursor;
+    assert.ok(cursor);
+    const complete=async expected=>{
+      const response=await visit(cursor);
+      assert.equal(response.status,200);
+      const body=await response.json();
+      assert.equal(body.next_cursor,null);
+      if(scope!=="guest Edge")assert.equal(body.continuation_state,"end");
+      const current=body.cards.map(c=>c.canonical_url);
+      assert.deepEqual(new Set(current),new Set(expected));
+      assert.equal(new Set([...prefix.cards.map(c=>c.canonical_url),...current]).size,2+expected.length);
+    };
+    f.verifyTimeout=true;
+    const interrupted=await visit(cursor);
+    assert.equal(interrupted.status,503);
+    assert.equal(interrupted.headers.get("Cache-Control"),"private, no-store");
+    assert.equal(interrupted.headers.get("Vary"),"Authorization");
+    assert.deepEqual(await interrupted.json(),{code:"section_unavailable"});
+    f.verifyTimeout=false;
+    await complete([f.items[2].canonical_url,pg.canonical_url]);
+    f.history.archive.length=0; // authoritative absence, not a transport error
+    await complete([f.items[2].canonical_url]);
+  } finally {
+    setClerkJwtVerifierForTests(null);
+    setContainerFetchForTests(null);
+  }
+});
+
+for (const signed of [false,true])
+test("Related never reports a partial authority check as complete: signed=" + signed, async t=>{
+  const f=await setup(t,["related-daily"]);
+  const pg=article("related-imported",{published_at:"2020-03-04T00:00:00Z"});
+  f.history.archive.push(pg);
+  await f.start();
+  await f.drain();
+  const release=await f.read(PUBLISHED_READING_KEY);
+  assert.deepEqual(new Set(release.items.map(i=>i.canonical_url)),new Set([f.items[0].canonical_url,pg.canonical_url]));
+  const visit=()=>worker.fetch(new Request("https://api.example/v1/discover/related?topics=science&limit=6",{
+    headers:signed?{Authorization:"Bearer fixture-read"}:{},
+  }),f.env,context);
+  const choose=async expected=>{
+    const response=await visit();
+    assert.equal(response.status,200);
+    const {cards}=await response.json();
+    assert.deepEqual(new Set(cards.map(c=>c.canonical_url)),new Set(expected));
+  };
+  try {
+    setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-read",sub:"owner_fixture"}));
+    setContainerFetchForTests(async req=>{
+      assert.equal(new URL(req.url).pathname,"/v1/discover/related");
+      return Response.json({cards:release.items},{headers:{"X-ReaderPod-Discover-Policy":"completed-v3"}});
+    });
+    await choose([f.items[0].canonical_url,pg.canonical_url]);
+    f.verifyTimeout=true;
+    const interrupted=await visit();
+    assert.equal(interrupted.status,503);
+    assert.equal(interrupted.headers.get("Cache-Control"),"private, no-store");
+    assert.equal(interrupted.headers.get("Vary"),"Authorization");
+    assert.deepEqual(await interrupted.json(),{code:"discover_selection_unavailable"});
+    f.verifyTimeout=false;
+    await choose([f.items[0].canonical_url,pg.canonical_url]);
+    f.history.archive.length=0;
+    await choose([f.items[0].canonical_url]);
+  } finally {
+    setClerkJwtVerifierForTests(null);
+    setContainerFetchForTests(null);
+  }
 });

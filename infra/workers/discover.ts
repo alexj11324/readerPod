@@ -1,4 +1,4 @@
-import { bodyAuthority, canCheckTogether, servingAuthority } from "./serving-authority";
+import { bodyAuthority, canCheckTogether, servingAuthority, wholeWindowAuthority } from "./serving-authority";
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain } from "./publication-index";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
@@ -6254,9 +6254,9 @@ export async function handleDiscoverSectionPage(
   const continuation = hasMore ? prefix + ((checked?.start ?? 0) + next) : checked?.scan ?? null;
   const meta = SECTION_METADATA[slug];
 
-  // Advance by the exact examined span even if a freshly revoked row
-  // cannot be rendered. Never reuse an earlier page as a replacement.
-  const clear = await servingAuthority(env, snapshot, pageItems.map(row => row.item));
+  // Advance by the exact examined span only after every remaining row can
+  // be resolved. A denial takes its place in the span; a timeout does not.
+  const clear = await wholeWindowAuthority(env, snapshot, pageItems.map(row => row.item));
   if (!clear) return privateSectionError();
   const cards = pageItems.filter(row => clear(row.item)).map((entry) =>
     toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
@@ -6413,7 +6413,7 @@ async function checkedProjectionFilter(
   env: DiscoverEnv, snapshot: DiscoverCatalogSnapshot, rows: Record<string, unknown>, eligible: ReadingFilter,
 ) {
   const selected = normalizeBackendDiscoverSectionPayload(rows, eligible);
-  const check = await servingAuthority(env, snapshot, selected.cards as DiscoverApiCardPayload[]);
+  const check = await wholeWindowAuthority(env, snapshot, selected.cards as DiscoverApiCardPayload[]);
   return check ? (card: DiscoverApiCardPayload) => eligible(card) && check(card) : null;
 }
 
@@ -6490,7 +6490,7 @@ export async function handleDiscoverRelated(
     topics,
     limit,
   }, hidden);
-  const check = await servingAuthority(env, snapshot, ranked);
+  const check = await wholeWindowAuthority(env, snapshot, ranked);
   if (!check) return selectionUnavailable();
   const relatedCards = ranked.filter(check);
   await Promise.all([
