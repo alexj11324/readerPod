@@ -65,6 +65,14 @@ jobs:
           cache: "npm"
           cache-dependency-path: "infra/package-lock.json"
 
+      - name: Refuse ordinary deployment for the release-readiness bridge
+        run: |
+          set -euo pipefail
+          if test -f infra/workers/release-readiness.ts; then
+            echo "::error::Release-readiness bridge requires the explicit Worker-only release phase; the ordinary job must not roll out or migrate Django."
+            exit 1
+          fi
+
       - name: Install Edge Worker dependencies
         working-directory: infra
         run: |
