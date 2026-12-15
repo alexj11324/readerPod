@@ -1,3 +1,4 @@
+import { servingFixture } from "./fixtures/serving-authority.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -3083,6 +3084,7 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     }));
     snapshot.automated = true;
     snapshot.run_completed_at = snapshot.generated_at;
+    const grant = servingFixture(snapshot.items);
     await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snapshot));
     if (mode === "exception" || mode === "timeout") {
       bucket.get = async () => {
@@ -3107,6 +3109,7 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
         : { objects: objects.slice(5), truncated: false };
     };
     const env = { CONTENT_BUCKET: bucket, DISCOVER_AUTOMATIC_READING: "true", DISCOVER_PUBLIC_READING: "true" };
+    Object.assign(env, grant.env);
     if (mode === "legacy" || ordinary.includes(mode)) Object.assign(env, {
       POSTHOG_PROJECT_TOKEN: "legacy-test", POSTHOG_HOST: "https://legacy.invalid",
     });
@@ -3140,6 +3143,7 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
           ? { personalization_state: "personalization_disabled" } : {}) }, { headers });
       });
       globalThis.fetch = async (url, init) => {
+        if (String(url).startsWith(grant.env.BACKEND_ORIGIN + "/")) return grant.verify(url, init);
         captured.push([String(url), JSON.parse(init.body)]);
         return new Response("PRIVATE-FIXTURE-legacy-error", { status: 429 });
       };
@@ -3970,6 +3974,8 @@ describe("D-A02 • review is not a user-specific threshold", () => {
     resetDiscoverCacheForTests();
     const bucket = makeMemoryR2Bucket();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(snap));
+    const reset = globalThis.fetch;
+    const grant = extras.DISCOVER_AUTOMATIC_READING === "true" ? servingFixture(snap.items) : null;
     if (extras.DISCOVER_AUTOMATIC_READING === "true") {
       const { readingKey, PUBLISHED_READING_KEY } = await import("../public-reading.ts");
       await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snap));
@@ -3995,6 +4001,7 @@ describe("D-A02 • review is not a user-specific threshold", () => {
     }
     let calls = 0;
     try {
+      if (grant) globalThis.fetch = grant.verify;
       setClerkJwtVerifierForTests(async token =>
         token === "clerk-local-fixture" ? { ok: true, sub: "user_fixture" } : { ok: false, reason: "invalid" }
       );
@@ -4012,7 +4019,7 @@ describe("D-A02 • review is not a user-specific threshold", () => {
         new Request("https://api.readerpod.app/v1/discover/" + path, {
           headers: guest ? {} : { Authorization: "Bearer clerk-local-fixture" },
         }),
-        { CONTENT_BUCKET: bucket, ...extras },
+        { CONTENT_BUCKET: bucket, ...extras, ...grant?.env },
         { waitUntil() {} }
       );
       const body = await response.json();
@@ -4028,6 +4035,7 @@ describe("D-A02 • review is not a user-specific threshold", () => {
         total: body.total_count ?? body.item_count,
       };
     } finally {
+      globalThis.fetch = reset;
       setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
     }
@@ -4159,6 +4167,9 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
     const snap = { ...buildVariedSnapshot(3), automated: true, run_completed_at: new Date().toISOString() };
     const article = { ...snap.items[0], content_kind: "article", rights_state: "metadata_only" };
     article.canonical_url += "/";
+    const grant = servingFixture([article], env.WORKER_SHARED_SECRET);
+    Object.assign(env, grant.env);
+    const reset = globalThis.fetch;
     const publish = async (...items) => bucket.put(PUBLISHED_READING_KEY, JSON.stringify({ ...snap, items }));
     await publish(article);
     let access = "current", receipts = 0, lists = 0;
@@ -4206,6 +4217,7 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
     };
     try {
       resetDiscoverCacheForTests();
+      globalThis.fetch = grant.verify;
       const shelf = await worker.fetch(new Request(url + "sections/top_picks?limit=4"), env, {waitUntil(){}});
       assert.equal(shelf.status, 200);
       const card = (await shelf.json()).cards[0];
@@ -4282,6 +4294,7 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
       mode = "lost-session";
       assert.equal((await post(event)).status,503);
     } finally {
+      globalThis.fetch = reset;
       setContainerFetchForTests(null);
       setClerkJwtVerifierForTests(null);
       resetDiscoverCacheForTests();
