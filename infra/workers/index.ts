@@ -3774,7 +3774,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         } catch {
           message.retry({ delaySeconds: Math.min(900, 60 * message.attempts) });
         }
-      } else if (body?.kind === "discover_cycle" || body?.kind === "discover_acquire" || body?.kind === "discover_author_feed") {
+      } else if (body?.kind === "discover_cycle" || body?.kind === "discover_publish" || body?.kind === "discover_acquire" || body?.kind === "discover_author_feed") {
         try {
           await runDailyReading(env, message.body as DailyReadingJob, message.attempts);
           message.ack();

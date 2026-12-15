@@ -33,6 +33,7 @@ function setupStore() {
   const store=new Map();
   let writes=0;
   return {store,
+    async head(k){ return store.get(k)??null; },
     async get(k){ return store.get(k)??null; },
     async put(k,raw,o={}){
       const current=store.get(k);
@@ -104,7 +105,7 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
       while(tasks.length){
         assert.ok(++count<1200);
         const {body}=tasks.shift();
-        if(!["discover_acquire","discover_cycle","discover_author_feed"].includes(body.kind))continue;
+        if(!["discover_acquire","discover_cycle","discover_publish","discover_author_feed"].includes(body.kind))continue;
         let ack=false;
         await worker.queue({messages:[{body,attempts:1,ack(){ack=true;},retry(){assert.fail("unexpected retry "+body.kind+" "+body.stage);}}]},env,context);
         assert.ok(ack);
@@ -242,7 +243,7 @@ test("daily receipts survive replay, partial dispatch, a lost callback and untru
   await f.execute(queue[0].body);
   await f.execute(queue[0].body);
   await f.execute(cycle);
-  assert.equal(f.tasks.length,0);
+  assert.deepEqual(f.tasks.splice(0).map(t=>t.body.kind),["discover_publish"]);
   assert.equal(f.calls.length,1);
   const watchdog=f.bucket.store.get(base+"claims/dispatch-free");
   watchdog.uploaded=new Date(aged(1));
@@ -2541,4 +2542,153 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
   const completed=await f.read(base+"complete.json");
   assert.equal(completed.selected,0);
   assert.equal(completed.published.articles,0);
+});
+
+const projection = {kind:"discover_publish",day};
+async function priorPool(t,n) {
+  const f=await setup(t,Array.from({length:n},(_,i)=>"retained-"+i));
+  for(const task of await startFree(f))await f.execute(task.body);
+  await f.execute(cycle);
+  const prior=await f.read(PUBLISHED_READING_KEY);
+  assert.equal(prior.items.length,n);
+  // Only the day marker rolls; body and review timestamps remain real.
+  prior.daily_run_date=aged(1).slice(0,10);
+  return {prior,f};
+}
+async function nextPool(t,from,n) {
+  const f=await setup(t,Array.from({length:n},(_,i)=>"new-"+i));
+  for (const row of from.prior.items) {
+    const k=readingKey(row.canonical_url);
+    f.bucket.store.set(k,from.f.bucket.store.get(k));
+  }
+  await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify(from.prior));
+  return f;
+}
+
+test("one pool: 263 still-qualified older bodies + 72 approvals, not a daily replace; revoked/expired/missing stay out", async t=>{
+  const from=await priorPool(t,263);
+  const f=await nextPool(t,from,72);
+  const [a,b,c]=from.prior.items;
+  await f.bucket.delete(readingKey(a.canonical_url));
+  f.bucket.store.get(readingKey(b.canonical_url)).uploaded=new Date(aged(3));
+  f.items.push({...c,jev_triage_action:"suppress_from_discover"});
+  await f.save();
+  const jobs=await startFree(f);
+  assert.equal(jobs.length,72);
+  for(const job of jobs) await f.execute(job.body);
+  assert.deepEqual(f.tasks.map(v=>v.body.kind),["discover_publish"]);
+  await f.drain();
+  await f.execute(cycle);
+  const pool=await f.read(PUBLISHED_READING_KEY);
+  const receipt=await f.read(base+"complete.json");
+  const urls=new Set(pool.items.map(i=>i.canonical_url));
+  assert.equal(pool.item_count,332);
+  assert.equal(urls.size,332);
+  assert.equal(receipt.published.articles,72);
+  assert.equal(receipt.published.retained_articles,260);
+  assert.equal(receipt.published.pool_articles,332);
+  assert.ok(from.prior.items.slice(3).every(i=>urls.has(i.canonical_url)));
+  assert.ok([a,b,c].every(i=>!urls.has(i.canonical_url)));
+  assert.equal(f.calls.length,72);
+  assert.equal(f.posts.length,0);
+  const before=await f.bucket.get(PUBLISHED_READING_KEY);
+  await f.execute(projection);
+  assert.equal(await f.bucket.get(PUBLISHED_READING_KEY),before);
+  f.directory.is_withdrawn=true;
+  await scheduleDailyReading(f.env,clock("06:00"));
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,0);
+});
+
+test("one pool: 498 of 540 receipts become readable before the pending 42, no provider or false completion",async t=>{
+  const f=await setup(t,Array.from({length:540},(_,i)=>"approved-"+i));
+  const jobs=await startFree(f);
+  assert.equal(jobs.length,540);
+  for(const job of jobs.slice(0,498))await f.execute(job.body);
+  const [wake]=f.tasks.splice(0);
+  assert.deepEqual(wake.body,projection);
+  const counts=[f.calls.length,f.assessments.length,f.posts.length];
+  await f.execute(wake.body);
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,498);
+  assert.equal(await f.read(base+"complete.json"),undefined);
+  assert.equal(await f.read(base+"recovery.json"),undefined);
+  assert.equal(await f.read(progressKey),undefined);
+  assert.deepEqual([f.calls.length,f.assessments.length,f.posts.length],counts);
+  for(const job of jobs.slice(498))await f.execute(job.body);
+  assert.deepEqual(f.tasks.map(x=>x.body),[projection]);
+  await f.drain();
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,540);
+  await f.execute(cycle);
+  assert.equal((await f.read(base+"complete.json")).published.articles,540);
+  assert.equal(f.calls.length,540);
+  assert.equal(f.posts.length,0);
+});
+
+test("one pool: a disjoint addition coexists with six pending repeats; stale projection loses CAS",async t=>{
+  const from=await priorPool(t,6);
+  const f=await nextPool(t,from,1);
+  f.items.push(...from.f.items);
+  await f.save();
+  const jobs=await startFree(f);
+  const incoming=jobs.find(j=>j.body.digest===readingDigest(f.items[0].canonical_url));
+  await f.execute(incoming.body);
+  await f.execute(projection);
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,7);
+  assert.equal(await f.read(base+"complete.json"),undefined);
+  const original=f.bucket.list.bind(f.bucket);
+  let raced=false;
+  f.bucket.list=async options=>{
+    if(!raced&&options.prefix==="cache/discover-public/v1/"){
+      raced=true;
+      const head=await f.read(PUBLISHED_READING_KEY);
+      await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({...head,concurrent:true}));
+    }
+    return original(options);
+  };
+  await assert.rejects(()=>f.execute(projection),/publication_changed/);
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).concurrent,true);
+  await f.execute({...projection,day:aged(1).slice(0,10)});
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).concurrent,true);
+  assert.equal(f.calls.length,1);
+});
+
+test("one pool: repeated canonical URL with a pending alternate review never replaces the original approved tuple",async t=>{
+  const from=await priorPool(t,6);
+  const f=await nextPool(t,from,0);
+  const [original,neighbor]=from.f.items;
+  const pending={...original,id:randomUUID(),title:"Updated evidence about the geometry of the solar system"};
+  await assessCatalogBatch(f.env,[pending]);
+  assert.notEqual(pending.jev_evidence_hash,original.jev_evidence_hash);
+  f.items.push(pending,neighbor);
+  f.snapshot.item_count=f.items.length;
+  await f.save();
+  const jobs=await startFree(f);
+  const repeated=jobs.find(j=>j.body.digest===readingDigest(original.canonical_url));
+  const independent=jobs.find(j=>j.body.digest===readingDigest(neighbor.canonical_url));
+  assert.ok(repeated && independent && repeated!==independent);
+  const selection=await f.read(base+"selection.json");
+  assert.equal(selection.items.find(i=>i.canonical_url===original.canonical_url).id,pending.id);
+  // Simulate a fresh authoritative response restoring only the approved
+  // revision while the different review remains in the immutable work list.
+  f.items[0]=original;
+  await f.save();
+  const proof=await f.bucket.get(readingKey(original.canonical_url));
+  const tuple=i=>[i.canonical_url,i.id,i.title,i.source_slug,i.source_domain,i.daily_feed_key,
+    i.jev_evidence_hash,i.jev_assessed_at,i.jev_intel_version,i.jev_triage_action];
+  const assertOriginal=async()=>{
+    const pool=await f.read(PUBLISHED_READING_KEY);
+    assert.equal(pool.item_count,6);
+    assert.equal(new Set(pool.items.map(i=>i.canonical_url)).size,6);
+    assert.deepEqual(tuple(pool.items.find(i=>i.canonical_url===original.canonical_url)),tuple(original));
+    assert.equal(await f.bucket.get(readingKey(original.canonical_url)),proof);
+  };
+  await f.execute(independent.body);
+  await f.execute(cycle);
+  assert.equal(await f.read(base+"free/"+repeated.body.digest),undefined);
+  assert.equal(await f.read(base+"complete.json"),undefined);
+  await assertOriginal();
+  await f.execute(repeated.body);
+  await f.execute(cycle);
+  await assertOriginal();
+  assert.equal((await f.read(base+"complete.json")).published.articles,1);
+  assert.equal(f.posts.length+f.calls.length,0);
 });
