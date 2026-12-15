@@ -2257,3 +2257,60 @@ test("publisher receipt in scheduled collection: no 304 from old ETag, resume ex
   const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent("full:"+day)+".json");
   assert.equal(outbox.captured_items.length,10);
 });
+
+test("a full R2 response resumes only outstanding work and rechecks membership", async t => {
+  const f = await setup(t, ["free"]);
+  const first = f.items[0];
+  for (let i = 1; i < 540; i++) {
+    f.items.push({ ...first, id: randomUUID(), canonical_url: first.canonical_url + "-" + i });
+  }
+  f.snapshot.item_count = 540;
+  await f.save();
+  const jobs = await startFree(f);
+  assert.equal(jobs.length, 540);
+  const selection = f.bucket.store.get(base + "selection.json");
+  const prior = new Map();
+  for (const {body} of jobs.slice(0, 498)) {
+    const key = base + "free/" + body.digest;
+    prior.set(key, await f.bucket.put(key, "{}", { customMetadata: { outcome: "editorial_skip" } }));
+  }
+  const missing = jobs.slice(498).map(job => job.body.digest);
+  for (const digest of missing) {
+    await f.bucket.put(base + "claims/free-" + digest, "released", { customMetadata: { released: "true" } });
+  }
+  f.bucket.store.get(base + "claims/dispatch-free").uploaded = new Date(aged(1));
+  // A refresh replaced the catalog during recovery. Never publish a withdrawn story.
+  const withdrawn = f.items.find(item => readingDigest(item.canonical_url) === missing[0]).canonical_url;
+  f.snapshot.items = f.items.filter(item => item.canonical_url !== withdrawn);
+  f.snapshot.item_count = f.snapshot.items.length;
+  await f.save();
+  const object = f.bucket.store.get(DISCOVER_CATALOG_R2_KEY);
+  const bytes = new TextEncoder().encode(await object.text());
+  Object.assign(object, {
+    range: { offset: 0, length: bytes.byteLength }, size: bytes.byteLength,
+    arrayBuffer: async () => bytes.buffer,
+  });
+  const assessments = f.assessments.length;
+  await scheduleDailyReading(f.env, clock("05:45"));
+  await f.execute(f.tasks.shift().body);
+  const dispatched = f.tasks.filter(x => x.body.kind === "discover_acquire");
+  assert.deepEqual(dispatched.map(x => x.body.digest), missing);
+  assert.ok(dispatched.every(x => x.body.stage === "free"));
+  // A duplicate queue delivery for completed work must do nothing.
+  await f.execute(jobs[0].body);
+  assert.equal(f.calls.length, 0);
+  await f.drain();
+  await f.execute(cycle);
+  const done = await f.read(base + "complete.json");
+  assert.equal(done.free.editorial_skip, 498);
+  assert.equal(done.free.saved, 41);
+  assert.equal(done.free.eligibility_changed, 1);
+  assert.equal(done.published.articles, 41);
+  assert.equal(f.calls.length, 41);
+  assert.equal(f.calls.includes(withdrawn), false);
+  assert.equal(f.posts.length, 0);
+  assert.equal(f.assessments.length, assessments);
+  assert.equal(f.tasks.length, 0);
+  assert.equal(f.bucket.store.get(base + "selection.json"), selection);
+  for (const [key, receipt] of prior) assert.equal(f.bucket.store.get(key), receipt);
+});

@@ -11,7 +11,7 @@ path = Path(__file__).with_name("readerpod-resume-worker.py")
 spec = importlib.util.spec_from_file_location("resume", path)
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
-old="b3fa31a5-6cad-4d03-81b4-78d778f78d1d"
+old="6bfb8d3b-1eef-4c58-89de-7a1d3172e409"
 w0,w1 = [f"{c*8}-{c*4}-{c*4}-{c*4}-{c*12}" for c in "23"]
 digest = "sha256:" + "1"*64
 plan = dict(app_path="sample-app",source="a"*40,artifact_id="b"*64,to_digest=digest)
@@ -66,18 +66,19 @@ def trial(fault=None):
         a,b=Path(tmp)/"w0",Path(tmp)/"w1"
         a.mkdir(); b.mkdir()
         (a/"wrangler.jsonc").write_text(json.dumps({"vars":{"CLERK_ISSUER":"https://existing.clerk.accounts.dev"}}))
-        with patch.object(m.time,"sleep",return_value=None),patch.object(m.time,"time",return_value=1797310751-1 if fault=="cutoff" else 1797310751+1),patch.object(m,"load_pair",return_value=pair),patch.object(m,"public_deep",side_effect=health),patch.object(m,"require_running",side_effect=require_running),patch.object(m,"prove",side_effect=prove):
+        with patch.object(m.time,"sleep",return_value=None),patch.object(m.time,"time",return_value=1797312695-1 if fault=="cutoff" else 1797312695+1),patch.object(m,"load_pair",return_value=pair),patch.object(m,"public_deep",side_effect=health),patch.object(m,"require_running",side_effect=require_running),patch.object(m,"prove",side_effect=prove):
             try:
-                receipt=m.run(plan,old,a,b)
+                receipt=m.run(plan,w1 if fault=="wrong-version" else old,a,b)
                 assert not fault and receipt["worker"]==w1
             except RuntimeError:
                 assert fault
     return state,calls
 
-assert trial()[1]==["health","running:b","upload:W0-D","upload:W-D","running:b","activate:2","paired:W0-D","running:2","activate:3","paired:W-D"]
+assert trial()[1]==["health","running:6","upload:W0-D","upload:W-D","running:6","activate:2","paired:W0-D","running:2","activate:3","paired:W-D"]
 assert trial("deep")[1]==["health"] * 5
-assert trial("no-running")[1]==["health","running:b"]
+assert trial("no-running")[1]==["health","running:6"]
 assert trial("cutoff")[1]==[]
+assert trial("wrong-version")[1]==[]
 s,c=trial("W0-D")
 assert s["worker"]==w0 and "activate:3" not in c
 s,c=trial("W-D")
@@ -85,7 +86,7 @@ assert s["worker"]==w0 and c[-2:]==["activate:2","health"]
 assert trial("unrelated")[0]["worker"]=="externally-changed"
 assert m.reason(RuntimeError("private release receipt not ready: HTTP 404"))=="readiness_http_404"
 assert m.reason(RuntimeError("internal request or header that should not appear"))=="transport_held"
-print("Worker-only resume: seven ordered success/deny/rollback scenarios, no mutation API or Django credentials available")
+print("Worker-only resume: eight ordered success/deny/rollback scenarios, no mutation API or Django credentials available")
 
 # Exercise the actual HTTP request constructors and deny behavior without egress.
 from contextlib import contextmanager, redirect_stdout
