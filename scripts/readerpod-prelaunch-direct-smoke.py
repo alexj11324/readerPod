@@ -49,7 +49,8 @@ def trial(fault=None,override=None):
     def activate(p,worker):
         state["worker"]=worker
         calls.append("activate-W1" if worker==w1 else "restore-incumbent")
-    def prove(g,p,signer,phase,worker):
+    def prove(g,p,signer,phase,worker,*,direct):
+        assert direct
         assert (state["worker"],state["image"],phase)==(w1,d1,"W-D")
         calls.append("typed-proof")
         if fault=="other_worker":state["worker"]="unrelated"
@@ -61,6 +62,7 @@ def trial(fault=None,override=None):
         def restored(g,p,w,d):
             assert (state["worker"],state["image"],w,d)==(old,d0,old,d0)
             calls.append("restored-health")
+            if fault=="rollback_failure":raise RuntimeError("private-artifact DO NOT PRINT")
         for name,val in dict(prove_restored_incumbent=restored,load_gate=lambda:gate,ReleaseSigner=Signer,rendered=render,upload=upload,activate=activate,pair=prove).items():
             stack.enter_context(patch.object(m,name,val))
         stack.enter_context(patch.object(m.time,"time",return_value=m.PRELAUNCH_PREVIOUS_TICKET_EXPIRY+(1 if fault!="still_live" else -1)))
@@ -68,8 +70,18 @@ def trial(fault=None,override=None):
         try:
             r=m.run_prelaunch_direct(observed,plan["change_id"],p,p)
             assert r["worker"]==w1 and fault is None and not override
-        except RuntimeError:
+        except RuntimeError as error:
             assert fault or override
+            assert isinstance(error,m.DirectReleaseHold)
+            assert "private-artifact" not in str(error)
+            assert "synthetic readiness" not in str(error)
+            if fault=="proof_fail":
+                assert "stage=verify_signed_pair reason=operation_failed rollback=exact_incumbent_deep_ready" in str(error)
+            if fault=="rollback_failure":
+                assert "stage=verify_signed_pair reason=operation_failed" in str(error)
+                assert "rollback_stage=prove_restored_deep_readiness rollback_reason=operation_failed" in str(error)
+            if fault=="competing_rollout":
+                assert "stage=converge_django reason=competing_rollout rollback=rollback_not_owned" in str(error)
     return state,calls
 assert trial()[1]==["upload-W1","django-first","activate-W1","typed-proof"]
 s,c=trial("proof_fail");assert (s["worker"],s["image"])==(old,d0) and c[-3:]==["restore-incumbent","rollback-django","restored-health"]
@@ -78,4 +90,94 @@ s,c=trial("competing_rollout");assert s["rollout"]==competing and c==["upload-W1
 s,c=trial("other_worker");assert s["worker"]=="unrelated" and c[-1]=="typed-proof"
 assert trial("no_opt_in")[1]==trial("still_live")[1]==[]
 assert trial(override={"w0_source":"0"*40})[1]==trial(override={"from_digest":d1})[1]==[]
-print("9 direct replacement controls: opt-in/custody, D first, proof, owned rollback, unknown/competing held")
+trial("rollback_failure")
+
+def pair_trial(failures, competing=False):
+    calls=[]
+    def verify(expected,probe,get):
+        assert expected["worker_version"]==w1 and expected["container_digest"]==d1
+        calls.append("typed")
+        if failures: raise failures.pop(0)
+        return {"worker":w1}
+    def position(*args,**kwargs):
+        calls.append("recheck")
+        if competing: raise m.ReleaseStepError(m.Reason.POSITION)
+    with patch.object(m,"check_position",side_effect=position),patch.object(m.time,"sleep") as wait:
+        try:
+            assert m.pair(SimpleNamespace(verify=verify),plan,object(),"W-D",w1,direct=True)=={"worker":w1}
+            return calls,wait.call_count,None
+        except m.ReleaseStepError as error:
+            return calls,wait.call_count,(error.reason,error.latest)
+
+assert pair_trial([TimeoutError("fixture hidden")])==(["typed","recheck","typed"],1,None)
+assert pair_trial([m.urllib.error.URLError(ConnectionResetError("fixture hidden"))])==(["typed","recheck","typed"],1,None)
+assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_404)])==(["typed"],0,(m.Reason.PROBE_404,m.Reason.PROBE_404))
+assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_503)])==(["typed"],0,(m.Reason.PROBE_503,m.Reason.PROBE_503))
+assert pair_trial([m.json.JSONDecodeError("fixture hidden","not JSON",0)])==(["typed"],0,(m.Reason.JSON,m.Reason.JSON))
+assert pair_trial([m.urllib.error.URLError(m.ssl.SSLCertVerificationError("fixture cert"))])==(["typed"],0,(m.Reason.TLS,m.Reason.TLS))
+assert pair_trial([m.urllib.error.URLError("policy rejection")])==(["typed"],0,(m.Reason.FAILED,m.Reason.FAILED))
+assert pair_trial([m.urllib.error.URLError(PermissionError("fixture permission"))])==(["typed"],0,(m.Reason.FAILED,m.Reason.FAILED))
+bad=ValueError("nonce/protocol/actual Django build/schema mismatch")
+assert pair_trial([TimeoutError(),bad])==(["typed","recheck","typed"],1,(m.Reason.TIMEOUT,m.Reason.PROBE_PAIR))
+assert pair_trial([TimeoutError()],competing=True)==(["typed","recheck"],1,(m.Reason.TIMEOUT,m.Reason.POSITION))
+assert pair_trial([TimeoutError() for _ in range(7)])[1:]==(6,(m.Reason.TIMEOUT,m.Reason.TIMEOUT))
+
+def retry_actual_transport(wrap):
+    from contextlib import contextmanager
+    challenges=[]
+    requests=[]
+    @contextmanager
+    def opener(req,timeout):
+        requests.append(req)
+        assert timeout==18
+        if len(requests)==1:
+            raise m.urllib.error.URLError(TimeoutError("private")) if wrap else TimeoutError("private")
+        yield SimpleNamespace(status=200,headers={"Cache-Control":"private, no-store"},
+                              read=lambda n:m.json.dumps({"nonce":challenges[-1]}).encode())
+    def verify(expected,probe,get):
+        nonce="a"*31+str(len(challenges))
+        challenges.append(nonce)
+        assert probe(nonce)=={"nonce":nonce}
+        return {"worker":expected["worker_version"]}
+    signer=SimpleNamespace(next_request=lambda *args,nonce:("https://synthetic.invalid/v1/ops/release-ready",nonce,nonce))
+    gate=SimpleNamespace(verify=verify,NoRedirect=m.urllib.request.HTTPRedirectHandler)
+    with patch.object(m,"check_position") as position,patch.object(m.time,"sleep") as wait, \
+         patch.object(m.urllib.request,"build_opener",return_value=SimpleNamespace(open=opener)):
+        assert m.pair(gate,plan,signer,"W-D",w1,direct=True)=={"worker":w1}
+        assert (position.call_count,wait.call_count,len(requests))==(1,1,2)
+        assert requests[0].get_header("X-readerpod-release-ticket")!=requests[1].get_header("X-readerpod-release-ticket")
+
+retry_actual_transport(False)
+retry_actual_transport(True)
+
+def deadline_trial():
+    clock=[0]
+    timeouts=[]
+    def control(method,path,*,timeout):
+        assert method=="GET"
+        timeouts.append(timeout)
+        clock[0] += timeout
+        return {}
+    def verify(expected,probe,get):
+        for i in range(7):
+            get("GET","/synthetic")
+        raise AssertionError("late success must not be considered")
+    gate=SimpleNamespace(verify=verify,cf=control)
+    with patch.object(m.time,"monotonic",side_effect=lambda:clock[0]),patch.object(m.time,"sleep") as wait:
+        try:m.pair(gate,plan,object(),"W-D",w1,direct=True);assert False
+        except m.ReleaseStepError as error:
+            assert error.reason==error.latest==m.Reason.DEADLINE
+    assert clock[0]==100 and timeouts==[16,16,16,16,16,16,4] and wait.call_count==0
+
+deadline_trial()
+
+# Actual interruption, not only simulated per-call budget.
+with patch.object(m,"DIRECT_PROOF_SECONDS",0.02):
+    try:
+        m.pair(SimpleNamespace(verify=lambda *args,**kwargs:m.time.sleep(2)),plan,object(),"W-D",w1,direct=True)
+        assert False
+    except m.ReleaseStepError as error:
+        assert error.reason==m.Reason.DEADLINE
+assert m.signal.getitimer(m.signal.ITIMER_REAL)==(0,0)
+
+print("direct replacement controls passed: typed forward/rollback, bounded retry and fail-hard proof")
