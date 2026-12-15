@@ -6498,9 +6498,10 @@ export async function currentManualDiscoverSources(env: DiscoverEnv) {
     .map(source => ({ reference: sourceStateDigest(source), source }));
 }
 
-export async function captureManualDiscoverSource(env: DiscoverEnv, reference: string) {
+export async function captureManualDiscoverSource(env: DiscoverEnv, reference: string, beforeOrigin?: () => Promise<void>) {
   const source = (await currentManualDiscoverSources(env)).find(row => row.reference === reference)?.source;
   if (!source) return { outcome: "source_changed", items: [] as DiscoverCatalogArticle[] };
+  await beforeOrigin?.();
   const result = await fetchSingleFeed(source, new Date().toISOString(), undefined, undefined, undefined, true);
   const rssOnlyFacts = await rssOnlyOrigins(env.CONTENT_BUCKET, result.rssOnlyOrigins || []);
   const items = result.items.filter(item => !rssOnlyItem(item, rssOnlyFacts) && !discoverOwnerPaywallHeld(item.source_domain) &&

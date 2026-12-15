@@ -226,7 +226,7 @@ async function stage(env: DailyEnv, job: AuthorFeedJob, items: Arrival[], namesp
 const checkpointKey = (job: AuthorFeedJob) => "discover/author-feed-state/v1/" + job.digest;
 
 async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: number,
-  current: R2ObjectBody | null, namespace?: string, manualContinue?: () => boolean): Promise<Result | "continue"> {
+  current: R2ObjectBody | null, namespace?: string, manualContinue?: () => boolean, beforeOrigin?: () => Promise<void>): Promise<Result | "continue"> {
   const bucket = env.CONTENT_BUCKET;
   const canContinue = () => manualContinue ? manualContinue() : job.day === today();
   if (manualContinue && !canContinue()) return { outcome: "expired" };
@@ -307,6 +307,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   });
   if (state?.etag) headers.set("If-None-Match", state.etag);
   if (state?.modified) headers.set("If-Modified-Since", state.modified);
+  await beforeOrigin?.();
   const response = await fetch(feed.feed_url, {
     method: "GET", credentials: "omit", redirect: "manual", headers, signal: AbortSignal.timeout(10_000),
   });
@@ -335,7 +336,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
     if (new URL(feed.feed_url).pathname.replace(/\/+$/, "") !== "/feed") return { outcome: "invalid_feed" };
     feed = { ...feed, is_substack: true, requires_byline: true };
   }
-  if (job.day !== today()) return { outcome: "expired" };
+  if (!canContinue()) return { outcome: "expired" };
   const { items, future } = arrivals(doc, feed, env);
   // A clipped prefix or a future-dated work must be revisited without a 304.
   const validators: Validators = clipped || future ? {} : {
@@ -398,12 +399,12 @@ export async function currentManualAuthorRefs(env: DailyEnv): Promise<string[]> 
 }
 
 export async function collectManualAuthorStep(env: DailyEnv, day: string, digest: string, namespace: string,
-  attempt: number, canContinue: () => boolean): Promise<Result | "continue"> {
+  attempt: number, canContinue: () => boolean, beforeOrigin: () => Promise<void>): Promise<Result | "continue"> {
   if (!canContinue()) return { outcome: "expired" };
   if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true" || !/^[0-9a-f]{64}$/.test(digest)) return { outcome: "inactive" };
   const { entries } = await currentAuthorDirectory(env);
   const feed = entries.find(row => digestOf(row) === digest);
   if (!feed || !eligible(feed, env)) return { outcome: "inactive" };
   const current = await env.CONTENT_BUCKET.get(namespace + "author-checkpoint/" + digest);
-  return collect(env, { kind:"discover_author_feed", day, digest }, feed, attempt, current, namespace, canContinue);
+  return collect(env, { kind:"discover_author_feed", day, digest }, feed, attempt, current, namespace, canContinue, beforeOrigin);
 }

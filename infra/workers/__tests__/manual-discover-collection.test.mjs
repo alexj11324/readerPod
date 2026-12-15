@@ -174,6 +174,103 @@ test("an admitted run past six hours is not resumed, and a live lease prevents a
   assert.equal((await (await bucket.get(root+"active.json")).json()).run_id,old.run_id);
 });
 
+test("older admitted plans reattest before new origins, never after revoked owner proof", async t=>{
+  const {env,queued,bucket}=fixture();
+  const now=Date.parse(issued);
+  t.mock.timers.enable({apis:["Date"],now:new Date(now-16*60_000)});
+  const job=request("2012",{day:today(),issued_at:new Date().toISOString().replace(/\.\d+Z$/,"Z")});
+  const root="discover/manual-collection/v1/";
+  const prefix=root+job.day+"/"+job.run_id+"/";
+  await bucket.put(root+"active.json",JSON.stringify(job));
+  await bucket.put(prefix+"request.json",JSON.stringify(job));
+  t.mock.timers.setTime(now);
+  let reads=0, crawls=0, revoked=false;
+  const feed="https://publisher.example.org/fresh.xml";
+  const source={slug:"fresh-source",name:"Fixture fresh journal",domain:"publisher.example.org",feed_url:feed,
+    is_active:true,is_withdrawn:false,kind:"publisher",adapter:"rss"};
+  t.mock.method(globalThis,"fetch",async input=>{
+    const url=String(input.url||input);
+    const g=github(url,revoked?"9999":actor,job.issued_at);
+    if(g){reads++;return g;}
+    if(url.startsWith(env.BACKEND_ORIGIN)) return Response.json({sources:[source,
+      {...source,slug:"second-source",name:"Second fixture journal",feed_url:feed+"?edition=second"},
+    ]});
+    assert.ok(url===feed || url===feed+"?edition=second");
+    assert.equal(reads,2);
+    crawls++;
+    return new Response("<rss><channel><title>Fixture</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
+  });
+  assert.equal(await runManualDiscoverCollection(env,job),"advanced");
+  assert.equal(crawls,1);
+  assert.equal(reads,2);
+  const approved=await (await bucket.get(prefix+"origin-authority.json")).json();
+  assert.equal(approved.verified_at,now);
+  const plan=await (await bucket.get(prefix+"plan.json")).json();
+  assert.equal(plan.entries.length,2);
+  t.mock.timers.setTime(now+16*60_000);
+  revoked=true;
+  assert.equal(await runManualDiscoverCollection(env,job),"denied");
+  assert.equal(crawls,1);
+  assert.equal(reads,3);
+  assert.equal((await (await bucket.get(prefix+"hold.json")).json()).kind,"origin_authority_unavailable");
+  const count=queued.length;
+  await resumeManualDiscoverCollection(env);
+  assert.equal(queued.length,count);
+});
+
+test("a planned author starts only after fresh owner proof and keeps its scheduled compatibility across midnight", async t=>{
+  const {env,bucket,queued}=fixture();
+  env.DISCOVER_DAILY_AUTHOR_RSS="true";
+  const start=Date.parse(issued.slice(0,10)+"T23:59:20Z");
+  t.mock.timers.enable({apis:["Date"],now:new Date(start)});
+  const job=request("2050",{day:today(),issued_at:new Date().toISOString().replace(/\.\d+Z$/,"Z")});
+  const publisher="https://news.example.org/feed", authorUrl="https://author.example.org/feed";
+  const author={author_id:"a".repeat(8)+"-aaaa-aaaa-aaaa-"+"a".repeat(12),
+    source_id:"b".repeat(8)+"-bbbb-bbbb-bbbb-"+"b".repeat(12),feed_url:authorUrl,source_domain:"author.example.org",
+    author_name:"Fixture Writer",is_substack:false,requires_byline:false};
+  const source={slug:"fixture-publisher",name:"Fixture news",domain:"news.example.org",feed_url:publisher,
+    is_active:true,is_withdrawn:false,kind:"publisher",adapter:"rss"};
+  let githubReads=0,publisherReads=0,authorReads=0,authorPosts=0;
+  t.mock.method(globalThis,"fetch",async (input,init)=>{
+    const url=String(input.url||input);
+    const g=github(url,actor,job.issued_at);
+    if(g){githubReads++;return g;}
+    if(url.endsWith("/catalog/source-directory") || url.endsWith("/catalog/source-states")) return Response.json({sources:[source]});
+    if(url.endsWith("/catalog/author-feeds")) return Response.json({feeds:[author]});
+    if(url.endsWith("/catalog/author-arrivals")){
+      authorPosts++;
+      const body=JSON.parse(init.body);
+      assert.equal(body.feed_url,authorUrl);
+      assert.equal(body.items.length,1);
+      assert.equal(body.items[0].canonical_url,"https://author.example.org/current");
+      return Response.json({accepted:1,skipped:0});
+    }
+    if(url===publisher){
+      publisherReads++;
+      return new Response("<rss><channel><title>Fixture</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
+    }
+    assert.equal(url,authorUrl);
+    assert.equal(githubReads,4);
+    authorReads++;
+    return new Response("<rss><channel><title>Fixture Writer</title>"+
+      "<item><title>Current synthetic author story</title><link>https://author.example.org/current</link><pubDate>"+
+      new Date(Date.now()-3600_000).toUTCString()+"</pubDate></item>"+
+      "<item><title>Older than eligible arrival window</title><link>https://author.example.org/old</link><pubDate>"+
+      new Date(Date.now()-8*86400_000).toUTCString()+"</pubDate></item></channel></rss>",
+      {headers:{"content-type":"application/rss+xml"}});
+  });
+  assert.equal(await runManualDiscoverCollection(env,job),"advanced");
+  assert.equal(githubReads,2);
+  assert.equal(authorReads,0);
+  t.mock.timers.setTime(start+16*60_000);
+  assert.notEqual(today(),job.day);
+  for(let i=0;i<6 && queued.length;i++) await runManualDiscoverCollection(env,queued.shift());
+  const done=await (await bucket.get("discover/manual-collection/v1/"+job.day+"/"+job.run_id+"/complete.json")).json();
+  assert.equal(done.authorsAccepted,1);
+  assert.equal(done.paid_dispatches,0);
+  assert.deepEqual([publisherReads,authorReads,authorPosts,githubReads],[1,1,1,4]);
+});
+
 for (const crossing of [false,true]) test(
   crossing ? "verified manual collection resumes across UTC midnight without repeating or losing already captured rows" :
     "immediate manual run keeps completed daily and edition untouched; 51 rows, durable receipts and no repeats",

@@ -38,6 +38,7 @@ const syncKey = (run: string, cursor: number, offset: number) => "free-refresh:m
 const ACTIVE_KEY = ROOT + "active.json";
 const ADMIT_MS = 15 * 60_000;
 const RESUME_MS = 6 * 60 * 60_000;
+const FRESH_ORIGIN_AUTHORITY_MS = 15 * 60_000;
 const admissionOpen = (job: ManualDiscoverCollectionJob) => Date.now() - Date.parse(job.issued_at) < ADMIT_MS;
 const resumeOpen = (job: ManualDiscoverCollectionJob) => Date.now() - Date.parse(job.issued_at) < RESUME_MS;
 const runKey = (job: ManualDiscoverCollectionJob) => ROOT + job.day + "/" + job.run_id + "/";
@@ -82,10 +83,12 @@ function wellFormed(env: Env, job: ManualDiscoverCollectionJob) {
 export class ManualOwnerProofPending extends Error {
   readonly retryAfter: number;
   readonly retryKind: "transient" | "throttled";
-  constructor(retryAfter: number, retryKind: "transient" | "throttled" = "transient") {
+  readonly renewal: boolean;
+  constructor(retryAfter: number, retryKind: "transient" | "throttled" = "transient", renewal = false) {
     super("manual_owner_proof_pending");
     this.retryAfter = retryAfter;
     this.retryKind = retryKind;
+    this.renewal = renewal;
   }
 }
 
@@ -119,13 +122,13 @@ function confirmOwnerReadStatus(response: Response) {
 }
 
 export function manualOwnerProofRetryDelay(job: ManualDiscoverCollectionJob, error: ManualOwnerProofPending) {
-  const remaining = Math.floor((Date.parse(job.issued_at) + ADMIT_MS - Date.now()) / 1000);
+  const remaining = Math.floor((Date.parse(job.issued_at) + (error.renewal ? RESUME_MS : ADMIT_MS) - Date.now()) / 1000);
   return Number.isFinite(remaining) && error.retryAfter > 0 && error.retryAfter < remaining
     ? error.retryAfter : null;
 }
 
-async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob) {
-  if (!admissionOpen(job) ||
+async function confirmProtectedOwnerRun(job: ManualDiscoverCollectionJob, renewal = false) {
+  if (!(renewal ? resumeOpen(job) : admissionOpen(job)) ||
       await deterministicRunID(job.workflow_run_id) !== job.run_id) return false;
   // No GitHub credential is sent by the Worker. The production Queue is the
   // platform boundary, and this bounded public read independently checks the
@@ -188,6 +191,41 @@ async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
   });
 }
 
+class ManualOriginAuthorityDenied extends Error {
+  readonly withdrawn: boolean;
+  constructor(withdrawn = false) {
+    super("manual_origin_authority_denied");
+    this.withdrawn = withdrawn;
+  }
+}
+
+async function authorizeFreshOrigin(env: Env, job: ManualDiscoverCollectionJob, prefix: string) {
+  const [active, renewal] = await Promise.all([
+    env.CONTENT_BUCKET.get(ACTIVE_KEY), env.CONTENT_BUCKET.get(prefix + "origin-authority.json"),
+  ]);
+  const current = await active?.json<ManualDiscoverCollectionJob>();
+  if (!current || !same(current, job) || !resumeOpen(job)) throw new ManualOriginAuthorityDenied();
+  const renewalTimestamp = renewal ? await renewal.json<{verified_at: number}>() : null;
+  const authoritativeAt = Math.max(
+    active?.uploaded.getTime() ?? 0,
+    typeof renewalTimestamp?.verified_at === "number" && renewalTimestamp.verified_at <= Date.now()
+      ? renewalTimestamp.verified_at : 0,
+  );
+  if (Date.now() - authoritativeAt < FRESH_ORIGIN_AUTHORITY_MS) return;
+  try {
+    if (!await confirmProtectedOwnerRun(job, true)) throw new ManualOriginAuthorityDenied(true);
+    if (!resumeOpen(job)) throw new ManualOriginAuthorityDenied();
+  } catch (error) {
+    if (error instanceof ManualOwnerProofPending) {
+      throw new ManualOwnerProofPending(error.retryAfter, error.retryKind, true);
+    }
+    throw error;
+  }
+  if (!await env.CONTENT_BUCKET.put(prefix + "origin-authority.json", JSON.stringify({ verified_at: Date.now() }), {
+    ...objectOptions, onlyIf: renewal ? { etagMatches: renewal.etag } : { etagDoesNotMatch: "*" },
+  })) throw new Error("manual_origin_authority_race");
+}
+
 async function planCollection(env: Env, key: string): Promise<Plan> {
   const existing = await read<Plan>(env, key);
   if (existing) return existing;
@@ -214,6 +252,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   const active = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
   if (bound && !same(bound, job)) return "denied";
   if (bound && await bucket.get(prefix + "complete.json")) return "complete";
+  if (bound && await bucket.get(prefix + "hold.json")) return "denied";
   if (!resumeOpen(job)) return "expired";
   // The only record allowed to repair a lost write of request.json is the
   // exact singleton owner CAS. Past partitions are never moved or renewed.
@@ -249,7 +288,8 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
     }
     if (!resumeOpen(job)) return "expired";
     if (entry.kind === "author") {
-      const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt, () => resumeOpen(job));
+      const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt,
+        () => resumeOpen(job), () => authorizeFreshOrigin(env, job, prefix));
       if (result !== "continue") {
         position.cursor++;
         position.authorsAccepted += result.accepted ?? 0;
@@ -260,7 +300,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       const captureKey = prefix + "capture-" + position.cursor + ".json";
       let capture = await read<Capture>(env, captureKey);
       if (!capture) {
-        capture = await captureManualDiscoverSource(env, entry.reference);
+        capture = await captureManualDiscoverSource(env, entry.reference, () => authorizeFreshOrigin(env, job, prefix));
         if (!resumeOpen(job)) return "expired";
         if (!await bucket.put(captureKey, JSON.stringify(capture), createOnce)) throw new Error("manual_capture_race");
       }
@@ -299,6 +339,16 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
     })) throw new Error("manual_position_race");
     await env.IMPORT_QUEUE.send(job, { delaySeconds: 2 });
     return "advanced";
+  } catch (error) {
+    if (error instanceof ManualOriginAuthorityDenied) {
+      if (error.withdrawn) {
+        await bucket.put(prefix + "hold.json", JSON.stringify({
+          kind: "origin_authority_unavailable", held_at: stamp(),
+        }), createOnce);
+      }
+      return "denied";
+    }
+    throw error;
   } finally {
     await bucket.put(leaseKey, "", {
       onlyIf: { etagMatches: lease }, customMetadata: { released: "true" },
@@ -311,7 +361,8 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
 export async function resumeManualDiscoverCollection(env: Env) {
   if (env.DISCOVER_MANUAL_COLLECTION_ENABLED !== "true") return;
   const job = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
-  if (job && wellFormed(env, job) && resumeOpen(job) && !await env.CONTENT_BUCKET.get(runKey(job) + "complete.json")) {
+  if (job && wellFormed(env, job) && resumeOpen(job) && !await env.CONTENT_BUCKET.get(runKey(job) + "complete.json") &&
+      !await env.CONTENT_BUCKET.get(runKey(job) + "hold.json")) {
     const bound = await read<ManualDiscoverCollectionJob>(env, runKey(job) + "request.json");
     if (!bound || same(bound, job)) await env.IMPORT_QUEUE.send(job);
   }
