@@ -2511,15 +2511,19 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
   f.items[0].jev_triage_action="suppress_from_discover";
   await f.save();
   const host="www.wsj.com";
+  const catalogSourceID=randomUUID();
   const item=article("metadata-policy",{
     canonical_url:"https://"+host+"/articles/synthetic-metadata-policy",
-    source_domain:"wsj.com",source_name:"Bare metadata fixture",published_at:aged(320),
+    source_domain:"wsj.com",source_name:"Bare metadata fixture",
+    // The Django wire format uses source_id; fromRow maps it to catalog_source_id.
+    source_id:catalogSourceID,published_at:aged(320),
   });
   f.history.priority.push(item);
   let persisted=0;
   f.feedback=data=>{
     assert.equal(data.items.length,1);
     assert.equal(data.items[0].canonical_url,item.canonical_url);
+    assert.equal(data.items[0].source_slug,"catalog-"+catalogSourceID);
     assert.equal(data.items[0].markdown_body,undefined);
     persisted++;
     return Response.json({ok:true,sync_key:data.sync_key,items_upserted:1,blocked_items:0,skipped_items:0});
@@ -2527,7 +2531,8 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
   await f.execute({kind:"discover_cycle",day});
   const sel=await f.read(base+"selection.json");
   assert.equal(sel.items.length,0);
-  assert.deepEqual(sel.metadataDecisions.map(i=>i.canonical_url),[item.canonical_url]);
+  assert.deepEqual(sel.metadataDecisions.map(i=>[i.id,i.catalog_source_id,i.canonical_url]),
+    [[item.id,catalogSourceID,item.canonical_url]]);
   assert.equal(persisted,1);
   assert.equal(f.assessments.length,2);
   assert.equal(f.tasks.length,0);
