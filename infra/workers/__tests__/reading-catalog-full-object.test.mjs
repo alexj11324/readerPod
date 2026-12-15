@@ -40,6 +40,7 @@ test("watchdog failure log is one bounded stage and code; never retry or echo up
   const range = { offset:0, length:body.byteLength, suffix:undefined };
   for (const [fail, phase, code] of [
     ["completion", "completion", "unavailable"],
+    ["released", "completion", "unavailable"],
     ["marker", "marker", "unavailable"],
     ["key", "catalog", "catalog_key"],
     ["partial", "catalog", "catalog_range"],
@@ -54,6 +55,10 @@ test("watchdog failure log is one bounded stage and code; never retry or echo up
       CONTENT_BUCKET:{ async get(key) {
         if (key.endsWith("/complete.json")) {
           if (fail === "completion") throw sensitive;
+          return null;
+        }
+        if (key === "discover/acquisition/v1/"+day+"/released.json") {
+          if (fail === "released") throw sensitive;
           return null;
         }
         if (key.startsWith("discover/daily-run/")) {

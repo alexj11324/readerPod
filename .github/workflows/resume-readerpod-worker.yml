@@ -1,4 +1,4 @@
-name: ReaderPod repair catalog Worker only
+name: ReaderPod reviewed Discover Worker only
 on:
   workflow_dispatch:
     inputs:
@@ -42,21 +42,22 @@ jobs:
         run: |
           set -euo pipefail
           test "$BUILD_RUN" = 49464130205
-          test "$CURRENT_WORKER" = c8e3e9ff-ad16-48b9-beb8-1268a7734f53
+          test "$CURRENT_WORKER" = 210444c3-d9f3-4a89-8223-6a1ee0e975c7
           IMAGE_SOURCE=d1448d53e4af99747726d2477418f61487f39610
           W0=8a8f1b0c6349569facfc5d432446314191f5a36e
           git merge-base --is-ancestor "$IMAGE_SOURCE" "$GITHUB_SHA"
           git merge-base --is-ancestor "$W0" "$IMAGE_SOURCE"
           # The image source is unchanged; the last verified Worker includes
-          # the catalog byte-count guard. Preserve that Worker on rollback.
-          DEPLOYED_SOURCE=c9407425f6406ee68fecf7b72bfecd411d28e7e7
+          # the native full-object R2 range fix. Preserve that Worker on rollback.
+          DEPLOYED_SOURCE=e7bd5cf12a85fe8b327a21438ab9353eccbf35a8
           git merge-base --is-ancestor "$DEPLOYED_SOURCE" "$GITHUB_SHA"
           git merge-base --is-ancestor "$IMAGE_SOURCE" "$DEPLOYED_SOURCE"
           git diff --quiet "$IMAGE_SOURCE" "$DEPLOYED_SOURCE" -- backend
           git diff --quiet "$IMAGE_SOURCE" "$GITHUB_SHA" -- backend
-          test "$(git rev-parse "$DEPLOYED_SOURCE:infra")" = 343e9366c8266745a3dfcbbfa5508f43c9a65c1e
-          test "$(git rev-parse "$GITHUB_SHA:infra")" = bda4b8895ab0fd69f8b5dfe99fd0e7b355fe7104
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49598048033" | jq -e --arg sha "$DEPLOYED_SOURCE" '
+          test "$(git rev-parse "$DEPLOYED_SOURCE:infra")" = bda4b8895ab0fd69f8b5dfe99fd0e7b355fe7104
+          test "$(git rev-parse "$GITHUB_SHA:infra")" = ee810373b8267d19e877d1e20aadcad0e4d4d4c7
+          git diff --quiet "$DEPLOYED_SOURCE" "$GITHUB_SHA" -- infra/wrangler.jsonc infra/package.json infra/package-lock.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49603494100" | jq -e --arg sha "$DEPLOYED_SOURCE" '
             .event=="workflow_dispatch" and .head_branch=="main" and .head_sha==$sha and
             .path==".github/workflows/resume-readerpod-worker.yml" and .conclusion=="success"' >/dev/null
           mkdir -m 700 .readerpod-resume
@@ -83,6 +84,7 @@ jobs:
           python -m pip install -e backend
       - name: Exercise native R2 metadata and Discover schedule with an isolated local bucket
         run: |
+          # shellcheck disable=SC2016
           npm exec --yes --package=wrangler@4.173.1 --call 'node infra/scripts/check-reading-catalog-r2.mjs "$(command -v wrangler)"'
       - name: Refuse stale or locally changed release sources
         env:
@@ -92,7 +94,7 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           git diff --exit-code "$GITHUB_SHA" -- backend infra scripts
           git -C .readerpod-resume/w0 diff --exit-code HEAD -- infra
-      - name: Verify current Worker behavior, then activate the pinned catalog correction
+      - name: Verify current Worker behavior, then activate the pinned Discover Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: d8f6630c7869111a5139bc5ed4d24ace

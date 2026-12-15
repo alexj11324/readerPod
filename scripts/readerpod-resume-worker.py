@@ -105,9 +105,9 @@ def run(plan, current, w0_infra, w1_infra):
               os.environ.get("READERPOD_PROTECTED_RELEASE") == "production-approved" and
               gate.gate.VERSION.fullmatch(current) and gate.gate.DIGEST.fullmatch(stable),
               "not the approved main resume")
-    # Observed on the exact immutable current Worker c8e3e9ff... via Cloudflare versions API.
+    # Observed on the exact immutable current Worker 210444c3... via Cloudflare versions API.
     # Do not activate a second key while that deployed public capability could still accept a ticket.
-    pair.need(current == "c8e3e9ff-ad16-48b9-beb8-1268a7734f53" and time.time() >= 1797355651,
+    pair.need(current == "210444c3-d9f3-4a89-8223-6a1ee0e975c7" and time.time() >= 1797357154,
               "reviewed predecessor ticket capability has not expired")
     # Check the immutable control plane first. Public readiness may wake a cold slot.
     pair.check_position(gate, plan, current, stable)
