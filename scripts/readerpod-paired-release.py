@@ -51,6 +51,9 @@ class Reason(StrEnum):
     PROBE_503 = "proof_http_503"
     PROBE_EDGE_TRANSIENT = "proof_http_edge_transient"
     PROBE_5XX = "proof_http_5xx"
+    CONTROL_429 = "control_read_http_429"
+    CONTROL_EDGE = "control_read_http_edge_transient"
+    CONTROL_HTTP = "control_read_http_other"
     PROBE_HTTP = "proof_http_other"
     PROBE_NONCE = "proof_nonce_mismatch"
     PROBE_PAIR = "proof_artifact_schema_or_nonce_mismatch"
@@ -220,6 +223,7 @@ def activate(infra, worker):
 
 DIRECT_PROOF_TRANSIENT = frozenset({
     Reason.TIMEOUT, Reason.NETWORK, Reason.PROBE_429, Reason.PROBE_EDGE_TRANSIENT,
+    Reason.CONTROL_429, Reason.CONTROL_EDGE,
 })
 
 
@@ -277,7 +281,12 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
 
     def scoped_read(method, path):
         step_need(method == "GET", Reason.SCOPE)
-        readback = gate.cf(method, path, timeout=budget.timeout(16))
+        try:
+            readback = gate.cf(method, path, timeout=budget.timeout(16))
+        except getattr(gate, "ControlHTTPError", ()) as error:
+            reason = {429: Reason.CONTROL_429, **dict.fromkeys((502, 504, 522, 523, 524), Reason.CONTROL_EDGE)}.get(
+                error.status, Reason.CONTROL_HTTP)
+            raise ReleaseStepError(reason) from None
         budget.remaining()
         return readback
 

@@ -180,4 +180,42 @@ with patch.object(m,"DIRECT_PROOF_SECONDS",0.02):
         assert error.reason==m.Reason.DEADLINE
 assert m.signal.getitimer(m.signal.ITIMER_REAL)==(0,0)
 
+def actual_control_http_trial(status, expected_error):
+    actual=m.load_gate()
+    requests=[]
+    proof_calls=[]
+    from contextlib import contextmanager
+
+    @contextmanager
+    def opener(req,timeout):
+        requests.append((req.get_method(),timeout))
+        if len(requests)==1:
+            raise m.urllib.error.HTTPError(req.full_url,status,"opaque confidential text",{},None)
+        yield SimpleNamespace(status=200,read=lambda n:b'{"success":true,"result":[]}')
+
+    def verify(expected,probe,get):
+        assert get("GET","/containers/applications")==[]
+        proof_calls.append("fixture proof")
+        return {"worker":expected["worker_version"]}
+
+    gate=SimpleNamespace(verify=verify,cf=actual.cf,ControlHTTPError=actual.ControlHTTPError)
+    with patch.object(m,"check_position") as position,patch.object(m.time,"sleep") as wait, \
+         patch.object(m.urllib.request,"build_opener",return_value=SimpleNamespace(open=opener)), \
+         patch.dict(os.environ,{"CLOUDFLARE_API_TOKEN":"synthetic-offline"}):
+        if expected_error:
+            try:m.pair(gate,plan,object(),"W-D",w1,direct=True);assert False
+            except m.ReleaseStepError as error:
+                assert error.reason==error.latest==expected_error
+                assert "opaque confidential text" not in str(error)
+            assert (position.call_count,wait.call_count,len(requests),len(proof_calls))==(0,0,1,0)
+        else:
+            assert m.pair(gate,plan,object(),"W-D",w1,direct=True)=={"worker":w1}
+            assert (position.call_count,wait.call_count,len(requests),len(proof_calls))==(1,1,2,1)
+    assert all(method=="GET" and 0<timeout<=16 for method,timeout in requests)
+
+for status in (429,502,504):
+    actual_control_http_trial(status,None)
+for status in (401,403,503):
+    actual_control_http_trial(status,m.Reason.CONTROL_HTTP)
+
 print("direct replacement controls passed: typed forward/rollback, bounded retry and fail-hard proof")
