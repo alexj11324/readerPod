@@ -211,6 +211,26 @@ async function terminalOriginHoldReleased(env: Env, owner: ManualDiscoverCollect
   return cleanOriginBoundary(env, prefix, saved.cursor);
 }
 
+async function completedManualScope(env: Env, owner: ManualDiscoverCollectionJob, receipt: R2ObjectBody) {
+  const prefix = runKey(owner);
+  const [bound, plan, done] = await Promise.all([
+    read<ManualDiscoverCollectionJob>(env, prefix + "request.json"),
+    read<Plan>(env, prefix + "plan.json"),
+    receipt.json<Position & Record<string, unknown>>(),
+  ]);
+  const edition = (value: unknown) => value === null ||
+    (typeof value === "string" && !!value.trim() && value.length <= 128);
+  const timestamp = (value: unknown) => typeof value === "string" ? Date.parse(value) : Number.NaN;
+  return !!bound && same(bound, owner) && Array.isArray(plan?.entries) && !!done &&
+    (["cursor", "offset", "acknowledged", "observed", "unsuccessful", "authorsAccepted", "authorsSkipped"] as const)
+      .every(key => Number.isSafeInteger(done[key]) && done[key] >= 0) &&
+    done.cursor === plan.entries.length && done.offset === 0 && done.acknowledged === done.observed &&
+    edition(done.previous_edition) && edition(done.current_edition) && done.previous_edition === plan.previous_edition &&
+    done.prepared_at === plan.queued_at && timestamp(done.completed_at) >= timestamp(done.prepared_at) &&
+    done.catalog_metadata_only === true && done.qualification === "normal_pool_only" && done.paid_review === "not_requested" &&
+    done.paid_dispatches === 0 && done.published_by_this_run === false;
+}
+
 async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
   const prior = await env.CONTENT_BUCKET.get(ACTIVE_KEY);
   const owner = await prior?.json<ManualDiscoverCollectionJob>();
@@ -219,6 +239,9 @@ async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
   if (prior) {
     if (!prior.etag || !owner || !wellFormed(env, owner)) throw new Error("manual_active_unbound");
     const priorComplete = await env.CONTENT_BUCKET.get(runKey(owner) + "complete.json");
+    if (priorComplete && !await completedManualScope(env, owner, priorComplete)) {
+      throw new Error("manual_terminal_checkpoint_unverified");
+    }
     if (!priorComplete) {
       const ownerPrefix = runKey(owner);
       const [lease, hold] = await Promise.all([
@@ -302,7 +325,11 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   const bound = await read<ManualDiscoverCollectionJob>(env, prefix + "request.json");
   const active = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
   if (bound && !same(bound, job)) return "denied";
-  if (bound && await bucket.get(prefix + "complete.json")) return "complete";
+  const complete = bound && await bucket.get(prefix + "complete.json");
+  if (complete) {
+    if (!await completedManualScope(env, job, complete)) throw new Error("manual_terminal_checkpoint_unverified");
+    return "complete";
+  }
   if (bound && await bucket.get(prefix + "hold.json")) return "denied";
   if (!resumeOpen(job)) return "expired";
   // The only record allowed to repair a lost write of request.json is the

@@ -395,6 +395,7 @@ export async function runAuthorFeed(env: DailyEnv, job: AuthorFeedJob, attempt: 
 
 // Reuse the exact author parser, server receipt and staged cursor. Only
 // current directory digests originating in a protected manual plan reach here.
+type ManualAuthorEnv = DailyEnv & Parameters<typeof matchesPairedDjango>[0];
 export type ManualAuthorTarget = Pick<Feed, "author_id" | "source_id" | "feed_url">;
 export async function currentManualAuthorRefs(env: DailyEnv) {
   if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true") return [];
@@ -405,7 +406,7 @@ export async function currentManualAuthorRefs(env: DailyEnv) {
   }));
 }
 
-async function currentManualAuthor(env: DailyEnv, digest: string, target?: ManualAuthorTarget) {
+async function currentManualAuthor(env: ManualAuthorEnv, digest: string, target?: ManualAuthorTarget) {
   // Incomplete mixed-version legacy plans still revalidate; no old plan
   // can invent an exact identity or authorize a poll from cached metadata.
   if (!target) return (await currentAuthorDirectory(env)).entries.find(row => digestOf(row) === digest);
@@ -424,7 +425,7 @@ async function currentManualAuthor(env: DailyEnv, digest: string, target?: Manua
   return current.is_substack && new URL(current.feed_url).pathname.replace(/\/+$/, "") !== "/feed" ? undefined : current;
 }
 
-export async function collectManualAuthorStep(env: DailyEnv, day: string, digest: string, namespace: string,
+export async function collectManualAuthorStep(env: ManualAuthorEnv, day: string, digest: string, namespace: string,
   attempt: number, canContinue: () => boolean, beforeOrigin: () => Promise<void>, target?: ManualAuthorTarget): Promise<Result | "continue"> {
   if (!canContinue()) return { outcome: "expired" };
   if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true" || !/^[0-9a-f]{64}$/.test(digest)) return { outcome: "inactive" };

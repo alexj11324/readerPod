@@ -457,6 +457,9 @@ test("expired incomplete ownership with an outbox is not overwritten and the wat
   await assert.rejects(runManualDiscoverCollection(env,request("2082",{issued_at:now})),/manual_terminal_checkpoint_unverified/);
   assert.deepEqual(await (await bucket.get(root+"active.json")).json(),old);
   assert.equal(await (await bucket.get(prefix+"sent-1-0")).text(),"pending original sync");
+  await bucket.put(prefix+"complete.json","{}");
+  await assert.rejects(runManualDiscoverCollection(env,request("2082",{issued_at:now})),/manual_terminal_checkpoint_unverified/);
+  assert.deepEqual(await (await bucket.get(root+"active.json")).json(),old);
 });
 
 test("published-edition proof rejects absent or unbound completion fields",async()=>{
