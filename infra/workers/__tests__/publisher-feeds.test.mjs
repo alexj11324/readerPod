@@ -10,13 +10,14 @@ test("publisher sections have unique feed URLs and share the normal daily ceilin
   assert.ok([...allocations.values()].reduce((a,b) => a+b,0) <= 700);
   assert.equal(PUBLISHER_FEEDS.length, 29);
   const retained = PUBLISHER_FEEDS.filter(s => active.includes(s));
-  assert.deepEqual(retained.map(s => s.slug), ["techcrunch", "time-magazine", "al-jazeera", "new-republic", "guardian-technology"]);
+  assert.equal(retained.length,29);
   for (const s of retained) {
     assert.equal(active.filter(x => x.feedUrl === s.feedUrl).length, 1);
     assert.ok(allocations.get(s.slug) > 0);
     const [audit] = buildDiscoverSourceAccessRegistry([s]);
-    assert.equal(audit.status, "active_validated_free_public");
-    assert.equal(audit.last_verified_at, "2026-12-12");
+    const proven = ["techcrunch","time-magazine","al-jazeera","new-republic","guardian-technology"].includes(s.slug);
+    assert.equal(audit.status, proven ? "active_validated_free_public" : "active_legacy_unrevalidated");
+    assert.equal(audit.last_verified_at, proven ? "2026-12-12" : null);
   }
 });
 

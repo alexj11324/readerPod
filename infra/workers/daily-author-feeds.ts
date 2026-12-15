@@ -1,8 +1,9 @@
 // Author-only feeds use the same public catalog as publisher polling. Keep the
 // bibliography source identity, never replace a snapshot with an RSS window.
-import { canonicalizeUrl, isNonEssayDiscoverCandidate, withdrawn } from "./discover";
+import { canonicalizeUrl, isNonEssayDiscoverCandidate } from "./discover";
 import { fetchDiscoverCatalogGetJson } from "./discover-catalog-sync";
-import { evaluatePaywallPolicy } from "./extract";
+import { isBlocklistedDomain } from "./extract";
+import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
 import { parseAuthorFeed, readFeedEnvelope, type AuthorFeedDocument } from "./feed-parser";
 import { rssOnly, rssOnlyOrigins, substackChannel } from "./rss-only";
 import { retryAfterMs } from "./origin-throttle";
@@ -46,7 +47,7 @@ function publicLocation(url: string, f: Feed, env: DailyEnv) {
   return u.href === url && u.protocol === "https:" && !u.port && host === f.source_domain &&
     host.includes(".") && !host.endsWith(".") && !/^[\d.]+$/.test(host) && !host.includes(":") &&
     !/\/(?:admin|api|archive|login|preview|private|sign-in|subscribe|unlock)(?:\/|$)|%2f|%5c|\/\//i.test(u.pathname) &&
-    !withdrawn(host) && evaluatePaywallPolicy(url, env).decision === "open";
+    !discoverOwnerPaywallHeld(host) && !isBlocklistedDomain(url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA);
 }
 
 function eligible(f: Feed, env: DailyEnv) {

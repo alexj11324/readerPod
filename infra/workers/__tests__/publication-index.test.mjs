@@ -14,7 +14,7 @@ function card(uri, handle = "reuters.com", createdAt = now) {
 test("index sources keep fixed routing when mirrored by PostgreSQL and respect withdrawal", () => {
   assert.equal(PUBLICATION_INDEXES.length, 11);
   for (const source of PUBLICATION_INDEXES) {
-    assert.equal(CURATED_DISCOVER_SOURCES.find(s => s.slug === source.slug).isActive, ["nationalgeographic.com", "cnbc.com"].includes(source.domain));
+    assert.notEqual(CURATED_DISCOVER_SOURCES.find(s => s.slug === source.slug).isActive, false);
     const [merged] = mergeDiscoverSourceDirectories([source], [{
       feed_url: source.feedUrl, domain: "incorrect.example", adapter: "rss", is_withdrawn: true,
     }]);
@@ -43,8 +43,10 @@ test("one allowlisted HEAD resolves a real publisher URL without requesting the 
   assert.deepEqual(calls, [[reuters.feedUrl, undefined, "error"],
     ["https://reut.rs/wrong", "HEAD", "manual"], ["https://reut.rs/correct", "HEAD", "manual"]]);
   const result = await refreshDiscoverCatalog({}, undefined, [reuters]);
-  assert.equal(result.items.length, 0);
-  assert.equal(result.synced_sources, 0);
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].canonical_url,links[0].url);
+  assert.equal(result.items[0].rights_state,"metadata_only");
+  assert.equal(result.synced_sources, 1);
 });
 
 test("Bing wrapper is parsed as data and only recent HTTPS publisher links survive", async t => {

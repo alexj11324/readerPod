@@ -1,3 +1,4 @@
+import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
 import { readingKey, reviewedArticle, publicArticleUrl, isFreshProof, validPublicText, publishedReading, isAcceptedReading } from "./public-reading";
 import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
@@ -4553,6 +4554,10 @@ export async function handleWebExtract(
       parsedUrl = new URL(rawUrl);
     } catch {
       return Response.json({ code: "INVALID_URL", message: "Invalid url format" }, { status: 400 });
+    }
+
+    if (isDiscoverContext && discoverOwnerPaywallHeld(parsedUrl.hostname)) {
+      return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404, headers: { "Cache-Control": "no-store" } });
     }
 
     if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {

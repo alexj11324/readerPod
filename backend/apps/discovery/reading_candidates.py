@@ -13,7 +13,7 @@ from django.utils import timezone
 from ninja import Schema
 from pydantic import ConfigDict, Field, model_validator
 
-from apps.discovery.metadata_policy import DISCOVER_EXPLICIT_EXCLUSIONS
+from apps.discovery import metadata_policy
 from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.public_metadata import public_host, publisher_domain
 from apps.discovery.registry import (
@@ -177,7 +177,7 @@ def _public_reading_rows(
     payload: _PublicReadingWindow, now: datetime, *, metadata: bool = False
 ) -> tuple[QuerySet[CatalogItem], set[str]]:
     """All lanes and shadow inventory must start from the same public safeguards."""
-    excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | DISCOVER_EXPLICIT_EXCLUSIONS
+    excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | metadata_policy.DISCOVER_OWNER_PAYWALL_DOMAINS
     if not metadata:
         # Existing body gates and the mixed-version Worker remain fail closed.
         excluded |= KNOWN_PAYWALLED_DOMAINS
@@ -353,9 +353,9 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
             published_at__gte=cutoff,
         )
         order = ["-discovered_at", "-published_at", "pk"]
-        if payload.limited_domains:
-            # Rank only eligible works, before the global LIMIT. Never spend
-            # extra review slots paging through a single refusing publisher.
+        if payload.purpose == "reading" and payload.limited_domains:
+            # Compatibility with old Workers only. A prior exact article refusal
+            # cannot cap ordinary metadata qualification on a different URL.
             limited = {publisher_domain(host) for host in payload.limited_domains}
             host = Case(
                 When(source_domain__istartswith="www.", then=Substr("source_domain", 5)),

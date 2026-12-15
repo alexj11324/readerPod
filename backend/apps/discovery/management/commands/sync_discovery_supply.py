@@ -21,6 +21,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.discovery.catalog_seed import CURATED_SOURCES, CuratedSource
+from apps.discovery.metadata_policy import discover_owner_paywall_held
 from apps.discovery.models import AuthorIdentity, AuthorProfile, CatalogItem, DiscoverySource
 from apps.discovery.registry import (
     normalize_author_name,
@@ -255,7 +256,9 @@ def default_fetch_feed(url: str, timeout: float = MAX_FEED_TIMEOUT_SECONDS) -> s
     response = httpx.get(
         url,
         timeout=safe_timeout,
-        follow_redirects=True,
+        # A different transport needs current enrollment, not a redirect from
+        # an old feed. Never request a publisher's private/internal target.
+        follow_redirects=False,
         headers={
             "User-Agent": USER_AGENT,
             "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
@@ -478,9 +481,9 @@ def ingest_curated_feed(
         stats.feeds_skipped_inactive += 1
         return []
 
-    # Personal extraction exceptions do not authorize public Discovery polling.
-    source_policy = evaluate_extraction_policy(curated.domain)
-    if source_policy.decision != "open":
+    # The ordinary approved feed provides metadata, never generic reader access.
+    if any(discover_owner_paywall_held(value) or evaluate_extraction_policy(value).is_blocklisted
+           for value in (curated.domain, discovery_source.feed_url)):
         stats.feeds_skipped_policy += 1
         return []
 
@@ -521,7 +524,7 @@ def ingest_curated_feed(
         seen_hashes_in_feed.add(url_hash)
 
         entry_policy = evaluate_extraction_policy(canonical_url)
-        if entry_policy.decision != "open":
+        if discover_owner_paywall_held(canonical_url) or entry_policy.is_blocklisted:
             stats.items_skipped_policy += 1
             continue
 

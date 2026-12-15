@@ -1683,11 +1683,6 @@ def test_publisher_metadata_before_sampling(catalog_sync_client, domain):
         return observe_publisher_metadata(body, authority=lambda s: scope if s.pk == source.pk else None)
 
     first, middle, last = raw(range(25)), raw(range(25, 50)), raw([50])
-    if domain == "wired.com":
-        with pytest.raises(ValueError, match="publisher_authority_changed"):
-            receive(first)
-        assert not CanonicalArticle.objects.exists() and not CatalogItem.objects.exists()
-        return
     with pytest.raises(ValueError, match="publisher_authority_changed"):
         receive(first, None)
     with pytest.raises(ValueError, match="publisher_authority_changed"):
