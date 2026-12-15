@@ -16,6 +16,13 @@ OPERATOR_HOST="api.getreaderpod.app"
 IMAGE_PREFIX="registry.cloudflare.com/"+A+"/"+APP+"@"
 
 class Fatal(RuntimeError): pass
+
+
+class ControlHTTPError(Fatal):
+    def __init__(self, status):
+        self.status = status if type(status) is int and 100 <= status <= 599 else None
+        super().__init__("CF scoped control returned HTTP " + (str(self.status) if self.status else "invalid"))
+
 def require(p,m):
     if not p:raise Fatal(m)
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -56,7 +63,7 @@ def cf(method,path,body=None,*,timeout=16):
             require(reply.status==(201 if method=="POST" else 200),"unexpected CF status")
             raw=reply.read(2_000_001)
     except urllib.error.HTTPError as e:
-        raise Fatal("CF scoped control returned HTTP "+str(e.code)) from None
+        raise ControlHTTPError(e.code) from None
     require(len(raw)<=2_000_000,"unbounded CF inventory")
     d=json.loads(raw)
     require(d.get("success") is True,"CF did not accept scoped call")
