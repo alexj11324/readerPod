@@ -1,3 +1,4 @@
+import { MANUAL_COLLECTION_QUEUE, ManualOwnerProofPending, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionJob } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
 } from "./daily-reading";
@@ -149,7 +150,7 @@ import {
 export interface Env
   extends Omit<IngestionEnv, "IMPORT_QUEUE">,
     Omit<IntegrationsEnv, "CONTENT_BUCKET">,
-    CostGuardEnv {
+    CostGuardEnv, ManualCollectionConfig {
   IMPORT_QUEUE: Queue<
     | ImportJobQueueMessage
     | EditorialBackfillMessage
@@ -158,6 +159,7 @@ export interface Env
     | DiscoverMetadataEnrichQueueMessage
     | DiscoverCatalogPgSyncQueueMessage
     | DiscoverUserSignalQueueMessage
+    | ManualDiscoverCollectionJob
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RELEASE_VERIFY_HOST?: string;
@@ -3673,6 +3675,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const isDailyDiscoverTick =
       cronExpr === "0 5 * * *" ||
       (!cronExpr && scheduledDate.getUTCHours() === 5 && scheduledDate.getUTCMinutes() === 0);
+    if (env.DISCOVER_MANUAL_COLLECTION_ENABLED === "true") {
+      await resumeManualDiscoverCollection(env).catch(() => console.warn("manual_discover_resume_unavailable"));
+    }
     if (env.DISCOVER_AUTOMATIC_READING === "true") {
       // The quarter-hour poll also repairs missed and partially completed days.
       // Keep inbox polling independent from acquisition failures.
@@ -3755,6 +3760,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       | JevRefreshMessage
       | ReadingJob
       | DailyReadingJob
+      | ManualDiscoverCollectionJob
       | FirecrawlOperatorJob
       | EditorialBackfillMessage
       | AuthorSyncMessage
@@ -3808,6 +3814,32 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           console.warn("firecrawl_operator_failed", body.kind);
         }
         message.ack();
+      } else if (body?.kind === "discover_manual_collect") {
+        if (batch.queue !== MANUAL_COLLECTION_QUEUE) { message.ack(); continue; }
+        const job = message.body as ManualDiscoverCollectionJob;
+        try {
+          const outcome = await runManualDiscoverCollection(env, job, message.attempts);
+          if (outcome === "denied") observeManualIntakeAdmission(job, message.attempts, "denied");
+          if (outcome === "held") observeManualIntakeAdmission(job, message.attempts, "terminal_origin_hold");
+          message.ack();
+        } catch (error) {
+          if (error instanceof ManualOwnerProofPending) {
+            const delay = manualOwnerProofRetryDelay(job, error);
+            if (delay === null) {
+              observeManualIntakeAdmission(job, message.attempts, "retry_window_closed");
+              message.ack();
+            } else {
+              observeManualIntakeAdmission(job, message.attempts,
+                error.retryKind === "throttled" ? "throttled_retry" : "transient_retry");
+              message.retry({ delaySeconds: delay });
+            }
+          } else {
+            observeManualIntakeAdmission(job, message.attempts,
+              error instanceof Error && error.message === "manual_terminal_checkpoint_unverified"
+                ? "terminal_checkpoint_pending" : "retrying_failure");
+            message.retry({ delaySeconds: 45 });
+          }
+        }
       } else if (body?.kind === "discover_reading" || body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
           body?.kind === "author_catalog_jev" || body?.kind === "editorial_backfill") {
         try {

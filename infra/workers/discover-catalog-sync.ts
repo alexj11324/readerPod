@@ -193,7 +193,7 @@ async function markCatalogSyncOutboxSent(
   );
 }
 
-async function readCatalogSyncSuccessRecord(
+export async function readCatalogSyncSuccessRecord(
   env: DiscoverCatalogPgSyncEnv,
   syncKey: string
 ): Promise<DiscoverCatalogSyncSuccessRecord | null> {
@@ -595,6 +595,7 @@ export function discoverCatalogRunPayload(
 export function itemPayload(item: DiscoverCatalogArticle): Record<string, unknown> {
   return {
     canonical_url: item.canonical_url,
+    ...(item.manual_feed_url ? { manual_feed_url: item.manual_feed_url } : {}),
     title: item.title,
     summary: item.summary || "",
     author_name: item.author_name || "",
@@ -719,10 +720,10 @@ export async function fetchDiscoverCatalogGetJson(
 }
 
 export async function fetchDiscoverCatalogSourceStates(
-  env: DiscoverCatalogPgSyncEnv
+  env: DiscoverCatalogPgSyncEnv, verification?: "current"
 ): Promise<Map<string, DiscoverCatalogSourceLifecycleState>> {
   const states = new Map<string, DiscoverCatalogSourceLifecycleState>();
-  const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-states", DJANGO_DIRECTORY_TIMEOUT_MS)) as { sources?: DiscoverCatalogSourceLifecycleState[] } | null;
+  const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-states", DJANGO_DIRECTORY_TIMEOUT_MS, verification)) as { sources?: DiscoverCatalogSourceLifecycleState[] } | null;
   for (const state of payload?.sources || []) {
     if (!state?.feed_url) continue;
     const key = directoryFeedKey(state.feed_url);
@@ -862,9 +863,9 @@ async function syncCatalogItemsToPostgres(
   const completedBeforeResume = completedCanonicalUrls.length;
   for (let offset = 0; offset < items.length; offset += DJANGO_SYNC_BATCH_SIZE) {
     const chunk = items.slice(offset, offset + DJANGO_SYNC_BATCH_SIZE);
-    const chunkSourcePayloads = Array.from(
+    const chunkSourcePayloads = (syncKey.startsWith("free-refresh:manual:") ? [] : Array.from(
       new Set(chunk.map((item) => item.source_slug))
-    )
+    ))
       .map((slug) => sourceBySlug.get(slug))
       .filter((source): source is DiscoverSourceDef => Boolean(source))
       .map(source => sourcePayload(source, facts));

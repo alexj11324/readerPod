@@ -1,0 +1,105 @@
+name: ReaderPod on-demand Discover collection
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: readerpod-manual-discover-collection
+  cancel-in-progress: false
+jobs:
+  collect:
+    if: github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor && vars.READERPOD_MANUAL_COLLECTION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - name: Verify approved main run and submit one existing-queue request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_QUEUE_ID: ${{ vars.READERPOD_IMPORT_QUEUE_ID }}
+          CF_QUEUE_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/backend-ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" |
+            jq -e --arg revision "$GITHUB_SHA" '.workflow_runs | any(.head_sha==$revision and .conclusion=="success")' >/dev/null
+          OP_STARTED=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+          export OP_STARTED
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+          import uuid
+          from datetime import datetime, timezone
+
+          account, queue = os.environ["CF_ACCOUNT_ID"], os.environ["CF_QUEUE_ID"]
+          if account != "d8f6630c7869111a5139bc5ed4d24ace" or not re.fullmatch(r"[0-9a-f]{32}", queue):
+              raise SystemExit("Approved queue/account binding is absent")
+          actor, action_run = os.environ["GITHUB_ACTOR_ID"], os.environ["GITHUB_RUN_ID"]
+          if not all(re.fullmatch(r"[1-9][0-9]{0,19}", x) for x in (actor, action_run)):
+              raise SystemExit("Invalid protected run attribution")
+          start = datetime.fromisoformat(os.environ["OP_STARTED"].replace("Z", "+00:00"))
+          now = datetime.now(timezone.utc)
+          if not (-30 <= (now - start).total_seconds() < 900):
+              raise SystemExit("Admission window closed; do not backdate collection")
+          issued = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+          day = issued[:10]
+          identity = hashlib.sha256(f"{os.environ['GITHUB_REPOSITORY'].lower()}:{action_run}".encode()).digest()
+          run_id = str(uuid.UUID(bytes=identity[:16], version=4))
+          token = os.environ["CF_QUEUE_TOKEN"].strip()
+          if not token:
+              raise SystemExit("Existing protected Cloudflare queue writer is unavailable")
+          body = dict(kind="discover_manual_collect", run_id=run_id, day=day, actor_id=actor,
+                      workflow_run_id=action_run, issued_at=issued, head_sha=os.environ["GITHUB_SHA"])
+          queue_url = f"https://api.cloudflare.com/client/v4/accounts/{account}/queues/{queue}"
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+          headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+
+          def call(method, url, payload=None):
+              request = urllib.request.Request(
+                  url, data=json.dumps(payload).encode() if payload is not None else None,
+                  method=method, headers=headers,
+              )
+              with opener.open(request, timeout=15) as response:
+                  raw = response.read(65537)
+                  if response.status != 200 or len(raw) > 65536:
+                      raise ValueError("invalid bounded queue response")
+              result = json.loads(raw)
+              if not isinstance(result, dict):
+                  raise ValueError("invalid queue response envelope")
+              return result
+
+          def exact_worker(items, total):
+              return (type(total) is int and total == 1 and isinstance(items, list) and len(items) == 1
+                      and isinstance(items[0], dict) and items[0].get("type") == "worker"
+                      and items[0].get("script") == "readerpod-edge-gateway"
+                      and items[0].get("environment") in (None, "production"))
+
+          try:
+              checked = call("GET", queue_url)
+          except (OSError, ValueError):
+              raise SystemExit("Existing queue metadata read failed; no message was submitted") from None
+          exact = checked.get("result")
+          if (checked.get("success") is not True or not isinstance(exact, dict)
+              or exact.get("queue_id") != queue or exact.get("queue_name") != "readerpod-import-jobs"
+              or not exact_worker(exact.get("producers"), exact.get("producers_total_count"))
+              or not exact_worker(exact.get("consumers"), exact.get("consumers_total_count"))):
+              raise SystemExit("Configured queue is not the exact ReaderPod production import queue; no message was submitted")
+
+          try:
+              accepted = call("POST", queue_url + "/messages", dict(content_type="json", body=body)).get("success") is True
+          except (OSError, ValueError):
+              raise SystemExit("Queue receipt unavailable; inspect the same protected run before any retry") from None
+          if not accepted:
+              raise SystemExit("Queue did not acknowledge admission")
+          print(f"Queued manual collection {run_id}; collector and publication have not yet been verified")
+          PY

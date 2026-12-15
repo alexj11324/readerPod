@@ -26,6 +26,7 @@ from apps.discovery.author_arrivals import (
     author_feed_directory,
 )
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
+from apps.discovery.metadata_policy import discover_owner_paywall_held
 from apps.discovery.models import (
     AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDecision,
@@ -61,6 +62,7 @@ from apps.discovery.service import (
 )
 from apps.discovery.slugs import author_slug
 from apps.discovery.viewport_history_api import router as viewport_history_router
+from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
 from apps.library.api import ErrorResponseSchema
 from apps.library.models import CanonicalArticle
@@ -84,6 +86,7 @@ class DiscoverCatalogSyncSourceSchema(Schema):
 
 
 class DiscoverCatalogSyncItemSchema(Schema):
+    manual_feed_url: str | None = Field(default=None, max_length=2048)
     canonical_url: str
     title: str
     summary: str = ""
@@ -957,10 +960,11 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
 
     jev_refresh = payload.sync_key.startswith("jev-refresh:")
     reading_refresh = payload.sync_key.startswith("jev-refresh:reading:")
+    manual_refresh = payload.sync_key.startswith("free-refresh:manual:")
     selective_refresh = jev_refresh or payload.sync_key.startswith("free-refresh:")
     source_by_slug: dict[str, DiscoverySource] = {}
     # Reading assessments never register a source, including on a stale retry.
-    sources_to_sync = [] if reading_refresh else payload.sources
+    sources_to_sync = [] if reading_refresh or manual_refresh else payload.sources
     for source_payload in sources_to_sync:
         source, created = DiscoverySource.objects.get_or_create(
             feed_url=source_payload.feed_url,
@@ -1019,9 +1023,27 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     for item_payload in payload.items:
         try:
             with transaction.atomic():
+                declared_source = source_by_slug.get(item_payload.source_slug)
+                if manual_refresh:
+                    # A captured URL list cannot enroll or reactivate a feed.
+                    # Lock the current exact feed before any catalog mutation.
+                    exact = item_payload.manual_feed_url or ""
+                    declared_source = DiscoverySource.objects.select_for_update().filter(
+                        feed_url=exact, is_active=True, is_withdrawn=False,
+                    ).exclude(
+                        source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED,
+                    ).exclude(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD).first()
+                    if (not declared_source or not feed_identity_key(exact)
+                            or any(discover_owner_paywall_held(value) or evaluate_extraction_policy(value).is_blocklisted
+                                   for value in (exact, declared_source.site_domain, item_payload.canonical_url))):
+                        blocked += 1
+                        continue
+                    if declared_source.display_scope == DiscoverySource.DisplayScope.METADATA_ONLY:
+                        item_payload = item_payload.model_copy(update={"summary": "", "cover_image_url": None})
+                    source_by_slug[item_payload.source_slug] = declared_source
                 if selective_refresh:
                     accepted = _refresh_existing_topics(
-                        item_payload, source_by_slug.get(item_payload.source_slug),
+                        item_payload, declared_source,
                         jev_refresh=jev_refresh, reading_refresh=reading_refresh,
                     )
                     if accepted is not None:

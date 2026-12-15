@@ -56,11 +56,7 @@ function eligible(f: Feed, env: DailyEnv) {
     publicLocation(f.feed_url, f, env) && (!/(?:^|\.)substack\.com$/.test(f.source_domain) || f.is_substack);
 }
 
-async function planFeeds(env: DailyEnv, day: string): Promise<Plan | undefined> {
-  const key = prefix(day) + "author-feeds.json";
-  const existing = await read<Plan>(env, key);
-  if (existing) return existing;
-  if (!await claim(env, day, "author-directory", 10 * 60)) return;
+async function currentAuthorDirectory(env: DailyEnv) {
   const data = await fetchDiscoverCatalogGetJson(env, "/catalog/author-feeds", 45_000) as { feeds?: Feed[] } | null;
   if (!Array.isArray(data?.feeds)) throw new Error("author_directory_unavailable");
   const unique = new Map<string, Feed | null>();
@@ -74,7 +70,16 @@ async function planFeeds(env: DailyEnv, day: string): Promise<Plan | undefined> 
     unique.set(key, prior === undefined || (prior && digestOf(prior) === digestOf(f)) ? f : null);
   }
   const entries = [...unique.values()].filter((f): f is Feed => f !== null);
-  const plan = { entries, directory_count: data.feeds.length, started_at: stamp() };
+  return { entries, directory_count: data.feeds.length };
+}
+
+async function planFeeds(env: DailyEnv, day: string): Promise<Plan | undefined> {
+  const key = prefix(day) + "author-feeds.json";
+  const existing = await read<Plan>(env, key);
+  if (existing) return existing;
+  if (!await claim(env, day, "author-directory", 10 * 60)) return;
+  const { entries, directory_count } = await currentAuthorDirectory(env);
+  const plan = { entries, directory_count, started_at: stamp() };
   if (await env.CONTENT_BUCKET.put(key, JSON.stringify(plan), createOnce)) return plan;
 }
 
@@ -198,16 +203,16 @@ interface FeedState extends Validators {
 
 // Only staged, public metadata enters the existing seven-day private work
 // namespace. A validator attests to the *whole* representation, not one POST.
-function chunkKey(day: string, digest: string, hash: string) {
-  return prefix(day) + "author-input/" + digest + "/" + hash;
+function chunkKey(day: string, digest: string, hash: string, namespace?: string) {
+  return (namespace || prefix(day)) + "author-input/" + digest + "/" + hash;
 }
 
-async function stage(env: DailyEnv, job: AuthorFeedJob, items: Arrival[]) {
+async function stage(env: DailyEnv, job: AuthorFeedJob, items: Arrival[], namespace?: string) {
   const chunks: string[] = [];
   for (let i = 0; i < items.length; i += shardRows) {
     const json = JSON.stringify(items.slice(i, i + shardRows));
     const hash = readingDigest(json);
-    const key = chunkKey(job.day, job.digest, hash);
+    const key = chunkKey(job.day, job.digest, hash, namespace);
     const wrote = await env.CONTENT_BUCKET.put(key, json, createOnce);
     if (!wrote) {
       const existing = await env.CONTENT_BUCKET.get(key);
@@ -221,9 +226,11 @@ async function stage(env: DailyEnv, job: AuthorFeedJob, items: Arrival[]) {
 const checkpointKey = (job: AuthorFeedJob) => "discover/author-feed-state/v1/" + job.digest;
 
 async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: number,
-  current: R2ObjectBody | null): Promise<Result | "continue"> {
+  current: R2ObjectBody | null, namespace?: string, manualContinue?: () => boolean, beforeOrigin?: () => Promise<void>): Promise<Result | "continue"> {
   const bucket = env.CONTENT_BUCKET;
-  const stateKey = checkpointKey(job);
+  const canContinue = () => manualContinue ? manualContinue() : job.day === today();
+  if (manualContinue && !canContinue()) return { outcome: "expired" };
+  const stateKey = namespace ? namespace + "author-checkpoint/" + job.digest : checkpointKey(job);
   const scope = readingDigest(JSON.stringify([job.digest, feed.source_domain, normalizeByline(feed.author_name),
     feed.is_substack, feed.requires_byline]));
   if (current && !current.etag) throw new Error("missing_author_version");
@@ -231,9 +238,13 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   const stored = await current?.json<FeedState>();
   // V1 checkpoints were allowed to omit all but ten URLs; they aren't a
   // coverage receipt, even if the feed's ETag has not changed.
-  const state = stored?.coverage === 2 && stored.scope === scope ? stored : undefined;
+  const normal = namespace && !stored ? await read<FeedState>(env, checkpointKey(job)) : undefined;
+  const state = stored?.coverage === 2 && stored.scope === scope ? stored :
+    normal?.coverage === 2 && normal.scope === scope && !normal.pending && normal.finished
+      ? { coverage: 2, scope, etag: normal.etag, modified: normal.modified } satisfies FeedState : undefined;
 
   async function persist(update: Omit<FeedState, "coverage" | "scope">) {
+    if (manualContinue && !canContinue()) throw new Error("manual_author_expired");
     const next: FeedState = { coverage: 2, scope, ...update };
     const result = await bucket.put(stateKey, JSON.stringify(next), { ...objectOptions,
       onlyIf: version ? { etagMatches: version } : { etagDoesNotMatch: "*" },
@@ -248,19 +259,20 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   }
 
   async function deliver(snapshot: Snapshot): Promise<Result | "continue"> {
+    if (manualContinue && !canContinue()) return { outcome: "expired" };
     const { day, total, cursor, chunks } = snapshot;
     const shard = Math.floor(cursor / shardRows);
     const hash = chunks[shard];
     if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isSafeInteger(cursor) || cursor < 0 ||
         cursor >= total || !Number.isSafeInteger(total) || cursor % batchRows ||
         chunks.length !== Math.ceil(total / shardRows) || cursor !== snapshot.accepted + snapshot.skipped) throw new Error("invalid_author_checkpoint");
-    const raw = await (await bucket.get(chunkKey(day, job.digest, hash)))?.text();
+    const raw = await (await bucket.get(chunkKey(day, job.digest, hash, namespace)))?.text();
     if (!raw || readingDigest(raw) !== hash) throw new Error("invalid_author_input");
     const batch: Arrival[] = JSON.parse(raw);
     const offset = cursor % shardRows;
     const items = batch.slice(offset, offset + batchRows);
     if (items.length !== Math.min(batchRows, total - cursor)) throw new Error("invalid_author_window");
-    if (job.day !== today()) return { outcome: "expired" };
+    if (!canContinue()) return { outcome: "expired" };
     // Current source, byline, age and ownership are rechecked by the existing
     // transactional route, never taken from a replay message or a prior ACK.
     if (items.some(row => !publicLocation(row.canonical_url, feed, env))) return finish({ outcome: "inactive" });
@@ -295,6 +307,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
   });
   if (state?.etag) headers.set("If-None-Match", state.etag);
   if (state?.modified) headers.set("If-Modified-Since", state.modified);
+  await beforeOrigin?.();
   const response = await fetch(feed.feed_url, {
     method: "GET", credentials: "omit", redirect: "manual", headers, signal: AbortSignal.timeout(10_000),
   });
@@ -323,14 +336,14 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
     if (new URL(feed.feed_url).pathname.replace(/\/+$/, "") !== "/feed") return { outcome: "invalid_feed" };
     feed = { ...feed, is_substack: true, requires_byline: true };
   }
-  if (job.day !== today()) return { outcome: "expired" };
+  if (!canContinue()) return { outcome: "expired" };
   const { items, future } = arrivals(doc, feed, env);
   // A clipped prefix or a future-dated work must be revisited without a 304.
   const validators: Validators = clipped || future ? {} : {
     etag: response.headers.get("etag") || "", modified: response.headers.get("last-modified") || "",
   };
   if (!items.length) return finish({ outcome: clipped ? "partial_feed" : "no_recent_items" }, validators);
-  const snapshot: Snapshot = { day: job.day, chunks: await stage(env, job, items), total: items.length,
+  const snapshot: Snapshot = { day: job.day, chunks: await stage(env, job, items, namespace), total: items.length,
     substack: feed.is_substack, cursor: 0, accepted: 0, skipped: 0, clipped, validators };
   await persist({ pending: snapshot });
   return "continue";
@@ -374,4 +387,24 @@ export async function runAuthorFeed(env: DailyEnv, job: AuthorFeedJob, attempt: 
     // The queue carries neither the work data nor a caller-chosen offset.
     await env.IMPORT_QUEUE.send({ kind: job.kind, day: job.day, digest: job.digest }, { delaySeconds: 2 });
   }
+}
+
+
+// Reuse the exact author parser, server receipt and staged cursor. Only
+// current directory digests originating in a protected manual plan reach here.
+export async function currentManualAuthorRefs(env: DailyEnv): Promise<string[]> {
+  if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true") return [];
+  const { entries } = await currentAuthorDirectory(env);
+  return entries.map(digestOf);
+}
+
+export async function collectManualAuthorStep(env: DailyEnv, day: string, digest: string, namespace: string,
+  attempt: number, canContinue: () => boolean, beforeOrigin: () => Promise<void>): Promise<Result | "continue"> {
+  if (!canContinue()) return { outcome: "expired" };
+  if (env.DISCOVER_DAILY_AUTHOR_RSS !== "true" || !/^[0-9a-f]{64}$/.test(digest)) return { outcome: "inactive" };
+  const { entries } = await currentAuthorDirectory(env);
+  const feed = entries.find(row => digestOf(row) === digest);
+  if (!feed || !eligible(feed, env)) return { outcome: "inactive" };
+  const current = await env.CONTENT_BUCKET.get(namespace + "author-checkpoint/" + digest);
+  return collect(env, { kind:"discover_author_feed", day, digest }, feed, attempt, current, namespace, canContinue, beforeOrigin);
 }

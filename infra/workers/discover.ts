@@ -23,7 +23,7 @@ import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnly
 import type { PublisherObserver } from "./publisher-observations";
 import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
 export { canonicalizeUrl } from "./article-identity";
-import { observeFeed, parseCanonicalFeed, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
+import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
 import { publisherHost, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel } from "./rss-only";
 import {
   BROWSER_USER_AGENT,
@@ -178,6 +178,8 @@ export interface DiscoverCatalogArticle {
   id: string;
   canonical_url: string;
   feed_trailing_slash?: boolean;
+  // Internal exact-feed proof delivered only to the manual metadata writer.
+  manual_feed_url?: string;
   // Internal collection proof, never a public card or a grant. Binds an
   // ordinary feed to the exact endpoint used to collect this work.
   daily_feed_key?: string;
@@ -3366,9 +3368,9 @@ function readSourceFeed(xml: string, source: DiscoverSourceDef) {
   });
 }
 
-function feedArticles(canonical: CanonicalFeedDocument | null, source: DiscoverSourceDef, nowIso: string) {
+function feedArticles(canonical: CanonicalFeedDocument | null, source: DiscoverSourceDef, nowIso: string, complete = false) {
   if (!canonical) return [];
-  const sourceItemBudget = resolveDiscoverSourceItemBudget(source);
+  const sourceItemBudget = complete ? canonical.entries.length : resolveDiscoverSourceItemBudget(source);
   const results: DiscoverCatalogArticle[] = [];
   const seenUrls = new Set<string>();
 
@@ -3794,6 +3796,7 @@ async function fetchSingleFeed(
   prevState?: SourceConditionalState,
   observer?: PublisherObserver,
   runDate?: string,
+  completeRss = false,
 ): Promise<{
   source: DiscoverSourceDef;
   items: DiscoverCatalogArticle[];
@@ -3916,9 +3919,13 @@ async function fetchSingleFeed(
       return { source, items, ok: items.length > 0, etag, lastModified };
     }
 
-    const xml = await readFeedText(resp, { timeoutMs });
-    const channel = readSourceFeed(xml, source);
-    const items = feedArticles(channel, source, nowIso);
+    const envelope = completeRss ? await readFeedEnvelope(resp, { timeoutMs }) : null;
+    if (envelope?.clipped) return { source, items: [], ok: false, failure: "partial_feed" };
+    const xml = envelope?.text ?? await readFeedText(resp, { timeoutMs });
+    const channel = completeRss
+      ? parseCompleteCanonicalFeed(xml, source.feedUrl)
+      : readSourceFeed(xml, source);
+    const items = feedArticles(channel, source, nowIso, completeRss);
     // Trust channel identity even if every entry is filtered out. Never
     // promote a third-party URL found in the body to a platform record.
     const origins = substackChannel(channel?.generator, source.feedUrl, finalUrl) && !source.isLinkAggregator
@@ -6517,4 +6524,34 @@ export async function handleDiscoverRelated(
       },
     }
   );
+}
+
+// Current directory is the same source authority used by the scheduled collector.
+// Return opaque exact endpoint references; no caller-selected URLs or slugs.
+export async function currentManualDiscoverSources(env: DiscoverEnv) {
+  const [directory, states] = await Promise.all([
+    fetchDiscoverCatalogSourceDirectory(env, "current"), fetchDiscoverCatalogSourceStates(env, "current"),
+  ]);
+  if (!directory.length || !states.size) throw new Error("manual_directory_unavailable");
+  return mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, directory)
+    .filter(source => {
+      const state = states.get(directoryFeedKey(source.feedUrl));
+      return source.isActive === true && state?.is_active === true && state.is_withdrawn === false &&
+        !discoverOwnerPaywallHeld(source.domain) && !discoverOwnerPaywallUrl(source.feedUrl) &&
+        !isBlocklistedDomain(source.feedUrl, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA);
+    })
+    .map(source => ({ reference: sourceStateDigest(source), source }));
+}
+
+export async function captureManualDiscoverSource(env: DiscoverEnv, reference: string, beforeOrigin?: () => Promise<void>) {
+  const source = (await currentManualDiscoverSources(env)).find(row => row.reference === reference)?.source;
+  if (!source) return { outcome: "source_changed", items: [] as DiscoverCatalogArticle[] };
+  await beforeOrigin?.();
+  const result = await fetchSingleFeed(source, new Date().toISOString(), undefined, undefined, undefined, true);
+  const rssOnlyFacts = await rssOnlyOrigins(env.CONTENT_BUCKET, result.rssOnlyOrigins || []);
+  const items = result.items.filter(item => !rssOnlyItem(item, rssOnlyFacts) && !discoverOwnerPaywallHeld(item.source_domain) &&
+    !discoverOwnerPaywallUrl(item.canonical_url) && !isNonEssayDiscoverCandidate(item) &&
+    !isBlocklistedDomain(item.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA))
+    .map(item => ({ ...item, summary: "", cover_image_url: null, manual_feed_url: source.feedUrl }));
+  return { outcome: result.ok ? "captured" : result.failure || "source_unavailable", items };
 }

@@ -479,6 +479,12 @@ export function parseCanonicalFeed(
   return parseFeedDocument(rawText, feedUrl, options);
 }
 
+export function parseCompleteCanonicalFeed(text: string, feedUrl: string) {
+  const entries: CanonicalFeedEntry[] = [];
+  const document = parseFeedDocument(text, feedUrl, { includeGenerator: true }, entry => entries.push(entry));
+  return document ? { ...document, entries } : null;
+}
+
 type AuthorFeedEntry = Pick<CanonicalFeedEntry,
   "url" | "title" | "published_at" | "primary_author" | "has_explicit_authorship" | "summary_text"
 > & { podcast: boolean };
