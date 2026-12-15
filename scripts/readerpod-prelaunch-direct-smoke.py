@@ -92,7 +92,7 @@ assert trial("no_opt_in")[1]==trial("still_live")[1]==[]
 assert trial(override={"w0_source":"0"*40})[1]==trial(override={"from_digest":d1})[1]==[]
 trial("rollback_failure")
 
-def pair_trial(failures, competing=False):
+def pair_trial(failures, competing=False, initial_drift=False):
     calls=[]
     def verify(expected,probe,get):
         assert expected["worker_version"]==w1 and expected["container_digest"]==d1
@@ -101,7 +101,7 @@ def pair_trial(failures, competing=False):
         return {"worker":w1}
     def position(*args,**kwargs):
         calls.append("recheck")
-        if competing: raise m.ReleaseStepError(m.Reason.POSITION)
+        if initial_drift or (competing and len(calls)>1): raise m.ReleaseStepError(m.Reason.POSITION)
     with patch.object(m,"check_position",side_effect=position),patch.object(m.time,"sleep") as wait:
         try:
             assert m.pair(SimpleNamespace(verify=verify),plan,object(),"W-D",w1,direct=True)=={"worker":w1}
@@ -109,22 +109,24 @@ def pair_trial(failures, competing=False):
         except m.ReleaseStepError as error:
             return calls,wait.call_count,(error.reason,error.latest)
 
-assert pair_trial([TimeoutError("fixture hidden")])==(["typed","recheck","typed"],1,None)
-assert pair_trial([m.urllib.error.URLError(ConnectionResetError("fixture hidden"))])==(["typed","recheck","typed"],1,None)
-assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_404)])==(["typed"],0,(m.Reason.PROBE_404,m.Reason.PROBE_404))
-assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_503)])==(["typed"],0,(m.Reason.PROBE_503,m.Reason.PROBE_503))
-for denial in (m.Reason.PROBE_401,m.Reason.PROBE_403):
-    assert pair_trial([m.ReleaseStepError(denial)])==(["typed"],0,(denial,denial))
-assert pair_trial([m.json.JSONDecodeError("fixture hidden","not JSON",0)])==(["typed"],0,(m.Reason.JSON,m.Reason.JSON))
-assert pair_trial([m.urllib.error.URLError(m.ssl.SSLCertVerificationError("fixture cert"))])==(["typed"],0,(m.Reason.TLS,m.Reason.TLS))
-assert pair_trial([m.urllib.error.URLError("policy rejection")])==(["typed"],0,(m.Reason.FAILED,m.Reason.FAILED))
-assert pair_trial([m.urllib.error.URLError(PermissionError("fixture permission"))])==(["typed"],0,(m.Reason.FAILED,m.Reason.FAILED))
+assert pair_trial([TimeoutError("fixture hidden")])==(["recheck","typed","recheck","typed"],2,None)
+assert pair_trial([m.urllib.error.URLError(ConnectionResetError("fixture hidden"))])==(["recheck","typed","recheck","typed"],2,None)
+assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_404)])==(["recheck","typed"],1,(m.Reason.PROBE_404,m.Reason.PROBE_404))
+assert pair_trial([m.ReleaseStepError(m.Reason.PROBE_503)])==(["recheck","typed"],1,(m.Reason.PROBE_503,m.Reason.PROBE_503))
+assert pair_trial([m.json.JSONDecodeError("fixture hidden","not JSON",0)])==(["recheck","typed"],1,(m.Reason.JSON,m.Reason.JSON))
+assert pair_trial([m.urllib.error.URLError(m.ssl.SSLCertVerificationError("fixture cert"))])==(["recheck","typed"],1,(m.Reason.TLS,m.Reason.TLS))
+assert pair_trial([m.urllib.error.URLError("policy rejection")])==(["recheck","typed"],1,(m.Reason.FAILED,m.Reason.FAILED))
+assert pair_trial([m.urllib.error.URLError(PermissionError("fixture permission"))])==(["recheck","typed"],1,(m.Reason.FAILED,m.Reason.FAILED))
 bad=ValueError("nonce/protocol/actual Django build/schema mismatch")
-assert pair_trial([TimeoutError(),bad])==(["typed","recheck","typed"],1,(m.Reason.TIMEOUT,m.Reason.PROBE_PAIR))
-assert pair_trial([TimeoutError()],competing=True)==(["typed","recheck"],1,(m.Reason.TIMEOUT,m.Reason.POSITION))
-assert pair_trial([TimeoutError() for _ in range(7)])[1:]==(6,(m.Reason.TIMEOUT,m.Reason.TIMEOUT))
+assert pair_trial([TimeoutError(),bad])==(["recheck","typed","recheck","typed"],2,(m.Reason.TIMEOUT,m.Reason.PROBE_PAIR))
+assert pair_trial([TimeoutError()],competing=True)==(["recheck","typed","recheck"],2,(m.Reason.TIMEOUT,m.Reason.POSITION))
+assert pair_trial([TimeoutError() for _ in range(7)])[1:]==(7,(m.Reason.TIMEOUT,m.Reason.TIMEOUT))
 
-def retry_actual_transport(wrap, initial_404=False):
+assert pair_trial([],initial_drift=True)==(["recheck"],1,(m.Reason.POSITION,None))
+for denial in (m.Reason.PROBE_401,m.Reason.PROBE_403):
+    assert pair_trial([m.ReleaseStepError(denial)])==(["recheck","typed"],1,(denial,denial))
+
+def retry_actual_transport(wrap):
     from contextlib import contextmanager
     challenges=[]
     requests=[]
@@ -133,8 +135,6 @@ def retry_actual_transport(wrap, initial_404=False):
         requests.append(req)
         assert timeout==18
         if len(requests)==1:
-            if initial_404:
-                raise m.urllib.error.HTTPError(req.full_url,404,"private",{},None)
             raise m.urllib.error.URLError(TimeoutError("private")) if wrap else TimeoutError("private")
         yield SimpleNamespace(status=200,headers={"Cache-Control":"private, no-store"},
                               read=lambda n:m.json.dumps({"nonce":challenges[-1]}).encode())
@@ -148,24 +148,42 @@ def retry_actual_transport(wrap, initial_404=False):
     with patch.object(m,"check_position") as position,patch.object(m.time,"sleep") as wait, \
          patch.object(m.urllib.request,"build_opener",return_value=SimpleNamespace(open=opener)):
         assert m.pair(gate,plan,signer,"W-D",w1,direct=True)=={"worker":w1}
-        assert (position.call_count,wait.call_count,len(requests))==(1,1,2)
+        assert (position.call_count,wait.call_count,len(requests))==(2,2,2)
         assert requests[0].get_header("X-readerpod-release-ticket")!=requests[1].get_header("X-readerpod-release-ticket")
 
 retry_actual_transport(False)
 retry_actual_transport(True)
-retry_actual_transport(False,initial_404=True)
 
-route_missing=lambda: m.ProofRouteMissing(m.Reason.PROBE_404)
-assert pair_trial([route_missing(),route_missing(),route_missing()])==(
-    ["typed","recheck","typed","recheck","typed"],2,(m.Reason.PROBE_404,m.Reason.PROBE_404))
-assert pair_trial([TimeoutError(),route_missing()])==(
-    ["typed","recheck","typed"],1,(m.Reason.TIMEOUT,m.Reason.PROBE_404))
-assert pair_trial([route_missing(),bad])==(
-    ["typed","recheck","typed"],1,(m.Reason.PROBE_404,m.Reason.PROBE_PAIR))
-assert pair_trial([route_missing()],competing=True)==(
-    ["typed","recheck"],1,(m.Reason.PROBE_404,m.Reason.POSITION))
-with patch.object(m.time,"monotonic",side_effect=[0,16.01]):
-    assert not m.ProofBudget(100).allows_initial_propagation_retry(0)
+def observed_edge_race(permanent=False):
+    from contextlib import contextmanager
+    elapsed=[0.0]
+    events=[]
+    @contextmanager
+    def opener(req,timeout):
+        events.append(("signed HTTP",elapsed[0]))
+        if elapsed[0]<=3.11 or permanent:
+            raise m.urllib.error.HTTPError(req.full_url,404,"masked",{},None)
+        yield SimpleNamespace(status=200,headers={"Cache-Control":"private, no-store"},
+            read=lambda n:m.json.dumps({"nonce":"a"*32}).encode())
+    def verify(expected,probe,get):
+        assert probe("a"*32)=={"nonce":"a"*32}
+        return {"worker":expected["worker_version"]}
+    def sleep(seconds):
+        events.append(("wait",seconds))
+        elapsed[0]+=seconds
+    signer=SimpleNamespace(next_request=lambda *args,nonce:("https://synthetic.invalid/v1/ops/release-ready",nonce,nonce))
+    gate=SimpleNamespace(verify=verify,NoRedirect=m.urllib.request.HTTPRedirectHandler)
+    with patch.object(m,"check_position",side_effect=lambda *a,**k:events.append(("position",elapsed[0]))), \
+         patch.object(m.time,"monotonic",side_effect=lambda:elapsed[0]),patch.object(m.time,"sleep",side_effect=sleep), \
+         patch.object(m.urllib.request,"build_opener",return_value=SimpleNamespace(open=opener)):
+        try:
+            assert m.pair(gate,plan,signer,"W-D",w1,direct=True)=={"worker":w1} and not permanent
+        except m.ReleaseStepError as error:
+            assert permanent and error.reason==error.latest==m.Reason.PROBE_404
+    assert events==[("wait",8),("position",8),("signed HTTP",8)]
+
+observed_edge_race()
+observed_edge_race(permanent=True)
 
 def deadline_trial():
     clock=[0]
@@ -180,16 +198,17 @@ def deadline_trial():
             get("GET","/synthetic")
         raise AssertionError("late success must not be considered")
     gate=SimpleNamespace(verify=verify,cf=control)
-    with patch.object(m.time,"monotonic",side_effect=lambda:clock[0]),patch.object(m.time,"sleep") as wait:
+    with patch.object(m.time,"monotonic",side_effect=lambda:clock[0]), \
+         patch.object(m,"check_position"),patch.object(m.time,"sleep",side_effect=lambda t:clock.__setitem__(0,clock[0]+t)) as wait:
         try:m.pair(gate,plan,object(),"W-D",w1,direct=True);assert False
         except m.ReleaseStepError as error:
             assert error.reason==error.latest==m.Reason.DEADLINE
-    assert clock[0]==100 and timeouts==[16,16,16,16,16,16,4] and wait.call_count==0
+    assert clock[0]==100 and timeouts==[16,16,16,16,16,12] and wait.call_count==1
 
 deadline_trial()
 
 # Actual interruption, not only simulated per-call budget.
-with patch.object(m,"DIRECT_PROOF_SECONDS",0.02):
+with patch.object(m,"DIRECT_PROOF_SECONDS",0.02),patch.object(m,"DIRECT_EDGE_GRACE_SECONDS",0),patch.object(m,"check_position"):
     try:
         m.pair(SimpleNamespace(verify=lambda *args,**kwargs:m.time.sleep(2)),plan,object(),"W-D",w1,direct=True)
         assert False

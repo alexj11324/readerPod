@@ -152,10 +152,6 @@ def direct_failure(stage, first, latest=None, rollback="not_needed"):
     )
 
 
-class ProofRouteMissing(ReleaseStepError):
-    """The signed HTTP request received 404, never an attestation."""
-
-
 def signed_proof(signer, phase, worker, nonce, gate, *, budget=None):
     url, checked, ticket = signer.next_request(phase, worker, nonce=nonce)
     step_need(checked == nonce, Reason.PROBE_NONCE)
@@ -172,8 +168,6 @@ def signed_proof(signer, phase, worker, nonce, gate, *, budget=None):
             step_need(len(data) <= 4096, Reason.SHAPE)
             return json.loads(data)
     except urllib.error.HTTPError as error:
-        if error.code == 404:
-            raise ProofRouteMissing(Reason.PROBE_404) from None
         raise ReleaseStepError(proof_http(error.code)) from None
 
 def check_position(gate, plan, worker, digest, *, get=None):
@@ -230,15 +224,12 @@ DIRECT_PROOF_TRANSIENT = frozenset({
 
 
 DIRECT_PROOF_SECONDS = 100
-DIRECT_PROPAGATION_SECONDS = 24
-DIRECT_PROPAGATION_RETRIES = 2
-PROOF_BACKOFF_SECONDS = 8
+DIRECT_EDGE_GRACE_SECONDS = 8
 
 
 class ProofBudget:
     def __init__(self, seconds):
-        self.started = time.monotonic()
-        self.deadline = self.started + seconds
+        self.deadline = time.monotonic() + seconds
 
     def remaining(self):
         left = self.deadline - time.monotonic()
@@ -249,15 +240,16 @@ class ProofBudget:
     def timeout(self, maximum):
         return min(maximum, self.remaining())
 
+    def wait_for_edge(self):
+        if self.remaining() <= DIRECT_EDGE_GRACE_SECONDS:
+            raise ReleaseStepError(Reason.DEADLINE)
+        time.sleep(DIRECT_EDGE_GRACE_SECONDS)
+
     def backoff(self):
         # Do not sleep away a whole remaining budget only to retry zero reads.
-        if self.remaining() <= PROOF_BACKOFF_SECONDS:
+        if self.remaining() <= 8:
             raise ReleaseStepError(Reason.DEADLINE)
-        time.sleep(PROOF_BACKOFF_SECONDS)
-
-    def allows_initial_propagation_retry(self, attempt):
-        return (attempt < DIRECT_PROPAGATION_RETRIES and
-                time.monotonic() + PROOF_BACKOFF_SECONDS <= self.started + DIRECT_PROPAGATION_SECONDS)
+        time.sleep(8)
 
 
 @contextmanager
@@ -288,13 +280,19 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
     direct = budget is not None
     expected = {**plan, "worker_version": worker, "container_digest": plan["to_digest"]}
     first = None
-    only_initial_route_misses = True
 
     def scoped_read(method, path):
         step_need(method == "GET", Reason.SCOPE)
         readback = gate.cf(method, path, timeout=budget.timeout(16))
         budget.remaining()
         return readback
+
+    if budget:
+        # A 100% control-plane deployment can lead the edge. Allow brief
+        # propagation before sending any ticket; a masked 404 remains hard.
+        budget.wait_for_edge()
+        check_position(gate, plan, worker, plan["to_digest"], get=scoped_read)
+        budget.remaining()
 
     for attempt in range(7):
         try:
@@ -312,14 +310,8 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
             latest = safe_reason(error)
             if first is None:
                 first = latest
-            # Cloudflare can report 100% on the control plane while the old Worker
-            # briefly returns 404 at the request's edge. Grant exactly a bounded
-            # startup retry to transport 404s; no 404 is evidence of readiness.
-            only_initial_route_misses &= isinstance(error, ProofRouteMissing)
-            propagation_retry = (budget and phase == "W-D" and only_initial_route_misses
-                                 and budget.allows_initial_propagation_retry(attempt))
-            # A private 503 can instead represent an explicit build/schema rejection.
-            if attempt == 6 or (direct and latest not in DIRECT_PROOF_TRANSIENT and not propagation_retry):
+            # A private 503 also represents an explicit build/schema rejection.
+            if attempt == 6 or (direct and latest not in DIRECT_PROOF_TRANSIENT):
                 raise ReleaseStepError(first, latest) from None
             if budget:
                 try:
