@@ -214,6 +214,8 @@ def test_recent_refusal_keeps_one_eligible_link_per_host_before_the_global_limit
     assert ids(page(client, "recent", limit=4)) == [5, 2, 3, 4]
     with CaptureQueriesContext(connection) as queries:
         limited = page(client, "recent", limit=4, limited_domains=["www.large.example"])
+    assert ids(page(client, "recent", limit=4, purpose="metadata",
+                    limited_domains=["www.large.example"])) == ids(page(client, "recent", limit=4))
     assert len(queries) <= 4
     assert ids(limited) == [5, 10, 11, 20]
     assert limited["scanned"] == 4 and not limited["next_cursor"]

@@ -35,6 +35,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.discovery.jev.client import JevDecisionClient
+from apps.discovery.metadata_policy import discover_owner_paywall_held
 from apps.discovery.models import (
     AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
     ArticleDiscoveryEvidence,
@@ -860,11 +861,11 @@ def _upsert_v2_candidate(
 
     domain = normalize_domain(urlsplit(canonical_url).hostname or source.site_domain)
     policy = evaluate_extraction_policy(domain)
-    if policy.decision == "blocklisted":
+    if discover_owner_paywall_held(canonical_url) or policy.is_blocklisted:
         return None, False
 
-    # Non-allowlisted paywalled publishers are allowed strictly as Zone A `metadata_only` links (never scraped!)
-    if policy.decision == "paywall_handoff":
+    # RSS is metadata. No generic personal allowlist is a public full-body grant.
+    if policy.is_known_paywalled:
         access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
         rights_state = CatalogItem.RightsState.METADATA_ONLY
         rights_basis = "public_rss_metadata_only"

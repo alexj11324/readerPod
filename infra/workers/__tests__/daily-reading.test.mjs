@@ -397,7 +397,7 @@ for (const [scenario, count, limited, last, expect, age=1] of [
   ["rate limit",1,true,"http_429",false], ["yesterday missing",5,true,"http_403",false,2],
   ["no recent work",5,false,"other-lane",false], ["duplicate",5,false,"same-url",false],
   ["list offline",5,false,"outage",false],
-]) test("recent publisher allocation: "+scenario,async t=>{
+]) test("prior article refusal does not ration sibling metadata: "+scenario,async t=>{
   const f=await setup(t,["free"]);
   const priorDay=aged(age).slice(0,10), prior=dayRoot+priorDay+"/";
   const items=[];
@@ -415,14 +415,14 @@ for (const [scenario, count, limited, last, expect, age=1] of [
   await f.bucket.put(progressKey,JSON.stringify({day:priorDay,cursors:{priority:"",archive:""},deferred:[]}));
   await f.bucket.put(prior+"selection.json",JSON.stringify({day:priorDay,items,
     recent_limited_origins:limited?[site]:undefined}));
-  f.history.recent.push(article("arrival"));
+  f.history.recent.push(article("arrival"),article("another-arrival"));
   await f.start();
   await f.drain();
-  const expected=expect?[site]:[];
-  assert.deepEqual(f.pages.find(p=>p.lane==="recent").limited_domains??[],expected);
-  assert.ok(f.pages.filter(p=>p.lane!=="recent").every(p=>!("limited_domains" in p)));
-  assert.deepEqual((await f.read(base+"selection.json")).recent_limited_origins,expected);
-  assert.deepEqual((await f.read(base+"complete.json")).recent_limited_origins,expected);
+  assert.ok(f.pages.every(p=>!("limited_domains" in p)));
+  const selection=await f.read(base+"selection.json");
+  assert.ok(selection.items.some(i=>i.canonical_url.endsWith("/arrival")));
+  assert.ok(selection.items.some(i=>i.canonical_url.endsWith("/another-arrival")));
+  assert.equal(selection.recent_limited_origins,undefined);
   assert.equal(f.posts.length,0);
 });
 
@@ -923,16 +923,16 @@ test("the 04 UTC intake polls registered author and Substack RSS only, preservin
   await scheduleDailyReading(f.env,clock("03:45"));
   assert.equal(f.tasks.length,0);
   await scheduleDailyReading(f.env,clock("04:00"));
-  assert.equal(f.tasks.length,3);
-  assert.deepEqual(f.tasks.map(t=>t.delaySeconds),[0,0,300]);
+  assert.equal(f.tasks.length,4);
+  assert.deepEqual(f.tasks.map(t=>t.delaySeconds),[0,0,300,1]);
   assert.equal(f.tasks.some(t=>JSON.stringify(t.body).includes("https")),false);
   await f.drain();
   await scheduleDailyReading(f.env,clock("04:15"));
   const r=await f.read(base+"author-summary.json");
-  assert.equal(r.feeds,3);
+  assert.equal(r.feeds,4);
   assert.equal(r.substack_feeds,2);
-  assert.equal(r.accepted,3);
-  assert.equal(rows.length,3);
+  assert.equal(r.accepted,4);
+  assert.equal(rows.length,4);
   for(const b of rows){
     assert.equal(b.items.length,1);
     assert.ok(b.items[0].canonical_url.endsWith("/p/recent"));
@@ -941,7 +941,7 @@ test("the 04 UTC intake polls registered author and Substack RSS only, preservin
   }
   await scheduleDailyReading(f.env,clock("04:30"));
   assert.equal(f.tasks.length,0);
-  assert.deepEqual(urls,f.channels.slice(0,3).map(c=>c.feed_url));
+  assert.deepEqual(urls,[...f.channels.slice(0,3),f.channels[5]].map(c=>c.feed_url));
   assert.deepEqual(f.calls,[]);
   assert.deepEqual(f.posts,[]);
 });

@@ -245,7 +245,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(bySlug.get("after-babel")?.kind, "newsletter");
   });
 
-  it("registers every active free entrance and explicitly excludes paid/unverified discovery paths", () => {
+  it("displays ordinary source candidates without fabricating validation evidence", () => {
     const registry = buildCompleteDiscoverSourceAccessRegistry(CURATED_DISCOVER_SOURCES);
     const bySlug = new Map(registry.map((entry) => [entry.slug, entry]));
     for (const source of CURATED_DISCOVER_SOURCES) {
@@ -257,8 +257,12 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.ok(entry.reuse_condition.includes("no paywall bypass"));
     }
 
-    for (const slug of ["nytimes-homepage", "new-yorker-everything", "fortune", "index-reuters", "index-ap"]) {
-      assert.equal(bySlug.get(slug)?.status, "candidate_unverified");
+    for (const slug of ["nytimes-homepage", "new-yorker-everything"]) {
+      assert.equal(bySlug.get(slug)?.status, "active_validated_free_public");
+      assert.equal(bySlug.get(slug)?.last_verified_at, "2026-12-10");
+    }
+    for (const slug of ["fortune", "index-reuters", "index-ap"]) {
+      assert.equal(bySlug.get(slug)?.status, "active_legacy_unrevalidated");
     }
     for (const slug of [
       "bbc-news-top",

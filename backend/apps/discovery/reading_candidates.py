@@ -353,9 +353,9 @@ def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidate
             published_at__gte=cutoff,
         )
         order = ["-discovered_at", "-published_at", "pk"]
-        if payload.limited_domains:
-            # Rank only eligible works, before the global LIMIT. Never spend
-            # extra review slots paging through a single refusing publisher.
+        if payload.purpose == "reading" and payload.limited_domains:
+            # Compatibility with old Workers only. A prior exact article refusal
+            # cannot cap ordinary metadata qualification on a different URL.
             limited = {publisher_domain(host) for host in payload.limited_domains}
             host = Case(
                 When(source_domain__istartswith="www.", then=Substr("source_domain", 5)),

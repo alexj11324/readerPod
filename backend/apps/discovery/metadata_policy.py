@@ -7,6 +7,7 @@ mounted, this build artifact may only be generated from that authority.
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from django.db.models import Q, QuerySet
 
@@ -28,6 +29,15 @@ def validate_owner_paywall_projection(value: object) -> frozenset[str]:
 DISCOVER_OWNER_PAYWALL_DOMAINS = validate_owner_paywall_projection(
     json.loads(Path(__file__).with_name("discover_owner_paywall.json").read_text(encoding="utf-8"))
 )
+
+
+def discover_owner_paywall_held(url_or_host: str) -> bool:
+    try:
+        parsed = urlsplit(url_or_host if "://" in url_or_host else f"//{url_or_host}")
+        host = (parsed.hostname or "").lower().removesuffix(".")
+    except ValueError:
+        return False
+    return any(host == domain or host.endswith(f".{domain}") for domain in DISCOVER_OWNER_PAYWALL_DOMAINS)
 
 
 def exclude_owner_paywall_domains(rows: QuerySet) -> QuerySet:

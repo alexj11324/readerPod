@@ -97,7 +97,7 @@ export async function postReadingCatalog(env: DiscoverEnv, route: "author-arriva
 }
 
 async function readPage(env: DiscoverEnv, request:
-  { lane: CatalogLane; cursor: string; limit: number; limited_domains?: string[]; purpose?: "metadata" }
+  { lane: CatalogLane; cursor: string; limit: number; purpose?: "metadata" }
   | { lane: "verify"; ids: string[]; purpose?: "metadata" },
   facts: ReadonlySet<string>): Promise<PublicPage> {
   // Exclude common hosts before the database LIMIT. The complete admission
@@ -144,13 +144,11 @@ export async function currentReviewRows(env: DiscoverEnv, ids: string[]) {
 }
 
 export async function scanCatalog(
-  env: DiscoverEnv, lane: CatalogLane, from: HistoryCursors, limit: number, limited: string[] = [],
+  env: DiscoverEnv, lane: CatalogLane, from: HistoryCursors, limit: number,
 ) {
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const cursor = lane === "recent" ? "" : from[lane];
-  const page = await readPage(env, { lane, cursor, limit, purpose: "metadata",
-    limited_domains: lane === "recent" && limited.length ? limited : undefined,
-  }, facts);
+  const page = await readPage(env, { lane, cursor, limit, purpose: "metadata" }, facts);
   return {
     scanned: page.scanned, next: page.next_cursor,
     items: page.items.map(row => fromRow(row, lane)).filter(item => !rssOnlyItem(item, facts) && canConsiderDiscoverMetadata(item, env) &&
