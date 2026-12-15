@@ -224,6 +224,7 @@ DIRECT_PROOF_TRANSIENT = frozenset({
 
 
 DIRECT_PROOF_SECONDS = 100
+DIRECT_EDGE_GRACE_SECONDS = 8
 
 
 class ProofBudget:
@@ -238,6 +239,11 @@ class ProofBudget:
 
     def timeout(self, maximum):
         return min(maximum, self.remaining())
+
+    def wait_for_edge(self):
+        if self.remaining() <= DIRECT_EDGE_GRACE_SECONDS:
+            raise ReleaseStepError(Reason.DEADLINE)
+        time.sleep(DIRECT_EDGE_GRACE_SECONDS)
 
     def backoff(self):
         # Do not sleep away a whole remaining budget only to retry zero reads.
@@ -280,6 +286,13 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
         readback = gate.cf(method, path, timeout=budget.timeout(16))
         budget.remaining()
         return readback
+
+    if budget:
+        # A 100% control-plane deployment can lead the edge. Allow brief
+        # propagation before sending any ticket; a masked 404 remains hard.
+        budget.wait_for_edge()
+        check_position(gate, plan, worker, plan["to_digest"], get=scoped_read)
+        budget.remaining()
 
     for attempt in range(7):
         try:
