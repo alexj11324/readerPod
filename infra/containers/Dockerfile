@@ -19,7 +19,7 @@ COPY backend/ /app/
 # The protected image build supplies this immutable source revision. Default builds
 # still work, but an unbound image can never pass the release probe.
 ARG READERPOD_SOURCE_REVISION=""
-RUN printf '%s\\n' "${READERPOD_SOURCE_REVISION}" > /app/.readerpod-source-revision
+RUN printf '%s\n' "${READERPOD_SOURCE_REVISION}" > /app/.readerpod-source-revision
 LABEL org.opencontainers.image.revision="${READERPOD_SOURCE_REVISION}"
 # Generated once by protected CI before building, then recorded with the pushed
 # immutable image digest. This is an artifact identity, not a self-hashing OCI digest.
