@@ -12,8 +12,8 @@ from django.db import transaction
 from django.utils import timezone
 from pydantic import BaseModel, ConfigDict, Field
 
+from apps.discovery import metadata_policy
 from apps.discovery.author_arrivals import _public_path_host
-from apps.discovery.metadata_policy import DISCOVER_OWNER_PAYWALL_DOMAINS
 from apps.discovery.models import CatalogItem, DiscoverySource
 from apps.discovery.public_metadata import feed_identity_key, public_host, publisher_domain
 from apps.discovery.registry import is_substack_host
@@ -87,7 +87,7 @@ def observe_publisher_metadata(
         ],
         display_scope=scope.display_scope,
     ).first()
-    denied = get_extraction_blocklist_domains() | DISCOVER_OWNER_PAYWALL_DOMAINS
+    denied = get_extraction_blocklist_domains() | metadata_policy.DISCOVER_OWNER_PAYWALL_DOMAINS
     if (
         not source or not scope.domain or publisher_domain(source.site_domain) != scope.domain
         or public_host(source.feed_url.removesuffix("/")) != scope.domain
