@@ -1,3 +1,4 @@
+import { MANUAL_COLLECTION_QUEUE, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionJob } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
 } from "./daily-reading";
@@ -148,7 +149,7 @@ import {
 export interface Env
   extends Omit<IngestionEnv, "IMPORT_QUEUE">,
     Omit<IntegrationsEnv, "CONTENT_BUCKET">,
-    CostGuardEnv {
+    CostGuardEnv, ManualCollectionConfig {
   IMPORT_QUEUE: Queue<
     | ImportJobQueueMessage
     | EditorialBackfillMessage
@@ -157,6 +158,7 @@ export interface Env
     | DiscoverMetadataEnrichQueueMessage
     | DiscoverCatalogPgSyncQueueMessage
     | DiscoverUserSignalQueueMessage
+    | ManualDiscoverCollectionJob
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RELEASE_VERIFY_HOST?: string;
@@ -3657,6 +3659,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const isDailyDiscoverTick =
       cronExpr === "0 5 * * *" ||
       (!cronExpr && scheduledDate.getUTCHours() === 5 && scheduledDate.getUTCMinutes() === 0);
+    if (env.DISCOVER_MANUAL_COLLECTION_ENABLED === "true") {
+      await resumeManualDiscoverCollection(env).catch(() => console.warn("manual_discover_resume_unavailable"));
+    }
     if (env.DISCOVER_AUTOMATIC_READING === "true") {
       // The quarter-hour poll also repairs missed and partially completed days.
       // Keep inbox polling independent from acquisition failures.
@@ -3739,6 +3744,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       | JevRefreshMessage
       | ReadingJob
       | DailyReadingJob
+      | ManualDiscoverCollectionJob
       | FirecrawlOperatorJob
       | EditorialBackfillMessage
       | AuthorSyncMessage
@@ -3792,6 +3798,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           console.warn("firecrawl_operator_failed", body.kind);
         }
         message.ack();
+      } else if (body?.kind === "discover_manual_collect") {
+        if (batch.queue !== MANUAL_COLLECTION_QUEUE) { message.ack(); continue; }
+        try {
+          await runManualDiscoverCollection(env, message.body as ManualDiscoverCollectionJob, message.attempts);
+          message.ack();
+        } catch {
+          message.retry({ delaySeconds: 45 });
+        }
       } else if (body?.kind === "discover_reading" || body?.kind === "discover_free_refresh" || body?.kind === "discover_jev_refresh" ||
           body?.kind === "author_catalog_jev" || body?.kind === "editorial_backfill") {
         try {

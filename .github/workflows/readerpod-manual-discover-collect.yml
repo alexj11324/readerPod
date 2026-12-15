@@ -1,0 +1,76 @@
+name: ReaderPod on-demand Discover collection
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: readerpod-manual-discover-collection
+  cancel-in-progress: false
+jobs:
+  collect:
+    if: github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor && vars.READERPOD_MANUAL_COLLECTION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - name: Verify approved main run and submit one existing-queue request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_QUEUE_ID: ${{ vars.READERPOD_IMPORT_QUEUE_ID }}
+          CF_QUEUE_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/backend-ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" |
+            jq -e --arg revision "$GITHUB_SHA" '.workflow_runs | any(.head_sha==$revision and .conclusion=="success")' >/dev/null
+          OP_STARTED=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+          export OP_STARTED
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+          import uuid
+          from datetime import datetime, timezone
+
+          account, queue = os.environ["CF_ACCOUNT_ID"], os.environ["CF_QUEUE_ID"]
+          if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[0-9a-f]{32}", queue):
+              raise SystemExit("Approved queue/account binding is absent")
+          actor, action_run = os.environ["GITHUB_ACTOR_ID"], os.environ["GITHUB_RUN_ID"]
+          if not all(re.fullmatch(r"[1-9][0-9]{0,19}", x) for x in (actor, action_run)):
+              raise SystemExit("Invalid protected run attribution")
+          start = datetime.fromisoformat(os.environ["OP_STARTED"].replace("Z", "+00:00"))
+          now = datetime.now(timezone.utc)
+          if now.date() != start.date() or not (-30 <= (now - start).total_seconds() <= 900):
+              raise SystemExit("Admission window closed; do not backdate collection")
+          issued = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+          day = issued[:10]
+          identity = hashlib.sha256(f"{os.environ['GITHUB_REPOSITORY'].lower()}:{action_run}".encode()).digest()
+          run_id = str(uuid.UUID(bytes=identity[:16], version=4))
+          token = os.environ["CF_QUEUE_TOKEN"].strip()
+          if not token:
+              raise SystemExit("Existing protected Cloudflare queue writer is unavailable")
+          body = dict(kind="discover_manual_collect", run_id=run_id, day=day, actor_id=actor,
+                      workflow_run_id=action_run, issued_at=issued, head_sha=os.environ["GITHUB_SHA"])
+          request = urllib.request.Request(
+              f"https://api.cloudflare.com/client/v4/accounts/{account}/queues/{queue}/messages",
+              data=json.dumps(dict(content_type="json", body=body)).encode(), method="POST",
+              headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+          )
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          try:
+              with urllib.request.build_opener(NoRedirect).open(request, timeout=15) as response:
+                  accepted = json.load(response).get("success") is True
+          except (urllib.error.URLError, TimeoutError, ValueError):
+              raise SystemExit("Queue receipt unavailable: verify existing token has Queue Write and rerun the same protected workflow identity")
+          if not accepted:
+              raise SystemExit("Queue did not acknowledge admission")
+          print(f"Queued manual collection {run_id}; collector and publication have not yet been verified")
+          PY
