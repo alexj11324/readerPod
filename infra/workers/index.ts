@@ -3405,6 +3405,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const integrationResp = await handleIntegrationsRoute(request, env);
       if (integrationResp) return integrationResp;
     }
+    if (url.pathname.replace(/\/+$/, "") === "/v1/discover/catalog/manual-author-feed") {
+      return new Response(null, { status: 404, headers: { "Cache-Control": "private, no-store" } });
+    }
     if (request.method === "POST" && url.pathname === "/v1/discovery/search") {
       return handleDiscoverySearch(request, env);
     }

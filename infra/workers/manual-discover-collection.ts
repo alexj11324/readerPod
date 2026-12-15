@@ -1,6 +1,6 @@
 import { captureManualDiscoverSource, currentManualDiscoverSources, type DiscoverCatalogArticle } from "./discover";
-import { collectManualAuthorStep, currentManualAuthorRefs } from "./daily-author-feeds";
-import { enqueueDiscoverCatalogPgSync, readCatalogSyncSuccessRecord } from "./discover-catalog-sync";
+import { collectManualAuthorStep, currentManualAuthorRefs, type ManualAuthorTarget } from "./daily-author-feeds";
+import { catalogItemsFingerprint, enqueueDiscoverCatalogPgSync, readCatalogSyncSuccessRecord } from "./discover-catalog-sync";
 import { PUBLISHED_READING_KEY } from "./public-reading";
 import { createOnce, objectOptions, read, stamp, type DailyEnv } from "./reading-store";
 
@@ -27,7 +27,7 @@ export interface ManualDiscoverCollectionJob {
   issued_at: string;
   head_sha: string;
 }
-type Entry = { kind: "source" | "author"; reference: string };
+type Entry = { kind: "source"; reference: string } | { kind: "author"; reference: string; target?: ManualAuthorTarget };
 type Plan = { queued_at: string; previous_edition: string | null; entries: Entry[] };
 type Position = {
   cursor: number; offset: number; acknowledged: number; observed: number; unsuccessful: number;
@@ -35,7 +35,8 @@ type Position = {
 };
 type Capture = { outcome: string; items: DiscoverCatalogArticle[] };
 type StopCheckpoint = {
-  kind: "origin_authority_unavailable";
+  kind: "origin_authority_unavailable" | "expired_reconciled";
+  released_etag?: string;
   run_id: string;
   cursor: number;
   request_etag: string;
@@ -182,33 +183,115 @@ async function acquireLease(env: Env, key: string) {
   return lease.etag;
 }
 
-async function cleanOriginBoundary(env: Env, prefix: string, cursor: number) {
-  const [capture, submitted] = await Promise.all([
+async function cleanOriginBoundary(env: Env, prefix: string, cursor: number, entry?: Entry) {
+  const [capture, submitted, author, staged] = await Promise.all([
     env.CONTENT_BUCKET.get(prefix + "capture-" + cursor + ".json"),
     env.CONTENT_BUCKET.list({ prefix: prefix + "sent-" + cursor + "-", limit: 1 }),
+    entry?.kind === "author" ? env.CONTENT_BUCKET.get(prefix + "author-checkpoint/" + entry.reference) : null,
+    entry?.kind === "author" ? env.CONTENT_BUCKET.list({ prefix: prefix + "author-input/" + entry.reference + "/", limit: 1 }) : null,
   ]);
-  return !capture && !submitted.truncated && submitted.objects.length === 0;
+  return !capture && !submitted.truncated && !submitted.objects.length &&
+    !author && (!staged || (!staged.truncated && !staged.objects.length));
 }
 
-async function terminalOriginHoldReleased(env: Env, owner: ManualDiscoverCollectionJob, activeEtag: string,
-  hold: R2ObjectBody, lease: R2ObjectBody | null) {
-  const saved = await hold.json<StopCheckpoint>();
-  if (saved?.kind !== "origin_authority_unavailable" || saved.run_id !== owner.run_id ||
-      saved.active_etag !== activeEtag || !Number.isSafeInteger(saved.cursor) || saved.cursor < 0 ||
-      !lease || lease.customMetadata?.released !== "true" || lease.customMetadata?.released_from !== saved.lease_etag) {
-    return false;
+async function reconciledExpiredBoundary(env: Env, owner: ManualDiscoverCollectionJob, plan: Plan, view?: Position) {
+  if (resumeOpen(owner) || !Array.isArray(plan.entries)) return false;
+  const {cursor, offset} = view ?? {cursor: 0, offset: 0};
+  if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > plan.entries.length ||
+      !Number.isSafeInteger(offset) || offset < 0 || offset % 25 !== 0) return false;
+  const prefix = runKey(owner), entry = plan.entries[cursor];
+  if (entry && (!/^[0-9a-f]{64}$/.test(entry.reference) || !["source","author"].includes(entry.kind))) return false;
+  if (!entry || entry.kind !== "source") return !offset && cleanOriginBoundary(env, prefix, cursor, entry);
+  const capture = await read<Capture>(env, prefix + "capture-" + cursor + ".json");
+  if (!capture) return !offset && cleanOriginBoundary(env, prefix, cursor, entry);
+  if (!Array.isArray(capture.items) || offset > capture.items.length) return false;
+  if (!capture.items.length) {
+    const sent = await env.CONTENT_BUCKET.list({ prefix: prefix + "sent-" + cursor + "-", limit: 1 });
+    return offset === 0 && !sent.truncated && !sent.objects.length;
   }
+  // Previously advanced offsets already carry durable D acknowledgement.
+  // Bound this proof's storage reads; a too-large/partial lane stays held.
+  const maximumRecoveryPages = 16;
+  if (Math.ceil((capture.items.length - offset) / 25) > maximumRecoveryPages) return false;
+  for (let at = offset; at < capture.items.length; at += 25) {
+    const acknowledged = await readCatalogSyncSuccessRecord(env, syncKey(owner.run_id, cursor, at));
+    const expected = capture.items.slice(at, at + 25);
+    if (acknowledged?.run_date !== owner.day || acknowledged.item_count !== expected.length ||
+        acknowledged.items_fingerprint !== await catalogItemsFingerprint(expected)) return false;
+  }
+  return true;
+}
+
+async function readStopBoundary(env: Env, owner: ManualDiscoverCollectionJob) {
   const prefix = runKey(owner);
   const [request, plan, position] = await Promise.all([
     env.CONTENT_BUCKET.get(prefix + "request.json"), env.CONTENT_BUCKET.get(prefix + "plan.json"),
     env.CONTENT_BUCKET.get(prefix + "position.json"),
   ]);
   const bound = await request?.json<ManualDiscoverCollectionJob>();
+  const planValue = await plan?.json<Plan>();
   const view = await position?.json<Position>();
-  if (!bound || !same(bound, owner) || !request?.etag || request.etag !== saved.request_etag ||
-      !plan?.etag || plan.etag !== saved.plan_etag || (position?.etag ?? null) !== saved.position_etag ||
-      (view?.cursor ?? 0) !== saved.cursor || (view?.offset ?? 0) !== 0) return false;
-  return cleanOriginBoundary(env, prefix, saved.cursor);
+  if (!bound || !same(bound, owner) || !request?.etag || !plan?.etag || !Array.isArray(planValue?.entries) ||
+      (position && (!position.etag || !view))) return undefined;
+  return { requestEtag: request.etag, planEtag: plan.etag, position, planValue, view, cursor: view?.cursor ?? 0 };
+}
+
+async function terminalOriginHoldReleased(env: Env, owner: ManualDiscoverCollectionJob, activeEtag: string,
+  hold: R2ObjectBody, lease: R2ObjectBody | null) {
+  const saved = await hold.json<StopCheckpoint>();
+  if (!saved || !["origin_authority_unavailable", "expired_reconciled"].includes(saved.kind) ||
+      saved.run_id !== owner.run_id || saved.active_etag !== activeEtag ||
+      !Number.isSafeInteger(saved.cursor) || saved.cursor < 0 || !lease ||
+      lease.customMetadata?.released !== "true" || lease.customMetadata?.released_from !== saved.lease_etag) return false;
+  const current = await readStopBoundary(env, owner);
+  if (!current || current.requestEtag !== saved.request_etag || current.planEtag !== saved.plan_etag ||
+      (current.position?.etag ?? null) !== saved.position_etag || current.cursor !== saved.cursor) return false;
+  if (saved.kind === "expired_reconciled") return lease.etag === saved.released_etag &&
+    reconciledExpiredBoundary(env, owner, current.planValue, current.view);
+  return (current.view?.offset ?? 0) === 0 && cleanOriginBoundary(env, runKey(owner), saved.cursor,
+    current.planValue.entries[saved.cursor]);
+}
+
+async function sealExpiredManualScope(env: Env, owner: ManualDiscoverCollectionJob, activeEtag: string, lease: R2ObjectBody | null) {
+  if (resumeOpen(owner) || !lease?.etag || lease.customMetadata?.released !== "true" ||
+      !lease.customMetadata.released_from) return false;
+  const checkpoint = await readStopBoundary(env, owner);
+  if (!checkpoint || !await reconciledExpiredBoundary(env, owner, checkpoint.planValue, checkpoint.view)) return false;
+  const key = runKey(owner) + "hold.json";
+  const stopped: StopCheckpoint = {
+    kind: "expired_reconciled", run_id: owner.run_id, active_etag: activeEtag,
+    cursor: checkpoint.cursor, lease_etag: lease.customMetadata.released_from, released_etag: lease.etag,
+    request_etag: checkpoint.requestEtag, plan_etag: checkpoint.planEtag,
+    position_etag: checkpoint.position?.etag ?? null, held_at: stamp(),
+  };
+  await env.CONTENT_BUCKET.put(key, JSON.stringify(stopped), createOnce);
+  const [marker, liveLease] = await Promise.all([env.CONTENT_BUCKET.get(key), env.CONTENT_BUCKET.get(runKey(owner) + "lease")]);
+  return !!marker && terminalOriginHoldReleased(env, owner, activeEtag, marker, liveLease);
+}
+
+async function completedManualScope(env: Env, owner: ManualDiscoverCollectionJob, receipt: R2ObjectBody) {
+  const prefix = runKey(owner);
+  const [bound, plan, done, position] = await Promise.all([
+    read<ManualDiscoverCollectionJob>(env, prefix + "request.json"),
+    read<Plan>(env, prefix + "plan.json"),
+    receipt.json<Position & Record<string, unknown>>(),
+    env.CONTENT_BUCKET.get(prefix + "position.json"),
+  ]);
+  const terminal = await position?.json<Position>();
+  const counters = (["cursor", "offset", "acknowledged", "observed", "unsuccessful", "authorsAccepted", "authorsSkipped"] as const);
+  const edition = (value: unknown) => value === null ||
+    (typeof value === "string" && !!value.trim() && value.length <= 128);
+  const timestamp = (value: unknown) => typeof value === "string" ? Date.parse(value) : Number.NaN;
+  return !!bound && same(bound, owner) && Array.isArray(plan?.entries) && !!done &&
+    counters.every(key => Number.isSafeInteger(done[key]) && done[key] >= 0) &&
+    (plan.entries.length === 0
+      ? !position && done.position_etag === null && counters.every(key => done[key] === 0)
+      : !!position?.etag && done.position_etag === position.etag && !!terminal && counters.every(key => done[key] === terminal[key])) &&
+    done.cursor === plan.entries.length && done.offset === 0 && done.acknowledged === done.observed &&
+    edition(done.previous_edition) && edition(done.current_edition) && done.previous_edition === plan.previous_edition &&
+    done.prepared_at === plan.queued_at && timestamp(done.completed_at) >= timestamp(done.prepared_at) &&
+    done.catalog_metadata_only === true && done.qualification === "normal_pool_only" && done.paid_review === "not_requested" &&
+    done.paid_dispatches === 0 && done.published_by_this_run === false;
 }
 
 async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
@@ -219,6 +302,9 @@ async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
   if (prior) {
     if (!prior.etag || !owner || !wellFormed(env, owner)) throw new Error("manual_active_unbound");
     const priorComplete = await env.CONTENT_BUCKET.get(runKey(owner) + "complete.json");
+    if (priorComplete && !await completedManualScope(env, owner, priorComplete)) {
+      throw new Error("manual_terminal_checkpoint_unverified");
+    }
     if (!priorComplete) {
       const ownerPrefix = runKey(owner);
       const [lease, hold] = await Promise.all([
@@ -230,7 +316,14 @@ async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
         if (!await terminalOriginHoldReleased(env, owner, prior.etag, hold, lease)) {
           throw new Error("manual_terminal_checkpoint_unverified");
         }
-      } else if (resumeOpen(owner) || workInFlight) throw new Error("manual_day_already_running");
+      } else {
+        if (resumeOpen(owner) || workInFlight) throw new Error("manual_day_already_running");
+        // A freshly authorized owner may certify a released, reconciled old
+        // boundary, never infer one from old timestamps or re-run its work.
+        if (!await sealExpiredManualScope(env, owner, prior.etag, lease)) {
+          throw new Error("manual_terminal_checkpoint_unverified");
+        }
+      }
     }
   }
   return !!await env.CONTENT_BUCKET.put(ACTIVE_KEY, JSON.stringify(job), {
@@ -281,7 +374,7 @@ async function planCollection(env: Env, key: string): Promise<Plan> {
   ]);
   const entries: Entry[] = [
     ...sources.map(({ reference }) => ({ kind: "source" as const, reference })),
-    ...authors.map(reference => ({ kind: "author" as const, reference })),
+    ...authors.map(row => ({ kind: "author" as const, ...row })),
   ];
   const unique = [...new Map(entries.map(entry => [entry.kind + ":" + entry.reference, entry])).values()];
   const plan = { queued_at: stamp(), previous_edition: edition?.etag ?? null, entries: unique };
@@ -298,7 +391,11 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   const bound = await read<ManualDiscoverCollectionJob>(env, prefix + "request.json");
   const active = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
   if (bound && !same(bound, job)) return "denied";
-  if (bound && await bucket.get(prefix + "complete.json")) return "complete";
+  const complete = bound && await bucket.get(prefix + "complete.json");
+  if (complete) {
+    if (!await completedManualScope(env, job, complete)) throw new Error("manual_terminal_checkpoint_unverified");
+    return "complete";
+  }
   if (bound && await bucket.get(prefix + "hold.json")) return "denied";
   if (!resumeOpen(job)) return "expired";
   // The only record allowed to repair a lost write of request.json is the
@@ -330,7 +427,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       const edition = await bucket.get(PUBLISHED_READING_KEY);
       if (!resumeOpen(job)) return "expired";
       await bucket.put(prefix + "complete.json", JSON.stringify({
-        ...position, prepared_at: plan.queued_at, completed_at: stamp(),
+        ...position, position_etag: stored?.etag ?? null, prepared_at: plan.queued_at, completed_at: stamp(),
         catalog_metadata_only: true, qualification: "normal_pool_only", paid_review: "not_requested",
         paid_dispatches: 0, published_by_this_run: false,
         previous_edition: plan.previous_edition, current_edition: edition?.etag ?? null,
@@ -340,7 +437,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
     if (!resumeOpen(job)) return "expired";
     if (entry.kind === "author") {
       const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt,
-        () => resumeOpen(job), () => authorizeFreshOrigin(env, job, prefix));
+        () => resumeOpen(job), () => authorizeFreshOrigin(env, job, prefix), entry.target);
       if (result !== "continue") {
         position.cursor++;
         position.authorsAccepted += result.accepted ?? 0;
@@ -351,7 +448,8 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       const captureKey = prefix + "capture-" + position.cursor + ".json";
       let capture = await read<Capture>(env, captureKey);
       if (!capture) {
-        capture = await captureManualDiscoverSource(env, entry.reference, () => authorizeFreshOrigin(env, job, prefix));
+        capture = await captureManualDiscoverSource(env, entry.reference,
+          () => authorizeFreshOrigin(env, job, prefix), () => resumeOpen(job));
         if (!resumeOpen(job)) return "expired";
         if (!await bucket.put(captureKey, JSON.stringify(capture), createOnce)) throw new Error("manual_capture_race");
       }
@@ -374,7 +472,8 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
           await env.IMPORT_QUEUE.send(job, { delaySeconds: 15 });
           return "awaiting_catalog";
         }
-        if (completed.run_date !== job.day || completed.item_count !== batch.length) throw new Error("manual_catalog_receipt_mismatch");
+        if (completed.run_date !== job.day || completed.item_count !== batch.length ||
+            completed.items_fingerprint !== await catalogItemsFingerprint(batch)) throw new Error("manual_catalog_receipt_mismatch");
         position.acknowledged += batch.length;
         position.offset += batch.length;
       }
@@ -403,7 +502,8 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         const bound = await request?.json<ManualDiscoverCollectionJob>();
         if (!originBoundary || !owner?.etag || !global || !same(global, job) ||
             !request?.etag || !bound || !same(bound, job) || !plan?.etag ||
-            !await cleanOriginBoundary(env, prefix, originBoundary.cursor)) {
+            !await cleanOriginBoundary(env, prefix, originBoundary.cursor,
+              (await plan.json<Plan>()).entries[originBoundary.cursor])) {
           throw new Error("manual_terminal_checkpoint_unverified");
         }
         const terminal: StopCheckpoint = {
@@ -433,7 +533,21 @@ export async function resumeManualDiscoverCollection(env: Env) {
   const job = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
   if (job && wellFormed(env, job) && resumeOpen(job) && !await env.CONTENT_BUCKET.get(runKey(job) + "complete.json") &&
       !await env.CONTENT_BUCKET.get(runKey(job) + "hold.json")) {
-    const bound = await read<ManualDiscoverCollectionJob>(env, runKey(job) + "request.json");
-    if (!bound || same(bound, job)) await env.IMPORT_QUEUE.send(job);
+    const prefix = runKey(job);
+    const [bound, lease, position] = await Promise.all([
+      read<ManualDiscoverCollectionJob>(env, prefix + "request.json"),
+      env.CONTENT_BUCKET.get(prefix + "lease"), env.CONTENT_BUCKET.get(prefix + "position.json"),
+    ]);
+    if (bound && !same(bound, job)) return;
+    const newest = Math.max(lease?.uploaded.getTime() ?? 0, position?.uploaded.getTime() ?? 0);
+    if (Date.now() - newest < LEASE_SECONDS * 1000) return;
+    if (!resumeOpen(job) || await env.CONTENT_BUCKET.get(prefix + "hold.json") ||
+        await env.CONTENT_BUCKET.get(prefix + "complete.json")) return;
+    // One watchdog nudge per cron interval; keep the original run ID. A
+    // lost watchdog send can be retried by the next independent tick.
+    const tick = Math.floor(Date.now() / 900_000);
+    if (await env.CONTENT_BUCKET.put(prefix + "watchdog-" + tick, "", createOnce)) {
+      await env.IMPORT_QUEUE.send(job);
+    }
   }
 }

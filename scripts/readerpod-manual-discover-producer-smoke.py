@@ -1,5 +1,6 @@
 """Exercise the exact embedded producer against a closed synthetic transport."""
 import ast
+import http.client
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from io import BytesIO, StringIO
@@ -11,6 +12,9 @@ from textwrap import dedent
 from types import SimpleNamespace
 import urllib.request
 from unittest.mock import patch
+
+if not __debug__:
+    raise SystemExit("Manual producer smoke requires Python assertions (no -O)")
 
 root = Path(__file__).resolve().parent.parent
 arm = root / ".github/workflows/readerpod-manual-discover-collect.yml"
@@ -44,6 +48,8 @@ def trial(changed=None, *, fail=None, account_id=account):
         assert req.full_url.startswith(f"https://api.cloudflare.com/client/v4/accounts/{account}/queues/{queue_id}")
         method = req.get_method()
         requests.append(method)
+        if fail == "truncated-" + method:
+            raise http.client.IncompleteRead(b"synthetic private text")
         if fail == method:
             raise urllib.error.HTTPError(req.full_url, 403, "synthetic private text", {}, None)
         if method == "GET":
@@ -77,6 +83,8 @@ for bad in ({"queue_name":"unrelated"}, {"queue_id":"a"*32}, {"consumers":[]},
     assert calls == ["GET"] and "no message was submitted" in error and not text
 assert trial(fail="GET")[0] == ["GET"]
 calls,error,text = trial(fail="POST")
+assert calls == ["GET","POST"] and "same protected run" in error and not text
+calls,error,text = trial(fail="truncated-POST")
 assert calls == ["GET","POST"] and "same protected run" in error and not text
 assert trial(account_id="b"*32)[0] == []
 if sys.argv[1:] == ["--body"]:

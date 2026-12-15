@@ -81,7 +81,7 @@ export async function activeReadingSources(env: DiscoverEnv) {
   });
 }
 
-export async function postReadingCatalog(env: DiscoverEnv, route: "author-arrivals" | "reading-candidates" | "upsert-batch", body: object) {
+export async function postReadingCatalog(env: DiscoverEnv, route: "author-arrivals" | "manual-author-feed" | "reading-candidates" | "upsert-batch", body: object) {
   const secret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
   if (!secret || (!env.BACKEND_ORIGIN && !env.DJANGO_BACKEND)) throw new Error("reading_directory_not_configured");
   const path = "/v1/discover/catalog/" + route;
