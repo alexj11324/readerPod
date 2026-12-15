@@ -233,7 +233,7 @@ async function readStopBoundary(env: Env, owner: ManualDiscoverCollectionJob) {
   const view = await position?.json<Position>();
   if (!bound || !same(bound, owner) || !request?.etag || !plan?.etag || !Array.isArray(planValue?.entries) ||
       (position && (!position.etag || !view))) return undefined;
-  return { request, plan, position, planValue, view, cursor: view?.cursor ?? 0 };
+  return { requestEtag: request.etag, planEtag: plan.etag, position, planValue, view, cursor: view?.cursor ?? 0 };
 }
 
 async function terminalOriginHoldReleased(env: Env, owner: ManualDiscoverCollectionJob, activeEtag: string,
@@ -244,7 +244,7 @@ async function terminalOriginHoldReleased(env: Env, owner: ManualDiscoverCollect
       !Number.isSafeInteger(saved.cursor) || saved.cursor < 0 || !lease ||
       lease.customMetadata?.released !== "true" || lease.customMetadata?.released_from !== saved.lease_etag) return false;
   const current = await readStopBoundary(env, owner);
-  if (!current || current.request.etag !== saved.request_etag || current.plan.etag !== saved.plan_etag ||
+  if (!current || current.requestEtag !== saved.request_etag || current.planEtag !== saved.plan_etag ||
       (current.position?.etag ?? null) !== saved.position_etag || current.cursor !== saved.cursor) return false;
   if (saved.kind === "expired_reconciled") return lease.etag === saved.released_etag &&
     reconciledExpiredBoundary(env, owner, current.planValue, current.view);
@@ -261,7 +261,7 @@ async function sealExpiredManualScope(env: Env, owner: ManualDiscoverCollectionJ
   const stopped: StopCheckpoint = {
     kind: "expired_reconciled", run_id: owner.run_id, active_etag: activeEtag,
     cursor: checkpoint.cursor, lease_etag: lease.customMetadata.released_from, released_etag: lease.etag,
-    request_etag: checkpoint.request.etag, plan_etag: checkpoint.plan.etag,
+    request_etag: checkpoint.requestEtag, plan_etag: checkpoint.planEtag,
     position_etag: checkpoint.position?.etag ?? null, held_at: stamp(),
   };
   await env.CONTENT_BUCKET.put(key, JSON.stringify(stopped), createOnce);
