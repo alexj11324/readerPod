@@ -28,3 +28,9 @@
 - [x] D14 distinguishes shared sources from personal profiles, defines independent evidence, preserves incremental ownership and identifies the sole terminal refusal.
 
 - [x] D15 preserves publisher HTTPS paths, bounds equivalent address changes and protects payment, identity and access policy.
+
+## Joined reading lifecycle
+
+- [ ] Demonstrate exhaustive qualification under a finite work budget with no permanent source, age or cardinality cap.
+- [ ] Check every rail and actual user action under changed evidence, account and preference scope.
+- [ ] Complete both saved and unsaved journeys on two independent native clients.

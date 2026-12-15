@@ -1,5 +1,6 @@
 import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain } from "./publication-index";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
+import { timeFeedIO, type DiscoverResponseObservation } from "./discover-observability";
 import {
   computeCompositeAuthorId,
   enqueueAuthorEnrichJob,
@@ -17,7 +18,10 @@ import {
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
 import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
-import { parseCanonicalFeed, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
+import type { PublisherObserver } from "./publisher-observations";
+import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
+export { canonicalizeUrl } from "./article-identity";
+import { observeFeed, parseCanonicalFeed, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
 import { publisherHost, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel } from "./rss-only";
 import {
   BROWSER_USER_AGENT,
@@ -35,8 +39,9 @@ export {
   parseUrlDimensionHints,
   probeCoverImageDimensions,
 } from "./discover-media";
-import { readingFilter, reviewedArticle, publishedReading, isRecentPublication, firstPartyArticle, isAcceptedReading, type ReadingFilter } from "./public-reading";
-import { isKnownPaywalledDomain, isBlocklistedDomain } from "./extract";
+import { readingDigest, prepareReadingFilter, reviewedArticle, publishedReading, isRecentPublication, firstPartyArticle, isAcceptedReading, passesArticleReview, type ReadingFilter } from "./public-reading";
+import { isFreshProof, publicArticleUrl, readingKey, validPublicText } from "./public-reading";
+import { type WebExtractResponse, isKnownPaywalledDomain, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CATALOG_R2_KEY,
   prepareDiscoverMetadataTasks,
@@ -75,6 +80,7 @@ import {
   type JevRouteMode,
   type JevTriageAction,
 } from "./jev";
+import { sha256Hex } from "./r2-cache";
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
   DISCOVER_PUBLIC_READING?: string;
@@ -105,13 +111,20 @@ export type DiscoverSectionSlug =
   | "rising"
   | "topics";
 
-export type DiscoverSignalType =
-  | "open"
-  | "save"
-  | "thumbs_up"
-  | "thumbs_down"
-  | "dismiss"
-  | "undo_not_interested";
+export const VALID_SIGNAL_TYPES = [
+  "open",
+  "save",
+  "thumbs_up",
+  "thumbs_down",
+  "dismiss",
+  "undo_not_interested",
+] as const;
+
+export type DiscoverSignalType = (typeof VALID_SIGNAL_TYPES)[number];
+
+export function isDiscoverSignal(value: string): value is DiscoverSignalType {
+  return VALID_SIGNAL_TYPES.some((signal) => signal === value);
+}
 
 export type RankingEngineName = "jev_system_one" | "sql_rules_hybrid";
 
@@ -162,6 +175,9 @@ export interface DiscoverCatalogArticle {
   id: string;
   canonical_url: string;
   feed_trailing_slash?: boolean;
+  // Internal collection proof, never a public card or a grant. Binds an
+  // ordinary feed to the exact endpoint used to collect this work.
+  daily_feed_key?: string;
   title: string;
   summary: string;
   author_name: string;
@@ -245,6 +261,9 @@ export interface DiscoverCatalogSnapshot {
   daily_candidate_within_target_band?: boolean;
   xworkmind_item_count?: number;
   podcast_item_count?: number;
+  // Private publication evidence. Older editions require the existing source
+  // recheck before they can grant a chart entry; never infer this from age.
+  podcast_sources_checked?: boolean;
   jev_route_mode?: JevRouteMode;
   jev_enriched_count?: number;
   jev_total_assessed_count?: number;
@@ -328,7 +347,11 @@ export interface UserSignalProfile {
   dismissed_urls: string[];
   topic_weights: Record<string, number>;
   source_weights: Record<string, number>;
-  recent_signals: UserSignalRecord[];
+  // Only the private, bounded Edge profile stores actual deductions. Old events have no
+  // receipt: never guess a nominal reversal and turn a corrective action into a boost.
+  recent_signals: Array<UserSignalRecord & {
+    applied_penalty?: { topics: Array<[string, number]>; source: number };
+  }>;
 }
 
 const CATALOG_R2_KEY = DISCOVER_CATALOG_R2_KEY;
@@ -457,14 +480,6 @@ export const VALID_DISCOVER_SECTIONS: readonly DiscoverSectionSlug[] = [
   "five_min_reads",
   "rising",
   "topics",
-] as const;
-
-export const VALID_SIGNAL_TYPES: readonly DiscoverSignalType[] = [
-  "open",
-  "save",
-  "thumbs_up",
-  "thumbs_down",
-  "dismiss",
 ] as const;
 
 export const SECTION_METADATA: Record<
@@ -2594,23 +2609,6 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = sourceDire
   withdrawn(source.domain) ? { ...source, isActive: false, blockerNote: "No verified free public reading path" } : source);
 
 
-const TRACKING_QUERY_PARAMS = new Set([
-  "traffic_source",
-  "utm_source",
-  "utm_medium",
-  "utm_campaign",
-  "utm_term",
-  "utm_content",
-  "ref",
-  "src",
-  "ref_src",
-  "source",
-  "fbclid",
-  "gclid",
-  "mc_cid",
-  "mc_eid",
-]);
-
 const STOPWORDS = new Set([
   "the",
   "and",
@@ -2717,35 +2715,6 @@ let inMemoryCatalog: { snapshot: DiscoverCatalogSnapshot; loadedAt: number } | n
 
 export function resetDiscoverCacheForTests(): void {
   inMemoryCatalog = null;
-}
-
-export function canonicalizeUrl(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    parsed.hash = "";
-    const retainedParams: Array<[string, string]> = [];
-    for (const [key, value] of parsed.searchParams.entries()) {
-      const lowerKey = key.toLowerCase();
-      if (lowerKey.startsWith("utm_") || TRACKING_QUERY_PARAMS.has(lowerKey) || value === "") {
-        continue;
-      }
-      retainedParams.push([key, value]);
-    }
-    retainedParams.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    parsed.search = "";
-    for (const [key, value] of retainedParams) {
-      parsed.searchParams.append(key, value);
-    }
-    if (parsed.pathname !== "/" && parsed.pathname.endsWith("/")) {
-      parsed.pathname = parsed.pathname.replace(/\/+$/, "");
-    }
-    return parsed.toString();
-  } catch {
-    return null;
-  }
 }
 
 export function slugify(input: string): string {
@@ -2859,7 +2828,8 @@ function canonicalUrlFromApiCard(card: DiscoverApiCardPayload): string {
 export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, unknown>>(
   edgePayload: T,
   backendPayload: Record<string, unknown>,
-  eligible: ReadingFilter = () => true
+  eligible: ReadingFilter = () => true,
+  limitPerSection = 8
 ): T {
   const edgeSections = Array.isArray(edgePayload.sections)
     ? (edgePayload.sections as DiscoverApiSectionPayload[])
@@ -2885,85 +2855,48 @@ export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, un
       if (canonical) backendDismissedCanonicalUrls.add(canonical);
     }
   }
-  const isBackendDismissedCard = (card: unknown): boolean => {
-    if (!card || typeof card !== "object" || Array.isArray(card)) return false;
-    const rawCanonical = canonicalUrlFromApiCard(card as DiscoverApiCardPayload);
-    const canonical = canonicalizeUrl(rawCanonical) || rawCanonical;
-    return Boolean(canonical && backendDismissedCanonicalUrls.has(canonical));
-  };
-  const filterBackendDismissedCards = (cards: unknown[]): unknown[] =>
-    cards.filter((card) => !isBackendDismissedCard(card));
-
-  const usedCanonicalUrls = new Set<string>();
+  const used = new Set<string>();
   const mergedSections: DiscoverApiSectionPayload[] = [];
-  const filterUnusedCards = (cards: unknown[]): unknown[] => {
-    const kept: unknown[] = [];
-    for (const rawCard of cards) {
-      if (!rawCard || typeof rawCard !== "object" || Array.isArray(rawCard)) continue;
-      const canonical = canonicalUrlFromApiCard(rawCard as DiscoverApiCardPayload);
-      if (canonical && usedCanonicalUrls.has(canonical)) continue;
-      if (canonical) usedCanonicalUrls.add(canonical);
-      kept.push(rawCard);
+  // Consume every shelf through ONE canonical, suppression-aware path. Candidate order
+  // is authoritative, but an exhausted personalized list never authorizes repetition.
+  const take = (raw: unknown[], cap = Number.MAX_SAFE_INTEGER, perDomain = Number.MAX_SAFE_INTEGER) => {
+    const result: DiscoverApiCardPayload[] = [];
+    const counts = new Map<string, number>();
+    for (const value of raw) {
+      if (result.length === cap) break;
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const card = value as DiscoverApiCardPayload;
+      const key = canonicalizeUrl(canonicalUrlFromApiCard(card));
+      if (!key || used.has(key) || backendDismissedCanonicalUrls.has(key)) continue;
+      const domain = String(card.source_domain || new URL(key).hostname).trim().toLowerCase();
+      const count = counts.get(domain) ?? 0;
+      if (count >= perDomain) continue;
+      counts.set(domain, count + 1);
+      used.add(key);
+      result.push(card);
     }
-    return kept;
-  };
-  const markEdgeSectionUsed = (section: DiscoverApiSectionPayload): void => {
-    const cards = Array.isArray(section.cards) ? section.cards : [];
-    for (const rawCard of cards) {
-      if (!rawCard || typeof rawCard !== "object" || Array.isArray(rawCard)) continue;
-      const canonical = canonicalUrlFromApiCard(rawCard as DiscoverApiCardPayload);
-      if (canonical) usedCanonicalUrls.add(canonical);
-    }
+    return result;
   };
 
   for (const edgeSection of edgeSections) {
-    const key =
-      typeof edgeSection.section_key === "string"
-        ? edgeSection.section_key
-        : typeof edgeSection.slug === "string"
-          ? edgeSection.slug
-          : "";
-    const edgeCards = Array.isArray(edgeSection.cards) ? edgeSection.cards : [];
-    const visibleEdgeCards = filterBackendDismissedCards(edgeCards);
-    const visibleEdgeSection: DiscoverApiSectionPayload = {
-      ...edgeSection,
-      cards: visibleEdgeCards,
-      items: visibleEdgeCards,
-    };
-    if (key === "for_you") {
-      const backendForYou = backendByKey.get("for_you");
-      const backendCards = backendForYou && Array.isArray(backendForYou.cards) ? backendForYou.cards : [];
-      if (backendForYou && backendCards.length > 0) {
-        const filteredCards = filterUnusedCards(backendCards);
-        const cards = filteredCards.length > 0 ? filteredCards : backendCards;
-        mergedSections.push({
-          ...visibleEdgeSection,
-          cards,
-          items: cards,
-          has_more: Boolean(backendForYou.has_more),
-        });
-      } else {
-        markEdgeSectionUsed(visibleEdgeSection);
-        mergedSections.push(visibleEdgeSection);
-      }
-
-      const becauseYouRead = backendByKey.get("because_you_read");
-      const becauseCards = becauseYouRead && Array.isArray(becauseYouRead.cards) ? becauseYouRead.cards : [];
-      if (becauseYouRead && becauseCards.length > 0) {
-        const cards = filterUnusedCards(becauseCards);
-        if (cards.length > 0) {
-          mergedSections.push({
-            ...becauseYouRead,
-            cards,
-            items: cards,
-          });
-        }
-      }
-      continue;
+    const key = String(edgeSection.section_key || edgeSection.slug || "");
+    const local = Array.isArray(edgeSection.cards) ? edgeSection.cards : [];
+    const remote = key === "for_you" ? backendByKey.get(key) : undefined;
+    const personal = Array.isArray(remote?.cards) ? remote.cards : [];
+    const cards = remote
+      ? take([...personal, ...local], limitPerSection, PUBLISHER_DIVERSITY_CAP)
+      : take(local);
+    if (cards.length > 0) {
+      mergedSections.push({
+        ...edgeSection, cards, items: cards,
+        ...(remote ? { has_more: Boolean(remote.has_more) } : {}),
+      });
     }
-    if (visibleEdgeCards.length > 0) {
-      markEdgeSectionUsed(visibleEdgeSection);
-      mergedSections.push(visibleEdgeSection);
+    if (key !== "for_you") continue;
+    const related = backendByKey.get("because_you_read");
+    if (related && Array.isArray(related.cards)) {
+      const cards = take(related.cards, limitPerSection, PUBLISHER_DIVERSITY_CAP);
+      if (cards.length > 0) mergedSections.push({ ...related, cards, items: cards });
     }
   }
 
@@ -3419,6 +3352,14 @@ export function parseRssOrAtomFeed(
   return feedArticles(readSourceFeed(xml, source), source, nowIso);
 }
 
+// Private publisher intake receives the same ordinary bounded selection;
+// the metadata walk is a different consumer, not extra paid work.
+export function observePublisherFeed(xml: string, source: DiscoverSourceDef, nowIso: string) {
+  const observation = observeFeed(xml, source.feedUrl, resolveDiscoverSourceItemBudget(source) * 2);
+  if (!observation) return null;
+  return { sample: feedArticles(observation.preview, source, nowIso), metadata: observation.metadata };
+}
+
 function readSourceFeed(xml: string, source: DiscoverSourceDef) {
   if (!xml || xml.length < 40) return null;
   return parseCanonicalFeed(xml, source.feedUrl || "https://" + source.domain + "/feed", {
@@ -3682,6 +3623,10 @@ export function parseXWorkMindRankingsHtml(
 }
 
 interface SourceConditionalState {
+  // A mutable human-readable slug is not sufficient to scope a validator.
+  sourceDigest?: string;
+  // Private, one-way binding to the enrolled source's custody and scope.
+  publisherBinding?: string;
   platformChecked?: boolean;
   etag?: string;
   lastModified?: string;
@@ -3848,13 +3793,17 @@ async function fetchHackerNewsAlgoliaSource(
 async function fetchSingleFeed(
   source: DiscoverSourceDef,
   nowIso: string,
-  prevState?: SourceConditionalState
+  prevState?: SourceConditionalState,
+  observer?: PublisherObserver,
+  runDate?: string,
 ): Promise<{
   source: DiscoverSourceDef;
   items: DiscoverCatalogArticle[];
   ok: boolean;
   failure?: string;
   rssOnlyOrigins?: string[];
+  publisherOwned?: true;
+  publisherBinding?: string;
   notModified?: boolean;
   etag?: string;
   lastModified?: string;
@@ -3885,6 +3834,7 @@ async function fetchSingleFeed(
     source.validationProvenance === PUBLISHER_FEED_AUDIT ? 12_000 :
     source.adapter === "xworkmind_ranking" ? 10_000 : FEED_FETCH_TIMEOUT_MS;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let checkCustody = !!(observer && runDate);
   try {
     const headers: Record<string, string> = {
       "User-Agent": source.adapter === "xworkmind_ranking" ? BROWSER_USER_AGENT : DISCOVER_READER_USER_AGENT,
@@ -3895,6 +3845,18 @@ async function fetchSingleFeed(
             ? "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
             : "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
     };
+    if (prevState && prevState.sourceDigest !== sourceStateDigest(source)) prevState = undefined;
+    const intake = observer && runDate ? await observer(source, runDate) : null;
+    checkCustody = !!intake;
+    if (intake?.kind === "resume") return { source, items: [], ok: false, publisherOwned: true, failure: "publisher_intake_pending" };
+    if (intake?.kind === "poll") {
+      // Never mix legacy validators with a metadata-coverage receipt.
+      prevState = {
+        platformChecked: true,
+        etag: intake.headers.get("If-None-Match") ?? undefined,
+        lastModified: intake.headers.get("If-Modified-Since") ?? undefined,
+      };
+    }
     // A legacy ETag alone says nothing about this channel's platform.
     const useValidators = source.adapter !== "xworkmind_ranking" &&
       (source.adapter === "apple_podcasts_episodes" || prevState?.platformChecked);
@@ -3911,8 +3873,23 @@ async function fetchSingleFeed(
       signal: controller.signal,
       headers,
     });
+    if (intake?.kind === "poll") {
+      try {
+        const observed = await intake.accept(resp, finalUrl);
+        if (observed.kind === "feed_only") return {
+          source, items: [], ok: false, publisherOwned: true, rssOnlyOrigins: [source.domain], failure: "publisher_feed_only",
+        };
+        if (observed.kind === "unchanged") return { source, items: [], ok: true, publisherOwned: true, publisherBinding: intake.binding, notModified: true };
+        return { source, items: observed.items, ok: true, publisherOwned: true, publisherBinding: intake.binding };
+      } finally {
+        if (!resp.bodyUsed) await resp.body?.cancel().catch(() => {});
+      }
+    }
     if (resp.status === 304) {
       await resp.body?.cancel().catch(() => {});
+      if (!headers["If-None-Match"] && !headers["If-Modified-Since"]) {
+        return { source, items: [], ok: false, failure: "feed_validator_unbound" };
+      }
       return {
         source,
         items: [],
@@ -3951,14 +3928,17 @@ async function fetchSingleFeed(
     return { source, items, ok: items.length > 0, etag, lastModified, rssOnlyOrigins: origins,
       failure: items.length ? undefined : "no_eligible_items" };
   } catch {
-    return { source, items: [], ok: false, failure: controller.signal.aborted ? "timeout" : "fetch_or_parse_error" };
+    return { source, items: [], ok: false, ...(checkCustody ? { publisherOwned: true as const } : {}),
+      failure: controller.signal.aborted ? "timeout" : "fetch_or_parse_error" };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export function normalizeDiscoverDirectoryFeedKey(feedUrl: string): string {
-  return feedUrl.trim().replace(/\/+$/, "").toLowerCase();
+export { directoryFeedKey as normalizeDiscoverDirectoryFeedKey } from "./article-identity";
+
+export function sourceStateDigest(source: DiscoverSourceDef): string {
+  return readingDigest(JSON.stringify([directoryFeedKey(source.feedUrl), source.domain, source.adapter ?? "rss"]));
 }
 
 function discoverDirectoryAdapter(raw: string | undefined): DiscoverSourceAdapter {
@@ -3988,24 +3968,50 @@ export function mergeDiscoverSourceDirectories(
   postgresSources: readonly DiscoverCatalogSourceDirectoryEntry[]
 ): DiscoverSourceDef[] {
   const merged = new Map<string, DiscoverSourceDef>();
+  const guarded = new Set<string>();
+  const distinct = new Map<string, Set<string>>();
+  // Legacy folded names can deny unsafe fallback adoption, never establish
+  // a positive match. Distinct operator-approved endpoints remain distinct.
+  for (const row of postgresSources) {
+    const key = directoryFeedKey(row.feed_url);
+    if (!key) continue;
+    const fold = key.toLowerCase();
+    const aliases = distinct.get(fold) ?? new Set<string>();
+    aliases.add(key);
+    distinct.set(fold, aliases);
+  }
   for (const source of fallbackSources) {
-    merged.set(normalizeDiscoverDirectoryFeedKey(source.feedUrl), source);
+    const key = directoryFeedKey(source.feedUrl);
+    if (!key) continue;
+    const fold = key.toLowerCase();
+    const peers = distinct.get(fold);
+    if (source.isActive === false || source.blockerNote || source.isLinkAggregator ||
+        source.adapter === "publication_index" || source.sourceCategory === "substack") guarded.add(fold);
+    if (peers && !peers.has(key)) continue;
+    merged.set(key, merged.get(key)?.isActive === false ? { ...source, isActive: false } : source);
   }
   for (const row of postgresSources) {
-    const key = normalizeDiscoverDirectoryFeedKey(row.feed_url);
+    const key = directoryFeedKey(row.feed_url);
+    if (!key) continue;
     const fallback = merged.get(key);
+    const fold = key.toLowerCase();
+    const split = (distinct.get(fold)?.size ?? 0) > 1;
+    const granted = row.is_active === true && row.is_withdrawn === false &&
+      (fallback != null || !guarded.has(fold)) && fallback?.isActive !== false;
     // The database represents public indexes as curated lists. Keep their pinned
     // endpoint and parser when applying operator withdrawal and budget settings.
     if (fallback?.adapter === "publication_index") {
       merged.set(key, {
         ...fallback,
-        isActive: fallback.isActive !== false && row.is_active !== false && row.is_withdrawn !== true,
+        isActive: granted,
         dailyCandidateBudget: Math.min(fallback.dailyCandidateBudget ?? 10, row.daily_candidate_budget || 10),
       });
       continue;
     }
     merged.set(key, {
-      slug: fallback?.slug || row.slug,
+      // Colliding slugs may previously have represented their sibling feed.
+      // Do not inherit legacy validators or old articles across that boundary.
+      slug: fallback?.slug || (split ? row.slug + "-" + readingDigest(key).slice(0, 16) : row.slug),
       name: row.name || fallback?.name || row.slug,
       domain: (row.domain || fallback?.domain || "").trim().toLowerCase(),
       feedUrl: row.feed_url,
@@ -4020,7 +4026,7 @@ export function mergeDiscoverSourceDirectories(
       // PostgreSQL lifecycle can pause or retire a source, but it must not reactivate an embedded
       // source that failed validation. Reactivating a blocked fallback requires refreshing the
       // validated source contract, not merely mirroring an Edge-created database row.
-      isActive: row.is_active !== false && row.is_withdrawn !== true && fallback?.isActive !== false,
+      isActive: granted,
       isLinkAggregator: fallback?.isLinkAggregator,
       dailyCandidateBudget: row.daily_candidate_budget || fallback?.dailyCandidateBudget,
       validationProvenance: fallback?.validationProvenance,
@@ -4115,7 +4121,7 @@ export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
   sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
-  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; indexedOnly?: boolean; retrySlugs?: ReadonlySet<string> }
+  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; indexedOnly?: boolean; retrySlugs?: ReadonlySet<string>; observer?: PublisherObserver }
 ): Promise<DiscoverCatalogSnapshot> {
   const startedAt = Date.now();
     const nowIso = new Date().toISOString();
@@ -4165,7 +4171,7 @@ export async function refreshDiscoverCatalog(
       if (options?.isolated && options.publisherFeedsOnly && src.validationProvenance !== PUBLISHER_FEED_AUDIT) continue;
       if (options?.isolated && options.indexedOnly && src.validationProvenance !== INDEX_AUDIT) continue;
       if (options?.isolated && options.retrySlugs && !options.retrySlugs.has(src.slug)) continue;
-      const lifecycle = lifecycleStates.get(src.feedUrl.trim().replace(/\/+$/, "").toLowerCase());
+      const lifecycle = lifecycleStates.get(directoryFeedKey(src.feedUrl));
       const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
       if (src.isActive !== false && !lifecycleInactive && !withdrawn(src.domain) && (!scheduled || !shouldReadPostgresDirectory || !!lifecycle)) {
         activeSources.push(src);
@@ -4200,7 +4206,8 @@ export async function refreshDiscoverCatalog(
         wave.map(async (group) => {
           const groupResults: Awaited<ReturnType<typeof fetchSingleFeed>>[] = [];
           for (const source of group) {
-            groupResults.push(await fetchSingleFeed(source, nowIso, sourceStates[source.slug]));
+            groupResults.push(await fetchSingleFeed(source, nowIso, sourceStates[source.slug],
+              scheduled ? options?.observer : undefined, runDateUtc));
           }
           return groupResults;
         })
@@ -4225,9 +4232,22 @@ export async function refreshDiscoverCatalog(
       }
     }
     const priorByUrl = new Map<string, DiscoverCatalogArticle>();
-    const currentSlugs = new Set(activeSources.map(s => s.slug));
+    const currentSlugs = new Map(activeSources.map(s => [s.slug, sourceStateDigest(s)]));
+    const sampled = new Map(settled.map(res => [res.source.slug, res]));
     for (const oldItem of priorItems) {
+      const conditional = sourceStates[oldItem.source_slug];
+      const latest = sampled.get(oldItem.source_slug);
+      // No legacy cache fallback for a changed, missing or failed enrollment.
+      // Unbound legacy metadata is usable only on an actual recurring URL
+      // or inside the existing feed-only quarantine, never on a failed poll.
+      // This is a background sample, not a publication or rights decision.
       if (!currentSlugs.has(oldItem.source_slug) ||
+          (conditional && conditional.sourceDigest !== currentSlugs.get(oldItem.source_slug)) ||
+          (!conditional && !latest?.items.some(row => row.canonical_url === oldItem.canonical_url &&
+            row.source_domain === oldItem.source_domain) &&
+            !(scheduled && latest?.rssOnlyOrigins?.includes(oldItem.source_domain) && rssOnlyItem(oldItem, feedOnly))) ||
+          (latest?.publisherOwned && (!latest.ok || !latest.publisherBinding)) ||
+          conditional?.publisherBinding !== latest?.publisherBinding ||
           isBlocklistedDomain(oldItem.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
           withdrawn(oldItem.source_domain) || withdrawn(new URL(oldItem.canonical_url).hostname) || isNonEssayDiscoverCandidate(oldItem)) {
         continue;
@@ -4244,11 +4264,16 @@ export async function refreshDiscoverCatalog(
     const nextSourceStates: Record<string, SourceConditionalState> = { ...sourceStates };
 
     for (const res of settled) {
+      // The manifest owner is the only authority for enrolled validators.
+      // Never leave a stale legacy conditional usable after custody changes.
+      if (res.publisherOwned) delete nextSourceStates[res.source.slug];
       if (res.ok) {
         syncedSources += 1;
         nextSourceStates[res.source.slug] = {
-          etag: res.etag ?? nextSourceStates[res.source.slug]?.etag,
-          lastModified: res.lastModified ?? nextSourceStates[res.source.slug]?.lastModified,
+          sourceDigest: sourceStateDigest(res.source),
+          publisherBinding: res.publisherBinding,
+          etag: res.etag,
+          lastModified: res.lastModified,
           lastRunDate: runDateUtc,
           platformChecked: !res.notModified || nextSourceStates[res.source.slug]?.platformChecked === true,
         };
@@ -4360,6 +4385,7 @@ export async function refreshDiscoverCatalog(
               ...metadataEnrichmentCarry,
               ...recoveredMetadataCarry,
             };
+        mergedItem.daily_feed_key = sourceStateDigest(res.source);
         const existing = byUrl.get(item.canonical_url);
         if (!existing || mergedItem.quality_weight > existing.quality_weight) {
           byUrl.set(item.canonical_url, mergedItem);
@@ -4783,62 +4809,68 @@ export function applySignalToProfile(
         recent_signals: [],
       };
 
-  profile.updated_at = record.recorded_at;
-  profile.recent_signals = [record, ...profile.recent_signals].slice(0, 100);
-
   const deltaBySignal: Record<DiscoverSignalType, number> = {
-    open: 0.4,
-    save: 1.2,
-    thumbs_up: 1.5,
-    thumbs_down: -1.4,
-    dismiss: -1.0,
-    undo_not_interested: 0,
+    open: 0.4, save: 1.2, thumbs_up: 1.5, thumbs_down: -1.4, dismiss: -1.0, undo_not_interested: 0,
   };
-  const applyDelta = (sourceRecord: UserSignalRecord, delta: number): void => {
-    for (const rawTopic of sourceRecord.topics || []) {
-      const topic = rawTopic.trim().toLowerCase();
-      if (!topic) continue;
-      const prev = profile.topic_weights[topic] ?? 0;
-      profile.topic_weights[topic] = Math.max(-5, Math.min(8, Number((prev + delta).toFixed(2))));
-    }
-    if (sourceRecord.source_domain) {
-      const dom = sourceRecord.source_domain.trim().toLowerCase();
-      const prev = profile.source_weights[dom] ?? 0;
-      profile.source_weights[dom] = Math.max(-4, Math.min(6, Number((prev + delta * 0.6).toFixed(2))));
-    }
+  const adjust = (weights: Record<string, number>, key: string, delta: number, min: number, max: number) => {
+    const previous = Object.hasOwn(weights, key) ? weights[key] : 0;
+    const next = Math.max(min, Math.min(max, Number((previous + delta).toFixed(2))));
+    weights[key] = next;
+    return Number((previous - next).toFixed(2));
   };
-
-  if (record.signal === "undo_not_interested") {
-    profile.dismissed_urls = profile.dismissed_urls.filter((url) => url !== record.item_url);
-    const negativeIndex = profile.recent_signals.findIndex(
-      (candidate, index) =>
-        index > 0 &&
-        candidate.item_url === record.item_url &&
-        (candidate.signal === "dismiss" || candidate.signal === "thumbs_down")
-    );
-    const originalNegative = negativeIndex >= 0 ? profile.recent_signals[negativeIndex] : null;
-    if (negativeIndex >= 0) {
-      profile.recent_signals.splice(negativeIndex, 1);
+  const negative = record.signal === "dismiss" || record.signal === "thumbs_down";
+  const undo = record.signal === "undo_not_interested";
+  const alreadyDismissed = profile.dismissed_urls.includes(record.item_url);
+  let event: UserSignalProfile["recent_signals"][number] = { ...record };
+  if (negative || undo) {
+    const sameTarget = (prior: UserSignalRecord) =>
+      prior.item_url === record.item_url &&
+      (prior.signal === "dismiss" || prior.signal === "thumbs_down" || prior.signal === "undo_not_interested");
+    const previous = profile.recent_signals.find(sameTarget);
+    // Match PostgreSQL's ordering: an Undo wins a same-second tie. Keep one bounded
+    // tombstone per target so retries never count as another vote.
+    if (previous) {
+      const elapsed = Date.parse(record.recorded_at) - Date.parse(previous.recorded_at);
+      if (elapsed < 0 || (elapsed === 0 && (negative || previous.signal === "undo_not_interested"))) {
+        return profile;
+      }
     }
-    const reversalRecord = originalNegative || { ...record, signal: "dismiss" as const };
-    applyDelta(reversalRecord, -(deltaBySignal[reversalRecord.signal] ?? 0));
-    return profile;
+    profile.recent_signals = profile.recent_signals.filter((prior) => !sameTarget(prior));
+    if (undo) {
+      profile.dismissed_urls = profile.dismissed_urls.filter((url) => url !== record.item_url);
+      const deduction = previous?.applied_penalty;
+      if (alreadyDismissed && previous && previous.signal !== "undo_not_interested" && deduction) {
+        for (const [topic, amount] of deduction.topics) {
+          if (amount > 0) adjust(profile.topic_weights, topic, amount, -5, 8);
+        }
+        const domain = previous.source_domain?.trim().toLowerCase();
+        if (domain && deduction.source > 0) adjust(profile.source_weights, domain, deduction.source, -4, 6);
+      }
+    } else if (alreadyDismissed && previous && previous.signal !== "undo_not_interested") {
+      event = { ...previous, recorded_at: record.recorded_at };
+    } else if (!alreadyDismissed) {
+      profile.dismissed_urls = [record.item_url, ...profile.dismissed_urls].slice(0, 200);
+    }
   }
 
-  const delta = deltaBySignal[record.signal] ?? 0;
-
+  if (!undo && !(negative && alreadyDismissed)) {
+    const delta = deltaBySignal[record.signal];
+    const topics: Array<[string, number]> = [];
+    const normalized = (record.topics || []).map((value) => value.trim().toLowerCase());
+    for (const topic of negative ? new Set(normalized) : normalized) {
+      if (!topic) continue;
+      const applied = adjust(profile.topic_weights, topic, delta, -5, 8);
+      if (negative && applied > 0) topics.push([topic, applied]);
+    }
+    const domain = record.source_domain?.trim().toLowerCase();
+    const source = domain ? adjust(profile.source_weights, domain, delta * 0.6, -4, 6) : 0;
+    if (negative) event.applied_penalty = { topics, source };
+  }
   if (record.signal === "save" && !profile.saved_urls.includes(record.item_url)) {
     profile.saved_urls = [record.item_url, ...profile.saved_urls].slice(0, 200);
   }
-  if (
-    (record.signal === "dismiss" || record.signal === "thumbs_down") &&
-    !profile.dismissed_urls.includes(record.item_url)
-  ) {
-    profile.dismissed_urls = [record.item_url, ...profile.dismissed_urls].slice(0, 200);
-  }
-
-  applyDelta(record, delta);
-
+  profile.updated_at = record.recorded_at;
+  profile.recent_signals = [event, ...profile.recent_signals].slice(0, 100);
   return profile;
 }
 
@@ -5219,6 +5251,72 @@ export function isVideoOnlyUrl(url: string): boolean {
   return VIDEO_ONLY_URL_RE.test(url.trim());
 }
 
+/** Editorial review is a property of the work, never of its reader or the number left. */
+function approvedEditorialItem(item: DiscoverCatalogArticle): boolean {
+  if (isNonEssayDiscoverCandidate(item)) return false;
+  // Podcast playback is separately curated. Do not turn it into a prose review.
+  if (item.content_kind === "podcast_episode") return item.jev_triage_action !== "suppress_from_discover";
+  return passesArticleReview(item) && isRecentAssessment(item);
+}
+
+function hiddenKeys(profile: UserSignalProfile | null, excludeUrls?: Set<string>) {
+  const hidden = new Set<string>();
+  for (const raw of [...(profile?.dismissed_urls ?? []), ...(excludeUrls ?? [])]) {
+    const key = canonicalizeUrl(raw);
+    if (key) hidden.add(key);
+  }
+  return hidden;
+}
+
+function editorialDenials(items: DiscoverCatalogArticle[], hidden: Set<string>) {
+  const denied = new Set(hidden);
+  for (const item of items) {
+    if (!approvedEditorialItem(item)) {
+      const key = canonicalizeUrl(item.canonical_url);
+      if (key) denied.add(key);
+    }
+  }
+  return denied;
+}
+
+// A presentation id is not a database id. Check the exact published link
+// and one body proof before sending the stable, normalized key to the reader's
+// private write path. We never look up a reader-selected external URL.
+export async function publishedReadingEventKey(env: DiscoverEnv, url: string): Promise<string | null> {
+  if (!publicArticleUrl(url)) return null;
+  if (env.DISCOVER_PUBLIC_READING !== "true" || env.DISCOVER_AUTOMATIC_READING !== "true" || !env.CONTENT_BUCKET) {
+    throw new Error("reading_receipt_unavailable");
+  }
+  const snapshot = await publishedReading(env);
+  if (!snapshot?.automated) throw new Error("reading_receipt_unavailable");
+  if (!isFreshProof(new Date(snapshot.run_completed_at || ""))) return null;
+  const canonical = canonicalizeUrl(url);
+  if (!canonical || !snapshot.items.some(row => row.canonical_url === url && isAcceptedReading(row))) return null;
+  // A contradictory alias cannot become a grant by arriving before its denial.
+  if (editorialDenials(snapshot.items, new Set()).has(canonical)) return null;
+  // A HEAD or a fresh filename is not evidence of readable prose. This
+  // single first-party check is reserved for an explicit reading command,
+  // never on a feed request or as an eligibility limit on the catalog.
+  const key = readingKey(url);
+  const proof = await env.CONTENT_BUCKET.get(key);
+  if (!proof || proof.key !== key || !isFreshProof(proof.uploaded) ||
+      !Number.isSafeInteger(proof.size) || proof.size <= 0 || proof.size > 16 * 1024 * 1024) return null;
+  const article = await proof.json<WebExtractResponse>();
+  return validPublicText(article, url) ? readingDigest(canonical) : null;
+}
+
+function selectableArticles(items: DiscoverCatalogArticle[], hidden = new Set<string>()) {
+  // A pending alias and a current approval for the same work are ambiguous;
+  // the order in which they arrived must not decide what gets exposed.
+  const unavailable = editorialDenials(items, hidden);
+  return items.filter(item => {
+    const key = canonicalizeUrl(item.canonical_url);
+    if (!key || unavailable.has(key)) return false;
+    unavailable.add(key);
+    return true;
+  });
+}
+
 export function buildSectionItems(
   section: DiscoverSectionSlug,
   catalogItems: DiscoverCatalogArticle[],
@@ -5229,27 +5327,11 @@ export function buildSectionItems(
     excludeUrls?: Set<string>;
   }
 ): Array<{ item: DiscoverCatalogArticle; score: number; reasonType: string; reasonLabel: string }> {
-  const dismissed = new Set(options.profile?.dismissed_urls || []);
-  const baseEligible = catalogItems.filter(
-    (item) =>
-      item.jev_triage_action !== "suppress_from_discover" &&
-      !isNonEssayDiscoverCandidate(item) &&
-      !dismissed.has(item.canonical_url) &&
-      !(options.excludeUrls?.has(item.canonical_url) ?? false)
-  );
-  // Fail-closed Discover Jev gate: once the catalog has sufficient Jev-audited items (>= 10),
-  // gate Discover sections to Jev-audited items so unaudited items never silently leak onto the feed.
-  // Falls back gracefully only when Jev is unconfigured or in small synthetic test snapshots.
-  const jevAuditedEligible = baseEligible.filter(
-    (item) => item.jev_assessed === true && item.jev_triage_action !== "unassessed"
-  );
-  const auditGated = jevAuditedEligible.length >= 10 ? jevAuditedEligible : baseEligible;
-
-  // Cover quality is a presentation enhancement, not an article-quality gate. Issue #11's production
-  // regression showed this filter silently excluded NYT/WSJ/Bloomberg/Reuters originals merely because
-  // asynchronous metadata completion had not recovered their real covers yet. Text cards remain eligible;
-  // image-first layouts may independently prefer illustrated cards without suppressing the article.
-  const eligible = auditGated;
+  // Missing covers do not disqualify text cards. A missing review does.
+  const eligible = selectableArticles(catalogItems, hiddenKeys(options.profile, options.excludeUrls));
+  const personalized = section === "for_you";
+  const affinity = personalized ? options.preferredTopics : new Set<string>();
+  const profile = personalized ? options.profile : null;
 
   let filtered: DiscoverCatalogArticle[] = eligible;
   let halfLifeDays = 10;
@@ -5258,55 +5340,24 @@ export function buildSectionItems(
 
   switch (section) {
     case "top_picks": {
-      const cleanTop = eligible.filter((i) => i.jev_triage_action !== "downrank");
-      filtered = cleanTop.length >= 6 ? cleanTop : eligible;
       halfLifeDays = 14;
       reasonType = "editorial_pick";
       reasonLabel = "Top editorial pick";
       break;
     }
-    case "for_you": {
-      if (options.preferredTopics.size > 0) {
-        const topicMatched = eligible.filter((i) =>
-          i.topics.some((t) => options.preferredTopics.has(t))
-        );
-        if (topicMatched.length >= 4) {
-          filtered = topicMatched;
-        }
-      }
+    case "for_you":
       halfLifeDays = 12;
-      reasonType = options.preferredTopics.size > 0 || options.profile ? "topic_match" : "editorial_pick";
-      reasonLabel =
-        options.preferredTopics.size > 0
-          ? `Matches ${Array.from(options.preferredTopics).slice(0, 2).join(" & ")}`
-          : "Curated for your reading list";
+      reasonLabel = "Discover pick";
       break;
-    }
-    case "deep_reads": {
-      const textEligible = eligible.filter(
-        (i) => !isVideoOnlyUrl(i.canonical_url) && i.content_kind !== "podcast_episode"
-      );
-      const pool = textEligible.length > 0 ? textEligible : eligible;
-      const longForm = pool.filter((i) => i.reading_time_minutes >= 10);
-      filtered = longForm.length >= 4 ? longForm : pool;
-      halfLifeDays = 30;
-      reasonType = "timeless_classic";
-      reasonLabel = "Deep long-form essay";
-      break;
-    }
+    case "deep_reads":
     case "five_min_reads": {
-      const textEligible = eligible.filter(
-        (i) => !isVideoOnlyUrl(i.canonical_url) && i.content_kind !== "podcast_episode"
+      const long = section === "deep_reads";
+      filtered = eligible.filter((item) =>
+        !isVideoOnlyUrl(item.canonical_url) && item.content_kind !== "podcast_episode" &&
+        (long ? item.reading_time_minutes >= 10 : item.reading_time_minutes > 0 && item.reading_time_minutes <= 6)
       );
-      const pool = textEligible.length > 0 ? textEligible : eligible;
-      const shortForm = pool.filter((i) => i.reading_time_minutes <= 6);
-      filtered =
-        shortForm.length >= 4
-          ? shortForm
-          : [...pool].sort((a, b) => a.reading_time_minutes - b.reading_time_minutes);
-      halfLifeDays = 7;
-      reasonType = "editorial_pick";
-      reasonLabel = "Quick 5-min read";
+      halfLifeDays = long ? 30 : 7;
+      reasonLabel = long ? "Deep long-form essay" : "Quick 5-min read";
       break;
     }
     case "rising":
@@ -5315,21 +5366,15 @@ export function buildSectionItems(
       reasonType = "external_trending";
       reasonLabel = "Freshly published";
       break;
-    case "topics": {
-      if (options.preferredTopics.size > 0) {
-        const matched = eligible.filter((i) => i.topics.some((t) => options.preferredTopics.has(t)));
-        filtered = matched.length >= 4 ? matched : eligible;
-      }
+    case "topics":
       halfLifeDays = 14;
-      reasonType = "topic_match";
       reasonLabel = "Topic spotlight";
       break;
-    }
   }
 
   return filtered
     .map((item) => {
-      let score = scoreArticleHybrid(item, options.nowMs, options.preferredTopics, options.profile, halfLifeDays);
+      let score = scoreArticleHybrid(item, options.nowMs, affinity, profile, halfLifeDays);
       if (hasQualifiedDiscoverCover(item)) {
         score += 0.08;
       }
@@ -5345,15 +5390,15 @@ export function buildSectionItems(
         );
         score += Math.exp(-ageHours / 48) * 0.35;
       }
-      const label =
-        section === "topics" && item.topics[0]
-          ? `In ${item.topics[0].toUpperCase()}`
-          : reasonLabel;
+      const matches = item.topics.filter((topic) => affinity.has(topic) || (profile?.topic_weights[topic] ?? 0) > 0);
+      const topic = section === "topics" ? item.topics[0] : undefined;
       return {
         item,
         score: Number(score.toFixed(4)),
-        reasonType,
-        reasonLabel: label,
+        reasonType: matches.length ? "topic_match" : reasonType,
+        reasonLabel: matches.length
+          ? "Matches " + matches.slice(0, 2).join(" & ")
+          : topic ? "In " + topic.toUpperCase() : reasonLabel,
       };
     })
     .sort((a, b) => b.score - a.score);
@@ -5385,16 +5430,18 @@ export function tokenizeForSimilarity(text: string): Set<string> {
 
 export function rankRelatedArticles(
   catalogItems: DiscoverCatalogArticle[],
-  query: { url?: string; title?: string; topics?: string[]; limit?: number }
+  query: { url?: string; title?: string; topics?: string[]; limit?: number },
+  hidden = new Set<string>()
 ): DiscoverCard[] {
   const limit = Math.min(Math.max(query.limit ?? 6, 1), 20);
   const queryCanonical = query.url ? canonicalizeUrl(query.url) : null;
   const queryTokens = tokenizeForSimilarity(`${query.title || ""} ${(query.topics || []).join(" ")}`);
   const queryTopics = new Set((query.topics || []).map((t) => t.toLowerCase().trim()).filter(Boolean));
 
-  // If the queried URL is in our catalog, enrich query tokens & topics from it
+  // A read anchor is valid, but only a qualified work can supply topics.
+  const qualified = selectableArticles(catalogItems);
   if (queryCanonical) {
-    const anchor = catalogItems.find((i) => i.canonical_url === queryCanonical);
+    const anchor = qualified.find(item => canonicalizeUrl(item.canonical_url) === queryCanonical);
     if (anchor) {
       for (const tok of tokenizeForSimilarity(`${anchor.title} ${anchor.summary}`)) {
         queryTokens.add(tok);
@@ -5414,13 +5461,11 @@ export function rankRelatedArticles(
   }
 
   const nowMs = Date.now();
-  const scored = catalogItems
-    .filter(
-      (item) =>
-        item.jev_triage_action !== "suppress_from_discover" &&
-        !isNonEssayDiscoverCandidate(item) &&
-        (!queryCanonical || item.canonical_url !== queryCanonical)
-    )
+  const scored = qualified
+    .filter(item => {
+      const key = canonicalizeUrl(item.canonical_url);
+      return key && key !== queryCanonical && !hidden.has(key);
+    })
     .map((item) => {
       const itemTokens = tokenizeForSimilarity(`${item.title} ${item.summary} ${item.topics.join(" ")}`);
       let overlap = 0;
@@ -5440,6 +5485,7 @@ export function rankRelatedArticles(
       const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
       const freshness = Math.exp(-ageDays / 30);
 
+      if (!overlap && !topicOverlap) return null;
       const totalScore = Number(
         (lexicalScore * 0.55 + topicScore * 0.3 + item.quality_weight * 0.1 + freshness * 0.05).toFixed(4)
       );
@@ -5451,8 +5497,12 @@ export function rankRelatedArticles(
             ? `Related in ${matchedTopic}`
             : "Recommended next read";
 
-      return { item, score: totalScore, reasonLabel };
+      return {
+        item, score: totalScore, reasonLabel,
+        reasonType: topicOverlap > 0 ? "topic_match" : "lexical_interest_match",
+      };
     })
+    .filter(entry => entry !== null)
     .sort((a, b) => b.score - a.score);
 
   const diversified = applyPublisherDiversityCap(
@@ -5463,7 +5513,7 @@ export function rankRelatedArticles(
 
   const emptySaved = new Set<string>();
   return diversified.map((entry) =>
-    toDiscoverCard(entry.item, entry.score, "because_you_read", entry.reasonLabel, emptySaved)
+    toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, emptySaved)
   );
 }
 
@@ -5487,12 +5537,157 @@ function refreshExplorationBoost(canonicalUrl: string, seed: number): number {
   return (((h >>> 0) % 1000) / 1000) * 0.45;
 }
 
+const MAX_REFRESH_WINDOW = 96;
+type LoadDiscoverProjection = (window?: string) => Promise<Response | null>;
+
+function confirmedPositions(raw: string | null, size: number): number[] | null {
+  if (size < 1 || size > MAX_REFRESH_WINDOW || !raw || raw.length >= 3 * MAX_REFRESH_WINDOW) return null;
+  if (raw === "-") return [];
+  const positions: number[] = [];
+  for (const value of raw.split(",")) {
+    const n = Number(value);
+    if (!/^(0|[1-9][0-9]?)$/.test(value) || n >= size || n <= (positions.at(-1) ?? -1)) return null;
+    positions.push(n);
+  }
+  return positions;
+}
+
+async function loadFeedPersonalization(
+  load: LoadDiscoverProjection, shortlist: string[], observation?: DiscoverResponseObservation,
+): Promise<{ backend: Record<string, unknown>; excluded: Set<string> } | Response> {
+  const window = shortlist.map(readingDigest).join(",");
+  observation?.projectionStarted(shortlist.length);
+  const response = await load(window || undefined);
+  observation?.projectionResponse(response?.status);
+  const excluded = new Set<string>();
+  if (response?.status === 401 || response?.status === 403) {
+    return Response.json({ code: "discover_access_denied" }, {
+      status: response.status, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+    });
+  }
+  if (response?.status !== 200 || !confirmsPersonalSelection(response)) return selectionUnavailable();
+  let backend: unknown;
+  try {
+    backend = await response.json();
+  } catch {
+    return selectionUnavailable();
+  }
+  if (!backend || typeof backend !== "object" || !("sections" in backend) || !Array.isArray(backend.sections)) {
+    return selectionUnavailable();
+  }
+  const result = backend as Record<string, unknown>;
+  // Ordinals apply only to this particular in-memory list. Never add this
+  // private response header or its values to an API record or telemetry.
+  if (shortlist.length) {
+    const positions = confirmedPositions(response.headers.get("X-ReaderPod-Discover-Completed-V3"), shortlist.length);
+    if (!positions) return selectionUnavailable();
+    for (const index of positions) excluded.add(shortlist[index]);
+  }
+  if (Array.isArray(result.dismissed_article_urls)) {
+    for (const value of result.dismissed_article_urls) {
+      const url = typeof value === "string" && canonicalizeUrl(value);
+      if (url) excluded.add(url);
+    }
+  }
+  return { backend: result, excluded };
+}
+
+// Home is a preview, not an exhaustive section or a stored reading history.
+// A continuation advances one fixed cohort before per-reader suppression.
+// Never loop to fill a page: a sparse cohort returns immediately.
+// An opt-in receipt means returned cards; the client echoes it only after rendering.
+// The scope and account are never serialized in the receipt.
+// Held private port: one current account/filter transaction, bounded requests.
+// No transition may attach it without a verified service-side pilot owner.
+type DiscoverViewportHistory = {
+  acknowledgeAndIntersect(scope: string, acknowledge: readonly string[], candidates: readonly string[], mayInitialize: boolean): Promise<{ state: "current"; seen: readonly string[] } | { state: "unavailable" }>;
+};
+
+const HOME_IMPRESSION = "X-ReaderPod-Discover-Viewport";
+async function impressionCodec(secret: string, viewerScope: string, issueContext: string) {
+  const utf = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", utf.encode(secret), {name:"HMAC",hash:"SHA-256"}, false, ["sign","verify"]);
+  const hex = (value: Uint8Array) => Array.from(value, b => b.toString(16).padStart(2,"0")).join("");
+  const proof = (payload: string) => utf.encode("discover-home-viewport-v5:" + viewerScope + ":" + payload);
+  const parse = (v: string) => /^(?:[0-9a-f]{32}){0,96}$/.test(v) ? v.match(/.{32}/g) ?? [] : null;
+  return {
+    async tag(url: string) {
+      // URL is validated canonical public work identity; stable across signing rotation.
+      return (await sha256Hex("discover-viewport-stable-work-v5:" + url)).slice(0,32);
+    },
+    async read(v: string) {
+      const [ticket, ackRaw, overflow] = v.split(":");
+      const [version, issuedAt, issuedRaw, mac, extra] = ticket.split(".");
+      if (overflow !== undefined || extra !== undefined || version !== "imp5" ||
+          !/^[0-9a-f]{64}$/.test(issuedAt ?? "") || !/^[0-9a-f]{64}$/.test(mac ?? "")) return null;
+      const issued = parse(issuedRaw ?? "!"), ack = parse(ackRaw ?? "!");
+      if (!issued || !ack || new Set(issued).size !== issued.length || new Set(ack).size !== ack.length) return null;
+      const sig = new Uint8Array(mac.match(/../g)!.map(x => parseInt(x,16)));
+      if (!await crypto.subtle.verify("HMAC", key, sig, proof(issuedAt + "." + issuedRaw))) return null;
+      const issuedSet = new Set(issued);
+      return ack.every(tag => issuedSet.has(tag)) ? ack : null;
+    },
+    async write(issued: Set<string>) {
+      if (issued.size > 96) return null;
+      const body = issueContext + "." + [...issued].sort().join("");
+      return "imp5." + body + "." + hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, proof(body))));
+    }
+  };
+}
+
+const HOME_SCAN = "X-ReaderPod-Discover-Scan";
+const HOME_CURSOR = /^home\.1\.[0-9a-f]{24}\.([1-9][0-9]{0,14})$/;
+function homeStart(token: string | null) {
+  if (token === null || token === "start") return 0;
+  const match = HOME_CURSOR.exec(token);
+  const offset = match ? Number(match[1]) : NaN;
+  return Number.isSafeInteger(offset) && offset % MAX_REFRESH_WINDOW === 0 ? offset : null;
+}
+
+async function prepareHomeScan(
+  token: string, start: number, end: number, ranked: SectionEntries,
+  edition: DiscoverCatalogSnapshot, viewer: string, topics: Set<string>,
+  limit: number, refresh: boolean, reserve: boolean, language: string | null,
+) {
+  const more = end < ranked.length;
+  if (!start && !more) return { previous: undefined, next: undefined };
+  // A rolling order, changed permission or changed filter must not turn a
+  // continuation into page one. Only the opaque digest leaves this scope.
+  const scope = await sha256Hex(JSON.stringify([
+    "home-v1", viewer, [...topics].sort(), limit, refresh, reserve, language,
+    edition.generated_at, edition.run_completed_at,
+    ranked.map(row => [row.item.canonical_url, row.item.content_kind]),
+  ]));
+  const cursor = async (at: number, disabled: boolean) => {
+    const digest = await sha256Hex(scope + ":" + at + ":" + Number(disabled));
+    return "home.1." + digest.slice(0, 24) + "." + at;
+  };
+  let previous: boolean | undefined;
+  if (start) {
+    const [enabled, disabled] = await Promise.all([cursor(start, false), cursor(start, true)]);
+    if (token !== enabled && token !== disabled) return null;
+    previous = token === disabled;
+  }
+  return { previous, next: more ? (disabled: boolean) => cursor(end, disabled) : undefined };
+}
+
+function selectionUnavailable() {
+  return Response.json({ code: "discover_selection_unavailable" }, {
+    status: 503, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+  });
+}
+
 export async function handleDiscoverFeed(
   request: Request,
   env: DiscoverEnv,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  loadProjection?: LoadDiscoverProjection,
+  observation?: DiscoverResponseObservation,
+  impressionTrialApproved = false,
+  viewportHistory?: DiscoverViewportHistory,
 ): Promise<Response> {
-  const startedAt = Date.now();
+  // Missing backend configuration is not a guest or a confirmed empty history.
+  if (!loadProjection && request.headers.get("Authorization")?.trim()) return selectionUnavailable();
   const url = new URL(request.url);
   const preferredTopics = parseTopicsParam(url.searchParams.get("topics"));
   const userId = sanitizeUserId(url.searchParams.get("user_id"));
@@ -5502,6 +5697,11 @@ export async function handleDiscoverFeed(
     url.searchParams.get("force_sync") === "1" ||
     url.searchParams.get("force_sync") === "true";
   const userPullRefresh = refreshParam === "1" || refreshParam === "true";
+  const scanToken = request.headers.get(HOME_SCAN);
+  const start = homeStart(scanToken);
+  if (start === null || (scanToken !== null && (!loadProjection || !userId || forceCatalogSync))) {
+    return invalidDiscoverCursor();
+  }
   const loadMode: CatalogLoadMode = forceCatalogSync
     ? "force_sync"
     : userPullRefresh
@@ -5512,16 +5712,102 @@ export async function handleDiscoverFeed(
     20
   );
 
-  const [{ snapshot, cacheStatus }, profile] = await Promise.all([
+  const [{ snapshot, cacheStatus }, profile] = await timeFeedIO(observation, "catalog", () => Promise.all([
     loadCatalogSnapshot(env, ctx, loadMode),
     loadUserSignalProfile(env, userId),
-  ]);
+  ]));
+  observation?.catalog(cacheStatus);
 
-  const readableItems = snapshot.items.filter(await readingFilter(env, snapshot));
+  const { ready, eligible } = await timeFeedIO(observation, "proof",
+    () => prepareReadingFilter(env, snapshot, observation));
+  if (!ready) return selectionUnavailable();
+  const readableItems = selectableArticles(snapshot.items).filter(eligible);
+  observation?.authorized(readableItems.length);
   const savedSet = new Set(profile?.saved_urls || []);
   const nowMs = Date.now();
+  // Use the same authorization snapshot for both engines. The window is public
+  // article identity only, before publisher limits, not a library/history query.
+  const editionTime = Date.parse(snapshot.generated_at);
+  // Stabilize scoring only. Every request still rechecks live publication,
+  // current rights, withdrawals, expiration, visibility and read state.
+  const rankTime = scanToken && Number.isFinite(editionTime) ? Math.min(editionTime, nowMs) : nowMs;
+  const rankedHome = buildSectionItems("top_picks", readableItems, { nowMs: rankTime, preferredTopics, profile });
+  if (start && start >= rankedHome.length) return invalidDiscoverCursor();
+  const top = loadProjection ? rankedHome.slice(start, start + MAX_REFRESH_WINDOW) : rankedHome;
+  const end = start + top.length;
+  const more = end < rankedHome.length;
+  const wantsRefill = url.searchParams.get("top_reserve") === "1";
+  const scan = scanToken === null ? undefined : await prepareHomeScan(
+    scanToken, start, end, rankedHome, snapshot, userId, preferredTopics,
+    limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
+  );
+  if (scan === null) return invalidDiscoverCursor();
+  // Legacy deployments with no publication gate and a single cohort may
+  // still admit Django's own, independently read-filtered archive recall.
+  const scoped = !!loadProjection && (scanToken !== null || more || env.DISCOVER_PUBLIC_READING === "true");
+  const homeItems = scoped ? top.map(row => row.item) : readableItems;
+  const shortlist = loadProjection ? top.filter(row => row.item.content_kind !== "podcast_episode")
+    .map(row => canonicalizeUrl(row.item.canonical_url)!) : [];
+  const projection = loadProjection ? await timeFeedIO(observation, "projection",
+    () => loadFeedPersonalization(loadProjection, shortlist, observation)) : null;
+  if (projection instanceof Response) return projection;
+  const backend = projection?.backend;
+  const excluded = hiddenKeys(profile, projection?.excluded);
+  const optedOut = backend?.personalization_state === "personalization_disabled";
+  const personal = !optedOut && (!loadProjection || !!backend);
+  if (scan?.previous !== undefined && scan.previous !== optedOut) return invalidDiscoverCursor();
+  const receipt = scan ? {
+    state: more ? "more" : "end",
+    next_cursor: scan.next ? await scan.next(optedOut) : null,
+  } : undefined;
+  const previousImpression = request.headers.get(HOME_IMPRESSION);
+  let impression: Awaited<ReturnType<typeof impressionCodec>> | undefined;
+  let seenImpressions = new Set<string>();
+  if (previousImpression !== null) {
+    // Narrow matched-client Home mode only. Do not mix with refill/continuations
+    // or promise that the previous library's cached order is current.
+    if (!impressionTrialApproved || !viewportHistory || scanToken === null || !scoped || !backend || !userId || !env.WORKER_SHARED_SECRET || wantsRefill ||
+        forceCatalogSync || previousImpression.length > 6500 ||
+        (previousImpression === "start" && userPullRefresh && !start)) return invalidDiscoverCursor();
+    const viewerScope = await sha256Hex(JSON.stringify([
+      userId, [...preferredTopics].sort(), url.searchParams.get("preferred_lang"), limitPerSection, optedOut,
+    ]));
+    // Separate the stable reader's verified history from where individual
+    // tags were issued. Moving cohorts never authorizes unissued ACK tags.
+    const issueContext = await sha256Hex(JSON.stringify([
+      snapshot.generated_at, snapshot.run_completed_at, start,
+      rankedHome.map(row => [row.item.canonical_url, row.item.content_kind]),
+    ]));
+    impression = await impressionCodec(env.WORKER_SHARED_SECRET, viewerScope, issueContext);
+    const acknowledged = previousImpression === "start" ? [] : await impression.read(previousImpression);
+    if (acknowledged === null) return invalidDiscoverCursor();
+    const keyed = new Map<string,string>();
+    await Promise.all(homeItems.map(async item => {
+      const key = canonicalizeUrl(item.canonical_url);
+      if (key) keyed.set(key, await impression!.tag(key));
+    }));
+    const candidates = [...new Set(keyed.values())];
+    if (candidates.length > MAX_REFRESH_WINDOW) return selectionUnavailable();
+    const bounded = new Set(candidates);
+    try {
+      // Permanent display history belongs to the authenticated account.
+      // Topic, language, limit and personalization only bind the issued ticket.
+      const historyScope = await sha256Hex("viewport-account-history-v1");
+      const receipt = await viewportHistory.acknowledgeAndIntersect(historyScope, acknowledged, candidates, previousImpression === "start");
+      if (receipt?.state !== "current") return selectionUnavailable();
+      const projected = receipt.seen;
+      if (!Array.isArray(projected) || projected.length > candidates.length ||
+          projected.some(tag => typeof tag !== "string" || !bounded.has(tag)) ||
+          new Set(projected).size !== projected.length) return selectionUnavailable();
+      seenImpressions = new Set(projected);
+    } catch {
+      return selectionUnavailable();
+    }
+    for (const [key, tag] of keyed) if (seenImpressions.has(tag)) excluded.add(key);
+
+  }
   const randomEntropy = crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff;
-  const refreshSeed = userPullRefresh ? (nowMs ^ randomEntropy) : null;
+  const refreshSeed = userPullRefresh && !impression ? (nowMs ^ randomEntropy) : null;
   let rankingEngine: RankingEngineName = "sql_rules_hybrid";
 
   // Discover V2 (2026-12-09): Google Ranking API is permanently REMOVED from Discover.
@@ -5529,11 +5815,12 @@ export async function handleDiscoverFeed(
   // budgeted, and user has explicit topics — using a SINGLE batched System One request for the shortlist.
   let jevScoreMap: Map<string, number> | null = null;
   let jevRejectedUrls: Set<string> | null = null;
-  if (readableItems.length > 0 && preferredTopics.size > 0) {
-    const rawForYouPool = buildSectionItems("for_you", readableItems, {
+  if (personal && homeItems.length > 0 && preferredTopics.size > 0) {
+    const rawForYouPool = buildSectionItems("for_you", homeItems, {
       nowMs,
       preferredTopics,
       profile,
+      excludeUrls: excluded,
     });
     const rerankInputPool =
       refreshSeed !== null
@@ -5547,13 +5834,13 @@ export async function handleDiscoverFeed(
             .slice(0, 12)
             .map((entry) => entry.item)
         : rawForYouPool.slice(0, 12).map((entry) => entry.item);
-    const rerankRes = await rerankCandidatesWithJev(
+    const rerankRes = await timeFeedIO(observation, "rerank", () => rerankCandidatesWithJev(
       env,
       Array.from(preferredTopics),
       rerankInputPool,
       8,
       ctx
-    );
+    ));
     if (rerankRes.usedJev) {
       rankingEngine = "jev_system_one";
       jevScoreMap = rerankRes.scores ?? new Map<string, number>();
@@ -5563,20 +5850,19 @@ export async function handleDiscoverFeed(
 
   const sections: DiscoverSectionPayload[] = [];
   const usedInFeed = new Set<string>();
+  const topAlternates: DiscoverCard[] = [];
 
   for (const slug of VALID_DISCOVER_SECTIONS) {
+    if (slug === "for_you" && !personal) continue;
     const meta = SECTION_METADATA[slug];
-    const scoredPool = buildSectionItems(slug, readableItems, {
-      nowMs,
-      preferredTopics,
-      profile,
-    });
-    // Prevent the same article from recurring across multiple sections whenever the catalog has
-    // enough distinct qualified alternatives. Keep the unfiltered pool for sparse-catalog backfill.
+    const scoredPool = slug === "top_picks"
+      ? top.filter(row => !excluded.has(canonicalizeUrl(row.item.canonical_url)!))
+      : buildSectionItems(slug, homeItems, { nowMs, preferredTopics, profile, excludeUrls: excluded });
+    // A sparse feed should be short, not repeat the same article across rails.
     const scoredRaw =
       slug === "top_picks"
         ? scoredPool
-        : scoredPool.filter((entry) => !usedInFeed.has(entry.item.canonical_url));
+        : scoredPool.filter((entry) => !usedInFeed.has(canonicalizeUrl(entry.item.canonical_url)!));
     const scoredWithExploration =
       refreshSeed !== null
         ? scoredRaw
@@ -5610,37 +5896,29 @@ export async function handleDiscoverFeed(
         : scoredWithExploration;
 
     const domainCap = slug === "top_picks" ? 1 : PUBLISHER_DIVERSITY_CAP;
-    let diversified = applyPublisherDiversityCap(
-      scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
-      limitPerSection,
-      domainCap
-    );
-
-    // Cross-section dedupe is strict whenever the catalog has enough distinct qualified items.
-    // In small/bootstrapping catalogs, backfill only up to the minimum visible row size so a
-    // section does not disappear solely because earlier sections consumed the entire corpus.
-    // Production-scale catalogs keep their long tail and therefore normally emit zero duplicates.
-    const minimumVisibleCards = Math.min(4, limitPerSection);
-    if (diversified.length < minimumVisibleCards) {
-      const alreadyInSection = new Set(diversified.map((entry) => entry.item.canonical_url));
-      const initialDomainCounts = new Map<string, number>();
-      for (const entry of diversified) {
-        const domain = entry.item.source_domain.toLowerCase();
-        initialDomainCounts.set(domain, (initialDomainCounts.get(domain) ?? 0) + 1);
-      }
-      const backfill = applyPublisherDiversityCap(
-        scoredPool
-          .filter((entry) => !alreadyInSection.has(entry.item.canonical_url) && !jevRejectedUrls?.has(entry.item.canonical_url))
-          .map((entry) => ({ ...entry, source_domain: entry.item.source_domain })),
-        minimumVisibleCards - diversified.length,
-        domainCap,
-        initialDomainCounts
-      );
-      diversified = [...diversified, ...backfill];
+    const ranked = scored.map((row) => ({ ...row, source_domain: row.item.source_domain }));
+    // One nearby-quality discovery can break a same-interest streak without
+    // rescuing rejected or low-quality results from the long tail.
+    if (slug === "for_you" && ranked.length > 4 && ranked.slice(0, 4).every(x => x.reasonType === "topic_match")) {
+      const floor = ranked[3].score - 0.2;
+      const alternative = ranked.findIndex((x, i) => i < 32 && x.reasonType !== "topic_match" && x.score >= floor);
+      if (alternative > 3) ranked.splice(3, 0, ...ranked.splice(alternative, 1));
     }
+    const diversified = applyPublisherDiversityCap(ranked, limitPerSection, domainCap);
 
     for (const entry of diversified) {
-      usedInFeed.add(entry.item.canonical_url);
+      usedInFeed.add(canonicalizeUrl(entry.item.canonical_url)!);
+    }
+    if (slug === "top_picks" && wantsRefill) {
+      // A1 may already be completed locally, but not yet on the server.
+      // A2 from the same publisher must survive long enough to be a replacement.
+      const remaining = ranked.filter(row => !usedInFeed.has(canonicalizeUrl(row.item.canonical_url)!));
+      const need = new Set(diversified.map(row => row.source_domain.toLowerCase()));
+      const firstReplacement = remaining.filter(row => need.delete(row.source_domain.toLowerCase()));
+      const alternatives = [...new Set([...firstReplacement, ...remaining])].slice(0, Math.min(12, limitPerSection * 2));
+      for (const row of alternatives) {
+        topAlternates.push(toDiscoverCard(row.item, row.score, row.reasonType, row.reasonLabel, savedSet));
+      }
     }
 
     sections.push({
@@ -5658,7 +5936,7 @@ export async function handleDiscoverFeed(
 
   // Fast R2-only Author & Publisher Brand Registry hydration across all visible Discover cards (<100ms, non-blocking enqueue)
   const allVisibleCards = sections.flatMap((sec) => sec.cards);
-  await Promise.all([
+  await timeFeedIO(observation, "registry", () => Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(allVisibleCards, env, request.url, ctx, {
       enqueueMissing: true,
       maxEnqueue: 8,
@@ -5667,32 +5945,19 @@ export async function handleDiscoverFeed(
       enqueueMissing: true,
       maxEnqueue: 12,
     }),
-  ]);
+  ]));
 
   const availableTopics = Array.from(
     new Set(readableItems.flatMap((item) => item.topics))
   ).sort();
 
-  const personalizationState =
-    preferredTopics.size > 0 || (profile && profile.recent_signals.length > 0)
+  const personalizationState = optedOut ? "personalization_disabled"
+    : personal && (preferredTopics.size > 0 || (profile && profile.recent_signals.length > 0))
       ? "personalized"
       : "cold_start_anonymous";
 
-  capturePostHogEvent(
-    env,
-    "discover_feed_served",
-    {
-      distinct_id: userId || "discover-anonymous",
-      personalization_state: personalizationState,
-      ranking_engine: rankingEngine,
-      cache_status: cacheStatus,
-      topic_count: preferredTopics.size,
-      catalog_item_count: readableItems.length,
-      latency_ms: Date.now() - startedAt,
-    },
-    ctx
-  );
-
+  // discover_feed_served is a historical, pre-merge sample. Do not
+  // send per-account timing or reuse its name for terminal measurements.
   const cacheControl =
     env.DISCOVER_PUBLIC_READING === "true" || userPullRefresh || forceCatalogSync
       ? "no-store"
@@ -5700,47 +5965,200 @@ export async function handleDiscoverFeed(
         ? "private, max-age=60"
         : "public, max-age=300, stale-while-revalidate=1500";
 
-  return Response.json(
-    {
-      generated_at: new Date().toISOString(),
-      catalog_synced_at: snapshot.generated_at,
-      personalization_state: personalizationState,
-      ranking_engine: rankingEngine,
-      cache_status: cacheStatus,
-      source_count: env.DISCOVER_PUBLIC_READING === "true" ? new Set(readableItems.map(i => i.source_slug)).size : snapshot.synced_sources,
-      item_count: readableItems.length,
-      xworkmind_item_count: env.DISCOVER_PUBLIC_READING === "true" ? readableItems.filter(i => i.content_kind === "x_article").length : snapshot.xworkmind_item_count ?? 0,
-      podcast_item_count: snapshot.podcast_item_count ?? 0,
-      jev_route_mode: snapshot.jev_route_mode ?? "unconfigured",
-      jev_enriched_count: snapshot.jev_enriched_count ?? 0,
-      jev_total_assessed_count:
-        snapshot.jev_total_assessed_count ??
-        readableItems.filter(
-          (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
-        ).length,
-      ...(snapshot.jev_batch_request_count !== undefined
-        ? { jev_batch_request_count: snapshot.jev_batch_request_count }
-        : {}),
-      ...(snapshot.jev_last_error ? { jev_last_error: snapshot.jev_last_error } : {}),
-      available_topics: availableTopics,
-      sections,
-    },
-    {
-      status: 200,
-      headers: {
-        "Cache-Control": cacheControl,
-        "X-Discover-Cache": cacheStatus,
-        "X-Discover-Ranking-Engine": rankingEngine,
-      },
+  const edge = {
+    generated_at: new Date().toISOString(),
+    catalog_synced_at: snapshot.generated_at,
+    personalization_state: personalizationState,
+    ranking_engine: rankingEngine,
+    cache_status: cacheStatus,
+    source_count: env.DISCOVER_PUBLIC_READING === "true" ? new Set(readableItems.map(i => i.source_slug)).size : snapshot.synced_sources,
+    item_count: readableItems.length,
+    xworkmind_item_count: env.DISCOVER_PUBLIC_READING === "true" ? readableItems.filter(i => i.content_kind === "x_article").length : snapshot.xworkmind_item_count ?? 0,
+    podcast_item_count: readableItems.filter(item => item.content_kind === "podcast_episode").length,
+    jev_route_mode: snapshot.jev_route_mode ?? "unconfigured",
+    jev_enriched_count: snapshot.jev_enriched_count ?? 0,
+    jev_total_assessed_count:
+      snapshot.jev_total_assessed_count ??
+      readableItems.filter(
+        (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
+      ).length,
+    ...(snapshot.jev_batch_request_count !== undefined
+      ? { jev_batch_request_count: snapshot.jev_batch_request_count }
+      : {}),
+    ...(snapshot.jev_last_error ? { jev_last_error: snapshot.jev_last_error } : {}),
+    available_topics: availableTopics,
+    sections,
+  };
+  const cohort = scoped ? new Set(homeItems.map(item => canonicalizeUrl(item.canonical_url))) : undefined;
+  const allowed = projectionFilter(snapshot, card => {
+    if (!eligible(card)) return false;
+    const url = card.canonical_url || card.url;
+    return !cohort || (typeof url === "string" && cohort.has(canonicalizeUrl(url)));
+  }, excluded);
+  const payload = backend
+    ? mergeBackendPersonalizedDiscoverFeed(edge, backend, allowed, limitPerSection)
+    : edge;
+  // Only ordinary, already authorized cards. If another rail contains a
+  // replacement, reuse it by canonical identity instead of copying its body.
+  if (impression) {
+    for (const section of payload.sections) {
+      const check = await Promise.all(section.cards.map(async card => {
+        const key = canonicalizeUrl(card.canonical_url);
+        return !!key && !seenImpressions.has(await impression!.tag(key));
+      }));
+      section.cards = section.cards.filter((_card, position) => check[position]);
     }
+  }
+  const served = new Map(payload.sections.flatMap(s => s.cards)
+    .map(card => [canonicalizeUrl(card.canonical_url), card.canonical_url]));
+  const refill = wantsRefill ? {
+    top_pick_refill: {
+      order: topAlternates.map(card => served.get(canonicalizeUrl(card.canonical_url)) ?? card.canonical_url),
+      cards: topAlternates.filter(card => !served.has(canonicalizeUrl(card.canonical_url))),
+    },
+  } : {};
+  // An old client cannot distinguish an unfinished search from a real
+  // empty result. Never imply completion and never include an unchecked card.
+  if (more && !served.size && !receipt) return selectionUnavailable();
+  let viewport: { ticket: string; tags: Record<string,string> } | null = null;
+  if (impression) {
+    const tags: Record<string,string> = Object.create(null);
+    const issued = new Set<string>();
+    for (const card of payload.sections.flatMap(section => section.cards)) {
+      const key = canonicalizeUrl(card.canonical_url);
+      if (!key || !card.catalog_item_id) return selectionUnavailable();
+      const tag = await impression.tag(key);
+      if (tags[card.catalog_item_id] && tags[card.catalog_item_id] !== tag) return selectionUnavailable();
+      tags[card.catalog_item_id] = tag;
+      issued.add(tag);
+    }
+    const ticket = await impression.write(issued);
+    if (!ticket) return selectionUnavailable();
+    viewport = { ticket, tags };
+  }
+  // A sparse page keeps its already-authorized result; an empty page may
+  // offer the next checked cohort, never an unchecked or read filler.
+  const signedReadGuard = !!userId && !!backend && !!loadProjection && scoped;
+  const response = Response.json({ ...payload, ...refill,
+    ...(signedReadGuard ? { home_read_policy: "completed-v3" } : {}),
+    ...(receipt ? { home_scan: receipt } : {}),
+    ...(viewport ? { home_viewport: viewport } : {}),
+  }, {
+    status: 200,
+    headers: {
+      ...(loadProjection
+        ? { "Cache-Control": "private, no-store", Vary: "Authorization" }
+        : { "Cache-Control": cacheControl }),
+      "X-Discover-Cache": cacheStatus,
+      "X-Discover-Ranking-Engine": payload.ranking_engine,
+    },
+  });
+  if (observation) {
+    if (backend) observation.merged(optedOut);
+    observation.serialized(
+      payload.sections.reduce((n, section) => n + section.cards.length, 0),
+      refill.top_pick_refill?.cards.length ?? 0,
+      !!receipt && more,
+    );
+  }
+  return response;
+}
+
+// Diversity constrains each visible window. Save publisher overflow for later
+// windows so the count and the set reachable by following cursors are identical.
+function discoverWindows<T extends { item: DiscoverCatalogArticle }>(
+  ranked: T[], limit: number, cap: number
+): T[][] {
+  const windows: T[][] = [];
+  const last = new Map<string, { index: number; count: number }>();
+  let firstOpen = 0;
+  for (const row of ranked) {
+    const domain = row.item.source_domain.toLowerCase();
+    const previous = last.get(domain);
+    const earliest = previous ? previous.index + (previous.count === cap ? 1 : 0) : 0;
+    let index = Math.max(firstOpen, earliest);
+    while (windows[index]?.length === limit) index++;
+    (windows[index] ??= []).push(row);
+    last.set(domain, { index, count: previous?.index === index ? previous.count + 1 : 1 });
+    while (windows[firstOpen]?.length === limit) firstOpen++;
+  }
+  return windows;
+}
+
+export function isEdgeSectionCursor(value: string | null): boolean {
+  return !!value && /^edge[.]1[.][0-9a-f]{24}[.][1-9][0-9]{0,14}$/.test(value);
+}
+
+export function isBackendSectionCursor(value: string | null): boolean {
+  return !!value && /^pg[.]1[.][0-9a-f]{24}[.][1-9][0-9]{0,14}$/.test(value);
+}
+
+export function invalidDiscoverCursor(): Response {
+  return Response.json(
+    { code: "invalid_cursor", message: "This selection has changed or the cursor is invalid. Refresh to start again." },
+    { status: 400, headers: { "Cache-Control": "private, no-store" } }
   );
+}
+
+type SectionEntries = ReturnType<typeof buildSectionItems>;
+
+function privateSectionError(status = 503) {
+  const denied = status === 401 || status === 403;
+  return Response.json({ code: denied ? "discover_access_denied" : "section_unavailable" }, {
+    status: denied ? status : 503, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+  });
+}
+
+// The 96-row boundary is a per-request proof budget, never an eligibility
+// cap. Anchor it before removing completed stories. Recheck the current window
+// on each request; do not fetch a reader's history or guess the next window.
+async function checkedSectionWindow(
+  ranked: SectionEntries, limit: number, cursor: string, userId: string | undefined, load: LoadDiscoverProjection,
+  slug: DiscoverSectionSlug, topics: Set<string>, language: string | null,
+) {
+  if (!userId) return privateSectionError(401);
+  if (cursor !== "0" && !isEdgeSectionCursor(cursor)) return invalidDiscoverCursor();
+  const absolute = cursor === "0" ? 0 : Number(cursor.slice(cursor.lastIndexOf(".") + 1));
+  const offset = absolute % MAX_REFRESH_WINDOW;
+  const start = absolute - offset;
+  if (absolute && absolute >= ranked.length) return invalidDiscoverCursor();
+  const scope = await sha256Hex(JSON.stringify([
+    "checked-section-v2", userId, slug, limit, [...topics].sort(), language,
+    ranked.map(row => [row.item.canonical_url, row.item.content_kind]),
+  ]));
+  const scanPrefix = "edge.1." + scope.slice(0, 24) + ".";
+  if (absolute && !offset && !cursor.startsWith(scanPrefix)) return invalidDiscoverCursor();
+
+  const chunk = ranked.slice(start, start + MAX_REFRESH_WINDOW);
+  const articles = chunk.filter(row => row.item.content_kind !== "podcast_episode");
+  const finished = new Set<SectionEntries[number]>();
+  if (articles.length) {
+    const keys = articles.map(row => readingDigest(canonicalizeUrl(row.item.canonical_url)!));
+    const reply = await load(keys.join(","));
+    if (!reply || reply.status !== 204) return privateSectionError(reply?.status);
+    if (!confirmsPersonalSelection(reply)) return privateSectionError();
+    const positions = confirmedPositions(reply.headers.get("X-ReaderPod-Discover-Completed-V3"), articles.length);
+    if (!positions) return privateSectionError();
+    for (const index of positions) finished.add(articles[index]);
+  }
+  const visible = chunk.filter(row => !finished.has(row));
+  const digest = await sha256Hex(JSON.stringify([scope, start, visible.map(row => row.item.canonical_url)]));
+  const prefix = "edge.1." + digest.slice(0, 24) + ".";
+  if (offset && (!cursor.startsWith(prefix) || offset >= visible.length)) return invalidDiscoverCursor();
+  const end = start + chunk.length;
+  return {
+    visible, start, offset, prefix,
+    scan: end < ranked.length ? scanPrefix + end : null,
+    count: ranked.length <= MAX_REFRESH_WINDOW ? visible.length : undefined,
+  };
 }
 
 export async function handleDiscoverSectionPage(
   request: Request,
   sectionSlug: string,
   env: DiscoverEnv,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  loadCompleted?: LoadDiscoverProjection
 ): Promise<Response> {
   if (!VALID_DISCOVER_SECTIONS.includes(sectionSlug as DiscoverSectionSlug)) {
     return Response.json(
@@ -5753,16 +6171,18 @@ export async function handleDiscoverSectionPage(
   const url = new URL(request.url);
   const preferredTopics = parseTopicsParam(url.searchParams.get("topics"));
   const userId = sanitizeUserId(url.searchParams.get("user_id"));
-  const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") || "15", 10) || 15, 1), 40);
+  const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") || "20", 10) || 20, 1), 50);
   const cursorRaw = url.searchParams.get("cursor") || "0";
-  const offset = Math.max(0, Number.parseInt(cursorRaw, 10) || 0);
+
 
   const [{ snapshot }, profile] = await Promise.all([
     loadCatalogSnapshot(env, ctx, "default"),
     loadUserSignalProfile(env, userId),
   ]);
 
-  const readableItems = snapshot.items.filter(await readingFilter(env, snapshot));
+  const proof = await prepareReadingFilter(env, snapshot);
+  if (!proof.ready) return privateSectionError();
+  const readableItems = selectableArticles(snapshot.items).filter(proof.eligible);
   const savedSet = new Set(profile?.saved_urls || []);
   const scored = buildSectionItems(slug, readableItems, {
     nowMs: Date.now(),
@@ -5770,14 +6190,34 @@ export async function handleDiscoverSectionPage(
     profile,
   });
 
-  const diversifiedAll = applyPublisherDiversityCap(
-    scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
-    offset + limit + 1,
-    slug === "topics" ? 4 : PUBLISHER_DIVERSITY_CAP
-  );
-
-  const pageItems = diversifiedAll.slice(offset, offset + limit);
-  const hasMore = diversifiedAll.length > offset + limit;
+  const checked = loadCompleted ? await checkedSectionWindow(
+    scored, limit, cursorRaw, userId, loadCompleted, slug, preferredTopics, url.searchParams.get("preferred_lang"),
+  ) : undefined;
+  if (checked instanceof Response) return checked;
+  const visible = checked?.visible ?? scored;
+  const windows = discoverWindows(visible, limit, slug === "topics" ? 4 : PUBLISHER_DIVERSITY_CAP);
+  // Opaque consistency tag, NOT an authorization token. Requalify on every request.
+  let prefix = checked?.prefix;
+  if (!prefix) {
+    const digest = await sha256Hex(JSON.stringify([slug, limit, windows.map(rows => rows.map(row => row.item.canonical_url))]));
+    prefix = "edge.1." + digest.slice(0, 24) + ".";
+    if (cursorRaw !== "0" && (!isEdgeSectionCursor(cursorRaw) || !cursorRaw.startsWith(prefix))) {
+      return invalidDiscoverCursor();
+    }
+  }
+  const cursorValue = checked?.offset ?? (cursorRaw === "0" ? 0 : Number(cursorRaw.slice(prefix.length)));
+  let position = cursorValue;
+  let pageItems: (typeof scored) = [];
+  for (const rows of windows) {
+    if (position < rows.length) {
+      pageItems = rows.slice(position);
+      break;
+    }
+    position -= rows.length;
+  }
+  const next = cursorValue + pageItems.length;
+  const hasMore = next < visible.length;
+  const continuation = hasMore ? prefix + ((checked?.start ?? 0) + next) : checked?.scan ?? null;
   const meta = SECTION_METADATA[slug];
 
   const cards = pageItems.map((entry) =>
@@ -5801,14 +6241,19 @@ export async function handleDiscoverSectionPage(
       title: meta.title,
       subtitle: meta.subtitle,
       ranking_engine: "sql_rules_hybrid" as RankingEngineName,
-      total_count: scored.length,
-      next_cursor: hasMore ? String(offset + limit) : null,
+      total_count: checked ? checked.count : scored.length,
+      next_cursor: continuation,
+      ...(checked ? {
+        continuation_state: hasMore ? "ready" : checked.scan ? "scan" : "end",
+        has_more: hasMore ? true : checked.scan ? undefined : false,
+      } : {}),
       cards,
     },
     {
       status: 200,
       headers: {
-        "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : userId ? "private, max-age=60" : "public, max-age=300",
+        "Cache-Control": checked || env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : userId ? "private, max-age=60" : "public, max-age=300",
+        Vary: "Authorization",
       },
     }
   );
@@ -5817,7 +6262,7 @@ export async function handleDiscoverSectionPage(
 export async function handleDiscoverSignals(
   request: Request,
   env: DiscoverEnv,
-  ctx?: ExecutionContext
+  _ctx?: ExecutionContext
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -5832,7 +6277,7 @@ export async function handleDiscoverSignals(
     };
 
     const rawSignal = (body.signal || "").trim().toLowerCase();
-    if (!VALID_SIGNAL_TYPES.includes(rawSignal as DiscoverSignalType)) {
+    if (!isDiscoverSignal(rawSignal)) {
       return Response.json(
         {
           code: "INVALID_SIGNAL",
@@ -5852,7 +6297,7 @@ export async function handleDiscoverSignals(
     }
 
     const userId = sanitizeUserId(body.user_id) || "anonymous";
-    const signal = rawSignal as DiscoverSignalType;
+    const signal = rawSignal;
     const clientTimestampMs = typeof body.timestamp === "string" ? Date.parse(body.timestamp) : Number.NaN;
     const recordedAt = Number.isFinite(clientTimestampMs)
       ? new Date(clientTimestampMs).toISOString()
@@ -5884,19 +6329,9 @@ export async function handleDiscoverSignals(
       }).catch(() => {});
     }
 
-    capturePostHogEvent(
-      env,
-      "discover_signal_recorded",
-      {
-        distinct_id: userId,
-        signal,
-        item_url: canonical,
-        section: record.section || null,
-        source_domain: record.source_domain || null,
-        topics: record.topics || [],
-      },
-      ctx
-    );
+    // The request authorizes first-party feedback only. There is no
+    // authoritative analytics preference on this path. Do not mirror it to
+    // PostHog, including under a synthetic service identity.
 
     return Response.json(
       {
@@ -5917,10 +6352,43 @@ export async function handleDiscoverSignals(
   }
 }
 
+// The authoritative server may have approved older inventory not present in a
+// legacy local snapshot. A known pending edition, however, cannot be revived by
+// an older backend card. Actual public reading/proof authorization always runs.
+function projectionFilter(
+  snapshot: DiscoverCatalogSnapshot, eligible: ReadingFilter, hidden: Set<string>
+): ReadingFilter {
+  const denied = editorialDenials(snapshot.items, hidden);
+  return card => {
+    const raw = card.canonical_url || card.url;
+    const key = typeof raw === "string" && canonicalizeUrl(raw);
+    return !!key && !denied.has(key) && eligible(card);
+  };
+}
+
+export const DISCOVER_POLICY = "X-ReaderPod-Discover-Policy";
+export function confirmsPersonalSelection(response: Response) {
+  return response.headers.get(DISCOVER_POLICY) === "completed-v3";
+}
+
+export async function sectionProjectionFilter(env: DiscoverEnv, verifiedId?: string) {
+  const [profile, snapshot] = await Promise.all([
+    loadUserSignalProfile(env, sanitizeUserId(verifiedId)),
+    env.DISCOVER_AUTOMATIC_READING === "true"
+      ? publishedReading(env)
+      : env.CONTENT_BUCKET?.get(CATALOG_R2_KEY).then(row => row?.json<DiscoverCatalogSnapshot>()),
+  ]);
+  if (!snapshot?.items || !Array.isArray(snapshot.items)) return null;
+  const proof = await prepareReadingFilter(env, snapshot);
+  if (!proof.ready) return null;
+  return projectionFilter(snapshot, proof.eligible, hiddenKeys(profile));
+}
+
 export async function handleDiscoverRelated(
   request: Request,
   env: DiscoverEnv,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  options: { verifiedId?: string; backend?: Promise<Response | null> } = {}
 ): Promise<Response> {
   const url = new URL(request.url);
   const articleUrl = (url.searchParams.get("url") || "").trim();
@@ -5935,14 +6403,45 @@ export async function handleDiscoverRelated(
     );
   }
 
-  const { snapshot, cacheStatus } = await loadCatalogSnapshot(env, ctx, "default");
-  const readableItems = snapshot.items.filter(await readingFilter(env, snapshot));
+  const [{ snapshot, cacheStatus }, profile] = await Promise.all([
+    loadCatalogSnapshot(env, ctx, "default"),
+    loadUserSignalProfile(env, sanitizeUserId(options.verifiedId)),
+  ]);
+  const [{ ready, eligible }, backend] = await Promise.all([prepareReadingFilter(env, snapshot), options.backend]);
+  const authenticated = !!request.headers.get("Authorization")?.trim();
+  const hidden = hiddenKeys(profile);
+  const privateHeaders = {
+    "Cache-Control": "private, no-store",
+    Vary: "Authorization",
+  };
+  if (backend && backend.status >= 400 && backend.status < 500) {
+    return Response.json({ code: "related_unavailable" }, {
+      status: backend.status, headers: { ...privateHeaders, "Cache-Control": "private, no-store" },
+    });
+  }
+  if (!ready) return selectionUnavailable();
+  if (backend?.status === 200 && confirmsPersonalSelection(backend)) {
+    try {
+      const data = await backend.json() as Record<string, unknown>;
+      if (Array.isArray(data.cards) || Array.isArray(data.items)) {
+        const rows = normalizeBackendDiscoverSectionPayload(data, projectionFilter(snapshot, eligible, hidden));
+        // Successful exhaustion, including all candidates being hidden, is final.
+        return Response.json(rows, {
+          headers: { ...privateHeaders, "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid" },
+        });
+      }
+    } catch {
+      // A malformed private result cannot authorize an unchecked public fallback.
+    }
+  }
+  if (authenticated) return selectionUnavailable();
+  const readableItems = selectableArticles(snapshot.items).filter(eligible);
   const relatedCards = rankRelatedArticles(readableItems, {
     url: articleUrl || undefined,
     title: title || undefined,
     topics,
     limit,
-  });
+  }, hidden);
   await Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(relatedCards, env, request.url, ctx, {
       enqueueMissing: false,

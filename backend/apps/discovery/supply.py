@@ -450,10 +450,10 @@ def default_conditional_fetch(
 
 
 def seed_discover_v2_multi_category_sources() -> list[DiscoverySource]:
-    """Idempotently register Discover V2 multi-category sources (including restricted XWorkMind as disabled)."""
+    """Create defaults once; only restrictions may be applied to existing sources."""
     seeded: list[DiscoverySource] = []
     for spec in DISCOVER_V2_MULTI_CATEGORY_SOURCES:
-        src, _ = DiscoverySource.objects.update_or_create(
+        src, created = DiscoverySource.objects.get_or_create(
             feed_url=spec.feed_url,
             defaults={
                 "source_kind": spec.source_kind,
@@ -468,6 +468,22 @@ def seed_discover_v2_multi_category_sources() -> list[DiscoverySource]:
                 "poll_interval_minutes": 1440,
             },
         )
+        if not created:
+            # A built-in may introduce a new restriction, never a new grant.
+            # Exact feed identity, enrollment, operator holds and extraction
+            # scope are not reset by a rerun of this old management command.
+            tightened: list[str] = []
+            if not spec.is_active and src.is_active:
+                src.is_active = False
+                tightened.append("is_active")
+            if (
+                spec.display_scope == DiscoverySource.DisplayScope.METADATA_ONLY
+                and src.display_scope != DiscoverySource.DisplayScope.METADATA_ONLY
+            ):
+                src.display_scope = DiscoverySource.DisplayScope.METADATA_ONLY
+                tightened.append("display_scope")
+            if tightened:
+                src.save(update_fields=[*tightened, "updated_at"])
         seeded.append(src)
     return seeded
 

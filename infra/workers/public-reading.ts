@@ -62,9 +62,32 @@ export function isRecentPublication(item: DiscoverCatalogArticle, nowMs: number)
   return !historicalLane(item) && age >= 0 && age < WEEK;
 }
 
+export function passesArticleReview(item: DiscoverCatalogArticle) {
+  return item.jev_assessed === true && item.jev_triage_action === "pass" &&
+    item.jev_content_format === "standalone_essay_or_report";
+}
+
+// The chart adapter supplies public episode links, not a right to serve audio.
+// Never authorize a different URL by changing the card's content kind.
+export function chartEpisode(item: DiscoverCatalogArticle) {
+  if (item.content_kind !== "podcast_episode" || item.rights_state !== "metadata_only" ||
+      item.jev_triage_action === "suppress_from_discover" || item.source_domain !== "podcasts.apple.com" ||
+      !item.source_slug || !item.title?.trim() || !item.external_guid) return false;
+  try {
+    const url = new URL(item.canonical_url);
+    return url.origin === "https://podcasts.apple.com" && !url.username && !url.password &&
+      url.pathname.includes("/podcast/") && (item.external_guid === item.canonical_url ||
+        item.external_guid.startsWith("apple-episode:"));
+  } catch { return false; }
+}
+
+function currentEdition(snapshot: DiscoverCatalogSnapshot) {
+  return snapshot.automated === true && snapshot.podcast_sources_checked === true &&
+    isFreshProof(new Date(snapshot.run_completed_at || ""));
+}
+
 export function isAcceptedReading(item: DiscoverCatalogArticle) {
-  return item.content_kind === "article" && item.jev_assessed === true &&
-    item.jev_triage_action === "pass" && item.jev_content_format === "standalone_essay_or_report";
+  return item.content_kind === "article" && passesArticleReview(item);
 }
 
 export function validPublicText(article: WebExtractResponse | null | undefined, url: string) {
@@ -104,37 +127,74 @@ export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalog
   }
   const result = await obj.json<DiscoverCatalogSnapshot>();
   if (!result.automated || !Array.isArray(result.items)) throw new Error("invalid_reading_publication");
-  const items = result.items.filter(i => i.content_kind === "podcast_episode" || !rssOnlyItem(i, facts));
-  return { ...result, items, item_count: items.length };
+  const recent = currentEdition(result);
+  const items = result.items.filter(i => i.content_kind === "podcast_episode"
+    ? recent && chartEpisode(i) : !rssOnlyItem(i, facts));
+  return { ...result, items, item_count: items.length,
+    podcast_item_count: items.filter(i => i.content_kind === "podcast_episode").length };
 }
 
 export async function readingFilter(env: ReadingEnv, snapshot?: DiscoverCatalogSnapshot): Promise<ReadingFilter> {
-  if (env.DISCOVER_PUBLIC_READING !== "true") return () => true;
+  return (await prepareReadingFilter(env, snapshot)).eligible;
+}
+
+// Only a completed authoritative check can establish that a selection is empty.
+// Return business status even when no diagnostic observer is registered.
+export async function prepareReadingFilter(
+  env: ReadingEnv, snapshot?: DiscoverCatalogSnapshot,
+  observation?: { listStarted(): void; listed(n: number): void; proofFailed(error?: unknown): void },
+): Promise<{ ready: boolean; eligible: ReadingFilter }> {
+  if (env.DISCOVER_PUBLIC_READING !== "true") return { ready: true, eligible: () => true };
+  let ready = false;
   const keys = new Set<string>();
+  const episodes = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set<string>() : undefined;
   const bucket = env.CONTENT_BUCKET;
   let approved: Set<string> | undefined = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set() : undefined;
   if (bucket) {
     try {
       const current = snapshot?.automated !== undefined ? snapshot : await publishedReading(env);
-      if (current) approved = new Set(current.items.filter(isAcceptedReading).map(i => i.canonical_url));
+      if (current) {
+        approved = new Set(current.items.filter(isAcceptedReading).map(i => i.canonical_url));
+        if (episodes && currentEdition(current)) {
+          for (const item of current.items) {
+            if (chartEpisode(item) && !approved.has(item.canonical_url)) episodes.add(item.canonical_url);
+          }
+        }
+      }
       let cursor: string | undefined;
+      const visited = new Set<string>();
       do {
+        observation?.listStarted();
         const page = await bucket.list({prefix: READING_PREFIX, cursor});
+        observation?.listed(page.objects.length);
         for (const item of page.objects) {
           if (isFreshProof(item.uploaded)) keys.add(item.key);
         }
+        if (typeof page.truncated !== "boolean") throw new Error("incomplete_proof_page");
         cursor = page.truncated ? page.cursor : undefined;
+        if (page.truncated) {
+          if (typeof cursor !== "string" || !cursor || visited.has(cursor)) throw new Error("invalid_proof_cursor");
+          visited.add(cursor);
+        }
       } while (cursor);
-    } catch {
+      ready = true;
+    } catch (error) {
+      observation?.proofFailed(error);
       console.warn("discover_public_reading_unavailable");
       keys.clear();
+      episodes?.clear();
     }
+  } else {
+    observation?.proofFailed();
   }
-  return card => {
-    if (card.content_kind === "podcast_episode") return true;
+  const eligible: ReadingFilter = card => {
     const url = card.canonical_url || card.url;
+    if (card.content_kind === "podcast_episode") {
+      return !episodes || (typeof url === "string" && episodes.has(url) && (!card.url || card.url === url));
+    }
     return typeof url === "string" && (approved ? approved.has(url) && publicArticleUrl(url) : reviewedArticle(url)) &&
       keys.has(readingKey(url)) &&
       (!card.url || card.url === url);
   };
+  return { ready, eligible };
 }

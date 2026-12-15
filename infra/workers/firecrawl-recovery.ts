@@ -203,7 +203,11 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
     });
     return saved ? "saved" : "changed";
   };
-  const publisher = { sourceDomain: scheduled?.item.source_domain, feedTrailingSlash: scheduled?.item.feed_trailing_slash };
+  const beforeOutbound = async () => day === today() && await unchanged() && (await active()) === true;
+  const publisher = {
+    sourceDomain: scheduled?.item.source_domain, feedTrailingSlash: scheduled?.item.feed_trailing_slash,
+    beforeRedirect: beforeOutbound,
+  };
   const origin = await inspectRecoveryOrigin(url, env, { ...publisher, stage: "recovery" });
   if (origin.reason === "public_full") return publish(origin.article);
   if (origin.reason === "stop") return "not_recoverable";
@@ -227,6 +231,9 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
         (await bucket.get(key))?.etag !== existing?.etag || !await active()) return "changed";
     if (attempts === 0 && !await reserveRecovery(bucket, day, digest, env, isArchive(item), previous?.etag)) return "duplicate_or_capped";
     if (day !== today()) return "expired";
+    // The first slot reservation performs asynchronous storage I/O. It is
+    // not authorization. Keep its conservative ledger on a lost approval.
+    if (attempts === 0 && !await beforeOutbound()) return "changed";
     const { status, payload } = await request(route, url, !!scheduled);
     const exhausted = status === 402 && payload?.success === false && payload.code === "insufficient_credits" && !payload.jobId && !payload.data;
     const success = status === 200 && payload?.success === true;
@@ -246,6 +253,7 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
     let expectedWords = origin.expectedWords;
     if (origin.reason === "marked") {
       // Provider HTML alone can never override a contrary publisher declaration.
+      if (!await beforeOutbound()) return "changed";
       const confirmation = await inspectRecoveryOrigin(url, env, { ...publisher, stage: "confirm" });
       if (confirmation.reason === "public_full") {
         return (confirmation.article.quality_signals?.word_count ?? 0) >= expectedWords * 0.85

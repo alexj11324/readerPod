@@ -29,6 +29,16 @@ paths:
         - clerkBearerAuth: []
         - {}
       parameters:
+        - name: X-ReaderPod-Discover-Scan
+          in: header
+          required: false
+          description: >
+            For authenticated readers, send start to opt in, then echo the previous
+            opaque next_cursor under identical filters to inspect one more preview
+            cohort. Never perform additional synchronous calls to fill the initial page.
+          schema:
+            type: string
+            pattern: '^(start|home\.1\.[0-9a-f]{24}\.[1-9][0-9]{0,14})$'
         - name: preferred_lang
           in: query
           required: false
@@ -58,6 +68,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DiscoverFeedResponse'
+        '400':
+          description: Invalid or changed selection. Discard the cursor and explicitly refresh.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, message]
+                properties:
+                  code:
+                    const: invalid_cursor
+                  message:
+                    type: string
+        '503':
+          description: Selection cannot be confirmed. Do not treat as an empty edition or reuse an older response.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code:
+                    const: discover_selection_unavailable
         '500':
           description: Unexpected server error
           content:
@@ -144,6 +177,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DiscoverSectionPageResponse'
+        '400':
+          description: Invalid or changed selection. Discard the cursor and explicitly refresh.
+        '401':
+          description: Invalid authentication. Do not display another selection.
+        '403':
+          description: Access denied. Do not display another selection.
+        '503':
+          description: Cannot verify this selection. Do not advance, reset to guest or report success.
         '404':
           description: Unknown or unavailable section key
           content:
@@ -193,6 +234,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DiscoverRelatedResponse'
+        '401':
+          description: Invalid authentication. Do not use unverified substitutes.
+        '403':
+          description: Access denied. Do not use unverified substitutes.
+        '503':
+          description: Selection unavailable because permission or private read status is unknown.
 
   /discover/feedback:
     post:
@@ -346,6 +393,83 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /discover/reading-events:
+    post:
+      operationId: recordPublishedReadingEvent
+      summary: Record measured reading of a currently authorized, unsaved public article
+      description: >
+        Never infer completion from an open, glimpse, layout or seek. Require foreground reading
+        and evidence of completion before using completion. A visible card id is not a database key.
+        Saved work uses the separate revisioned library status contract. This command does not save a story.
+        The server verifies the current review, rights, and a fresh, same-address, full public body.
+        Missing, partial or revoked proof cannot certify an event; permission to show metadata
+        is not permission to display article text. This receipt contains no body or display grant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [item_url, event_type, dwell_seconds]
+              dependentRequired:
+                session_id: [occurred_at]
+                occurred_at: [session_id]
+              properties:
+                item_url:
+                  type: string
+                  format: uri
+                  maxLength: 2048
+                  description: Exact canonical URL emitted on the live card. Not fetched externally.
+                event_type:
+                  type: string
+                  enum: [valid_read, completion]
+                dwell_seconds:
+                  type: integer
+                  minimum: 15
+                  maximum: 86400
+                session_id:
+                  type: string
+                  format: uuid
+                  pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+                  description: Fresh lowercase v4 UUID per measured visit; reuse only for an exact retry.
+                occurred_at:
+                  type: string
+                  format: date-time
+                  pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$'
+                  description: UTC observation time, never future or retry time. Legacy omitted pairs are not history.
+      responses:
+        '202':
+          description: >
+            Confirmed or already recorded for this account and event type. For a measured
+            visit require the matching session_id in addition to accepted and event_type.
+            A legacy receipt without it cannot acknowledge a pending visit.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [accepted, event_type]
+                properties:
+                  accepted:
+                    type: boolean
+                    enum: [true]
+                  event_type:
+                    type: string
+                    enum: [valid_read, completion]
+                  session_id:
+                    type: string
+                    format: uuid
+                    description: Echoed only after durable private acknowledgement of the exact session.
+        '401':
+          description: Authentication required
+        '409':
+          description: Event not accepted. Reconcile current access and saved state. Do not blindly retry.
+        '422':
+          description: Invalid measurement
+        '503':
+          description: Current proof or positive acknowledgement is unavailable
+
   /discover/events:
     post:
       operationId: recordDiscoverEngagementEvent
@@ -416,6 +540,29 @@ components:
       type: object
       required: [personalization_state, generated_at, sections]
       properties:
+        home_scan:
+          description: >
+            Returned only for an authenticated opt-in. The page is a preview, not a
+            complete listing. More means an additional cohort remains unexamined,
+            not that it contains eligible unread cards. Do not persist this token.
+          oneOf:
+            - type: object
+              additionalProperties: false
+              required: [state, next_cursor]
+              properties:
+                state:
+                  const: more
+                next_cursor:
+                  type: string
+                  pattern: '^home\.1\.[0-9a-f]{24}\.[1-9][0-9]{0,14}$'
+            - type: object
+              additionalProperties: false
+              required: [state, next_cursor]
+              properties:
+                state:
+                  const: end
+                next_cursor:
+                  type: 'null'
         personalization_state:
           type: string
           enum: [personalized, cold_start_anonymous, cold_start_new_user, personalization_disabled]
@@ -478,6 +625,22 @@ components:
       type: object
       required: [section_key, title, cards, next_cursor]
       properties:
+        continuation_state:
+          type: string
+          enum: [ready, scan, end]
+          description: >
+            On authenticated detail routes, ready means another page in the
+            current verified cohort. Scan means pass next_cursor back to check
+            another candidate window even when cards is empty; it does not promise
+            visible stories. End means no further candidates in this selection.
+            Never reuse a cursor after changing reader, language or filters.
+        total_count:
+          type: integer
+          minimum: 0
+          description: Present only when the whole visible count is known.
+        has_more:
+          type: boolean
+          description: Omitted when the next candidates still need checking.
         section_key:
           $ref: '#/components/schemas/DiscoverSectionKey'
         title:

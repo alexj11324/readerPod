@@ -13,7 +13,7 @@ from xml.sax.saxutils import escape as xml_escape
 import boto3
 from botocore.exceptions import ClientError
 from django.conf import settings
-from django.db import connection, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Max
 from django.utils import timezone
 
@@ -21,6 +21,7 @@ from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.ingestion.models import FeedSubscription
 from apps.library.models import CanonicalArticle, ContentMigrationLedger, LibraryItem
+from apps.library.reading import ProgressConflict, apply_reading_change, completion_fields
 from apps.library.storage import (
     TenantIsolationError,
     article_content_repo,
@@ -194,6 +195,7 @@ def _serialize_library_item_sync(item: LibraryItem) -> dict[str, Any]:
         "note": item.note or "",
         "progress_locator_id": item.progress_locator_id,
         "progress_ratio": item.progress_ratio,
+        **completion_fields(item),
         "saved_via": item.saved_via,
         "import_status": item.import_status,
         "saved_at": item.saved_at.isoformat() if item.saved_at else None,
@@ -218,7 +220,9 @@ def _serialize_listening_progress(lp: ListeningProgress) -> dict[str, Any]:
 def _serialize_history_event(ev: ReadingHistoryEvent) -> dict[str, Any]:
     return {
         "id": str(ev.id),
-        "library_item_id": str(ev.library_item_id),
+        "library_item_id": str(ev.library_item_id) if ev.library_item_id else None,
+        **({"article_id": str(ev.verified_article_id), "reading_evidence": "foreground-v1"}
+           if ev.verified_article_id else {}),
         "event_type": ev.event_type,
         "locator_id": ev.locator_id,
         "duration_seconds": ev.duration_seconds,
@@ -426,6 +430,7 @@ def _apply_note_mutation(
 
 def _apply_library_item_mutation(
     *,
+    client_ts: datetime | None,
     user: UserProfile,
     entity_id: UUID,
     operation: str,
@@ -433,7 +438,7 @@ def _apply_library_item_mutation(
     payload: dict[str, Any],
     device_label: str,
 ) -> tuple[str, int, dict[str, Any], str | None]:
-    item = LibraryItem.objects.filter(id=entity_id, user=user).first()
+    item = LibraryItem.objects.select_for_update().filter(id=entity_id, user=user).first()
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
 
@@ -496,15 +501,10 @@ def _apply_library_item_mutation(
             item.note = incoming_note
         update_fields.append("note")
 
-    if "progress_ratio" in payload and payload["progress_ratio"] is not None:
-        incoming_ratio = max(0.0, min(1.0, float(payload["progress_ratio"])))
-        is_explicit_seek = bool(payload.get("is_explicit_seek", False))
-        if is_explicit_seek or incoming_ratio >= item.progress_ratio:
-            item.progress_ratio = incoming_ratio
-            update_fields.append("progress_ratio")
-            if "progress_locator_id" in payload:
-                item.progress_locator_id = payload.get("progress_locator_id")
-                update_fields.append("progress_locator_id")
+    try:
+        update_fields.extend(apply_reading_change(item, payload, client_ts=client_ts, sync=True))
+    except ProgressConflict as exc:
+        return "rejected", 0, {}, str(exc)
 
     if update_fields:
         item.save(update_fields=list(dict.fromkeys(update_fields)))
@@ -518,30 +518,25 @@ def _apply_reading_progress_mutation(
     user: UserProfile,
     entity_id: UUID,
     payload: dict[str, Any],
+    client_ts: datetime | None,
 ) -> tuple[str, int, dict[str, Any], str | None]:
     library_item_id = payload.get("library_item_id") or entity_id
-    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    item = LibraryItem.objects.select_for_update().filter(id=library_item_id, user=user).first()
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
 
-    incoming_ratio = max(0.0, min(1.0, float(payload.get("progress_ratio", 0.0))))
-    is_explicit_seek = bool(payload.get("is_explicit_seek", False))
-    if is_explicit_seek or incoming_ratio >= item.progress_ratio:
-        item.progress_ratio = incoming_ratio
-        if "locator_id" in payload:
-            item.progress_locator_id = payload.get("locator_id")
-        elif "progress_locator_id" in payload:
-            item.progress_locator_id = payload.get("progress_locator_id")
-        item.save(update_fields=["progress_ratio", "progress_locator_id"])
+    try:
+        fields = apply_reading_change(item, payload, client_ts=client_ts, sync=True)
+    except ProgressConflict as exc:
+        return "rejected", 0, {}, str(exc)
+    if not fields:
+        return "rejected", 0, {}, "missing_progress"
+    item.save(update_fields=fields)
 
     return (
         "applied",
         1,
-        {
-            "library_item_id": str(item.id),
-            "progress_locator_id": item.progress_locator_id,
-            "progress_ratio": item.progress_ratio,
-        },
+        reading_projection(item),
         None,
     )
 
@@ -599,6 +594,129 @@ def _apply_listening_progress_mutation(
     return "applied", existing.version, _serialize_listening_progress(existing), None
 
 
+def _insert_verified_history(
+    *, user: UserProfile, article: CanonicalArticle, item: LibraryItem | None,
+    session_id: UUID, occurred_at: datetime, duration: int,
+    completed: bool = False,
+) -> tuple[ReadingHistoryEvent, bool] | None:
+    """Only called after the owner and concrete work were established by this request."""
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Reading history requires the private change-stream transaction")
+    if (
+        session_id.version != 4 or type(duration) is not int or not 15 <= duration <= 86400
+        or timezone.is_naive(occurred_at) or occurred_at > timezone.now()
+    ):
+        return None
+    values = {
+        "user_id": user.pk, "library_item_id": item.pk if item else None,
+        "verified_article_id": article.pk,
+        "event_type": (ReadingHistoryEvent.EventType.COMPLETED if completed
+                       else ReadingHistoryEvent.EventType.READ_SESSION),
+        "duration_seconds": duration, "occurred_at": occurred_at,
+    }
+    try:
+        # Scope the lookup. Never serialize a different owner's colliding UUID.
+        with transaction.atomic():
+            event, created = ReadingHistoryEvent.objects.get_or_create(
+                pk=session_id, user=user, defaults=values,
+            )
+    except IntegrityError:
+        return None
+    if not created and any(getattr(event, key) != value for key, value in values.items()):
+        return None
+    return event, created
+
+
+def append_published_session(
+    *, user: UserProfile, article: CanonicalArticle, session_id: UUID, occurred_at: datetime, duration: int,
+    completed: bool,
+) -> bool:
+    """Private receipt for an unsaved, currently proven public article, never a Queue write."""
+    result = _insert_verified_history(
+        user=user, article=article, item=None, session_id=session_id, occurred_at=occurred_at, duration=duration,
+        completed=completed,
+    )
+    if result is None:
+        return False
+    event, created = result
+    if created:
+        SyncChangeLog.objects.create(
+            user=user, entity_type=SyncChangeLog.EntityType.HISTORY_EVENT,
+            entity_id=event.pk, operation=SyncChangeLog.Operation.UPSERT,
+            payload_json=_serialize_history_event(event), origin_device_id="server:discover",
+            mutation_id=uuid4(),
+        )
+    return True
+
+
+def _saved_observation_time(value: Any) -> datetime | None:
+    # datetime.fromisoformat alone silently truncates excess fractional digits.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-5][0-9])", value,
+    ):
+        return None
+    try:
+        return datetime.fromisoformat(value).astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _saved_observation_conflict(
+    log: SyncChangeLog, kind: str, entity: UUID, operation: str, payload: dict[str, Any],
+) -> bool:
+    """A prior verified history acknowledgment is evidence only for the same observation."""
+    receipt = log.payload_json
+    history = SyncChangeLog.EntityType.HISTORY_EVENT
+    old = log.entity_type == history and receipt.get("reading_evidence") == "foreground-v1"
+    new = kind == history and payload.get("reading_evidence") == "foreground-v1"
+    if not old and not new:
+        return False
+    instant = _saved_observation_time(payload.get("occurred_at"))
+    return not (
+        old and new and log.entity_id == entity and log.operation == operation == "upsert"
+        and receipt.get("id") == str(entity)
+        and instant is not None and instant == _saved_observation_time(receipt.get("occurred_at"))
+        and type(payload.get("duration_seconds")) is int
+        and all(payload.get(field) == receipt.get(field) for field in (
+            "article_id", "library_item_id", "event_type", "duration_seconds",
+        ))
+    )
+
+
+def _saved_read_session(
+    user: UserProfile, item: LibraryItem, session_id: UUID, payload: dict[str, Any],
+) -> tuple[str, int, dict[str, Any], str | None]:
+    rejected = ("rejected", 0, {}, "invalid_read_session")
+    article = item.article
+    if (
+        payload.get("reading_evidence") != "foreground-v1"
+        or payload.get("event_type") != ReadingHistoryEvent.EventType.READ_SESSION
+        or payload.get("article_id") != str(article.pk)
+        or type(payload.get("content_version")) is not int
+        or payload.get("content_version") != article.content_version
+        or article.source_type in {CanonicalArticle.SourceType.PODCAST, CanonicalArticle.SourceType.YOUTUBE}
+        or not (
+            (article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+             and article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC and not article.owner_user_id)
+            or (article.access_state == CanonicalArticle.AccessState.AUTHORIZED_FULL
+                and article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE and article.owner_user_id == user.pk)
+        )
+    ):
+        return rejected
+    observed = _saved_observation_time(payload.get("occurred_at"))
+    if observed is None:
+        return rejected
+    result = _insert_verified_history(
+        user=user, item=item, article=article, session_id=session_id, occurred_at=observed,
+        duration=payload.get("duration_seconds", 0),
+    )
+    if not result or not result[1]:
+        # A normal replay was already acknowledged by (user, mutation_id).
+        return rejected
+    return "applied", 1, _serialize_history_event(result[0]), None
+
+
 def _apply_history_event_mutation(
     *,
     user: UserProfile,
@@ -608,22 +726,67 @@ def _apply_history_event_mutation(
     library_item_id = payload.get("library_item_id")
     if not library_item_id:
         return "rejected", 0, {}, "missing_library_item_id"
-    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    try:
+        library_item_id = UUID(str(library_item_id))
+    except ValueError:
+        return "rejected", 0, {}, "library_item_not_found"
+    item = LibraryItem.objects.select_for_update().select_related("article").filter(
+        id=library_item_id, user=user,
+    ).first()
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
+    if "reading_evidence" in payload:
+        return _saved_read_session(user, item, entity_id, payload)
 
-    ev, _ = ReadingHistoryEvent.objects.get_or_create(
-        id=entity_id,
-        defaults={
-            "user": user,
-            "library_item": item,
-            "event_type": str(payload.get("event_type", ReadingHistoryEvent.EventType.OPENED)),
-            "locator_id": payload.get("locator_id"),
-            "duration_seconds": max(0, int(payload.get("duration_seconds", 0))),
-            "occurred_at": _parse_dt(payload.get("occurred_at")),
-        },
-    )
+    # Compatibility records remain exportable, never proof of actual reading.
+    try:
+        with transaction.atomic():
+            ev, _ = ReadingHistoryEvent.objects.get_or_create(
+                id=entity_id, user=user, library_item=item, verified_article__isnull=True,
+                defaults={
+                    "event_type": str(payload.get("event_type", ReadingHistoryEvent.EventType.OPENED)),
+                    "locator_id": payload.get("locator_id"),
+                    "duration_seconds": max(0, int(payload.get("duration_seconds", 0))),
+                    "occurred_at": _parse_dt(payload.get("occurred_at")),
+                },
+            )
+    except (IntegrityError, TypeError, ValueError):
+        return "rejected", 0, {}, "invalid_history_event"
     return "applied", 1, _serialize_history_event(ev), None
+
+
+def lock_change_stream(user: UserProfile) -> None:
+    # Sequences are assigned before commit. Serialize writers of the same
+    # private stream before any item locks, so cursor N+1 cannot overtake N.
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Sync writers require an atomic transaction")
+    UserProfile.objects.select_for_update(no_key=True).only("pk").get(pk=user.pk)
+
+
+def reading_projection(item: LibraryItem) -> dict[str, Any]:
+    return {
+        "library_item_id": str(item.id),
+        "progress_locator_id": item.progress_locator_id,
+        "progress_ratio": item.progress_ratio,
+        **completion_fields(item),
+    }
+
+
+def append_direct_progress(item: LibraryItem, before: dict[str, Any]) -> None:
+    """Within the caller's owner lock + item write, never on_commit or best effort."""
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Direct progress and delta require the same atomic transaction")
+    snapshot = reading_projection(item)
+    if before != snapshot:
+        SyncChangeLog.objects.create(
+            user_id=item.user_id,
+            entity_type=SyncChangeLog.EntityType.READING_PROGRESS,
+            entity_id=item.pk,
+            operation=SyncChangeLog.Operation.UPSERT,
+            payload_json=snapshot,
+            origin_device_id="server:library",
+            mutation_id=uuid4(),
+        )
 
 
 def push_sync_mutations(
@@ -640,6 +803,7 @@ def push_sync_mutations(
     results: list[dict[str, Any]] = []
 
     with transaction.atomic():
+        lock_change_stream(user)
         cursor_obj, _ = SyncCursor.objects.update_or_create(
             user=user,
             device_id=device_id,
@@ -662,6 +826,13 @@ def push_sync_mutations(
                 user=user, mutation_id=mutation_id
             ).first()
             if existing_log is not None:
+                if _saved_observation_conflict(existing_log, entity_type, entity_id, operation, payload):
+                    results.append({
+                        "mutation_id": mutation_id, "status": "rejected",
+                        "error_code": "read_session_intent_conflict", "merged_payload": None,
+                        "server_seq": None, "entity_version": None,
+                    })
+                    continue
                 results.append(
                     {
                         "mutation_id": mutation_id,
@@ -693,6 +864,7 @@ def push_sync_mutations(
                 )
             elif entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM:
                 status, ver, snap, err = _apply_library_item_mutation(
+                    client_ts=mut.get("client_ts"),
                     user=user,
                     entity_id=entity_id,
                     operation=operation,
@@ -702,6 +874,7 @@ def push_sync_mutations(
                 )
             elif entity_type == SyncChangeLog.EntityType.READING_PROGRESS:
                 status, ver, snap, err = _apply_reading_progress_mutation(
+                    client_ts=mut.get("client_ts"),
                     user=user,
                     entity_id=entity_id,
                     payload=payload,
@@ -712,7 +885,7 @@ def push_sync_mutations(
                     entity_id=entity_id,
                     payload=payload,
                 )
-            elif entity_type == SyncChangeLog.EntityType.HISTORY_EVENT:
+            elif entity_type == SyncChangeLog.EntityType.HISTORY_EVENT and operation == "upsert":
                 status, ver, snap, err = _apply_history_event_mutation(
                     user=user,
                     entity_id=entity_id,
@@ -750,7 +923,12 @@ def push_sync_mutations(
                     "status": status,
                     "server_seq": log_entry.seq,
                     "entity_version": ver,
-                    "merged_payload": snap if status == "conflict_merged" else None,
+                    "merged_payload": snap if (
+                        status == "conflict_merged"
+                        or (entity_type == SyncChangeLog.EntityType.READING_PROGRESS)
+                        or (entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM and payload.get("read_action"))
+                        or (entity_type == SyncChangeLog.EntityType.HISTORY_EVENT and snap.get("reading_evidence"))
+                    ) else None,
                     "error_code": None,
                 }
             )
@@ -816,6 +994,88 @@ def pull_sync_deltas(
     }
 
 
+class RecentHistoryChanged(Exception):
+    """A private history continuation must restart at the current first page."""
+
+
+def _recent_read_snapshot(
+    *, user: UserProfile, snapshot_cursor: int, page_token: str | None, limit: int,
+) -> dict[str, Any]:
+    """Restore an owner's latest genuine visit per work. Never authorize article text here."""
+    from django.core import signing
+    from django.db.models import F, Window
+    from django.db.models.functions import RowNumber
+
+    from apps.discovery.service import _active_discover_base_qs
+
+    signer = signing.Signer(salt=f"readerpod.recent.read.v2:{user.pk}")
+    offset = 0
+    boundary = None
+    if page_token:
+        try:
+            offset, stamp, boundary = signer.unsign_object(page_token)
+            if type(offset) is not int or offset < 1 or stamp != snapshot_cursor or not isinstance(boundary, str):
+                raise ValueError
+        except (signing.BadSignature, TypeError, ValueError):
+            raise RecentHistoryChanged from None
+
+    query = (
+        ReadingHistoryEvent.objects.filter(
+            user=user, verified_article__isnull=False,
+            event_type__in=[ReadingHistoryEvent.EventType.READ_SESSION, ReadingHistoryEvent.EventType.COMPLETED],
+        ).select_related("verified_article").annotate(
+            per_work=Window(
+                expression=RowNumber(), partition_by=[F("verified_article_id")],
+                order_by=[F("occurred_at").desc(), F("id").desc()],
+            )
+        ).filter(per_work=1).order_by("-occurred_at", "-id")
+    )
+    # Direct removal can cascade a visit without creating a progress delta.
+    # Recheck the exact preceding boundary in this same query, including
+    # when the boundary was the only result. Never emit a shifted suffix.
+    # Keep the event identifier out of the URL by signing it separately.
+    rows = list(query[max(0, offset - 1) : offset + limit + 1])
+    if boundary is not None:
+        if not rows or signer.signature(str(rows[0].pk)) != boundary:
+            raise RecentHistoryChanged
+        rows = rows[1:]
+    page = rows[:limit]
+    work_ids = [event.verified_article_id for event in page]
+    library = dict(LibraryItem.objects.filter(user=user, article_id__in=work_ids).values_list("article_id", "pk"))
+    public = {
+        row.article_id: row for row in _active_discover_base_qs().filter(
+            article_id__in=work_ids, article__owner_user__isnull=True,
+            article__access_state__in=["public_full", "metadata_only"],
+        )
+    }
+    entries = []
+    for event in page:
+        article = event.verified_article
+        saved_id = library.get(article.pk)
+        published = public.get(article.pk)
+        entry = {
+            "id": str(event.pk), "article_id": str(article.pk), "occurred_at": event.occurred_at.isoformat(),
+            "library_item_id": None, "title": None, "canonical_url": None,
+        }
+        if saved_id and article.owner_user_id in (None, user.pk):
+            entry.update(library_item_id=str(saved_id), title=article.title)
+        elif published and published.url_hash == article.url_hash and published.canonical_url == article.canonical_url:
+            # Metadata for a deliberate visit to the original publisher only.
+            # No cached body, private title, article entitlement or implicit navigation.
+            entry.update(title=article.title, canonical_url=published.canonical_url)
+        entries.append(entry)
+
+    if get_current_server_cursor(user) != snapshot_cursor:
+        raise RecentHistoryChanged
+    next_token = None
+    if len(rows) > limit:
+        next_token = signer.sign_object([offset + limit, snapshot_cursor, signer.signature(str(page[-1].pk))])
+    return {
+        "entity_type": "recent_read", "snapshot_cursor": snapshot_cursor, "items": entries,
+        "next_page_token": next_token,
+    }
+
+
 def get_sync_snapshot(
     *,
     user: UserProfile,
@@ -827,6 +1087,10 @@ def get_sync_snapshot(
     offset = int(page_token) if page_token and page_token.isdigit() else 0
     snapshot_cursor = get_current_server_cursor(user)
 
+    if entity_type == "recent_read":
+        return _recent_read_snapshot(
+            user=user, snapshot_cursor=snapshot_cursor, page_token=page_token, limit=limit,
+        )
     if entity_type == "library_item":
         qs = LibraryItem.objects.filter(user=user).order_by("saved_at", "id")
         rows = list(qs[offset : offset + limit + 1])

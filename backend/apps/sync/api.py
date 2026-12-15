@@ -5,12 +5,14 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from django.conf import settings
+from django.http import HttpResponse
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
 from apps.accounts.models import UserProfile
 from apps.sync.models import ExportJob
 from apps.sync.service import (
+    RecentHistoryChanged,
     create_and_build_export,
     get_erasure_status_by_token,
     get_or_create_entitlement,
@@ -40,6 +42,7 @@ SnapshotEntityTypeLiteral = Literal[
     "note",
     "listening_progress",
     "history_event",
+    "recent_read",
 ]
 OperationLiteral = Literal["upsert", "delete"]
 PlatformLiteral = Literal["ios", "ipados"]
@@ -100,6 +103,10 @@ class SyncPullResponseSchema(Schema):
     next_cursor: int
     has_more: bool
     changes: list[SyncChangeEntrySchema]
+
+
+class RecentHistoryChangedSchema(Schema):
+    detail: Literal["refresh_recent_history"]
 
 
 class SyncSnapshotResponseSchema(Schema):
@@ -227,10 +234,18 @@ def _verify_revenuecat_webhook_auth(request: Any) -> bool:
     return bool(expected) and secrets.compare_digest(provided, expected)
 
 
+# The parent router already mounts /sync. Keep the old, double-prefixed paths
+# callable for existing clients without advertising them to new SDKs.
+@router.post(
+    "/push",
+    response={200: SyncPushResponseSchema, 400: ErrorResponseSchema},
+    operation_id="pushSyncMutations",
+)
 @router.post(
     "/sync/push",
     response={200: SyncPushResponseSchema, 400: ErrorResponseSchema},
-    operation_id="pushSyncMutations",
+    url_name="legacy_sync_push",
+    include_in_schema=False,
 )
 def push_sync_mutations_endpoint(request: Any, payload: SyncPushRequestSchema):
     user = _get_current_user(request)
@@ -246,9 +261,15 @@ def push_sync_mutations_endpoint(request: Any, payload: SyncPushRequestSchema):
 
 
 @router.get(
-    "/sync/pull",
+    "/pull",
     response={200: SyncPullResponseSchema},
     operation_id="pullSyncDeltas",
+)
+@router.get(
+    "/sync/pull",
+    response={200: SyncPullResponseSchema},
+    url_name="legacy_sync_pull",
+    include_in_schema=False,
 )
 def pull_sync_deltas_endpoint(
     request: Any,
@@ -262,23 +283,35 @@ def pull_sync_deltas_endpoint(
 
 
 @router.get(
-    "/sync/snapshot",
-    response={200: SyncSnapshotResponseSchema},
+    "/snapshot",
+    response={200: SyncSnapshotResponseSchema, 409: RecentHistoryChangedSchema},
     operation_id="getSyncSnapshot",
+)
+@router.get(
+    "/sync/snapshot",
+    response={200: SyncSnapshotResponseSchema, 409: RecentHistoryChangedSchema},
+    url_name="legacy_sync_snapshot",
+    include_in_schema=False,
 )
 def get_sync_snapshot_endpoint(
     request: Any,
+    response: HttpResponse,
     entity_type: SnapshotEntityTypeLiteral,
     page_token: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ):
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
     user = _get_current_user(request)
-    res = get_sync_snapshot(
-        user=user,
-        entity_type=entity_type,
-        page_token=page_token,
-        limit=limit,
-    )
+    try:
+        res = get_sync_snapshot(
+            user=user,
+            entity_type=entity_type,
+            page_token=page_token,
+            limit=limit,
+        )
+    except RecentHistoryChanged:
+        return Status(409, RecentHistoryChangedSchema(detail="refresh_recent_history"))
     return Status(200, SyncSnapshotResponseSchema(**res))
 
 

@@ -1,5 +1,3 @@
-import { privateReleaseProbe } from "./release-readiness";
-import { readingFilter } from "./public-reading";
 import { runDailyReading, scheduleDailyReading, type DailyReadingJob } from "./daily-reading";
 import { runReadingJob, type ReadingJob } from "./discover-reading";
 import { runFirecrawlOperator, type FirecrawlOperatorJob } from "./firecrawl-recovery";
@@ -8,6 +6,7 @@ import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registr
 import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
 import { runFreeRefresh, type FreeRefreshMessage, runJevRefresh, type JevRefreshMessage } from "./free-refresh";
 import { Container, getContainer } from "@cloudflare/containers";
+import { authorizedReleaseStage, matchesPairedDjango, privateReleaseProbe } from "./release-readiness";
 import {
   handleIngestionQueue,
   RssIngestionWorkflow,
@@ -44,7 +43,6 @@ import {
 } from "./publisher-brand";
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse } from "./extract";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
-import { handleClassifyArticle } from "./classify";
 import {
   extractPersonalApiToken,
   handleInboundForwardedEmail,
@@ -59,6 +57,9 @@ import {
   type IntegrationsEnv,
 } from "./integrations";
 import { capturePostHogEvent } from "./authors";
+import {
+  beginFeedObservation, type DiscoverResponseObservation, type FeedReviewSink,
+} from "./discover-observability";
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
 import { handleListDynamicVoices } from "./voices";
 import {
@@ -79,13 +80,21 @@ import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
+import { readBoundedBytes } from "./bounded-body";
 import {
+  publishedReadingEventKey,
   handleDiscoverFeed,
   handleDiscoverRelated,
   handleDiscoverSectionPage,
+  isEdgeSectionCursor,
+  isBackendSectionCursor,
+  invalidDiscoverCursor,
   handleDiscoverSignals,
-  mergeBackendPersonalizedDiscoverFeed,
+  isDiscoverSignal,
   normalizeBackendDiscoverSectionPayload,
+  sectionProjectionFilter,
+  DISCOVER_POLICY,
+  confirmsPersonalSelection,
   CURATED_DISCOVER_SOURCES,
   isDailyDiscoverRunDue,
   mergeDiscoverSourceDirectories,
@@ -154,6 +163,7 @@ export interface Env
   RELEASE_VERIFY_EXPIRES_AT?: string;
   RELEASE_VERIFY_PHASE?: string;
   RELEASE_VERIFY_DJANGO_SOURCE?: string;
+  RELEASE_VERIFY_STAGE?: string;
   RELEASE_VERSION?: { id: string };
   RELEASE_PAIR_MODE?: string;
   RELEASE_EXPECTED_DJANGO_ARTIFACT?: string;
@@ -215,6 +225,7 @@ export interface Env
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
   PAYWALL_ALLOWLIST_DOMAINS?: string;
+  DISCOVER_VIEWPORT_OWNER_MODE?: string;
   EDGE_REQUIRE_AUTH?: string;
   EDGE_RATE_LIMIT_MAX_PER_MIN?: string;
   GOOGLE_DISCOVERY_ENGINE_PROJECT_ID?: string;
@@ -260,6 +271,63 @@ export function setContainerFetchForTests(fetcher: ContainerFetchHook | null): v
   containerFetchOverride = fetcher;
 }
 
+
+// There is no vetted production cohort source in this runtime. This fixture
+// reader is callable only with the existing injected synthetic Django transport.
+type DiscoverViewportFixtureMembership = (verifiedSubject: string) => Promise<boolean>;
+let discoverViewportFixtureMembership: DiscoverViewportFixtureMembership | null = null;
+let discoverViewportFixtureHistory: Parameters<typeof handleDiscoverFeed>[6];
+
+export function setDiscoverViewportFixtureMembershipForTests(
+  reader: DiscoverViewportFixtureMembership | null,
+  history?: Parameters<typeof handleDiscoverFeed>[6],
+): void {
+  discoverViewportFixtureMembership = reader;
+  discoverViewportFixtureHistory = reader ? history : undefined;
+}
+
+async function permitsDiscoverViewport(
+  verifiedSubject: string | undefined,
+  syntheticTransport: boolean,
+  readMembership: DiscoverViewportFixtureMembership | null,
+): Promise<boolean> {
+  if (!verifiedSubject || !syntheticTransport || !readMembership) return false;
+  try {
+    return (await readMembership(verifiedSubject)) === true;
+  } catch {
+    return false;
+  }
+}
+
+const VIEWPORT_OWNER_PROTOCOL = "discover-viewport-owner-v2";
+
+// Activated only by the release-owned paired mode and a verified user.
+// Does not reuse request headers for service authority or forward the ticket.
+function discoverViewportHistoryPort(env: Env, effective: Request, actor: string): NonNullable<Parameters<typeof handleDiscoverFeed>[6]> {
+  return {
+    async acknowledgeAndIntersect(scope, acknowledged, candidates, mayInitialize) {
+      const body = JSON.stringify({ protocol: VIEWPORT_OWNER_PROTOCOL, scope_digest: scope,
+        acknowledged, candidates, may_initialize: mayInitialize, subject: actor });
+      const url = new URL(effective.url);
+      url.search = "";
+      const request = new Request(url, {
+        method: "POST", headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }, body,
+      });
+      const reply = await fetchPairedDiscoverBackend(env, buildContainerForwardRequest(request, {
+        pathname: "/v1/discover/catalog/viewport-history", attachWorkerSecret: true,
+        workerSecret: getConfiguredWorkerSecret(env),
+      }));
+      if (!reply || reply.status !== 200 || !reply.headers.get("Cache-Control")?.includes("no-store")) {
+        return { state: "unavailable" };
+      }
+      const result = await reply.json() as { protocol?: string; state?: string; seen?: string[] };
+      return result.protocol === VIEWPORT_OWNER_PROTOCOL && result.state === "current" && Array.isArray(result.seen)
+        ? { state: "current", seen: result.seen }
+        : { state: "unavailable" };
+    }
+  };
+}
+
 function getConfiguredWorkerSecret(
   env: Pick<Env, "WORKER_SHARED_SECRET" | "INTERNAL_WORKER_SECRET">
 ): string {
@@ -272,6 +340,20 @@ function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
   }
   const container = getContainer(env.DJANGO_BACKEND, "primary");
   return container.fetch(request);
+}
+
+async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<Response | null> {
+  const h=new Headers(request.headers);
+  h.delete("X-ReaderPod-Expected-Django-Artifact");
+  if (env.RELEASE_PAIR_MODE || env.RELEASE_EXPECTED_DJANGO_ARTIFACT) {
+    const expected=env.RELEASE_EXPECTED_DJANGO_ARTIFACT;
+    if (!expected || !matchesPairedDjango(env, expected)) return null;
+    h.set("X-ReaderPod-Expected-Django-Artifact",expected);
+  }
+  const response=await fetchDjangoContainer(env,new Request(request,{headers:h}));
+  // A private ready probe can race a Container replacement. Check the
+  // mounted artifact on every successful signed Discover backend response.
+  return response.ok && !matchesPairedDjango(env,response.headers.get("X-ReaderPod-Django-Artifact")) ? null : response;
 }
 
 function hasValidWorkerSecret(request: Request, env: Env): boolean {
@@ -396,7 +478,8 @@ export function buildContainerForwardRequest(
     verifiedApiUserId?: string;
     workerSecret?: string;
     attachWorkerSecret?: boolean;
-    discoverProjection?: "personalized";
+    discoverProjection?: "personalized" | "completed";
+    discoverWindow?: string;
     bodyOverride?: string;
   } = {}
 ): Request {
@@ -408,8 +491,21 @@ export function buildContainerForwardRequest(
   headers.delete("X-ReaderPod-Api-User-Id");
   headers.delete("X-Worker-Secret");
   headers.delete("X-ReaderPod-Discover-Projection");
+  headers.delete("X-ReaderPod-Discover-Window");
+  headers.delete("X-ReaderPod-Discover-Completed");
+  headers.delete("X-ReaderPod-Discover-Completed-V3");
+  headers.delete("X-ReaderPod-Discover-Projection-Version");
+  headers.delete("X-ReaderPod-Discover-Scan");
+  // Ephemeral viewport receipts belong to this Edge consumer, not Django, an analytics service, or another route.
+  headers.delete("X-ReaderPod-Discover-Viewport");
+  headers.delete("X-ReaderPod-Discover-Viewport-Accepts");
+  headers.delete(DISCOVER_POLICY);
   if (options.discoverProjection) {
+    // A completion-only lookup needs neither the caller's URL query nor reader ID.
+    if (options.discoverProjection === "completed") targetUrl.search = "";
     headers.set("X-ReaderPod-Discover-Projection", options.discoverProjection);
+    headers.set("X-ReaderPod-Discover-Projection-Version", "3");
+    if (options.discoverWindow) headers.set("X-ReaderPod-Discover-Window", options.discoverWindow);
   }
   headers.set("X-Request-Id", resolveSafeRequestId(request));
   const workerSecret = (options.workerSecret || "").trim();
@@ -451,6 +547,59 @@ async function resolveDiscoverSignalUserId(
   return verified.ok && verified.sub ? verified.sub : undefined;
 }
 
+
+async function handleReadingEvent(request: Request, env: Env, verifiedApiUserId?: string): Promise<Response> {
+  const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
+  const reject = (status: number) => Response.json({ code: "reading_event_not_confirmed" }, { status, headers });
+  const actor = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+  if (!actor) return reject(401);
+  const secret = getConfiguredWorkerSecret(env);
+  if (!secret || !(env.DJANGO_BACKEND || containerFetchOverride)) return reject(503);
+
+  let body: Record<string, unknown>;
+  try {
+    const bytes = await readBoundedBytes(new Response(request.body), 4097, 5000);
+    if (bytes.length > 4096) return reject(422);
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || ![3, 5].includes(Object.keys(parsed).length)) {
+      return reject(422);
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return reject(422);
+  }
+  const { item_url, event_type, dwell_seconds, session_id, occurred_at } = body;
+  const withHistory = Object.keys(body).length === 5;
+  if (withHistory && (typeof session_id !== "string" || typeof occurred_at !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(session_id) ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(occurred_at) ||
+      !Number.isFinite(Date.parse(occurred_at)))) return reject(422);
+  if (typeof item_url !== "string" || (event_type !== "valid_read" && event_type !== "completion") ||
+      typeof dwell_seconds !== "number" || !Number.isInteger(dwell_seconds) || dwell_seconds < 15 || dwell_seconds > 86400) {
+    return reject(422);
+  }
+  try {
+    const digest = await publishedReadingEventKey(env, item_url);
+    if (!digest) return reject(409);
+    const upstream = await fetchPairedDiscoverBackend(env, buildContainerForwardRequest(request, {
+      pathname: "/v1/discover/reading-receipts-v1",
+      verifiedApiUserId: actor, workerSecret: secret,
+      discoverProjection: "completed", discoverWindow: digest,
+      bodyOverride: JSON.stringify({ event_type, dwell_seconds, ...(withHistory ? {session_id, occurred_at} : {}) }),
+    }));
+    if (!upstream) return reject(503);
+    if (upstream.status === 401) return reject(401);
+    if (upstream.status !== 202 || !confirmsPersonalSelection(upstream)) return reject(503);
+    const result = await upstream.json() as Record<string, unknown>;
+    if (result.content_source !== "published_public_prose_v1") return reject(503);
+    if (result.event_type !== event_type || typeof result.accepted !== "boolean") return reject(503);
+    if (!result.accepted) return reject(409);
+    if (withHistory && result.session_id !== session_id) return reject(503);
+    return Response.json({ accepted: true, event_type, ...(withHistory ? {session_id} : {}) }, { status: 202, headers });
+  } catch {
+    return reject(503);
+  }
+}
 
 async function discoverRequestWithVerifiedUser(request: Request, verifiedUserId?: string): Promise<Request> {
   const targetUrl = new URL(request.url);
@@ -2844,6 +2993,7 @@ export class DjangoBackendContainer extends Container<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const workerSharedSecret = getConfiguredWorkerSecret(env);
+    if (env.RELEASE_VERIFY_STAGE === "true") this.sleepAfter = "1m";
     const r2Endpoint =
       (env.CLOUDFLARE_R2_ENDPOINT || "").trim() ||
       ((env.CF_ACCOUNT_ID || "").trim()
@@ -2911,27 +3061,45 @@ export class DjangoBackendContainer extends Container<Env> {
 
 export { RssHubContainer, RssIngestionWorkflow };
 
-export default {
+// A review worker must be explicitly composed with an isolated sink. The
+// ordinary export at the end passes none and sends no new analytics.
+export const createReaderPodWorker = (review?: FeedReviewSink) => ({
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const requestId = resolveSafeRequestId(request);
-    const response = await this.handleFetch(request, env, ctx);
-    return withRequestIdHeader(response, requestId);
+    const observation = beginFeedObservation(request, review);
+    try {
+      const requestId = resolveSafeRequestId(request);
+      const response = await this.handleFetch(request, env, ctx, observation);
+      const result = withRequestIdHeader(response, requestId);
+      observation?.finish(ctx, result.status);
+      return result;
+    } catch (error) {
+      observation?.finish(ctx, undefined, error);
+      throw error;
+    }
   },
 
-  async handleFetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async handleFetch(
+    request: Request, env: Env, ctx: ExecutionContext, observation?: DiscoverResponseObservation,
+  ): Promise<Response> {
     const url = new URL(request.url);
-    // W0 is predecessor behavior. Only this operator-only read path is added.
-    const denied = () => Response.json({code:"not_found"}, {
-      status:404, headers:{"Cache-Control":"private, no-store"},
-    });
-    let decoded: string;
-    try { decoded=decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
-    catch { decoded=""; }
-    if (decoded==="/v1/internal/release-ready") return denied();
-    if (decoded==="/v1/ops/release-ready") {
-      if (url.pathname!==decoded || env.RELEASE_PAIR_MODE!=="artifact-v1") return denied();
+    if (env.RELEASE_VERIFY_STAGE === "true" && url.pathname !== "/v1/ops/release-ready") {
+      if (!await authorizedReleaseStage(request, env)) {
+        return Response.json({ code: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
+      }
+      const sanitized = new Headers(request.headers);
+      sanitized.delete("X-ReaderPod-Release-Verify");
+      request = new Request(request, { headers: sanitized });
+    }
+    // This Django service route is reached through the internal adapter only.
+    let endpointPath: string;
+    try { endpointPath = decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
+    catch { return Response.json({code: "invalid_path"}, {status: 400}); }
+    if (endpointPath === "/v1/internal/release-ready") {
+      return Response.json({ code: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
+    }
+    if (endpointPath === "/v1/ops/release-ready") {
       return privateReleaseProbe(request, env, getConfiguredWorkerSecret(env),
-        (internal)=>fetchDjangoContainer(env,internal));
+        (internal) => fetchDjangoContainer(env, internal));
     }
     if (url.pathname === "/health") {
       return Response.json({
@@ -3198,7 +3366,11 @@ export default {
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "classify");
       if (limited) return limited;
-      return handleClassifyArticle(request, env, ctx);
+      // A legacy request supplies untrusted Library text and no verifiable
+      // publication origin or opt-in. Do not read or replay it, even on cache hits.
+      return Response.json({ code: "RAW_CLASSIFICATION_RETIRED" }, {
+        status: 410, headers: { "Cache-Control": "private, no-store" },
+      });
     }
     if (url.pathname.startsWith("/v1/integrations/")) {
       const normalizedPath = url.pathname.replace(/\/+$/, "");
@@ -3240,73 +3412,134 @@ export default {
       const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
         ? decodeURIComponent(url.pathname.slice("/v1/discover/sections/".length)).replace(/\/+$/, "")
         : "";
-      const backendOwnsSection = sectionSlug === "for_you" || sectionSlug === "because_you_read";
+      const rawCursor = url.searchParams.get("cursor");
+      const continuation = sectionSlug && rawCursor !== "0" ? rawCursor : null;
+      const edgeContinuation = isEdgeSectionCursor(continuation);
+      const backendOwnsSection = !edgeContinuation && (sectionSlug === "for_you" || sectionSlug === "because_you_read");
+      if (continuation && (edgeContinuation
+        ? sectionSlug === "because_you_read" || (sectionSlug === "for_you" && hasUserCredential)
+        : !backendOwnsSection || !isBackendSectionCursor(continuation))) {
+        return invalidDiscoverCursor();
+      }
+      const checkEdgeReads = !!sectionSlug && !backendOwnsSection && hasUserCredential;
+      if (checkEdgeReads && !verifiedDiscoverUserId) {
+        return Response.json({ code: "discover_access_denied" }, {
+          status: 401, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+        });
+      }
       const canUseBackend =
         hasUserCredential &&
         Boolean(env.DJANGO_BACKEND || containerFetchOverride) &&
-        (url.pathname === "/v1/discover/feed" || backendOwnsSection);
-      const backendPromise = canUseBackend
-        ? fetchDjangoContainer(
-            env,
-            buildContainerForwardRequest(effectiveRequest, {
-              verifiedApiUserId,
-              workerSecret: getConfiguredWorkerSecret(env),
-              // The merger consumes only two Django rails plus live dismissals.
-              discoverProjection: url.pathname === "/v1/discover/feed" ? "personalized" : undefined,
-            })
-          ).catch(() => null)
-        : null;
+        (url.pathname === "/v1/discover/feed" || backendOwnsSection || checkEdgeReads);
+      const loadProjection = (discoverWindow?: string) =>
+        fetchPairedDiscoverBackend(
+          env,
+          buildContainerForwardRequest(effectiveRequest, {
+            verifiedApiUserId,
+            workerSecret: getConfiguredWorkerSecret(env),
+            // One established private completion route for every Edge-owned
+            // section. Its bodyless receipt is scoped to this one shortlist.
+            pathname: checkEdgeReads ? "/v1/discover/sections/top_picks" : undefined,
+            discoverProjection: checkEdgeReads ? "completed"
+              : url.pathname === "/v1/discover/feed" ? "personalized" : undefined,
+            discoverWindow,
+          })
+        ).catch(error => {
+          observation?.projectionException(error);
+          return null;
+        });
 
       if (url.pathname === "/v1/discover/feed") {
-        const edgeResp = await handleDiscoverFeed(effectiveRequest, env, ctx);
-        const backendResp = backendPromise ? await backendPromise : null;
-        if (backendResp?.status === 200) {
-          try {
-            const [edgePayload, backendPayload] = await Promise.all([
-              edgeResp.clone().json() as Promise<Record<string, unknown>>,
-              backendResp.json() as Promise<Record<string, unknown>>,
-            ]);
-            const merged = mergeBackendPersonalizedDiscoverFeed(edgePayload, backendPayload, await readingFilter(env));
-            return Response.json(merged, {
-              status: 200,
-              headers: {
-                "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : "private, max-age=60",
-                Vary: "Authorization",
-                "X-Discover-Cache": edgeResp.headers.get("X-Discover-Cache") || "hybrid",
-                "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
-              },
-            });
-          } catch {
-            // Fall through to the complete Edge feed if either payload is malformed.
-          }
+        const hasViewportAck = request.headers.has("X-ReaderPod-Discover-Viewport");
+        // Advertised decoding support is not authority or membership.
+        const viewportOffered = request.headers.get("X-ReaderPod-Discover-Viewport-Accepts") === "imp5";
+        const wantsViewport = hasViewportAck || viewportOffered;
+        const pairedViewport = wantsViewport && canUseBackend && !!verifiedDiscoverUserId &&
+          !verifiedApiUserId && env.DISCOVER_VIEWPORT_OWNER_MODE === VIEWPORT_OWNER_PROTOCOL &&
+          !!getConfiguredWorkerSecret(env);
+        const fixtureViewport = !pairedViewport && hasViewportAck && canUseBackend &&
+          !!discoverViewportFixtureHistory && await permitsDiscoverViewport(
+            verifiedDiscoverUserId, !!containerFetchOverride, discoverViewportFixtureMembership,
+          );
+        const viewportReady = pairedViewport || fixtureViewport;
+        const viewportHistory = pairedViewport && verifiedDiscoverUserId
+          ? discoverViewportHistoryPort(env, effectiveRequest, verifiedDiscoverUserId)
+          : fixtureViewport ? discoverViewportFixtureHistory : undefined;
+        if (hasViewportAck && !viewportReady) {
+          return Response.json({ code: "discover_viewport_unavailable" }, {
+            status: verifiedDiscoverUserId ? 503 : 401,
+            headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+          });
         }
-        return edgeResp;
+        let selectedRequest = effectiveRequest;
+        if (pairedViewport && viewportOffered && !hasViewportAck) {
+          const first = new URL(effectiveRequest.url);
+          // Start from a positively checked cohort, not a caller-provided offset.
+          first.searchParams.delete("top_reserve");
+          if (first.searchParams.get("refresh") === "true" || first.searchParams.get("refresh") === "1") {
+            first.searchParams.delete("refresh");
+          }
+          const headers = new Headers(effectiveRequest.headers);
+          headers.set("X-ReaderPod-Discover-Viewport", "start");
+          selectedRequest = new Request(first, { method: "GET", headers });
+        }
+        return handleDiscoverFeed(
+          selectedRequest, env, ctx, canUseBackend ? loadProjection : undefined, observation, viewportReady,
+          viewportHistory,
+        );
       }
 
       const slug = sectionSlug;
-      if (backendOwnsSection && backendPromise) {
-        const backendResp = await backendPromise;
-        if (backendResp?.status === 200) {
+      // A missing backend or a signed-out client must never restart a page
+      // using the fallback sort after receiving a backend continuation.
+      if (continuation && backendOwnsSection && !canUseBackend) return invalidDiscoverCursor();
+      if (backendOwnsSection && hasUserCredential) {
+        const backendResp = canUseBackend ? await loadProjection() : null;
+        const headers = { "Cache-Control": "private, no-store", Vary: "Authorization" };
+        if (backendResp?.status === 200 && confirmsPersonalSelection(backendResp)) {
           try {
-            const payload = normalizeBackendDiscoverSectionPayload(
-              (await backendResp.json()) as Record<string, unknown>, await readingFilter(env)
-            );
-            const cards = Array.isArray(payload.cards) ? payload.cards : [];
-            if (cards.length > 0) {
+            const raw = (await backendResp.json()) as Record<string, unknown>;
+            const next = raw.next_cursor;
+            const offset = (cursor: string) => Number(cursor.slice(cursor.lastIndexOf(".") + 1));
+            const validNext = next === null || (typeof next === "string" && isBackendSectionCursor(next)
+              && (!continuation || offset(next) > offset(continuation)));
+            if (validNext && (Array.isArray(raw.cards) || Array.isArray(raw.items))) {
+              const filter = await sectionProjectionFilter(env, verifiedDiscoverUserId);
+              if (!filter) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
+              // [] with a null cursor is authoritative exhaustion, not a provider failure.
+              const payload = normalizeBackendDiscoverSectionPayload(raw, filter);
+              // A backend continuation promises another candidate window, not
+              // another public, undisputed article. Never turn a short page
+              // into an implicit end or advertise an unverified aggregate.
+              delete payload.total_count;
+              delete payload.has_more;
+              payload.continuation_state = next ? "scan" : "end";
+              if (!next) {
+                payload.has_more = false;
+                if (!continuation && Array.isArray(payload.cards)) payload.total_count = payload.cards.length;
+              }
               return Response.json(payload, {
                 status: 200,
-                headers: {
-                  "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : "private, max-age=60",
-                  "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
-                },
+                headers: { ...headers, "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid" },
               });
             }
           } catch {
-            // Fall through to the bounded R2 snapshot when the Django payload is malformed.
+            // Unknown status cannot become either a guest first page or a continuation.
           }
         }
+        if (backendResp && backendResp.status >= 400 && backendResp.status < 500) {
+          return Response.json(
+            { code: backendResp.status === 400 ? "invalid_cursor" : "section_unavailable" },
+            { status: backendResp.status, headers }
+          );
+        }
+        return Response.json({ code: "section_unavailable" }, { status: 503, headers });
       }
-      return handleDiscoverSectionPage(effectiveRequest, slug, env, ctx);
+      const completion = checkEdgeReads ? (canUseBackend ? loadProjection : async () => null) : undefined;
+      return handleDiscoverSectionPage(effectiveRequest, slug, env, ctx, completion);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/discover/reading-events") {
+      return handleReadingEvent(request, env, verifiedApiUserId);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
       const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
@@ -3325,14 +3558,13 @@ export default {
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       if (edgeResp.status < 300 && hasUserCredential && (env.DJANGO_BACKEND || containerFetchOverride)) {
         const itemUrl = typeof replicationPayload?.item_url === "string" ? replicationPayload.item_url.trim() : "";
-        const signal = typeof replicationPayload?.signal === "string" ? replicationPayload.signal.trim() : "";
-        const validSignals = new Set(["open", "save", "thumbs_up", "thumbs_down", "dismiss", "undo_not_interested"]);
+        const signal = typeof replicationPayload?.signal === "string" ? replicationPayload.signal.trim().toLowerCase() : "";
         const queued =
-          signalUserId && itemUrl && validSignals.has(signal)
+          signalUserId && itemUrl && isDiscoverSignal(signal)
             ? await enqueueDiscoverUserSignal(env, {
                 api_user_id: signalUserId,
                 item_url: itemUrl,
-                signal: signal as "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss" | "undo_not_interested",
+                signal,
                 timestamp:
                   typeof replicationPayload?.timestamp === "string" ? replicationPayload.timestamp : undefined,
                 section: typeof replicationPayload?.section === "string" ? replicationPayload.section : undefined,
@@ -3364,7 +3596,7 @@ export default {
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       const backendPromise =
         hasUserCredential && Boolean(env.DJANGO_BACKEND || containerFetchOverride)
-          ? fetchDjangoContainer(
+          ? fetchPairedDiscoverBackend(
               env,
               buildContainerForwardRequest(request, {
                 verifiedApiUserId,
@@ -3372,28 +3604,10 @@ export default {
               })
             ).catch(() => null)
           : null;
-      const edgeResp = await handleDiscoverRelated(request, env, ctx);
-      const backendResp = backendPromise ? await backendPromise : null;
-      if (backendResp?.status === 200) {
-        try {
-          const payload = normalizeBackendDiscoverSectionPayload(
-            (await backendResp.json()) as Record<string, unknown>, await readingFilter(env)
-          );
-          if (Array.isArray(payload.cards) && (payload.cards.length || env.DISCOVER_AUTOMATIC_READING !== "true")) {
-            return Response.json(payload, {
-              status: 200,
-              headers: {
-                "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : "private, max-age=60",
-                Vary: "Authorization",
-                "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid",
-              },
-            });
-          }
-        } catch {
-          // Fall through to the bounded R2 snapshot when the Django payload is malformed.
-        }
-      }
-      return edgeResp;
+      const verifiedId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      return handleDiscoverRelated(request, env, ctx, {
+        verifiedId, backend: backendPromise ?? undefined,
+      });
     }
     if (
       request.method === "POST" &&
@@ -3682,4 +3896,6 @@ export default {
   ): Promise<void> {
     await handleInboundForwardedEmail(message, env, ctx);
   },
-};
+});
+
+export default createReaderPodWorker();

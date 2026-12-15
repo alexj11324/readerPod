@@ -34,3 +34,8 @@
 
 - Updated on `2026-12-07` to align `001-article-import-and-library` with Constitution `v1.1.0` and Issue #1's P0 Multi-Source Import (`X`, `WeChat`, `YouTube`, `Apple/Spotify Podcasts` + `Transcript-First, STT Fallback`) and Queue parity requirements.
 - Ready for Phase 0 technical selection spikes + `/speckit-plan` (updating `plan.md`, `research.md`, `data-model.md`, `contracts/`, and writing ADRs for Local DB, Managed PG, and Content Fetcher/Parser).
+
+## Joined reading lifecycle
+
+- [ ] Exercise independent public/private saves sharing an address, provisional retries and missing receipts.
+- [ ] Verify owner-accurate archive, revision conflict and retained note edits including intentional clear.

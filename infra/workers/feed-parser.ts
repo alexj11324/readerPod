@@ -15,6 +15,7 @@
  */
 
 import { parseFeed } from "feedsmith";
+import { feedEntryIdentity } from "./article-identity";
 import { XMLValidator } from "fast-xml-parser";
 import { parseHTML } from "linkedom/worker";
 import { readBoundedBytes } from "./bounded-body";
@@ -412,10 +413,15 @@ function normalizeFeedInput(raw: string): string {
 
 // One lookahead byte distinguishes known transport truncation from malformed
 // XML or a complete feed exactly at its limit. No second request or pagination.
-export async function readFeedText(
+export async function readFeedText(response: Response, options: { maxBytes?: number; timeoutMs?: number } = {}) {
+  return (await readFeedEnvelope(response, options)).text;
+}
+
+// A complete prefix is not permission to seal validators for the omitted suffix.
+export async function readFeedEnvelope(
   response: Response,
   { maxBytes = MAX_FEED_INPUT_BYTES, timeoutMs = 8_000 } = {},
-): Promise<string> {
+): Promise<{ text: string; clipped: boolean }> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FEED_INPUT_BYTES) {
     throw new RangeError("invalid_feed_budget");
   }
@@ -426,7 +432,7 @@ export async function readFeedText(
   const input = normalizeFeedInput(bounded ?? "");
   // Feedsmith tolerates some unterminated XML. Validate the document with
   // its underlying XML library before allowing a conditional feed checkpoint.
-  return input.startsWith("<") && XMLValidator.validate(input) !== true ? "" : input;
+  return { text: input.startsWith("<") && XMLValidator.validate(input) !== true ? "" : input, clipped };
 }
 
 /**
@@ -469,6 +475,44 @@ export function parseCanonicalFeed(
   rawText: string,
   feedUrl: string,
   options: ParseCanonicalFeedOptions = {}
+): CanonicalFeedDocument | null {
+  return parseFeedDocument(rawText, feedUrl, options);
+}
+
+type AuthorFeedEntry = Pick<CanonicalFeedEntry,
+  "url" | "title" | "published_at" | "primary_author" | "has_explicit_authorship" | "summary_text"
+> & { podcast: boolean };
+
+export interface AuthorFeedDocument {
+  generator?: string | null;
+  entries: AuthorFeedEntry[];
+}
+
+// Walk the byte-bounded representation once. Keep ordinary preview bodies
+// only up to the caller's existing budget; observe public metadata separately.
+export function observeFeed(text: string, feedUrl: string, previewEntries: number) {
+  if (text.length > MAX_FEED_INPUT_CHARS || !Number.isSafeInteger(previewEntries) ||
+      previewEntries < 0 || previewEntries > 1000) return null;
+  const entries: AuthorFeedEntry[] = [];
+  const preview: CanonicalFeedEntry[] = [];
+  const doc = parseFeedDocument(text, feedUrl, { includeGenerator: true }, entry => {
+    if (preview.length < previewEntries) preview.push(entry);
+    entries.push({ url: entry.url, title: entry.title, published_at: entry.published_at,
+      primary_author: entry.primary_author, has_explicit_authorship: entry.has_explicit_authorship,
+      summary_text: entry.summary_text?.slice(0, 420) ?? null, podcast: !!entry.podcast });
+  });
+  return doc ? { preview: { ...doc, entries: preview }, metadata: { generator: doc.generator, entries } } : null;
+}
+
+export function parseAuthorFeed(text: string, feedUrl: string): AuthorFeedDocument | null {
+  return observeFeed(text, feedUrl, 0)?.metadata ?? null;
+}
+
+function parseFeedDocument(
+  rawText: string,
+  feedUrl: string,
+  options: ParseCanonicalFeedOptions,
+  project?: (entry: CanonicalFeedEntry) => void,
 ): CanonicalFeedDocument | null {
   if (!rawText || typeof rawText !== "string") return null;
   if (rawText.length > MAX_FEED_INPUT_CHARS) {
@@ -514,6 +558,7 @@ export function parseCanonicalFeed(
   const feed = parsed.feed as Record<string, unknown>;
   const distinctAuthorSet = new Set<string>();
   const entries: CanonicalFeedEntry[] = [];
+  const emit = project ?? ((entry: CanonicalFeedEntry) => { entries.push(entry); });
   const seenUrlKeys = new Set<string>();
 
   if (format === "json") {
@@ -555,13 +600,13 @@ export function parseCanonicalFeed(
       const hasExplicitAuthorship = itemAuthorsRaw.length > 0;
       const authors = explicitAuthors.length > 0 ? explicitAuthors : hasExplicitAuthorship ? [] : [...feedAuthorNames];
       for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
-      if (entries.length >= maxEntries) continue;
+      if (!project && entries.length >= maxEntries) continue;
 
       const url = resolveFeedUrl(item.url || item.external_url, feedUrl);
       const itemTitle = stripHtmlToPlainText(extractTextValue(item.title));
       if (!url || !itemTitle) continue;
 
-      const urlKey = url.toLowerCase().replace(/\/+$/, "");
+      const urlKey = feedEntryIdentity(url);
       if (seenUrlKeys.has(urlKey)) continue;
       seenUrlKeys.add(urlKey);
 
@@ -595,7 +640,7 @@ export function parseCanonicalFeed(
         enclosures.find((e) => isImageUrlOrMime(e.url, e.type))?.url ||
         extractFirstEditorialImageFromHtml(contentHtml, url);
 
-      entries.push({
+      emit({
         guid: typeof item.id === "string" && item.id.trim() ? item.id.trim() : null,
         url,
         title: itemTitle,
@@ -676,7 +721,7 @@ export function parseCanonicalFeed(
             ? sourceAuthors
             : [...feedAuthorNames];
       for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
-      if (entries.length >= maxEntries) continue;
+      if (!project && entries.length >= maxEntries) continue;
 
       const entryTitle = stripHtmlToPlainText(extractTextValue(entry.title));
       if (!entryTitle) continue;
@@ -710,7 +755,7 @@ export function parseCanonicalFeed(
       }
       if (!entryUrl) continue;
 
-      const urlKey = entryUrl.toLowerCase().replace(/\/+$/, "");
+      const urlKey = feedEntryIdentity(entryUrl);
       if (seenUrlKeys.has(urlKey)) continue;
       seenUrlKeys.add(urlKey);
 
@@ -736,7 +781,7 @@ export function parseCanonicalFeed(
           )
         : [];
 
-      entries.push({
+      emit({
         guid: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : null,
         url: entryUrl,
         title: entryTitle,
@@ -849,7 +894,7 @@ export function parseCanonicalFeed(
       normalizeAuthorLabel(itunes?.author),
     ]);
     for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
-    if (entries.length >= maxEntries) continue;
+    if (!project && entries.length >= maxEntries) continue;
 
     const itemTitle = stripHtmlToPlainText(extractTextValue(item.title));
     if (!itemTitle) continue;
@@ -864,7 +909,7 @@ export function parseCanonicalFeed(
     const entryUrl = resolveFeedUrl(rawLink, baseUrl);
     if (!entryUrl) continue;
 
-    const urlKey = entryUrl.toLowerCase().replace(/\/+$/, "");
+    const urlKey = feedEntryIdentity(entryUrl);
     if (seenUrlKeys.has(urlKey)) continue;
     seenUrlKeys.add(urlKey);
 
@@ -943,7 +988,7 @@ export function parseCanonicalFeed(
     const hasExplicitAuthorship =
       itemAuthorsRaw.length > 0 || (Array.isArray(dc?.creators) && dc.creators.length > 0) || Boolean(normalizeAuthorLabel(itunes?.author));
 
-    entries.push({
+    emit({
       guid: guidValue || rdfAbout || null,
       url: entryUrl,
       title: itemTitle,

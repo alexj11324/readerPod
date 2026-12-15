@@ -35,7 +35,7 @@ interface R2PutOptions {
   customMetadata?: Record<string, string>;
 }
 
-interface R2ObjectBody {
+interface R2ObjectBody extends R2Object {
   readonly uploaded: Date;
   readonly key: string;
   readonly size: number;
@@ -50,6 +50,13 @@ interface R2ObjectBody {
 }
 
 interface R2Object {
+  // Metadata also returned on an unmet conditional get. Keep optional
+  // metadata optional for projections that don't return full object facts.
+  readonly version?: string;
+  readonly etag?: string;
+  readonly httpEtag?: string;
+  readonly size?: number;
+  readonly range?: { offset?: number; length?: number; suffix?: number };
   customMetadata?: Record<string, string>;
   uploaded: Date;
   key: string;
@@ -69,7 +76,9 @@ interface R2ListOptions {
 }
 
 interface R2Bucket {
+  head(key: string): Promise<R2Object | null>;
   get(key: string): Promise<R2ObjectBody | null>;
+  get(key: string, options: { onlyIf: R2Conditional | Headers }): Promise<R2ObjectBody | R2Object | null>;
   put(key: string, value: unknown, options?: R2PutOptions): Promise<unknown>;
   delete(keys: string | string[]): Promise<void>;
   list(options?: R2ListOptions): Promise<R2Objects>;

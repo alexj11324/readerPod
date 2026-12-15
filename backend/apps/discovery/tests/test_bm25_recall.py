@@ -76,7 +76,7 @@ def _align_item_url_hash(item: CatalogItem) -> CatalogItem:
 
 
 @pytest.mark.django_db
-def test_edge_url_open_signal_is_recorded_for_metadata_only_catalog_item() -> None:
+def test_edge_url_open_is_acknowledged_but_not_a_read_for_metadata_only_catalog_item() -> None:
     now = timezone.now()
     user = UserProfile.objects.create(clerk_user_id="signal_user", email="signal@example.com")
     item = _align_item_url_hash(
@@ -99,8 +99,7 @@ def test_edge_url_open_signal_is_recorded_for_metadata_only_catalog_item() -> No
     )
 
     assert accepted is True
-    signal = UserSignal.objects.get(user=user, catalog_item=item)
-    assert signal.event_type == UserSignal.EventType.VALID_READ
+    assert not UserSignal.objects.filter(user=user, catalog_item=item).exists()
 
 
 @pytest.mark.django_db
@@ -289,7 +288,7 @@ def test_url_signal_endpoint_accepts_authenticated_edge_replication(monkeypatch)
 
     assert response.status_code == 202
     assert response.json()["accepted"] is True
-    assert UserSignal.objects.filter(user=user, catalog_item=item).exists()
+    assert not UserSignal.objects.filter(user=user, catalog_item=item).exists()
 
 
 def test_tinql_query_terms_are_bounded_deduped_and_operator_safe() -> None:
@@ -594,6 +593,7 @@ def test_favorite_authors_integrates_structured_long_term_json_recall(monkeypatc
         user=user,
         catalog_item=read_item,
         event_type=UserSignal.EventType.VALID_READ,
+        dwell_seconds=30,
         created_at=now - timedelta(days=1),
     )
 
@@ -686,3 +686,68 @@ def test_sql_bounded_recall_uses_discovery_recency_for_undated_items() -> None:
     assert [item.id for item in rows] == [undated_new.id, dated_newer.id], (
         "undated articles must compete by discovery recency instead of being dropped after all dated rows"
     )
+
+
+@pytest.mark.django_db
+def test_discover_affinity_is_not_a_hard_filter_or_a_false_reason(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="s01", email="selection@example.org")
+    UserPreference.objects.create(user=user, personalization_enabled=True, preferred_topics=["ai"])
+    monkeypatch.setattr(service_module, "_bm25_candidate_recall", lambda **kwargs: [])
+    for i in range(6):
+        item = _make_item(
+            slug=f"test-{i}", title=f"Substantive story about a complex subject {i}",
+            domain=f"journal-{i}.example.org", topics=["ai"] if i < 5 else ["history"],
+            published_at=now - timedelta(hours=1), quality_score=0.91,
+        )
+        item.authors = [{"name": f"Author {i}", "slug": f"author-{i}"}]
+        item.save(update_fields=["authors"])
+    payload = build_discover_feed(
+        user=user, now=now, personalized_only=True, limit_per_section=6,
+    )
+    stories = next(s["cards"] for s in payload["sections"] if s["section_key"] == "for_you")
+    assert len(stories) == 6
+    assert stories[0]["topics"] == ["ai"]
+    assert all(card["reason"]["reason_type"] == "topic_match" for card in stories if "ai" in card["topics"])
+    other = next(card for card in stories if "history" in card["topics"])
+    assert other in stories[:4]
+    assert other["reason"]["reason_type"] == "editorial_pick"
+    assert "match" not in other["reason"]["label"].lower()
+    assert "ai" not in other["reason"]["label"].lower()
+
+
+@pytest.mark.django_db
+def test_discover_detail_pages_defer_same_source_and_reject_a_changed_selection(monkeypatch) -> None:
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="s04", email="pages@example.org")
+    UserPreference.objects.create(user=user, personalization_enabled=True, preferred_topics=["ai"])
+    monkeypatch.setattr(service_module, "_bm25_candidate_recall", lambda **kwargs: [])
+    articles = [
+        _make_item(
+            slug=f"window-{i}", title=f"Historical work on applied computing {i}",
+            domain="weekly.example.org", topics=["ai"],
+            published_at=now - timedelta(hours=i+1), quality_score=0.91,
+        ) for i in range(5)
+    ]
+
+    def page(cursor=None):
+        return service_module.get_discover_section_page(
+            section_key="for_you", user=user, now=now, cursor=cursor, limit=5
+        )
+
+    feed = build_discover_feed(user=user, now=now, personalized_only=True, limit_per_section=5)
+    shelf = next(s for s in feed["sections"] if s["section_key"] == "for_you")
+    assert len(shelf["cards"]) == 2 and shelf["has_more"]
+    first = page()
+    assert first == page()
+    second = page(first["next_cursor"])
+    final = page(second["next_cursor"])
+    assert [len(p["cards"]) for p in (first, second, final)] == [2, 2, 1]
+    assert final["next_cursor"] is None
+    assert [c["catalog_item_id"] for p in (first, second, final) for c in p["cards"]] == [
+        item.id for item in articles
+    ]
+    articles[0].is_suppressed = True
+    articles[0].save(update_fields=["is_suppressed"])
+    with pytest.raises(ValueError, match="cursor"):
+        page(first["next_cursor"])

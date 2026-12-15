@@ -151,3 +151,9 @@ As a reader following independent writers and publications, I want to subscribe 
 - Translation (`003`), TTS audio (`004`), and AI Co-Reader (`005`) consume the `CanonicalArticle`, `ContentBlock.locator_id`, and `TranscriptDocument` contracts established here without altering core block identity semantics.
 - Unverified technical candidates (local-only Realm Swift vs. SwiftData/SQLite, non-AWS managed PostgreSQL vendor, Firecrawl + Alexandria vs. Defuddle/Readability routing, and STT provider selection between Google Chirp 3 vs. Cloudflare Whisper Large V3 Turbo) remain open until resolved in Phase 0 spikes and ADRs inside `001`'s `/speckit-plan` phase.
 - Newsletter email forwarding, Gmail OAuth sync, desktop browser extensions, PDF import, and EPUB reading are explicitly deferred to `007-extended-sources-and-epub`.
+
+## Joined reading lifecycle
+
+The same URL is not permission to delete, merge, restore or overwrite another save. Removing from Queue archives it. Permanent deletion is separate. Explicit Mark Unread resets status and resume position, not a real visit. Preserve existing exact legacy completion without guessing at 95%.
+
+Acceptance: a same-URL sibling and its annotations survive normal refresh, reconnect, concurrent save receipt, archive and local Undo. Preserve a changed or intentionally cleared note on conflict. A changed reading projection must agree across GET, list filters and the owner's sync stream. Never automatically submit private, user-authorized or unknown content for classification.

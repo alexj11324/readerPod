@@ -1,6 +1,7 @@
 import { getContainer } from "@cloudflare/containers";
 import { rssOnly, rssOnlyOrigins } from "./rss-only";
-import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSourceDef } from "./discover";
+import { directoryFeedKey } from "./article-identity";
+import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSignalType, DiscoverSourceDef } from "./discover";
 import { sha256Hex } from "./r2-cache";
 
 export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 300_000;
@@ -333,7 +334,7 @@ export interface DiscoverUserSignalQueueMessage {
   queued_at: string;
   api_user_id: string;
   item_url: string;
-  signal: "open" | "save" | "thumbs_up" | "thumbs_down" | "dismiss" | "undo_not_interested";
+  signal: DiscoverSignalType;
   timestamp?: string;
   section?: string;
   topics?: string[];
@@ -663,14 +664,11 @@ export interface DiscoverCatalogSourceLifecycleState {
   is_withdrawn: boolean;
 }
 
-function normalizeSourceStateFeedKey(feedUrl: string): string {
-  return feedUrl.trim().replace(/\/+$/, "").toLowerCase();
-}
-
 export async function fetchDiscoverCatalogGetJson(
   env: DiscoverCatalogPgSyncEnv,
   path: string,
-  timeoutMs = DJANGO_SIGNAL_SYNC_TIMEOUT_MS
+  timeoutMs = DJANGO_SIGNAL_SYNC_TIMEOUT_MS,
+  verification?: "current",
 ): Promise<unknown | null> {
   if (!backendConfigured(env)) return null;
   const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
@@ -678,12 +676,16 @@ export async function fetchDiscoverCatalogGetJson(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const headers = { Accept: "application/json", "X-Worker-Secret": workerSecret };
+    const headers: Record<string, string> = { Accept: "application/json", "X-Worker-Secret": workerSecret };
+    // Only the rights-checking path requests fresh operator state. A stale
+    // response, even if valid for display, may hide an intervening withdrawal.
+    if (verification) headers["Cache-Control"] = "no-store, no-cache";
+    const policy = verification ? { cache: "no-store" as const, redirect: "manual" as const } : {};
     let resp: Response;
     const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
     if (backendOrigin) {
       resp = await fetch(`${backendOrigin}/v1/discover${path}`, {
-        method: "GET",
+        method: "GET", ...policy,
         signal: controller.signal,
         headers,
       });
@@ -691,7 +693,7 @@ export async function fetchDiscoverCatalogGetJson(
       const container = getContainer(env.DJANGO_BACKEND as never, "primary");
       resp = await container.fetch(
         new Request(`https://django.readerpod.internal/v1/discover${path}`, {
-          method: "GET",
+          method: "GET", ...policy,
           signal: controller.signal,
           headers,
         })
@@ -700,6 +702,12 @@ export async function fetchDiscoverCatalogGetJson(
       return null;
     }
     if (!resp.ok) return null;
+    if (verification) {
+      const status = resp.headers.get("CF-Cache-Status")?.trim().toUpperCase();
+      if (resp.status !== 200 || resp.redirected || resp.headers.has("Age") ||
+          (status && !["BYPASS", "DYNAMIC", "MISS", "NONE"].includes(status)) ||
+          resp.headers.has("X-Cache") || resp.headers.has("Warning")) return null;
+    }
     return await resp.json().catch(() => null);
   } catch {
     // Directory/lifecycle lookup must not turn a backend outage into a catalog outage. The next
@@ -717,16 +725,33 @@ export async function fetchDiscoverCatalogSourceStates(
   const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-states", DJANGO_DIRECTORY_TIMEOUT_MS)) as { sources?: DiscoverCatalogSourceLifecycleState[] } | null;
   for (const state of payload?.sources || []) {
     if (!state?.feed_url) continue;
-    states.set(normalizeSourceStateFeedKey(state.feed_url), state);
+    const key = directoryFeedKey(state.feed_url);
+    if (!key) continue;
+    // Exact aliases are one authority. A later positive alias never clears
+    // a negative or incomplete operator statement in the same projection.
+    const prior = states.get(key);
+    states.set(key, {
+      feed_url: state.feed_url,
+      is_active: state.is_active === true && prior?.is_active !== false,
+      is_withdrawn: state.is_withdrawn !== false || prior?.is_withdrawn === true,
+    });
   }
   return states;
 }
 
 export async function fetchDiscoverCatalogSourceDirectory(
-  env: DiscoverCatalogPgSyncEnv
+  env: DiscoverCatalogPgSyncEnv, verification?: "current",
 ): Promise<DiscoverCatalogSourceDirectoryEntry[]> {
-  const payload = (await fetchDiscoverCatalogGetJson(env, "/catalog/source-directory", DJANGO_DIRECTORY_TIMEOUT_MS)) as { sources?: DiscoverCatalogSourceDirectoryEntry[] } | null;
-  return (payload?.sources || []).filter((source) => Boolean(source?.feed_url && source?.slug && source?.name));
+  const payload = (await fetchDiscoverCatalogGetJson(
+    env, "/catalog/source-directory", DJANGO_DIRECTORY_TIMEOUT_MS, verification,
+  )) as { sources?: DiscoverCatalogSourceDirectoryEntry[] } | null;
+  const rows = payload?.sources;
+  if (!Array.isArray(rows)) return [];
+  if (verification && rows.some(source => !source?.feed_url || !source.slug || !source.name ||
+      !source.domain || typeof source.is_active !== "boolean" || typeof source.is_withdrawn !== "boolean")) {
+    return []; // A malformed negative alias must not disappear during filtering.
+  }
+  return rows.filter((source) => Boolean(source?.feed_url && source?.slug && source?.name));
 }
 
 export async function postBatchToDjango(

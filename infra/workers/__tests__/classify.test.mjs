@@ -7,7 +7,6 @@ import {
   buildAiGatewayDecisionsUrl,
   buildClassificationInputText,
   classifyArticleTopics,
-  handleClassifyArticle,
   parseDecisionsResponse,
 } from "../classify.ts";
 import { handleWebExtract } from "../extract.ts";
@@ -210,46 +209,33 @@ describe("Gemini Decisions API (gemini-decision-1) Auto-Tagging Pipeline", () =>
     );
   });
 
-  it("mounts POST /v1/articles/classify on the edge worker and validates request body", async () => {
+  it("retires raw auto-tag uploads before touching content, classification or cache", async () => {
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = async () =>
-      Response.json({
-        decisions: {
-          primary_topic: {
-            choice: "software-engineering",
-            confidence: 0.92,
-            probabilities: {
-              "software-engineering": 0.71,
-              tech: 0.24,
-              business: 0.05,
-            },
-          },
-        },
-      });
-
+    let calls = 0;
+    const rejectExternal = () => { calls++; throw new Error("unexpected external operation"); };
+    globalThis.fetch = rejectExternal;
     try {
-      const badReq = new Request("https://api.readerpod.app/v1/articles/classify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      const badResp = await handleClassifyArticle(badReq, { CF_AIG_TOKEN: "test-token" });
-      assert.equal(badResp.status, 400);
-
-      const goodReq = new Request("https://api.readerpod.app/v1/articles/classify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: "Zero-Downtime Postgres Schema Migrations at Scale",
-          content: "Expand-and-contract patterns keep lock queues short during online migrations.",
-        }),
-      });
-      const goodResp = await worker.fetch(goodReq, { CF_AIG_TOKEN: "test-token" }, {});
-      assert.equal(goodResp.status, 200);
-      const data = await goodResp.json();
-      assert.equal(data.status, "ok");
-      assert.equal(data.provider, "gemini_decisions");
-      assert.deepEqual(data.tags, ["software-engineering", "tech"]);
+      for (const raw of [
+        '{"title":"sentinel","content":"private","url":"readerpod-mail://gmail/test","max_tags":3}',
+        '{"title":"sentinel","source":"public","summary":"unknown","url":"https://example.org/a"}',
+        '{"title":"sentinel","content":"authorized text","access_state":"authorized_full"}',
+        '{"title":"sentinel","content":"private","consent":true}',
+        '{"title":"sentinel"}',
+        'not-json',
+      ]) {
+        const req = new Request("https://api.readerpod.app/v1/articles/classify", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: raw,
+        });
+        const response = await worker.fetch(req, {
+          CF_AIG_TOKEN: "offline-fixture",
+          CONTENT_BUCKET: { get: rejectExternal, put: rejectExternal },
+        }, { waitUntil: rejectExternal });
+        assert.equal(response.status, 410);
+        assert.equal(response.headers.get("cache-control"), "private, no-store");
+        assert.deepEqual(await response.json(), { code: "RAW_CLASSIFICATION_RETIRED" });
+        assert.equal(req.bodyUsed, false);
+        assert.equal(calls, 0);
+      }
     } finally {
       globalThis.fetch = originalFetch;
     }

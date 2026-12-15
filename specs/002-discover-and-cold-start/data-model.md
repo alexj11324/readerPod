@@ -328,3 +328,7 @@ An optional recent_limited_origins array in the private immutable selection and 
 Keep the existing title, summary, source, Jev version, answers and evidence hash together. A free receipt may record editorial_skip without an origin request. It is not an availability observation. A compact positive set of normalized custom RSS-only hosts in R2 complements curated source classifications and the existing publisher and author identities. Never put article text, credentials or user data in this policy. An optional is_substack signal in the private author append request may only tighten the existing attribution and path rules.
 
 D15. The optional internal feed_trailing_slash hint records the publisher’s own HTTPS permalink representation. Missing means use the canonical URL as before. Never persist arbitrary request targets, raw tracking strings or URL aliases in a public card or a charge receipt. No change to PostgreSQL, IDs or URL hashes.
+
+## Joined reading lifecycle
+
+A selection is not an eligibility catalog. The held reviewer requires durable intake and sweep cursors, atomic receipts, stable work identity, current-policy identity and an expiring decision. Personal exclusions are a private intersection. A null UserSignal.published_body_verified cannot establish that a metadata-only article was readable. Verified visits are in Spec 006, not an analytics timestamp.

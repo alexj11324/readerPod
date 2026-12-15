@@ -9,6 +9,7 @@ from apps.ai_companion.api import router as ai_companion_router
 from apps.audio.api import router as audio_router
 from apps.discovery.api import router as discovery_router
 from apps.discovery.author_api import router as authors_router
+from apps.discovery.author_api import worker_secret_auth
 from apps.discovery.catalog_sync_api import router as discovery_catalog_sync_router
 from apps.discovery.publisher_api import router as publishers_router
 from apps.extended.api import router as extended_router
@@ -39,6 +40,13 @@ api.add_router("/users", translation_prefs_router, tags=["translation"])
 api.add_router("/reader-audio", audio_router, tags=["reader-audio"])
 api.add_router("/co-reader", ai_companion_router, tags=["co-reader"])
 api.add_router("/sync", sync_router, tags=["sync-portability"])
+
+
+@api.get("/internal/release-ready", auth=worker_secret_auth, include_in_schema=False)
+def release_ready(request):
+    from readerpod.release_readiness import private_readiness
+
+    return private_readiness(request)
 api.add_router("/extended", extended_router, tags=["extended"])
 
 

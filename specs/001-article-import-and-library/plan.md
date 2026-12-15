@@ -93,3 +93,7 @@ infra/
 ## Complexity Tracking
 
 No Constitution violations requiring exception justification. All P0 technology selections are locked in ADRs `0001`–`0005`; only the STT fallback provider (Google Chirp 3 vs. Cloudflare Whisper Large V3 Turbo) remains open pending audio benchmark evidence.
+
+## Joined reading lifecycle
+
+Resolve actual operation receipts before reconciliation. Use the existing account-scoped save, article and sync stream. One transition applies to direct PATCH and sync. Position, status, history and Queue are distinct. Test both app and share-extension ingress against the [joined contract](../002-discover-and-cold-start/contracts/reading-lifecycle.md).

@@ -86,6 +86,339 @@ def _seed_library_item(
     return article, item
 
 
+def _push_read(client, item, shape, at, fields, *, mutation_id=None, device="phone-one"):
+    response = client.post(
+        "/sync/push",
+        json={
+            "device_id": device,
+            "platform": "ios",
+            "app_version": "test",
+            "mutations": [{
+                "mutation_id": str(mutation_id or uuid4()),
+                "entity_type": shape,
+                "operation": "upsert",
+                "entity_id": str(item.id),
+                "client_ts": at.isoformat(),
+                "payload": fields,
+            }],
+        },
+        headers=_auth("tok-alice"),
+    )
+    assert response.status_code == 200
+    return response.json()["results"][0]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("bulk", [False, True])
+def test_verified_recent_read_restart_on_changed_visible_prefix(sync_client, sync_users, bulk):
+    """Removing a save can cascade history without allocating a new progress delta."""
+    from urllib.parse import urlencode
+
+    from ninja.testing import TestClient
+
+    from readerpod.api import api
+
+    client = TestClient(api)
+    alice, bob = _auth("tok-alice"), _auth("tok-bob")
+    owner = sync_users["alice"]
+    now = timezone.now() - timedelta(hours=2)
+    saved = []
+    for n in range(3):
+        article, item = _seed_library_item(
+            owner, title=f"Public fixture {n}", url=f"https://example.com/story-{n}",
+        )
+        saved.append(item)
+        ReadingHistoryEvent.objects.create(
+            user=owner, library_item=item, verified_article=article, event_type="read_session",
+            duration_seconds=35, occurred_at=now - timedelta(minutes=n),
+        )
+
+    def read(token=None, as_user=alice):
+        query = {"entity_type": "recent_read", "limit": "1"}
+        if token:
+            query["page_token"] = token
+        return client.get("/sync/snapshot?" + urlencode(query), headers=as_user)
+
+    first = read().json()
+    assert first["items"][0]["article_id"] == str(saved[0].article_id)
+    token = first["next_page_token"]
+    assert token and read(token).json()["items"][0]["article_id"] == str(saved[1].article_id)
+    assert read(token, bob).status_code == 409
+    assert read(as_user=bob).json()["items"] == []
+    if bulk:
+        response = client.post(
+            "/library/items/bulk",
+            json={"action": "delete", "item_ids": [str(saved[0].id)]}, headers=alice,
+        )
+        assert response.status_code == 200
+    else:
+        assert client.delete(f"/library/items/{saved[0].id}", headers=alice).status_code == 204
+
+    stale = read(token)
+    assert stale.status_code == 409, (stale.status_code, stale.json())
+    assert stale.json() == {"detail": "refresh_recent_history"}
+    assert "no-store" in stale.headers["Cache-Control"]
+    assert "Authorization" in stale.headers["Vary"]
+    restart = read().json()
+    assert restart["items"][0]["article_id"] == str(saved[1].article_id)
+    last = read(restart["next_page_token"]).json()
+    assert last["items"][0]["article_id"] == str(saved[2].article_id)
+    assert last["next_page_token"] is None
+    # A genuine update to this owner's stream invalidates the same old
+    # generation through either registered route, even with an intact boundary.
+    result = _push_read(sync_client, saved[1], "reading_progress", now, {"progress_ratio": 0.4})
+    assert result["status"] == "applied"
+    old = restart["next_page_token"]
+    for path in ("/sync/snapshot", "/sync/sync/snapshot"):
+        query = urlencode({"entity_type": "recent_read", "page_token": old, "limit": "1"})
+        invalid = client.get(path + "?" + query, headers=alice)
+        assert invalid.status_code == 409
+        assert invalid.json() == {"detail": "refresh_recent_history"}
+        assert "no-store" in invalid.headers["Cache-Control"]
+
+
+@pytest.mark.django_db
+def test_verified_reading_session_saved_revisit_replay_and_legacy(sync_client, sync_users):
+    user = sync_users["alice"]
+    article, item = _seed_library_item(user)
+    alice, bob = _auth("tok-alice"), _auth("tok-bob")
+    base = timezone.now() - timedelta(hours=1)
+    route = "/snapshot?entity_type=recent_read"
+
+    def push(event_id, measured, owner=alice, **kwargs):
+        payload = {
+            "article_id": str(article.pk), "library_item_id": str(item.pk),
+            "content_version": article.content_version, "event_type": "read_session",
+            "reading_evidence": "foreground-v1", "duration_seconds": 60,
+            "occurred_at": measured.isoformat(), **kwargs,
+        }
+        res = sync_client.post("/push", headers=owner, json={
+            "device_id": "fixture-phone", "platform": "ios", "app_version": "test",
+            "mutations": [{
+                "entity_type": "history_event", "entity_id": str(event_id), "mutation_id": str(event_id),
+                "operation": "upsert", "client_ts": measured.isoformat(), "payload": payload,
+            }],
+        })
+        assert res.status_code == 200
+        return res.json()["results"][0]
+
+    for event_type in ("opened", "read_session", "completed"):
+        ReadingHistoryEvent.objects.create(
+            user=user, library_item=item, event_type=event_type, duration_seconds=999, occurred_at=base,
+        )
+    assert sync_client.get(route, headers=alice).json()["items"] == []
+    for invalid in ({"article_id": str(uuid4())}, {"content_version": 77}, {"duration_seconds": 14},
+                    {"event_type": "opened"}, {"occurred_at": "invalid"}, {"duration_seconds": True}):
+        assert push(uuid4(), base, **invalid)["status"] == "rejected"
+    assert push(uuid4(), base, bob)["status"] == "rejected"
+    assert push(uuid4(), timezone.now() + timedelta(days=1))["status"] == "rejected"
+    first, second = uuid4(), uuid4()
+    assert push(first, base)["status"] == "applied"
+    later = base + timedelta(minutes=10)
+    receipt = push(second, later)
+    assert receipt["merged_payload"]["reading_evidence"] == "foreground-v1"
+    assert receipt["merged_payload"]["article_id"] == str(article.id)
+    assert push(first, base)["status"] == "duplicate_ignored"
+    rows = sync_client.get(route, headers=alice).json()
+    assert rows["entity_type"] == "recent_read" and len(rows["items"]) == 1
+    assert rows["items"][0]["id"] == str(second)
+    assert rows["items"][0]["library_item_id"] == str(item.id)
+    assert rows["items"][0]["canonical_url"] is None
+    assert rows["items"][0]["occurred_at"] == later.isoformat()
+    assert sync_client.get(route, headers=bob).json()["items"] == []
+    assert sync_client.get("/sync/snapshot?entity_type=recent_read", headers=alice).json() == rows
+    delta = sync_client.get("/pull?device_id=fixture-tablet&cursor=0", headers=alice).json()
+    assert [r["entity_id"] for r in delta["changes"]] == [str(first), str(second)]
+    assert delta["next_cursor"] == rows["snapshot_cursor"]
+    item.refresh_from_db()
+    assert not item.is_completed
+    # The cloud read timeline is not itself a completion command.
+    article.access_state = "paywall_preview"
+    article.save(update_fields=["access_state"])
+    assert push(uuid4(), later)["status"] == "rejected"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("newer_shape", ["reading_progress", "library_item"])
+@pytest.mark.parametrize("older_shape", ["reading_progress", "library_item"])
+def test_delayed_seek_and_explicit_read_epoch(sync_client, sync_users, newer_shape, older_shape):
+    from apps.discovery.service import completed_window_positions
+
+    article, item = _seed_library_item(sync_users["alice"])
+    other = LibraryItem.objects.create(user=sync_users["bob"], article=article, progress_ratio=0.97)
+    early = timezone.now() - timedelta(minutes=60)
+    token = uuid4()
+
+    def mutate(step, fields, shape=newer_shape, **kwargs):
+        return _push_read(
+            sync_client, item, shape, early + timedelta(minutes=step), fields, **kwargs,
+        )
+
+    complete = {"progress_ratio": 1.0, "is_explicit_seek": True}
+    seek = {"progress_ratio": 0.35, "is_explicit_seek": True}
+    assert mutate(20, complete, mutation_id=token)["status"] == "applied"
+    assert mutate(20, complete, mutation_id=token)["status"] == "duplicate_ignored"
+    assert mutate(10, seek, older_shape, device="tablet-two")["error_code"] == "stale_progress"
+    assert mutate(20, seek, older_shape)["error_code"] == "stale_progress"
+    assert mutate(600, seek, older_shape)["error_code"] == "future_progress_time"
+    item.refresh_from_db()
+    assert item.progress_ratio == 1.0 and item.is_completed
+    assert mutate(21, {"progress_ratio": 0.3}, older_shape)["status"] == "applied"
+    item.refresh_from_db()
+    assert item.progress_ratio == 1.0
+    assert mutate(22, seek, older_shape)["status"] == "applied"
+    item.refresh_from_db()
+    assert item.progress_ratio == 0.35 and item.is_completed
+    assert completed_window_positions(sync_users["alice"], article.url_hash) == "0"
+    assert completed_window_positions(sync_users["bob"], article.url_hash) == ""
+    assert mutate(23, {"read_action": "mark_unread"})["error_code"] == "read_revision_conflict"
+    mark = {"read_action": "mark_unread", "read_revision": 0}
+    ack = mutate(24, mark)
+    assert ack["status"] == "applied"
+    assert ack["merged_payload"]["read_revision"] == 1
+    assert ack["merged_payload"]["is_completed"] is False
+    assert mutate(25, complete, older_shape)["error_code"] == "read_revision_conflict"
+    assert mutate(26, {**complete, "read_revision": 0})["error_code"] == "read_revision_conflict"
+    assert mutate(23, {**complete, "read_revision": 1})["error_code"] == "stale_progress"
+    assert mutate(27, {**mark, "read_action": "mark_read"})["error_code"] == "read_revision_conflict"
+    item.refresh_from_db()
+    assert item.progress_ratio == 0.0 and item.progress_locator_id is None and not item.is_completed
+    assert completed_window_positions(sync_users["alice"], article.url_hash) == ""
+    assert mutate(28, {**complete, "read_revision": 1})["status"] == "applied"
+    assert completed_window_positions(sync_users["alice"], article.url_hash) == "0"
+    other.refresh_from_db()
+    assert other.progress_ratio == 0.97 and not other.is_completed
+
+
+@pytest.mark.django_db
+def test_direct_and_audio_seek_do_not_turn_completed_back_into_unread(sync_client, sync_users):
+    from ninja.testing import TestClient
+
+    from apps.discovery.service import completed_window_positions
+    from readerpod.api import api
+
+    client = TestClient(api)
+    user = sync_users["alice"]
+    article, item = _seed_library_item(user)
+    path = f"/library/items/{item.id}"
+    headers = _auth("tok-alice")
+
+    def patch(values, status=200):
+        response = client.patch(path, json=values, headers=headers)
+        assert response.status_code == status
+        return response.json()
+
+    def listed(key):
+        return client.get(f"/library/items?read_status={key}", headers=headers).json()["items"]
+
+    assert patch({"progress_ratio": 0.97})["is_completed"] is False
+    assert listed("in_progress") and not listed("read")
+    assert patch({"progress_ratio": 1.0})["is_completed"] is True
+    assert patch({"progress_ratio": 0.35})["is_completed"] is True
+    assert patch({"progress_ratio": 0.0})["is_completed"] is True
+    assert listed("read")[0]["read_revision"] == 0 and not listed("unread")
+    assert patch({"state": "archive"})["is_completed"] is True
+    assert patch({"state": "queue"})["is_completed"] is True
+    audio_path = f"/reader-audio{path}/progress"
+    progress = {"progress_ratio": 0.65, "progress_locator_id": "blk_v1_0000_a1b2c3d4"}
+    response = client.patch(audio_path, json=progress, headers=headers)
+    assert response.status_code == 200 and response.json()["is_completed"] is True
+    assert completed_window_positions(user, article.url_hash) == "0"
+    mark = {"read_action": "mark_unread", "read_revision": 0}
+    patch({**mark, "progress_ratio": 0}, 409)
+    ack = patch(mark)
+    assert not ack["is_completed"] and ack["read_revision"] == 1
+    assert listed("unread")[0]["progress_locator_id"] is None
+    assert client.patch(audio_path, json=progress, headers=headers).status_code == 409
+    patch({"progress_ratio": 1.0, "state": "archive"}, 409)
+    assert listed("unread")[0]["state"] == "queue"
+    assert patch({"tags": ["new"]})["read_revision"] == 1
+    assert completed_window_positions(user, article.url_hash) == ""
+    ack = patch({"read_action": "mark_read", "read_revision": 1})
+    assert ack["is_completed"] and ack["progress_ratio"] == 0.0 and ack["read_revision"] == 2
+    assert listed("read") and not listed("unread")
+    assert completed_window_positions(user, article.url_hash) == "0"
+    patch(mark, 409)
+    assert client.patch(path, json=mark, headers=_auth("tok-bob")).status_code == 404
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("bad", [True, "1", -1, 1.01])
+def test_bad_sync_ratio_cannot_create_proof(sync_client, sync_users, bad):
+    _, item = _seed_library_item(sync_users["alice"])
+    result = _push_read(
+        sync_client, item, "reading_progress", timezone.now(), {"progress_ratio": bad},
+    )
+    assert result["error_code"] == "invalid_progress_ratio"
+    item.refresh_from_db()
+    assert not item.is_completed and item.progress_observed_at is None
+
+
+@pytest.mark.django_db
+def test_direct_progress_matches_tablet_delta_snapshot_and_owner(sync_client, sync_users, monkeypatch):
+    from django.db import IntegrityError
+    from ninja.testing import TestClient
+
+    from readerpod.api import api
+
+    alice = sync_users["alice"]
+    _, item = _seed_library_item(alice)
+    client = TestClient(api)
+    path = f"/library/items/{item.pk}"
+    headers = _auth("tok-alice")
+
+    def pull(cursor, owner="tok-alice"):
+        result = sync_client.get(
+            f"/sync/pull?cursor={cursor}&device_id=tablet-two", headers=_auth(owner),
+        )
+        assert result.status_code == 200 and not result.json()["resync_required"]
+        return result.json()
+
+    def snapshot():
+        response = sync_client.get("/sync/snapshot?entity_type=library_item", headers=headers)
+        assert response.status_code == 200
+        return response.json()
+
+    def verify(cursor, completed, revision):
+        body = pull(cursor)
+        assert len(body["changes"]) == 1 and body["next_cursor"] > cursor and not body["has_more"]
+        change = body["changes"][0]
+        assert change["entity_type"] == "reading_progress" and change["entity_id"] == str(item.pk)
+        assert change["payload"]["library_item_id"] == str(item.pk)
+        assert change["payload"]["is_completed"] is completed
+        assert change["payload"]["read_revision"] == revision
+        full = snapshot()
+        assert full["snapshot_cursor"] == body["next_cursor"]
+        for field in ("is_completed", "read_revision", "progress_ratio", "progress_locator_id"):
+            assert full["items"][0][field] == change["payload"][field]
+        assert not pull(0, "tok-bob")["changes"]
+        return body["next_cursor"]
+
+    _push_read(sync_client, item, "reading_progress", timezone.now(), {"progress_ratio": 0.45})
+    cursor = verify(0, False, 0)
+    for _ in range(2):
+        assert client.patch(path, json={"progress_ratio": 1}, headers=headers).status_code == 200
+    cursor = verify(cursor, True, 0)
+    reset = {"read_action": "mark_unread", "read_revision": 0}
+    assert client.patch(path, json=reset, headers=headers).status_code == 200
+    assert client.patch(path, json=reset, headers=headers).status_code == 409
+    cursor = verify(cursor, False, 1)
+    assert not pull(cursor)["changes"]
+    audio = {"read_revision": 1, "progress_ratio": 0.5, "progress_locator_id": "blk_v1_0000_a1b2c3d4"}
+    assert client.patch(f"/reader-audio{path}/progress", json=audio, headers=headers).status_code == 200
+    cursor = verify(cursor, False, 1)
+
+    def fail_delta(**kwargs):
+        raise IntegrityError("isolated test: no delta receipt")
+
+    monkeypatch.setattr(SyncChangeLog.objects, "create", fail_delta)
+    with pytest.raises(IntegrityError):
+        client.patch(path, json={"read_action": "mark_read", "read_revision": 1}, headers=headers)
+    item.refresh_from_db()
+    assert item.progress_ratio == 0.5 and not item.is_completed and item.read_revision == 1
+    assert not pull(cursor)["changes"]
+
+
 @pytest.mark.django_db
 def test_sync_push_pull_idempotency_and_offline_conflict_preserves_highlights_and_notes(
     sync_client, sync_users
@@ -699,3 +1032,68 @@ def test_verifiable_permanent_account_erasure_purges_zone_bc_and_preserves_zone_
         query_params={"receipt_token": "invalid-token"},
     )
     assert bad_poll.status_code == 404
+
+
+@pytest.mark.django_db
+def test_saved_read_replay_is_bound_to_observation_instant(sync_client, sync_users):
+    owner = sync_users["alice"]
+    article, item = _seed_library_item(owner)
+    session = str(uuid4())
+    auth = _auth("tok-alice")
+    base = (timezone.now() - timedelta(days=1)).replace(microsecond=123000)
+    original = base.isoformat()
+    fields = {
+        "article_id": str(article.pk), "library_item_id": str(item.pk),
+        "content_version": article.content_version, "event_type": "read_session",
+        "reading_evidence": "foreground-v1", "duration_seconds": 35, "occurred_at": original,
+    }
+
+    def push(payload, *, entity=session, operation="upsert"):
+        response = sync_client.post("/push", headers=auth, json={
+            "device_id": "fixture-handset", "platform": "ios", "app_version": "test",
+            "mutations": [{
+                "entity_type": "history_event", "entity_id": entity, "mutation_id": session,
+                "operation": operation, "client_ts": timezone.now().isoformat(), "payload": payload,
+            }],
+        })
+        assert response.status_code == 200
+        return response.json()["results"][0]
+
+    initial = push(fields)
+    assert initial["status"] == "applied"
+    assert initial["merged_payload"]["occurred_at"] == original
+    # A formatting change, a retry sent later, or a UTC offset is not a new observation.
+    for same in (
+        original.replace("+00:00", "Z"),
+        original.replace(".123000+00:00", ".123Z"),
+        (base + timedelta(hours=5, minutes=30)).replace(tzinfo=None).isoformat() + "+05:30",
+    ):
+        assert push({**fields, "occurred_at": same}) == {
+            **initial, "status": "duplicate_ignored",
+        }
+    conflict = {
+        "mutation_id": session, "status": "rejected", "error_code": "read_session_intent_conflict",
+        "merged_payload": None, "server_seq": None, "entity_version": None,
+    }
+    for wrong in (
+        (base + timedelta(seconds=1)).isoformat(), (base + timedelta(microseconds=1)).isoformat(),
+        original.replace(".123000", ".1230001"), base.replace(tzinfo=None).isoformat(),
+        "invalid", 123, None,
+    ):
+        assert push({**fields, "occurred_at": wrong}) == conflict
+    for changes in (
+        {"library_item_id": str(uuid4())}, {"article_id": str(uuid4())},
+        {"duration_seconds": 36}, {"duration_seconds": 35.0},
+        {"event_type": "opened"}, {"reading_evidence": "legacy"},
+    ):
+        assert push({**fields, **changes}) == conflict
+    assert push(fields, entity=str(uuid4())) == conflict
+    assert push(fields, operation="delete") == conflict
+    assert push({}) == conflict
+    assert push(fields) == {**initial, "status": "duplicate_ignored"}
+    assert ReadingHistoryEvent.objects.filter(user=owner).count() == 1
+    assert SyncChangeLog.objects.filter(user=owner).count() == 1
+    snapshot = sync_client.get("/snapshot?entity_type=recent_read", headers=auth).json()
+    assert snapshot["snapshot_cursor"] == initial["server_seq"]
+    assert len(snapshot["items"]) == 1
+    assert snapshot["items"][0]["occurred_at"] == original

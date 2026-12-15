@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { parseRssOrAtomFeed, assessCatalogBatch, buildSectionItems, handleDiscoverFeed, allocateDiscoverSourceCandidateBudgets, refreshDiscoverCatalog } from "../discover.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { CURATED_DISCOVER_SOURCES, parseApplePodcastsTopEpisodesJson, parseRssOrAtomFeed, assessCatalogBatch, buildSectionItems, handleDiscoverFeed, handleDiscoverSectionPage, allocateDiscoverSourceCandidateBudgets, refreshDiscoverCatalog } from "../discover.ts";
 import { runDailyReading, scheduleDailyReading, supplementalLimits } from "../daily-reading.ts";
 import { DISCOVER_CATALOG_R2_KEY } from "../discover-metadata.ts";
-import { PUBLISHED_READING_KEY, readingKey, readingFilter, firstPartyArticle, readingDigest } from "../public-reading.ts";
+import { PUBLISHED_READING_KEY, READING_TTL, readingKey, readingFilter, firstPartyArticle, readingDigest } from "../public-reading.ts";
 import { handleWebExtract } from "../extract.ts";
 import { canReadLink } from "../reading-catalog.ts";
 import worker from "../index.ts";
@@ -22,6 +22,7 @@ const article = (key, fields={}) => ({
   title:"The expansion of the universe and the work of observatories "+key,
   summary:"A study of the history of astronomy using independent observations of the night sky.",
   source_name:"Research Journal",source_domain:site,source_slug:"journal",
+  daily_feed_key:readingDigest(JSON.stringify(["https://"+site+"/news.xml",site,"rss"])),
   topics:["science"],author_name:"Jamie Doe",author_slug:"jamie-doe",detected_language:"en",
   content_kind:"article", published_at:now,discovered_at:now,id:randomUUID(),source_id:randomUUID(),
   quality_weight:.8,reading_time_minutes:5,cover_image_url:null,word_count:0,
@@ -133,7 +134,7 @@ async function setup(t, paths=["free","render","marked","low","blocked"]) {
     if(f.channels?.some(feed=>feed.feed_url===url))return f.poll(url,init);
     if(url==="https://backend.example/v1/discover/catalog/source-directory" ||
       url==="https://backend.example/v1/discover/catalog/source-states") {
-      return Response.json({sources:f.unavailable?[]:[directory]});
+      return Response.json({sources:f.unavailable?[]:f.directoryRows??[directory]});
     }
     if(url==="https://backend.example/v1/discover/catalog/reading-candidates"){
       assert.equal(init.method,"POST");
@@ -444,18 +445,36 @@ test("Rising needs a recent publication date even for legacy cards, podcasts and
     item.published_at=dates[index];
     await f.bucket.put(readingKey(item.canonical_url),"{}");
   }
-  f.items.push(article("podcast",{content_kind:"podcast_episode",published_at:aged(11)}));
+  f.items.push({...chartFixture().episodes[0],published_at:aged(11)});
   await f.save();
-  const feed=await (await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context)).json();
+  const readFeed=async()=> (await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context)).json();
+  // Do not rely on an unverified legacy snapshot to authorize the chart.
+  const legacy=await readFeed();
+  assert.equal(legacy.item_count,4);
+  assert.equal(legacy.podcast_item_count,0);
+  await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
+    ...f.snapshot,items:f.items,item_count:5,automated:true,podcast_sources_checked:true,
+  }));
+  const feed=await readFeed();
   assert.equal(feed.item_count,5);
-  const rising=feed.sections.find(s=>s.slug==="rising");
+  assert.equal(feed.podcast_item_count,1);
+  // A fresh article used by a previous preview must not be duplicated. Check
+  // the actual dedicated Rising endpoint for temporal membership instead.
+  const visible=feed.sections.flatMap(s=>s.cards.map(c=>c.canonical_url));
+  assert.equal(visible.filter(url=>url===f.items[2].canonical_url).length,1);
+  const rising=await (await handleDiscoverSectionPage(
+    new Request("https://api.example/v1/discover/sections/rising"),"rising",f.env,context
+  )).json();
   assert.deepEqual(rising.cards.map(c=>c.canonical_url),[f.items[2].canonical_url]);
   const instant=Date.parse(now);
   const cut=new Date(instant-7*86400_000).toISOString();
   const entries=buildSectionItems("rising",[
     article("exact",{published_at:cut}),article("unknown",{published_at:null,acquisition_lane:"daily"}),
     article("historical",{acquisition_lane:"priority"}),article("current",{acquisition_lane:"recent"}),
-  ],{nowMs:instant,preferredTopics:new Set(),profile:null});
+  ].map(item => ({
+    ...item, jev_assessed: true, jev_triage_action: "pass", jev_assessed_at: now,
+    jev_content_format: "standalone_essay_or_report",
+  })),{nowMs:instant,preferredTopics:new Set(),profile:null});
   assert.deepEqual(entries.map(e=>e.item.acquisition_lane),["recent"]);
 });
 
@@ -952,9 +971,9 @@ test("the scheduled author reader commits only complete entries from large XML f
   assert.equal(requests,2);
   assert.equal(rows.length,1);
   assert.equal(rows[0].canonical_url,"https://"+site+"/p/recent");
-  assert.equal((await f.read("discover/author-feed-state/v1/"+ok.digest)).etag,"latest");
+  assert.equal((await f.read("discover/author-feed-state/v1/"+ok.digest)).etag,undefined);
   assert.equal(await f.read("discover/author-feed-state/v1/"+invalid.digest),undefined);
-  assert.deepEqual((await f.read(base+"author-summary.json")).outcomes,{processed:1,invalid_feed:1});
+  assert.deepEqual((await f.read(base+"author-summary.json")).outcomes,{partial_feed:1,invalid_feed:1});
   assert.equal(f.posts.length,0);
 });
 
@@ -1004,6 +1023,7 @@ test("Retry-After follows the host across consumers without losing validators or
   assert.deepEqual(requested,[f.channels[0].feed_url,f.channels[3].feed_url]);
   await f.bucket.put(stateKey,JSON.stringify(before-1));
   await f.execute(c);
+  await f.drain();
   await scheduleDailyReading(f.env,clock("04:45"));
   const r=await f.read(base+"author-summary.json");
   assert.deepEqual(r.outcomes,{http_429:1,origin_cooldown:1,processed:2});
@@ -1039,10 +1059,13 @@ test("author validators follow a successful append, and no retries target a 429 
   await scheduleDailyReading(f.env,clock("04:00"));
   const [ok,slow]=f.tasks.splice(0);
   await f.execute(slow.body);
-  await assert.rejects(()=>f.execute(ok.body),/author_intake_http_503/);
+  await f.execute(ok.body);
+  const staged = f.tasks.shift().body;
+  await assert.rejects(()=>f.execute(staged),/author_intake_http_503/);
   await f.execute(ok.body,2);
   assert.equal(appends,2);
-  assert.equal(await f.read("discover/author-feed-state/v1/"+ok.body.digest),undefined);
+  const state=await f.read("discover/author-feed-state/v1/"+ok.body.digest);
+  assert.equal(state.etag,undefined);assert.equal(state.pending,undefined);
   await scheduleDailyReading(f.env,clock("04:15"));
   const r=await f.read(base+"author-summary.json");
   assert.deepEqual(r.outcomes,{inactive:1,http_429:1});
@@ -1071,7 +1094,7 @@ test("a temporary tagging failure never re-spends, reclassifies or prematurely a
   assert.equal(f.posts.length,1);
 });
 
-test("after acknowledgment an unchanged author feed reuses only its own validators",async t=>{
+test("old partial-coverage validators cannot skip the first complete intake",async t=>{
   const f=await setup(t,["free"]);
   f.env.DISCOVER_DAILY_AUTHOR_RSS="true";
   f.channels=[channel()];
@@ -1079,13 +1102,13 @@ test("after acknowledgment an unchanged author feed reuses only its own validato
   const [{body}]=f.tasks;
   await f.bucket.put("discover/author-feed-state/v1/"+body.digest,JSON.stringify({etag:"old",modified:aged()}));
   f.poll=(_url,init)=>{
-    assert.equal(init.headers.get("If-None-Match"),"old");
-    assert.ok(init.headers.get("If-Modified-Since"));
-    return new Response(null,{status:304});
+    assert.equal(init.headers.get("If-None-Match"),null);
+    assert.equal(init.headers.get("If-Modified-Since"),null);
+    return new Response("<rss version=\"2.0\"><channel><title>Eligible feed</title></channel></rss>");
   };
   await f.drain();
   await scheduleDailyReading(f.env,clock("04:15"));
-  assert.deepEqual((await f.read(base+"author-summary.json")).outcomes,{unchanged:1});
+  assert.deepEqual((await f.read(base+"author-summary.json")).outcomes,{no_recent_items:1});
 });
 
 test("author channel evidence upgrades a custom personal feed to RSS-only with required bylines", async t=>{
@@ -1179,4 +1202,1058 @@ test("daily intake keeps first-party feed addresses separate from proof and paym
     assert.equal(body.access_state,"public_full");
     assert.equal(await f.read(readingKey(u+"/")),undefined);
   }
+});
+
+test("D-A01 same evidence for fresh and history; withdrawal, text, spelling, expiry and rubric are hard gates", async t => {
+  const { harness } = await import("./fixtures/reading-inventory.mjs");
+  const { reviewReading } = await import("../reading-inventory.ts");
+  const f = await setup(t, ["current", "previous"]);
+  const at = Date.now();
+  const [today, old] = f.items;
+  old.published_at = aged(260);
+  old.discovered_at = aged(90);
+  const h = harness(f.items, at);
+  t.after(() => h.ports.close());
+  const count = f.assessments.length;
+  const evidence = h.proofs.get(old.id);
+  const scope = h.approvals.get(old.id);
+  const check = async (status, evidenceOverride = {}, auth = scope) => {
+    const result = await reviewReading({}, old, auth, { ...evidence, ...evidenceOverride }, at);
+    assert.equal(result.status, status);
+    if (status !== "eligible") assert.equal(result.until, undefined);
+  };
+  await check("eligible");
+  assert.equal((await reviewReading({}, today, h.approvals.get(today.id), h.proofs.get(today.id), at)).status, "eligible");
+  await check("authority", {}, { ...scope, current: null });
+  await check("authority", {}, { ...scope, current: { ...old, source_id: randomUUID() } });
+  await check("authority", {}, { ...scope, authorizedUntil: at });
+  await check("authority", {}, { ...scope, rssOnly: new Set([old.source_domain]) });
+  await check("quality", { assessment: { ...evidence.assessment, jev_composite_score: 0 } });
+  await check("evidence", { assessment: { ...evidence.assessment, jev_evidence_hash: "wrong" } });
+  await check("evidence", { assessment: undefined });
+  await check("evidence", { proof: undefined });
+  await check("expired", { assessment: { ...evidence.assessment, jev_assessed_at: aged(8) } });
+  for (const delta of [1, -26 * 3600_000]) {
+    await check("expired", { proof: { ...evidence.proof, uploadedAt: at + delta } });
+  }
+  for (const change of [
+    { canonical_url: today.canonical_url }, { access_state: "paywall_preview" },
+    { quality_signals: { word_count: 199 } }, { markdown_body: "" }, { blocks: [] },
+  ]) await check("unreadable", { proof: { ...evidence.proof, article: { ...evidence.proof.article, ...change } } });
+  const nearExpiry = await reviewReading({}, old, scope, {
+    ...evidence, proof: { ...evidence.proof, uploadedAt: at - 26 * 3600_000 + 1 },
+  }, at);
+  assert.equal(nearExpiry.until, at + 1);
+  assert.equal(f.assessments.length, count);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.posts.length, 0);
+});
+
+test("D-A01 one-page budgets advance intake and history, honor a frozen horizon and recover a late row", async t => {
+  const { harness } = await import("./fixtures/reading-inventory.mjs");
+  const f = await setup(t, ["a", "b", "c", "d", "e", "f", "late"]);
+  const at = Date.now();
+  const rows = f.items.slice(0, 6);
+  rows.forEach((item, i) => {
+    item.discovered_at = new Date(at - (i % 2 ? 4 * 86400_000 : 5000)).toISOString();
+    item.id = "00000000-0000-4000-8000-" + String(i + 2).padStart(12, "0");
+  });
+  const h = harness(rows, at);
+  t.after(() => h.ports.close());
+  assert.equal(await h.run(0), null);
+  assert.equal(h.pages.length, 0);
+  const first = await h.run(1);
+  assert.equal(first.lane, "intake");
+  assert.equal(first.counts.eligible, 1);
+  assert.equal(first.exhaustedWindow, false);
+  const late = f.items.at(-1);
+  late.id = "00000000-0000-4000-8000-000000000001";
+  late.discovered_at = new Date(at - 1000).toISOString();
+  rows.push(late);
+  const { makeProof } = await import("./fixtures/reading-inventory.mjs");
+  h.proofs.set(late.id, makeProof(late, late, at));
+  h.approvals.set(late.id, { current: late, authorizedUntil: at + 100000, rssOnly: new Set() });
+  const lanes = [first.lane];
+  for (let i = 1; i < 6; i++) lanes.push((await h.run(1)).lane);
+  assert.deepEqual(lanes, ["intake","sweep","intake","sweep","intake","sweep"]);
+  assert.equal(h.ports.snapshot().outcomes.length, 6);
+  assert.equal(h.pages[0].through, h.pages[2].through);
+  assert.equal(h.pages[2].through, h.pages[4].through);
+  assert.ok(h.pages.every(p => p.limit === 1));
+  assert.equal(await h.run(2), null);
+  assert.equal(h.pages.length, 6, "an empty same-time delivery never rescans prior work");
+  assert.equal(await h.run(2, randomUUID(), at + 3000).then(r => r.lane), "intake");
+  const retryAt = at + 6 * 3600_000;
+  for (const scope of h.approvals.values()) scope.authorizedUntil = retryAt + 100000;
+  for (let guard = 0; guard < 10; guard++) if (!await h.run(2, randomUUID(), retryAt)) break;
+  assert.equal(await h.run(2, randomUUID(), retryAt), null);
+  assert.equal(h.ports.snapshot().outcomes.length, 7);
+  assert.ok(h.ports.snapshot().outcomes.every(r => r.status === "eligible"));
+  const persisted = JSON.stringify(h.ports.snapshot());
+  for (const article of rows) {
+    assert.ok(!persisted.includes(article.title));
+    assert.ok(!persisted.includes(article.canonical_url));
+  }
+  assert.ok(!persisted.includes("Synthetic public text"));
+});
+
+test("D-A01 interrupted transaction and lost ACK do not skip or double-commit a batch", async t => {
+  const { harness } = await import("./fixtures/reading-inventory.mjs");
+  const f = await setup(t, ["one", "two", "three"]);
+  const h = harness(f.items, Date.now());
+  t.after(() => h.ports.close());
+  const key = randomUUID();
+  h.ports.failBeforeCommit = true;
+  await assert.rejects(h.run(1, key), /interrupted/);
+  assert.equal(h.ports.snapshot().version, 0);
+  assert.equal(h.ports.snapshot().outcomes.length, 0);
+  h.ports.failBeforeCommit = false;
+  h.ports.loseAck = true;
+  await assert.rejects(h.run(1, key), /lost_ack/);
+  const before = h.ports.snapshot();
+  assert.equal(before.version, 1);
+  assert.equal(before.receipts.length, 1);
+  h.ports.loseAck = false;
+  const result = await h.run(1, key);
+  assert.deepEqual(result, JSON.parse(before.receipts[0].payload));
+  assert.deepEqual(before, h.ports.snapshot());
+  assert.equal(h.pages.length, 2);
+  const raced = await Promise.allSettled([h.run(1), h.run(1)]);
+  assert.equal(raced.filter(p => p.status === "fulfilled").length, 1);
+  assert.equal(h.ports.snapshot().version, 2);
+  assert.equal(h.ports.snapshot().receipts.length, 2);
+});
+
+test("D-A01 no hidden admission from unavailable authority, stale proof, duplicate aliases or a bad cursor", async t => {
+  const { harness } = await import("./fixtures/reading-inventory.mjs");
+  const f = await setup(t, ["a", "b", "c", "d"]);
+  const at = Date.now();
+  const [a,b,c,d] = f.items;
+  b.canonical_url = a.canonical_url;
+  const h = harness(f.items, at);
+  t.after(() => h.ports.close());
+  h.approvals.delete(c.id);
+  h.proofs.delete(d.id);
+  const read = h.ports.read;
+  h.ports.read = async () => ({items: [], scanned: 0, next_cursor: randomUUID()});
+  await assert.rejects(h.run(1), /invalid_inventory_checkpoint/);
+  h.ports.read = read;
+  const verify = h.ports.verify;
+  h.ports.verify = async () => { throw new Error("unavailable"); };
+  await assert.rejects(h.run(4), /unavailable/);
+  assert.equal(h.ports.snapshot().version, 0);
+  h.ports.verify = verify;
+  const result = await h.run(4);
+  assert.equal(result.counts.alias, 2);
+  assert.equal(result.counts.authority, 1);
+  assert.equal(result.counts.evidence, 1);
+  assert.equal(result.counts.eligible, 0);
+  assert.ok(h.ports.snapshot().outcomes.every(x => x.status !== "eligible"));
+  await assert.rejects(h.run(65), /invalid_inventory_request/);
+});
+
+test("D-A01 a durable receipt is not authorization at projection; no stale, hidden or ambiguous edition", async t => {
+  const { harness } = await import("./fixtures/reading-inventory.mjs");
+  const { currentInventoryWindow } = await import("../reading-inventory.ts");
+  const f = await setup(t, ["first", "withdrawn", "missing", "revision"]);
+  const at = Date.now();
+  const h = harness(f.items, at);
+  const [a,b,c,d] = f.items;
+  t.after(() => h.ports.close());
+  const current = (items = f.items, now = at) => currentInventoryWindow({}, items, h.ports, () => now);
+  assert.deepEqual(await current(), []);
+  const committed = await h.run(4);
+  assert.equal(committed.counts.eligible, 4);
+  const before = h.ports.snapshot();
+  assert.deepEqual(await current(), f.items);
+  h.approvals.get(b.id).current = null;
+  h.proofs.delete(c.id);
+  h.approvals.get(d.id).current = { ...d, published_at: aged(8) };
+  assert.deepEqual(await current(), [a]);
+  assert.deepEqual(await current([a, { ...a, id: randomUUID() }]), []);
+  assert.deepEqual(await current(f.items, at + 100000), []);
+  assert.deepEqual(h.ports.snapshot(), before);
+  await assert.rejects(current(Array(65).fill(a)), /invalid_inventory_window/);
+  const bad = { ...h.ports, begin: async () => ({
+    generation: before.version, progress: { ...JSON.parse(before.progress), next: "unknown" },
+  }) };
+  const { reviewInventoryBatch } = await import("../reading-inventory.ts");
+  await assert.rejects(reviewInventoryBatch({}, bad, randomUUID(), 1), /invalid_inventory_progress/);
+});
+
+test("Joint RC: a personal read or an eight-card edition cannot shrink durable qualification", async t => {
+  // All storage, source policy, classifier, and the paired private response below
+  // are synthetic. Exercise the *actual* ranking, service and projection functions.
+  // The second fixture bucket models a future reviewed publication authority,
+  // not an existing permission or an alternative production fallback.
+  const { harness } = await import("./fixtures/reading-inventory.mjs");
+  const { sealedInventoryWindow } = await import("../reading-inventory.ts");
+  const { publishedReadingEventKey } = await import("../discover.ts");
+  const f = await setup(t, []);
+  const rows = Array.from({length: 140}, (_, i) => article("review-" + i, {
+    published_at: i >= 8 ? aged(730) : now,
+    discovered_at: i >= 8 ? aged(127) : now,
+    acquisition_lane: i >= 8 ? "archive" : "recent",
+    reading_time_minutes: i % 2 ? 12 : 4,
+  }));
+  // The local mock rubric returns deterministic, bounded evidence.
+  for (let n = 0; n < rows.length; n += 10) {
+    await assessCatalogBatch(f.env, rows.slice(n, n + 10));
+  }
+  const at = Date.now();
+  const h = harness(rows, at);
+  t.after(() => h.ports.close());
+  const providerCalls = f.assessments.length;
+  h.approvals.delete(rows[137].id);
+  h.proofs.delete(rows[138].id);
+  h.proofs.get(rows[139].id).proof.article.access_state = "paywall_preview";
+  const delivery = randomUUID();
+  const first = await h.run(64, delivery);
+  assert.deepEqual(await h.run(64, delivery), first);
+  const batches = [first];
+  while (batches.length < 8) {
+    const result = await h.run(64);
+    if (!result) break;
+    batches.push(result);
+  }
+  assert.deepEqual(batches.map(x => x.scanned), [8, 64, 64, 4]);
+  assert.equal(batches.reduce((n, batch) => n + batch.counts.eligible, 0), 137);
+  const before = h.ports.snapshot();
+  assert.equal(before.outcomes.length, 140);
+  const stamp = readingDigest("offline-authority-revision");
+  const ports = { ...h.ports, authorityStamp: async () => stamp };
+  const sealed = (group, context = ports, clock = () => at) =>
+    sealedInventoryWindow({}, group, stamp, context, clock);
+  const projection = async () => {
+    const results = [];
+    for (let i = 0; i < rows.length; i += 64) results.push(...await sealed(rows.slice(i,i+64)));
+    return results;
+  };
+  const qualified = await projection();
+  assert.deepEqual(qualified.map(r => r.id), rows.slice(0,137).map(r => r.id));
+  const main = qualified.slice(0,8);
+  assert.equal(qualified.filter(r => r.acquisition_lane === "archive").length,129);
+  assert.equal(new Set(qualified.map(r=>r.source_domain)).size,1);
+
+  const makeEdition = async (inventory) => {
+    const bucket = setupStore();
+    // No HTTP or real bucket. The same 137 current proof objects back both
+    // snapshots. The only difference should be their article membership.
+    for (const row of qualified) {
+      const raw=JSON.stringify(h.proofs.get(row.id).proof.article);
+      const body=await bucket.put(readingKey(row.canonical_url),raw);
+      body.size=Buffer.byteLength(raw);
+    }
+    await bucket.put(PUBLISHED_READING_KEY, JSON.stringify({
+      ...f.snapshot, automated:true, item_count:inventory.length, items:inventory,
+    }));
+    return {DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true",CONTENT_BUCKET:bucket};
+  };
+  const narrow=await makeEdition(main), horizon=await makeEdition(qualified);
+  const rank = buildSectionItems("top_picks", qualified, {nowMs:at,preferredTopics:new Set(),profile:null});
+  const bodyDigest = row=>readingDigest(row.canonical_url);
+  const hidden=new Set(rank.slice(0,96).map(x=>bodyDigest(x.item)));
+  const page = async (env, cursor, mask, expect = 200) => {
+    let calls=0;
+    const rsp=await handleDiscoverSectionPage(new Request("https://local.invalid/v1/discover/sections/top_picks?user_id=test&limit=50&cursor="+encodeURIComponent(cursor)), "top_picks", env, undefined, async keys=>{
+      assert.equal(++calls,1);
+      const hashes=keys.split(",");
+      assert.ok(hashes.length<=96);
+      const denied=hashes.flatMap((k,i)=>mask.has(k)?[i]:[]);
+      return new Response(null,{status:204,headers:{"X-ReaderPod-Discover-Policy":"completed-v3","X-ReaderPod-Discover-Completed-V3":denied.join(",")||"-"}});
+    });
+    assert.equal(rsp.status,expect);
+    return rsp.json();
+  };
+  const collect=async (env,mask)=>{
+    const seen=new Set(), visited=new Set();
+    let cursor="0";
+    while(cursor) {
+      assert.ok(!visited.has(cursor) && visited.size<150);
+      visited.add(cursor);
+      const out=await page(env,cursor,mask);
+      for(const card of out.cards) {
+        assert.ok(!seen.has(card.canonical_url) && !mask.has(bodyDigest(card)));
+        seen.add(card.canonical_url);
+      }
+      cursor=out.next_cursor;
+    }
+    return seen;
+  };
+  const allURLs=xs=>new Set(xs.map(row=>row.canonical_url));
+  assert.deepEqual(await collect(narrow,new Set()),allURLs(main));
+  assert.deepEqual(await collect(horizon,new Set()),allURLs(qualified));
+  const sparse=await page(horizon,"0",hidden);
+  assert.deepEqual(sparse.cards,[]);
+  assert.equal(sparse.continuation_state,"scan");
+  assert.ok(sparse.next_cursor);
+  const unread=await collect(horizon,hidden);
+  assert.deepEqual(unread,allURLs(qualified.filter(x=>!hidden.has(bodyDigest(x)))));
+  assert.equal(unread.size,41);
+  const old=qualified[116];
+  assert.equal(await publishedReadingEventKey(narrow,old.canonical_url),null);
+  assert.equal(await publishedReadingEventKey(horizon,old.canonical_url),bodyDigest(old));
+  assert.deepEqual(h.ports.snapshot(),before);
+  h.approvals.delete(old.id);
+  const revoked=await projection();
+  assert.equal(revoked.length,136);
+  assert.ok(!revoked.find(r=>r.id===old.id));
+  // Never rely on the previous successful projection after a revocation.
+  const next=await makeEdition(revoked);
+  assert.equal(await publishedReadingEventKey(next,old.canonical_url), null);
+  assert.equal((await page(next,sparse.next_cursor,hidden,400)).code,"invalid_cursor");
+  const visible=await collect(next,hidden);
+  assert.ok(!visible.has(old.canonical_url));
+  let samples=0;
+  await assert.rejects(sealed(qualified.slice(0,4),{
+    ...ports, authorityStamp:async()=>++samples===1?stamp:readingDigest("new-policy"),
+  }),/inventory_authority_changed/);
+  assert.equal(samples,2);
+  await assert.rejects(sealed(qualified.slice(0,4),{
+    ...ports, authorityStamp:async()=>readingDigest("cut-over"),
+  }),/inventory_authority_changed/);
+  await assert.rejects(sealed(qualified.slice(0,4),{
+    ...ports, authorityStamp:async()=>{throw Error("offline");},
+  }),/offline/);
+  await assert.rejects(sealed(qualified.slice(0,65)), /invalid_inventory_window/);
+  let time=at;
+  let leaseChecks=0;
+  assert.deepEqual(await sealed(qualified.slice(0,4),{
+    ...ports, authorityStamp:async()=>{ if(++leaseChecks===2)time+=100000;return stamp; },
+  },()=>time),[]);
+  assert.equal(leaseChecks,2);
+  assert.equal(f.assessments.length,providerCalls);
+  assert.equal(f.calls.length+f.posts.length+f.tasks.length,0);
+  assert.deepEqual(h.ports.snapshot(),before);
+});
+
+function chartFixture() {
+  const source=CURATED_DISCOVER_SOURCES.find(row=>row.adapter==="apple_podcasts_episodes");
+  assert.ok(source);
+  const directory={
+    is_active:true,is_withdrawn:false,slug:source.slug, name:source.name, domain:source.domain, feed_url:source.feedUrl, adapter:source.adapter,
+    kind:source.kind, source_category:source.sourceCategory,
+  };
+  const episodes=parseApplePodcastsTopEpisodesJson({feed:{results:[{
+    id:"0123",name:"The science of observatories",kind:"podcast-episodes",
+    artistName:"Synthetic Interview",url:"https://podcasts.apple.com/us/podcast/test/id999?i=0123",releaseDate:now
+  }]}},source,now);
+  assert.equal(episodes.length,1);
+  for (const it of episodes) {
+    it.daily_feed_key = readingDigest(JSON.stringify([source.feedUrl, source.domain, source.adapter]));
+  }
+  return {directory,episodes};
+}
+
+async function podcastEdition(t) {
+  const f=await setup(t,[]);
+  const {directory,episodes}=chartFixture();
+  Object.assign(f.directory,directory);
+  const save = (rows=episodes,release=now) => f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
+    ...f.snapshot,items:rows,item_count:rows.length,automated:true,run_completed_at:release,podcast_sources_checked:true
+  }));
+  await save();
+  await f.bucket.put(base+"complete.json","{}");
+  const peek=async()=>{
+    const pending=[];
+    const out=await (await handleDiscoverSectionPage(
+      new Request("https://api.example/v1/discover/sections/top_picks"),"top_picks",f.env,
+      {waitUntil(job){pending.push(job);}}
+    )).json();
+    await Promise.all(pending);
+    const current=await f.read(PUBLISHED_READING_KEY);
+    return [current.items.length,out.cards.length];
+  };
+  return { f, save, peek, episode:episodes[0] };
+}
+
+test("D-A05 a podcast leaves both edition and reader shelves on source withdrawal",async t=>{
+  const {f,peek}=await podcastEdition(t);
+  const active=await peek();
+  const hydrated=f.tasks.map(task=>task.body.kind);
+  assert.ok(hydrated.every(kind=>["publisher_brand_enrich","author_enrich"].includes(kind)));
+  await scheduleDailyReading(f.env,clock("06:00"));
+  assert.deepEqual(await peek(),[1,1]);
+  f.directory.is_active=false;
+  f.directory.is_withdrawn=true;
+  await scheduleDailyReading(f.env,clock("07:00"));
+  const withdrawn=await peek();
+  assert.deepEqual(active,[1,1]);
+  assert.deepEqual(withdrawn,[0,0]);
+  assert.deepEqual(f.tasks.map(task=>task.body.kind),hydrated);
+  assert.equal(f.calls.length+f.posts.length,0);
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).podcast_item_count,0);
+});
+
+test("D-A05 episode age and the current canonical edition apply equally to server projections",async t=>{
+  const {f,save,peek,episode}=await podcastEdition(t);
+  const allows=await readingFilter(f.env);
+  assert.equal(allows(episode),true);
+  assert.equal(allows({...episode,url:"https://other.invalid"}),false);
+  assert.equal(allows({...episode,canonical_url:episode.canonical_url+"0"}),false);
+  assert.equal(allows({...episode,content_kind:"article"}),false);
+  await save([episode],aged(2));
+  assert.deepEqual(await peek(),[1,0]);
+  assert.equal((await readingFilter(f.env))(episode),false);
+  await save([episode],"bad");
+  assert.equal((await readingFilter(f.env))(episode),false);
+  await save([episode],aged(-1));
+  assert.equal((await readingFilter(f.env))(episode),false);
+  await save([]);
+  assert.equal((await readingFilter(f.env))(episode),false);
+  assert.equal(f.tasks.length+f.calls.length+f.posts.length,0);
+});
+
+test("D-A05 disabled, missing or conflicting authorities and invalid episode identity cannot survive recheck",async t=>{
+  const {f,save,peek,episode}=await podcastEdition(t);
+  const disabled={...f.directory,is_active:false};
+  const missing={...f.directory,slug:"other",feed_url:"https://other.invalid/feed"};
+  const retired={...f.directory,is_withdrawn:true,feed_url:f.directory.feed_url+"/"};
+  for(const entries of [[disabled],[missing],[retired,f.directory],[f.directory,retired]]){
+    f.directoryRows=entries;
+    await save();
+    await scheduleDailyReading(f.env,clock("06:00"));
+    assert.deepEqual(await peek(),[0,0]);
+  }
+  f.directoryRows=[f.directory];
+  for(const fields of [
+    {source_domain:"other.invalid"},{source_slug:"unrecognized"},
+    {rights_state:"blocked"}, {jev_triage_action:"suppress_from_discover"},
+    {canonical_url:"https://other.invalid/us/podcast/test/id999?i=0123"},
+  ]){
+    await save([{...episode,...fields}]);
+    await scheduleDailyReading(f.env,clock("06:00"));
+    assert.deepEqual(await peek(),[0,0]);
+  }
+  assert.equal(f.tasks.length+f.calls.length+f.posts.length,0);
+});
+
+for(const withdrawn of [false,true]){
+  test("D-A05 new edition keeps approved article independently of chart withdrawal="+withdrawn,async t=>{
+    const f=await setup(t,["free"]);
+    const {directory,episodes}=chartFixture();
+    f.directoryRows=[f.directory,directory];
+    f.items.push(...episodes);
+    await f.save();
+    // The source can be paused after collection or after selection.
+    const jobs=await startFree(f);
+    assert.equal(jobs.length,1);
+    directory.is_withdrawn=withdrawn;
+    for(const msg of jobs)await f.execute(msg.body);
+    await f.execute(cycle);
+    const release=await f.read(PUBLISHED_READING_KEY);
+    assert.equal(release.items.length,withdrawn?1:2);
+    assert.equal(release.podcast_item_count,withdrawn?0:1);
+    const allow=await readingFilter(f.env);
+    assert.equal(allow(f.items[0]),true);
+    assert.equal(allow(episodes[0]),!withdrawn);
+    assert.equal(f.posts.length,0);
+  });
+}
+
+test("D-A05 absent authority cannot refresh a podcast-only snapshot",async t=>{
+  const {f,peek}=await podcastEdition(t);
+  f.unavailable=true;
+  await scheduleDailyReading(f.env,clock("06:00"));
+  assert.deepEqual(await peek(),[0,0]);
+  assert.equal(f.tasks.length+f.calls.length+f.posts.length,0);
+});
+
+test("D-A05 old edition requires positive source recheck without refreshing its original expiry",async t=>{
+  const {f,peek,episode}=await podcastEdition(t);
+  const release=aged(.92);
+  await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
+    ...f.snapshot,items:[episode],automated:true,run_completed_at:release,item_count:1
+  }));
+  assert.deepEqual(await peek(),[1,0]);
+  await scheduleDailyReading(f.env,clock("08:00"));
+  assert.deepEqual(await peek(),[1,1]);
+  const verified=await f.read(PUBLISHED_READING_KEY);
+  assert.equal(verified.podcast_sources_checked,true);
+  assert.equal(verified.run_completed_at,release);
+});
+
+test("D-A05 a missing public projection cannot leave a phantom episode count",async t=>{
+  const {f,save}=await podcastEdition(t);
+  const list=f.bucket.list;
+  const fetchFeed=()=>handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
+  f.bucket.list=async()=>{throw Error("offline fixture");};
+  const missing=await fetchFeed();
+  assert.equal(missing.status,503);
+  assert.equal(missing.headers.get("Cache-Control"),"private, no-store");
+  assert.deepEqual(await missing.json(),{code:"discover_selection_unavailable"});
+  f.bucket.list=list;
+  const restored=await fetchFeed();
+  assert.equal(restored.status,200);
+  assert.equal((await restored.json()).podcast_item_count,1);
+  await save([]);
+  const present=await fetchFeed();
+  assert.equal(present.status,200);
+  const feed=await present.json();
+  assert.equal(feed.item_count,0);
+  assert.equal(feed.podcast_item_count,0);
+  assert.deepEqual(feed.sections.flatMap(section=>section.cards),[]);
+});
+
+function arrivalFixture(size, reversed = false) {
+  const items = Array.from({ length: size }, (_, i) => {
+    const date = new Date(Date.now() - (i + 1) * 60_000).toUTCString();
+    return `<item><title>How observatories collect radio signals case ${i}</title>` +
+      `<link>https://${site}/p/radio-${i}</link><pubDate>${date}</pubDate>` +
+      "<dc:creator>Jamie Doe</dc:creator><description>Radio astronomy measurements.</description></item>";
+  });
+  const entries = (reversed ? items.reverse() : items).join("");
+  return new Response('<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">' +
+    '<channel><title>Starlight</title>' + entries + "</channel></rss>", {
+    headers: { etag: reversed ? '"B"' : '"A"', "content-type": "application/rss+xml" },
+  });
+}
+
+async function setupArrivals(t, size) {
+  t.mock.timers.enable({ apis: ["Date"], now: clock("04:00").getTime() });
+  const f = await setup(t, []);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS = "true";
+  f.channels = [channel()];
+  f.validators = [];
+  f.known = new Set();
+  f.sent = [];
+  f.poll = (_url, init) => {
+    const tag = init.headers.get("if-none-match");
+    f.validators.push(tag);
+    return tag ? new Response(null, { status: 304 }) : arrivalFixture(size);
+  };
+  f.arrivals = body => {
+    const before = f.known.size;
+    assert.ok(body.items.length > 0 && body.items.length <= 10);
+    f.sent.push(body.items.map(i => i.canonical_url));
+    for (const row of body.items) {
+      assert.deepEqual(Object.keys(row).sort(), ["author_name","canonical_url","published_at","summary","title"]);
+      assert.equal(row.author_name, "Jamie Doe");
+      f.known.add(row.canonical_url);
+    }
+    const accepted = f.known.size - before;
+    return Response.json({ accepted, skipped: body.items.length - accepted });
+  };
+  await scheduleDailyReading(f.env, clock("04:00"));
+  f.cursorKey = "discover/author-feed-state/v1/" + f.tasks[0].body.digest;
+  await f.execute(f.tasks.shift().body);
+  assert.equal(f.validators.length, 1);
+  assert.equal(f.sent.length, 0);
+  assert.equal((await f.read(f.cursorKey)).pending.cursor, 0);
+  assert.equal(f.tasks.length, 1);
+  assert.equal(f.tasks[0].delaySeconds, 2);
+  return f;
+}
+
+test("complete intake across POST, parser and shard boundaries, one conditional poll next day", async t => {
+  const f = await setupArrivals(t, 1001);
+  await f.execute(f.tasks.shift().body);
+  assert.equal(f.known.size, 10);
+  assert.equal(f.tasks.length, 1);
+  assert.deepEqual(Object.keys(f.tasks[0].body).sort(), ["day", "digest", "kind"]);
+  assert.equal((await f.read(f.cursorKey)).pending.cursor, 10);
+  assert.equal((await f.read(f.cursorKey)).etag, undefined);
+  await f.drain();
+  await scheduleDailyReading(f.env, clock("04:15"));
+  assert.equal(f.known.size, 1001);
+  assert.equal(f.sent.length, 101);
+  assert.equal(f.sent.at(-1).length, 1);
+  assert.equal((await f.read(base + "author-summary.json")).accepted, 1001);
+  assert.equal((await f.read(f.cursorKey)).etag, '"A"');
+  assert.equal((await f.read(f.cursorKey)).pending, undefined);
+  t.mock.timers.tick(86400_000);
+  await scheduleDailyReading(f.env, new Date());
+  await f.drain();
+  assert.deepEqual(f.validators, [null, '"A"']);
+  assert.equal(f.sent.length, 101);
+  assert.equal(f.posts.length, 0);
+});
+
+test("lost ACK, malformed count and conditional write conflict retry only the immutable pending batch", async t => {
+  const f = await setupArrivals(t, 23);
+  await f.execute(f.tasks.shift().body);
+  const continuation = f.tasks.shift().body;
+  f.poll = () => assert.fail("must not re-poll a changed representation while one is pending");
+  const append = f.arrivals;
+  f.arrivals = body => { append(body); throw new Error("lost_ack"); };
+  await assert.rejects(f.execute(continuation), /lost_ack/);
+  assert.equal(f.known.size, 20);
+  assert.equal((await f.read(f.cursorKey)).pending.cursor, 10);
+  f.arrivals = () => Response.json({ accepted: 0, skipped: 9 });
+  await assert.rejects(f.execute(continuation), /invalid_author_ack/);
+  assert.equal((await f.read(f.cursorKey)).pending.cursor, 10);
+  f.arrivals = append;
+  const put = f.bucket.put;
+  f.bucket.put = (key, ...rest) => key === f.cursorKey ? null : put(key, ...rest);
+  await assert.rejects(f.execute(continuation), /author_checkpoint_race/);
+  assert.equal((await f.read(f.cursorKey)).pending.cursor, 10);
+  f.bucket.put = put;
+  await f.execute(continuation);
+  await f.drain();
+  assert.equal(f.known.size, 23);
+  assert.deepEqual(f.sent[1], f.sent[2]);
+  assert.deepEqual(f.sent[1], f.sent[3]);
+  assert.equal((await f.read(f.cursorKey)).etag, '"A"');
+  assert.deepEqual((await f.read(f.cursorKey)).finished.result, { outcome: "processed", accepted: 13, skipped: 10 });
+});
+
+test("restart drains the previous captured window before reading a new, reordered representation", async t => {
+  const f = await setupArrivals(t, 21);
+  await f.execute(f.tasks.shift().body);
+  const prior = f.tasks.shift().body;
+  assert.equal((await f.read(f.cursorKey)).pending.cursor, 10);
+  t.mock.timers.tick(86400_000);
+  await f.execute(prior);
+  f.poll = (_url, init) => {
+    assert.equal(f.known.size, 21);
+    assert.equal(init.headers.get("if-none-match"), '"A"');
+    f.validators.push('"A"');
+    return arrivalFixture(22, true);
+  };
+  await scheduleDailyReading(f.env, new Date());
+  await f.drain();
+  assert.deepEqual(f.validators, [null, '"A"']);
+  assert.equal(f.known.size, 22);
+  assert.equal((await f.read(f.cursorKey)).etag, '"B"');
+  assert.equal((await f.read(f.cursorKey)).pending, undefined);
+});
+
+test("the authoritative source can be withdrawn between batches; an incomplete receipt is not reusable", async t => {
+  const f = await setupArrivals(t, 35);
+  await f.execute(f.tasks.shift().body);
+  f.arrivals = () => new Response(null, { status: 409 });
+  await f.drain();
+  const result = await f.read(f.cursorKey);
+  assert.equal(result.finished.result.outcome, "inactive");
+  assert.equal(result.etag, undefined);
+  assert.equal(result.pending, undefined);
+  assert.equal(f.known.size, 10);
+  assert.equal(f.posts.length, 0);
+});
+
+test("a failed handoff and a missing private shard cannot masquerade as complete", async t => {
+  const f = await setupArrivals(t, 11);
+  const first = f.tasks.shift().body;
+  const send = f.env.IMPORT_QUEUE.send;
+  f.env.IMPORT_QUEUE.send = async () => { throw new Error("handoff_lost"); };
+  await assert.rejects(f.execute(first), /handoff_lost/);
+  f.env.IMPORT_QUEUE.send = send;
+  const checkpoint = await f.read(f.cursorKey);
+  assert.equal(checkpoint.pending.cursor, 10);
+  const get = f.bucket.get;
+  f.bucket.get = key => key.includes("/author-input/") ? null : get(key);
+  await assert.rejects(f.execute(first), /invalid_author_input/);
+  assert.deepEqual(await f.read(f.cursorKey), checkpoint);
+  f.bucket.get = get;
+  await Promise.all([f.execute(first), f.execute(first)]);
+  assert.equal(f.known.size, 11);
+  assert.equal(f.sent.length, 2);
+  assert.equal((await f.read(f.cursorKey)).etag, '"A"');
+  assert.equal(f.validators.length, 1);
+});
+
+test("directory aliases cannot revive a veto or collapse distinct authorized endpoints", async t => {
+  const { mergeDiscoverSourceDirectories, normalizeDiscoverDirectoryFeedKey } = await import("../discover.ts");
+  const { fetchDiscoverCatalogSourceStates } = await import("../discover-catalog-sync.ts");
+  const { activeReadingSources } = await import("../reading-catalog.ts");
+  const f = await setup(t, []);
+  const row = (path,slug) => ({ ...f.directory, feed_url: "https://" + site + path, slug,
+    kind:"publisher", adapter:"rss", source_category:"traditional_media", daily_candidate_budget:1 });
+  const first = row("/CasePath","first"), other = row("/casepath","other");
+  const alias = row("/CasePath/","alias");
+  const deny = { ...alias, is_active:false, is_withdrawn:true };
+  assert.equal(normalizeDiscoverDirectoryFeedKey(first.feed_url),normalizeDiscoverDirectoryFeedKey(alias.feed_url));
+  assert.equal(normalizeDiscoverDirectoryFeedKey("https://" + site.toUpperCase() + "/CasePath#notes"),first.feed_url);
+  assert.notEqual(normalizeDiscoverDirectoryFeedKey(first.feed_url),normalizeDiscoverDirectoryFeedKey(other.feed_url));
+  assert.notEqual(normalizeDiscoverDirectoryFeedKey(first.feed_url + "?edition=a"),
+    normalizeDiscoverDirectoryFeedKey(first.feed_url + "?edition=A"));
+  for (const rows of [[first,other],[deny,first,other],[other,first,deny]]) {
+    f.directoryRows = rows;
+    const states = await fetchDiscoverCatalogSourceStates(f.env);
+    const sources = mergeDiscoverSourceDirectories([],rows);
+    const active = await activeReadingSources(f.env);
+    assert.equal(states.size,2);
+    const permitted = rows.length === 2;
+    assert.equal(states.get(first.feed_url).is_active,permitted);
+    assert.equal(states.get(other.feed_url).is_active,true);
+    assert.equal(sources.length,2);
+    const one = sources.find(s=>normalizeDiscoverDirectoryFeedKey(s.feedUrl)===first.feed_url);
+    const two = sources.find(s=>s.feedUrl===other.feed_url);
+    assert.notEqual(one.slug,two.slug);
+    const bind = s=>readingDigest(JSON.stringify([normalizeDiscoverDirectoryFeedKey(s.feedUrl),s.domain,s.adapter]));
+    assert.equal(active(article("first",{source_slug:one.slug,daily_feed_key:bind(one)})),permitted);
+    assert.equal(active(article("other",{source_slug:two.slug,daily_feed_key:bind(two)})),true);
+    assert.equal(active(article("alias",{source_slug:two.slug,daily_feed_key:bind(one)})),false);
+    assert.equal(active(article("legacy",{source_slug:first.slug})),false);
+  }
+  const legacy = { domain:site, feedUrl:first.feed_url, slug:"embedded", qualityWeight:1, topics:[],
+    kind:"publisher", typicalReadMinutes:5, adapter:"rss", isActive:false };
+  assert.ok(mergeDiscoverSourceDirectories([legacy],[other]).every(s=>!s.isActive));
+  assert.ok(mergeDiscoverSourceDirectories([{...legacy,isActive:true,adapter:"publication_index"}],[other])
+    .every(s=>!s.isActive));
+  assert.ok(mergeDiscoverSourceDirectories([{...legacy,isActive:true}],[deny]).every(s=>!s.isActive));
+});
+
+test("a reused slug cannot carry a sibling validator, title or approval", async t => {
+  const f = await setup(t, []);
+  const first = { ...f.directory, feed_url:"https://" + site + "/CasePath", adapter:"rss",
+    kind:"publisher", source_category:"traditional_media", daily_candidate_budget:1 };
+  const second = { ...first, feed_url:"https://" + site + "/casepath" };
+  f.channels = [first,second];
+  const validators = [];
+  const old = {etag:'"prior"',platformChecked:true,lastModified:"Mon, 30 Nov 2026 08:00:00 GMT"};
+  await f.bucket.put("discover/source-state/v1.json",JSON.stringify({journal:old}));
+  f.poll = (url,init) => {
+    const h = new Headers(init.headers);
+    validators.push([h.get("if-none-match"),h.get("if-modified-since")]);
+    if (url === second.feed_url) return new Response(null,{status:503});
+    if (h.has("if-none-match")) return new Response(null,{status:304});
+    const a = article("first");
+    const xml = "<rss version='2.0'><channel><title>Journal</title><item><title>" + a.title +
+      "</title><link>" + a.canonical_url + "</link><description>" + a.summary +
+      "</description><pubDate>"+ new Date().toUTCString() + "</pubDate></item></channel></rss>";
+    return new Response(xml, {headers:{etag:'"one"', "last-modified":old.lastModified, "content-type":"application/rss+xml"}});
+  };
+  const poll = () => refreshDiscoverCatalog(f.env,undefined,undefined,{dailyRunDate:day});
+  f.directoryRows = [first];
+  assert.equal((await poll()).items.length,1);
+  assert.equal((await poll()).items.length,1);
+  f.directoryRows = [second];
+  const failed = await poll();
+  assert.deepEqual(validators,[[null,null],['"one"',old.lastModified],[null,null]]);
+  assert.deepEqual(failed.items,[]);
+  assert.ok(failed.failed_sources.includes("journal"));
+  // A separate state object may have been lost after the catalog was written.
+  await f.bucket.delete("discover/source-state/v1.json");
+  const missing = await poll();
+  assert.deepEqual(validators.at(-1),[null,null]);
+  assert.deepEqual(missing.items,[]);
+  assert.ok(missing.failed_sources.includes("journal"));
+});
+
+for(const mode of ["steady","withdrawn","rebound","blocked","fragment"])test("daily acquisition binds the approved endpoint: "+mode,async t=>{
+ const f=await setup(t,[]);
+ f.env.DISCOVER_DAILY_AUTHOR_RSS="false";
+ await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
+ rssFixture(f);
+ await scheduleDailyReading(f.env,clock());
+ const i=f.tasks.findIndex(t=>t.body.kind==='discover_cycle');assert.ok(i>=0);
+ const [{body}]=f.tasks.splice(i,1);
+ await f.execute(body,1);
+ const planned=await f.read(base+"selection.json");
+ assert.equal(planned.items.length,2);
+ assert.ok(f.tasks.some(t=>t.body.kind==="discover_acquire"));
+ if(mode==="fragment")f.directory.feed_url+="#title";
+ if(mode==="withdrawn")f.directory.is_withdrawn=true;
+ if(mode==="rebound")f.directory.feed_url="https://"+site+"/Elsewhere";
+ if(mode==="blocked")f.directory.is_active=false;
+ await f.drain();
+ const report=await f.read(base+"complete.json");
+ const allowed=mode==="steady" || mode==="fragment";
+ assert.equal(report.selected,2);
+ if(allowed){
+   const response=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
+   const feed=await response.json();
+   assert.equal(feed.item_count,2);
+   assert.ok(!JSON.stringify(feed).includes("daily_feed_key"));
+   assert.ok(!JSON.stringify(feed).includes(planned.items[0].daily_feed_key));
+ }
+ assert.deepEqual([f.calls.length,f.posts.length,report.published.articles],allowed?[3,1,2]:[0,0,0]);
+});
+test("implicit origin entry: withdrawal while response pending",async t=>{
+  const f=await setup(t,[]);
+  await f.bucket.delete([marker,DISCOVER_CATALOG_R2_KEY]);
+  f.env.DISCOVER_DAILY_AUTHOR_RSS="false";
+  rssFixture(f);
+  f.origin=(url)=>{f.directory.is_withdrawn=true;return new Response(html(true),{headers:{"content-type":"text/html"}})};
+  await scheduleDailyReading(f.env,clock());
+  await f.drain();
+  const report=await f.read(base+"complete.json");
+  assert.deepEqual([report.free.saved??0,f.calls.length,report.published.articles,f.posts.length],[0,1,0,0]);
+});
+test("the paid handoff does not inherit a replaced feed's same domain and slug",async t=>{
+  const f=await setup(t,["free","render"]);
+  const [{body}]=await startPaid(f);
+  f.directory.feed_url="https://"+site+"/Elsewhere";
+  const before=f.calls.length;
+  await f.execute(body);
+  await f.execute(cycle);
+  assert.equal(f.calls.length,before);
+  assert.equal(f.posts.length,0);
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).items.length,0);
+  assert.equal((await f.read(base+"complete.json")).recovery.eligibility_changed,1);
+});
+
+test("a failed enrollment lookup cannot authorise a request or permanently close its job",async t=>{
+  const f=await setup(t,["free"]);
+  const [{body}]=await startFree(f);
+  f.unavailable=true;
+  await assert.rejects(()=>f.execute(body),/reading_sources_unavailable/);
+  assert.equal(f.calls.length+f.posts.length,0);
+  f.unavailable=false;
+  await f.execute(body,2);
+  await f.execute(cycle);
+  assert.equal(f.calls.length,1);
+  assert.equal((await f.read(base+"complete.json")).published.articles,1);
+});
+
+test("no reconstructed grants for legacy rows without feed proof",async t=>{
+  const f=await setup(t,["free"]);
+  delete f.items[0].daily_feed_key;
+  await f.save();
+  await f.execute(cycle);
+  await f.drain();
+  assert.equal(f.calls.length+f.posts.length,0);
+  assert.equal((await f.read(base+"complete.json")).published.articles,0);
+});
+
+test("historical picks must still have the same active catalog identity at execution",async t=>{
+  const f=await setup(t,["free"]);
+  f.history.priority.push(article("history",{published_at:"2020-03-04T00:00:00Z"}));
+  const jobs=await startFree(f);
+  assert.equal(jobs.length,2);
+  f.history.priority=[];
+  for(const {body} of jobs) await f.execute(body);
+  await f.execute(cycle);
+  assert.deepEqual(f.calls,[f.items[0].canonical_url]);
+  assert.equal(f.posts.length,0);
+  assert.equal((await f.read(base+"complete.json")).published.articles,1);
+});
+
+for(const step of ["redirect", "reservation", "confirm", "normal"])
+test("every distinct outgoing acquisition rechecks the same enrollment: "+step,async t=>{
+  const f=await setup(t,[step==="confirm"?"marked":step==="reservation"?"render":"free"]);
+  if(step==="redirect" || step==="normal"){
+    f.origin=url=>{
+      if(!url.endsWith("/")){
+        if(step==="redirect")f.directory.is_withdrawn=true;
+        return new Response(null,{status:301,headers:{location:url+"/"}});
+      }
+      return new Response(html(true),{headers:{"content-type":"text/html"}});
+    };
+  }
+  if(step==="reservation"){
+    const put=f.bucket.put.bind(f.bucket);
+    f.bucket.put=async (key,...rest)=>{
+      const result=await put(key,...rest);
+      if(key===plans+"reservations.json")f.directory.is_withdrawn=true;
+      return result;
+    };
+  }
+  if(step==="confirm"){
+    f.scrape=url=>{
+      f.directory.is_withdrawn=true;
+      return Response.json({success:true,data:{metadata:{sourceURL:url,url,statusCode:200},rawHtml:html(true)}});
+    };
+  }
+  await f.start();await f.drain();
+  const report=await f.read(base+"complete.json");
+  const expected={redirect:[1,0,0], reservation:[2,0,0], confirm:[2,1,0], normal:[2,0,1]};
+  assert.deepEqual([f.calls.length,f.posts.length,report.published.articles],expected[step]);
+  if(step==="reservation")assert.equal((await f.read(plans+"reservations.json")).length,1);
+});
+
+// Model the direct R2 binding, not an HTTP cache: a conditional miss
+// returns metadata only. Report body bytes handed to the Worker, not a
+// billed transfer estimate. Directory and RSS-only facts stay independent.
+function measuredRawCatalog(f) {
+  const stats={gets:0, bodies:0, metadata:0, bytes:0, lastSize:0};
+  const get=f.bucket.get.bind(f.bucket);
+  f.bucket.get=async(key,options)=>{
+    const stored=await get(key,options);
+    if(key!==DISCOVER_CATALOG_R2_KEY)return stored;
+    stats.gets++;
+    if(!stored)return null;
+    const bytes=Buffer.from(await stored.text());
+    const etag=createHash("md5").update(bytes).digest("hex");
+    const version="upload-"+stored.etag;
+    const meta={key,version,etag,httpEtag:'"'+etag+'"',size:bytes.length,uploaded:stored.uploaded};
+    if(f.forceWeak)meta.httpEtag='W/"'+etag+'"';
+    stats.lastSize=bytes.length;
+    if(options?.onlyIf?.etagDoesNotMatch===etag){
+      stats.metadata++;
+      return f.onMetadata?f.onMetadata(meta):meta;
+    }
+    stats.bytes+=bytes.length;stats.bodies++;
+    return {...stored,...meta};
+  };
+  return stats;
+}
+
+for(const mode of ["same","new-deny","directory-withdrawn","alias-veto","feed-only","expired",
+  "missing","new-version","wrong-key","weak","missing-version","wrong-size","partial","failed",
+  "bare-304","cached-directory","malformed-alias","unrecognized-version","weaker-origin"])
+test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
+  const f=await setup(t,["free"]);
+  const [{body}]=await startFree(f);
+  if(mode==="expired"){
+    f.snapshot.run_completed_at=new Date(Date.now()-READING_TTL+5000).toISOString();
+    await f.save();
+  }
+  const stats=measuredRawCatalog(f);
+  if(mode==="weaker-origin")f.forceWeak=true;
+  let directoryCalls=0;
+  const orig=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",(input,init)=>{
+    if(!String(input).endsWith("/catalog/source-directory"))return orig(input,init);
+    directoryCalls++;
+    assert.equal(init.cache,"no-store");
+    assert.equal(init.redirect,"manual");
+    assert.equal(init.headers["Cache-Control"],"no-store, no-cache");
+    if(directoryCalls>1){
+      if(mode==="bare-304")return new Response(null,{status:304});
+      if(mode==="cached-directory")return Response.json({sources:[f.directory]},
+        {headers:{"Age":"1","CF-Cache-Status":"HIT"}});
+    }
+    return orig(input,init);
+  });
+  f.origin=async()=>{
+    if(mode==="new-deny"){
+      f.items[0].jev_triage_action="suppress_from_discover";
+      await f.save();
+    }
+    if(mode==="directory-withdrawn")f.directory.is_withdrawn=true;
+    if(mode==="alias-veto" || mode==="malformed-alias")f.directoryRows=[f.directory,{
+      ...f.directory,feed_url:f.directory.feed_url+"#alias",slug:mode==="alias-veto"?"veto":"",is_active:false}];
+    if(mode==="feed-only")await f.bucket.put("discover/rss-only/v1.json",JSON.stringify([site]));
+    if(mode==="missing")await f.bucket.delete(DISCOVER_CATALOG_R2_KEY);
+    if(mode==="new-version")await f.save(); // Same body / ETag, different upload.
+    f.onMetadata=m=>{
+      if(mode==="wrong-key")return {...m,key:"other"};
+      if(mode==="weak")return {...m,httpEtag:"W/"+m.httpEtag};
+      if(mode==="missing-version")return {...m,version:undefined};
+      if(mode==="wrong-size")return {...m,size:m.size+1};
+      if(mode==="partial")return {...m,range:{offset:0,length:2}};
+      if(mode==="failed")throw new Error("metadata_unavailable");
+      if(mode==="unrecognized-version")return {...m,version:" "};
+      return m;
+    };
+    if(mode==="expired"){
+      const later=Date.now()+6000;
+      t.mock.method(Date,"now",()=>later);
+    }
+    return new Response(html(true),{headers:{"content-type":"text/html"}});
+  };
+  const denied=["directory-withdrawn","alias-veto","feed-only","new-deny"].includes(mode);
+  const allowed=["same","weaker-origin"].includes(mode);
+  if(denied || allowed)await f.execute(body);
+  else await assert.rejects(f.execute(body),/reading_catalog_not_current|reading_sources_unavailable|metadata_unavailable/);
+  assert.equal(f.calls.length,1);
+  assert.equal(f.posts.length,0);
+  assert.equal(!!await f.read(readingKey(f.items[0].canonical_url)),allowed);
+  const bodies=mode==="new-deny" || mode==="weaker-origin"?2:1;
+  assert.equal(stats.bodies,bodies);
+  if(mode==="same" || mode==="weaker-origin"){
+    assert.equal(stats.gets,2);
+    assert.equal(directoryCalls,2);
+    assert.equal(stats.bytes,bodies*stats.lastSize);
+    assert.equal(stats.metadata,2-bodies);
+  }
+  if(mode==="alias-veto" || mode==="directory-withdrawn")assert.equal(stats.metadata,1);
+});
+
+test("the hourly revoke after an approved acquisition reaches feed, Top Picks and direct reading together",async t=>{
+  const f=await setup(t,["free","render"]);
+  const measured=measuredRawCatalog(f);
+  await f.start();await f.drain();
+  assert.ok(measured.metadata>0);
+  async function result(){
+    const req=path=>worker.fetch(new Request("https://local.invalid/v1/discover/"+path),f.env,context);
+    const home=await req("feed"), top=await req("sections/top_picks?limit=4");
+    const link=await handleWebExtract(new Request("https://api.example/v1/extract",{method:"POST",body:JSON.stringify({
+      context:"discover",url:f.items[0].canonical_url})}),f.env);
+    return [home.status,(await home.json()).item_count,top.status,(await top.json()).cards.length,link.status];
+  }
+  assert.deepEqual(await result(),[200,2,200,2,200]);
+  const before=[f.calls.length,f.posts.length];
+  f.directoryRows=[f.directory,{...f.directory,feed_url:f.directory.feed_url+"#retired",slug:"retired",is_active:false}];
+  await scheduleDailyReading(f.env,clock("06:00"));
+  assert.deepEqual(await result(),[200,0,200,0,404]);
+  assert.deepEqual([f.calls.length,f.posts.length],before);
+});
+
+test("publisher receipt in scheduled collection: no 304 from old ETag, resume exact source, never assess the backlog", async t=>{
+  const {publisherObserver,observeNext} = await import("../publisher-observations.ts");
+  const f=await setup(t,[]);
+  Object.assign(f.directory,{adapter:"rss",topics:["science"],kind:"publisher",daily_candidate_budget:10,source_category:"traditional_media"});
+  const scope={source_id:"76b19564-3f2f-4d95-b262-2ac82092d7c3",domain:site,revision:readingDigest("journal-enrolled"),
+    feed_url:f.directory.feed_url,display_scope:"metadata_and_excerpt"};
+  const grant={scope,rssOnly:new Set()};
+  const lastModified="Thu, 01 Oct 2026 12:00:00 GMT";
+  const old={etag:'"A"',lastModified,platformChecked:true};
+  await f.bucket.put("discover/source-state/v1.json",JSON.stringify({journal:old}));
+  let state={current:0,receipt:old}, source;
+  const shots=[], consumed=new Set();
+  const owner={
+    async load(s){if(s.feedUrl!==scope.feed_url)return null;source=s;return {grant,...state};},
+    async stage(version,pending,chunks,dailyKey){
+      assert.equal(version,state.current);assert.ok(!state.pending);
+      state={current:version+1,pending,chunks};shots.push(structuredClone(state));
+      if(consumed.has(dailyKey))return "metadata_only";
+      consumed.add(dailyKey);return "sample";
+    }
+  };
+  const requests=[];
+  let revision="A", unchanged=false;
+  const ids=Array.from({length:51},(_,i)=>"story-"+String(i).padStart(4,"0"));
+  const wire=keys=>"<rss version='2.0'><channel><title>Journal</title>"+keys.map(key=>{
+    const a=article(key);return "<item><title>"+a.title+"</title><link>"+a.canonical_url+"</link><description>"+
+    a.summary+"</description><pubDate>Sun, 01 Oct 2023 12:00:00 GMT</pubDate></item>";
+  }).join("")+"</channel></rss>";
+  f.feed=init=>{
+    const h=new Headers(init.headers);
+    requests.push([h.get("if-none-match"),h.get("if-modified-since")]);
+    if (unchanged || (revision==="A" && requests.at(-1).some(Boolean)))return new Response(null,{status:304});
+    const keys=revision==="A"?ids:[...ids].reverse();
+    return new Response(wire(keys),{headers:{etag:'"'+revision+'"',"last-modified":lastModified,"content-type":"application/rss+xml"}});
+  };
+  const refresh=()=>refreshDiscoverCatalog(f.env,undefined,undefined,{
+    dailyRunDate:day,observer:publisherObserver(f.env,owner)
+  });
+  const result=await refresh();
+  assert.deepEqual(requests,[[null,null]]);
+  const legacyState = (await f.read("discover/source-state/v1.json"))?.journal;
+  assert.equal(legacyState?.etag,undefined);
+  assert.equal(legacyState?.lastModified,undefined);
+  assert.equal(result.daily_candidate_count,10,JSON.stringify(result.failed_sources));
+  assert.equal(state.pending.manifest.count,51);
+  const assessed=()=>f.assessments.flatMap(s=>Object.values(s.articles).map(a=>a.title));
+  assert.equal(assessed().length,10);
+  const inbox=new Set();
+  const hydrate=async(drop=false)=>{
+    const {pending,chunks,current}=state;
+    const receipt=await observeNext(f.env,source,grant,pending,chunks[pending.page],async raw=>{
+      const {items}=JSON.parse(raw);
+      items.forEach(x=>inbox.add(x.canonical_url));if(drop)throw Error("lost ACK");
+      return {digest:readingDigest(raw),received:items.length,source_id:scope.source_id,revision:scope.revision};
+    });
+    assert.equal(state.current,current);
+    if(receipt.kind==="advance")state={chunks,pending:receipt.pending,current:current+1};
+    else {assert.equal(receipt.kind,"complete");state={receipt:receipt.receipt,current:current+1};}
+  };
+  await hydrate();
+  await assert.rejects(hydrate(true));
+  assert.equal(inbox.size,50);
+  state=JSON.parse(JSON.stringify(state));
+  revision="B";
+  // No fetch or second ten-item assessment while a previous immutable body is pending.
+  await refresh();
+  assert.equal(requests.length,1);assert.equal(assessed().length,10);
+  await hydrate();await hydrate();assert.equal(inbox.size,51);
+  unchanged=true;
+  await refresh();
+  assert.deepEqual(requests.at(-1),[old.etag,old.lastModified]);assert.equal(assessed().length,10);
+  unchanged=false;
+  await refresh();
+  assert.equal(shots.length,2);
+  assert.deepEqual(shots[0].chunks,shots[1].chunks);
+  assert.equal(state.pending.page,0);
+  while(state.pending)await hydrate();
+  assert.equal(inbox.size,51);
+  assert.equal(assessed().length,10);assert.equal(new Set(assessed()).size,10);
+  assert.equal(consumed.size,1);
+  assert.equal(f.posts.length,0);
+  assert.equal(f.calls.length,0);
+  const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent("full:"+day)+".json");
+  assert.equal(outbox.captured_items.length,10);
 });

@@ -28,12 +28,14 @@ from apps.audio.models import (
 from apps.extraction.locators import LOCATOR_ANY_RE as LOCATOR_ID_RE
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.reading import apply_reading_change
 from apps.library.storage import (
     TenantIsolationError,
     article_content_repo,
     assert_can_read_article,
     content_store,
 )
+from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
 
 NON_SPOKEN_BLOCK_TYPES = frozenset({"cover", "video", "image", "divider"})
 
@@ -1109,23 +1111,35 @@ def list_notebook_entries(
     return page, next_cursor
 
 
+@transaction.atomic
 def update_reading_progress(
     *,
     user: UserProfile,
     library_item_id: UUID,
     progress_locator_id: str,
     progress_ratio: float,
+    read_revision: int | None = None,
     audio_track_id: UUID | None = None,
     audio_offset_ms: int | None = None,
 ) -> tuple[LibraryItem, int | None]:
     validate_locator_id(progress_locator_id)
-    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    lock_change_stream(user)
+    item = LibraryItem.objects.select_for_update().filter(id=library_item_id, user=user).first()
     if item is None:
         raise AudioNotFoundError("Library item not found.")
 
-    item.progress_locator_id = progress_locator_id
-    item.progress_ratio = progress_ratio
-    item.save(update_fields=["progress_locator_id", "progress_ratio"])
+    before = reading_projection(item)
+    fields = apply_reading_change(
+        item,
+        {
+            "progress_locator_id": progress_locator_id,
+            "progress_ratio": progress_ratio,
+            "read_revision": read_revision,
+        },
+        positional=True,
+    )
+    item.save(update_fields=fields)
+    append_direct_progress(item, before)
 
     if audio_offset_ms is not None or audio_track_id is not None:
         queue_item = AudioPlaybackQueueItem.objects.filter(user=user, library_item=item).first()

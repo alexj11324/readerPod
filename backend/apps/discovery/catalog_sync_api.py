@@ -35,7 +35,12 @@ from apps.discovery.models import (
     DiscoverDailyRunLedger,
     DiscoverySource,
 )
-from apps.discovery.public_metadata import feed_identity_key, public_host, publisher_domain
+from apps.discovery.public_metadata import (
+    directory_feed_key,
+    feed_identity_key,
+    public_host,
+    publisher_domain,
+)
 from apps.discovery.reading_candidates import (
     ReadingCandidatePage,
     ReadingCandidateRequest,
@@ -55,11 +60,13 @@ from apps.discovery.service import (
     normalize_topics,
 )
 from apps.discovery.slugs import author_slug
+from apps.discovery.viewport_history_api import router as viewport_history_router
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
 from apps.library.api import ErrorResponseSchema
 from apps.library.models import CanonicalArticle
 
 router = Router(tags=["discovery-catalog-sync"])
+router.add_router("", viewport_history_router)
 logger = logging.getLogger(__name__)
 
 MAX_CATALOG_SYNC_BATCH = 100
@@ -565,13 +572,17 @@ def _polling_sources(*, lifecycle_only: bool = False) -> Iterator[DiscoverySourc
 )
 def get_discover_catalog_source_directory(request: Any):
     """Expose PostgreSQL's operator-controlled source directory as the Edge polling projection."""
-    authors_by_domain_feed: dict[str, dict[str, AuthorProfile]] = {}
+    authors_by_domain_feed: dict[str, dict[str, AuthorProfile | None]] = {}
 
     def remember_author_feed(author: AuthorProfile, feed_url: str) -> None:
         domain = normalize_domain(author.primary_domain)
-        feed_key = feed_identity_key(feed_url)
+        feed_key = directory_feed_key(feed_url)
         if domain and feed_key:
-            authors_by_domain_feed.setdefault(domain, {}).setdefault(feed_key, author)
+            claims = authors_by_domain_feed.setdefault(domain, {})
+            prior = claims.setdefault(feed_key, author)
+            if prior and prior.pk != author.pk:
+                # A colliding exact claim is not a verified default byline.
+                claims[feed_key] = None
 
     # Index once, avoiding both a catalog-sized IN clause and a scan per alias.
     authors = AuthorProfile.objects.exclude(primary_domain="").only("id", "display_name", "primary_domain", "feed_url")
@@ -610,7 +621,7 @@ def get_discover_catalog_source_directory(request: Any):
             or is_substack_host(row.feed_url) for row in duplicates
         ):
             category = DiscoverySource.SourceCategory.SUBSTACK
-        author = authors_by_domain_feed.get(domain, {}).get(feed_identity_key(source.feed_url))
+        author = authors_by_domain_feed.get(domain, {}).get(directory_feed_key(source.feed_url))
         base_slug = slugify(f"{source.name}-{domain}") or slugify(domain) or "source"
         slug = base_slug
         if slug in used_slugs:
@@ -975,26 +986,20 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             # Edge metadata refreshes descriptive catalog facts only for rows the Edge projection
             # itself created. Runtime lifecycle and operator-curated directory rows remain
             # authoritative in PostgreSQL and must not be overwritten by the next poll batch.
-            source.source_kind = _source_kind_for_adapter(source_payload.adapter, source_payload.source_category)
-            source.source_category = (
-                source_payload.source_category
-                if source_payload.source_category in DiscoverySource.SourceCategory.values
-                else DiscoverySource.SourceCategory.INDEPENDENT_BLOG
-            )
+            # A derived snapshot may tighten a channel to feed-only. It is
+            # not authority to rebind its host, expand scope or clear a hold.
+            feed_only = source_payload.source_category == DiscoverySource.SourceCategory.SUBSTACK
+            if feed_only:
+                source.source_category = DiscoverySource.SourceCategory.SUBSTACK
             source.name = source_payload.name
-            source.site_domain = source_payload.domain
             source.default_topics = source_payload.topics
-            source.display_scope = DiscoverySource.DisplayScope.METADATA_AND_EXCERPT
             source.feed_verified_at = timezone.now()
             source.daily_candidate_budget = max(1, source_payload.daily_candidate_budget)
             source.save(
                 update_fields=[
-                    "source_kind",
-                    "source_category",
+                    *(["source_category"] if feed_only else []),
                     "name",
-                    "site_domain",
                     "default_topics",
-                    "display_scope",
                     "feed_verified_at",
                     "daily_candidate_budget",
                     "updated_at",
@@ -1013,8 +1018,6 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     decision_rows: list[ArticleDecision] = []
     for item_payload in payload.items:
         try:
-            preexisting_withdrawn = False
-            preexisting_dead_link = False
             with transaction.atomic():
                 if selective_refresh:
                     accepted = _refresh_existing_topics(
@@ -1049,10 +1052,15 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     article_access_state="metadata_only",
                     # Existing fields belong to the locked, ordered projection below.
                     fill_missing_metadata=False,
+                    initial_rights_basis="edge_discover_metadata_only",
                 )
                 catalog_item = CatalogItem.objects.select_for_update().get(pk=catalog_item.pk)
-                preexisting_withdrawn = catalog_item.rights_state == CatalogItem.RightsState.WITHDRAWN
-                preexisting_dead_link = catalog_item.is_dead_link
+                declared = source_by_slug.get(item_payload.source_slug)
+                if catalog_item.source_id and (declared is None or declared.pk != catalog_item.source_id):
+                    # A second source at the same URL does not own the original grant.
+                    transaction.set_rollback(True)
+                    blocked += 1
+                    continue
                 stored_metadata_version = _stored_edge_metadata_version(catalog_item)
                 stored_metadata_completion_version = _stored_edge_metadata_completion_version(catalog_item)
                 incoming_metadata_version = (
@@ -1122,8 +1130,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                         catalog_item.title = item_payload.title.strip()[:500]
                     if fresh_assessment or item_payload.summary.strip():
                         catalog_item.summary = item_payload.summary[:420]
-                    if not stale_projection_replay:
-                        catalog_item.source = source_by_slug.get(item_payload.source_slug)
+                    if not stale_projection_replay and declared and catalog_item.source_id == declared.pk:
                         catalog_item.source_name = item_payload.source_name[:255]
                         catalog_item.source_domain = item_payload.source_domain[:255]
                 if not stale_metadata_replay:
@@ -1153,12 +1160,8 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                         catalog_item.external_guid = item_payload.external_guid or ""
                         catalog_item.duration_seconds = item_payload.duration_seconds
                         catalog_item.audio_enclosure_url = item_payload.audio_enclosure_url or ""
-                if not preexisting_withdrawn:
-                    catalog_item.rights_state = CatalogItem.RightsState.METADATA_ONLY
-                    catalog_item.rights_basis = "edge_discover_metadata_only"
-                # Catalog replication is not a dead-link probe or editorial reinstatement path. Never clear
-                # withdrawal/dead-link markers merely because a URL still appears in a later Edge snapshot.
-                catalog_item.is_dead_link = preexisting_dead_link
+                # Rights, legal basis, withdrawal and source identity belong
+                # to the locked row. Metadata replay is never a grant or revocation.
                 incoming_triage_action = (
                     item_payload.jev_triage_action
                     if item_payload.jev_triage_action in CatalogItem.TriageAction.values

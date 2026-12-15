@@ -311,3 +311,11 @@ Freshness for review measures arrival time among recent publications. Freshness 
 A limited origin is one exact destination hostname including its www alias. No wildcard, publisher family or permanent deny rule is inferred. Missing evidence, a non-403 result, an old report and a mixed success day all keep the normal recent allocation. An editorial skip without a fetch carries no evidence of origin health.
 
 A topic below the existing confidence threshold may be absent. It does not remove an otherwise accepted item. Source and evidence checks stay independent of model scores. A positive channel identity narrows automation on that canonical host, including its www alias, and survives a later 304, feed error or source rename.
+
+## Joined reading lifecycle
+
+A signed-in reader can find an authorized article, read it without saving, then revisit it under Profile → Recently read on another device. Opening alone is not reading. Finishing removes it from the reader's Discover surfaces without affecting anyone else's inventory. A manual status change is not a visit.
+
+Clarification: every new and historical successful intake must eventually reach the same rights, readability, quality and deduplication checks. Every presently qualified unique work belongs to the logical inventory without a cap by date, ranking, source, batch, retention, or issue size. Freshness and diversity order the selection. Inferred interests boost rather than impose an exclusive filter.
+
+Acceptance: older qualifying work remains reachable beyond the daily selection. Test retry, interruption, heavy personal suppression, changing accounts, no permission, withdrawal and genuine empty results independently. The offline review pass is not a public authority.

@@ -1428,3 +1428,327 @@ def test_reading_refresh_requires_live_evidence_and_never_recreates_rows(catalog
         assert list(CatalogItem.objects.values()) == before
         assert not ArticleDecision.objects.filter(manually_overridden=False).exists()
         assert CanonicalArticle.objects.count() == len(before)
+
+
+def test_unsaved_visit_is_not_an_open_save_or_feedback_timestamp(catalog_sync_client, monkeypatch):
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from django.utils import timezone
+
+    from apps.accounts.models import UserProfile
+    from apps.discovery.models import UserSignal
+    from apps.discovery.service import completed_window_positions, record_published_reading_event
+    from apps.library.models import LibraryItem
+    from apps.sync.models import ReadingHistoryEvent, SyncChangeLog
+    from apps.sync.service import RecentHistoryChanged, get_sync_snapshot, pull_sync_deltas
+
+    alice = UserProfile.objects.create(clerk_user_id="time-one", email="time-one@example.org")
+    bob = UserProfile.objects.create(clerk_user_id="time-two", email="time-two@example.org")
+    work = []
+    for suffix in ("first", "second"):
+        url = f"https://www.bbc.com/news/articles/isolated-reread-{suffix}"
+        response = catalog_sync_client.post(_BATCH, headers=_AUTH, json=_payload(url))
+        assert response.status_code == 200
+        work.append(_active_discover_base_qs().get(canonical_url=url))
+    one, two = work
+    early = timezone.now().replace(microsecond=0) - timedelta(hours=2)
+    middle, late = early + timedelta(minutes=10), early + timedelta(minutes=20)
+
+    def event(item, session_id, when, user=alice, kind="valid_read", duration=15):
+        return record_published_reading_event(
+            user=user, digest=item.url_hash, event_type=kind, dwell_seconds=duration,
+            session_id=session_id, occurred_at=when,
+        )
+
+    def snapshot(user=alice, **kwargs):
+        return get_sync_snapshot(user=user, entity_type="recent_read", **kwargs)
+
+    # Legacy or ambiguous data never fabricates a true re-read.
+    assert event(one, None, None)
+    created = UserSignal.objects.get(user=alice, catalog_item=one).created_at
+    assert snapshot()["items"] == []
+    assert not event(one, uuid4(), None)
+    assert not event(one, uuid4(), late, duration=14)
+    assert not event(one, uuid4(), timezone.now() + timedelta(hours=1))
+    assert not event(one, uuid4(), early.replace(tzinfo=None))
+    first, second, third = uuid4(), uuid4(), uuid4()
+    assert event(one, first, early)
+    assert event(two, second, middle)
+    assert event(one, first, early)
+    assert len(ReadingHistoryEvent.objects.all()) == 2
+    assert [r["id"] for r in snapshot()["items"]] == [str(second), str(first)]
+    assert not event(one, first, early, kind="completion")  # No changed-intent replay.
+    assert completed_window_positions(alice, one.url_hash) == ""
+    page = snapshot(limit=1)
+
+    with pytest.raises(RecentHistoryChanged):
+        snapshot(bob, limit=1, page_token=page["next_page_token"])
+    assert snapshot(limit=1, page_token=page["next_page_token"])["items"][0]["id"] == str(first)
+    assert not event(one, first, late)  # Mutated replay.
+    assert not event(two, first, late)
+    assert not event(one, first, late, user=bob)
+    assert event(one, third, late, kind="completion")
+    assert event(one, third, late, kind="completion")
+    assert event(one, first, early)
+    with pytest.raises(RecentHistoryChanged):
+        snapshot(limit=1, page_token=page["next_page_token"])
+    fresh = snapshot()
+    assert [r["id"] for r in fresh["items"]] == [str(third), str(second)]
+    assert fresh["items"][0]["canonical_url"] == one.canonical_url
+    assert all(r["library_item_id"] is None for r in fresh["items"])
+    assert fresh["items"][0]["occurred_at"] == late.isoformat()
+    assert UserSignal.objects.get(user=alice, catalog_item=one, event_type="valid_read").created_at == created
+    assert completed_window_positions(alice, one.url_hash) == "0"
+    assert not LibraryItem.objects.exists()
+    assert snapshot(bob)["items"] == [] and not UserSignal.objects.filter(user=bob).exists()
+    delta = pull_sync_deltas(user=alice, cursor=0, device_id="synthetic-ipad", limit=100)
+    assert [str(row["entity_id"]) for row in delta["changes"]] == list(map(str, [first, second, third]))
+    assert delta["next_cursor"] == fresh["snapshot_cursor"]
+    for row in delta["changes"]:
+        assert row["payload"]["library_item_id"] is None
+        assert "title" not in row["payload"] and "canonical_url" not in row["payload"]
+    # A failed private delta leaves no invented session or aggregate event.
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic_failure")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(SyncChangeLog.objects, "create", fail)
+        with pytest.raises(RuntimeError, match="synthetic_failure"):
+            event(two, uuid4(), late, kind="completion")
+    assert completed_window_positions(alice, two.url_hash) == ""
+    assert ReadingHistoryEvent.objects.count() == 3
+    one.is_suppressed = True
+    one.save(update_fields=["is_suppressed"])
+    assert not event(one, uuid4(), late)
+    unavailable = snapshot()["items"][0]
+    assert unavailable["title"] is None and unavailable["canonical_url"] is None
+
+
+def test_published_reader_certifies_metadata_without_granting_body_access(catalog_sync_client):
+    from apps.accounts.models import UserProfile
+    from apps.discovery.models import UserSignal
+    from apps.discovery.service import (
+        _get_user_recent_signals,
+        completed_window_positions,
+        record_engagement_event,
+        record_published_reading_event,
+    )
+    from apps.library.models import LibraryItem
+
+    url = "https://www.bbc.com/news/articles/isolated-read-published"
+    result = catalog_sync_client.post(_BATCH, headers=_AUTH, json=_payload(url))
+    assert result.status_code == 200 and result.json()["items_upserted"] == 1
+    target = _active_discover_base_qs().get(canonical_url=url)
+    assert target.article.access_state == "metadata_only"
+    key = target.url_hash
+    assert key == target.article.url_hash
+    alice = UserProfile.objects.create(clerk_user_id="meta-alice", email="meta-alice@example.org")
+    bob = UserProfile.objects.create(clerk_user_id="meta-bob", email="meta-bob@example.org")
+
+    def published(user, kind="completion"):
+        return record_published_reading_event(user=user, digest=key, event_type=kind, dwell_seconds=60)
+
+    assert not record_engagement_event(
+        user=alice, catalog_item_id=target.id, event_type="completion", dwell_seconds=60,
+    )
+    unknown = UserSignal.objects.create(user=alice, catalog_item=target, event_type="completion")
+    assert published(alice, "valid_read")
+    assert completed_window_positions(alice, key) == ""
+    assert unknown.pk not in {s.pk for s in _get_user_recent_signals(alice, alice.discovery_preference)}
+    assert published(alice) and published(alice)
+    observed_at = unknown.created_at
+    unknown.refresh_from_db()
+    assert unknown.created_at == observed_at
+    assert unknown.published_body_verified and unknown.dwell_seconds == 60
+    assert UserSignal.objects.filter(user=alice).count() == 2
+    assert completed_window_positions(alice, key) == "0"
+    assert completed_window_positions(bob, key) == ""
+    assert not LibraryItem.objects.exists()
+    target.article.refresh_from_db()
+    assert target.article.access_state == "metadata_only"
+
+    bad = UserSignal.objects.create(
+        user=bob, catalog_item=target, event_type="completion", is_anomaly_flagged=True,
+    )
+    assert not published(bob)
+    bad.refresh_from_db()
+    assert bad.published_body_verified is None and completed_window_positions(bob, key) == ""
+    LibraryItem.objects.create(user=alice, article=target.article, read_completed=False, read_revision=2)
+    assert not published(alice)
+    assert completed_window_positions(alice, key) == ""
+
+
+@pytest.mark.parametrize("rights", CatalogItem.RightsState.values)
+@pytest.mark.parametrize("scope", [DiscoverySource.DisplayScope.METADATA_ONLY,
+                                   DiscoverySource.DisplayScope.PUBLIC_FULL_AUTHORIZED])
+def test_observation_preserves_independent_authority(catalog_sync_client, rights, scope):
+    from django.utils import timezone
+
+    from apps.discovery.reading_candidates import review_inventory_coverage
+
+    path = "/discover/catalog/upsert-batch"
+    domain = "research-journal.example.org"
+    url = f"https://{domain}/articles/science"
+    payload = _unassessed_catalog_payload(url)
+    payload["sources"][0].update(name="Journal", domain=domain, feed_url=f"https://{domain}/feed")
+    payload["items"][0].update(source_domain=domain, source_name="Journal", topics=[])
+    payload["sync_key"] = "full:2026-12-10"
+
+    def replicate(body=payload):
+        res = catalog_sync_client.post(path, headers=_AUTH, json=body)
+        assert res.status_code == 200 and res.json()["skipped_items"] == 0
+        return res.json()
+
+    assert replicate()["items_upserted"] == 1
+    row = CatalogItem.objects.get()
+    source_id = row.source_id
+    assert row.rights_state == "metadata_only"
+    assert row.rights_basis == "edge_discover_metadata_only"
+    DiscoverySource.objects.filter(pk=source_id).update(display_scope=scope)
+    CatalogItem.objects.update(rights_state=rights, rights_basis="independent_grant")
+    CanonicalArticle.objects.update(access_state=CanonicalArticle.AccessState.PUBLIC_FULL)
+    payload["sync_key"] = "full:2026-12-11"
+    assert replicate()["items_upserted"] == 1
+    row.refresh_from_db()
+    assert (row.rights_state, row.rights_basis) == (rights, "independent_grant")
+    assert (row.source.display_scope, row.source_id) == (scope, source_id)
+    assert row.article.access_state == "public_full"
+    ready = int(rights in {"metadata_only", "public_or_licensed_full"})
+    assert review_inventory_coverage(discovered_through=timezone.now()).counts.get("metadata_ready", 0) == ready
+
+    # An operator revokes the old source. Its URL must not resurrect via a
+    # second admitted feed, nor can any new feed revise the original grant.
+    DiscoverySource.objects.filter(pk=source_id).update(is_withdrawn=True)
+    payload["sources"][0]["feed_url"] = f"https://{domain}/second-feed"
+    assert replicate()["blocked_items"] == 1
+    row.refresh_from_db()
+    assert (row.source_id, row.rights_state, row.rights_basis) == (source_id, rights, "independent_grant")
+    assert not _active_discover_base_qs().exists()
+
+    # The independent rights authority also narrows the row to a preview.
+    # Old, same-source and delayed daily retries must not undo that decision.
+    DiscoverySource.objects.filter(pk=source_id).update(is_withdrawn=False)
+    CatalogItem.objects.update(rights_state="partial_preview", rights_basis="publisher_restriction")
+    payload["sources"][0]["feed_url"] = f"https://{domain}/feed"
+    for key in ["full:2026-12-10", "free-refresh:again", "full:2026-12-12"]:
+        payload["sync_key"] = key
+        assert replicate()["items_upserted"] == 1
+        row.refresh_from_db()
+        assert (row.rights_state, row.rights_basis) == ("partial_preview", "publisher_restriction")
+        assert "metadata_ready" not in review_inventory_coverage(discovered_through=timezone.now()).counts
+
+
+def test_observation_does_not_promote_existing_article(catalog_sync_client):
+    url = "https://research-journal.example.org/articles/public"
+    canonical_url, url_hash = canonicalize_url(url)
+    article = CanonicalArticle.objects.create(
+        canonical_url=canonical_url, url_hash=url_hash, visibility_zone="public",
+        source_domain="research-journal.example.org", title="An independent publication", access_state="public_full",
+    )
+    data = _unassessed_catalog_payload(url)
+    res = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=_AUTH, json=data)
+    assert res.status_code == 200 and res.json()["items_upserted"] == 1
+    row = CatalogItem.objects.get()
+    assert row.rights_state == "metadata_only" and row.article_id == article.id
+    assert row.article.access_state == "public_full"
+
+
+def test_publisher_metadata_before_sampling(catalog_sync_client):
+    import hashlib
+    import json
+
+    from django.utils import timezone
+
+    from apps.discovery.publisher_observations import PublisherScope, observe_publisher_metadata
+    from apps.discovery.reading_candidates import review_inventory_coverage
+
+    domain = "research-journal.example.org"
+    source = DiscoverySource.objects.create(
+        name="Journal", site_domain=domain, feed_url=f"https://{domain}/news.xml",
+        feed_verified_at=timezone.now(), daily_candidate_budget=10,
+        source_category="traditional_media",
+    )
+    policy = PublisherScope(
+        source_id=source.id, revision=hashlib.sha256(b"pinned").hexdigest(), domain=domain,
+        feed_url=source.feed_url, display_scope=source.display_scope,
+    )
+
+    def raw(keys, **fields):
+        rows = [{"canonical_url": f"https://{domain}/articles/{k}", "title": f"Journal article {k}",
+                 "summary": "Public publisher excerpt", "author_name": "", "published_at": "2023-10-01T12:00:00Z",
+                 **fields} for k in keys]
+        return json.dumps({"scope": policy.model_dump(mode="json"), "items": rows}).encode()
+
+    def receive(body, scope=policy):
+        return observe_publisher_metadata(body, authority=lambda s: scope if s.pk == source.pk else None)
+
+    first, middle, last = raw(range(25)), raw(range(25, 50)), raw([50])
+    with pytest.raises(ValueError, match="publisher_authority_changed"):
+        receive(first, None)
+    with pytest.raises(ValueError, match="publisher_authority_changed"):
+        receive(first, policy.model_copy(update={"revision": "a"*64}))
+    with pytest.raises(ValueError, match="publisher_metadata_unverified"):
+        receive(raw(["good", "bad"]).replace(b"articles/bad", b"private/absent"))
+    assert not CanonicalArticle.objects.exists() and not CatalogItem.objects.exists()
+    assert receive(first).received == 25
+    lost = receive(middle)
+    assert receive(middle) == lost
+    assert receive(last).received == 1
+    assert receive(raw(reversed(range(25)))).received == 25
+    assert CatalogItem.objects.count() == CanonicalArticle.objects.count() == 51
+    assert not _active_discover_base_qs().exists()
+    assert not CatalogItem.objects.exclude(
+        rights_state="metadata_only", rights_basis="publisher_observation_metadata_only", quality_score=None,
+        triage_action="uncertain", source=source, article__access_state="metadata_only",
+    ).exists()
+    assert not ArticleDecision.objects.exists()
+    assert not DiscoverDailyRunLedger.objects.exists()
+    assert review_inventory_coverage(discovered_through=timezone.now()).counts == {"triage_hold": 51}
+
+    # Simulate independently adjudicated states. The queue ACK and stale input
+    # must never override either a separately accepted grant or a restriction.
+    for key, rights in enumerate(("public_or_licensed_full", "partial_preview", "withdrawn")):
+        CatalogItem.objects.filter(canonical_url=f"https://{domain}/articles/{key}").update(
+            rights_state=rights, rights_basis="manual_authority", triage_action="pass", quality_score=0.9,
+        )
+    before = list(CatalogItem.objects.order_by("pk").values())
+    assert receive(raw(range(25), title="Older title")).received == 25
+    assert list(CatalogItem.objects.order_by("pk").values()) == before
+    assert review_inventory_coverage(discovered_through=timezone.now()).counts.get("metadata_ready") == 1
+    DiscoverySource.objects.filter(pk=source.pk).update(is_withdrawn=True)
+    with pytest.raises(ValueError, match="publisher_authority_changed"):
+        receive(last)
+    assert not _active_discover_base_qs().exists()
+    assert review_inventory_coverage(discovered_through=timezone.now()).counts.get("metadata_ready", 0) == 0
+    assert DiscoverySource.objects.count() == 1
+
+
+def test_feed_identity_binds_positive_byline_to_exact_path_and_query_only(catalog_sync_client):
+    domain = "journal.example.org"
+    root = f"https://{domain}/"
+    for suffix in ("CasePath", "casepath", "CasePath?edition=A", "CasePath?edition=a"):
+        DiscoverySource.objects.create(
+            name="Editorial", feed_url=root + suffix, site_domain=domain,
+        )
+    for name, suffix in [("Writer Jane", "CasePath/"), ("Writer Three", "CasePath?edition=A")]:
+        AuthorProfile.objects.create(
+            display_name=name, normalized_name=name.lower(), primary_domain=domain, feed_url=root + suffix,
+        )
+
+    def projections():
+        response = catalog_sync_client.get("/discover/catalog/source-directory", headers=_AUTH)
+        assert response.status_code == 200
+        result = response.json()["sources"]
+        assert len(result) == len({row["slug"] for row in result}) == 4
+        return {row["feed_url"].removeprefix(root): row["default_author"] for row in result}
+
+    assert projections() == {
+        "CasePath": "Writer Jane", "casepath": None, "CasePath?edition=A": "Writer Three",
+        "CasePath?edition=a": None,
+    }
+    # Competing claims are not a verified byline. A sibling remains independent.
+    AuthorProfile.objects.create(
+        display_name="Writer Two", normalized_name="writer two", primary_domain=domain, feed_url=root + "CasePath",
+    )
+    after = projections()
+    assert after["CasePath"] is None and after["CasePath?edition=A"] == "Writer Three"
