@@ -396,7 +396,9 @@ def test_seed_only_respects_limit():
     assert PublisherProfile.objects.count() == 5
 
 
-def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
+def test_hermetic_feed_ingestion_dedup_policy_and_timeout(monkeypatch):
+    # Ordinary metadata admission is independent of this exact admin block.
+    monkeypatch.setenv("EXTRACTION_DOMAIN_BLOCKLIST", "wsj.com")
     selected_sources = [
         CURATED_SOURCES_BY_SLUG["aeon"],
         CURATED_SOURCES_BY_SLUG["simon-willison"],
@@ -426,23 +428,23 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
     )
 
     assert {url for url, _ in recorded_calls} == {
-        CURATED_SOURCES_BY_SLUG[slug].feed_url for slug in ("aeon", "simon-willison")
+        source.feed_url for source in selected_sources
     }
-    assert len(recorded_calls) == 2
+    assert len(recorded_calls) == 4
     assert all(timeout <= MAX_FEED_TIMEOUT_SECONDS for _, timeout in recorded_calls)
     assert summary.sources_seeded == 4
-    assert summary.feeds_fetched == 2
-    assert summary.feeds_skipped_inactive == 2
+    assert summary.feeds_fetched == 4
+    assert summary.feeds_skipped_inactive == 0
     assert summary.feeds_failed == 0
-    assert summary.items_ingested == 2
-    assert summary.items_created == 2
+    assert summary.items_ingested == 4
+    assert summary.items_created == 4
     assert summary.items_deduplicated == 1
     assert summary.items_skipped_policy == 1
-    assert CatalogItem.objects.count() == 2
+    assert CatalogItem.objects.count() == 4
     assert CanonicalArticle.objects.filter(
         visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
         access_state=CanonicalArticle.AccessState.METADATA_ONLY,
-    ).count() == 2
+    ).count() == 4
 
     aeon_item = CatalogItem.objects.get(source_domain="aeon.co")
     assert aeon_item.title == "How Deep Reading Shapes Attention"
@@ -466,8 +468,8 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
         http_get=fake_fetch,
     )
     assert second_summary.items_created == 0
-    assert second_summary.items_updated == 2
-    assert CatalogItem.objects.count() == 2
+    assert second_summary.items_updated == 4
+    assert CatalogItem.objects.count() == 4
 
 
 def test_feed_fetch_failure_is_isolated_and_increments_failures():
@@ -510,8 +512,11 @@ def test_management_command_live_mode_with_mocked_fetcher():
         call_command("sync_discovery_supply", "--limit", "1", stdout=out)
 
     assert mock_fetch.call_count == 1
-    assert CatalogItem.objects.count() == 1
-    assert "items_ingested=1" in out.getvalue()
+    assert CatalogItem.objects.count() == 2
+    linked = CatalogItem.objects.get(source_domain="wsj.com")
+    assert linked.rights_state == CatalogItem.RightsState.METADATA_ONLY
+    assert linked.article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+    assert "items_ingested=2" in out.getvalue()
 
 
 def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
@@ -695,16 +700,17 @@ def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
     ]
 
 
-def test_personal_paywall_exceptions_do_not_activate_discovery_after_reseeding():
+def test_seed_inherits_exact_feed_lifecycle_not_personal_extraction_policy():
     restricted = [s for s in CURATED_SOURCES if s.paywall_tier != "open"]
     assert {"nytimes.com", "newyorker.com"} <= {s.domain for s in restricted}
     seed_curated_sources(sources=restricted)
     rows = DiscoverySource.objects.filter(feed_url__in=[s.feed_url for s in restricted])
     assert rows.count() == len(restricted)
-    assert not rows.filter(is_active=True).exists()
-    rows.update(is_active=True)
+    assert rows.filter(is_active=True).count() == len(restricted)
+    paused = rows.order_by("pk").first()
+    rows.filter(pk=paused.pk).update(is_active=False)
     seed_curated_sources(sources=restricted)
-    assert not rows.filter(is_active=True).exists()
+    assert list(rows.filter(is_active=False).values_list("pk", flat=True)) == [paused.pk]
 
 
 def test_source_pause_migration_is_idempotent_and_keeps_operator_state():
@@ -739,3 +745,20 @@ def test_source_pause_migration_is_idempotent_and_keeps_operator_state():
         row.refresh_from_db()
     assert [row.is_active for row in rows] == [False, False, True, True]
     assert rows[1].is_withdrawn
+
+
+
+def test_curated_metadata_feed_does_not_follow_an_unenrolled_redirect():
+    import httpx
+
+    from apps.discovery.management.commands.sync_discovery_supply import default_fetch_feed
+
+    requested = "https://enrolled.example/official.xml"
+    with patch("apps.discovery.management.commands.sync_discovery_supply.httpx.get") as request:
+        request.return_value = httpx.Response(302, request=httpx.Request("GET", requested),
+                                              headers={"Location": "https://unrelated.example/other.xml"})
+        with pytest.raises(httpx.HTTPStatusError):
+            default_fetch_feed(requested)
+        assert request.call_count == 1
+        assert request.call_args.args == (requested,)
+        assert request.call_args.kwargs["follow_redirects"] is False

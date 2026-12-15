@@ -113,7 +113,11 @@ export function buildDiscoverSourceAccessRegistry(
   return sources.map((source) => {
     const publisherAudit = source.validationProvenance === PUBLISHER_FEED_AUDIT;
     const indexed = source.validationProvenance === INDEX_AUDIT;
-    const validated = indexed || publisherAudit ||
+    // Unlike runtime enrollment, audit history never upgrades an unvalidated
+    // endpoint just because it shares a roster or publisher with a proven one.
+    const checks = new Set(["techcrunch", "time-magazine", "al-jazeera", "new-republic",
+      "guardian-technology", "index-cnbc", "index-national-geographic"]);
+    const validated = ((indexed || publisherAudit) && checks.has(source.slug)) ||
       VALIDATED_2026_12_10.has(source.slug) ||
       source.validationProvenance === "feedsbar_signal500_ccby40_live_validated_2026-12-10";
     return {

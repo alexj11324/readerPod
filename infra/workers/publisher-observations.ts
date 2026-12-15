@@ -4,9 +4,10 @@
  * One normalized, byte-bounded parse feeds both consumers.
  */
 import {
-  canonicalizeUrl, isNonEssayDiscoverCandidate, observePublisherFeed, withdrawn,
+  canonicalizeUrl, isNonEssayDiscoverCandidate, observePublisherFeed,
   type DiscoverEnv, type DiscoverSourceDef,
 } from "./discover";
+import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
 import { isBlocklistedDomain } from "./extract";
 import { readFeedEnvelope } from "./feed-parser";
 import { firstPartyArticle } from "./article-address";
@@ -42,7 +43,7 @@ function requireGrant(env: DiscoverEnv, source: DiscoverSourceDef, grant: Observ
       source.isLinkAggregator || source.sourceCategory === "substack" || source.blockerNote ||
       scope.domain !== source.domain || scope.feed_url !== source.feedUrl || feed.href !== source.feedUrl ||
       feed.protocol !== "https:" || feed.port || feed.username || feed.password || feed.search || feed.hash ||
-      publisherHost(feed.hostname) !== source.domain || withdrawn(source.domain) || rssOnly(source.domain, grant.rssOnly) ||
+      publisherHost(feed.hostname) !== source.domain || discoverOwnerPaywallHeld(source.domain) || rssOnly(source.domain, grant.rssOnly) ||
       isBlocklistedDomain(feed.href, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA)) {
     throw new Error("publisher_grant_unavailable");
   }

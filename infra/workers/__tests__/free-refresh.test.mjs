@@ -158,10 +158,10 @@ test("publisher scope honors withdrawals, only fetches registered feeds and emit
   const original = globalThis.fetch;
   globalThis.fetch = async input => {
     const url = String(input.url || input);
-    if (url.startsWith(env.BACKEND_ORIGIN)) return Response.json({ sources: [{
-      slug: suspended.slug, name: suspended.name, domain: suspended.domain,
-      feed_url: suspended.feedUrl, topics: ["business"], is_active: false, is_withdrawn: true,
-    }] });
+    if (url.startsWith(env.BACKEND_ORIGIN)) return Response.json({ sources: active.map(x=>({
+      slug:x.slug,name:x.name,domain:x.domain,feed_url:x.feedUrl,topics:["business"],
+      is_active:x!==suspended,is_withdrawn:x===suspended,
+    })) });
     visited.add(url);
     if (url !== techcrunch.feedUrl) return new Response(null, { status: 304 });
     return new Response(`<rss><channel><item><title>How AI oversight changes the working day</title>
@@ -190,7 +190,11 @@ test("retry uses only previously failed registered publishers and records an emp
   const original = globalThis.fetch;
   globalThis.fetch = async input => {
     const url = String(input.url || input);
-    if (url.startsWith(env.BACKEND_ORIGIN)) return original(input);
+    if (url.startsWith(env.BACKEND_ORIGIN)) {
+      const {PUBLISHER_FEEDS}=await import("../publisher-feeds.ts");
+      return Response.json({sources:PUBLISHER_FEEDS.filter(x=>["techcrunch","time-magazine"].includes(x.slug))
+        .map(x=>({slug:x.slug,name:x.name,domain:x.domain,feed_url:x.feedUrl,is_active:true,is_withdrawn:false}))});
+    }
     visited.add(url);
     if (url.includes("techcrunch.com")) return new Response("", { status: 403 });
     return new Response("<html>unavailable</html>");
@@ -212,7 +216,9 @@ test("publication index isolation includes only eligible external references and
   const original = globalThis.fetch;
   globalThis.fetch = async input => {
     const url = String(input.url || input);
-    if (url.startsWith(env.BACKEND_ORIGIN)) return original(input);
+    if (url.startsWith(env.BACKEND_ORIGIN)) return Response.json({sources:PUBLICATION_INDEXES
+      .filter(x=>["index-cnbc","index-national-geographic"].includes(x.slug))
+      .map(x=>({slug:x.slug,name:x.name,domain:x.domain,feed_url:x.feedUrl,is_active:true,is_withdrawn:false}))});
     visited.add(url);
     if (url.includes("www.bing.com") && url.includes("nationalgeographic.com")) return new Response(
       `<rss><channel><item><title>What changed in the world economy this year</title>
