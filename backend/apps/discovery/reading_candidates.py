@@ -53,7 +53,7 @@ class _PublicReadingWindow(Schema):
 
 class ReadingCandidateRequest(_PublicReadingWindow):
     lane: Literal["recent", "priority", "archive", "verify"]
-    purpose: Literal["reading", "metadata"] = "reading"
+    purpose: Literal["reading", "metadata", "revocations"] = "reading"
     ids: list[UUID] = Field(default_factory=list, max_length=_PAGE_SIZE)
     limited_domains: list[Annotated[str, Field(max_length=253)]] = Field(
         default_factory=list, max_length=50
@@ -66,6 +66,8 @@ class ReadingCandidateRequest(_PublicReadingWindow):
                 raise ValueError("Verification requires catalog IDs and no cursor.")
         elif self.ids:
             raise ValueError("IDs are only accepted for verification.")
+        if self.purpose == "revocations" and self.lane != "verify":
+            raise ValueError("Revocations require exact catalog IDs.")
         if self.lane == "recent" and self.cursor:
             raise ValueError("Recent arrivals do not accept a continuation.")
         if self.limited_domains and self.lane != "recent":
@@ -335,6 +337,15 @@ def review_inventory_page(
 
 def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidatePage:
     """Verification and discovery share the same fail-closed eligibility checks."""
+    if payload.purpose == "revocations":
+        # Omission is not withdrawal. Read only explicit terminal states for
+        # the exact bounded IDs being considered for physical edition pruning.
+        rows = CatalogItem.objects.filter(pk__in=payload.ids, source__isnull=False).filter(
+            Q(source__is_withdrawn=True)
+            | Q(rights_state__in=[CatalogItem.RightsState.WITHDRAWN, CatalogItem.RightsState.PARTIAL_PREVIEW])
+            | Q(article__access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW)
+        ).order_by("pk")
+        return _public_page(rows, set(), limit=len(payload.ids), paged=False)
     now = timezone.now()
     cutoff = now - timedelta(days=7)
     # A preview can still be reviewed as public metadata during acquisition.

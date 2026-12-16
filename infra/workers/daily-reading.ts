@@ -24,7 +24,7 @@ import {
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import {
-  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
+  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, explicitlyRevokedArticles, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
   type CatalogLane, type HistoryCursors,
 } from "./reading-catalog";
 import type { WebExtractResponse } from "./extract";
@@ -566,8 +566,10 @@ async function publish(
     if (!isAcceptedReading(item) || !canReadLink(item, env) ||
         (!item.catalog_source_id && !item.daily_feed_key) || !await reusable(item)) continue;
     const proof = proofs.get(digestOf(item));
-    if (!proof || !isFreshProof(proof.uploaded) || proof.uploaded.getTime() > Date.parse(previous!.generated_at)) continue;
-    retained.push({ ...item, carried_from: item.carried_from || previous!.generated_at });
+    const originalApproval = item.carried_from || previous!.generated_at;
+    if (!proof || !isFreshProof(proof.uploaded) ||
+        !(proof.uploaded.getTime() <= Date.parse(originalApproval))) continue;
+    retained.push({ ...item, carried_from: originalApproval });
   }
   // Independent sources must not withhold the verified media release when
   // PostgreSQL cannot recheck a supplemental row. Retry the missing verification
@@ -584,21 +586,36 @@ async function publish(
   for (const url of supplemental ?? []) approved.add(url);
   const articles = candidates.filter(item => approved.has(item.canonical_url));
   const carry = retained.filter(i => !approved.has(i.canonical_url));
-  const valid = await revalidateArticles(env, day, carry, directory);
+  const valid = await revalidateArticles(env, day, carry, directory).catch(() => null);
   const pool = new Map(articles.map(i => [i.canonical_url, i]));
-  for (const item of carry) if (valid.has(item.canonical_url)) pool.set(item.canonical_url, item);
+  for (const item of carry) if (valid?.has(item.canonical_url)) pool.set(item.canonical_url, item);
+  const suppressions = new Map(catalog.items.filter(item => item.jev_triage_action === "suppress_from_discover")
+    .map(item => [item.canonical_url, item]));
+  const unresolved = carry.filter(item => {
+    if (pool.has(item.canonical_url)) return false;
+    const suppressed = suppressions.get(item.canonical_url);
+    // A current affirmative withdrawal from Discover on the exact same
+    // daily source is different from a missing/temporarily paused row.
+    return item.catalog_source_id || !suppressed || suppressed.source_domain !== item.source_domain ||
+      suppressed.source_slug !== item.source_slug || suppressed.daily_feed_key !== item.daily_feed_key;
+  });
+  const preserved = await removeExplicitRevocations(env, unresolved).catch(() => unresolved);
   const podcasts = episodes.filter(i => directory?.(i) && !pool.has(i.canonical_url));
   const ready = [...pool.values(), ...podcasts];
+  // Preserve previously published exact approvals, never express an omitted
+  // recheck as a new grant. Current reader authority independently gates each
+  // preserved entry, and the verified-count receipt excludes these rows.
+  const stored = [...pool.values(), ...preserved, ...podcasts];
   // A model outage is not a withdrawal. If there is no new positive, do
   // not replace a current edition with an empty pointer or extend its TTL.
   // The separate hourly withdrawal pass remains active.
-  if (!ready.length && selection.qualification?.status === "pending") {
+  if (!ready.length && (selection.qualification?.status === "pending" || preserved.length)) {
     return { articles: 0, podcasts: 0, new_articles: 0, archive_articles: 0,
       excluded_at_release: candidates.length, held: true };
   }
   if (day !== today()) throw new Error("cycle_expired");
   const released: DiscoverCatalogSnapshot = {
-    ...catalog, items: ready, item_count: ready.length, podcast_item_count: podcasts.length,
+    ...catalog, items: stored, item_count: stored.length, podcast_item_count: podcasts.length,
     podcast_sources_checked: podcasts.length > 0,
     automated: true, collection_only: undefined,
     jev_last_error: selection.error, generated_at: stamp(),
@@ -617,6 +634,19 @@ async function publish(
   };
 }
 
+async function removeExplicitRevocations(env: DailyEnv, candidates: Item[]) {
+  if (!candidates.length) return candidates;
+  const [sourceWithdrawn, revokedArticles] = await Promise.all([
+    candidates.some(item => !item.catalog_source_id)
+      ? activeReadingSources(env, "withdrawn") : null,
+    explicitlyRevokedArticles(env, candidates.filter(item => item.content_kind === "article")),
+  ]);
+  // Non-current is normally a display denial, not an irreversible edition
+  // mutation. Preserve paused/temporarily unavailable approvals in the pointer
+  // without surfacing them while the existing read-authority checks deny.
+  return candidates.filter(item => !sourceWithdrawn?.(item) && !revokedArticles.has(item));
+}
+
 // The hourly withdrawal check can only remove items. It never starts collection,
 // updates a proof timestamp or invokes a paid service.
 async function retractInactive(env: DailyEnv) {
@@ -625,13 +655,7 @@ async function retractInactive(env: DailyEnv) {
   const release = await current.json<DiscoverCatalogSnapshot>();
   const day = release.daily_run_date;
   if (!day || !isFreshProof(new Date(release.run_completed_at || ""))) return;
-  const articles = release.items.filter(i => i.content_kind === "article");
-  const directory = release.items.some(i => i.content_kind === "podcast_episode")
-    ? await activeReadingSources(env) : undefined;
-  const valid = await revalidateArticles(env, day, articles, directory);
-  const items = release.items.filter(i => i.content_kind === "podcast_episode"
-    ? directory?.(i) && !valid.has(i.canonical_url)
-    : i.content_kind === "article" && valid.has(i.canonical_url));
+  const items = await removeExplicitRevocations(env, release.items);
   const podcastCount = items.filter(i => i.content_kind === "podcast_episode").length;
   if (items.length !== release.items.length || (podcastCount && !release.podcast_sources_checked)) {
     await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY,

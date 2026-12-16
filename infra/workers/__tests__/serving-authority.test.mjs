@@ -274,3 +274,24 @@ test("foreground verification traces one primary RPC without accepting a caller 
   assert.deepEqual([last.stage,last.outcome],["worker","failed"]);
   assert.ok(!JSON.stringify(last).includes("private fixture error text"));
 });
+
+
+test("physical retraction requires a typed current exact source+article revocation, not a normal omission", async t => {
+  const { explicitlyRevokedArticles } = await import("../reading-catalog.ts");
+  const f = mounted(t, 3);
+  const [a,b,c] = f.grant.rows;
+  const page = items => ({items, scanned:items.length, next_cursor:""});
+  f.check = () => Response.json(page([a])); // older/unnegotiated service
+  assert.equal((await explicitlyRevokedArticles(f.env,f.items)).size,0);
+  f.check = () => new Response("unsupported", {status:422});
+  assert.equal((await explicitlyRevokedArticles(f.env,f.items)).size,0);
+  const headers = {"X-ReaderPod-Reading-Revocations":"v1","Cache-Control":"private, no-store"};
+  f.check = (_,init) => {
+    assert.equal(JSON.parse(init.body).purpose,"revocations");
+    return Response.json(page([a,{...b,source_id:c.source_id},{...c,canonical_url:a.canonical_url}]),{headers});
+  };
+  const revoked = await explicitlyRevokedArticles(f.env,f.items);
+  assert.deepEqual([...revoked],[f.items[0]]);
+  f.check = () => Response.json(page([a]),{headers:{...headers,Age:"10"}});
+  await assert.rejects(() => explicitlyRevokedArticles(f.env,f.items), /invalid_reading_catalog_verification/);
+});
