@@ -4,6 +4,9 @@ set -euo pipefail
 root="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
 project="$root/ios/ReaderPod.xcodeproj"
+if [[ "$#" == 1 && ( "$1" == -version || "$1" == -showsdks ) ]]; then
+  exec /usr/bin/xcodebuild "$1"
+fi
 
 # Xcode GUI user settings can override shared settings. Configure only this
 # worktree, preserve other workspace preferences, and never use Xcode defaults.
@@ -51,6 +54,12 @@ if [[ "${1:-}" == --configure-xcode ]]; then
   exit 0
 fi
 
+# This environment override has higher precedence than individual Xcode settings.
+if [[ -n "${XCODE_XCCONFIG_FILE:-}" ]]; then
+  echo 'Managed Xcode build refuses an inherited XCODE_XCCONFIG_FILE.' >&2
+  exit 2
+fi
+
 # Command-line settings reach SwiftPM build nodes as well as the app.
 # Use the same native switches and CAS as the project's xcconfig.
 mapping="${READERPOD_PREFIX_MAPPING:-YES}"
@@ -69,10 +78,48 @@ case "$mapping" in YES|NO) ;; *) echo 'READERPOD_PREFIX_MAPPING must be YES or N
 mapping_value=""
 if [[ "$mapping" == YES ]]; then mapping_value="\"$root=/^readerpod\""; fi
 
-exec xcodebuild -project "$project" -derivedDataPath "$root/DerivedData" "$@" \
+result_path=""
+wants_result=0
+for arg in "$@"; do
+  if (( wants_result )); then
+    [[ -n "$arg" ]] || { echo 'Missing result path.' >&2; exit 2; }
+    result_path="$arg"
+    wants_result=0
+    continue
+  fi
+  case "$arg" in
+    -resultBundlePath)
+      [[ -z "$result_path" ]] || { echo 'Duplicate result path.' >&2; exit 2; }
+      wants_result=1 ;;
+    -resultBundlePath=*|-resultStreamPath*|-archivePath*|-exportPath*|-exportArchive|archive|clean|-exportNotarizedApp|-create-xcframework|-downloadPlatform|-downloadAllPlatforms|-importPlatform|-exportPlatform)
+      echo 'This local test/build wrapper does not manage that output or release action.' >&2
+      exit 2 ;;
+  esac
+done
+(( wants_result == 0 )) || { echo 'Missing result path.' >&2; exit 2; }
+
+derived="$root/DerivedData"
+if [[ -L "$derived" || ( -e "$derived" && ! -d "$derived" ) ]]; then
+  echo 'Refusing a linked or non-directory DerivedData path.' >&2
+  exit 2
+fi
+account_home="$(/usr/bin/perl -e 'print((getpwuid($>))[7] // "")')"
+[[ "$account_home" == /* && -d "$account_home" ]] || { echo 'Cannot identify the effective user home.' >&2; exit 2; }
+account_home="$(cd -P "$account_home" && pwd -P)"
+cache="$account_home/Library/Caches/app.readerpod.xcode"
+for dir in "$account_home/Library" "$account_home/Library/Caches" "$cache" "$cache/CompilationCache.noindex"; do
+  if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+    echo 'Refusing a linked or non-directory cache/lease path.' >&2
+    exit 2
+  fi
+done
+# The platform Perl runtime supplies flock; no additional tool or service.
+# The helper repeats capacity/process checks while holding the local lease.
+exec /usr/bin/perl "$root/scripts/readerpod-build-lifecycle.pl" \
+  "$root" "$cache" "$result_path" /usr/bin/xcodebuild -project "$project" -derivedDataPath "$derived" "$@" \
   "READERPOD_WORKTREE_ROOT=$root" "READERPOD_PREFIX_MAPPING=$mapping" READERPOD_LOCAL_CACHE=YES \
   COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES \
-  "COMPILATION_CACHE_CAS_PATH=$HOME/Library/Caches/app.readerpod.xcode/CompilationCache.noindex" \
+  "COMPILATION_CACHE_CAS_PATH=$cache/CompilationCache.noindex" \
   "SWIFT_ENABLE_PREFIX_MAPPING=$mapping" "SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=$mapping" \
   "CLANG_ENABLE_PREFIX_MAPPING=$mapping" "CLANG_ENABLE_PROJECT_PREFIX_MAPPING=$mapping" \
   "SWIFT_OTHER_PREFIX_MAPPINGS=$mapping_value" \

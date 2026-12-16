@@ -25,6 +25,34 @@ append a workspace-name folder beneath that DerivedData directory. No other
 worktree or global Xcode preferences are changed.
 Do not build from a symlink spelling of the checkout.
 
+Managed local build/test commands require 30 GiB free on the worktree and cache
+volumes, with one local ReaderPod build lease per user. Only direct version/SDK
+listing is exempt; Xcode settings queries may resolve packages. Output goes
+to this worktree's DerivedData, including existing TestResults pins. Local
+signed archive/export commands retain their existing authorized release path,
+not this managed test wrapper. Put no private or persistent files in the
+wrapper's marked disposable scratch. The wrapper supplies it as TMPDIR for
+one build, reclaims only an otherwise-empty owned folder with matching normal-success
+receipt and filesystem identity. There is no startup scan or PID-based
+cleanup. Unknown, nonempty, failed, interrupted, active, and unmarked paths
+stay for explicit review. It never purges existing DerivedData
+products, result bundles, signed archives, unmanaged files, or CAS. A low
+disk refusal never starts a build or cleanup. A second refusal under the
+lease may leave only canonical cache/lock bookkeeping created after the
+initial successful preflight. A nonempty inherited XCODE_XCCONFIG_FILE is
+refused, not changed. GUI
+workspace settings select the same DerivedData and CAS locations, but do not
+enforce this CLI's process, capacity, or scratch lifecycle. Use the managed
+entrypoint for controlled work; do not start an unrelated GUI build in parallel.
+Recheck the measured cross-worktree hit rate after a lifecycle/toolchain change;
+prior cache measurements do not apply to the new wrapper automatically.
+
+Keep source, unpushed changes, and only-copy candidates in dedicated Git
+worktrees, never in purgeable build scratch. Push each publishable commit to
+its authorized GitHub work branch under ordinary repository gate rules.
+Keep private fixtures, credentials and protected proof in approved durable
+private custody, never in public branches. Do not push directly to main.
+
 The project uses Xcode 27's native Swift and Clang source/build prefix mapping,
 including a stable virtual prefix for the absolute checkout root. The native
 SwiftBuild settings normalize generated paths as well as source paths. Do not add
