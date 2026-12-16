@@ -3844,6 +3844,11 @@ async function fetchHackerNewsAlgoliaSource(
   }
 }
 
+function permitsFeedContinuation(source: DiscoverSourceDef, knownFeedOnly?: ReadonlySet<string>) {
+  return source.kind === "publisher" && !source.isLinkAggregator && source.sourceCategory !== "substack" &&
+    !rssOnly(source.domain, knownFeedOnly) && !rssOnly(source.feedUrl, knownFeedOnly);
+}
+
 async function fetchSingleFeed(
   source: DiscoverSourceDef,
   nowIso: string,
@@ -3935,9 +3940,7 @@ async function fetchSingleFeed(
       };
     }
     // A legacy ETag alone says nothing about this channel's platform.
-    const mayContinue = durableCapture && source.kind === "publisher" && !source.isLinkAggregator &&
-      source.sourceCategory !== "substack" &&
-      !rssOnly(source.domain, knownFeedOnly) && !rssOnly(source.feedUrl, knownFeedOnly);
+    const mayContinue = durableCapture && permitsFeedContinuation(source, knownFeedOnly);
     const origin = new URL(source.feedUrl).origin;
     const pending = prevState?.continuation;
     const continuation = mayContinue && pending?.origin === origin && sameScopedFeedPage(pending.url, origin)
@@ -4365,7 +4368,7 @@ async function assessCaptured(
 type OperatorCapture = { bucket: R2Bucket; prefix: string };
 
 async function readOperatorSource(
-  { bucket, prefix }: OperatorCapture, source: DiscoverSourceDef, now: string,
+  { bucket, prefix }: OperatorCapture, source: DiscoverSourceDef, now: string, feedOnly?: ReadonlySet<string>,
 ) {
   const digest = sourceStateDigest(source);
   const key = prefix + "/source-" + digest + ".json";
@@ -4374,17 +4377,20 @@ async function readOperatorSource(
   if (existing && (!existing.etag || !previous || sourceStateDigest(previous.source) !== digest)) {
     throw Error("discover_operator_capture_unbound");
   }
-  if (previous && !previous.continuation && !previous.indexContinuation?.pending.length) return previous;
+  const mayContinue = permitsFeedContinuation(source, feedOnly);
+  const restrictedPrior = !mayContinue && !!(previous?.continuation || previous?.captureContinued);
+  if (previous && !restrictedPrior && !previous.continuation && !previous.indexContinuation?.pending.length) return previous;
+  const pendingFeed = mayContinue ? previous?.continuation : undefined;
   const state: SourceConditionalState | undefined = previous
-    ? { sourceDigest: digest, continuation: previous.continuation,
+    ? { sourceDigest: digest, continuation: pendingFeed,
         indexContinuation: previous.indexContinuation?.pending.length
           ? { ...previous.indexContinuation, resume: true } : undefined } : undefined;
-  const next = await fetchSingleFeed(source, now, state, undefined, undefined, ordinaryRss(source), true);
-  const rows = new Map((previous?.items ?? []).map(row => [row.canonical_url, row]));
+  const next = await fetchSingleFeed(source, now, state, undefined, undefined, ordinaryRss(source), true, feedOnly);
+  const rows = new Map((restrictedPrior ? [] : previous?.items ?? []).map(row => [row.canonical_url, row]));
   for (const row of next.items) rows.set(row.canonical_url, row);
-  const settled = { ...next, ok: next.ok || !!previous?.ok, items: [...rows.values()],
+  const settled = { ...next, ok: next.ok || (!restrictedPrior && !!previous?.ok), items: [...rows.values()],
     // A temporary page failure is not the end of an advertised RSS chain.
-    continuation: next.continuation ?? (!next.ok && !next.continuationGone ? previous?.continuation : undefined),
+    continuation: next.continuation ?? (!next.ok && !next.continuationGone ? pendingFeed : undefined),
   };
   const committed = await bucket.put(key, JSON.stringify(settled), {
     onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
@@ -4503,7 +4509,8 @@ export async function refreshDiscoverCatalog(
     const declarations = directorySources
       .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
       .map(s => s.domain);
-    const feedOnlyBase = durableCapture ? await rssOnlyOrigins(env.CONTENT_BUCKET, declarations) : undefined;
+    const feedOnlyBase = durableCapture ? await rssOnlyOrigins(env.CONTENT_BUCKET, declarations) :
+      operatorCapture ? await rssOnlyOrigins(operatorCapture.bucket) : undefined;
     const captureScope = durableCapture ? readingDigest(JSON.stringify(activeSources.map(
       source => sourceStateDigest(source)
     ).sort())) : "";
@@ -4568,7 +4575,7 @@ export async function refreshDiscoverCatalog(
           const groupResults: Awaited<ReturnType<typeof fetchSingleFeed>>[] = [];
           for (const source of group) {
             if (operatorCapture && (ordinaryRss(source) || source.adapter === "publication_index")) {
-              groupResults.push(await readOperatorSource(operatorCapture, source, nowIso));
+              groupResults.push(await readOperatorSource(operatorCapture, source, nowIso, feedOnlyBase));
               continue;
             }
             const capture = durableCapture && ordinaryRss(source);
@@ -4612,7 +4619,8 @@ export async function refreshDiscoverCatalog(
     if (checkpoint?.value.scope !== captureScope) checkpoint = undefined;
     const observedOrigins = settled.flatMap(r => r.rssOnlyOrigins ?? []);
     const feedOnly = feedOnlyBase && observedOrigins.every(host => rssOnly(host, feedOnlyBase)) ? feedOnlyBase :
-      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET, [...declarations, ...observedOrigins]);
+      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET,
+        [...(operatorCapture ? feedOnlyBase ?? [] : []), ...declarations, ...observedOrigins]);
 
     const byUrl = new Map<string, DiscoverCatalogArticle>();
     // Partial observations never replace an exact source's prior raw cohort.

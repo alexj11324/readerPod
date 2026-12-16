@@ -290,3 +290,34 @@ test("selective "+mode+" capture stages all returned index links and reuses exac
   assert.equal(store.has("discover/catalog_v1.json"),false);
   assert.equal([...store.keys()].some(k=>k.startsWith("discover/daily-run/")),false);
 });
+
+test("learned RSS-only authority prevents a saved operator archive cursor from being replayed", async t=>{
+  const {env,store,calls,sent}=jevFixture(t);
+  const domain="scope-change-fixture.example", feed="https://"+domain+"/rss", next=feed+"?page=2";
+  const originCalls=[];
+  t.mock.method(globalThis,"fetch",async(input)=>{
+    const url=String(input.url||input);
+    if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[{
+      slug:"scope-change",name:"Synthetic source",domain,feed_url:feed,kind:"publisher",
+      is_active:true,is_withdrawn:false,
+    }]});
+    originCalls.push(url);
+    assert.equal(url,feed,"the hold must take effect before network");
+    return new Response('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>'+
+      '<title>Same returning feed with no generator marker</title><atom:link rel="next" href="'+next+'"/>'+
+      '<item><title>Public synthetic reporting</title><link>https://'+domain+'/p/report</link></item>'+
+      '</channel></rss>',{headers:{"content-type":"application/rss+xml"}});
+  });
+  const run=()=>runFreeRefresh(env,"scope-change");
+  await assert.rejects(run(),/discover_operator_capture_pending/);
+  const sourceKey=[...store.keys()].find(key=>key.startsWith("discover/free-refresh/scope-change/source-"));
+  assert.equal(JSON.parse(store.get(sourceKey)).continuation.url,next);
+  store.set("discover/rss-only/v1.json",JSON.stringify([domain]));
+  await run();
+  assert.deepEqual(originCalls,[feed,feed]);
+  assert.equal(JSON.parse(store.get(sourceKey)).continuation,undefined);
+  const report=JSON.parse(store.get("discover/free-refresh/scope-change/complete.json"));
+  assert.equal(report.source_failures["scope-change"],"feed_continuation_unavailable");
+  assert.deepEqual(sent.flatMap(m=>m.canonical_urls),["https://"+domain+"/p/report"]);
+  assert.equal(calls.length,0);
+});
