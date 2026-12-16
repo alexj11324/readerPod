@@ -461,7 +461,8 @@ sub run_stamp {
     return "readerpod-v1 $token $scratch_id $run_id $pid\n";
 }
 sub reap_completed_empty {
-    my ($run, $scratch_id, $pid) = @_;
+    my ($run, $scratch_id, $pid, $interrupted) = @_;
+    return if $$interrupted;
     my $stamp = run_stamp($run, $scratch_id, $pid) // return;
     return unless (marker($run, $owned) // "") eq $stamp &&
                   (marker($run, $closed) // "") eq $stamp;
@@ -477,7 +478,10 @@ sub reap_completed_empty {
     return unless $safe && (run_stamp($run, $scratch_id, $pid) // "") eq $stamp;
     return unless (marker($run, $owned) // "") eq $stamp &&
                   (marker($run, $closed) // "") eq $stamp;
+    # Only marker bookkeeping remains; never continue on an observed signal.
+    return if $$interrupted;
     unlink "$run/$closed", "$run/$owned";
+    return if $$interrupted;
     rmdir $run;
 }
 
@@ -485,9 +489,9 @@ sub reap_completed_empty {
 # lookups relative even if an ancestor is renamed. The validation-only pass
 # refuses unknown, linked, mounted, or retained-evidence objects before any unlink.
 sub disposable_tree {
-    my ($directory, $device, $remaining, $depth, $apply, $relative, $inventory) = @_;
+    my ($directory, $device, $remaining, $depth, $apply, $relative, $inventory, $interrupted) = @_;
     my $root_level = $relative eq '';
-    return unless $depth <= 32 && chdir($directory);
+    return unless !$$interrupted && $depth <= 32 && chdir($directory);
     opendir(my $list, '.') or return;
     my @entries = grep { $_ ne '.' && $_ ne '..' } readdir($list);
     closedir($list) or return;
@@ -499,10 +503,11 @@ sub disposable_tree {
         $inventory->{"D:$relative"} = $listing;
     }
     for my $entry (@entries) {
-        return if --$$remaining < 0 || $entry =~ /[\r\n]/;
+        return if $$interrupted || --$$remaining < 0 || $entry =~ /[\r\n]/;
         # Result bundles/archives are never discarded, even if a tool places
         # them in TMPDIR rather than the normal, separately fenced output.
-        return if $entry =~ /\.(?:xcresult|xcarchive|ips|crash|trace)\z/i;
+        return if $entry =~ /\A(?:evidence|retained)\z/i ||
+            $entry =~ /\.(?:xcresult|xcarchive|ips|crash|trace|log|dSYM)\z/i;
         my @seen = lstat($entry);
         return unless @seen && $seen[0] == $device && $seen[4] == $>;
         my $key = "$relative/$entry";
@@ -517,19 +522,19 @@ sub disposable_tree {
             my @actual = stat($inner);
             return unless @actual && S_ISDIR($actual[2]) &&
                 $actual[0] == $seen[0] && $actual[1] == $seen[1] && $actual[4] == $>;
-            my $ok = disposable_tree($inner, $device, $remaining, $depth+1, $apply, $key, $inventory);
-            return unless chdir($directory) && $ok;
+            my $ok = disposable_tree($inner, $device, $remaining, $depth+1, $apply, $key, $inventory, $interrupted);
+            return unless chdir($directory) && $ok && !$$interrupted;
             if ($apply) {
                 my @again = lstat($entry);
                 return unless @again && S_ISDIR($again[2]) &&
-                    $again[0] == $seen[0] && $again[1] == $seen[1] && rmdir($entry);
+                    $again[0] == $seen[0] && $again[1] == $seen[1] && !$$interrupted && rmdir($entry);
             }
         } else {
             return unless S_ISREG($seen[2]) && $seen[3] == 1;
             if ($apply) {
                 my @again = lstat($entry);
                 return unless @again && S_ISREG($again[2]) && $again[3] == 1 &&
-                    $again[0] == $seen[0] && $again[1] == $seen[1] && unlink($entry);
+                    $again[0] == $seen[0] && $again[1] == $seen[1] && !$$interrupted && unlink($entry);
             }
         }
     }
@@ -537,7 +542,8 @@ sub disposable_tree {
 }
 
 sub reclaim_current_disposable {
-    my ($run, $scratch_id, $supervisor, $child) = @_;
+    my ($run, $scratch_id, $supervisor, $child, $interrupted) = @_;
+    return if $$interrupted;
     my $stamp = run_stamp($run, $scratch_id, $supervisor) // return;
     return unless (marker($run, $owned) // "") eq $stamp &&
                   (marker($run, $closed) // "") eq $stamp;
@@ -549,22 +555,22 @@ sub reclaim_current_disposable {
     my $quiet = capture_probe('/bin/sh', '-c',
         'out=$("$1" -nP -t +D "$2" 2>&1); rc=$?; [ "$rc" -eq 1 ] && [ -z "$out" ] && printf QUIET',
         'readerpod-scratch-idle', '/usr/sbin/lsof', $run);
-    return unless defined($quiet) && $quiet eq 'QUIET';
+    return unless !$$interrupted && defined($quiet) && $quiet eq 'QUIET';
     sysopen(my $origin, '.', O_RDONLY | O_NOFOLLOW) or return;
     sysopen(my $directory, $run, O_RDONLY | O_NOFOLLOW) or return;
     my @pin = stat($directory);
     return unless @pin && S_ISDIR($pin[2]) && "$pin[0]:$pin[1]" eq (safe_id($run, 1) // "");
     my $limit = 20000;
     my %inventory;
-    my $eligible = disposable_tree($directory, $pin[0], \$limit, 0, 0, '', \%inventory);
+    my $eligible = disposable_tree($directory, $pin[0], \$limit, 0, 0, '', \%inventory, $interrupted);
     chdir($origin) or refuse('cannot restore worktree during scratch reclamation');
-    return unless $eligible && (run_stamp($run, $scratch_id, $supervisor) // "") eq $stamp &&
+    return unless !$$interrupted && $eligible && (run_stamp($run, $scratch_id, $supervisor) // "") eq $stamp &&
         (marker($run, $owned) // "") eq $stamp && (marker($run, $closed) // "") eq $stamp;
     $limit = 20000;
-    my $cleaned = disposable_tree($directory, $pin[0], \$limit, 0, 1, '', \%inventory);
+    my $cleaned = disposable_tree($directory, $pin[0], \$limit, 0, 1, '', \%inventory, $interrupted);
     chdir($origin) or refuse('cannot restore worktree after scratch reclamation');
-    return unless $cleaned;
-    reap_completed_empty($run, $scratch_id, $supervisor);
+    return unless $cleaned && !$$interrupted;
+    reap_completed_empty($run, $scratch_id, $supervisor, $interrupted);
 }
 
 # Preflight also runs in the wrapper: there's no mutable command-line/env floor.
@@ -712,11 +718,17 @@ while (1) {
     }
     sleep(0.5);
 }
-exit 75 if $stopped;
+exit 75 if $stopped || $requested_stop;
 
 if ($status == 0 && (run_stamp($run, $scratch_id, $$) // "") eq $stamp &&
     marker($run, $closed, $stamp)) {
-    reclaim_current_disposable($run, $scratch_id, $$, $child);
+    my $reclaimed = reclaim_current_disposable($run, $scratch_id, $$, $child, \$requested_stop);
+    if ($requested_stop) {
+        print STDERR "ReaderPod scratch cleanup interrupted; retaining anything not yet reclaimed\n";
+        exit 75;
+    }
+    print STDERR "ReaderPod retained completed scratch because reclamation could not be confirmed\n"
+        unless $reclaimed;
 }
 # Failed or interrupted runs cannot be declared quiescent; retain scratch.
 exit 1 if $status < 0;

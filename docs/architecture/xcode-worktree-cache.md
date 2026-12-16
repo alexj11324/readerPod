@@ -42,8 +42,12 @@ one build. It reclaims only that invocation's private scratch after a normal
 successful exit, a drained child process group, matching filesystem identity
 and completion markers, and an unambiguous bounded no-open-files observation.
 An attested tree may contain rebuildable output; linked entries, nested mounts,
-special files, retained result/archive/trace evidence and changed or unknown
-paths stop reclamation. There is no startup sweep: failed, interrupted,
+special files, retained result/archive/trace and log files, the reserved `evidence/`
+and `retained/` names, and changed or unknown paths stop reclamation. Explicitly
+retain proof in worktree TestResults or one of those directories, not at arbitrary
+scratch paths. A cleanup signal stops further payload removals and reports exit 75.
+A prior removal of owned disposable bytes is not rolled back, and a retained tree
+or a clean exit does not assert a reclaimed disk-size total. There is no startup sweep: failed, interrupted,
 active, unmarked and prior directories stay for explicit review. It never
 purges existing DerivedData products, result bundles, signed archives,
 unmanaged files, or CAS. A low

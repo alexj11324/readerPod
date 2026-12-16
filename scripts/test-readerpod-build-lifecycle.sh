@@ -55,6 +55,7 @@ if [[ "$*" == -nP\ -t\ +D\ * ]]; then
   case "${SCRATCH_PROBE:-quiet}" in
     busy) printf '12345\n'; exit 0 ;;
     unavailable) printf 'observation failed\n' >&2; exit 1 ;;
+    interrupt) kill -TERM "$(cat "$QA/scratch-test-supervisor")"; exit 1 ;;
     quiet) exit 1 ;;
   esac
 fi
@@ -85,6 +86,7 @@ if [[ -n "${HOLD:-}" ]]; then
   while [[ ! -e "$HOLD" ]]; do sleep .04; done
 fi
 if [[ -n "${RECORD_TMP:-}" ]]; then printf '%s' "$TMPDIR" > "$RECORD_TMP"; fi
+if [[ "${SCRATCH_PROBE:-}" == interrupt ]]; then printf '%s' "$PPID" > "$QA/scratch-test-supervisor"; fi
 if [[ "${KEEP_SCRATCH:-0}" == 1 ]]; then
   mkdir -p "${TMPDIR}nested"
   printf owned > "${TMPDIR}nested/fixture"
@@ -96,6 +98,11 @@ elif [[ "${SCRATCH_CANARY:-}" == hardlink ]]; then
 elif [[ "${SCRATCH_CANARY:-}" == evidence ]]; then
   mkdir "${TMPDIR}retained.xcresult"
   printf evidence > "${TMPDIR}retained.xcresult/witness"
+elif [[ "${SCRATCH_CANARY:-}" == log ]]; then
+  printf log-evidence > "${TMPDIR}build.log"
+elif [[ "${SCRATCH_CANARY:-}" == evidence-directory ]]; then
+  mkdir "${TMPDIR}evidence"
+  printf untyped-evidence > "${TMPDIR}evidence/witness"
 fi
 exit "${XCODE_EXIT:-0}"
 EOF
@@ -174,12 +181,19 @@ for canary in busy unavailable; do
   OUT="$qa/$canary" KEEP_SCRATCH=1 SCRATCH_PROBE="$canary" RECORD_TMP="$qa/$canary-dir" build
   [[ "$(cat "$(cat "$qa/$canary-dir")nested/fixture")" == owned ]]
 done
-for canary in symlink hardlink evidence; do
+for canary in symlink hardlink evidence log evidence-directory; do
   OUT="$qa/$canary" KEEP_SCRATCH=1 SCRATCH_CANARY="$canary" RECORD_TMP="$qa/$canary-dir" build
   [[ "$(cat "$(cat "$qa/$canary-dir")nested/fixture")" == owned ]]
 done
 [[ "$(cat "$qa/user-bytes")" == original-user-bytes ]]
 [[ "$(cat "$(cat "$qa/evidence-dir")retained.xcresult/witness")" == evidence ]]
+[[ "$(cat "$(cat "$qa/log-dir")build.log")" == log-evidence ]]
+[[ "$(cat "$(cat "$qa/evidence-directory-dir")evidence/witness")" == untyped-evidence ]]
+status=0
+OUT="$qa/interrupted-scratch" KEEP_SCRATCH=1 SCRATCH_PROBE=interrupt RECORD_TMP="$qa/interrupted-dir" build || status=$?
+[[ "$status" == 75 ]]
+[[ "$(cat "$(cat "$qa/interrupted-dir")nested/fixture")" == owned ]]
+[[ -f "$(cat "$qa/interrupted-dir").readerpod-managed-v1" ]]
 PEER=distinct OUT="$qa/known-separate" run a "$ONE"
 PEER=shared deny shared-output run a "$ONE"
 PEER=wrong deny wrong-platform run a "$ONE"
