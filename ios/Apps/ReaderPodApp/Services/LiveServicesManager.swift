@@ -131,6 +131,29 @@ public enum LiveServicesManager {
         return Clerk.shared.user?.id
     }
 
+    struct ClerkSessionLease: Equatable, Sendable {
+        let owner: String
+        let sessionID: String
+    }
+
+    static var currentClerkLease: ClerkSessionLease? {
+        guard isClerkConfigured, let session = Clerk.shared.session,
+              session.status == .active, session.expireAt > Date(),
+              let user = Clerk.shared.user, session.user?.id == user.id,
+              !session.id.isEmpty, !user.id.isEmpty else { return nil }
+        return ClerkSessionLease(owner: user.id, sessionID: session.id)
+    }
+
+    /// Clerk.shared asserts before configure. Reject nil or replaced leases
+    /// at the main-actor SDK boundary, including across token retrieval.
+    static func activeClerkToken(matching expected: ClerkSessionLease? = nil) async throws -> String? {
+        guard !Task.isCancelled, let lease = currentClerkLease,
+              expected == nil || expected == lease else { return nil }
+        guard let token = try await Clerk.shared.auth.getToken(), !token.isEmpty,
+              !Task.isCancelled, currentClerkLease == lease else { return nil }
+        return token
+    }
+
     public static var currentUserEmail: String? {
         guard isClerkConfigured else { return nil }
         return Clerk.shared.user?.primaryEmailAddress?.emailAddress
@@ -829,6 +852,6 @@ public struct ClerkAuthTokenProvider: AuthTokenProvider, Sendable {
     public init() {}
 
     public func bearerToken() async throws -> String? {
-        try await Clerk.shared.auth.getToken()
+        try await LiveServicesManager.activeClerkToken()
     }
 }
