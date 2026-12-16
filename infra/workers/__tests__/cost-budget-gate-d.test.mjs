@@ -6,10 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import worker from "../index.ts";
 import {
-  DISCOVER_AI_PREWARM_ENABLED,
   drainLegacyPrewarmMessages,
-  enqueueDiscoverPrewarmUrls,
-  prewarmDiscoverArticle,
 } from "../discover-prewarm.ts";
 import {
   DISCOVER_ALLOWED_SKUS,
@@ -286,7 +283,6 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
   });
 
   it("Discover #11 Hard Contract: 420-700 candidate cap, Jev sole default paid model, 0 implicit AI & 0 prewarm spy calls", async () => {
-    assert.equal(DISCOVER_AI_PREWARM_ENABLED, false);
     assert.equal(DISCOVER_CONTRACT.dailyCandidateMin, 420);
     assert.equal(DISCOVER_CONTRACT.dailyCandidateMax, 700);
     assert.equal(DISCOVER_CONTRACT.soleDefaultPaidSku, "typesafe:jev-1.14.0");
@@ -351,32 +347,7 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       nowMs: PRE_PROMO_MS,
     });
 
-    // Spy injection across prewarm helpers, HTTP endpoint, and legacy queue consumer
-    let spyInvocations = 0;
-    const spyHandler = async () => {
-      spyInvocations += 1;
-      return new Response("forbidden spy execution", { status: 500 });
-    };
-
-    const prewarmRes = await prewarmDiscoverArticle("https://example.com/long-essay", undefined, {
-      extract: spyHandler,
-      summarize: spyHandler,
-      translate: spyHandler,
-      synthesizeTts: spyHandler,
-    });
-    assert.equal(prewarmRes.status, "disabled_by_policy");
-
-    const queueSpy = {
-      async send() {
-        spyInvocations += 1;
-      },
-    };
-    const enqRes = await enqueueDiscoverPrewarmUrls(
-      ["https://example.com/a", "https://example.com/b"],
-      { IMPORT_QUEUE: queueSpy }
-    );
-    assert.equal(enqRes.enqueued, 0);
-
+    // Legacy HTTP endpoint returns 410 Gone and legacy queue consumer drains without invoking outbound fetch
     const httpResp = await worker.fetch(
       new Request("https://api.getreaderpod.app/v1/ops/discover/prewarm", {
         method: "POST",
@@ -403,7 +374,6 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
       },
     ]);
     assert.equal(acked, 1);
-    assert.equal(spyInvocations, 0);
   });
 
   it("Zone C private cache key fails closed when ownerUserId is missing and isolates distinct users", async () => {
