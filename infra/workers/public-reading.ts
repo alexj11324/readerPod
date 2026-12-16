@@ -88,7 +88,7 @@ function currentEdition(snapshot: DiscoverCatalogSnapshot) {
 }
 
 export function isAcceptedReading(item: DiscoverCatalogArticle) {
-  return item.content_kind === "article" && passesArticleReview(item);
+  return item.content_kind === "article" && item.approval_proof_cutoff_at !== null && passesArticleReview(item);
 }
 
 export function validPublicText(article: WebExtractResponse | null | undefined, url: string) {

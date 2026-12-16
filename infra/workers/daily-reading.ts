@@ -20,7 +20,7 @@ import {
   matchesCatalogJevEvidence, readJevBudgetLedger, resolveJevBudgetCapUsd,
 } from "./jev";
 import {
-  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, publishedReading, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
+  isArchive, isAcceptedReading, isFreshProof, passesArticleReview, recentlyVerified, publishedReading, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import {
@@ -563,13 +563,18 @@ async function publish(
   // A pending new attempt cannot evict an independently current approval.
   const retained: Item[] = [];
   for (const item of previous?.items ?? []) {
-    if (!isAcceptedReading(item) || !canReadLink(item, env) ||
+    if (item.content_kind !== "article" || !passesArticleReview(item) || !canReadLink(item, env) ||
         (!item.catalog_source_id && !item.daily_feed_key) || !await reusable(item)) continue;
     const proof = proofs.get(digestOf(item));
-    const originalApproval = item.carried_from || previous!.generated_at;
-    if (!proof || !isFreshProof(proof.uploaded) ||
-        !(proof.uploaded.getTime() <= Date.parse(originalApproval))) continue;
-    retained.push({ ...item, carried_from: originalApproval });
+    if (!proof || !isFreshProof(proof.uploaded)) continue;
+    // A prior deferral clock is not a first-publish receipt. For legacy carried
+    // items only an older matching proof is unambiguous; otherwise retain the
+    // stored entry, but never authorize it until real new publication.
+    const inherited = item.approval_proof_cutoff_at;
+    const cutoff = inherited === undefined ? item.carried_from || previous!.generated_at : inherited;
+    if (typeof inherited === "string" && !(proof.uploaded.getTime() <= Date.parse(inherited))) continue;
+    const approval_proof_cutoff_at = cutoff && proof.uploaded.getTime() <= Date.parse(cutoff) ? cutoff : null;
+    retained.push({ ...item, carried_from: item.carried_from || previous!.generated_at, approval_proof_cutoff_at });
   }
   // Independent sources must not withhold the verified media release when
   // PostgreSQL cannot recheck a supplemental row. Retry the missing verification
@@ -584,10 +589,21 @@ async function publish(
     .catch(() => null);
   if (!supplemental && !approved.size) throw new Error("catalog_verification_unavailable");
   for (const url of supplemental ?? []) approved.add(url);
-  const articles = candidates.filter(item => approved.has(item.canonical_url));
+  const effectiveAt = stamp();
+  const previousApprovals = new Map(previous?.items.map(item => [item.canonical_url, item]));
+  const articles = candidates.filter(item => approved.has(item.canonical_url)).map(item => {
+    const was = previousApprovals.get(item.canonical_url);
+    const cutoff = was?.approval_proof_cutoff_at;
+    const proof = proofs.get(digestOf(item));
+    const sameApproval = typeof cutoff === "string" && !!proof &&
+      proof.uploaded.getTime() <= Date.parse(cutoff) && was?.id === item.id &&
+      was.catalog_source_id === item.catalog_source_id && was.daily_feed_key === item.daily_feed_key &&
+      was.jev_evidence_hash === item.jev_evidence_hash;
+    return { ...item, approval_proof_cutoff_at: sameApproval ? cutoff : effectiveAt };
+  });
   const carry = retained.filter(i => !approved.has(i.canonical_url));
-  const valid = await revalidateArticles(env, day, carry, directory).catch(() => null);
-  const pool = new Map(articles.map(i => [i.canonical_url, i]));
+  const valid = await revalidateArticles(env, day, carry.filter(isAcceptedReading), directory).catch(() => null);
+  const pool = new Map<string, Item>(articles.map(i => [i.canonical_url, i]));
   for (const item of carry) if (valid?.has(item.canonical_url)) pool.set(item.canonical_url, item);
   const suppressions = new Map(catalog.items.filter(item => item.jev_triage_action === "suppress_from_discover")
     .map(item => [item.canonical_url, item]));
@@ -618,7 +634,7 @@ async function publish(
     ...catalog, items: stored, item_count: stored.length, podcast_item_count: podcasts.length,
     podcast_sources_checked: podcasts.length > 0,
     automated: true, collection_only: undefined,
-    jev_last_error: selection.error, generated_at: stamp(),
+    jev_last_error: selection.error, generated_at: effectiveAt,
   };
   const written = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify(released), {
     ...objectOptions, onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
