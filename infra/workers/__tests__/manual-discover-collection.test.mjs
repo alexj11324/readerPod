@@ -422,3 +422,107 @@ for (const crossing of [false,true]) test(
   assert.equal(await runManualDiscoverCollection(env,request("2002",{run_id:req.run_id})),"denied");
   assert.equal(origins,1);
 });
+
+for(const revoked of [false,true]) test("manual index preserves exact page receipts; revoked="+revoked, async t=>{
+  const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+  const index=PUBLICATION_INDEXES[0], {env,bucket,queued}=fixture(), req=request("2035");
+  const now=Date.parse(issued);
+  t.mock.timers.enable({apis:["Date"],now});
+  let withdraw=false;
+  const prefix="discover/manual-collection/v1/"+req.day+"/"+req.run_id+"/";
+  const edition="discover/publication/v1/current.json", daily="discover/acquisition/v1/"+req.day+"/complete.json";
+  await bucket.put(edition,"{}"); await bucket.put(daily,"{}");
+  const unchanged=[await bucket.get(edition),await bucket.get(daily)];
+  const source={slug:index.slug,name:index.name,domain:index.domain,feed_url:index.feedUrl,kind:"curator",
+    is_active:true,is_withdrawn:false,daily_candidate_budget:10};
+  const direct=Array.from({length:31},(_,i)=>"https://www."+index.domain+"/world/synthetic-direct-"+i);
+  const shorts=Array.from({length:15},(_,i)=>"https://reut.rs/test-"+i);
+  const resolved=shorts.map((_,i)=>"https://www."+index.domain+"/world/synthetic-resolved-"+i);
+  const cards=[...direct,...shorts].map((uri,i)=>({post:{author:{handle:index.domain},record:{createdAt:issued},
+    embed:{external:{title:"Synthetic long form public reporting "+i,uri}}}}));
+  let samples=0, calls=[];
+  const persisted=new Set();
+  t.mock.method(globalThis,"fetch",async(input,init)=>{
+    const u=String(input.url||input);
+    const replacement=u.includes("/runs/2036");
+    const proof=github(u,withdraw&&!replacement?"9999":actor,replacement?new Date().toISOString().replace(/\.\d+Z$/,"Z"):issued);
+    if(proof)return proof;
+    if(u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-directory"||
+       u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-states")return Response.json({sources:[source]});
+    if(u===index.feedUrl){samples++;return Response.json({feed:cards});}
+    if(shorts.includes(u)){
+      assert.equal(init.method,"HEAD");assert.equal(init.redirect,"manual");
+      calls.push(u);
+      return new Response(null,{status:302,headers:{location:resolved[shorts.indexOf(u)]}});
+    }
+    assert.equal(u,env.BACKEND_ORIGIN+"/v1/discover/catalog/upsert-batch","never fetch resolved publisher articles");
+    const data=JSON.parse(init.body);
+    assert.ok(!data.run);
+    for(const row of data.items){
+      assert.equal(row.manual_feed_url,index.feedUrl);
+      assert.ok(!persisted.has(row.canonical_url),"lost collection ACK must not send the same item again");
+      persisted.add(row.canonical_url);
+    }
+    return Response.json({ok:true,items_upserted:data.items.length,blocked_items:0,skipped_items:0});
+  });
+  assert.equal(await runManualDiscoverCollection(env,req),"awaiting_catalog");
+  const staged=await (await bucket.get(prefix+"capture-0.json")).json();
+  assert.equal(staged.items.length,43);
+  assert.equal(staged.indexContinuation.pending.length,3);
+  assert.equal(await runManualDiscoverCollection(env,req),"awaiting_catalog");
+  assert.equal(samples,1);
+  assert.equal(await bucket.get(prefix+"capture-0-index-1.json"),null,"do not resolve remainder before prior chunk ACKs");
+  const rows=new Set();
+  for(let i=0;queued.length;i++){
+    assert.ok(i<30);
+    const m=queued.shift();
+    if(m.kind==="discover_manual_collect"){
+      const position=await bucket.get(prefix+"position.json");
+      if(revoked && (await position?.json())?.indexPage===1){
+        withdraw=true;
+        t.mock.timers.setTime(now+16*60_000);
+        assert.equal(await runManualDiscoverCollection(env,m),"held");
+        break;
+      }
+      await runManualDiscoverCollection(env,m);
+    }
+    else {
+      rows.add(m.sync_key);
+      await handleDiscoverCatalogPgSyncQueue([{body:m,ack(){},retry(){assert.fail("unexpected retry");}}],env,[]);
+    }
+  }
+  if(revoked){
+    const seal=await (await bucket.get(prefix+"hold.json")).json();
+    assert.deepEqual([seal.kind,seal.cursor,seal.index_page],["origin_authority_unavailable",0,1]);
+    assert.equal(await bucket.get(prefix+"complete.json"),null);
+    assert.equal(await bucket.get(prefix+"capture-0-index-1.json"),null);
+    assert.deepEqual(calls,shorts.slice(0,12));
+    assert.deepEqual(persisted,new Set([...direct,...resolved.slice(0,12)]));
+    const firstCapture=await bucket.get(prefix+"capture-0.json");
+    const firstSent=await bucket.get(prefix+"sent-0-0");
+    assert.ok(firstCapture && firstSent);
+    const fresh=request("2036",{issued_at:new Date().toISOString().replace(/\.\d+Z$/,"Z")});
+    const currentHold=await bucket.get(prefix+"hold.json");
+    await bucket.put(prefix+"hold.json",JSON.stringify({...seal,index_page:2}));
+    await assert.rejects(runManualDiscoverCollection(env,fresh),/manual_terminal_checkpoint_unverified/);
+    await bucket.put(prefix+"hold.json",await currentHold.text());
+    const uncertain=prefix+"sent-0-index-1-0";
+    await bucket.put(uncertain,"not proven clean");
+    await assert.rejects(runManualDiscoverCollection(env,fresh),/manual_terminal_checkpoint_unverified/);
+    await bucket.delete(uncertain);
+    assert.equal(samples,1);
+    assert.equal(await runManualDiscoverCollection(env,fresh),"awaiting_catalog");
+    assert.equal(samples,2);
+    assert.equal(await runManualDiscoverCollection(env,req),"denied");
+    assert.strictEqual(await bucket.get(prefix+"capture-0.json"),firstCapture);
+    assert.strictEqual(await bucket.get(prefix+"sent-0-0"),firstSent);
+    assert.strictEqual(await bucket.get(edition),unchanged[0]);assert.strictEqual(await bucket.get(daily),unchanged[1]);
+    return;
+  }
+  const complete=await (await bucket.get(prefix+"complete.json")).json();
+  assert.deepEqual([complete.acknowledged,complete.observed,complete.paid_dispatches,complete.published_by_this_run],
+    [46,46,0,false]);
+  assert.deepEqual(persisted,new Set([...direct,...resolved]));
+  assert.equal(rows.size,3); assert.equal(samples,1); assert.deepEqual(calls,shorts);
+  assert.strictEqual(await bucket.get(edition),unchanged[0]);assert.strictEqual(await bucket.get(daily),unchanged[1]);
+});

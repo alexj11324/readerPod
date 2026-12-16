@@ -1,5 +1,5 @@
 import type { DiscoverSourceDef } from "./discover";
-import { parseCanonicalFeed, readFeedEnvelope, stripHtmlToPlainText } from "./feed-parser";
+import { parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, stripHtmlToPlainText } from "./feed-parser";
 import { sha256HexSync } from "./markdown-content";
 
 export const INDEX_AUDIT = "public_link_index_2026-12-13";
@@ -58,7 +58,9 @@ function readIndexRows<T>(rows: T[] | undefined, isRow: (row: T) => boolean) {
   return { rows: valid, partial: valid.length !== rows.length };
 }
 
-async function readIndex(endpoint: string, domain: string, init: RequestInit): Promise<{links: Link[]; partial: boolean}> {
+async function readIndex(
+  endpoint: string, domain: string, init: RequestInit, completeCapture: boolean,
+): Promise<{links: Link[]; partial: boolean}> {
   const response = await fetch(endpoint, init);
   if (!response.ok) throw new Error("http_" + response.status);
   if (endpoint === bluesky(domain)) {
@@ -84,9 +86,9 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
   }
   const envelope = await readFeedEnvelope(response);
   let rawCount = 0;
-  const feed = parseCanonicalFeed(envelope.text, endpoint, {
-    maxEntries: 40, onRawEntryCount: count => { rawCount = count; },
-  });
+  const countEntries = (count: number) => { rawCount = count; };
+  const feed = completeCapture ? parseCompleteCanonicalFeed(envelope.text, endpoint, countEntries) :
+    parseCanonicalFeed(envelope.text, endpoint, { maxEntries: 40, onRawEntryCount: countEntries });
   if (!feed) throw new Error("invalid_index_sample");
   const links = feed.entries.map(entry => {
     // The wrapper is data only. Never request the tracking URL.
@@ -124,7 +126,7 @@ export type IndexCaptureContinuation = {
 };
 
 export async function readPublicationLinks(
-  source: DiscoverSourceDef, now: string, limit: number, agent: string, capture?: IndexCaptureContinuation,
+  source: DiscoverSourceDef, now: string, workBudget: number, agent: string, capture?: IndexCaptureContinuation,
 ) {
   const fixed = PUBLICATION_INDEXES.find(s => s.feedUrl === source.feedUrl && s.domain === source.domain);
   if (!fixed) return { links: [], failure: "unregistered_index" };
@@ -143,12 +145,18 @@ export async function readPublicationLinks(
   };
   const seen = new Set<string>();
   const reached = new Set<string>();
-  let remainingHeads = limit + 2;
+  // Legacy read-only preview may return up to its requested display size.
+  // Collection always retains direct cards; this budget only caps HEAD work.
+  const previewRows = workBudget;
+  const headBudget = workBudget + 2;
+  let remainingHeads = headBudget;
 
   const accept = async (entries: readonly Link[], init: RequestInit, controller: AbortController) => {
     let attempts = 0;
     for (const entry of entries) {
-      if (controller.signal.aborted || (!capture && links.size >= limit)) break;
+      // The response is already parsed. A shortlink deadline only stops
+      // more network work; it cannot discard direct links in these bytes.
+      if (!capture && (controller.signal.aborted || links.size >= previewRows)) break;
       const pendingInput = capture?.pending.length ? entry.url : undefined;
       if (pendingInput) reached.add(pendingInput);
       const age = Date.parse(now) - Date.parse(entry.observed);
@@ -179,7 +187,7 @@ export async function readPublicationLinks(
               continue;
             }
           }
-          if (capture ? remainingHeads <= 0 : ++attempts > limit + 2) {
+          if (capture ? controller.signal.aborted || remainingHeads <= 0 : ++attempts > headBudget) {
             if (capture) pending.set(key, staged);
             continue;
           }
@@ -224,7 +232,7 @@ export async function readPublicationLinks(
     const timer = setTimeout(() => controller.abort(), 12000);
     const init: RequestInit = { headers: { "User-Agent": agent }, redirect: "error", signal: controller.signal };
     try {
-      const { links: entries, partial } = await readIndex(endpoint, domain, init);
+      const { links: entries, partial } = await readIndex(endpoint, domain, init, !!capture);
       indexEvidence[partial ? "partial" : "parsed"]++;
       await accept(entries, init, controller);
       if (links.size) return { links: [...links.values()], provider: new URL(endpoint).hostname, continuation: continuation(true), indexEvidence };

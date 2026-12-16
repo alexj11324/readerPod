@@ -13,23 +13,23 @@ export interface JevRefreshMessage {
 }
 
 // Operator-only queue. Never accept URLs, credentials or provider flags from the message.
-export async function runFreeRefresh(env: DiscoverEnv, id: string): Promise<void> {
-  return runIsolatedRefresh(env, id, "free");
+export async function runFreeRefresh(env: DiscoverEnv, id: string, attempt = 1): Promise<void> {
+  return runIsolatedRefresh(env, id, "free", attempt);
 }
 
-export async function runJevRefresh(env: DiscoverEnv, id: string, scope?: JevRefreshMessage["scope"], retryOf?: string): Promise<void> {
+export async function runJevRefresh(env: DiscoverEnv, id: string, scope?: JevRefreshMessage["scope"], retryOf?: string, attempt = 1): Promise<void> {
   if (scope !== undefined && scope !== "publisher_feeds" && scope !== "publication_indexes") throw new Error("invalid_jev_scope");
   if (retryOf !== undefined && (!scope || typeof retryOf !== "string" || !/^[a-f0-9]{32}$/.test(retryOf))) {
     throw new Error("invalid_retry_parent");
   }
-  return runIsolatedRefresh(env, id, "jev", scope, retryOf);
+  return runIsolatedRefresh(env, id, "jev", attempt, scope, retryOf);
 }
 
-async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "jev", scope?: JevRefreshMessage["scope"], retryOf?: string): Promise<void> {
+async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "jev", attempt: number, scope?: JevRefreshMessage["scope"], retryOf?: string): Promise<void> {
   const bucket = env.CONTENT_BUCKET;
   if (!bucket || !isDiscoverCatalogPgSyncConfigured(env) || !id) throw new Error(`${mode}_refresh_unconfigured`);
   const prefix = `discover/${mode}-refresh/${encodeURIComponent(id)}`;
-  if (await bucket.get(prefix + "/complete.json")) return;
+  if (await bucket.get(prefix + "/complete.json") || await bucket.get(prefix + "/partial.json")) return;
   const key = prefix + "/snapshot.json";
   const saved = await bucket.get(key);
   // Replay a persisted result without new paid calls, even if the binding has since been removed.
@@ -62,24 +62,27 @@ async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "
     } : {}),
   }, undefined, undefined, {
     isolated: true, enrichCovers: false, publisherFeedsOnly: scope === "publisher_feeds",
-    indexedOnly: scope === "publication_indexes", retrySlugs,
+    indexedOnly: scope === "publication_indexes", retrySlugs, // Preserve one existing queue attempt for outbox reconciliation before
+    // the sixth/final delivery. Terminal partial work is metadata only.
+    operatorCapture: { bucket, prefix, allowPartial: attempt >= 5 },
   });
+  const partial = (snapshot.operator_pending_sources ?? 0) > 0;
   const routeValid = mode === "free"
     ? snapshot.jev_route_mode === "unconfigured"
     : snapshot.jev_route_mode === "cloudflare_ai_binding" || snapshot.jev_route_mode === "direct";
   // A targeted attempt can legitimately find every endpoint inaccessible. Keep the
   // evidence without retrying permanent failures or claiming a successful import.
-  if ((retryOf || scope === "publication_indexes") && !snapshot.items.length && snapshot.failed_sources.length) {
+  if (!partial && (retryOf || scope === "publication_indexes") && !snapshot.items.length && snapshot.failed_sources.length) {
     await bucket.put(prefix + "/failed.json", JSON.stringify({ ...snapshot, retryOf }));
     return;
   }
-  if (!snapshot.items.length || !routeValid) throw new Error(`invalid_${mode}_snapshot`);
+  if (!partial && (!snapshot.items.length || !routeValid)) throw new Error(`invalid_${mode}_snapshot`);
   if (!saved) await bucket.put(key, JSON.stringify(snapshot));
   // Selective outboxes avoid replacing the daily ledger. Bound canonical URL lists for Queues.
   const keys: string[] = [];
   for (let i = 0; i < snapshot.items.length; i += 25) {
     const items = snapshot.items.slice(i, i + 25);
-    const sync_key = `${mode}-refresh:${id}:${i}`;
+    const sync_key = partial ? `free-refresh:operator-partial:${mode}:${id}:${i}` : `${mode}-refresh:${id}:${i}`;
     keys.push(sync_key);
     const marker = prefix + "/queued-" + i + ".json";
     if (await bucket.get(marker)) continue;
@@ -91,6 +94,14 @@ async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "
     await bucket.put(marker, JSON.stringify({ sync_key }));
   }
   const { items, ...stats } = snapshot;
+  if (partial) {
+    await bucket.put(prefix + "/partial.json", JSON.stringify({
+      reason: "source_continuation_remaining", pending_sources: snapshot.operator_pending_sources,
+      ...(snapshot.operator_incomplete_sources ? { incomplete_sources: snapshot.operator_incomplete_sources } : {}),
+      metadata_handed_off: items.length, keys, paid_review: "not_attempted",
+    }));
+    return;
+  }
   await bucket.put(prefix + "/complete.json", JSON.stringify({
     ...stats, retryOf, tagged: items.filter(item => item.topics.length).length, keys,
   }));

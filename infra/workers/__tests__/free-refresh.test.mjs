@@ -13,8 +13,8 @@ test("free refresh requires directory, isolates bindings, resumes selective outb
       sent.push(msg);
     } },
     CONTENT_BUCKET: {
-      async put(k, v) { store.set(k, v); },
-      async get(k) { return store.has(k) ? { json: async () => JSON.parse(store.get(k)) } : null; },
+      async put(k, v) { store.set(k, v); return {}; },
+      async get(k) { return store.has(k) ? { etag: k, json: async () => JSON.parse(store.get(k)) } : null; },
     },
   };
   const before = globalThis.fetch;
@@ -54,8 +54,8 @@ function jevFixture(t, sourceStatus = { is_withdrawn: false }) {
     PUBLISHER_BRAND_FIRECRAWL_ENABLED: "true",
     IMPORT_QUEUE: { async send(message) { sent.push(message); } },
     CONTENT_BUCKET: {
-      async put(key, value) { store.set(key, value); },
-      async get(key) { return store.has(key) ? { json: async () => JSON.parse(store.get(key)) } : null; },
+      async put(key, value) { store.set(key, value); return {}; },
+      async get(key) { return store.has(key) ? { etag: key, json: async () => JSON.parse(store.get(key)) } : null; },
     },
     AI: { async run(model, { state }, options) {
       calls.push([model, options.gateway.id]);
@@ -237,4 +237,211 @@ test("publication index isolation includes only eligible external references and
   assert.deepEqual(sent[0].canonical_urls, ["https://www.nationalgeographic.com/world/article/example"]);
   assert.deepEqual(new Set([...visited].map(url => new URL(url).hostname)),
     new Set(["www.bing.com", "public.api.bsky.app", "hn.algolia.com"]));
+});
+
+for (const mode of ["free", "jev"])
+test("selective "+mode+" capture stages all returned index links and reuses exact source work before any provider dispatch", async t=>{
+  const { env, store, calls, sent } = jevFixture(t);
+  const { PUBLICATION_INDEXES } = await import("../publication-index.ts");
+  const index=PUBLICATION_INDEXES[0];
+  env.JEV_MONTHLY_BUDGET_USD="0"; // Exercise route without actually calling a provider.
+  const source={slug:index.slug,name:index.name,domain:index.domain,feed_url:index.feedUrl,
+    kind:"curator",is_active:true,is_withdrawn:false,daily_candidate_budget:10};
+  let queries=0, blockedQueue=true;
+  const heads=[];
+  const date=new Date().toISOString();
+  const direct=Array.from({length:31},(_,i)=>"https://www."+index.domain+"/world/operator-direct-"+i);
+  const short=Array.from({length:15},(_,i)=>"https://reut.rs/operator-"+i);
+  const resolved=short.map((_,i)=>"https://www."+index.domain+"/world/operator-resolved-"+i);
+  const cards=[...direct,...short].map((uri,i)=>({post:{author:{handle:index.domain},record:{createdAt:date},
+    embed:{external:{title:"Synthetic science and research reporting "+i,uri}}}}));
+  const localFetch=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(input,init)=>{
+    const u=String(input.url||input);
+    if(u.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[source]});
+    if(u===index.feedUrl){queries++;return Response.json({feed:cards});}
+    const ix=short.indexOf(u);
+    assert.notEqual(ix,-1,"no destination, other feed, or model network call");
+    assert.equal(init.method,"HEAD");heads.push(u);
+    return new Response(null,{status:302,headers:{location:resolved[ix]}});
+  });
+  const originalSend=env.IMPORT_QUEUE.send;
+  env.IMPORT_QUEUE.send=async m=>{
+    if(blockedQueue) throw Error("synthetic outbox interruption");
+    return originalSend(m);
+  };
+  const run=()=>mode==="free"?runFreeRefresh(env,"wide"):runJevRefresh(env,"wide","publication_indexes");
+  const prefix="discover/"+mode+"-refresh/wide/";
+  await assert.rejects(run(),/discover_operator_capture_pending/);
+  const sourceKey=[...store.keys()].find(k=>k.startsWith(prefix+"source-"));
+  const prepared=JSON.parse(store.get(sourceKey));
+  assert.equal(prepared.items.length,43);
+  assert.equal(prepared.indexContinuation.pending.length,3);
+  assert.deepEqual([queries, heads.length, calls.length, sent.length],[1,12,0,0]);
+  assert.equal(store.has(prefix+"snapshot.json"),false);
+  await assert.rejects(run(),/outbox_failed/);
+  assert.deepEqual([queries, heads.length, calls.length, sent.length],[1,15,0,0]);
+  blockedQueue=false;
+  globalThis.fetch=async()=>assert.fail("final snapshot replay must not fetch either origin or provider");
+  try { await run();await run(); } finally { globalThis.fetch=localFetch; }
+  assert.deepEqual(heads,short);
+  assert.deepEqual(new Set(sent.flatMap(m=>m.canonical_urls)),new Set([...direct,...resolved]));
+  assert.equal(sent.length,2);
+  assert.equal(store.has("discover/catalog_v1.json"),false);
+  assert.equal([...store.keys()].some(k=>k.startsWith("discover/daily-run/")),false);
+});
+
+test("learned RSS-only authority prevents a saved operator archive cursor from being replayed", async t=>{
+  const {env,store,calls,sent}=jevFixture(t);
+  const domain="scope-change-fixture.example", feed="https://"+domain+"/rss", next=feed+"?page=2";
+  const originCalls=[];
+  t.mock.method(globalThis,"fetch",async(input)=>{
+    const url=String(input.url||input);
+    if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[{
+      slug:"scope-change",name:"Synthetic source",domain,feed_url:feed,kind:"publisher",
+      is_active:true,is_withdrawn:false,
+    }]});
+    originCalls.push(url);
+    assert.equal(url,feed,"the hold must take effect before network");
+    return new Response('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>'+
+      '<title>Same returning feed with no generator marker</title><atom:link rel="next" href="'+next+'"/>'+
+      '<item><title>Public synthetic reporting</title><link>https://'+domain+'/p/report</link></item>'+
+      '</channel></rss>',{headers:{"content-type":"application/rss+xml"}});
+  });
+  const run=()=>runFreeRefresh(env,"scope-change");
+  await assert.rejects(run(),/discover_operator_capture_pending/);
+  const sourceKey=[...store.keys()].find(key=>key.startsWith("discover/free-refresh/scope-change/source-"));
+  assert.equal(JSON.parse(store.get(sourceKey)).continuation.url,next);
+  store.set("discover/rss-only/v1.json",JSON.stringify([domain]));
+  await run();
+  assert.deepEqual(originCalls,[feed,feed]);
+  assert.equal(JSON.parse(store.get(sourceKey)).continuation,undefined);
+  const report=JSON.parse(store.get("discover/free-refresh/scope-change/complete.json"));
+  assert.equal(report.source_failures["scope-change"],"feed_continuation_unavailable");
+  assert.deepEqual(sent.flatMap(m=>m.canonical_urls),["https://"+domain+"/p/report"]);
+  assert.equal(calls.length,0);
+});
+
+for(const status of [404,410,503,200,"clipped"]) test("operator RSS continuation settlement "+status, async t=>{
+  const {env,store,calls,sent}=jevFixture(t);
+  const domain="rss-review-fixture-fixture.example", feed="https://"+domain+"/rss", next=feed+"?page=2";
+  const originCalls=[];
+  t.mock.method(globalThis,"fetch",async(input)=>{
+    const url=String(input.url||input);
+    if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[{
+      slug:"rss-review-fixture",name:"Synthetic source",domain,feed_url:feed,kind:"publisher",
+      is_active:true,is_withdrawn:false,
+    }]});
+    originCalls.push(url);
+    if(url===next && status==="clipped") return new Response(
+      '<rss><channel><title>Fixture</title><item><title>Remainder clipped</title><description>'+
+      'x'.repeat(4*1024*1024)+'</description><link>https://'+domain+'/p/unconfirmed</link></item></channel></rss>',
+      {headers:{"content-type":"application/rss+xml"}});
+    if(url===next) return status===200 ? new Response("<rss><channel><title>Fixture</title><item><title>Remaining public story</title><link>https://"+domain+"/p/tail</link></item></channel></rss>",{headers:{"content-type":"application/rss+xml"}}) : new Response(null,{status});
+    assert.equal(url,feed);
+    return new Response('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>'+
+      '<title>Same returning feed with no generator marker</title><atom:link rel="next" href="'+next+'"/>'+
+      '<item><title>Public synthetic reporting</title><link>https://'+domain+'/p/report</link></item>'+
+      '</channel></rss>',{headers:{"content-type":"application/rss+xml"}});
+  });
+  const run=()=>runFreeRefresh(env,"rss-review-fixture");
+  await assert.rejects(run(),/discover_operator_capture_pending/);
+  const sourceKey=[...store.keys()].find(key=>key.startsWith("discover/free-refresh/rss-review-fixture/source-"));
+  assert.equal(JSON.parse(store.get(sourceKey)).continuation.url,next);
+  const prefix="discover/free-refresh/rss-review-fixture/";
+  if(status===503) {
+    await assert.rejects(run(),/discover_operator_capture_pending/);
+    assert.equal(JSON.parse(store.get(sourceKey)).continuation.url,next);
+    assert.equal(store.has(prefix+"complete.json"),false);
+    assert.equal(sent.length,0);
+  } else {
+    await run();
+    await run();
+    assert.equal(store.has(prefix+"complete.json"),status===200);
+    assert.equal(store.has(prefix+"partial.json"),status!==200);
+    assert.deepEqual(new Set(sent.flatMap(m=>m.canonical_urls)),new Set(
+      ["/p/report",...(status===200?["/p/tail"]:[])].map(path=>"https://"+domain+path)));
+    if(status!==200) {
+      assert.equal(JSON.parse(store.get(prefix+"partial.json")).incomplete_sources,1);
+      assert.equal(JSON.parse(store.get(sourceKey)).operatorIncomplete.cursor.url,next);
+    }
+  }
+  assert.deepEqual(originCalls,[feed,next]);
+  assert.equal(calls.length,0);
+});
+
+test("legacy queue exhausts bounded shortlink work with explicit partial metadata-only handoff, without paid retry", async t=>{
+  const worker=(await import("../index.ts")).default;
+  const {env,store,calls,sent}=jevFixture(t);
+  const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+  const index=PUBLICATION_INDEXES[0], prefix="discover/jev-refresh/partial-case/";
+  const date=new Date().toISOString(), short="https://reut.rs/still-unavailable";
+  const direct=Array.from({length:16},(_,i)=>"https://www."+index.domain+"/world/synthetic-terminal-"+i);
+  const source={slug:index.slug,name:index.name,domain:index.domain,feed_url:index.feedUrl,
+    kind:"curator",is_active:true,is_withdrawn:false,daily_candidate_budget:10};
+  let query=0, head=0, failQueue=true;
+  t.mock.method(globalThis,"fetch",async(input,init)=>{
+    const u=String(input.url||input);
+    if(u.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[source]});
+    if(u===index.feedUrl){query++;return Response.json({feed:[...direct,short].map((uri,i)=>({post:{
+      author:{handle:index.domain},record:{createdAt:date},embed:{external:{title:"Synthetic verified result "+i,uri}},
+    }}))});}
+    assert.equal(u,short);assert.equal(init.method,"HEAD");head++;
+    return new Response(null,{status:503});
+  });
+  const send=env.IMPORT_QUEUE.send;
+  env.IMPORT_QUEUE.send=async message=>{
+    if(failQueue)throw Error("synthetic unavailable handoff");
+    return send(message);
+  };
+  let acks=0,retries=0;
+  const deliver=attempts=>worker.queue({queue:"readerpod-import-jobs",messages:[{
+    body:{kind:"discover_jev_refresh",scope:"publication_indexes"},id:"partial-case",attempts,
+    ack(){acks++;},retry(){retries++;},
+  }]},env,{waitUntil(){}});
+  await deliver(4);
+  assert.deepEqual([acks,retries,query,head,calls.length,sent.length],[0,1,1,1,0,0]);
+  await deliver(5);
+  assert.deepEqual([acks,retries,query,head,calls.length,sent.length],[0,2,1,2,0,0]);
+  assert.equal(JSON.parse(store.get(prefix+"snapshot.json")).operator_pending_sources,1);
+  assert.equal(store.has(prefix+"partial.json"),false);
+  assert.equal(store.has(prefix+"complete.json"),false);
+  failQueue=false;
+  t.mock.method(globalThis,"fetch",async()=>assert.fail("final saved snapshot delivery must not request the origin or model"));
+  await deliver(6);
+  await deliver(6);
+  assert.deepEqual([acks,retries,query,head,calls.length,sent.length],[2,2,1,2,0,1]);
+  assert.deepEqual(new Set(sent[0].canonical_urls),new Set(direct));
+  const terminal=JSON.parse(store.get(prefix+"partial.json"));
+  assert.deepEqual(terminal,{reason:"source_continuation_remaining",pending_sources:1,metadata_handed_off:16,
+    keys:["free-refresh:operator-partial:jev:partial-case:0"],paid_review:"not_attempted"});
+  assert.equal(store.has(prefix+"complete.json"),false);
+  const pending=[...store.keys()].find(key=>key.startsWith(prefix+"source-"));
+  assert.equal(JSON.parse(store.get(pending)).indexContinuation.pending[0].url,short);
+});
+
+for(const restricted of [false,true]) test("operator RSS head looping continuation, restricted="+restricted, async t=>{
+  const {env,store,calls,sent}=jevFixture(t);
+  const domain=restricted?"head-only-fixture.substack.com":"looping-fixture.example";
+  const feed="https://"+domain+"/feed", article="https://"+domain+"/p/story";
+  const prefix="discover/free-refresh/looping-cursor/";
+  const requests=[];
+  t.mock.method(globalThis,"fetch",async input=>{
+    const url=String(input.url||input);
+    if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[{
+      slug:"looping-cursor",name:"Fixture",domain,feed_url:feed,kind:"publisher",is_active:true,is_withdrawn:false,
+    }]});
+    requests.push(url);
+    assert.equal(url,feed);
+    return new Response('<rss xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Fixture</title>'+
+      '<atom:link rel="next" href="'+feed+'"/><item><title>Safe source prefix</title><link>'+article+'</link></item>'+
+      '</channel></rss>',{headers:{"content-type":"application/rss+xml"}});
+  });
+  await runFreeRefresh(env,"looping-cursor");
+  await runFreeRefresh(env,"looping-cursor");
+  assert.equal(store.has(prefix+"complete.json"),restricted);
+  assert.equal(store.has(prefix+"partial.json"),!restricted);
+  assert.deepEqual(requests,[feed]);
+  assert.deepEqual(sent.flatMap(m=>m.canonical_urls),[article]);
+  assert.equal(calls.length,0);
 });

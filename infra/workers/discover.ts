@@ -255,6 +255,9 @@ export interface DiscoverCatalogArticle {
 }
 
 export interface DiscoverCatalogSnapshot {
+  /** Private selective-operator snapshot only; never a daily completion receipt. */
+  operator_pending_sources?: number;
+  operator_incomplete_sources?: number;
   // Receipt identity only. Never an input to serving, classification, or acquisition.
   unproved_prior_approvals?: Record<string, { item_id: string; source_ref: string }>;
   collection_verified_empty?: true;
@@ -3844,6 +3847,11 @@ async function fetchHackerNewsAlgoliaSource(
   }
 }
 
+function permitsFeedContinuation(source: DiscoverSourceDef, knownFeedOnly?: ReadonlySet<string>) {
+  return source.kind === "publisher" && !source.isLinkAggregator && source.sourceCategory !== "substack" &&
+    !rssOnly(source.domain, knownFeedOnly) && !rssOnly(source.feedUrl, knownFeedOnly);
+}
+
 async function fetchSingleFeed(
   source: DiscoverSourceDef,
   nowIso: string,
@@ -3935,9 +3943,7 @@ async function fetchSingleFeed(
       };
     }
     // A legacy ETag alone says nothing about this channel's platform.
-    const mayContinue = durableCapture && source.kind === "publisher" && !source.isLinkAggregator &&
-      source.sourceCategory !== "substack" &&
-      !rssOnly(source.domain, knownFeedOnly) && !rssOnly(source.feedUrl, knownFeedOnly);
+    const mayContinue = durableCapture && permitsFeedContinuation(source, knownFeedOnly);
     const origin = new URL(source.feedUrl).origin;
     const pending = prevState?.continuation;
     const continuation = mayContinue && pending?.origin === origin && sameScopedFeedPage(pending.url, origin)
@@ -4231,7 +4237,10 @@ export function isRecentAssessment(item: DiscoverCatalogArticle) {
   return age >= 0 && age < 7 * 86400_000;
 }
 
-type SourceCaptureBatch = Awaited<ReturnType<typeof fetchSingleFeed>>[];
+type SourceCaptureRow = Awaited<ReturnType<typeof fetchSingleFeed>> & {
+  operatorIncomplete?: { reason: "source_continuation_gone" | "source_continuation_incomplete"; cursor?: FeedContinuation };
+};
+type SourceCaptureBatch = SourceCaptureRow[];
 type FeedReviewMetrics = Awaited<ReturnType<typeof assessCatalogBatch>>;
 type CaptureWork = {
   day: string;
@@ -4362,11 +4371,56 @@ async function assessCaptured(
   return metrics;
 }
 
+type OperatorCapture = { bucket: R2Bucket; prefix: string; allowPartial: boolean };
+
+async function readOperatorSource(
+  { bucket, prefix }: OperatorCapture, source: DiscoverSourceDef, now: string, feedOnly?: ReadonlySet<string>,
+) {
+  const digest = sourceStateDigest(source);
+  const key = prefix + "/source-" + digest + ".json";
+  const existing = await bucket.get(key);
+  const previous = await existing?.json<SourceCaptureRow>();
+  if (existing && (!existing.etag || !previous || sourceStateDigest(previous.source) !== digest)) {
+    throw Error("discover_operator_capture_unbound");
+  }
+  const mayContinue = permitsFeedContinuation(source, feedOnly);
+  const restrictedPrior = !mayContinue && !!(previous?.continuation || previous?.captureContinued ||
+    previous?.operatorIncomplete?.cursor);
+  if (previous && !restrictedPrior && !previous.continuation && !previous.indexContinuation?.pending.length) return previous;
+  const pendingFeed = mayContinue ? previous?.continuation : undefined;
+  const state: SourceConditionalState | undefined = previous
+    ? { sourceDigest: digest, continuation: pendingFeed,
+        indexContinuation: previous.indexContinuation?.pending.length
+          ? { ...previous.indexContinuation, resume: true } : undefined } : undefined;
+  const next = await fetchSingleFeed(source, now, state, undefined, undefined, ordinaryRss(source), true, feedOnly);
+  const rows = new Map((restrictedPrior ? [] : previous?.items ?? []).map(row => [row.canonical_url, row]));
+  for (const row of next.items) rows.set(row.canonical_url, row);
+  const missingFeedPage = next.failure === "partial_feed" ||
+    (mayContinue && !next.rssOnlyOrigins?.length && next.failure === "feed_continuation_unavailable") ||
+    (!!pendingFeed && !next.captureComplete && !next.continuation && (!!next.continuationGone || next.ok));
+  const settled: SourceCaptureRow = {
+    ...next, ok: next.ok || (!restrictedPrior && !!previous?.ok), items: [...rows.values()],
+    // A clipped or withdrawn page is not end-of-feed. Keep its exact prior
+    // cursor as held evidence but don't automatically repeat a terminal request.
+    ...(missingFeedPage ? { operatorIncomplete: {
+      reason: next.continuationGone ? "source_continuation_gone" : "source_continuation_incomplete",
+      ...(pendingFeed ? { cursor: pendingFeed } : {}),
+    } } : {}),
+    continuation: next.continuation ??
+      (!missingFeedPage && !next.ok && !next.continuationGone ? pendingFeed : undefined),
+  };
+  const committed = await bucket.put(key, JSON.stringify(settled), {
+    onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
+  });
+  if (!committed) throw Error("discover_operator_capture_changed");
+  return settled;
+}
+
 export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
   sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
-  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; indexedOnly?: boolean; retrySlugs?: ReadonlySet<string>; observer?: PublisherObserver }
+  options?: { dailyRunDate?: string; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; indexedOnly?: boolean; retrySlugs?: ReadonlySet<string>; observer?: PublisherObserver; operatorCapture?: OperatorCapture }
 ): Promise<DiscoverCatalogSnapshot> {
   const startedAt = Date.now();
     const nowIso = new Date().toISOString();
@@ -4375,7 +4429,11 @@ export async function refreshDiscoverCatalog(
     // Load prior valid catalog & source conditional headers (ETag/Last-Modified) so 304/failures
     // retain previous valid metadata instead of dropping items or escalating to paid providers.
     const scheduled = env.DISCOVER_AUTOMATIC_READING === "true" && !!options?.dailyRunDate && !options.isolated;
-    const durableCapture = scheduled && !!env.CONTENT_BUCKET && !options?.observer;
+    // The automatic-reading switch selects the publishing path, not whether
+    // a real daily collection may preserve its source continuation.
+    const durableCapture = !!options?.dailyRunDate && !!env.CONTENT_BUCKET && !options.isolated && !options.observer;
+    const operatorCapture = options?.isolated ? options.operatorCapture : undefined;
+    const completeOrdinaryCapture = durableCapture || !!operatorCapture;
     let priorItems: DiscoverCatalogArticle[] = [];
     let priorSnapshot: DiscoverCatalogSnapshot | undefined;
     let catalogParent: string | undefined, stateParent: string | undefined;
@@ -4453,7 +4511,7 @@ export async function refreshDiscoverCatalog(
     }));
     const sourcesByDomain = new Map<string, typeof budgetedActiveSources>();
     for (const source of budgetedActiveSources) {
-      if (!source.dailyCandidateBudget && !(durableCapture && (ordinaryRss(source) || source.adapter === "publication_index"))) continue;
+      if (!source.dailyCandidateBudget && !(completeOrdinaryCapture && (ordinaryRss(source) || source.adapter === "publication_index"))) continue;
       let domain = source.domain.toLowerCase();
       try {
         domain = new URL(source.feedUrl).hostname.replace(/^www\./, "").toLowerCase() || domain;
@@ -4468,7 +4526,8 @@ export async function refreshDiscoverCatalog(
     const declarations = directorySources
       .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
       .map(s => s.domain);
-    const feedOnlyBase = durableCapture ? await rssOnlyOrigins(env.CONTENT_BUCKET, declarations) : undefined;
+    const feedOnlyBase = durableCapture ? await rssOnlyOrigins(env.CONTENT_BUCKET, declarations) :
+      operatorCapture ? await rssOnlyOrigins(operatorCapture.bucket) : undefined;
     const captureScope = durableCapture ? readingDigest(JSON.stringify(activeSources.map(
       source => sourceStateDigest(source)
     ).sort())) : "";
@@ -4530,8 +4589,12 @@ export async function refreshDiscoverCatalog(
       const wave = pendingGroups.slice(waveStart, waveStart + FEED_FETCH_DOMAIN_CONCURRENCY);
       const waveResults = await Promise.all(
         wave.map(async (group) => {
-          const groupResults: Awaited<ReturnType<typeof fetchSingleFeed>>[] = [];
+          const groupResults: SourceCaptureBatch = [];
           for (const source of group) {
+            if (operatorCapture && (ordinaryRss(source) || source.adapter === "publication_index")) {
+              groupResults.push(await readOperatorSource(operatorCapture, source, nowIso, feedOnlyBase));
+              continue;
+            }
             const capture = durableCapture && ordinaryRss(source);
             const captureIndex = durableCapture && source.adapter === "publication_index";
             const interruptedIndex = captureIndex && interrupted?.previous.find(row =>
@@ -4553,6 +4616,13 @@ export async function refreshDiscoverCatalog(
       }
     }
 
+    // Queue retry resumes the exact isolated source receipts before assessment.
+    // Never label scoped capture complete while remote work was only staged.
+    const operatorIncomplete = operatorCapture ? settled.filter(row => row.operatorIncomplete).length : 0;
+    const operatorResumable = operatorCapture
+      ? settled.filter(row => row.continuation || row.indexContinuation?.pending.length).length : 0;
+    const operatorPending = operatorIncomplete + operatorResumable;
+    if (operatorResumable && !operatorCapture?.allowPartial) throw Error("discover_operator_capture_pending");
     if (captureBucket && (settled.some(result => result.ok || result.indexContinuation) || recovered?.length)) {
       const capture = {
         day: runDateUtc, scope: captureScope, settled,
@@ -4568,7 +4638,8 @@ export async function refreshDiscoverCatalog(
     if (checkpoint?.value.scope !== captureScope) checkpoint = undefined;
     const observedOrigins = settled.flatMap(r => r.rssOnlyOrigins ?? []);
     const feedOnly = feedOnlyBase && observedOrigins.every(host => rssOnly(host, feedOnlyBase)) ? feedOnlyBase :
-      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET, [...declarations, ...observedOrigins]);
+      await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET,
+        [...(operatorCapture ? feedOnlyBase ?? [] : []), ...declarations, ...observedOrigins]);
 
     const byUrl = new Map<string, DiscoverCatalogArticle>();
     // Partial observations never replace an exact source's prior raw cohort.
@@ -4784,7 +4855,7 @@ export async function refreshDiscoverCatalog(
 
     const dailyCandidateCount = settled.reduce((sum, res) => sum + res.items.length, 0);
     // The daily limit paces inspection/classification, not valid raw capture.
-    const candidateBudget = durableCapture
+    const candidateBudget = completeOrdinaryCapture
       ? { candidateCount: dailyCandidateCount,
           withinTargetBand: dailyCandidateCount >= DISCOVER_CONTRACT.dailyCandidateMin &&
             dailyCandidateCount <= DISCOVER_CONTRACT.dailyCandidateMax }
@@ -4826,7 +4897,7 @@ export async function refreshDiscoverCatalog(
     let jevOutputTokens = 0;
     let jevEstimatedCostUsd = 0;
     let jevLastError: string | null = null;
-    if (isJevConfigured(env) && items.length > 0) {
+    if (!operatorPending && isJevConfigured(env) && items.length > 0) {
       const nowMsForPriority = Date.now();
       const emptyTopics = new Set<string>();
       const needsAssessment = new Set<DiscoverCatalogArticle>();
@@ -5066,6 +5137,8 @@ export async function refreshDiscoverCatalog(
       run_completed_at: scheduled ? new Date().toISOString() : nowIso,
       daily_run_date: runDateUtc,
       ...(scheduled ? { collection_only: true } : {}),
+      ...(operatorPending ? { operator_pending_sources: operatorPending } : {}),
+      ...(operatorIncomplete ? { operator_incomplete_sources: operatorIncomplete } : {}),
       cadence_hours: DISCOVER_CADENCE_HOURS,
       source_count: activeSources.length,
       synced_sources: syncedSources,
@@ -5221,19 +5294,19 @@ export async function refreshDiscoverCatalog(
     return snapshot;
 }
 
-type CatalogLoadMode = "default" | "pull_refresh" | "force_sync";
+type CatalogLoadMode = "default" | "pull_refresh";
 
 async function loadCatalogSnapshot(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
   mode: CatalogLoadMode = "default"
-): Promise<{ snapshot: DiscoverCatalogSnapshot; cacheStatus: "HIT" | "STALE" | "MISS" }> {
+): Promise<{ snapshot: DiscoverCatalogSnapshot; cacheStatus: "HIT" | "STALE" | "MISS" } | null> {
   const now = Date.now();
 
   if (env.DISCOVER_AUTOMATIC_READING === "true") {
     // Never let a client cache miss or pull-to-refresh start a paid cycle.
     const current = await publishedReading(env);
-    if (!current) throw new Error("discover_catalog_unavailable");
+    if (!current) return null;
     return { snapshot: current, cacheStatus: current.automated ? "HIT" : "STALE" };
   }
 
@@ -5246,8 +5319,8 @@ async function loadCatalogSnapshot(
 
   // On user pull-to-refresh (`refresh=1`), bypass isolate memory and reload the latest R2 snapshot
   // (~40ms). Stale snapshots remain serve-only: interactive reads must never fan out into a full
-  // upstream catalog crawl or repeat Jev work outside the daily cron/authorized force-sync path.
-  if (mode !== "force_sync" && env.CONTENT_BUCKET) {
+  // upstream catalog crawl or repeat Jev work outside scheduled or queue-backed collection.
+  if (env.CONTENT_BUCKET) {
     try {
       const obj = await env.CONTENT_BUCKET.get(CATALOG_R2_KEY);
       if (obj) {
@@ -5260,17 +5333,18 @@ async function loadCatalogSnapshot(
         }
       }
     } catch {
-      // Fall through to live hydration
+      // Unavailable or a still-usable in-memory snapshot.
     }
   }
 
-  if (mode !== "force_sync" && inMemoryCatalog && inMemoryCatalog.snapshot.items.length > 0) {
+  if (inMemoryCatalog && inMemoryCatalog.snapshot.items.length > 0) {
     return { snapshot: inMemoryCatalog.snapshot, cacheStatus: "STALE" };
   }
 
-  const fresh = await refreshDiscoverCatalog(env, ctx, CURATED_DISCOVER_SOURCES, {
-    force: mode === "force_sync",
-  });
+  // Keep no-binding development preview separate from deployed cold reads.
+  if (env.CONTENT_BUCKET || env.IMPORT_QUEUE || env.DJANGO_BACKEND || env.BACKEND_ORIGIN ||
+      env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET) return null;
+  const fresh = await refreshDiscoverCatalog({}, ctx, CURATED_DISCOVER_SOURCES, { enrichCovers: false });
   return { snapshot: fresh, cacheStatus: "MISS" };
 }
 
@@ -6219,20 +6293,18 @@ export async function handleDiscoverFeed(
   if (start === null || (scanToken !== null && (!loadProjection || !userId || forceCatalogSync))) {
     return invalidDiscoverCursor();
   }
-  const loadMode: CatalogLoadMode = forceCatalogSync
-    ? "force_sync"
-    : userPullRefresh
-      ? "pull_refresh"
-      : "default";
+  const loadMode: CatalogLoadMode = userPullRefresh ? "pull_refresh" : "default";
   const limitPerSection = Math.min(
     Math.max(Number.parseInt(url.searchParams.get("limit_per_section") || "8", 10) || 8, 4),
     20
   );
 
-  const [{ snapshot, cacheStatus }, profile] = await timeFeedIO(observation, "catalog", () => Promise.all([
+  const [catalog, profile] = await timeFeedIO(observation, "catalog", () => Promise.all([
     loadCatalogSnapshot(env, ctx, loadMode),
     loadUserSignalProfile(env, userId),
   ]));
+  if (!catalog) return selectionUnavailable();
+  const { snapshot, cacheStatus } = catalog;
   observation?.catalog(cacheStatus);
 
   const { ready, eligible } = await timeFeedIO(observation, "proof",
@@ -6716,10 +6788,12 @@ export async function handleDiscoverSectionPage(
   const cursorRaw = url.searchParams.get("cursor") || "0";
 
 
-  const [{ snapshot }, profile] = await Promise.all([
+  const [catalog, profile] = await Promise.all([
     loadCatalogSnapshot(env, ctx, "default"),
     loadUserSignalProfile(env, userId),
   ]);
+  if (!catalog) return privateSectionError();
+  const { snapshot } = catalog;
 
   const proof = await prepareReadingFilter(env, snapshot);
   if (!proof.ready) return privateSectionError();
@@ -6956,10 +7030,14 @@ export async function handleDiscoverRelated(
     );
   }
 
-  const [{ snapshot, cacheStatus }, profile] = await Promise.all([
+  const [catalog, profile] = await Promise.all([
     loadCatalogSnapshot(env, ctx, "default"),
     loadUserSignalProfile(env, sanitizeUserId(options.verifiedId)),
   ]);
+  if (!catalog) return Response.json({ code: "related_unavailable" }, {
+    status: 503, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+  });
+  const { snapshot, cacheStatus } = catalog;
   const [{ ready, eligible }, backend] = await Promise.all([prepareReadingFilter(env, snapshot), options.backend]);
   const authenticated = !!request.headers.get("Authorization")?.trim();
   const hidden = hiddenKeys(profile);
@@ -7050,15 +7128,22 @@ export async function currentManualDiscoverSources(env: DiscoverEnv) {
     .map(source => ({ reference: sourceStateDigest(source), source }));
 }
 
-export async function captureManualDiscoverSource(env: DiscoverEnv, reference: string, beforeOrigin?: () => Promise<void>) {
+export async function captureManualDiscoverSource(env: DiscoverEnv, reference: string, beforeOrigin?: () => Promise<void>,
+  pendingIndex?: IndexCaptureContinuation,
+) {
   const source = (await currentManualDiscoverSources(env)).find(row => row.reference === reference)?.source;
   if (!source) return { outcome: "source_changed", items: [] as DiscoverCatalogArticle[] };
   await beforeOrigin?.();
-  const result = await fetchSingleFeed(source, new Date().toISOString(), undefined, undefined, undefined, true);
+  const indexed = source.adapter === "publication_index";
+  if (pendingIndex && !indexed) return { outcome: "source_changed", items: [] as DiscoverCatalogArticle[] };
+  const state: SourceConditionalState | undefined = pendingIndex
+    ? { sourceDigest: reference, indexContinuation: { ...pendingIndex, resume: true } } : undefined;
+  const result = await fetchSingleFeed(source, new Date().toISOString(), state, undefined, undefined, true, indexed);
   const rssOnlyFacts = await rssOnlyOrigins(env.CONTENT_BUCKET, result.rssOnlyOrigins || []);
   const items = result.items.filter(item => !rssOnlyItem(item, rssOnlyFacts) && !discoverOwnerPaywallHeld(item.source_domain) &&
     !discoverOwnerPaywallUrl(item.canonical_url) && !isNonEssayDiscoverCandidate(item) &&
     !isBlocklistedDomain(item.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA))
     .map(item => ({ ...item, summary: "", cover_image_url: null, manual_feed_url: source.feedUrl }));
-  return { outcome: result.ok ? "captured" : result.failure || "source_unavailable", items };
+  return { outcome: result.ok ? "captured" : result.failure || "source_unavailable", items,
+    ...(result.indexContinuation?.pending.length ? { indexContinuation: result.indexContinuation } : {}) };
 }

@@ -3384,9 +3384,11 @@ test("ordinary pagination does not advance a validator or request an out-of-scop
   assert.deepEqual(calls,[source.feedUrl]);
 });
 
-test("scheduled publication index captures every safe direct result and drains its own shortlinks without a repeat query",async t=>{
+for (const automatic of ["true", "false"])
+test("scheduled publication index (automatic="+automatic+") captures every direct result and resumes without repeat query",async t=>{
   const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
   const f=await setup(t,[]);
+  f.env.DISCOVER_AUTOMATIC_READING=automatic;
   f.env.AI=undefined;
   const index={...PUBLICATION_INDEXES[0],dailyCandidateBudget:1};
   const direct=Array.from({length:31},(_,i)=>"https://www."+index.domain+"/world/direct-fictional-"+i);

@@ -1,3 +1,4 @@
+import type { IndexCaptureContinuation } from "./publication-index";
 import { captureManualDiscoverSource, currentManualDiscoverSources, type DiscoverCatalogArticle } from "./discover";
 import { collectManualAuthorStep, currentManualAuthorRefs } from "./daily-author-feeds";
 import { enqueueDiscoverCatalogPgSync, readCatalogSyncSuccessRecord } from "./discover-catalog-sync";
@@ -30,14 +31,16 @@ export interface ManualDiscoverCollectionJob {
 type Entry = { kind: "source" | "author"; reference: string };
 type Plan = { queued_at: string; previous_edition: string | null; entries: Entry[] };
 type Position = {
-  cursor: number; offset: number; acknowledged: number; observed: number; unsuccessful: number;
+  cursor: number; offset: number; indexPage?: number; acknowledged: number; observed: number; unsuccessful: number;
   authorsAccepted: number; authorsSkipped: number;
 };
-type Capture = { outcome: string; items: DiscoverCatalogArticle[] };
+type Capture = { outcome: string; items: DiscoverCatalogArticle[]; indexContinuation?: IndexCaptureContinuation };
+const sourcePageKey = (cursor: number, page: number) => page ? cursor + "-index-" + page : String(cursor);
 type StopCheckpoint = {
   kind: "origin_authority_unavailable";
   run_id: string;
   cursor: number;
+  index_page?: number;
   request_etag: string;
   plan_etag: string;
   position_etag: string | null;
@@ -45,7 +48,7 @@ type StopCheckpoint = {
   lease_etag: string;
   held_at: string;
 };
-const syncKey = (run: string, cursor: number, offset: number) => "free-refresh:manual:" + run + ":" + cursor + ":" + offset;
+const syncKey = (run: string, cursor: string, offset: number) => "free-refresh:manual:" + run + ":" + cursor + ":" + offset;
 const ACTIVE_KEY = ROOT + "active.json";
 const ADMIT_MS = 15 * 60_000;
 const RESUME_MS = 6 * 60 * 60_000;
@@ -182,10 +185,11 @@ async function acquireLease(env: Env, key: string) {
   return lease.etag;
 }
 
-async function cleanOriginBoundary(env: Env, prefix: string, cursor: number) {
+async function cleanOriginBoundary(env: Env, prefix: string, cursor: number, page = 0) {
+  const key = sourcePageKey(cursor, page);
   const [capture, submitted] = await Promise.all([
-    env.CONTENT_BUCKET.get(prefix + "capture-" + cursor + ".json"),
-    env.CONTENT_BUCKET.list({ prefix: prefix + "sent-" + cursor + "-", limit: 1 }),
+    env.CONTENT_BUCKET.get(prefix + "capture-" + key + ".json"),
+    env.CONTENT_BUCKET.list({ prefix: prefix + "sent-" + key + "-", limit: 1 }),
   ]);
   return !capture && !submitted.truncated && submitted.objects.length === 0;
 }
@@ -205,10 +209,12 @@ async function terminalOriginHoldReleased(env: Env, owner: ManualDiscoverCollect
   ]);
   const bound = await request?.json<ManualDiscoverCollectionJob>();
   const view = await position?.json<Position>();
+  const page = saved.index_page ?? 0;
   if (!bound || !same(bound, owner) || !request?.etag || request.etag !== saved.request_etag ||
       !plan?.etag || plan.etag !== saved.plan_etag || (position?.etag ?? null) !== saved.position_etag ||
-      (view?.cursor ?? 0) !== saved.cursor || (view?.offset ?? 0) !== 0) return false;
-  return cleanOriginBoundary(env, prefix, saved.cursor);
+      (view?.cursor ?? 0) !== saved.cursor || (view?.offset ?? 0) !== 0 ||
+      !Number.isSafeInteger(page) || page < 0 || page !== (view?.indexPage ?? 0)) return false;
+  return cleanOriginBoundary(env, prefix, saved.cursor, page);
 }
 
 async function claimActive(env: Env, job: ManualDiscoverCollectionJob) {
@@ -311,7 +317,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
   }
   const leaseKey = prefix + "lease";
   const lease = await acquireLease(env, leaseKey);
-  let originBoundary: { cursor: number; positionEtag: string | null } | undefined;
+  let originBoundary: { cursor: number; page: number; positionEtag: string | null } | undefined;
   try {
     const global = await read<ManualDiscoverCollectionJob>(env, ACTIVE_KEY);
     if (!global || !same(global, job) || await bucket.get(prefix + "hold.json")) return "denied";
@@ -324,7 +330,9 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       { cursor: 0, offset: 0, acknowledged: 0, observed: 0, unsuccessful: 0, authorsAccepted: 0, authorsSkipped: 0 };
     if (!Number.isSafeInteger(position.cursor) || position.cursor < 0 || position.cursor > plan.entries.length ||
         !Number.isSafeInteger(position.offset) || position.offset < 0) throw new Error("invalid_manual_position");
-    if (position.offset === 0) originBoundary = { cursor: position.cursor, positionEtag: stored?.etag ?? null };
+    const page = position.indexPage ?? 0;
+    if (!Number.isSafeInteger(page) || page < 0) throw new Error("invalid_manual_position");
+    if (position.offset === 0) originBoundary = { cursor: position.cursor, page, positionEtag: stored?.etag ?? null };
     const entry = plan.entries[position.cursor];
     if (!entry) {
       const edition = await bucket.get(PUBLISHED_READING_KEY);
@@ -338,6 +346,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       return "complete";
     }
     if (!resumeOpen(job)) return "expired";
+    let continuationDelay = 2;
     if (entry.kind === "author") {
       const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt,
         () => resumeOpen(job), () => authorizeFreshOrigin(env, job, prefix));
@@ -348,10 +357,15 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         if (!["processed","unchanged","no_recent_items"].includes(result.outcome)) position.unsuccessful++;
       }
     } else {
-      const captureKey = prefix + "capture-" + position.cursor + ".json";
+      const pageKey = sourcePageKey(position.cursor, page);
+      const captureKey = prefix + "capture-" + pageKey + ".json";
       let capture = await read<Capture>(env, captureKey);
       if (!capture) {
-        capture = await captureManualDiscoverSource(env, entry.reference, () => authorizeFreshOrigin(env, job, prefix));
+        const previous = page > 0
+          ? await read<Capture>(env, prefix + "capture-" + sourcePageKey(position.cursor, page - 1) + ".json") : null;
+        if (page > 0 && !previous?.indexContinuation?.pending.length) throw new Error("invalid_manual_capture");
+        capture = await captureManualDiscoverSource(env, entry.reference, () => authorizeFreshOrigin(env, job, prefix),
+          previous?.indexContinuation);
         if (!resumeOpen(job)) return "expired";
         if (!await bucket.put(captureKey, JSON.stringify(capture), createOnce)) throw new Error("manual_capture_race");
       }
@@ -359,10 +373,10 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       if (position.offset === 0) position.observed += capture.items.length;
       const batch = capture.items.slice(position.offset, position.offset + 25);
       if (batch.length) {
-        const key = syncKey(job.run_id, position.cursor, position.offset);
+        const key = syncKey(job.run_id, pageKey, position.offset);
         const completed = await readCatalogSyncSuccessRecord(env, key);
         if (!completed) {
-          const sentKey = prefix + "sent-" + position.cursor + "-" + position.offset;
+          const sentKey = prefix + "sent-" + pageKey + "-" + position.offset;
           if (!await bucket.get(sentKey)) {
             const sent = await enqueueDiscoverCatalogPgSync(env, {
               sync_key: key, run_date: job.day, canonical_urls: batch.map(item => item.canonical_url),
@@ -379,8 +393,14 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         position.offset += batch.length;
       }
       if (position.offset >= capture.items.length) {
-        if (capture.outcome !== "captured") position.unsuccessful++;
-        position.cursor++;
+        if (capture.indexContinuation?.pending.length) {
+          position.indexPage = page + 1;
+          if (!capture.items.length) continuationDelay = 45;
+        } else {
+          if (capture.outcome !== "captured") position.unsuccessful++;
+          position.cursor++;
+          delete position.indexPage;
+        }
         position.offset = 0;
       }
     }
@@ -388,7 +408,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
     if (!await bucket.put(location, JSON.stringify(position), {
       ...objectOptions, onlyIf: stored ? { etagMatches: stored.etag } : { etagDoesNotMatch: "*" },
     })) throw new Error("manual_position_race");
-    await env.IMPORT_QUEUE.send(job, { delaySeconds: 2 });
+    await env.IMPORT_QUEUE.send(job, { delaySeconds: continuationDelay });
     return "advanced";
   } catch (error) {
     if (error instanceof ManualOriginAuthorityDenied) {
@@ -396,18 +416,21 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         // Authority was explicitly refused immediately before an unstarted
         // origin. The existing leased cursor must also prove nothing at this
         // boundary was captured or handed to the catalog queue.
-        const [owner, request, plan] = await Promise.all([
+        const [owner, request, plan, position, currentLease] = await Promise.all([
           bucket.get(ACTIVE_KEY), bucket.get(prefix + "request.json"), bucket.get(prefix + "plan.json"),
+          bucket.get(prefix + "position.json"), bucket.get(leaseKey),
         ]);
         const global = await owner?.json<ManualDiscoverCollectionJob>();
         const bound = await request?.json<ManualDiscoverCollectionJob>();
         if (!originBoundary || !owner?.etag || !global || !same(global, job) ||
             !request?.etag || !bound || !same(bound, job) || !plan?.etag ||
-            !await cleanOriginBoundary(env, prefix, originBoundary.cursor)) {
+            currentLease?.etag !== lease || (position?.etag ?? null) !== originBoundary.positionEtag ||
+            !await cleanOriginBoundary(env, prefix, originBoundary.cursor, originBoundary.page)) {
           throw new Error("manual_terminal_checkpoint_unverified");
         }
         const terminal: StopCheckpoint = {
           kind: "origin_authority_unavailable", run_id: job.run_id, cursor: originBoundary.cursor,
+          ...(originBoundary.page ? { index_page: originBoundary.page } : {}),
           request_etag: request.etag, plan_etag: plan.etag, position_etag: originBoundary.positionEtag,
           active_etag: owner.etag, lease_etag: lease, held_at: stamp(),
         };

@@ -95,6 +95,7 @@ const VALID_JPEG_BYTES = new Uint8Array([
 
 function createMemoryR2() {
   const store = new Map();
+  let sequence = 0;
   return {
     store,
     async get(key) {
@@ -108,6 +109,7 @@ function createMemoryR2() {
         : new TextEncoder().encode(String(entry.value));
       return {
         key,
+        etag: entry.etag,
         size: bytes.byteLength,
         body: null,
         httpMetadata: entry.options?.httpMetadata,
@@ -124,7 +126,12 @@ function createMemoryR2() {
       };
     },
     async put(key, value, options) {
-      store.set(key, { value, options });
+      const current = store.get(key);
+      if (options?.onlyIf?.etagMatches && options.onlyIf.etagMatches !== current?.etag) return null;
+      if (options?.onlyIf?.etagDoesNotMatch === "*" && current) return null;
+      const etag = String(++sequence);
+      store.set(key, { etag, value, options });
+      return { etag };
     },
     async delete(keys) {
       const list = Array.isArray(keys) ? keys : [keys];

@@ -3504,6 +3504,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           { status: 401, headers: { "Cache-Control": "no-store" } }
         );
       }
+      if (forceCatalogSync) {
+        return Response.json({ code: "discover_force_sync_retired" }, {
+          status: 410, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+        });
+      }
       const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
@@ -3927,8 +3932,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           else if (body.kind === "author_catalog_jev") await runAuthorJev(env, message.body as AuthorJevMessage);
           else if (body.kind === "discover_jev_refresh") {
             const { scope, retryOf } = message.body as JevRefreshMessage;
-            await runJevRefresh(env, message.id, scope, retryOf);
-          } else await runFreeRefresh(env, message.id);
+            await runJevRefresh(env, message.id, scope, retryOf, message.attempts);
+          } else await runFreeRefresh(env, message.id, message.attempts);
           message.ack();
         } catch {
           message.retry({ delaySeconds: 60 });
