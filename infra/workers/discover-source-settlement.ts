@@ -1,6 +1,8 @@
 // Private receipt for the existing completed collection marker. These counts
 // describe this acquisition/outbox, never publication, global fresh PG inserts,
 // article rights, or a minimum amount of recommended content.
+import type { PublicationIndexEvidence } from "./publication-index";
+
 type Capture = { source: string; url: string };
 export type SourceSettlement = {
   source: string;
@@ -10,6 +12,7 @@ export type SourceSettlement = {
     "verified_empty_feed" | "sampled" | "parsed";
   observed: readonly string[];
   rawEntries?: number;
+  indexEvidence?: PublicationIndexEvidence;
   notAttempted?: "withdrawn" | "paused" | "policy_hold" | "unverified" | "budget_deferred" | "unknown";
 };
 
@@ -23,13 +26,13 @@ export function sourceSettlementReceipt(
     set.add(row.url);
     capturedBySource.set(row.source, set);
   }
-  return settlements.map(({source,feedRef,publisher,disposition,observed,rawEntries,notAttempted}) => {
+  return settlements.map(({source,feedRef,publisher,disposition,observed,rawEntries,indexEvidence,notAttempted}) => {
     const keys = new Set(observed);
     const observedDistinct = disposition === "verified_empty_feed" || disposition === "sampled" || disposition === "parsed"
       ? keys.size : null;
     const capturedKeys = capturedBySource.get(source);
     const durableCapturedDistinct = captured === null ? null : [...keys].filter(url => capturedKeys?.has(url)).length;
-    return {source,feedRef,publisher,disposition,observedDistinct,durableCapturedDistinct,rawEntries,notAttempted};
+    return {source,feedRef,publisher,disposition,observedDistinct,durableCapturedDistinct,rawEntries,indexEvidence,notAttempted};
   });
 }
 

@@ -55,7 +55,8 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
   if (!response.ok) throw new Error("http_" + response.status);
   if (endpoint === bluesky(domain)) {
     const data = await response.json() as { feed?: { post?: Post; reason?: object }[] };
-    return (data.feed ?? []).flatMap(({ post, reason }) => {
+    if (!Array.isArray(data?.feed)) throw new Error("invalid_index_sample");
+    return data.feed.flatMap(({ post, reason }) => {
       const card = post?.embed?.external;
       if (reason || post?.author?.handle !== domain || !card?.title || !card.uri) return [];
       return [{ title: card.title, url: card.uri, observed: post.record?.createdAt ?? "",
@@ -64,10 +65,12 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
   }
   if (endpoint === hn(domain)) {
     const data = await response.json() as { hits?: { title: string; url: string; created_at: string }[] };
-    return (data.hits ?? []).map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at }));
+    if (!Array.isArray(data?.hits)) throw new Error("invalid_index_sample");
+    return data.hits.map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at }));
   }
   const feed = parseCanonicalFeed(await readFeedText(response), endpoint, { maxEntries: 40 });
-  return (feed?.entries ?? []).map(entry => {
+  if (!feed) throw new Error("invalid_index_sample");
+  return feed.entries.map(entry => {
     // The wrapper is data only. Never request the tracking URL.
     const wrapper = new URL(entry.url);
     const target = wrapper.hostname === "www.bing.com" && wrapper.pathname === "/news/apiclick.aspx"
@@ -89,11 +92,14 @@ function destination(raw: string, domain: string): string | null {
   return u.href;
 }
 
+export type PublicationIndexEvidence = { parsed: number; malformed: number; unavailable: number };
+
 export async function readPublicationLinks(source: DiscoverSourceDef, now: string, limit: number, agent: string) {
   const fixed = PUBLICATION_INDEXES.find(s => s.feedUrl === source.feedUrl && s.domain === source.domain);
   if (!fixed) return { links: [], failure: "unregistered_index" };
   const { domain } = fixed;
   const errors: string[] = [];
+  const indexEvidence: PublicationIndexEvidence = { parsed: 0, malformed: 0, unavailable: 0 };
   const links = new Map<string, Link>();
   const endpoints = [...new Set([fixed.feedUrl, bing(domain), hn(domain)])];
   for (const endpoint of endpoints) {
@@ -102,6 +108,7 @@ export async function readPublicationLinks(source: DiscoverSourceDef, now: strin
     const init: RequestInit = { headers: { "User-Agent": agent }, redirect: "error", signal: controller.signal };
     try {
       const entries = await readIndex(endpoint, domain, init);
+      indexEvidence.parsed++;
       let attempts = 0;
       for (const entry of entries) {
         if (controller.signal.aborted || links.size >= limit) break;
@@ -121,13 +128,15 @@ export async function readPublicationLinks(source: DiscoverSourceDef, now: strin
           if (direct) links.set(direct, { ...entry, url: direct });
         } catch { /* Invalid card or blocked shortlink. Never follow an untrusted hop. */ }
       }
-      if (links.size) return { links: [...links.values()], provider: new URL(endpoint).hostname };
+      if (links.size) return { links: [...links.values()], provider: new URL(endpoint).hostname, indexEvidence };
       errors.push("no_links");
     } catch (err) {
-      errors.push(err instanceof Error && /^http_\d{3}$/.test(err.message) ? err.message : "unavailable");
+      const malformed = err instanceof SyntaxError || (err instanceof Error && err.message === "invalid_index_sample");
+      indexEvidence[malformed ? "malformed" : "unavailable"]++;
+      errors.push(malformed ? "invalid_index_sample" : err instanceof Error && /^http_\d{3}$/.test(err.message) ? err.message : "unavailable");
     } finally {
       clearTimeout(timer);
     }
   }
-  return { links: [], failure: errors.join(",") };
+  return { links: [], failure: errors.join(","), indexEvidence };
 }

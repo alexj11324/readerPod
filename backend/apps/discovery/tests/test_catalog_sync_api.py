@@ -1875,7 +1875,8 @@ def test_signed_daily_replication_rejects_false_zero_source_aggregation(catalog_
     assert not DiscoverDailyRunLedger.objects.filter(run_date="2026-12-16").exists()
 
 
-def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_replay(catalog_sync_client):
+@pytest.mark.parametrize("bounded_index", [False, True])
+def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_replay(catalog_sync_client, bounded_index):
     row = {
         "publisher": "proof.example.org", "sources": 1, "status": "zero_captured",
         "incomplete_source_observations": 0, "durable_captured_distinct": 0,
@@ -1883,16 +1884,23 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
         "receipts": [{"feed_ref": "d" * 64, "disposition": "verified_empty_feed", "raw_entries": 0,
                       "observed_distinct": 0, "durable_captured_distinct": 0}],
     }
+    if bounded_index:
+        row.update(status="observation_incomplete", incomplete_source_observations=1, dispositions={"sampled": 1})
+        row["receipts"][0].update(
+            disposition="sampled", raw_entries=None,
+            index_evidence={"parsed": 1, "malformed": 1, "unavailable": 1},
+        )
+
     def report(char, minute, scope="run", rank="daily_run_marker", day="2026-12-16"):
         import hashlib
         import json
 
-        evidence = {"completion": "verified_empty", "outbox_fingerprint": char * 64, "publishers": [row]}
+        evidence = {"completion": "items" if bounded_index else "verified_empty", "outbox_fingerprint": char * 64, "publishers": [row]}
         digest = hashlib.sha256(json.dumps([day, evidence], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return {
             "sync_key": f"full:{day}:{scope}", "run_date": day,
             "run": {"generated_at": f"2026-12-16T05:{minute:02d}:00Z", "completion_time_source": rank,
-                    "item_count": 0, "item_identity_fingerprint": "d" * 64,
+                    "item_count": 1 if bounded_index else 0, "item_identity_fingerprint": "d" * 64,
                     "source_capture": evidence, "source_capture_digest": digest},
         }
     endpoint = "/discover/catalog/upsert-batch"
@@ -1914,4 +1922,6 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
         assert response.headers["X-ReaderPod-Source-Capture-Superseded"] == (
             stale["run"]["source_capture"]["outbox_fingerprint"] + ":" + stale["run"]["source_capture_digest"]
         )
-    assert DiscoverDailyRunLedger.objects.get().per_source_metrics["edge_snapshot"]["source_capture"]["outbox_fingerprint"] == "b" * 64
+    stored = DiscoverDailyRunLedger.objects.get().per_source_metrics["edge_snapshot"]["source_capture"]
+    assert stored["outbox_fingerprint"] == "b" * 64
+    assert stored["publishers"][0]["receipts"] == row["receipts"]

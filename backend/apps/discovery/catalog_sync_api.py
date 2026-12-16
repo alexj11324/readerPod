@@ -252,6 +252,10 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
     """
     incoming_generated_at = _aware_datetime(run.generated_at)
     exact_metrics = _pydantic_json_dict(run)
+    if run.source_capture is not None:
+        # Omitted optional evidence stays omitted in older, exact receipts.
+        # Otherwise a new default null would turn a replay into a false conflict.
+        exact_metrics["source_capture"] = run.source_capture.model_dump(mode="json", exclude_unset=True)
     zero_ai = run.zero_background_ai or {}
     values = {
         "status": "completed",
@@ -1000,7 +1004,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     capture_digest = None
     if source_capture is not None:
         capture_digest = hashlib.sha256(json.dumps(
-            [payload.run_date, source_capture.model_dump(mode="json")],
+            [payload.run_date, source_capture.model_dump(mode="json", exclude_unset=True)],
             sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         ).encode()).hexdigest()
     if source_capture is not None and (

@@ -3819,6 +3819,7 @@ async function fetchSingleFeed(
   notModified?: boolean;
   settlement?: SourceSettlement["disposition"];
   rawEntries?: number;
+  indexEvidence?: SourceSettlement["indexEvidence"];
   etag?: string;
   lastModified?: string;
 }> {
@@ -3834,7 +3835,11 @@ async function fetchSingleFeed(
       }, source, nowIso);
       if (item) items.set(item.canonical_url, { ...item, summary: link.summary || "" });
     }
-    return { source, items: [...items.values()], ok: items.size > 0, failure: result.failure ?? "no_eligible_items" };
+    return {
+      source, items: [...items.values()], ok: items.size > 0, failure: result.failure ?? "no_eligible_items",
+      settlement: result.indexEvidence?.parsed ? "sampled" : "unavailable",
+      indexEvidence: result.indexEvidence,
+    };
   }
   if (source.adapter === "hn_api") {
     return fetchHackerNewsTopSource(source, nowIso);
@@ -4692,6 +4697,7 @@ export async function refreshDiscoverCatalog(
               : result.settlement ?? (result.ok ? "sampled" : "unavailable"),
             observed: result?.items.map(item => item.canonical_url) ?? [],
             rawEntries: result?.rawEntries,
+            indexEvidence: result?.indexEvidence,
             notAttempted,
           };
         }), isDiscoverCatalogPgSyncConfigured(env) ? items.filter(item => item.daily_feed_key)
@@ -4714,6 +4720,7 @@ export async function refreshDiscoverCatalog(
               receipts: settlementByPublisher.get(row.publisher)?.map(source => ({
                 feed_ref: source.feedRef, disposition: source.disposition, raw_entries: source.rawEntries ?? null,
                 observed_distinct: source.observedDistinct, durable_captured_distinct: source.durableCapturedDistinct,
+                ...(source.indexEvidence ? { index_evidence: source.indexEvidence } : {}),
               })),
             })) },
           } : {}) },

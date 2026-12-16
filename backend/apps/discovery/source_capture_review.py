@@ -29,12 +29,19 @@ CaptureDisposition = Literal[
 ]
 
 
+class PublicationIndexEvidence(Schema):
+    parsed: int = Field(ge=0, le=3, strict=True)
+    malformed: int = Field(ge=0, le=3, strict=True)
+    unavailable: int = Field(ge=0, le=3, strict=True)
+
+
 class SourceCaptureSettlement(Schema):
     feed_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
     disposition: CaptureDisposition
     raw_entries: int | None = Field(ge=0, strict=True)
     observed_distinct: int | None = Field(ge=0, strict=True)
     durable_captured_distinct: int | None = Field(ge=0, strict=True)
+    index_evidence: PublicationIndexEvidence | None = None
 
     @property
     def observation_complete(self):
@@ -48,6 +55,13 @@ class SourceCaptureSettlement(Schema):
         observed = self.observed_distinct
         count = self.durable_captured_distinct
         parsed = self.disposition in {"verified_empty_feed", "sampled", "parsed"}
+        index = self.index_evidence
+        if index is not None and (
+            not 1 <= index.parsed + index.malformed + index.unavailable <= 3
+            or self.disposition != ("sampled" if index.parsed else "unavailable")
+            or self.raw_entries is not None
+        ):
+            raise ValueError("Invalid bounded index evidence.")
         if (
             (parsed != (observed is not None))
             or (not parsed and self.raw_entries is not None)
@@ -152,6 +166,12 @@ def current_source_review_evidence(ledger: DiscoverDailyRunLedger, publisher: st
             else row.status
         )
         coverage.update(status=status, exact_feed_refs=sorted(reported))
+        index_observations = [receipt.index_evidence for receipt in row.receipts if receipt.index_evidence is not None]
+        if index_observations:
+            coverage["index_observations"] = {
+                key: sum(getattr(index, key) for index in index_observations)
+                for key in ("parsed", "malformed", "unavailable")
+            }
         if status != row.status:
             coverage["durable_captured_distinct"] = None
     facts = {"day": ledger.run_date, "outbox": parsed.outbox_fingerprint, **coverage}

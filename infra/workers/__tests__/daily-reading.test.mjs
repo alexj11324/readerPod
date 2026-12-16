@@ -3131,3 +3131,57 @@ test("publisher capture denominators do not double count shared canonical metada
   assert.equal(absent.durableCapturedDistinct,null);
   assert.equal(absent.status,"intake_unconfirmed");
 });
+
+for(const mode of ["no-matches","mixed","all-failed","match"]){
+  test("bounded index observation stays distinct from both complete zero and fresh transport failure: "+mode,async t=>{
+    const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+    const f=await setup(t,[]);
+    const index=PUBLICATION_INDEXES[0];
+    const ordinary={slug:"fixture-feed",domain:"fixture-feed.example.org",feedUrl:"https://fixture-feed.example.org/rss",
+      adapter:"rss",name:"Synthetic Source",topics:["science"],kind:"publisher",isActive:true,
+      qualityWeight:0.8,dailyCandidateBudget:10};
+    const calls=[];
+    const rss=(entries="")=>new Response('<rss version="2.0"><channel><title>Synthetic Journal</title>'+entries+"</channel></rss>");
+    t.mock.method(globalThis,"fetch",async value=>{
+      const url=new URL(String(value));
+      calls.push(url.host);
+      if(url.host==="fixture-feed.example.org")return rss(
+        "<item><title>Independent Synthetic Astronomy Witness</title><link>https://fixture-feed.example.org/articles/example</link>"+
+        "<description>Distinctive fictional article synopsis.</description><pubDate>"+new Date(now).toUTCString()+"</pubDate></item>");
+      if(url.host==="public.api.bsky.app"){
+        if(mode==="mixed")return Response.json({wrong_shape:[]});
+        if(mode==="all-failed")return new Response(null,{status:503});
+        return Response.json({feed:mode==="match"?[{post:{author:{handle:index.domain},record:{createdAt:now},
+          embed:{external:{title:"Independent Synthetic Index Witness",uri:"https://"+index.domain+"/world/synthetic-article-example"}}}}]:[]});
+      }
+      if(url.host==="www.bing.com"){
+        if(mode==="mixed")return new Response(null,{status:503});
+        return mode==="all-failed"?new Response("<html>not a feed</html>"):rss();
+      }
+      if(url.host==="hn.algolia.com"){
+        return mode==="all-failed"?new Response(null,{status:503}):Response.json({hits:[]});
+      }
+      throw new Error("Unexpected network");
+    });
+    await refreshDiscoverCatalog(f.env,undefined,[ordinary,index],{dailyRunDate:day});
+    const receipt=await f.read(marker);
+    const source=receipt.sourceSettlement.find(x=>x.publisher===index.domain);
+    const aggregate=receipt.publisherCapture.find(x=>x.publisher===index.domain);
+    const expected={
+      "no-matches":["sampled",0,{parsed:3,malformed:0,unavailable:0}],
+      "mixed":["sampled",0,{parsed:1,malformed:1,unavailable:1}],
+      "all-failed":["unavailable",null,{parsed:0,malformed:1,unavailable:2}],
+      "match":["sampled",1,{parsed:1,malformed:0,unavailable:0}],
+    }[mode];
+    assert.deepEqual([source.disposition,source.observedDistinct,source.indexEvidence],expected);
+    assert.equal(aggregate.incompleteSourceObservations,1);
+    assert.equal(aggregate.status,mode==="match"?"captured":"observation_incomplete");
+    assert.deepEqual(calls.filter(host=>["public.api.bsky.app","www.bing.com","hn.algolia.com"].includes(host)),
+      mode==="match"?["public.api.bsky.app"]:["public.api.bsky.app","www.bing.com","hn.algolia.com"]);
+    assert.equal(calls.includes(index.domain),false,"index discovery must not request the publisher");
+    const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent(receipt.captureIntake.syncKey)+".json");
+    const contract=outbox.run.source_capture.publishers.find(x=>x.publisher===index.domain).receipts[0];
+    assert.deepEqual(contract.index_evidence,expected[2]);
+    assert.equal(contract.observed_distinct,expected[1]);
+  });
+}

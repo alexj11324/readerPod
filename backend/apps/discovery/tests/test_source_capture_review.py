@@ -145,3 +145,36 @@ def test_zero_requires_exact_live_enrollment_not_a_sibling_or_unregistered_fallb
     assert _evidence()["status"] == "no_exact_enrollment"
     with pytest.raises(ValueError, match="current evidence"):
         record_source_review(**_action(expected_evidence=first["digest"]))
+
+
+@pytest.mark.parametrize(
+    ("disposition", "observed", "index", "valid"),
+    [
+        ("sampled", 0, {"parsed": 1, "malformed": 1, "unavailable": 1}, True),
+        ("sampled", 1, {"parsed": 1, "malformed": 0, "unavailable": 0}, True),
+        ("unavailable", None, {"parsed": 0, "malformed": 1, "unavailable": 2}, True),
+        ("verified_empty_feed", 0, {"parsed": 3, "malformed": 0, "unavailable": 0}, False),
+        ("unavailable", None, {"parsed": 2, "malformed": 1, "unavailable": 0}, False),
+        ("sampled", 0, {"parsed": 0, "malformed": 0, "unavailable": 0}, False),
+    ],
+)
+def test_bounded_index_counts_cannot_certify_publisher_zero(disposition, observed, index, valid):
+    from pydantic import ValidationError
+
+    from apps.discovery.source_capture_review import SourceCaptureSettlement
+
+    data = {
+        "feed_ref": "a" * 64,
+        "disposition": disposition,
+        "raw_entries": 0 if disposition == "verified_empty_feed" else None,
+        "observed_distinct": observed,
+        "durable_captured_distinct": 0,
+        "index_evidence": index,
+    }
+    if not valid:
+        with pytest.raises(ValidationError, match="Invalid bounded index evidence"):
+            SourceCaptureSettlement.model_validate(data)
+        return
+    model = SourceCaptureSettlement.model_validate(data)
+    assert not model.observation_complete
+    assert model.model_dump(mode="json", exclude_unset=True)["index_evidence"] == index
