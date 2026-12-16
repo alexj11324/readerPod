@@ -12,6 +12,7 @@ test("product routes reach work only after sign-in; public and service entry rul
   const worker = createReaderPodWorker();
   const token = "signed-in-product-fixture";
   const cached = [];
+  const assetKey = "a".repeat(64) + ".png";
   const upstream = [];
   const forwarded = [];
   const env = {
@@ -20,7 +21,14 @@ test("product routes reach work only after sign-in; public and service entry rul
     PLOY_SITE_ORIGIN: "https://public-site.invalid",
     INTERNAL_WORKER_SECRET: "synthetic-only-worker",
     CONTENT_BUCKET: {
-      async get() { cached.push("read"); return null; },
+      async get(key) {
+        cached.push(key);
+        if (key.endsWith(assetKey)) return {
+          body: new TextEncoder().encode("synthetic artwork"),
+          httpMetadata: { contentType: "image/png" },
+        };
+        return null;
+      },
       async put() { cached.push("write"); },
     },
   };
@@ -47,8 +55,8 @@ test("product routes reach work only after sign-in; public and service entry rul
   };
   const tasks = [];
   const ctx = { waitUntil(promise) { tasks.push(promise); } };
-  async function dispatch(method, path, auth) {
-    const h = auth ? { Authorization: "Bearer " + auth } : {};
+  async function dispatch(method, path, auth, headers = {}) {
+    const h = { ...headers, ...(auth ? { Authorization: "Bearer " + auth } : {}) };
     if (method === "POST") h["Content-Type"] = "application/json";
     const payload = method === "POST"
       ? { body: path === "/v1/tts" ? JSON.stringify({text:"synthetic"}) : "{}" }
@@ -62,6 +70,8 @@ test("product routes reach work only after sign-in; public and service entry rul
       ["POST","/v1/discovery/search"], ["POST","/v1/extract"], ["POST","/v1/translations/blocks"],
       ["POST","/v1/ai/coreader/ask"], ["POST","/v1/tts"], ["POST","/v1/stt/transcribe"],
       ["GET","/v1/reader-audio/audio/voices"], ["GET","/v1/publishers/brand"],
+      ["GET","/v1/authors/avatar/" + assetKey], ["GET","/v1/publishers/asset/" + assetKey],
+      ["GET","/v1/email/preview"],
     ]) {
       const denied = await dispatch(verb, route);
       assert.equal(denied.status, 401, route);
@@ -84,6 +94,28 @@ test("product routes reach work only after sign-in; public and service entry rul
     const emailService = await dispatch("POST", "/v1/email/send-template");
     assert.equal(emailService.status, 401);
     assert.match((await emailService.json()).message, /worker secret/i);
+
+    // Service ownership is not a guest or a substitute for a product session.
+    const workerHeaders = { "X-Worker-Secret": "synthetic-only-worker", "X-ReaderPod-User-Id": "owner-fixture" };
+    assert.equal((await dispatch("GET", "/v1/integrations/tokens")).status, 401);
+    const tokenAdmin = await dispatch("GET", "/v1/integrations/tokens", undefined, workerHeaders);
+    assert.equal(tokenAdmin.status, 200);
+    assert.deepEqual(await tokenAdmin.json().then(value => value.tokens), []);
+    assert.deepEqual(cached, ["integrations/tokens/owner-fixture.json"]);
+    const operatorPreview = await dispatch("GET", "/v1/email/preview", undefined, workerHeaders);
+    assert.equal(operatorPreview.status, 200);
+    assert.equal(operatorPreview.headers.get("Cache-Control"), "private, no-store");
+    assert.equal((await dispatch("GET", "/v1/discover/feed", undefined, workerHeaders)).status, 401);
+
+    for (const route of ["/v1/authors/avatar/", "/v1/publishers/asset/"]) {
+      const artwork = await dispatch("GET", route + assetKey, token);
+      assert.equal(artwork.status, 200, route);
+      assert.equal(await artwork.text(), "synthetic artwork");
+      assert.match(artwork.headers.get("Cache-Control"), /^private, max-age=/);
+      assert.match(artwork.headers.get("Cache-Control"), /immutable/);
+      assert.equal(artwork.headers.get("Vary"), "Authorization");
+      assert.equal((await dispatch("GET", route + assetKey)).status, 401);
+    }
 
     assert.equal((await dispatch("GET","/v1/library",token)).status, 200);
     const synth = await dispatch("POST","/v1/tts",token);

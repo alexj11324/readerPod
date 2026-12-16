@@ -420,6 +420,10 @@ async function activeExportDirectory(request: Request, env: Env, verifiedApiUser
 // These routes keep their existing service, callback, or health boundary.
 function hasIndependentProductAccessBoundary(method: string, path: string): boolean {
   if (path.startsWith("/v1/internal/") || path.startsWith("/v1/discover/catalog/")) return true;
+  // These exact methods already verify their existing Clerk/personal or
+  // service credential before looking up an owner's token registry.
+  if (((method === "GET" || method === "POST") && path === "/v1/integrations/tokens") ||
+      (method === "DELETE" && /^\/v1\/integrations\/tokens\/[^/]+$/.test(path))) return true;
   if (method === "GET" || method === "HEAD") {
     if (path === "/v1/health" || path === "/v1/health/deep") return true;
   }
@@ -437,6 +441,25 @@ function hasIndependentProductAccessBoundary(method: string, path: string): bool
     path === "/v1/authors/upsert" ||
     path === "/v1/publishers/upsert"
   );
+}
+
+function isSignedProductRoute(method: string, path: string): boolean {
+  return (path === "/v1" || path.startsWith("/v1/")) && !hasIndependentProductAccessBoundary(method, path);
+}
+
+function signedProductCacheHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  // A shared HTTP cache may otherwise replay a positive authenticated response
+  // to a guest. Preserve client caching (including immutable editorial assets)
+  // and stream directives; never make a signed product response shared.
+  const directives = (headers.get("Cache-Control") ?? "").split(",").map(value => value.trim())
+    .filter(value => value && !/^(?:public|private|s-maxage)(?:=|$)/i.test(value));
+  headers.set("Cache-Control", ["private", ...(directives.length ? directives : ["no-store"])].join(", "));
+  const vary = headers.get("Vary");
+  if (!vary?.split(",").some(value => /^(?:authorization|\*)$/i.test(value.trim()))) {
+    headers.set("Vary", vary ? `${vary}, Authorization` : "Authorization");
+  }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
 export async function verifyOptionalEdgeAuth(
@@ -3226,7 +3249,15 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const observation = beginFeedObservation(request, review);
     try {
       const requestId = resolveSafeRequestId(request);
-      const response = await this.handleFetch(request, env, ctx, observation);
+      let response = await this.handleFetch(request, env, ctx, observation);
+      // Match the gate's decoded routing spelling. Malformed paths are handled
+      // by handleFetch and never become successful product responses.
+      let productPath: string;
+      try { productPath = decodeURIComponent(new URL(request.url).pathname).replace(/\/+$/, ""); }
+      catch { productPath = ""; }
+      if (!productPath.startsWith("/v1/ops/") && isSignedProductRoute(request.method, productPath)) {
+        response = signedProductCacheHeaders(response);
+      }
       const result = withRequestIdHeader(response, requestId);
       observation?.finish(ctx, result.status);
       return result;
@@ -3319,8 +3350,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     // Prove the existing account before product routing, including cache hits
     // and direct provider handlers. A service credential alone is not a user.
     let productSubject: string | undefined;
-    if ((endpointPath === "/v1" || endpointPath.startsWith("/v1/")) &&
-        !hasIndependentProductAccessBoundary(request.method, endpointPath)) {
+    const isOperatorEmailPreview = request.method === "GET" && url.pathname === "/v1/email/preview" &&
+      hasValidWorkerSecret(request, env);
+    if (isSignedProductRoute(request.method, endpointPath) && !isOperatorEmailPreview) {
       const access = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
       if (!access.ok) {
         const headers = new Headers(access.response.headers);
