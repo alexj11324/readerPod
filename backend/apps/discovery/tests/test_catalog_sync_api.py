@@ -1962,7 +1962,11 @@ def test_signed_edge_settlement_retained_after_both_completion_orders(catalog_sy
         assert reply.status_code == 200
         assert reply.headers["X-ReaderPod-Source-Capture-Final"] == "a" * 64 + ":" + digest
 
+    legacy_fetches = 0
+
     def fetch(*_args):
+        nonlocal legacy_fetches
+        legacy_fetches += 1
         if ordering == "edge_during_legacy":
             replicate()
         return HttpConditionalResponse(status_code=304)
@@ -2001,6 +2005,7 @@ def test_signed_edge_settlement_retained_after_both_completion_orders(catalog_sy
         )
         if ordering == "legacy_first":
             replicate()
+        assert legacy_fetches == (0 if ordering == "edge_first" else 1)
     stored = DiscoverDailyRunLedger.objects.get(run_date=day)
     assert stored.sources_eligible == 8
     assert stored.per_source_metrics["edge_snapshot"]["source_capture"] == evidence
