@@ -257,3 +257,20 @@ test("native proof distinguishes wire HTTP 503, local timeout, and transport err
   assert.deepEqual(await probe(async () => { throw new Error("fixture-private-marker"); }),
     [503, { stage: "transport_error" }]);
 });
+
+test("a full native proof canceled before TCP does not attempt a fetch or log a wire result", async t => {
+  const controller = new AbortController();
+  const log = t.mock.method(console, "info", () => {});
+  t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  let fetches = 0;
+  const container = { running: true, getTcpPort: () => ({ fetch: async () => {
+    ++fetches;
+    return new Response(null, { status: 200 });
+  } }) };
+  const result = await nativeReleaseContainerFetch(container, "ops.example.test", false,
+    "c".repeat(32), "fixture-private-marker", () => assert.fail("must not start for full proof"),
+    () => controller.abort());
+  assert.equal(result.status, 503);
+  assert.equal(fetches, 0);
+  assert.equal(log.mock.callCount(), 0);
+});

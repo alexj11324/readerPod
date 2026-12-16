@@ -167,7 +167,7 @@ export async function nativeReleaseContainerFetch(
     const tcp = container.getTcpPort(8000);
     const headers = readiness ? undefined : { "X-Worker-Secret": workerServiceSecret };
     const internal = new Request(url, { headers, signal, redirect: "manual" });
-    if (!readiness) {
+    if (!readiness && !signal.aborted) {
       const started = performance.now();
       try {
         const result = await tcp.fetch(internal);
