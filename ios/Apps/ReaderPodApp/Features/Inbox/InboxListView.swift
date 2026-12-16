@@ -981,7 +981,7 @@ private struct InboxArticleRowView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
-                    if item.accessState == .paywallPreview {
+                    if item.hasOwnerPaywallBadge {
                         Spacer(minLength: 4)
                         Image(systemName: "lock.fill")
                             .font(.caption2)

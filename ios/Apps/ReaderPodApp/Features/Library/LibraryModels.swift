@@ -199,6 +199,32 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var note: String
     public var accessState: AccessState
     public var fallbackReason: String?
+
+    // A disk-restored row cannot attest current membership. Only the
+    // authenticated server projection or a new extraction sets this in memory.
+    var ownerPaywallConfirmedInSession = false
+
+    var hasOwnerPaywallBadge: Bool {
+        ownerPaywallConfirmedInSession && accessState == .paywallPreview && fallbackReason == "owner_paywall_policy"
+    }
+
+    var readerPresentationAccess: AccessState {
+        accessState == .paywallPreview && !hasOwnerPaywallBadge ? .fetchFailed : accessState
+    }
+
+    nonisolated func hasReadableAuthorizedWebBody(_ inspectedBlocks: [ContentBlock]) -> Bool {
+        guard accessState == .publicFull || accessState == .authorizedFull else { return false }
+        let readable = inspectedBlocks.filter {
+            !["image", "cover", "video", "divider", "heading"].contains($0.blockType)
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.plainText.hasPrefix("Queued for extraction")
+                && !$0.plainText.hasPrefix("Extraction failed:")
+        }
+        return !readable.isEmpty && BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: bodyCompleteness, accessState: accessState, importStatus: importStatus,
+            blocks: readable, savedVia: savedVia.rawValue
+        ) == .full
+    }
     public var importStatus: String
     public var estimatedMinutes: Int
     public var publishedAt: Date?

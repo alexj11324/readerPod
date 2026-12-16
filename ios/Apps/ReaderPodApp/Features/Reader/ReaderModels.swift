@@ -2470,7 +2470,7 @@ final class ReaderOpenTelemetryTracker {
             activeTimer = nil
             let errCategory: ReliabilityErrorCategory = isOffline
                 ? .offline
-                : (item.accessState == .paywallPreview ? .paywall : .extractionEmpty)
+                : (item.hasOwnerPaywallBadge ? .paywall : .extractionEmpty)
             LiveServicesManager.reliabilityTelemetry.recordReaderLoadFailed(
                 operationID: timer.operationID,
                 sourceType: sourceType,
@@ -2578,7 +2578,7 @@ final class ReaderOpenTelemetryTracker {
         hasPlaceholderOnly: Bool
     ) -> ReliabilityBodyCompleteness {
         if item.accessState == .paywallPreview {
-            return .paywallPreview
+            return item.hasOwnerPaywallBadge ? .paywallPreview : .empty
         }
         if item.bodyCompleteness != .unknown {
             return ReliabilityBodyCompleteness(bodyCompleteness: item.bodyCompleteness)

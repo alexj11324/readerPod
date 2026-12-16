@@ -851,6 +851,30 @@ final class ReaderPodSnapshotTests: XCTestCase {
             transcriptSegments: []
         )
 
+        XCTAssertFalse(legacyAppleNewsWSJ.hasOwnerPaywallBadge)
+        XCTAssertEqual(legacyAppleNewsWSJ.readerPresentationAccess, .fetchFailed)
+        var ownerHeld = legacyAppleNewsWSJ
+        ownerHeld.canonicalURL = "https://www.ft.com/content/synthetic-owner-hold"
+        ownerHeld.sourceDomain = "ft.com"
+        ownerHeld.fallbackReason = "owner_paywall_policy"
+        XCTAssertFalse(ownerHeld.hasOwnerPaywallBadge, "A disk marker is not a current policy decision")
+        ownerHeld.ownerPaywallConfirmedInSession = true
+        XCTAssertTrue(ownerHeld.hasOwnerPaywallBadge)
+        XCTAssertEqual(ownerHeld.readerPresentationAccess, .paywallPreview)
+        ownerHeld.accessState = .publicFull
+        XCTAssertFalse(ownerHeld.hasOwnerPaywallBadge)
+        XCTAssertEqual(ownerHeld.readerPresentationAccess, .publicFull)
+        XCTAssertFalse(ownerHeld.hasReadableAuthorizedWebBody([]))
+        ownerHeld.bodyCompleteness = .summaryOnly
+        let prose = [ContentBlock(
+            locatorID: "body", position: 0, blockType: "paragraph", plainText: "Synthetic readable article prose."
+        )]
+        XCTAssertFalse(ownerHeld.hasReadableAuthorizedWebBody(prose))
+        ownerHeld.bodyCompleteness = .full
+        XCTAssertTrue(ownerHeld.hasReadableAuthorizedWebBody(prose))
+        ownerHeld.accessState = .paywallPreview
+        XCTAssertFalse(ownerHeld.hasReadableAuthorizedWebBody(prose))
+
         XCTAssertEqual(legacyAppleNewsWSJ.effectivePublisherDomain, "wsj.com")
         XCTAssertEqual(legacyAppleNewsWSJ.effectivePublisherDisplayName, "The Wall Street Journal")
         XCTAssertEqual(legacyAppleNewsWSJ.effectiveBylineDisplay, "The Wall Street Journal")

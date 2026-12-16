@@ -157,6 +157,15 @@ public struct ArticleReaderView: View {
     private var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
 
     private var displayBlocks: [ContentBlock] {
+        // Historical unverified handoffs are not authorized article text. A
+        // successful retry supplies ordinary blocks; existing full caches stay intact.
+        if liveItem.accessState == .paywallPreview && (!liveItem.hasOwnerPaywallBadge || liveItem.bodyCompleteness == .full) {
+            return []
+        }
+        if liveItem.sourceType == .web && liveItem.accessState == .fetchFailed &&
+            (liveItem.fallbackReason == "publisher_restricted" || liveItem.fallbackReason == "article_identity_conflict") {
+            return []
+        }
         var enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
             .filter { !$0.plainText.hasPrefix("Queued for extraction") }
         if let first = enriched.first,
@@ -211,7 +220,7 @@ public struct ArticleReaderView: View {
                 let articleRefererURL = ImageRefererPolicy.originReferer(forArticleURLString: currentItem.canonicalURL)
                 let effectiveBodyCompleteness = resolvedBodyCompleteness(for: currentItem, blocks: blocks)
                 let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
-                    accessState: currentItem.accessState, bodyCompleteness: effectiveBodyCompleteness,
+                    accessState: currentItem.readerPresentationAccess, bodyCompleteness: effectiveBodyCompleteness,
                     importStatus: currentItem.importStatus, proseBlockCount: previewTextBlocks.count,
                     isTranscriptOrMedia: currentItem.isTranscriptItem
                 )
@@ -1037,7 +1046,14 @@ public struct ArticleReaderView: View {
 
     private var canRunFullArticleFeatures: Bool { liveItem.accessState != .paywallPreview && canRunProseFeature }
     private var canRunProseFeature: Bool {
-        liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText) }
+        let prose = displayBlocks.filter {
+            !["image", "cover", "video", "divider"].contains($0.blockType)
+                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        }
+        if liveItem.sourceType == .web {
+            return liveItem.hasReadableAuthorizedWebBody(prose)
+        }
+        return liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && !prose.isEmpty
     }
     private func requestLiveTranslationsIfNeeded() async {
         guard ReaderTranslationPolicy.allowsTranslationGenerationRequest(
@@ -1111,7 +1127,7 @@ public struct ArticleReaderView: View {
         let initialProseCount = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
         let initialBodyCompleteness = resolvedBodyCompleteness(for: initialItem, blocks: displayBlocks)
         let initialAction = BodyCompletenessPolicy.decideReaderOpenAction(
-            accessState: initialItem.accessState, bodyCompleteness: initialBodyCompleteness,
+            accessState: initialItem.readerPresentationAccess, bodyCompleteness: initialBodyCompleteness,
             importStatus: initialItem.importStatus, proseBlockCount: initialProseCount,
             isTranscriptOrMedia: initialItem.isTranscriptItem
         )

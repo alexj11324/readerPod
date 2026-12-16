@@ -596,7 +596,7 @@ public final class ReaderPodAppStore {
             .replacing(/^\[[\d:]+\]\s*/, with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let summaryText = cleanedSummary.isEmpty ? (fallbackSummary ?? art.sourceDomain) : cleanedSummary
-        let vm = LibraryItemViewModel(
+        var vm = LibraryItemViewModel(
             id: dto.id,
             articleID: dto.articleID,
             sourceType: art.sourceType,
@@ -623,6 +623,8 @@ public final class ReaderPodAppStore {
             transcriptMetadata: nil,
             transcriptSegments: []
         )
+        vm.ownerPaywallConfirmedInSession = art.accessState == .paywallPreview
+            && art.fallbackReason == "owner_paywall_policy"
         return normalizeAuthors(for: vm)
     }
 
@@ -683,9 +685,6 @@ public final class ReaderPodAppStore {
                             updated.estimatedMinutes = existing.estimatedMinutes
                             updated.sourceType = existing.sourceType
                             updated.canonicalURL = existing.canonicalURL
-                            updated.accessState = existing.accessState
-                            updated.fallbackReason = existing.fallbackReason
-                            updated.importStatus = existing.importStatus
                         } else {
                             if updated.blocks.isEmpty && !existing.blocks.isEmpty {
                                 updated.blocks = existing.blocks
@@ -700,9 +699,22 @@ public final class ReaderPodAppStore {
                                 updated.authors = existing.authors
                             }
                         }
-                        if updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
-                            updated.accessState = .publicFull
-                            updated.fallbackReason = nil
+                        // An ambiguous historical handoff is not evidence that an
+                        // already readable copy of this exact saved edition lost access.
+                        if (remote.accessState == .metadataOnly || remote.accessState == .publicFull ||
+                            remote.fallbackReason == "article_public_access_unverified"),
+                           !remote.hasOwnerPaywallBadge,
+                           existing.articleID == remote.articleID,
+                           existing.contentVersion == remote.contentVersion,
+                           existing.sourceType == .web,
+                           existing.accessState == .publicFull,
+                           existing.bodyCompleteness == .full,
+                           existing.hasReadableAuthorizedWebBody(existing.blocks) {
+                            updated.blocks = existing.blocks
+                            updated.bodyCompleteness = existing.bodyCompleteness
+                            updated.accessState = existing.accessState
+                            updated.fallbackReason = existing.fallbackReason
+                            updated.importStatus = existing.importStatus
                         }
                         // Preserve local tags (union with remote) and local user metadata so cloud refresh never wipes tags
                         var seenTags = Set<String>()
@@ -1104,12 +1116,9 @@ public final class ReaderPodAppStore {
         }
 
         let sourceType = detectSourceType(host: host, path: parsed.path, xSaveMode: xSaveMode)
-        let isPaywallHandoffHost = LiveWebArticleExtractor.isNonAllowlistedPaywallURL(parsed)
         let nextOrder = (items.map(\.queueOrder).min() ?? 1000.0) - 100.0
         let articleID = UUID().uuidString
-        let placeholderText = isPaywallHandoffHost
-            ? ""
-            : "Queued for extraction from \(host). Offline copy will sync automatically."
+        let placeholderText = "Queued for extraction from \(host). Offline copy will sync automatically."
         let locator = LocatorBuilder.blockLocator(position: 0, plainText: placeholderText)
 
         let newItem = normalizeAuthors(for: LibraryItemViewModel(
@@ -1119,7 +1128,7 @@ public final class ReaderPodAppStore {
             canonicalURL: normalizedURL,
             sourceDomain: host,
             title: LiveWebArticleExtractor.cleanFallbackTitle(for: parsed),
-            authors: isPaywallHandoffHost ? [LiveWebArticleExtractor.publisherDisplayName(for: host)] : [],
+            authors: [],
             summary: placeholderText,
             state: .queue,
             queueOrder: nextOrder,
@@ -1127,15 +1136,15 @@ public final class ReaderPodAppStore {
             isFavorite: false,
             tags: cleanTags,
             note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-            accessState: isPaywallHandoffHost ? .paywallPreview : .publicFull,
+            accessState: .publicFull,
             fallbackReason: nil,
             importStatus: "queued",
-            estimatedMinutes: isPaywallHandoffHost ? 1 : 5,
+            estimatedMinutes: 5,
             publishedAt: nil,
             savedAt: Date(),
             progressLocatorID: nil,
             progressRatio: 0,
-            blocks: isPaywallHandoffHost ? [] : [
+            blocks: [
                 ContentBlock(
                     locatorID: locator,
                     position: 0,
@@ -1860,13 +1869,14 @@ public final class ReaderPodAppStore {
         let isLegacyPaywallNeedingHeal = refreshedItemForCheck.accessState == .paywallPreview
             && !mediaHealAttemptedItemIDs.contains(itemID)
             && (
-                hasLegacyInterstitialBlocks
+                !refreshedItemForCheck.hasOwnerPaywallBadge
+                    || hasLegacyInterstitialBlocks
                     || isUnresolvedAppleNewsWrapper
                     || LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(refreshedItemForCheck.title)
                     || (ArticleEditorialMetadata.heroImageURL(for: refreshedItemForCheck) == nil
                         && LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(refreshedItemForCheck.summary))
             )
-        let isReadyPaywallHandoff = refreshedItemForCheck.accessState == .paywallPreview
+        let isReadyPaywallHandoff = refreshedItemForCheck.hasOwnerPaywallBadge
             && refreshedItemForCheck.importStatus == "ready"
             && !isLegacyPaywallNeedingHeal
         let proseBlockCount = refreshedItemForCheck.blocks.filter {
@@ -1881,7 +1891,7 @@ public final class ReaderPodAppStore {
             savedVia: refreshedItemForCheck.savedVia.rawValue
         )
         let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
-            accessState: refreshedItemForCheck.accessState,
+            accessState: refreshedItemForCheck.readerPresentationAccess,
             bodyCompleteness: effectiveBodyCompleteness,
             importStatus: refreshedItemForCheck.importStatus,
             proseBlockCount: proseBlockCount,
@@ -2136,8 +2146,7 @@ public final class ReaderPodAppStore {
             updated.summary = ""
         }
         let isPaywallHandoff = extracted.accessState == .paywallPreview
-            || extracted.paywallPolicy == "allowlist_handoff"
-            || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
+            && extracted.fallbackReason == "owner_paywall_policy"
         let previousTextCount = updated.blocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
         let previousChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
         let extractedTextBlocks = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover" }
@@ -2197,6 +2206,7 @@ public final class ReaderPodAppStore {
             updated.blocks = mergedPaywallBlocks
             updated.accessState = .paywallPreview
             updated.fallbackReason = extracted.fallbackReason
+            updated.ownerPaywallConfirmedInSession = true
             updated.bodyCompleteness = .partial
             updated.contentVersion = updateDecision.nextContentVersion
         } else if extracted.accessState == .fetchFailed {

@@ -91,6 +91,7 @@ public enum ExtractionError: LocalizedError, Sendable, Equatable {
     case networkFailure(String)
     case httpStatus(Int)
     case emptyResponse
+    case publisherRestricted
     case unreadableContent
 
     public var errorDescription: String? {
@@ -108,6 +109,8 @@ public enum ExtractionError: LocalizedError, Sendable, Equatable {
             return "Server returned HTTP \(code)."
         case .emptyResponse:
             return "The page returned an empty response."
+        case .publisherRestricted:
+            return "The original site restricted access to the article."
         case .unreadableContent:
             return "Couldn't extract readable article text from this page."
         }
@@ -132,39 +135,6 @@ public enum LiveWebArticleExtractor {
     private static let directAudioExtensions: Set<String> = ["mp3", "m4a", "wav", "aac"]
     private static let browserUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-
-    /// Publishers that enforce hard subscriber paywalls and are NOT on the full-extraction allowlist
-    /// (note: `nytimes.com` IS allowlisted and intentionally excluded here).
-    public static let nonAllowlistedPaywallHosts: Set<String> = [
-        "wsj.com",
-        "washingtonpost.com",
-        "ft.com",
-        "economist.com",
-        "bloomberg.com",
-        "barrons.com",
-        "theathletic.com",
-        "theinformation.com",
-        "hbr.org",
-        "stratechery.com",
-        "scmp.com",
-        "nikkei.com",
-        "caixin.com"
-    ]
-
-    /// Returns `true` when the URL belongs to a non-allowlisted paywalled publisher that should
-    /// hand off cleanly to in-app Safari View instead of bypassing the paywall.
-    public static func isNonAllowlistedPaywallURL(_ url: URL) -> Bool {
-        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
-        return isNonAllowlistedPaywallHost(host)
-    }
-
-    public static func isNonAllowlistedPaywallHost(_ rawHost: String) -> Bool {
-        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !host.isEmpty else { return false }
-        return nonAllowlistedPaywallHosts.contains { domain in
-            host == domain || host.hasSuffix(".\(domain)")
-        }
-    }
 
     public static func cleanPublisherHost(for rawHost: String) -> String {
         let lower = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -337,9 +307,13 @@ public enum LiveWebArticleExtractor {
         }
         if let capturedHTML = capturedSafariHTML {
             if let edgeFromCapture = await extractViaEdgeWorker(url: url, html: capturedHTML) {
+                if edgeFromCapture.fallbackReason == "publisher_restricted" {
+                    return .failure(.publisherRestricted)
+                }
                 return .success(edgeFromCapture)
             }
-            if let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
+            if !containsPublisherAccessWall(capturedHTML),
+               let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
                fromCapture.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 {
                 return .success(fromCapture)
             }
@@ -348,33 +322,10 @@ public enum LiveWebArticleExtractor {
         // 1f. Primary HTML extractor: Cloudflare Edge Worker DOM-tree + Readability extraction (`POST /v1/extract`).
         // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio), or unavailable.
         if let edgeExtracted = await extractViaEdgeWorker(url: url, html: nil) {
+            if edgeExtracted.fallbackReason == "publisher_restricted" {
+                return .failure(.publisherRestricted)
+            }
             return .success(edgeExtracted)
-        }
-
-        // 1g. Client-side paywall allowlist fallback: for non-allowlisted paywalled hosts when Edge is
-        // unavailable, return a clean paywall handoff record rather than attempting paywall bypass or
-        // surfacing a raw HTTP 401/403 error.
-        if isNonAllowlistedPaywallURL(url) {
-            let cleanHost = cleanPublisherHost(for: url.host ?? "")
-            let publisher = publisherDisplayName(for: cleanHost)
-            let fallbackTitle = cleanFallbackTitle(for: url)
-            return .success(
-                ExtractedWebArticle(
-                    title: fallbackTitle,
-                    authors: [publisher],
-                    summary: "",
-                    heroImageURL: nil,
-                    blocks: [],
-                    estimatedReadingMinutes: 1,
-                    audioStreamURL: nil,
-                    isPodcast: false,
-                    discoveredFeedURL: nil,
-                    authorAvatarURL: nil,
-                    publishedAt: nil,
-                    accessState: .paywallPreview,
-                    paywallPolicy: "allowlist_handoff"
-                )
-            )
         }
 
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout (offline/fallback path).
@@ -424,10 +375,16 @@ public enum LiveWebArticleExtractor {
         }
 
         // 5. Standard HTML webpage extraction (local offline fallback).
+        if containsPublisherAccessWall(text) { return .failure(.publisherRestricted) }
         if let extracted = extractHTML(html: text, baseURL: effectiveURL) {
             return .success(extracted)
         }
         return .failure(.unreadableContent)
+    }
+
+    private static func containsPublisherAccessWall(_ html: String) -> Bool {
+        let hardSignals = #"<input\b[^>]*type\s*=\s*["']?password\b|<[^>]+data-paywall\s*=\s*["']?true\b|"isAccessibleForFree"\s*:\s*"?false\b"#
+        return html.range(of: hardSignals, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// Primary HTML extraction via Cloudflare Edge Worker DOM-tree + Readability (`POST <apiBaseURL>/extract`).
@@ -514,11 +471,9 @@ public enum LiveWebArticleExtractor {
             let rawAccessState = decoded.access_state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let paywallPolicy = decoded.paywall_policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let fallbackReason = trimmedNonEmpty(decoded.fallback_reason)
-            let isPaywallHandoff = rawAccessState == "paywall_preview"
-                || rawAccessState == "paywall_direct"
-                || paywallPolicy == "allowlist_handoff"
-                || isNonAllowlistedPaywallURL(effectiveTargetURL)
-            let isFetchFailed = rawAccessState == "fetch_failed"
+            let isRestrictedArticle = rawAccessState == "paywall_preview" || rawAccessState == "paywall_direct"
+            let isPaywallHandoff = isRestrictedArticle && fallbackReason == "owner_paywall_policy"
+            let isFetchFailed = rawAccessState == "fetch_failed" || (isRestrictedArticle && !isPaywallHandoff)
             let isPartialExtraction = rawAccessState == "partial_extraction"
 
             let heroImageString = trimmedNonEmpty(decoded.hero_image_url)
@@ -784,7 +739,7 @@ public enum LiveWebArticleExtractor {
                 authorProfileURL: authorProfileURL,
                 publishedAt: publishedAt,
                 accessState: finalAccessState,
-                paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy,
+                paywallPolicy: isPaywallHandoff ? "owner_paywall" : paywallPolicy,
                 fallbackReason: fallbackReason,
                 canonicalURL: resolvedCanonicalURL,
                 originalURL: resolvedOriginalURL,

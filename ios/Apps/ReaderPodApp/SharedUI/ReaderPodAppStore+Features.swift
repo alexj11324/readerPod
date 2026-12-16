@@ -461,7 +461,7 @@ public extension ReaderPodAppStore {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
         }.count
         let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
-            accessState: item.accessState,
+            accessState: item.readerPresentationAccess,
             bodyCompleteness: item.bodyCompleteness,
             importStatus: item.importStatus,
             proseBlockCount: proseCount,
@@ -472,7 +472,8 @@ public extension ReaderPodAppStore {
             LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
         })
         let isLegacyPaywallNeedingHeal = item.accessState == .paywallPreview && (
-            hasLegacyInterstitialBlocks
+            !item.hasOwnerPaywallBadge
+                || hasLegacyInterstitialBlocks
                 || LiveWebArticleExtractor.isAggregatorWrapperHost(canonicalHost)
                 || LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(item.title)
                 || (ArticleEditorialMetadata.heroImageURL(for: item) == nil
@@ -496,8 +497,7 @@ public extension ReaderPodAppStore {
             }
             let incomingChars = incomingProseBlocks.reduce(0) { $0 + $1.plainText.count }
             let isPaywall = extracted.accessState == .paywallPreview
-                || extracted.paywallPolicy == "allowlist_handoff"
-                || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
+                && extracted.fallbackReason == "owner_paywall_policy"
             let incomingCompleteness: BodyCompleteness = {
                 if isPaywall { return .partial }
                 if extracted.accessState == .fetchFailed { return .empty }
@@ -585,6 +585,7 @@ public extension ReaderPodAppStore {
             persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
             updated.accessState = isPaywall ? .paywallPreview : extracted.accessState
             updated.fallbackReason = extracted.fallbackReason ?? extracted.paywallPolicy
+            updated.ownerPaywallConfirmedInSession = isPaywall
             updated.bodyCompleteness = decision.nextCompleteness
             updated.contentVersion = decision.nextContentVersion
             updated.importStatus = updated.accessState == .fetchFailed
