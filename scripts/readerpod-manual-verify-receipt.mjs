@@ -11,8 +11,25 @@ export async function inspectManualReceipt({ day, run, read }) {
   if (request.day !== day || request.run_id !== run || request.kind !== "discover_manual_collect") {
     throw new Error("Mismatched protected receipt");
   }
-  if (terminal && (complete || terminal.kind !== "origin_authority_unavailable" || terminal.run_id !== run)) {
+  const reconciled = terminal?.kind === "expired_reconciled";
+  const terminalState = reconciled ? "terminal_expired_reconciled" : "terminal_origin_hold";
+  if (terminal && (complete || (!reconciled && terminal.kind !== "origin_authority_unavailable") || terminal.run_id !== run)) {
     throw new Error("Invalid terminal receipt");
+  }
+  if (reconciled) {
+    // Body consistency only: the read adapter supplies JSON, not trusted R2 ETags.
+    const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
+    const tag = value => typeof value === "string" && value.length > 0;
+    const page = terminal.index_page ?? 0;
+    if (!Array.isArray(plan?.entries) ||
+        !nonnegative(terminal.cursor) || terminal.cursor > plan.entries.length ||
+        !nonnegative(page) || terminal.cursor !== (position?.cursor ?? 0) ||
+        page !== (position?.indexPage ?? 0) ||
+        (page > 0 && plan.entries[terminal.cursor]?.kind !== "source") ||
+        !["request_etag","plan_etag","active_etag","lease_etag","released_etag"].every(key => tag(terminal[key])) ||
+        (position ? !tag(terminal.position_etag) : terminal.position_etag !== null)) {
+      throw new Error("Invalid reconciled receipt");
+    }
   }
   if (!plan) return {state:"admitted_no_plan", admitted:true, complete:false};
   if (!Array.isArray(plan.entries) || plan.entries.some(x=>!["source","author"].includes(x.kind))) {
@@ -23,7 +40,7 @@ export async function inspectManualReceipt({ day, run, read }) {
     authors:plan.entries.filter(x=>x.kind==="author").length,
   };
   const receipt = complete ?? position;
-  if (!receipt) return {state:terminal ? "terminal_origin_hold" : "planned_no_cursor",admitted:true,planned,complete:false};
+  if (!receipt) return {state:terminal ? terminalState : "planned_no_cursor",admitted:true,planned,complete:false};
   for (const name of ["cursor","offset","acknowledged","observed","unsuccessful","authorsAccepted","authorsSkipped"]) {
     if (!Number.isSafeInteger(receipt[name]) || receipt[name]<0) throw new Error("Invalid receipt counters");
   }
@@ -35,7 +52,7 @@ export async function inspectManualReceipt({ day, run, read }) {
     throw new Error("Completion invariants disagree");
   }
   return {
-    state:complete ? "catalog_stage_complete" : terminal ? "terminal_origin_hold" : "in_progress_or_held",
+    state:complete ? "catalog_stage_complete" : terminal ? terminalState : "in_progress_or_held",
     admitted:true,planned,complete:Boolean(complete),
     entriesReconciled:receipt.cursor,entriesRemaining:plan.entries.length-receipt.cursor,
     publisherCandidatesObserved:receipt.observed,publisherCandidatesAcknowledged:receipt.acknowledged,
@@ -64,6 +81,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         throw new Error("Invalid local receipt");
       }
     }});
+    if (out.state === "terminal_expired_reconciled") {
+      console.error("Local receipt shape only; R2 authenticity is not verified.");
+    }
     console.log(JSON.stringify(out));
   } catch {
     console.error("Manual collection receipt not verified");

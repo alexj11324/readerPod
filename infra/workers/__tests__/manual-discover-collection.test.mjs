@@ -423,7 +423,15 @@ for (const crossing of [false,true]) test(
   assert.equal(origins,1);
 });
 
-for(const revoked of [false,true]) test("manual index preserves exact page receipts; revoked="+revoked, async t=>{
+const indexedScenarios=["ordinary","revoked","expired"];
+if (process.env.READERPOD_TEST_LOCAL_INDEXED_D) indexedScenarios.push("paired-final","paired-unfinished");
+for(const scenario of indexedScenarios) test("manual index preserves exact page receipts; "+scenario, async t=>{
+  const paired=scenario.startsWith("paired-");
+  const unfinished=scenario==="paired-unfinished";
+  const revoked=scenario==="revoked", expired=scenario==="expired"||paired;
+  const pairedD=paired && process.env.READERPOD_TEST_LOCAL_INDEXED_D;
+  assert.ok(!pairedD || /^http:\/\/127\.0\.0\.1:[0-9]+$/.test(pairedD));
+  const localFetch=globalThis.fetch;
   const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
   const index=PUBLICATION_INDEXES[0], {env,bucket,queued}=fixture(), req=request("2035");
   const now=Date.parse(issued);
@@ -435,16 +443,17 @@ for(const revoked of [false,true]) test("manual index preserves exact page recei
   const unchanged=[await bucket.get(edition),await bucket.get(daily)];
   const source={slug:index.slug,name:index.name,domain:index.domain,feed_url:index.feedUrl,kind:"curator",
     is_active:true,is_withdrawn:false,daily_candidate_budget:10};
-  const direct=Array.from({length:31},(_,i)=>"https://www."+index.domain+"/world/synthetic-direct-"+i);
-  const shorts=Array.from({length:15},(_,i)=>"https://reut.rs/test-"+i);
+  const direct=Array.from({length:unfinished?24:31},(_,i)=>"https://www."+index.domain+"/world/synthetic-direct-"+i);
+  const shorts=Array.from({length:unfinished?27:paired?20:15},(_,i)=>"https://reut.rs/test-"+i);
   const resolved=shorts.map((_,i)=>"https://www."+index.domain+"/world/synthetic-resolved-"+i);
   const cards=[...direct,...shorts].map((uri,i)=>({post:{author:{handle:index.domain},record:{createdAt:issued},
     embed:{external:{title:"Synthetic long form public reporting "+i,uri}}}}));
   let samples=0, calls=[];
+  const djangoWrites=[];
   const persisted=new Set();
   t.mock.method(globalThis,"fetch",async(input,init)=>{
     const u=String(input.url||input);
-    const replacement=u.includes("/runs/2036");
+    const replacement=/\/runs\/(2036|2037)(?:\/|$)/.test(u);
     const proof=github(u,withdraw&&!replacement?"9999":actor,replacement?new Date().toISOString().replace(/\.\d+Z$/,"Z"):issued);
     if(proof)return proof;
     if(u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-directory"||
@@ -463,12 +472,20 @@ for(const revoked of [false,true]) test("manual index preserves exact page recei
       assert.ok(!persisted.has(row.canonical_url),"lost collection ACK must not send the same item again");
       persisted.add(row.canonical_url);
     }
+    if(pairedD){
+      const response=await localFetch(pairedD+"/v1/discover/catalog/upsert-batch",init);
+      assert.equal(response.status,200);
+      const counts=await response.json();
+      assert.deepEqual([counts.items_upserted,counts.blocked_items,counts.skipped_items],[data.items.length,0,0]);
+      djangoWrites.push([data.sync_key, data.items.length]);
+      return Response.json(counts);
+    }
     return Response.json({ok:true,items_upserted:data.items.length,blocked_items:0,skipped_items:0});
   });
   assert.equal(await runManualDiscoverCollection(env,req),"awaiting_catalog");
   const staged=await (await bucket.get(prefix+"capture-0.json")).json();
-  assert.equal(staged.items.length,43);
-  assert.equal(staged.indexContinuation.pending.length,3);
+  assert.equal(staged.items.length,direct.length+12);
+  assert.equal(staged.indexContinuation.pending.length,shorts.length-12);
   assert.equal(await runManualDiscoverCollection(env,req),"awaiting_catalog");
   assert.equal(samples,1);
   assert.equal(await bucket.get(prefix+"capture-0-index-1.json"),null,"do not resolve remainder before prior chunk ACKs");
@@ -488,6 +505,86 @@ for(const revoked of [false,true]) test("manual index preserves exact page recei
     }
     else {
       rows.add(m.sync_key);
+      if(expired && m.sync_key.endsWith(":0-index-1:0")){
+        const activeKey="discover/manual-collection/v1/active.json";
+        const originalOwner=await bucket.get(activeKey), oldCapture=await bucket.get(prefix+"capture-0-index-1.json");
+        const sent=await bucket.get(prefix+"sent-0-index-1-0");
+        const oldPosition=await bucket.get(prefix+"position.json"), oldFirst=await bucket.get(prefix+"capture-0.json");
+        assert.ok(oldCapture&&sent&&oldPosition&&oldFirst);
+        const captured=await oldCapture.json();
+        const pageItems=Math.min(shorts.length-12,12);
+        assert.equal(captured.items.length,pageItems);
+        assert.equal(captured.indexContinuation?.pending.length??0,shorts.length-12-pageItems);
+        const priorOriginCount=samples;
+        t.mock.timers.setTime(now+6*3600_000+2000);
+        const newRun=request("2036",{issued_at:new Date().toISOString().replace(/\.\d+Z$/,"Z")});
+        let ack=0,retry=0;
+        const ctx={waitUntil(){}};
+        await worker.queue({queue:"readerpod-import-jobs",messages:[{
+          body:newRun, attempts:1, ack(){ack++;}, retry(options){assert.equal(options.delaySeconds,45);retry++;},
+        }]},env,ctx);
+        assert.deepEqual([ack,retry],[0,1]);
+        assert.strictEqual(await bucket.get(activeKey),originalOwner);
+        assert.equal(await bucket.get(prefix+"hold.json"),null);
+        assert.equal(samples,priorOriginCount);
+        let catalogAck=0;
+        await worker.queue({queue:"readerpod-import-jobs",messages:[{
+          body:m,attempts:1,ack(){catalogAck++;},retry(){assert.fail("unexpected catalog retry");},
+        }]},env,ctx);
+        assert.equal(catalogAck,1);
+        const {readCatalogSyncSuccessRecord}=await import("../discover-catalog-sync.ts");
+        const receipt=await readCatalogSyncSuccessRecord(env,m.sync_key);
+        assert.equal(receipt?.item_count,pageItems);
+        assert.match(receipt.items_fingerprint,/^[0-9a-f]{64}$/);
+        await worker.queue({queue:"readerpod-import-jobs",messages:[{
+          body:newRun,attempts:1,ack(){ack++;},retry(){assert.fail("exact receipt should finish the retry");},
+        }]},env,ctx);
+        assert.deepEqual([ack,retry],[1,1]);
+        assert.equal((await (await bucket.get(activeKey)).json()).run_id,newRun.run_id);
+        const hold=await (await bucket.get(prefix+"hold.json")).json();
+        assert.deepEqual([hold.kind,hold.cursor,hold.index_page],["expired_reconciled",0,1]);
+        await worker.queue({queue:"readerpod-import-jobs",messages:[{
+          body:req,attempts:1,ack(){ack++;},retry(){assert.fail("old replay must not retry");},
+        }]},env,ctx);
+        assert.strictEqual(await bucket.get(prefix+"capture-0-index-1.json"),oldCapture);
+        assert.strictEqual(await bucket.get(prefix+"capture-0.json"),oldFirst);
+        assert.strictEqual(await bucket.get(prefix+"position.json"),oldPosition);
+        assert.strictEqual(await bucket.get(prefix+"sent-0-index-1-0"),sent);
+        assert.equal(await bucket.get(prefix+"complete.json"),null);
+        assert.equal(await bucket.get(prefix+"capture-0-index-2.json"),null);
+        assert.deepEqual(persisted,new Set([...direct,...resolved.slice(0,12+pageItems)]));
+        assert.equal(samples,priorOriginCount+1);
+        if(pairedD){
+          const writes=djangoWrites.length, current=await bucket.get(activeKey);
+          const savedHold=await bucket.get(prefix+"hold.json");
+          const syncPrefix="free-refresh:manual:"+req.run_id+":";
+          assert.deepEqual(djangoWrites.map(([syncKey,count])=>[syncKey.slice(syncPrefix.length),count]),[
+            ["0:0:chunk:0",10],["0:0:chunk:1",10],["0:0:chunk:2",5],
+            ["0:25:chunk:0",10],["0:25:chunk:1",unfinished?1:8],
+            ...(unfinished?[["0-index-1:0:chunk:0",10],["0-index-1:0:chunk:1",2]]:[["0-index-1:0:chunk:0",8]]),
+          ],"two page-zero batches and one exact late page-one batch, split into existing Django chunks");
+          assert.ok(djangoWrites.every(([syncKey])=>syncKey.startsWith(syncPrefix)));
+          await worker.queue({queue:"readerpod-import-jobs",messages:[{
+            body:m,attempts:1,ack(){},retry(){assert.fail("durable duplicate ACK must not retry");},
+          }]},env,ctx);
+          assert.equal(djangoWrites.length,writes,"durable duplicate must not contact Django");
+          assert.deepEqual(await readCatalogSyncSuccessRecord(env,m.sync_key),receipt);
+          assert.strictEqual(await bucket.get(prefix+"hold.json"),savedHold);
+          assert.strictEqual(await bucket.get(prefix+"position.json"),oldPosition);
+          assert.strictEqual(await bucket.get(prefix+"capture-0.json"),oldFirst);
+          assert.strictEqual(await bucket.get(prefix+"capture-0-index-1.json"),oldCapture);
+          assert.strictEqual(await bucket.get(prefix+"sent-0-index-1-0"),sent);
+          assert.equal(await bucket.get(prefix+"capture-0-index-2.json"),null);
+          assert.deepEqual(persisted,new Set([...direct,...resolved.slice(0,12+pageItems)]));
+          assert.strictEqual(await bucket.get(edition),unchanged[0]);
+          assert.strictEqual(await bucket.get(daily),unchanged[1]);
+          const contender=request("2037",{issued_at:newRun.issued_at});
+          await assert.rejects(runManualDiscoverCollection(env,contender),/manual_day_already_running/);
+          assert.strictEqual(await bucket.get(activeKey),current);
+        }
+        assert.strictEqual(await bucket.get(edition),unchanged[0]); assert.strictEqual(await bucket.get(daily),unchanged[1]);
+        return;
+      }
       await handleDiscoverCatalogPgSyncQueue([{body:m,ack(){},retry(){assert.fail("unexpected retry");}}],env,[]);
     }
   }
