@@ -100,6 +100,12 @@ jobs:
       - name: Full Cloudflare Edge Worker Test Suite
         working-directory: infra
         run: node --import ./workers/__tests__/ts-loader.mjs --test workers/__tests__/*.test.mjs
+      - name: Native Workerd R2 Related parity and bounded proof
+        timeout-minutes: 3
+        run: |
+          # shellcheck disable=SC2016
+          npm exec --yes --package=wrangler@4.173.1 --call 'node infra/scripts/check-related-native-r2.mjs "$(command -v wrangler)"'
+
       - name: Offline Golden Prompt AI Eval Gate (P1-3)
         run: node scripts/ai-eval-gate.mjs
 

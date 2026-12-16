@@ -3596,6 +3596,7 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
     const bucket = makeMemoryR2Bucket();
     await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snap));
     bucket.list = async () => { throw new Error("synthetic"); };
+    bucket.head = async () => { throw new Error("synthetic"); };
     try {
       setClerkJwtVerifierForTests(verify);
       setContainerFetchForTests(async () => Response.json({cards:snap.items.slice(0,4),
@@ -4009,13 +4010,12 @@ describe("D-A02 • review is not a user-specific threshold", () => {
     if (extras.DISCOVER_AUTOMATIC_READING === "true") {
       const { readingKey, PUBLISHED_READING_KEY } = await import("../public-reading.ts");
       await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snap));
-      bucket.list = async () => ({
-        truncated: false,
-        objects: snap.items.map((row, i) => ({
-          key: readingKey(row.canonical_url),
-          uploaded: new Date(Date.now() - (i === 1 ? 27 : 1) * 3600_000),
-        })),
-      });
+      const bodyProof = snap.items.map((row, i) => ({
+        key: readingKey(row.canonical_url),
+        uploaded: new Date(Date.now() - (i === 1 ? 27 : 1) * 3600_000),
+      }));
+      bucket.list = async () => ({ truncated: false, objects: bodyProof });
+      bucket.head = async key => bodyProof.find(proof => proof.key === key) ?? null;
     }
     if (hide) {
       await bucket.put("discover/signals/user_fixture.json", JSON.stringify({
