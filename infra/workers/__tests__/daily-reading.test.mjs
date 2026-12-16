@@ -3149,7 +3149,7 @@ for(const mode of ["no-matches","mixed","all-failed","match"]){
         "<item><title>Independent Synthetic Astronomy Witness</title><link>https://fixture-feed.example.org/articles/example</link>"+
         "<description>Distinctive fictional article synopsis.</description><pubDate>"+new Date(now).toUTCString()+"</pubDate></item>");
       if(url.host==="public.api.bsky.app"){
-        if(mode==="mixed")return Response.json({wrong_shape:[]});
+        if(mode==="mixed")return Response.json({feed:[null]});
         if(mode==="all-failed")return new Response(null,{status:503});
         return Response.json({feed:mode==="match"?[{post:{author:{handle:index.domain},record:{createdAt:now},
           embed:{external:{title:"Independent Synthetic Index Witness",uri:"https://"+index.domain+"/world/synthetic-article-example"}}}}]:[]});

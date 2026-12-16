@@ -50,12 +50,18 @@ function publicDescription(title: string, raw: unknown): string {
   return text.toLowerCase() === stripHtmlToPlainText(title).toLowerCase() ? "" : text.slice(0, 420);
 }
 
+function validateIndexRows<T>(rows: T[] | undefined): asserts rows is T[] {
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new Error("invalid_index_sample");
+  }
+}
+
 async function readIndex(endpoint: string, domain: string, init: RequestInit): Promise<Link[]> {
   const response = await fetch(endpoint, init);
   if (!response.ok) throw new Error("http_" + response.status);
   if (endpoint === bluesky(domain)) {
     const data = await response.json() as { feed?: { post?: Post; reason?: object }[] };
-    if (!Array.isArray(data?.feed)) throw new Error("invalid_index_sample");
+    validateIndexRows(data?.feed);
     return data.feed.flatMap(({ post, reason }) => {
       const card = post?.embed?.external;
       if (reason || post?.author?.handle !== domain || !card?.title || !card.uri) return [];
@@ -65,7 +71,7 @@ async function readIndex(endpoint: string, domain: string, init: RequestInit): P
   }
   if (endpoint === hn(domain)) {
     const data = await response.json() as { hits?: { title: string; url: string; created_at: string }[] };
-    if (!Array.isArray(data?.hits)) throw new Error("invalid_index_sample");
+    validateIndexRows(data?.hits);
     return data.hits.map(hit => ({ title: hit.title, url: hit.url, observed: hit.created_at }));
   }
   const feed = parseCanonicalFeed(await readFeedText(response), endpoint, { maxEntries: 40 });
