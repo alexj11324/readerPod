@@ -364,12 +364,26 @@ def _parse_alignment(style_attr: str | None) -> str:
     return "left"
 
 
+def _safe_table_cell_http_href(href: str | None) -> str | None:
+    if not href:
+        return None
+    cleaned = _CONTROL_CHAR_RE.sub("", str(href).strip())
+    if not cleaned or len(cleaned) > 2048:
+        return None
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        return None
+    return cleaned
+
+
 def _parse_table_tokens(
     tokens: list[Token], start_idx: int
 ) -> tuple[dict[str, Any], int]:
     headers: list[str] = []
     rows: list[list[str]] = []
     alignments: list[str] = []
+    link_cells: list[dict[str, Any]] = []
     in_thead = False
     current_row: list[str] = []
     idx = start_idx + 1
@@ -396,12 +410,53 @@ def _parse_table_tokens(
             if in_thead:
                 alignments.append(_parse_alignment(tok.attrGet("style")))
         elif tok.type == "inline":
-            cell_text, _ = _extract_inline(tok.children)
-            current_row.append(cell_text.strip())
+            cell_text, cell_spans = _extract_inline(tok.children)
+            trimmed = cell_text.strip()
+            leading_chars = len(cell_text) - len(cell_text.lstrip())
+            start_trim_u16 = utf16_len(cell_text[:leading_chars])
+            trimmed_u16_len = utf16_len(trimmed)
+            trimmed_u16_bytes = trimmed.encode("utf-16-le")
+            row_idx = 0 if (in_thead and not headers) else len(rows) + (1 if headers else 0)
+            col_idx = len(current_row)
+            cell_links: list[dict[str, Any]] = []
+            for span in cell_spans:
+                if span.get("kind") != "link":
+                    continue
+                href = _safe_table_cell_http_href(span.get("href"))
+                s_start = max(0, int(span["start"]) - start_trim_u16)
+                s_end = min(trimmed_u16_len, int(span["end"]) - start_trim_u16)
+                if not href or s_end <= s_start:
+                    continue
+                if cell_links and s_start < cell_links[-1]["end"]:
+                    continue
+                try:
+                    visible = trimmed_u16_bytes[s_start * 2 : s_end * 2].decode("utf-16-le")
+                except UnicodeDecodeError:
+                    continue
+                if not visible.strip():
+                    continue
+                cell_links.append(
+                    {
+                        "id": f"r{row_idx}c{col_idx}a{len(cell_links)}",
+                        "start": s_start,
+                        "end": s_end,
+                        "href": href,
+                    }
+                )
+            if cell_links:
+                link_cells.append({"row": row_idx, "column": col_idx, "links": cell_links})
+            current_row.append(trimmed)
         idx += 1
 
     all_rows = ([headers] if headers else []) + rows
     plain_text = "\n".join(" | ".join(r) for r in all_rows)
+    media_meta: dict[str, Any] = {
+        "headers": headers,
+        "rows": rows,
+        "alignments": alignments or ["left"] * len(headers),
+    }
+    if link_cells:
+        media_meta["cell_links_v1"] = link_cells
     return (
         {
             "block_type": "table",
@@ -409,11 +464,7 @@ def _parse_table_tokens(
             "plain_text": plain_text,
             "media_ref": None,
             "rich_spans": [],
-            "media_meta": {
-                "headers": headers,
-                "rows": rows,
-                "alignments": alignments or ["left"] * len(headers),
-            },
+            "media_meta": media_meta,
             "_map": table_map,
         },
         idx,
@@ -766,14 +817,18 @@ def parse_markdown_to_canonical_document(
 
         sb = sidecar_by_pos.get(pos)
         if sb is not None:
+            raw_type = block_type
             sb_type = sb.get("block_type")
-            if isinstance(sb_type, str) and sb_type in ALLOWED_BLOCK_TYPES:
+            if raw_type != "table" and isinstance(sb_type, str) and sb_type in ALLOWED_BLOCK_TYPES:
                 block_type = sb_type
 
             if sb.get("level") is not None and block_type in {"heading", "list_item"}:
                 level = int(sb["level"])
 
-            if sb.get("media_ref") is not None:
+            if (
+                sb.get("media_ref") is not None
+                and block_type in {"image", "cover", "video", "tweet"}
+            ):
                 media_ref = str(sb["media_ref"])
 
             if sb.get("caption") is not None:
@@ -788,7 +843,12 @@ def parse_markdown_to_canonical_document(
 
             if isinstance(sb.get("media_meta"), dict):
                 merged_meta = dict(media_meta or {})
-                merged_meta.update(sb["media_meta"])
+                if block_type == "table":
+                    for k, v in sb["media_meta"].items():
+                        if k not in {"headers", "rows", "alignments", "cell_links_v1"}:
+                            merged_meta[k] = v
+                else:
+                    merged_meta.update(sb["media_meta"])
                 media_meta = merged_meta
 
             if media_meta and media_meta.get("empty_plain_text") is True:
@@ -806,7 +866,12 @@ def parse_markdown_to_canonical_document(
                     pinned_locator_id = cand_loc
 
             # Preserve explicit sidecar rich_spans only when parsed spans are empty and sidecar spans are valid
-            if not rich_spans and isinstance(sb.get("rich_spans"), list) and sb["rich_spans"]:
+            if (
+                block_type != "table"
+                and not rich_spans
+                and isinstance(sb.get("rich_spans"), list)
+                and sb["rich_spans"]
+            ):
                 validated_spans: list[dict[str, Any]] = []
                 for sp in sb["rich_spans"]:
                     if not isinstance(sp, dict):

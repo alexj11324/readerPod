@@ -407,3 +407,61 @@ def test_sidecar_locator_id_pinned_without_legacy_v1_locator_id():
     # Recomputed locator is mapped to the Edge-pinned locator in locator_aliases
     aliases = doc["sidecar"]["locator_aliases"]
     assert "blk_v1_0000_cjkedge1" in aliases.values()
+
+
+def test_django_table_cell_links_v1_utf16_parity_and_sidecar_integrity():
+    href = "https://destination.example/full?edition=2"
+    md = (
+        "| 名称🙂 | 引用 | 描述 |\n"
+        "| :--- | ---: | :---: |\n"
+        f"| 甲\\|乙 | 见🙂[资料🙂…]({href}) | [危险](javascript:void(0)) [账户](https://u:p@destination.example) |\n"
+    )
+    doc = parse_markdown_to_canonical_document(md)
+    table_blk = doc["blocks"][0]
+    table_sb = doc["sidecar"]["blocks"][0]
+    assert table_blk["block_type"] == "table"
+    assert table_blk["rich_spans"] == []
+
+    meta = table_sb["media_meta"]
+    assert meta["headers"] == ["名称🙂", "引用", "描述"]
+    assert meta["rows"] == [["甲|乙", "见🙂资料🙂…", "危险 账户"]]
+    assert meta["alignments"] == ["left", "right", "center"]
+    assert meta["cell_links_v1"] == [
+        {
+            "row": 1,
+            "column": 1,
+            "links": [{"id": "r1c1a0", "start": 3, "end": 8, "href": href}],
+        }
+    ]
+    cell_u16 = meta["rows"][0][1].encode("utf-16-le")
+    assert cell_u16[3 * 2 : 8 * 2].decode("utf-16-le") == "资料🙂…"
+
+    # Stale sidecar cannot overwrite parsed table geometry or inject links, while preserving locator & aux metadata
+    stale_sidecar = {
+        **doc["sidecar"],
+        "blocks": [
+            {
+                "locator_id": "blk_v1_0000_pinned01",
+                "position": 0,
+                "block_type": "cover",
+                "media_ref": "https://wrong.example/img.png",
+                "media_meta": {
+                    "headers": ["Spoofed"],
+                    "rows": [["replaced"]],
+                    "cell_links_v1": [
+                        {"row": 1, "column": 1, "links": [{"id": "r1c1a0", "start": 0, "end": 3, "href": "https://wrong.example/"}]}
+                    ],
+                    "status": "completed",
+                },
+                "rich_spans": [{"start": 0, "end": 3, "kind": "link", "href": "https://wrong.example/"}],
+            }
+        ],
+    }
+    replayed = parse_markdown_to_canonical_document(md, sidecar=stale_sidecar)
+    assert replayed["blocks"][0]["block_type"] == "table"
+    assert replayed["blocks"][0]["locator_id"] == "blk_v1_0000_pinned01"
+    assert replayed["blocks"][0]["media_ref"] is None
+    assert replayed["blocks"][0]["rich_spans"] == []
+    assert replayed["sidecar"]["blocks"][0]["media_meta"]["headers"] == ["名称🙂", "引用", "描述"]
+    assert replayed["sidecar"]["blocks"][0]["media_meta"]["cell_links_v1"] == meta["cell_links_v1"]
+    assert replayed["sidecar"]["blocks"][0]["media_meta"]["status"] == "completed"
