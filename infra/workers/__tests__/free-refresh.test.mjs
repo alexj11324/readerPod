@@ -419,3 +419,29 @@ test("legacy queue exhausts bounded shortlink work with explicit partial metadat
   const pending=[...store.keys()].find(key=>key.startsWith(prefix+"source-"));
   assert.equal(JSON.parse(store.get(pending)).indexContinuation.pending[0].url,short);
 });
+
+for(const restricted of [false,true]) test("operator RSS head looping continuation, restricted="+restricted, async t=>{
+  const {env,store,calls,sent}=jevFixture(t);
+  const domain=restricted?"head-only-fixture.substack.com":"looping-fixture.example";
+  const feed="https://"+domain+"/feed", article="https://"+domain+"/p/story";
+  const prefix="discover/free-refresh/looping-cursor/";
+  const requests=[];
+  t.mock.method(globalThis,"fetch",async input=>{
+    const url=String(input.url||input);
+    if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[{
+      slug:"looping-cursor",name:"Fixture",domain,feed_url:feed,kind:"publisher",is_active:true,is_withdrawn:false,
+    }]});
+    requests.push(url);
+    assert.equal(url,feed);
+    return new Response('<rss xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Fixture</title>'+
+      '<atom:link rel="next" href="'+feed+'"/><item><title>Safe source prefix</title><link>'+article+'</link></item>'+
+      '</channel></rss>',{headers:{"content-type":"application/rss+xml"}});
+  });
+  await runFreeRefresh(env,"looping-cursor");
+  await runFreeRefresh(env,"looping-cursor");
+  assert.equal(store.has(prefix+"complete.json"),restricted);
+  assert.equal(store.has(prefix+"partial.json"),!restricted);
+  assert.deepEqual(requests,[feed]);
+  assert.deepEqual(sent.flatMap(m=>m.canonical_urls),[article]);
+  assert.equal(calls.length,0);
+});

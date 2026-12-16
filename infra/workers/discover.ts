@@ -4396,6 +4396,7 @@ async function readOperatorSource(
   const rows = new Map((restrictedPrior ? [] : previous?.items ?? []).map(row => [row.canonical_url, row]));
   for (const row of next.items) rows.set(row.canonical_url, row);
   const missingFeedPage = next.failure === "partial_feed" ||
+    (mayContinue && !next.rssOnlyOrigins?.length && next.failure === "feed_continuation_unavailable") ||
     (!!pendingFeed && !next.captureComplete && !next.continuation && (!!next.continuationGone || next.ok));
   const settled: SourceCaptureRow = {
     ...next, ok: next.ok || (!restrictedPrior && !!previous?.ok), items: [...rows.values()],
