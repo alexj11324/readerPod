@@ -417,10 +417,33 @@ async function activeExportDirectory(request: Request, env: Env, verifiedApiUser
   }
 }
 
+// These routes keep their existing service, callback, or health boundary.
+function hasIndependentProductAccessBoundary(method: string, path: string): boolean {
+  if (path.startsWith("/v1/internal/") || path.startsWith("/v1/discover/catalog/")) return true;
+  if (method === "GET" || method === "HEAD") {
+    if (path === "/v1/health" || path === "/v1/health/deep") return true;
+  }
+  if (method === "GET") {
+    return path === "/v1/integrations/gmail/callback" ||
+      path === "/v1/authors/cold-start/catalog-candidates" ||
+      path === "/v1/authors/cold-start/run";
+  }
+  return method === "POST" && (
+    path === "/v1/sync/billing/webhooks/revenuecat" ||
+    path === "/v1/extended/internal/newsletters/inbound" ||
+    path === "/v1/extended/extensions/imports" ||
+    path === "/v1/email/send-template" ||
+    path === "/v1/authors/cold-start/run" ||
+    path === "/v1/authors/upsert" ||
+    path === "/v1/publishers/upsert"
+  );
+}
+
 export async function verifyOptionalEdgeAuth(
   request: Request,
   env: Env,
-  preverifiedApiUserId?: string
+  preverifiedApiUserId?: string,
+  requireSignedIdentity = false
 ): Promise<
   | {
       ok: true;
@@ -434,7 +457,7 @@ export async function verifyOptionalEdgeAuth(
     return { ok: true, trustedWorker: true, authType: "worker_secret" };
   }
 
-  const requireStrictAuth = (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
+  const requireStrictAuth = requireSignedIdentity || (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (authHeader) {
     const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
@@ -2881,7 +2904,8 @@ export async function handleCachedTtsSynthesize(
   request: Request,
   env: Env,
   ctx?: Pick<ExecutionContext, "waitUntil">,
-  upstreamFetcher?: (req: Request) => Promise<Response>
+  upstreamFetcher?: (req: Request) => Promise<Response>,
+  verifiedApiUserId?: string
 ): Promise<Response> {
   const rawBody = await request.text();
   interface TtsProxyBody {
@@ -2944,8 +2968,12 @@ export async function handleCachedTtsSynthesize(
     }
   }
 
-  const fetchUpstream = (req: Request): Promise<Response> =>
-    upstreamFetcher ? upstreamFetcher(req) : getContainer(env.DJANGO_BACKEND, "primary").fetch(req);
+  const fetchUpstream = (req: Request): Promise<Response> => upstreamFetcher
+    ? upstreamFetcher(req)
+    : fetchDjangoContainer(env, buildContainerForwardRequest(req, {
+      pathname: "/v1/reader-audio/audio/synthesize",
+      verifiedApiUserId, workerSecret: getConfiguredWorkerSecret(env),
+    }));
 
   const persistBytesAndReturn = async (
     audioBytes: ArrayBuffer,
@@ -3284,15 +3312,35 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       verifiedApiUserId = verified.userId;
     }
 
+    // Only in-process Library import can call this authenticated backend read.
+    if (endpointPath === "/v1/library/imports/existing-readable") {
+      return new Response(null, { status: 404 });
+    }
+    // Prove the existing account before product routing, including cache hits
+    // and direct provider handlers. A service credential alone is not a user.
+    let productSubject: string | undefined;
+    if ((endpointPath === "/v1" || endpointPath.startsWith("/v1/")) &&
+        !hasIndependentProductAccessBoundary(request.method, endpointPath)) {
+      const access = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
+      if (!access.ok) {
+        const headers = new Headers(access.response.headers);
+        headers.set("Cache-Control", "private, no-store");
+        headers.set("Vary", "Authorization");
+        return new Response(access.response.body, { status: access.response.status, headers });
+      }
+      if (!access.userId) {
+        return Response.json({ code: "sign_in_required" }, { status: 401, headers: {
+          "WWW-Authenticate": "Bearer", "Cache-Control": "private, no-store", Vary: "Authorization",
+        } });
+      }
+      productSubject = access.userId;
+    }
+
     if (RETIRED_EXPORT.test(endpointPath) ||
         endpointPath === "/v1/integrations/kindle/send" ||
         endpointPath === "/v1/integrations/sync/notion" ||
         endpointPath === "/v1/integrations/sync/notion/import" ||
         endpointPath === EXPORT_DIRECTORY) {
-      const auth = await verifyOptionalEdgeAuth(request,Object.assign(Object.create(env) as Env, {EDGE_REQUIRE_AUTH:"true"}),verifiedApiUserId);
-      if (!auth.ok || !auth.userId) return auth.ok
-        ? Response.json({code:"sign_in_required"},{status:401,headers:{"Cache-Control":"private, no-store"}})
-        : auth.response;
       if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
       return retiredIntegration();
     }
@@ -3400,7 +3448,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
     ) {
-      return handleCachedTtsSynthesize(request, env, ctx);
+      return handleCachedTtsSynthesize(request, env, ctx, undefined, verifiedApiUserId);
     }
     if (
       request.method === "GET" &&
@@ -3557,7 +3605,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           status: 410, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
         });
       }
-      const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedDiscoverUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
@@ -3693,7 +3741,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleReadingEvent(request, env, verifiedApiUserId);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
-      const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const signalUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, signalUserId);
       const replicationRequest = effectiveRequest.clone();
       let replicationPayload: Record<string, unknown> | null = null;
@@ -3755,15 +3803,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               })
             ).catch(() => null)
           : null;
-      const verifiedId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedId = productSubject;
       return handleDiscoverRelated(request, env, ctx, {
         verifiedId, backend: backendPromise ?? undefined,
       });
-    }
-    // Only in-process Library import can call this authenticated backend read.
-    if (url.pathname === "/v1/library/imports/existing-readable" ||
-        url.pathname === "/v1/library/imports/existing-readable/") {
-      return new Response(null, { status: 404 });
     }
     if (
       request.method === "POST" &&
