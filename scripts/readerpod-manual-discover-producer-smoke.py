@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
 from types import SimpleNamespace
+import urllib.parse
 import urllib.request
 from unittest.mock import patch
 
@@ -26,9 +27,13 @@ account = next(
 queue_id = "f" * 32
 worker = {"type": "worker", "script": "readerpod-edge-gateway"}
 token = "synthetic-not-a-credential"
+assertion = os.environ.get("MANUAL_FIXTURE_ASSERTION", "YWJj.ZGVm.Z2hp")
+identity_url = "https://pipelines.actions.githubusercontent.com/fixture?api-version=2.0"
+identity_request = "synthetic-request-token"
 now = os.environ.get("MANUAL_FIXTURE_TIME") or datetime.now(timezone.utc).isoformat()
 env = dict(CF_ACCOUNT_ID=account, CF_QUEUE_ID=queue_id, CF_QUEUE_TOKEN=token,
-           GITHUB_ACTOR_ID="1001", GITHUB_RUN_ID="2001", OP_STARTED=now,
+           GITHUB_ACTOR_ID="183887963", GITHUB_RUN_ID="2001", OP_STARTED=now,
+           ACTIONS_ID_TOKEN_REQUEST_URL=identity_url, ACTIONS_ID_TOKEN_REQUEST_TOKEN=identity_request,
            GITHUB_REPOSITORY="alexj11324/readerPod", GITHUB_SHA="a"*40)
 metadata = dict(queue_id=queue_id, queue_name="readerpod-import-jobs",
                 producers=[worker], producers_total_count=1,
@@ -43,6 +48,16 @@ def trial(changed=None, *, fail=None, account_id=account):
     emitted, requests = StringIO(), []
     def request(req, timeout):
         assert timeout == 15
+        if req.full_url.startswith(identity_url + "&"):
+            assert req.get_method() == "GET" and req.data is None
+            assert req.get_header("Authorization") == "Bearer " + identity_request
+            assert urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query) == {
+                "api-version": ["2.0"], "audience": ["urn:readerpod:discover:manual-collection"],
+            }
+            requests.append("OIDC")
+            if fail == "OIDC":
+                raise urllib.error.HTTPError(req.full_url, 403, "synthetic private text", {}, None)
+            return Reply(json.dumps({"value": assertion}).encode())
         assert req.get_header("Authorization") == "Bearer " + token
         assert req.full_url.startswith(f"https://api.cloudflare.com/client/v4/accounts/{account}/queues/{queue_id}")
         method = req.get_method()
@@ -55,8 +70,9 @@ def trial(changed=None, *, fail=None, account_id=account):
         assert method == "POST" and req.full_url.endswith("/messages")
         payload = json.loads(req.data)
         assert payload["content_type"] == "json"
-        assert set(payload["body"]) == {"kind", "run_id", "day", "actor_id", "workflow_run_id", "issued_at", "head_sha"}
+        assert set(payload["body"]) == {"kind", "run_id", "day", "actor_id", "workflow_run_id", "issued_at", "head_sha", "proof"}
         assert payload["body"]["kind"] == "discover_manual_collect"
+        assert payload["body"]["proof"] == assertion
         captures.append(payload["body"])
         return Reply(b'{"success":true}')
     with patch.dict(os.environ,{**env,"CF_ACCOUNT_ID":account_id},clear=True), \
@@ -66,12 +82,13 @@ def trial(changed=None, *, fail=None, account_id=account):
             error = None
         except SystemExit as exc:
             error = str(exc)
-    assert token not in emitted.getvalue() and token not in (error or "")
+    for sensitive in (token, assertion, identity_request):
+        assert sensitive not in emitted.getvalue() and sensitive not in (error or "")
     assert "synthetic private text" not in (error or "")
     return requests,error,emitted.getvalue()
 
 calls,error,first = trial()
-assert calls == ["GET","POST"] and error is None and "have not yet been verified" in first
+assert calls == ["GET","OIDC","POST"] and error is None and "have not yet been verified" in first
 assert trial()[2] == first  # Stable run identity for rerun.
 for bad in ({"queue_name":"unrelated"}, {"queue_id":"a"*32}, {"consumers":[]},
             {"producers_total_count":2}, {"consumers":[{"type":"worker","script":"other"}]},
@@ -79,8 +96,10 @@ for bad in ({"queue_name":"unrelated"}, {"queue_id":"a"*32}, {"consumers":[]},
     calls,error,text = trial(bad)
     assert calls == ["GET"] and "no message was submitted" in error and not text
 assert trial(fail="GET")[0] == ["GET"]
+calls,error,text = trial(fail="OIDC")
+assert calls == ["GET","OIDC"] and "GitHub Actions identity unavailable" in error and not text
 calls,error,text = trial(fail="POST")
-assert calls == ["GET","POST"] and "same protected run" in error and not text
+assert calls == ["GET","OIDC","POST"] and "same protected run" in error and not text
 assert trial(account_id="b"*32)[0] == []
 def verify_main_backend_guard():
     # Run the exact workflow's Bash in a local Git history. gh has no network transport.

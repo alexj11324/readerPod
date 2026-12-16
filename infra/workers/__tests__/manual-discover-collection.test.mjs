@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import worker from "../index.ts";
 import test from "node:test";
 import { handleDiscoverCatalogPgSyncQueue } from "../discover-catalog-sync.ts";
 import { resumeManualDiscoverCollection, runManualDiscoverCollection } from "../manual-discover-collection.ts";
 import { today } from "../reading-store.ts";
 
-const actor="1001";
+const actor="183887963";
 const issued=new Date().toISOString().replace(/\.\d+Z$/,"Z");
 const revision="a".repeat(40);
 function request(workflow="2001", extra) {
@@ -18,18 +18,24 @@ function request(workflow="2001", extra) {
   return {kind:"discover_manual_collect",run_id:run,day:today(),actor_id:actor,workflow_run_id:workflow,
     issued_at:issued,head_sha:revision,...extra};
 }
-function github(url, expectedActor=actor, issuedAt=issued) {
-  const match=url.match(/^https:\/\/api\.github\.com\/repos\/alexj11324\/readerpod\/actions\/runs\/(\d+)(.*)$/);
-  if(!match) return null;
-  if(match[2]) {
-    return Response.json({jobs:[{name:"collect",steps:[{
-      name:"Verify approved main run and submit one existing-queue request",status:"in_progress",
-    }]}]});
-  }
-  const identity={id:Number(expectedActor)};
-  return Response.json({id:Number(match[1]),head_sha:revision,head_branch:"main",event:"workflow_dispatch",
-    path:".github/workflows/readerpod-manual-discover-collect.yml",created_at:issuedAt,
-    actor:identity,triggering_actor:identity,repository:{full_name:"alexj11324/readerPod",owner:{id:Number(actor)}}});
+const issuer="https://token.actions.githubusercontent.com";
+const audience="urn:readerpod:discover:manual-collection";
+const key=generateKeyPairSync("rsa",{modulusLength:2048});
+const encode=x=>Buffer.from(JSON.stringify(x)).toString("base64url");
+function authorized(job, overrides={}, header={}) {
+  const iat=Math.floor(Date.now()/1000);
+  const claims={iss:issuer,aud:audience,environment:"production",
+    repository_id:"1486452289",repository_owner_id:actor,repository:"alexj11324/readerPod",
+    actor_id:actor,run_id:job.workflow_run_id,run_attempt:"1",ref:"refs/heads/main",
+    workflow_ref:"alexj11324/readerPod/.github/workflows/readerpod-manual-discover-collect.yml@refs/heads/main",
+    event_name:"workflow_dispatch",sha:job.head_sha,iat,nbf:iat,exp:iat+300,jti:randomUUID(),...overrides};
+  const body=encode({alg:"RS256",kid:"fixture",...header})+"."+encode(claims);
+  return {...job,proof:body+"."+sign("RSA-SHA256",Buffer.from(body),key.privateKey).toString("base64url")};
+}
+function signingKeys(url) {
+  return url===issuer+"/.well-known/jwks" ? Response.json({
+    keys:[{...key.publicKey.export({format:"jwk"}),kid:"fixture",alg:"RS256",use:"sig"}],
+  }) : null;
 }
 function store() {
   const records=new Map();
@@ -56,98 +62,61 @@ function fixture() {
   return {env,queued,bucket};
 }
 
-test("unverified actor/run, expired day or disabled messages never mutate discovery",async t=>{
-  const {env,bucket,queued}=fixture();
-  const ok=request();
-  t.mock.method(globalThis,"fetch",async input=>github(String(input),"9999")??assert.fail("unexpected origin fetch"));
+test("temporary issuer key outages do not admit; a fresh signed request retries within its window",async t=>{
+  const {env,queued,bucket}=fixture();
+  let calls=0;
+  t.mock.method(globalThis,"fetch",async input=>{
+    assert.equal(String(input),issuer+"/.well-known/jwks");
+    calls++;
+    return new Response("private response is never logged",{status:503});
+  });
+  const job=request();
+  let retries=0,ack=0;
+  await worker.queue({queue:"readerpod-import-jobs",messages:[{
+    body:authorized(job),attempts:1,ack(){ack++;},retry(options){assert.equal(options.delaySeconds,45);retries++;},
+  }]},env,{waitUntil(){}});
+  const expiresSoon=authorized(job,{exp:Math.floor(Date.now()/1000)+20});
+  await worker.queue({queue:"readerpod-import-jobs",messages:[{
+    body:expiresSoon,attempts:2,ack(){ack++;},retry(){assert.fail("expired before retry");},
+  }]},env,{waitUntil(){}});
+  assert.deepEqual([calls,ack,retries],[2,1,1]);
+  assert.equal(bucket.records.size,0);
+  assert.deepEqual(queued,[]);
+});
+
+test("unsigned, expired, altered or ineligible Actions identity cannot mutate discovery",async t=>{
+  const {env,bucket,queued}=fixture(), ok=request();
+  t.mock.method(globalThis,"fetch",async u=>signingKeys(String(u))??assert.fail("unexpected network"));
+  const valid=authorized(ok);
+  const tampered={...valid,proof:valid.proof.replace(/\.[^.]+$/, ".AAAAAAAA")};
   const failure=[
-    {...ok,run_id:randomUUID()},request("2002",{actor_id:"1002"}),ok,
-    request("2003",{day:"2020-01-01"}),{...ok,feed_url:"https://invalid.example/rss"},
+    ok,{...valid,run_id:randomUUID()},{...valid,feed_url:"https://invalid.example/rss"},tampered,
+    authorized(request("2002",{actor_id:"1002"})),
+    authorized(request("2003",{day:"2020-01-01"})),
+    authorized(ok,{exp:Math.floor(Date.now()/1000)-1}),
+    authorized(ok,{iss:"https://untrusted.invalid"}),
+    authorized(ok,{aud:"different-service"}),
+    authorized(ok,{environment:"preview"}),
+    authorized(ok,{repository_id:"987"}),
+    authorized(ok,{repository_owner_id:"987"}),
+    authorized(ok,{actor_id:"987"}),
+    authorized(ok,{ref:"refs/heads/topic"}),
+    authorized(ok,{event_name:"pull_request"}),
+    authorized(ok,{workflow_ref:"alexj11324/readerPod/.github/workflows/other.yml@refs/heads/main"}),
+    authorized(ok,{sha:"b".repeat(40)}),
+    authorized(ok,{run_id:"999"}),
+    authorized(ok,{run_attempt:"2"}),
+    authorized(ok,{}, {alg:"none"}),
   ];
   for (const msg of failure) assert.equal(await runManualDiscoverCollection(env,msg),"denied");
   let ack=0;
   await worker.queue({queue:"readerpod-rss-poll",messages:[{
-    body:ok,attempts:1,ack(){ack++;},retry(){assert.fail("unexpected retry");},
+    body:valid,attempts:1,ack(){ack++;},retry(){assert.fail("unexpected retry");},
   }]},env,{waitUntil(){}});
   assert.equal(ack,1);
   env.DISCOVER_MANUAL_COLLECTION_ENABLED="false";
-  assert.equal(await runManualDiscoverCollection(env,ok),"denied");
+  assert.equal(await runManualDiscoverCollection(env,valid),"denied");
   assert.equal(bucket.records.size,0);assert.deepEqual(queued,[]);
-});
-
-test("temporary GitHub owner proof lag retries privately without writing or collecting", async t=>{
-  const {env,queued,bucket}=fixture();
-  const active=request();
-  let lookups=0;
-  t.mock.method(globalThis,"fetch",async input=>{
-    const u=String(input.url||input);
-    assert.ok(u.startsWith("https://api.github.com/"),"origin cannot run before owner proof");
-    lookups++;
-    if (!u.includes("/jobs")) {
-      const proof=await github(u).json();
-      return Response.json({...proof,status:"in_progress"});
-    }
-    return lookups===2 ? new Response("",{status:503}) : Response.json({jobs:[]});
-  });
-  for (let attempt=1;attempt<=2;attempt++) {
-    let retries=0;
-    await worker.queue({queue:"readerpod-import-jobs",messages:[{
-      body:active,attempts:attempt,ack(){assert.fail("pending proof cannot be acknowledged");},
-      retry(options){assert.equal(options.delaySeconds,45);retries++;},
-    }]},env,{waitUntil(){}});
-    assert.equal(retries,1);
-    assert.equal(bucket.records.size,0);
-    assert.deepEqual(queued,[]);
-  }
-  const expired=request("2008",{issued_at:new Date(Date.now()-16*60_000).toISOString().replace(/\.\d+Z$/,"Z")});
-  await worker.queue({queue:"readerpod-import-jobs",messages:[{
-    body:expired,attempts:3,ack(){},retry(){assert.fail("expired proof not retryable");},
-  }]},env,{waitUntil(){}});
-  assert.equal(lookups,4);
-});
-
-test("GitHub throttle hints are bounded; ordinary forbidden never retries or admits", async t=>{
-  const now=Date.parse(issued);
-  t.mock.method(Date,"now",()=>now);
-  const cases=[
-    [403,{},null],
-    [403,{"X-RateLimit-Reset":String(now/1000+120)},null], // Common quota header alone is not throttle evidence.
-    [403,{"Retry-After":"not a date"},null],
-    [403,{"Retry-After":"90"},90],
-    [403,{"X-RateLimit-Remaining":"0","X-RateLimit-Reset":String(now/1000+120)},120],
-    [403,{"X-RateLimit-Remaining":"0"},60],
-    [429,{"Retry-After":new Date(now+75_000).toUTCString()},75],
-    [429,{"Retry-After":"3","X-RateLimit-Remaining":"0","X-RateLimit-Reset":String(now/1000+120)},120],
-    [429,{},60],
-    [429,{"Retry-After":"1000"},null],
-    [429,{"Retry-After":"60"},null,870],
-  ];
-  let status,headers;
-  const safeEvents=[];
-  t.mock.method(console,"info",(event,payload)=>safeEvents.push([event,payload]));
-  t.mock.method(globalThis,"fetch",async input=>{
-    assert.ok(String(input).startsWith("https://api.github.com/"));
-    return new Response("private provider body ignored",{status,headers});
-  });
-  for (const [code,raw,delay,age] of cases) {
-    status=code;headers=raw;
-    const {env,queued,bucket}=fixture();
-    const req=request("2005",age ? {issued_at:new Date(now-age*1000).toISOString().replace(/\.\d+Z$/,"Z")} : {});
-    let retry=null,ack=0;
-    await worker.queue({queue:"readerpod-import-jobs",messages:[{
-      body:req,attempts:1,ack(){ack++;},retry(options){retry=options.delaySeconds;},
-    }]},env,{waitUntil(){}});
-    assert.equal(retry,delay);
-    assert.equal(ack,delay===null ? 1 : 0);
-    assert.equal(bucket.records.size,0);
-    assert.deepEqual(queued,[]);
-    const [event,payload]=safeEvents.at(-1);
-    assert.equal(event,"discover_manual_intake_admission");
-    assert.deepEqual(Object.keys(payload).sort(),["attempt","day","outcome","run"]);
-    assert.equal(payload.run,req.run_id);
-    assert.equal(payload.outcome,delay===null ?
-      (code===403 ? "denied" : "retry_window_closed") : "throttled_retry");
-  }
 });
 
 test("an admitted run past six hours is not resumed, and a live lease prevents another owner taking over", async t=>{
@@ -169,82 +138,49 @@ test("an admitted run past six hours is not resumed, and a live lease prevents a
   assert.equal(await runManualDiscoverCollection(env,old),"expired");
   assert.equal(await bucket.get(prefix+"complete.json"),null);
   const ownerTime=new Date().toISOString().replace(/\.\d+Z$/,"Z");
-  t.mock.method(globalThis,"fetch",async input=>github(String(input.url||input),actor,ownerTime) ?? assert.fail("no crawl before takeover"));
-  await assert.rejects(runManualDiscoverCollection(env,request("2020",{issued_at:ownerTime})),/manual_day_already_running/);
+  t.mock.method(globalThis,"fetch",async input=>signingKeys(String(input.url||input)) ?? assert.fail("no crawl before takeover"));
+  await assert.rejects(runManualDiscoverCollection(env,authorized(request("2020",{issued_at:ownerTime}))),/manual_day_already_running/);
   assert.equal((await (await bucket.get(root+"active.json")).json()).run_id,old.run_id);
 });
 
-test("older admitted plans reattest before new origins, never after revoked owner proof", async t=>{
+test("a sealed operator run retains only its original scope after the assertion expires", async t=>{
   const {env,queued,bucket}=fixture();
   const now=Date.parse(issued);
-  t.mock.timers.enable({apis:["Date"],now:new Date(now-16*60_000)});
-  const job=request("2012",{day:today(),issued_at:new Date().toISOString().replace(/\.\d+Z$/,"Z")});
+  t.mock.timers.enable({apis:["Date"],now:new Date(now)});
+  const job=request("2012"), admission=authorized(job);
   const root="discover/manual-collection/v1/";
   const prefix=root+job.day+"/"+job.run_id+"/";
-  await bucket.put(root+"active.json",JSON.stringify(job));
-  await bucket.put(prefix+"request.json",JSON.stringify(job));
-  t.mock.timers.setTime(now);
-  let reads=0, crawls=0, revoked=false;
   const feed="https://publisher.example.org/fresh.xml";
   const source={slug:"fresh-source",name:"Fixture fresh journal",domain:"publisher.example.org",feed_url:feed,
     is_active:true,is_withdrawn:false,kind:"publisher",adapter:"rss"};
+  let withdrawn=false;
+  const fetched=[];
   t.mock.method(globalThis,"fetch",async input=>{
     const url=String(input.url||input);
-    const workflow=/\/runs\/(\d+)/.exec(url)?.[1];
-    const current=workflow && workflow!=="2012";
-    const timestamp=current ? new Date().toISOString().replace(/\.\d+Z$/,"Z") : job.issued_at;
-    const g=github(url,revoked&&!current?"9999":actor,timestamp);
-    if(g){reads++;return g;}
-    if(url.startsWith(env.BACKEND_ORIGIN)) return Response.json({sources:[source,
-      {...source,slug:"second-source",name:"Second fixture journal",feed_url:feed+"?edition=second"},
+    const jwks=signingKeys(url);
+    if(jwks) { assert.equal(withdrawn,false,"no new identity check after admission");return jwks; }
+    if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[source,
+      {...source,slug:"second-source",name:"Second fixture journal",feed_url:feed+"?edition=second",is_withdrawn:withdrawn},
     ]});
-    assert.ok(url===feed || url===feed+"?edition=second");
-    if (!revoked) assert.equal(reads,2);
-    crawls++;
+    fetched.push(url);
+    assert.equal(url,feed,"withdrawn source cannot be fetched");
     return new Response("<rss><channel><title>Fixture</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
   });
-  assert.equal(await runManualDiscoverCollection(env,job),"advanced");
-  assert.equal(crawls,1);
-  assert.equal(reads,2);
-  const approved=await (await bucket.get(prefix+"origin-authority.json")).json();
-  assert.equal(approved.verified_at,now);
-  const plan=await (await bucket.get(prefix+"plan.json")).json();
-  assert.equal(plan.entries.length,2);
+  assert.equal(await runManualDiscoverCollection(env,admission),"advanced");
+  assert.deepEqual(await (await bucket.get(prefix+"request.json")).json(),job);
+  assert.deepEqual(await (await bucket.get(root+"active.json")).json(),job);
+  assert.ok(queued.every(x=>!x.proof));
+  assert.equal((await (await bucket.get(prefix+"plan.json")).json()).entries.length,2);
+  const firstOutcome=await (await bucket.get(prefix+"position.json")).json();
   t.mock.timers.setTime(now+16*60_000);
-  revoked=true;
-  assert.equal(await runManualDiscoverCollection(env,job),"held");
-  assert.equal(crawls,1);
-  assert.equal(reads,3);
-  const terminal=await bucket.get(prefix+"hold.json");
-  const saved=await terminal.json();
-  assert.equal(saved.kind,"origin_authority_unavailable");
-  assert.equal(saved.cursor,1);
-  const count=queued.length;
-  await resumeManualDiscoverCollection(env);
-  assert.equal(queued.length,count);
-
-  const queuedPrior=prefix+"sent-0-0"; // Previously processed scope is preserved, never replayed by takeover.
-  await bucket.put(queuedPrior,"original checkpoint");
-  const evidence=await bucket.get(queuedPrior);
-  const nextTime=new Date().toISOString().replace(/\.\d+Z$/,"Z");
-  const next=request("2013",{issued_at:nextTime}), racer=request("2014",{issued_at:nextTime});
-  const currentLease=await bucket.get(prefix+"lease");
-  await bucket.put(prefix+"lease","unreleased witness");
-  await assert.rejects(runManualDiscoverCollection(env,next),/manual_terminal_checkpoint_unverified/);
-  assert.equal(crawls,1);
-  await bucket.put(prefix+"lease","",{customMetadata:currentLease.customMetadata});
-  const ambiguous=prefix+"sent-1-0";
-  await bucket.put(ambiguous,"outbox still pending");
-  await assert.rejects(runManualDiscoverCollection(env,next),/manual_terminal_checkpoint_unverified/);
-  await bucket.delete(ambiguous);
-  assert.equal(crawls,1);
-  const both=await Promise.allSettled([runManualDiscoverCollection(env,next),runManualDiscoverCollection(env,racer)]);
-  assert.equal(both.filter(result=>result.status==="fulfilled" && result.value==="advanced").length,1);
-  assert.equal(crawls,2);
-  assert.equal(await runManualDiscoverCollection(env,job),"denied");
-  assert.equal(crawls,2);
-  assert.strictEqual(await bucket.get(prefix+"hold.json"),terminal);
-  assert.strictEqual(await bucket.get(queuedPrior),evidence);
+  withdrawn=true;
+  assert.equal(await runManualDiscoverCollection(env,job),"advanced");
+  assert.equal(await runManualDiscoverCollection(env,job),"complete");
+  assert.deepEqual(fetched,[feed]);
+  const complete=await (await bucket.get(prefix+"complete.json")).json();
+  assert.equal(complete.unsuccessful,firstOutcome.unsuccessful+1);
+  assert.equal(complete.paid_dispatches,0);
+  assert.equal(complete.published_by_this_run,false);
 });
 
 test("a planned author starts only after fresh owner proof and keeps its scheduled compatibility across midnight", async t=>{
@@ -259,11 +195,11 @@ test("a planned author starts only after fresh owner proof and keeps its schedul
     author_name:"Fixture Writer",is_substack:false,requires_byline:false};
   const source={slug:"fixture-publisher",name:"Fixture news",domain:"news.example.org",feed_url:publisher,
     is_active:true,is_withdrawn:false,kind:"publisher",adapter:"rss"};
-  let githubReads=0,publisherReads=0,authorReads=0,authorPosts=0;
+  let publisherReads=0,authorReads=0,authorPosts=0;
   t.mock.method(globalThis,"fetch",async (input,init)=>{
     const url=String(input.url||input);
-    const g=github(url,actor,job.issued_at);
-    if(g){githubReads++;return g;}
+    const g=signingKeys(url);
+    if(g)return g;
     if(url.endsWith("/catalog/source-directory") || url.endsWith("/catalog/source-states")) return Response.json({sources:[source]});
     if(url.endsWith("/catalog/author-feeds")) return Response.json({feeds:[author]});
     if(url.endsWith("/catalog/author-arrivals")){
@@ -279,7 +215,6 @@ test("a planned author starts only after fresh owner proof and keeps its schedul
       return new Response("<rss><channel><title>Fixture</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
     }
     assert.equal(url,authorUrl);
-    assert.equal(githubReads,4);
     authorReads++;
     return new Response("<rss><channel><title>Fixture Writer</title>"+
       "<item><title>Current synthetic author story</title><link>https://author.example.org/current</link><pubDate>"+
@@ -288,8 +223,7 @@ test("a planned author starts only after fresh owner proof and keeps its schedul
       new Date(Date.now()-8*86400_000).toUTCString()+"</pubDate></item></channel></rss>",
       {headers:{"content-type":"application/rss+xml"}});
   });
-  assert.equal(await runManualDiscoverCollection(env,job),"advanced");
-  assert.equal(githubReads,2);
+  assert.equal(await runManualDiscoverCollection(env,authorized(job)),"advanced");
   assert.equal(authorReads,0);
   t.mock.timers.setTime(start+16*60_000);
   assert.notEqual(today(),job.day);
@@ -297,7 +231,7 @@ test("a planned author starts only after fresh owner proof and keeps its schedul
   const done=await (await bucket.get("discover/manual-collection/v1/"+job.day+"/"+job.run_id+"/complete.json")).json();
   assert.equal(done.authorsAccepted,1);
   assert.equal(done.paid_dispatches,0);
-  assert.deepEqual([publisherReads,authorReads,authorPosts,githubReads],[1,1,1,4]);
+  assert.deepEqual([publisherReads,authorReads,authorPosts],[1,1,1]);
 });
 
 for (const crossing of [false,true]) test(
@@ -308,12 +242,13 @@ for (const crossing of [false,true]) test(
   if (crossing) t.mock.timers.enable({apis:["Date"],now:new Date(fixtureTime)});
   const originalDay=today();
   const {env,bucket,queued}=fixture(), origin="https://publisher.example.org", feed=origin+"/rss.xml";
-  const req=!crossing && process.env.READERPOD_TEST_EXACT_MANUAL_PRODUCER === "1"
-    ? JSON.parse(execFileSync("python3",[
-        "-B",fileURLToPath(new URL("../../../scripts/readerpod-manual-discover-producer-smoke.py",import.meta.url)),"--body",
-      ],{env:{...process.env,MANUAL_FIXTURE_TIME:issued},encoding:"utf8"}))
-    : request("2001",{issued_at:fixtureTime});
-  assert.deepEqual(req,request("2001",{issued_at:fixtureTime}));
+  const req=request("2001",{issued_at:fixtureTime}), admission=authorized(req);
+  if (!crossing && process.env.READERPOD_TEST_EXACT_MANUAL_PRODUCER === "1") {
+    const body=JSON.parse(execFileSync("python3",[
+      "-B",fileURLToPath(new URL("../../../scripts/readerpod-manual-discover-producer-smoke.py",import.meta.url)),"--body",
+    ],{env:{...process.env,MANUAL_FIXTURE_TIME:issued,MANUAL_FIXTURE_ASSERTION:admission.proof},encoding:"utf8"}));
+    assert.deepEqual(body,admission);
+  }
   const prefix="discover/manual-collection/v1/"+req.day+"/"+req.run_id+"/";
   const oldDay="discover/acquisition/v1/"+today()+"/complete.json", edition="discover/publication/v1/current.json";
   await bucket.put(oldDay,'{"completed":true}');
@@ -332,8 +267,7 @@ for (const crossing of [false,true]) test(
   const startedOrigin=new Promise(resolve=>{entered=resolve;});
   t.mock.method(globalThis,"fetch",async (input, init)=>{
     const u=String(input.url||input);
-    const runId=/\/runs\/(\d+)/.exec(u)?.[1];
-    const proof=github(u,actor,runId==="2003"?new Date().toISOString().replace(/\.\d+Z$/,"Z"):fixtureTime);
+    const proof=signingKeys(u);
     if(proof) return proof;
     if (u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-directory" ||
         u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-states") return Response.json({sources:[source]});
@@ -374,11 +308,11 @@ for (const crossing of [false,true]) test(
   assert.deepEqual(queued,[]);
   let starterAck=0, starterRetries=0;
   const task=worker.queue({queue:"readerpod-import-jobs",messages:[{
-    body:req,attempts:1,ack(){starterAck++;},retry(){starterRetries++;},
+    body:admission,attempts:1,ack(){starterAck++;},retry(){starterRetries++;},
   }]},env,{waitUntil(){}});
   await startedOrigin;
   await assert.rejects(runManualDiscoverCollection(env,req),/manual_step_busy/);
-  await assert.rejects(runManualDiscoverCollection(env,request("2002",{issued_at:fixtureTime})),/manual_day_already_running/);
+  await assert.rejects(runManualDiscoverCollection(env,authorized(request("2002",{issued_at:fixtureTime}))),/manual_day_already_running/);
   permitOrigin();
   await task;
   assert.equal(starterAck,1);
@@ -389,9 +323,9 @@ for (const crossing of [false,true]) test(
   if (crossing) {
     t.mock.timers.setTime(Date.parse(fixtureTime)+65_000);
     assert.notEqual(today(),originalDay);
-    await assert.rejects(runManualDiscoverCollection(env,request("2003",{
+    await assert.rejects(runManualDiscoverCollection(env,authorized(request("2003",{
       issued_at:new Date().toISOString().replace(/\.\d+Z$/,"Z"),
-    })),/manual_day_already_running/);
+    }))),/manual_day_already_running/);
     const beforeWake=queued.length;
     await resumeManualDiscoverCollection(env);
     assert.equal(queued.length,beforeWake+1);
@@ -423,12 +357,12 @@ for (const crossing of [false,true]) test(
   assert.equal(origins,1);
 });
 
-const indexedScenarios=["ordinary","revoked","expired"];
+const indexedScenarios=["ordinary","withdrawn","expired"];
 if (process.env.READERPOD_TEST_LOCAL_INDEXED_D) indexedScenarios.push("paired-final","paired-unfinished");
 for(const scenario of indexedScenarios) test("manual index preserves exact page receipts; "+scenario, async t=>{
   const paired=scenario.startsWith("paired-");
   const unfinished=scenario==="paired-unfinished";
-  const revoked=scenario==="revoked", expired=scenario==="expired"||paired;
+  const withdrawn=scenario==="withdrawn", expired=scenario==="expired"||paired;
   const pairedD=paired && process.env.READERPOD_TEST_LOCAL_INDEXED_D;
   assert.ok(!pairedD || /^http:\/\/127\.0\.0\.1:[0-9]+$/.test(pairedD));
   const localFetch=globalThis.fetch;
@@ -453,11 +387,10 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
   const persisted=new Set();
   t.mock.method(globalThis,"fetch",async(input,init)=>{
     const u=String(input.url||input);
-    const replacement=/\/runs\/(2036|2037)(?:\/|$)/.test(u);
-    const proof=github(u,withdraw&&!replacement?"9999":actor,replacement?new Date().toISOString().replace(/\.\d+Z$/,"Z"):issued);
+    const proof=signingKeys(u);
     if(proof)return proof;
     if(u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-directory"||
-       u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-states")return Response.json({sources:[source]});
+       u===env.BACKEND_ORIGIN+"/v1/discover/catalog/source-states")return Response.json({sources:[{...source,is_withdrawn:withdraw}]});
     if(u===index.feedUrl){samples++;return Response.json({feed:cards});}
     if(shorts.includes(u)){
       assert.equal(init.method,"HEAD");assert.equal(init.redirect,"manual");
@@ -482,7 +415,7 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
     }
     return Response.json({ok:true,items_upserted:data.items.length,blocked_items:0,skipped_items:0});
   });
-  assert.equal(await runManualDiscoverCollection(env,req),"awaiting_catalog");
+  assert.equal(await runManualDiscoverCollection(env,authorized(req)),"awaiting_catalog");
   const staged=await (await bucket.get(prefix+"capture-0.json")).json();
   assert.equal(staged.items.length,direct.length+12);
   assert.equal(staged.indexContinuation.pending.length,shorts.length-12);
@@ -495,11 +428,9 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
     const m=queued.shift();
     if(m.kind==="discover_manual_collect"){
       const position=await bucket.get(prefix+"position.json");
-      if(revoked && (await position?.json())?.indexPage===1){
+      if(withdrawn && (await position?.json())?.indexPage===1){
         withdraw=true;
         t.mock.timers.setTime(now+16*60_000);
-        assert.equal(await runManualDiscoverCollection(env,m),"held");
-        break;
       }
       await runManualDiscoverCollection(env,m);
     }
@@ -521,7 +452,7 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
         let ack=0,retry=0;
         const ctx={waitUntil(){}};
         await worker.queue({queue:"readerpod-import-jobs",messages:[{
-          body:newRun, attempts:1, ack(){ack++;}, retry(options){assert.equal(options.delaySeconds,45);retry++;},
+          body:authorized(newRun), attempts:1, ack(){ack++;}, retry(options){assert.equal(options.delaySeconds,45);retry++;},
         }]},env,ctx);
         assert.deepEqual([ack,retry],[0,1]);
         assert.strictEqual(await bucket.get(activeKey),originalOwner);
@@ -537,7 +468,7 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
         assert.equal(receipt?.item_count,pageItems);
         assert.match(receipt.items_fingerprint,/^[0-9a-f]{64}$/);
         await worker.queue({queue:"readerpod-import-jobs",messages:[{
-          body:newRun,attempts:1,ack(){ack++;},retry(){assert.fail("exact receipt should finish the retry");},
+          body:authorized(newRun),attempts:1,ack(){ack++;},retry(){assert.fail("exact receipt should finish the retry");},
         }]},env,ctx);
         assert.deepEqual([ack,retry],[1,1]);
         assert.equal((await (await bucket.get(activeKey)).json()).run_id,newRun.run_id);
@@ -579,7 +510,7 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
           assert.strictEqual(await bucket.get(edition),unchanged[0]);
           assert.strictEqual(await bucket.get(daily),unchanged[1]);
           const contender=request("2037",{issued_at:newRun.issued_at});
-          await assert.rejects(runManualDiscoverCollection(env,contender),/manual_day_already_running/);
+          await assert.rejects(runManualDiscoverCollection(env,authorized(contender)),/manual_day_already_running/);
           assert.strictEqual(await bucket.get(activeKey),current);
         }
         assert.strictEqual(await bucket.get(edition),unchanged[0]); assert.strictEqual(await bucket.get(daily),unchanged[1]);
@@ -588,32 +519,15 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
       await handleDiscoverCatalogPgSyncQueue([{body:m,ack(){},retry(){assert.fail("unexpected retry");}}],env,[]);
     }
   }
-  if(revoked){
-    const seal=await (await bucket.get(prefix+"hold.json")).json();
-    assert.deepEqual([seal.kind,seal.cursor,seal.index_page],["origin_authority_unavailable",0,1]);
-    assert.equal(await bucket.get(prefix+"complete.json"),null);
-    assert.equal(await bucket.get(prefix+"capture-0-index-1.json"),null);
+  if(withdrawn){
+    const complete=await (await bucket.get(prefix+"complete.json")).json();
+    assert.equal(complete.unsuccessful,1);
+    assert.equal(complete.acknowledged,direct.length+12);
+    assert.equal(complete.published_by_this_run,false);
     assert.deepEqual(calls,shorts.slice(0,12));
     assert.deepEqual(persisted,new Set([...direct,...resolved.slice(0,12)]));
-    const firstCapture=await bucket.get(prefix+"capture-0.json");
-    const firstSent=await bucket.get(prefix+"sent-0-0");
-    assert.ok(firstCapture && firstSent);
-    const fresh=request("2036",{issued_at:new Date().toISOString().replace(/\.\d+Z$/,"Z")});
-    const currentHold=await bucket.get(prefix+"hold.json");
-    await bucket.put(prefix+"hold.json",JSON.stringify({...seal,index_page:2}));
-    await assert.rejects(runManualDiscoverCollection(env,fresh),/manual_terminal_checkpoint_unverified/);
-    await bucket.put(prefix+"hold.json",await currentHold.text());
-    const uncertain=prefix+"sent-0-index-1-0";
-    await bucket.put(uncertain,"not proven clean");
-    await assert.rejects(runManualDiscoverCollection(env,fresh),/manual_terminal_checkpoint_unverified/);
-    await bucket.delete(uncertain);
-    assert.equal(samples,1);
-    assert.equal(await runManualDiscoverCollection(env,fresh),"awaiting_catalog");
-    assert.equal(samples,2);
-    assert.equal(await runManualDiscoverCollection(env,req),"denied");
-    assert.strictEqual(await bucket.get(prefix+"capture-0.json"),firstCapture);
-    assert.strictEqual(await bucket.get(prefix+"sent-0-0"),firstSent);
-    assert.strictEqual(await bucket.get(edition),unchanged[0]);assert.strictEqual(await bucket.get(daily),unchanged[1]);
+    assert.strictEqual(await bucket.get(prefix+"capture-0.json").then(x=>x.json()).then(x=>x.items.length),direct.length+12);
+    assert.strictEqual(await bucket.get(edition),unchanged[0]); assert.strictEqual(await bucket.get(daily),unchanged[1]);
     return;
   }
   const complete=await (await bucket.get(prefix+"complete.json")).json();

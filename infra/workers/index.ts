@@ -1,4 +1,4 @@
-import { MANUAL_COLLECTION_QUEUE, ManualOwnerProofPending, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionJob } from "./manual-discover-collection";
+import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
 } from "./daily-reading";
@@ -163,7 +163,7 @@ export interface Env
     | DiscoverMetadataEnrichQueueMessage
     | DiscoverCatalogPgSyncQueueMessage
     | DiscoverUserSignalQueueMessage
-    | ManualDiscoverCollectionJob
+    | ManualDiscoverCollectionMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RELEASE_VERIFY_HOST?: string;
@@ -3897,7 +3897,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       | JevRefreshMessage
       | ReadingJob
       | DailyReadingJob
-      | ManualDiscoverCollectionJob
+      | ManualDiscoverCollectionMessage
       | FirecrawlOperatorJob
       | EditorialBackfillMessage
       | AuthorSyncMessage
@@ -3953,21 +3953,19 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         message.ack();
       } else if (body?.kind === "discover_manual_collect") {
         if (batch.queue !== MANUAL_COLLECTION_QUEUE) { message.ack(); continue; }
-        const job = message.body as ManualDiscoverCollectionJob;
+        const job = message.body as ManualDiscoverCollectionMessage;
         try {
           const outcome = await runManualDiscoverCollection(env, job, message.attempts);
           if (outcome === "denied") observeManualIntakeAdmission(job, message.attempts, "denied");
-          if (outcome === "held") observeManualIntakeAdmission(job, message.attempts, "terminal_origin_hold");
           message.ack();
         } catch (error) {
-          if (error instanceof ManualOwnerProofPending) {
+          if (error instanceof ManualIdentityUnavailable) {
             const delay = manualOwnerProofRetryDelay(job, error);
             if (delay === null) {
               observeManualIntakeAdmission(job, message.attempts, "retry_window_closed");
               message.ack();
             } else {
-              observeManualIntakeAdmission(job, message.attempts,
-                error.retryKind === "throttled" ? "throttled_retry" : "transient_retry");
+              observeManualIntakeAdmission(job, message.attempts, "transient_retry");
               message.retry({ delaySeconds: delay });
             }
           } else {
