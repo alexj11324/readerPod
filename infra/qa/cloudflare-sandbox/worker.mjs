@@ -5,6 +5,18 @@ const maxLatenessMs = 120_000;
 const idleMs = 30_000;
 const lifetimeMs = 45_000;
 const singleton = "readerpod-synthetic-linux-v1";
+const closedCommands = new Set(["unknown", "startup_or_exec_failed", "timed_out", "command_failed", "verified"]);
+function logReceipt(outcome, state = {}) {
+  // Provider metadata supplies the deployed Worker version. Log only bounded
+  // fields after their matching state change; never include argv or output.
+  console.log({
+    event: "readerpod_synthetic_linux", receiptVersion: 1, slot: JOB.slot, outcome,
+    at: Date.now(),
+    claimedAt: Number.isSafeInteger(state.claimedAt) ? state.claimedAt : null,
+    command: closedCommands.has(state.command) ? state.command : "unknown",
+    cleanup: state.cleanup === "confirmed" ? "confirmed" : "not_confirmed",
+  });
+}
 function expected(event) {
   return JOB.enabled && Number.isSafeInteger(JOB.slot) && JOB.slot > 0 &&
     event.scheduledTime === JOB.slot && event.cron === JOB.cron &&
@@ -24,8 +36,10 @@ export class SyntheticLinux extends DurableObject {
       // Reaping alarm is recorded before starting any native process. This DO is
       // one-use; failed/ambiguous execution never authorizes another attempt.
       const deadline = now + lifetimeMs;
-      await this.ctx.storage.put("state", {receiptVersion:1, phase:"claimed", deadline, slot:JOB.slot, claimedAt:now, command:"unknown", cleanup:"not_confirmed"});
+      const claim = {receiptVersion:1, phase:"claimed", deadline, slot:JOB.slot, claimedAt:now, command:"unknown", cleanup:"not_confirmed"};
+      await this.ctx.storage.put("state", claim);
       await this.ctx.storage.setAlarm(deadline);
+      logReceipt("claimed", claim);
       return deadline;
     });
     if (cutoff === null) return;
@@ -71,15 +85,15 @@ export class SyntheticLinux extends DurableObject {
         if (await container.inspect()) throw Error("not_stopped");
         const closedAt = Date.now();
         const verified = command === "verified" && observed === "verified" && closedAt < state.deadline;
-        await this.ctx.storage.put("state", {...receipt, phase:verified ? "verified" : "stopped",
-          cleanup:"confirmed", closedAt});
+        const stopped = {...receipt, phase:verified ? "verified" : "stopped", cleanup:"confirmed", closedAt};
+        await this.ctx.storage.put("state", stopped);
         await this.ctx.storage.deleteAlarm();
-        console.log({event:"readerpod_synthetic_linux", outcome:verified ? "linux_smoke_pass" : "stopped_no_pass"});
+        logReceipt(verified ? "linux_smoke_pass" : "stopped_no_pass", stopped);
         return true;
       } catch {
         // Failed cleanup cannot count as success. Keep the claim/alarm;
         // the protected operator independently verifies provider teardown.
-        console.log({event:"readerpod_synthetic_linux", outcome:"stop_unconfirmed"});
+        logReceipt("stop_unconfirmed", receipt);
         return false;
       }
     });
@@ -93,6 +107,7 @@ export default {
   fetch() { return new Response(null, {status:404}); },
   async scheduled(event, env) {
     if (!expected(event)) return;
+    logReceipt("invoked");
     await env.SYNTHETIC_LINUX.getByName(singleton).run();
   },
 };
