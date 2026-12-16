@@ -567,6 +567,31 @@ def test_source_acquisition_projection_avoids_unrelated_authors_without_losing_v
     assert catalog_sync_client.get(root + "?purpose=acquisition").status_code == 401
 
 
+def test_existing_exact_url_and_domain_indexes_alone_miss_cross_labeled_negative_alias(catalog_sync_client):
+    from apps.discovery.public_metadata import directory_feed_key
+
+    root = "/discover/catalog/source-directory?purpose=acquisition"
+    original = "https://shared-feed.example/Issues"
+    alias = "https://SHARED-FEED.EXAMPLE:443/Issues/#record"
+    left = DiscoverySource.objects.create(name="Synthetic original", feed_url=original,
+                                          site_domain="publisher.example")
+    right = DiscoverySource.objects.create(name="Synthetic conflicting label", feed_url=alias,
+                                           site_domain="other-label.example", is_active=False, is_withdrawn=True)
+    assert directory_feed_key(original) == directory_feed_key(alias)
+    assert list(DiscoverySource.objects.filter(feed_url=original).values_list("pk", flat=True)) == [left.pk]
+    assert list(DiscoverySource.objects.filter(site_domain=left.site_domain).values_list("pk", flat=True)) == [left.pk]
+    scoped = catalog_sync_client.get(root, headers=_AUTH)
+    assert scoped.status_code == 200 and scoped.json()["purpose"] == "acquisition"
+    rows = {row["feed_url"]: row for row in scoped.json()["sources"]}
+    assert rows[left.feed_url]["is_active"] and not rows[left.feed_url]["is_withdrawn"]
+    assert not rows[right.feed_url]["is_active"] and rows[right.feed_url]["is_withdrawn"]
+    # A case-sensitive distinct path is not a duplicate merely because a
+    # bounding cohort must include it. Worker retains exact record identity.
+    different = DiscoverySource.objects.create(name="Synthetic distinct path", site_domain=left.site_domain,
+                                               feed_url="https://shared-feed.example/issues")
+    assert directory_feed_key(different.feed_url) != directory_feed_key(original)
+
+
 def test_catalog_source_directory_recognizes_custom_substack_without_an_alias_feed(catalog_sync_client):
     profile = AuthorProfile.objects.create(
         display_name="Research Writer", normalized_name="research writer", primary_domain="essays.example"

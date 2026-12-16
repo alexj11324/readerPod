@@ -2103,7 +2103,7 @@ function measuredRawCatalog(f) {
   return stats;
 }
 
-for(const mode of ["same","new-deny","directory-withdrawn","alias-veto","feed-only","expired",
+for(const mode of ["same","new-deny","directory-withdrawn","alias-veto","cross-labeled-alias","feed-only","expired",
   "missing","new-version","wrong-key","weak","missing-version","wrong-size","partial","failed",
   "bare-304","cached-directory","wrong-purpose","malformed-alias","unrecognized-version","weaker-origin"])
 test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
@@ -2137,8 +2137,9 @@ test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
       await f.save();
     }
     if(mode==="directory-withdrawn")f.directory.is_withdrawn=true;
-    if(mode==="alias-veto" || mode==="malformed-alias")f.directoryRows=[f.directory,{
-      ...f.directory,feed_url:f.directory.feed_url+"#alias",slug:mode==="alias-veto"?"veto":"",is_active:false}];
+    if(mode==="alias-veto" || mode==="malformed-alias" || mode==="cross-labeled-alias")f.directoryRows=[f.directory,{
+      ...f.directory,feed_url:f.directory.feed_url+"#alias",slug:mode==="malformed-alias"?"":"veto",is_active:false,
+      ...(mode==="cross-labeled-alias"?{domain:"different-label.invalid",is_withdrawn:true}:{})}];
     if(mode==="feed-only")await f.bucket.put("discover/rss-only/v1.json",JSON.stringify([site]));
     if(mode==="missing")await f.bucket.delete(DISCOVER_CATALOG_R2_KEY);
     if(mode==="new-version")await f.save(); // Same body / ETag, different upload.
@@ -2158,7 +2159,7 @@ test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
     }
     return new Response(html(true),{headers:{"content-type":"text/html"}});
   };
-  const denied=["directory-withdrawn","alias-veto","feed-only","new-deny"].includes(mode);
+  const denied=["directory-withdrawn","alias-veto","cross-labeled-alias","feed-only","new-deny"].includes(mode);
   const allowed=["same","weaker-origin"].includes(mode);
   if(denied || allowed)await f.execute(body);
   else await assert.rejects(f.execute(body),/reading_catalog_not_current|reading_sources_unavailable|metadata_unavailable/);
