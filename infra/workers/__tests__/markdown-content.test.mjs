@@ -396,6 +396,12 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
 
     const capturedImports = [];
     setContainerFetchForTests(async (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/v1/library/imports/existing-readable") {
+        assert.equal(req.headers.get("X-ReaderPod-Import-Replay"), "1");
+        return new Response(null, { status: 404 });
+      }
+      assert.equal(path, "/v1/library/imports");
       capturedImports.push(JSON.parse(await req.text()));
       return Response.json({ deduplicated: false, import_job_id: "job-video" }, { status: 201 });
     });
