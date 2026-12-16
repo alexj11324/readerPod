@@ -28,6 +28,13 @@ const DEFAULT_MAX_ENTRIES = 100;
 export type CanonicalFeedFormat = "rss" | "atom" | "rdf" | "json";
 export type FeedBodyCompleteness = "full" | "summary_only" | "partial" | "empty";
 
+export interface FeedSummaryLinkSpan {
+  kind: "link";
+  start: number;
+  end: number;
+  href: string;
+}
+
 export interface CanonicalFeedEnclosure {
   url: string;
   type: string | null;
@@ -55,6 +62,7 @@ export interface CanonicalFeedEntry {
   has_explicit_authorship?: boolean;
   summary_html: string | null;
   summary_text: string | null;
+  summary_rich_spans?: FeedSummaryLinkSpan[];
   content_html: string | null;
   content_text: string | null;
   has_full_content: boolean;
@@ -177,6 +185,57 @@ export function stripHtmlToPlainText(raw: string | null | undefined): string {
     .replace(/\u00a0/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** Map real Atom summary anchors onto the existing normalized summary text. */
+function atomSummaryLinkSpans(
+  html: string, summary: string,
+): FeedSummaryLinkSpan[] {
+  // Keep previews bounded independently of the feed's aggregate parsing budget.
+  if (html.length > 16_384 || summary.length > 4_096 || !html.includes("<")) return [];
+  try {
+    const { document } = parseHTML(`<!DOCTYPE html><html><body>${html}</body></html>`);
+    for (const el of Array.from(document.querySelectorAll("script, style, noscript"))) el.remove();
+    const body = document.body;
+    if (!body) return [];
+    const chunks: string[] = [];
+    const anchors = new Map<Element, { start: number; end: number }>();
+    const walker = document.createTreeWalker(body, 4); // NodeFilter.SHOW_TEXT
+    let offset = 0;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const value = node.textContent || "";
+      if (!value) continue;
+      chunks.push(value);
+      const anchor = node.parentElement?.closest("a[href]");
+      if (anchor) {
+        const prior = anchors.get(anchor);
+        if (prior) prior.end = offset + value.length;
+        else if (anchors.size < 16) anchors.set(anchor, { start: offset, end: offset + value.length });
+      }
+      offset += value.length;
+    }
+    const raw = chunks.join("");
+    const normalized = (value: string) => value.replace(/\s+/g, " ").trimStart();
+    if (normalized(raw).trimEnd() !== summary) return [];
+    const result: FeedSummaryLinkSpan[] = [];
+    for (const [anchor, range] of anchors) {
+      const rawHref = anchor.getAttribute("href")?.trim();
+      if (!rawHref || !/^https?:\/\//i.test(rawHref) || !isSafePublicHttpUrl(rawHref)) continue;
+      const target = new URL(rawHref);
+      const href = target.toString();
+      if (target.username || target.password || href.length > 2_048) continue;
+      const visible = raw.slice(range.start, range.end);
+      if (!visible.trim()) continue;
+      const start = normalized(raw.slice(0, range.start + visible.length - visible.trimStart().length)).length;
+      const end = normalized(raw.slice(0, range.start + visible.trimEnd().length)).length;
+      if (end <= start || end > summary.length || start < (result.at(-1)?.end ?? 0)) return [];
+      result.push({ kind: "link", start, end, href });
+    }
+    return result;
+  } catch {
+    // Old clients and malformed snippets retain the ordinary plain preview.
+    return [];
+  }
 }
 
 function normalizeIsoDate(raw: unknown): string | null {
@@ -775,6 +834,12 @@ function parseFeedDocument(
       const summaryText = summaryHtml ? stripHtmlToPlainText(summaryHtml) : null;
       const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
 
+      const atomSummary = entry.summary;
+      const summaryRichSpans = completeness === "summary_only" && summaryHtml && summaryText &&
+        atomSummary && typeof atomSummary === "object" && "type" in atomSummary && atomSummary.type === "html"
+        ? atomSummaryLinkSpans(summaryHtml, summaryText)
+        : [];
+
       const media = entry.media as Record<string, unknown> | undefined;
       appendMediaNamespacePlaybackEnclosures(media, entryBase, enclosures);
       const coverImageUrl =
@@ -802,6 +867,7 @@ function parseFeedDocument(
         has_explicit_authorship: hasExplicitAuthorship,
         summary_html: summaryHtml,
         summary_text: summaryText,
+        ...(summaryRichSpans.length ? { summary_rich_spans: summaryRichSpans } : {}),
         content_html: contentHtml,
         content_text: contentText,
         has_full_content: hasFullContent,
