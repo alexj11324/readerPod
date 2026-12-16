@@ -73,6 +73,8 @@ def verify_zip(data, target, extra=False):
 
 verify_zip(previous,candidate)
 denied(lambda: verify_zip(previous, {**candidate, "from_digest": c.DJANGO_PRIOR_IMAGE}))
+denied(lambda: verify_zip(previous, {key: value for key, value in candidate.items() if key != "original_worker"}))
+denied(lambda: verify_zip(previous, {**candidate, "original_worker": "11111111-1111-4111-8111-111111111111"}))
 denied(lambda: verify_zip({**previous, "migration_leaf_digest": "fixture"}, candidate))
 denied(lambda: verify_zip(previous,candidate,extra=True))
 denied(lambda: c.check_prior_manifest(b"not the exact archive", candidate))
@@ -114,6 +116,10 @@ for key, invalid in (("rollout_complete", False), ("running_instance_count", 0),
 with patch.dict(receipt, {"target_version": 138}):
     denied(lambda: c.actual_incumbent(gate))
 with patch.dict(application, {"version": 138}):
+    denied(lambda: c.actual_incumbent(gate))
+with patch.dict(application, {"active_rollout_id": "11111111-1111-4111-8111-111111111111"}):
+    denied(lambda: c.actual_incumbent(gate))
+with patch.dict(receipt, {"status": "running"}):
     denied(lambda: c.actual_incumbent(gate))
 with patch.object(gate, "cf", return_value=[{"cron": c.QUARTER_HOUR}]):
     denied(lambda: c.schedules_unchanged(gate))

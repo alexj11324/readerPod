@@ -112,9 +112,10 @@ def snapshot(get):
 def rollout_body(before,plan,stage,change):
     require(re.fullmatch(r"[A-Za-z0-9._-]{8,56}",change) and plan.get("change_id")==change,"approved manifest change ID required")
     require(before["active_rollout_id"] is None,"another Container rollout is active")
-    if "expected_app_version" in plan:
-        require(type(plan["expected_app_version"]) is int and plan["expected_app_version"] > 0
-                and type(before["app_version"]) is int and before["app_version"]==plan["expected_app_version"],
+    if stage=="rollback-django" or "expected_app_version" in plan:
+        revision=plan.get("expected_app_version")
+        require(type(revision) is int and revision > 0,"owned application revision required")
+        require(type(before.get("app_version")) is int and before["app_version"]==revision,
                 "current application version changed after owned receipt")
     expected=plan["expected_worker_in_phase"]
     require(before["worker_version"]==expected,"unexpected Worker before image mutation")
@@ -216,6 +217,11 @@ def selftest():
         "image": IMAGE_PREFIX+old,
     }
     with patch.dict(os.environ,{"GITHUB_ACTIONS":"true","READERPOD_PROTECTED_RELEASE":"production-approved"}):
+        for revision in (None,True,0):
+            unowned={key:value for key,value in reverse.items() if key!="expected_app_version"}
+            if revision is not None:unowned["expected_app_version"]=revision
+            try:apply(plan["change_id"],unowned,"rollback-django",get=read);assert False
+            except Fatal as error:assert str(error) == "owned application revision required"
         for version in (139,None,True):
             application["version"]=version
             try:apply(plan["change_id"],reverse,"rollback-django",get=read);assert False

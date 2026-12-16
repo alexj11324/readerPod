@@ -81,6 +81,7 @@ jobs:
                           and os.environ["W0_SOURCE"] == current.WORKER_SOURCE
                           and snapshot["app_path"] == current.APP_PATH
                           and snapshot["active_rollout_id"] is None
+                          and snapshot["app_version"] == current.DJANGO_APP_REVISION
                           and snapshot["container_image"].endswith("@" + current.DJANGO_IMAGE),
                           "unexpected current-capability build incumbent")
           PY
@@ -103,6 +104,11 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          PREV=$(jq -r '.container_image' .readerpod-release/previous.json | awk -F@ '{print $2}')
+          APP=$(jq -r '.app_path' .readerpod-release/previous.json)
+          SCHEMA=$(cat .readerpod-release/schema.txt)
+          [[ "$PREV" =~ ^sha256:[a-f0-9]{64}$ && "$SCHEMA" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$SCHEMA" = "$(PYTHONPATH=scripts python3 -Bc 'import readerpod_current_capability as current; print(current.LEAF)')"
           UNIT=readerpod-edge-gateway-djangobackendcontainer
           REG="registry.cloudflare.com/$CLOUDFLARE_ACCOUNT_ID/$UNIT"
           TAG="paired-${ARTIFACT}"
@@ -133,11 +139,6 @@ jobs:
           DIGEST=$(sed -nE 's/^.*digest: (sha256:[a-f0-9]{64}) size: [0-9]+$/\1/p' .readerpod-release/push.log)
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           docker manifest inspect "$REG@$DIGEST" >/dev/null
-          PREV=$(jq -r '.container_image' .readerpod-release/previous.json | awk -F@ '{print $2}')
-          APP=$(jq -r '.app_path' .readerpod-release/previous.json)
-          SCHEMA=$(cat .readerpod-release/schema.txt)
-          [[ "$PREV" =~ ^sha256:[a-f0-9]{64}$ && "$SCHEMA" =~ ^sha256:[a-f0-9]{64}$ ]]
-          test "$SCHEMA" = "$(PYTHONPATH=scripts python3 -Bc 'import readerpod_current_capability as current; print(current.LEAF)')"
           jq -n --arg source "$GITHUB_SHA" --arg change "$CHANGE_ID" --arg artifact "$ARTIFACT" --arg w0 "$ORIGINAL_WORKER" --arg w0_source "$W0_SOURCE" \
             --arg cold "$PREV" --arg hot "$DIGEST" --arg app "$APP" --arg leaf "$SCHEMA" --arg account "$CLOUDFLARE_ACCOUNT_ID" \
             '{source:$source,change_id:$change,artifact_id:$artifact,original_worker:$w0,w0_source:$w0_source,from_digest:$cold,

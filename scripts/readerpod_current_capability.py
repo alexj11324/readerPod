@@ -23,6 +23,7 @@ DJANGO_PRIOR_IMAGE = "sha256:bb4410c428935f7a75a78c0405f53c471f452cf78a4a34c3b1e
 LEAF = "sha256:283997a6e389345ea533405af4a1acc7daf131d959ff9cee8d507062fcf90e66"
 APP_PATH = "/containers/applications/a03c8db2-aa89-47ab-939a-b02854a3196d"
 ROLLOUT = "f7222426-2177-422f-826f-f4e965264499"
+DJANGO_APP_REVISION = 137
 TARGET_REVIEW = "ef1ebae2b66f2db4299b24c43ab325e1961c0e3d"
 TARGET_BACKEND = "d5a9d7f0a3d39d4080069a86897486211fc81bfd"
 TARGET_INFRA = "f13e1ce9a78045dc70fb119cf3380195348fe67f"
@@ -226,7 +227,7 @@ def owned_completed_rollout(gate, app_path, rollout_id, worker, from_digest, to_
 def actual_incumbent(gate):
     revision, app, deployment = owned_completed_rollout(
         gate, APP_PATH, ROLLOUT, WORKER, DJANGO_PRIOR_IMAGE, DJANGO_IMAGE, "readerpod-ft-302-20261216",
-        expected_revision=137,
+        expected_revision=DJANGO_APP_REVISION,
     )
     fleet = gate.gate.normalize(gate.A, gate.WORKER, deployment, app, gate.cf("GET", f"{APP_PATH}/instances-v2"))
     container = fleet["container"]

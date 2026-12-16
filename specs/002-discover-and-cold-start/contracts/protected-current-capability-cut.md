@@ -2,9 +2,12 @@
 
 This is the current-capability backend cut, not the later signed-only or
 publisher-quota cut. Keep one direct 100% application activation in the
-existing protected production environment. Neither workflow changes Cron
-Triggers, routes, permissions, secrets, provider behavior or PostgreSQL schema.
-The separately approved schedule reconciliation remains outside this change.
+existing protected production environment. The reviewed repository config
+removes only the obsolete 05:00 declaration. The rendered upload preserves
+both existing schedules, including the quarter-hour trigger, and neither
+workflow writes provider schedules. Routes, permissions, secrets, provider
+behavior and the PostgreSQL schema are unchanged. Schedule reconciliation
+requires separate approval and remains outside this application cut.
 
 ## Acceptance
 
@@ -20,6 +23,10 @@ The separately approved schedule reconciliation remains outside this change.
   A changed binding, runtime target or schedule state holds.
 - Keep the existing protected owner/environment, exact canonical CI/artifact,
   fresh signed Worker/Django confirmation, and same-scope rollback checks.
+  The protected workflows require successful main push runs of Backend CI and
+  Security for the exact candidate. A docs-only commit may not trigger both;
+  do not substitute an earlier SHA or a PR-only check. Validate the migration
+  leaf before obtaining registry credentials or publishing an image.
   Before any forward or restorative Worker activation, confirm the original
   completed Django rollout, its operation descriptor, exact application
   revision, OCI transition, and current Worker. Confirm the owned operation
