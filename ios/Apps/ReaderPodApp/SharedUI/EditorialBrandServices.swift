@@ -653,7 +653,8 @@ public actor PublisherBrandRegistryClient {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await httpClient.data(for: request)
+            let signed = try await LiveServicesManager.authorizedProductRequest(request)
+            let (data, response) = try await httpClient.data(for: signed)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 logger.debug("Publisher brand lookup returned HTTP \(status) for \(domain, privacy: .public)")
