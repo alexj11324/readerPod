@@ -6,8 +6,9 @@ For a reviewed direct prelaunch application cut with unchanged database
 migrations, Wrangler configuration, production schedules and rollback
 compatibility, dispatch the existing protected producer on canonical main
 with the unique artifact ID, operation ID, approved Python image digest and
-`reviewed_target=source:backend_tree:infra_tree`. After verifying its immutable
-manifest, use the existing protected paired deployment with the same reviewed
+`reviewed_target=<main commit SHA>:<backend tree SHA>:<infra tree SHA>`
+(replace each placeholder with its reviewed 40-character SHA). After verifying
+its immutable manifest, use the existing protected paired deployment with the same reviewed
 target and change ID and that exact producer run. Runtime acceptance still
 requires the signed paired response and verification of production placement.
 

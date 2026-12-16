@@ -109,6 +109,16 @@ def snapshot(get):
        "container_image":app["configuration"]["image"],"active_rollout_id":app.get("active_rollout_id"),
        "app_version":app.get("version")}
 
+def rollback_run_id(plan,stage):
+    if stage!="rollback-django":
+        require("rollback_run_id" not in plan,"unexpected rollback run identity on forward rollout")
+        return None
+    run=plan.get("rollback_run_id")
+    require(isinstance(run,str) and re.fullmatch(r"[1-9][0-9]{0,19}",run),
+            "valid protected rollback run identity required")
+    return run
+
+
 def rollout_body(before,plan,stage,change):
     require(re.fullmatch(r"[A-Za-z0-9._-]{8,56}",change) and plan.get("change_id")==change,"approved manifest change ID required")
     require(before["active_rollout_id"] is None,"another Container rollout is active")
@@ -126,11 +136,8 @@ def rollout_body(before,plan,stage,change):
     require(plan["app_path"]==before["app_path"] and plan["account_id"]==A and plan["worker_name"]==WORKER,"manifest scope mismatch")
     require(stage in ("django-first","rollback-django"),"wrong rollout phase")
     description = "ReaderPod protected "+stage+" "+change
-    run = plan.get("rollback_run_id")
-    if run is not None:
-        require(stage == "rollback-django" and isinstance(run,str)
-                and re.fullmatch(r"[1-9][0-9]{0,19}", run), "invalid protected rollback run identity")
-        description += " run:" + run
+    run=rollback_run_id(plan,stage)
+    if run is not None:description += " run:" + run
     return {"description":description,"strategy":"rolling","kind":"full_auto",
             "step_percentage":100,"target_configuration":{"image":IMAGE_PREFIX+out}}
 
@@ -166,9 +173,9 @@ def apply(change,plan,stage,get=cf):
     # may call this; never decide from a public fixture or opt-out shell.
     require(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("READERPOD_PROTECTED_RELEASE")=="production-approved",
        "mutation allowed only in reviewed protected CI job")
-    if "rollback_run_id" in plan:
-        require(plan["rollback_run_id"] is not None and plan["rollback_run_id"] == os.environ.get("GITHUB_RUN_ID"),
-                "reverse rollout run identity does not match the protected caller")
+    run=rollback_run_id(plan,stage)
+    if run is not None:
+        require(run==os.environ.get("GITHUB_RUN_ID"), "reverse rollout run identity does not match the protected caller")
     snap=snapshot(get)
     body=rollout_body(snap,plan,stage,change)
     out=get("POST",snap["app_path"]+"/rollouts",body)
@@ -221,11 +228,18 @@ def selftest():
     # Exercise apply's own fresh read, not merely the controller's earlier one.
     # A new completed same-image operation must not reach the POST.
     from unittest.mock import patch
-    reverse={**plan,"from_digest":digest,"to_digest":old,"expected_app_version":138}
+    reverse={**plan,"from_digest":digest,"to_digest":old,"expected_app_version":138,"rollback_run_id":"1234"}
     assert rollout_body(snapshot(read),reverse,"rollback-django",plan["change_id"])["target_configuration"] == {
         "image": IMAGE_PREFIX+old,
     }
-    with patch.dict(os.environ,{"GITHUB_ACTIONS":"true","READERPOD_PROTECTED_RELEASE":"production-approved"}):
+    with patch.dict(os.environ,{"GITHUB_ACTIONS":"true","READERPOD_PROTECTED_RELEASE":"production-approved",
+                               "GITHUB_RUN_ID":"1234"}):
+        for run_id in (None,"","junk","1235"):
+            candidate={key:value for key,value in reverse.items() if key!="rollback_run_id"}
+            if run_id is not None:candidate["rollback_run_id"]=run_id
+            reads=len(trace)
+            try:apply(plan["change_id"],candidate,"rollback-django",get=read);assert False
+            except Fatal:assert len(trace)==reads
         for revision in (None,True,0):
             unowned={key:value for key,value in reverse.items() if key!="expected_app_version"}
             if revision is not None:unowned["expected_app_version"]=revision

@@ -146,7 +146,9 @@ def trial(fault=None,override=None):
                 raise RuntimeError("prior signer remains active")
             return baseline
         def main_position(*_):
-            if fault == "canonical_changed" and calls == ["upload-W1"]:
+            if (fault == "canonical_changed" and calls == ["upload-W1"]) or (
+                fault == "canonical_changed_before_worker" and calls == ["upload-W1","django-first"]
+            ):
                 raise RuntimeError("canonical head moved")
         for name, val in dict(resolve=resolve, require_target=lambda *_: (config,config), check_live=incumbent,
                               require_current_main=main_position).items():
@@ -175,14 +177,17 @@ def trial(fault=None,override=None):
             if fault == "competing_revision_after_worker_restore":
                 assert "rollback_stage=verify_restored_worker rollback_reason=competing_rollout" in str(error)
         result = [json.loads(line) for line in emitted.getvalue().splitlines() if line.startswith("{")]
-        if fault == "proof_fail":
+        if fault in ("proof_fail","canonical_changed_before_worker"):
             assert len(result) == 1
             assert result[0]["restored"] == {
                 "worker":old,"deployment":"12121212-1212-4121-8121-121212121212", "rollout":rollback,
                 "revision":139,"source":base_source,"artifact":"8"*64,"image":d0,"app_path":base_app,
                 "change":plan["change_id"],
             }
-            assert result[0]["run"] == 1234 and result[0]["origin"]["run"] == 1021
+            assert result[0]["event"] == "readerpod_verified_rollback_v1" and result[0]["run"] == 1234
+            assert result[0]["origin"] == {
+                "run":1021,"deployed_at":"2026-12-14T00:00:00+00:00","rollout":"14141414-1414-4141-8141-141414141414",
+            }
         else:
             assert result == []
     return state,calls
@@ -205,6 +210,7 @@ assert (s["worker"],s["image"],s["app_version"],s["rollout"]) == (old,d1,139,Non
 assert c[-1] == "restore-incumbent" and "rollback-django" not in c
 assert trial("no_opt_in")[1]==trial("still_live")[1]==[]
 assert trial("canonical_changed")[1] == ["upload-W1"]
+assert trial("canonical_changed_before_worker")[1] == ["upload-W1","django-first","rollback-django","restored-health"]
 assert trial(override={"w0_source":"0"*40})[1]==trial(override={"from_digest":d1})[1]==[]
 assert trial(override={"original_worker":"bc037095-0b54-4ef3-abe3-183ffde0f0e4"})[1]==[]
 assert trial(override={"from_digest":"sha256:1ed233ac1d4dc79ecbcde1a488ef822c7a13d45158f2c42b65385d835ba44868"})[1]==[]

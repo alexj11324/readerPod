@@ -404,7 +404,6 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
             custody.require_current_main(reader, plan["source"])
             w1 = upload(w1_infra,candidate,gate)
             stage = Stage.PRE_CONTAINER
-            custody.require_current_main(reader, plan["source"])
             incumbent_revision = custody.check_live(gate, baseline, current_capability)
             need(current_capability.binding_inventory(gate, w1) == incumbent_bindings,
                  "rendered Worker binding inventory changed")
@@ -421,6 +420,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
 
             try:
                 stage = Stage.APPLY
+                custody.require_current_main(reader, plan["source"])
                 known_rollout = gate.apply(
                     change, {**plan, "expected_worker_in_phase": old, "expected_app_version": incumbent_revision},
                     "django-first",
@@ -432,6 +432,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                 check_position(gate,plan,old,d1)
                 owned_revision = current_rollout(old)
                 stage = Stage.ACTIVATE
+                custody.require_current_main(reader, plan["source"])
                 activate(w1_infra,w1)
                 stage = Stage.ACTIVE
                 check_position(gate,plan,w1,d1)

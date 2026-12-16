@@ -72,8 +72,9 @@ def scenario(n, age=33, fault=None, restored=False):
         raise AssertionError(path)
 
     def normalize(*_):
-        return {"container": {"rollout_complete": True, "active_image_digests": [image],
-                              "running_instance_count": 1}}
+        return {"container": {"rollout_complete": fault != "fleet_incomplete",
+                              "active_image_digests": [image, previous] if fault == "fleet_mixed" else [image],
+                              "running_instance_count": 0 if fault == "fleet_empty" else 1}}
 
     gate = Namespace(A="fixture-account", WORKER="fixture-worker", IMAGE_PREFIX=PREFIX,
                      authority=lambda _: (APP, app, deploy), cf=cf, gate=Namespace(normalize=normalize))
@@ -206,7 +207,8 @@ def test():
     assert c.read_candidate_manifest(read, oid(138), "148", "synthetic-cut-138") == b.manifest
     assert b.live.previous_image == a.live.image and b.live.revision == a.live.revision + 1
     for fault in ("active_signer", "expired", "tampered", "mixed", "current_replaced", "revision", "receipt_mismatch",
-                  "duplicate", "reordered_duplicate", "not_owner", "unreadable_old_log"):
+                  "duplicate", "reordered_duplicate", "not_owner", "unreadable_old_log",
+                  "fleet_incomplete", "fleet_mixed", "fleet_empty"):
         try:
             c.resolve(*scenario(138, age=91 if fault in ("expired", "unreadable_old_log") else 10, fault=fault), NOW)
         except RuntimeError:
@@ -232,7 +234,7 @@ def test():
         except RuntimeError:
             continue
         raise AssertionError(f"accepted {fault}")
-    print("A→B→C and A→B→failed C→restored B→D: archived 61-day signed proof, 23 fail-closed cases")
+    print("A→B→C and A→B→failed C→restored B→D: archived 61-day signed proof, 26 fail-closed cases")
 
 
 if __name__ == "__main__":
