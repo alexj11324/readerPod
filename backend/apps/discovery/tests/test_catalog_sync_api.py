@@ -1785,6 +1785,40 @@ def test_manual_metadata_sync_requires_exact_current_feed_and_never_creates_a_so
     assert CatalogItem.objects.count() == 1
 
 
+def test_manual_index_chunks_use_exact_active_catalog_source_without_ten_row_ceiling(catalog_sync_client):
+    from apps.discovery.models import DiscoverySource
+
+    host = "reuters.com"
+    # Fixture identity only: Django never dereferences the public index or article URLs.
+    source = DiscoverySource.objects.create(
+        name="Synthetic indexed publication", site_domain=host,
+        feed_url="https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=reuters.com&limit=50",
+        source_kind=DiscoverySource.SourceKind.CURATED_LIST, daily_candidate_budget=10,
+        display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
+    )
+
+    def send(page, urls):
+        payload = _unassessed_catalog_payload(urls[0])
+        payload.update(sync_key=f"free-refresh:manual:fixture:index:{page}", sources=[])
+        payload["items"] = [
+            dict(payload["items"][0], canonical_url=url, source_slug="index-reuters", source_domain=host,
+                 manual_feed_url=source.feed_url, summary="not retained", external_guid=None)
+            for url in urls
+        ]
+        response = catalog_sync_client.post(_BATCH, headers=_AUTH, json=payload)
+        assert response.status_code == 200
+        return response.json()
+
+    urls = [f"https://www.{host}/world/synthetic-manual-index-{i}" for i in range(47)]
+    assert send(0, urls[:25])["items_upserted"] == 25
+    assert send(1, urls[25:46])["items_upserted"] == 21
+    assert CatalogItem.objects.filter(source_id=source.pk, summary="").count() == 46
+    source.is_withdrawn = True
+    source.save(update_fields=["is_withdrawn"])
+    assert send(2, urls[46:])["blocked_items"] == 1
+    assert CatalogItem.objects.filter(source_id=source.pk).count() == 46
+
+
 def test_foreground_reading_verify_logs_only_authenticated_bounded_trace(catalog_sync_client, caplog):
     trace = "e6725ba2c7374e83b7644164c8cf6a4c"
     candidate_id = "00000000-0000-4000-8000-000000000001"

@@ -2,6 +2,10 @@
 
 The operator sends `{"kind":"discover_free_refresh"}` to the existing import queue. The Worker ignores any supplied source or provider options. It reads the active public source directory, applies feed rules, and writes an isolated snapshot under `discover/free-refresh/<message-id>/`. A complete marker confirms outbox submission only. Verify each selective sync against its PostgreSQL success marker.
 
+The daily scheduler (whether automatic reading is on or off) and owner-protected manual collection must not treat ten as an article limit. Ordinary feeds and the fixed index adapter retain all suitable links in the returned, bounded response. An index HEAD budget limits requests per pass, not rows: the ordinary daily source cursor, owner job capture page, or selective operator source receipt retains the unresolved work. The same job resumes from that receipt without repeating the index query. Selective queue retries consume source work before marking completion or invoking the existing paid review. Exhausted delivery or incomplete upstream coverage is not proof of a complete source, a zero-result publisher, or article eligibility. No new queue, published edition, or provider admission is created.
+
+A deployed Home, Section, or Related GET remains read-only on a cache miss. Missing snapshots use the existing typed unavailable response. The legacy secret-bearing GET force alias returns a typed retirement result; operators use the existing queue path, not the feed GET.
+
 Internal sync keys beginning with `free-refresh:` preserve existing items except for filling missing topics. The internal response reports intentionally excluded rows in `blocked_items`, independently of retryable `skipped_items`. No migration or public client change.
 
 ## Jev operator modes

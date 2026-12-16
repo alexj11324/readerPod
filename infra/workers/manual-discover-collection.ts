@@ -1,3 +1,4 @@
+import type { IndexCaptureContinuation } from "./publication-index";
 import { captureManualDiscoverSource, currentManualDiscoverSources, type DiscoverCatalogArticle } from "./discover";
 import { collectManualAuthorStep, currentManualAuthorRefs } from "./daily-author-feeds";
 import { enqueueDiscoverCatalogPgSync, readCatalogSyncSuccessRecord } from "./discover-catalog-sync";
@@ -30,10 +31,11 @@ export interface ManualDiscoverCollectionJob {
 type Entry = { kind: "source" | "author"; reference: string };
 type Plan = { queued_at: string; previous_edition: string | null; entries: Entry[] };
 type Position = {
-  cursor: number; offset: number; acknowledged: number; observed: number; unsuccessful: number;
+  cursor: number; offset: number; indexPage?: number; acknowledged: number; observed: number; unsuccessful: number;
   authorsAccepted: number; authorsSkipped: number;
 };
-type Capture = { outcome: string; items: DiscoverCatalogArticle[] };
+type Capture = { outcome: string; items: DiscoverCatalogArticle[]; indexContinuation?: IndexCaptureContinuation };
+const sourcePageKey = (cursor: number, page: number) => page ? cursor + "-index-" + page : String(cursor);
 type StopCheckpoint = {
   kind: "origin_authority_unavailable";
   run_id: string;
@@ -45,7 +47,7 @@ type StopCheckpoint = {
   lease_etag: string;
   held_at: string;
 };
-const syncKey = (run: string, cursor: number, offset: number) => "free-refresh:manual:" + run + ":" + cursor + ":" + offset;
+const syncKey = (run: string, cursor: string, offset: number) => "free-refresh:manual:" + run + ":" + cursor + ":" + offset;
 const ACTIVE_KEY = ROOT + "active.json";
 const ADMIT_MS = 15 * 60_000;
 const RESUME_MS = 6 * 60 * 60_000;
@@ -324,7 +326,9 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       { cursor: 0, offset: 0, acknowledged: 0, observed: 0, unsuccessful: 0, authorsAccepted: 0, authorsSkipped: 0 };
     if (!Number.isSafeInteger(position.cursor) || position.cursor < 0 || position.cursor > plan.entries.length ||
         !Number.isSafeInteger(position.offset) || position.offset < 0) throw new Error("invalid_manual_position");
-    if (position.offset === 0) originBoundary = { cursor: position.cursor, positionEtag: stored?.etag ?? null };
+    const page = position.indexPage ?? 0;
+    if (!Number.isSafeInteger(page) || page < 0) throw new Error("invalid_manual_position");
+    if (position.offset === 0 && page === 0) originBoundary = { cursor: position.cursor, positionEtag: stored?.etag ?? null };
     const entry = plan.entries[position.cursor];
     if (!entry) {
       const edition = await bucket.get(PUBLISHED_READING_KEY);
@@ -338,6 +342,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       return "complete";
     }
     if (!resumeOpen(job)) return "expired";
+    let continuationDelay = 2;
     if (entry.kind === "author") {
       const result = await collectManualAuthorStep(env, job.day, entry.reference, prefix, attempt,
         () => resumeOpen(job), () => authorizeFreshOrigin(env, job, prefix));
@@ -348,10 +353,15 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         if (!["processed","unchanged","no_recent_items"].includes(result.outcome)) position.unsuccessful++;
       }
     } else {
-      const captureKey = prefix + "capture-" + position.cursor + ".json";
+      const pageKey = sourcePageKey(position.cursor, page);
+      const captureKey = prefix + "capture-" + pageKey + ".json";
       let capture = await read<Capture>(env, captureKey);
       if (!capture) {
-        capture = await captureManualDiscoverSource(env, entry.reference, () => authorizeFreshOrigin(env, job, prefix));
+        const previous = page > 0
+          ? await read<Capture>(env, prefix + "capture-" + sourcePageKey(position.cursor, page - 1) + ".json") : null;
+        if (page > 0 && !previous?.indexContinuation?.pending.length) throw new Error("invalid_manual_capture");
+        capture = await captureManualDiscoverSource(env, entry.reference, () => authorizeFreshOrigin(env, job, prefix),
+          previous?.indexContinuation);
         if (!resumeOpen(job)) return "expired";
         if (!await bucket.put(captureKey, JSON.stringify(capture), createOnce)) throw new Error("manual_capture_race");
       }
@@ -359,10 +369,10 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
       if (position.offset === 0) position.observed += capture.items.length;
       const batch = capture.items.slice(position.offset, position.offset + 25);
       if (batch.length) {
-        const key = syncKey(job.run_id, position.cursor, position.offset);
+        const key = syncKey(job.run_id, pageKey, position.offset);
         const completed = await readCatalogSyncSuccessRecord(env, key);
         if (!completed) {
-          const sentKey = prefix + "sent-" + position.cursor + "-" + position.offset;
+          const sentKey = prefix + "sent-" + pageKey + "-" + position.offset;
           if (!await bucket.get(sentKey)) {
             const sent = await enqueueDiscoverCatalogPgSync(env, {
               sync_key: key, run_date: job.day, canonical_urls: batch.map(item => item.canonical_url),
@@ -379,8 +389,14 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
         position.offset += batch.length;
       }
       if (position.offset >= capture.items.length) {
-        if (capture.outcome !== "captured") position.unsuccessful++;
-        position.cursor++;
+        if (capture.indexContinuation?.pending.length) {
+          position.indexPage = page + 1;
+          if (!capture.items.length) continuationDelay = 45;
+        } else {
+          if (capture.outcome !== "captured") position.unsuccessful++;
+          position.cursor++;
+          delete position.indexPage;
+        }
         position.offset = 0;
       }
     }
@@ -388,7 +404,7 @@ export async function runManualDiscoverCollection(env: Env, job: ManualDiscoverC
     if (!await bucket.put(location, JSON.stringify(position), {
       ...objectOptions, onlyIf: stored ? { etagMatches: stored.etag } : { etagDoesNotMatch: "*" },
     })) throw new Error("manual_position_race");
-    await env.IMPORT_QUEUE.send(job, { delaySeconds: 2 });
+    await env.IMPORT_QUEUE.send(job, { delaySeconds: continuationDelay });
     return "advanced";
   } catch (error) {
     if (error instanceof ManualOriginAuthorityDenied) {

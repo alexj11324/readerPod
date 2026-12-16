@@ -3504,6 +3504,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           { status: 401, headers: { "Cache-Control": "no-store" } }
         );
       }
+      if (forceCatalogSync) {
+        return Response.json({ code: "discover_force_sync_retired" }, {
+          status: 410, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+        });
+      }
       const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());

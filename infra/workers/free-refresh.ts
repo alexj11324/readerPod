@@ -62,7 +62,7 @@ async function runIsolatedRefresh(env: DiscoverEnv, id: string, mode: "free" | "
     } : {}),
   }, undefined, undefined, {
     isolated: true, enrichCovers: false, publisherFeedsOnly: scope === "publisher_feeds",
-    indexedOnly: scope === "publication_indexes", retrySlugs,
+    indexedOnly: scope === "publication_indexes", retrySlugs, operatorCapture: { bucket, prefix },
   });
   const routeValid = mode === "free"
     ? snapshot.jev_route_mode === "unconfigured"

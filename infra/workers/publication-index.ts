@@ -126,7 +126,7 @@ export type IndexCaptureContinuation = {
 };
 
 export async function readPublicationLinks(
-  source: DiscoverSourceDef, now: string, limit: number, agent: string, capture?: IndexCaptureContinuation,
+  source: DiscoverSourceDef, now: string, workBudget: number, agent: string, capture?: IndexCaptureContinuation,
 ) {
   const fixed = PUBLICATION_INDEXES.find(s => s.feedUrl === source.feedUrl && s.domain === source.domain);
   if (!fixed) return { links: [], failure: "unregistered_index" };
@@ -145,14 +145,18 @@ export async function readPublicationLinks(
   };
   const seen = new Set<string>();
   const reached = new Set<string>();
-  let remainingHeads = limit + 2;
+  // Legacy read-only preview may return up to its requested display size.
+  // Collection always retains direct cards; this budget only caps HEAD work.
+  const previewRows = workBudget;
+  const headBudget = workBudget + 2;
+  let remainingHeads = headBudget;
 
   const accept = async (entries: readonly Link[], init: RequestInit, controller: AbortController) => {
     let attempts = 0;
     for (const entry of entries) {
       // The response is already parsed. A shortlink deadline only stops
       // more network work; it cannot discard direct links in these bytes.
-      if (!capture && (controller.signal.aborted || links.size >= limit)) break;
+      if (!capture && (controller.signal.aborted || links.size >= previewRows)) break;
       const pendingInput = capture?.pending.length ? entry.url : undefined;
       if (pendingInput) reached.add(pendingInput);
       const age = Date.parse(now) - Date.parse(entry.observed);
@@ -183,7 +187,7 @@ export async function readPublicationLinks(
               continue;
             }
           }
-          if (capture ? controller.signal.aborted || remainingHeads <= 0 : ++attempts > limit + 2) {
+          if (capture ? controller.signal.aborted || remainingHeads <= 0 : ++attempts > headBudget) {
             if (capture) pending.set(key, staged);
             continue;
           }

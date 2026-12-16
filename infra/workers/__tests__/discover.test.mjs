@@ -47,12 +47,15 @@ import { handleDiscoverUserSignalQueue } from "../discover-catalog-sync.ts";
 
 function makeMemoryR2Bucket() {
   const store = new Map();
+  const etags = new Map();
+  let counter = 0;
   return {
     store,
     async get(key) {
       if (!store.has(key)) return null;
       const raw = store.get(key);
       return {
+        etag: etags.get(key),
         async text() {
           return raw;
         },
@@ -61,8 +64,13 @@ function makeMemoryR2Bucket() {
         },
       };
     },
-    async put(key, value) {
+    async put(key, value, {onlyIf} = {}) {
+      if (onlyIf?.etagMatches && etags.get(key) !== onlyIf.etagMatches) return null;
+      if (onlyIf?.etagDoesNotMatch === "*" && store.has(key)) return null;
+      const etag=String(++counter);
+      etags.set(key,etag);
       store.set(key, typeof value === "string" ? value : String(value));
+      return {etag};
     },
   };
 }
@@ -502,7 +510,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const source = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine");
     const originalFetch = globalThis.fetch;
     const feed = request => (typeof request === "string" ? request : request.url ?? request.href);
-    const options = { force: true, enrichCovers: false };
+    const options = { enrichCovers: false };
     globalThis.fetch = async (input) => {
       if (feed(input) === source.feedUrl) {
         return new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml", "ETag": '"initial"' } });
@@ -582,9 +590,9 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   it("fails the daily refresh before publication when the PostgreSQL outbox cannot be written", async () => {
     const bucket = makeMemoryR2Bucket();
     const originalPut = bucket.put;
-    bucket.put = async (key, value) => {
+    bucket.put = async (key, value, options) => {
       if (key.startsWith("discover/pg_sync_outbox/")) throw new Error("temporary R2 write failure");
-      return originalPut(key, value);
+      return originalPut(key, value, options);
     };
     const queue = { messages: [], async send(body) { this.messages.push({ body }); } };
     const originalFetch = globalThis.fetch;
@@ -661,7 +669,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         { CONTENT_BUCKET: bucket },
         undefined,
         [source],
-        { dailyRunDate: "2026-12-10", force: true, enrichCovers: false }
+        { dailyRunDate: "2026-12-10", enrichCovers: false }
       );
       assert.equal(snapshot.item_count, 1);
       const item = snapshot.items[0];
@@ -1137,6 +1145,28 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("production-bound cold and ordinary pull Refresh never collect, and secret GET force is retired", async (t) => {
+    resetDiscoverCacheForTests();
+    t.after(resetDiscoverCacheForTests);
+    t.mock.method(globalThis, "fetch", async () => assert.fail("interactive cold read cannot collect"));
+    const bucket = makeMemoryR2Bucket();
+    const env = {CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "synthetic-worker",
+      IMPORT_QUEUE: {async send() { assert.fail("interactive read cannot enqueue"); }}};
+    for (const enabled of ["false", "true"]) {
+      env.DISCOVER_AUTOMATIC_READING = enabled;
+      for (const path of ["/v1/discover/feed", "/v1/discover/feed?refresh=1", "/v1/discover/sections/top_picks"]) {
+        const res = await worker.fetch(new Request("https://api.readerpod.app"+path),env,{waitUntil(){}});
+        assert.equal(res.status,503);
+        assert.match(res.headers.get("Cache-Control"),/no-store/);
+      }
+      const forced = await worker.fetch(new Request("https://api.readerpod.app/v1/discover/feed?refresh=catalog",
+        {headers:{"X-Worker-Secret":env.WORKER_SHARED_SECRET}}),env,{waitUntil(){}});
+      assert.equal(forced.status,410);
+      assert.equal((await forced.json()).code,"discover_force_sync_retired");
+    }
+    assert.equal(bucket.store.size,0);
   });
 
   it("requires worker authorization for expensive Discover catalog force sync", async () => {

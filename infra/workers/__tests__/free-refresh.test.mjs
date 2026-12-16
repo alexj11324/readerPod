@@ -13,8 +13,8 @@ test("free refresh requires directory, isolates bindings, resumes selective outb
       sent.push(msg);
     } },
     CONTENT_BUCKET: {
-      async put(k, v) { store.set(k, v); },
-      async get(k) { return store.has(k) ? { json: async () => JSON.parse(store.get(k)) } : null; },
+      async put(k, v) { store.set(k, v); return {}; },
+      async get(k) { return store.has(k) ? { etag: k, json: async () => JSON.parse(store.get(k)) } : null; },
     },
   };
   const before = globalThis.fetch;
@@ -54,8 +54,8 @@ function jevFixture(t, sourceStatus = { is_withdrawn: false }) {
     PUBLISHER_BRAND_FIRECRAWL_ENABLED: "true",
     IMPORT_QUEUE: { async send(message) { sent.push(message); } },
     CONTENT_BUCKET: {
-      async put(key, value) { store.set(key, value); },
-      async get(key) { return store.has(key) ? { json: async () => JSON.parse(store.get(key)) } : null; },
+      async put(key, value) { store.set(key, value); return {}; },
+      async get(key) { return store.has(key) ? { etag: key, json: async () => JSON.parse(store.get(key)) } : null; },
     },
     AI: { async run(model, { state }, options) {
       calls.push([model, options.gateway.id]);
@@ -237,4 +237,56 @@ test("publication index isolation includes only eligible external references and
   assert.deepEqual(sent[0].canonical_urls, ["https://www.nationalgeographic.com/world/article/example"]);
   assert.deepEqual(new Set([...visited].map(url => new URL(url).hostname)),
     new Set(["www.bing.com", "public.api.bsky.app", "hn.algolia.com"]));
+});
+
+for (const mode of ["free", "jev"])
+test("selective "+mode+" capture stages all returned index links and reuses exact source work before any provider dispatch", async t=>{
+  const { env, store, calls, sent } = jevFixture(t);
+  const { PUBLICATION_INDEXES } = await import("../publication-index.ts");
+  const index=PUBLICATION_INDEXES[0];
+  env.JEV_MONTHLY_BUDGET_USD="0"; // Exercise route without actually calling a provider.
+  const source={slug:index.slug,name:index.name,domain:index.domain,feed_url:index.feedUrl,
+    kind:"curator",is_active:true,is_withdrawn:false,daily_candidate_budget:10};
+  let queries=0, blockedQueue=true;
+  const heads=[];
+  const date=new Date().toISOString();
+  const direct=Array.from({length:31},(_,i)=>"https://www."+index.domain+"/world/operator-direct-"+i);
+  const short=Array.from({length:15},(_,i)=>"https://reut.rs/operator-"+i);
+  const resolved=short.map((_,i)=>"https://www."+index.domain+"/world/operator-resolved-"+i);
+  const cards=[...direct,...short].map((uri,i)=>({post:{author:{handle:index.domain},record:{createdAt:date},
+    embed:{external:{title:"Synthetic science and research reporting "+i,uri}}}}));
+  const localFetch=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async(input,init)=>{
+    const u=String(input.url||input);
+    if(u.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[source]});
+    if(u===index.feedUrl){queries++;return Response.json({feed:cards});}
+    const ix=short.indexOf(u);
+    assert.notEqual(ix,-1,"no destination, other feed, or model network call");
+    assert.equal(init.method,"HEAD");heads.push(u);
+    return new Response(null,{status:302,headers:{location:resolved[ix]}});
+  });
+  const originalSend=env.IMPORT_QUEUE.send;
+  env.IMPORT_QUEUE.send=async m=>{
+    if(blockedQueue) throw Error("synthetic outbox interruption");
+    return originalSend(m);
+  };
+  const run=()=>mode==="free"?runFreeRefresh(env,"wide"):runJevRefresh(env,"wide","publication_indexes");
+  const prefix="discover/"+mode+"-refresh/wide/";
+  await assert.rejects(run(),/discover_operator_capture_pending/);
+  const sourceKey=[...store.keys()].find(k=>k.startsWith(prefix+"source-"));
+  const prepared=JSON.parse(store.get(sourceKey));
+  assert.equal(prepared.items.length,43);
+  assert.equal(prepared.indexContinuation.pending.length,3);
+  assert.deepEqual([queries, heads.length, calls.length, sent.length],[1,12,0,0]);
+  assert.equal(store.has(prefix+"snapshot.json"),false);
+  await assert.rejects(run(),/outbox_failed/);
+  assert.deepEqual([queries, heads.length, calls.length, sent.length],[1,15,0,0]);
+  blockedQueue=false;
+  globalThis.fetch=async()=>assert.fail("final snapshot replay must not fetch either origin or provider");
+  try { await run();await run(); } finally { globalThis.fetch=localFetch; }
+  assert.deepEqual(heads,short);
+  assert.deepEqual(new Set(sent.flatMap(m=>m.canonical_urls)),new Set([...direct,...resolved]));
+  assert.equal(sent.length,2);
+  assert.equal(store.has("discover/catalog_v1.json"),false);
+  assert.equal([...store.keys()].some(k=>k.startsWith("discover/daily-run/")),false);
 });
