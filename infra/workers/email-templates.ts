@@ -6,7 +6,6 @@ export type EmailTemplateName =
   | "welcome"
   | "verification_code"
   | "support_receipt"
-  | "kindle_setup"
   | "reading_digest";
 
 export interface RenderedEmail {
@@ -28,10 +27,6 @@ export interface EmailTemplatePayloads {
     ticketId: string;
     topic: string;
     messagePreview?: string;
-  };
-  kindle_setup: {
-    kindleEmail: string;
-    senderEmail?: string;
   };
   reading_digest: {
     userName?: string;
@@ -186,25 +181,6 @@ export function renderEmailTemplate<T extends EmailTemplateName>(
             <p style="margin:0;font-size:13px;color:#6e6e73;">You can reply directly to this email to add screenshots or extra details.</p>`,
         }),
         text: `Thanks for reaching out to ReaderPod (Ticket #${d.ticketId}) about "${d.topic}".\n\n${d.messagePreview ? `Your message:\n${d.messagePreview.slice(0, 400)}\n\n` : ""}Reply directly to this email to add more details.`,
-      };
-    }
-
-    case "kindle_setup": {
-      const d = data as EmailTemplatePayloads["kindle_setup"];
-      const sender = d.senderEmail || "kindle@getreaderpod.app";
-      return {
-        subject: "Finish connecting Send to Kindle in ReaderPod",
-        html: wrapEditorialShell({
-          preheader: `Authorize ${sender} in your Amazon Approved Personal Document E-mail List.`,
-          eyebrow: "Send to Kindle",
-          heading: "Approve ReaderPod on Amazon",
-          bodyHtml: `<p style="margin:0 0 12px 0;">To deliver long-form articles to <strong>${escapeHtml(d.kindleEmail)}</strong>, add the sender address below to your Amazon <em>Approved Personal Document E-mail List</em>:</p>
-            <div style="background:#f5f5f7;border:1px solid #e5e5ea;border-radius:12px;padding:14px 16px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;font-weight:600;color:#111113;margin:0 0 14px 0;">
-              ${escapeHtml(sender)}
-            </div>
-            <p style="margin:0;font-size:13px;color:#6e6e73;">Once approved, any article you export from ReaderPod will arrive cleanly formatted on your Kindle.</p>`,
-        }),
-        text: `To deliver articles to ${d.kindleEmail}, add ${sender} to your Amazon Approved Personal Document E-mail List.`,
       };
     }
 
