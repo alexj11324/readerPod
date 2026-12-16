@@ -178,3 +178,101 @@ for versions in ([{"version_id":w0,"percentage":100}], alone+[{"version_id":w0,"
         except RuntimeError:
             pass
 print("Exact workflow manifest rejects seven mismatches; competing 100% and appended 0% role blocked")
+
+
+def ft_trial(fault=None):
+    current = actual_pair.PRELAUNCH_INCUMBENT
+    target = m.FT_TARGET
+    state = {"worker": current}
+    trace = []
+    app_path = "/containers/applications/" + "a03c8db2-aa89-47ab-939a-b02854a3196d"
+    ft_plan = dict(
+        app_path=app_path, source=m.FT_SOURCE, w0_source=actual_pair.PRELAUNCH_SOURCE, change_id=m.FT_CHANGE,
+        original_worker=current, artifact_id=m.FT_ARTIFACT, from_digest=actual_pair.PRELAUNCH_OLD_IMAGE,
+        to_digest=target,
+    )
+    if fault == "wrong-artifact":
+        ft_plan["artifact_id"] = "0" * 64
+    receipt = {
+        "id": m.FT_ROLLOUT, "status": "completed", "target_version": 137,
+        "description": "ReaderPod protected django-first " + m.FT_CHANGE,
+        "current_configuration": {"image": "verified@" + ft_plan["from_digest"]},
+        "target_configuration": {"image": "verified@" + target},
+    }
+    if fault == "wrong-rollout":
+        receipt["description"] = "competing change"
+
+    def private_get(method, path):
+        assert method == "GET"
+        trace.append("owned-get")
+        if path == app_path:
+            return {"version": 138 if fault == "wrong-version" else 137}
+        assert path == app_path + "/rollouts/" + m.FT_ROLLOUT
+        return receipt
+
+    gate = SimpleNamespace(
+        OPERATOR_HOST="ops.example.test", IMAGE_PREFIX="verified@", cf=private_get,
+        snapshot=lambda receive: dict(app_path=app_path, active_rollout_id=None,
+                                      container_image="verified@" + target, worker_version=state["worker"]),
+    )
+
+    def rendered(path, base, phase, signer, d, g):
+        assert d == target and phase == "W-D"
+        assert signer.worker_bindings(phase)["RELEASE_VERIFY_DJANGO_SOURCE"] == m.FT_SOURCE
+        trace.append("render-W1")
+        return phase
+
+    def active(path, worker):
+        trace.append("activate:" + worker)
+        state["worker"] = "unrelated" if worker == w1 and fault == "unrelated" else worker
+
+    def proof(g, p, signer, phase, worker, *, direct=False):
+        trace.append("signed")
+        assert direct and p["artifact_id"] == m.FT_ARTIFACT and phase == "W-D" and worker == w1
+        if fault == "signed":
+            raise actual_pair.ReleaseStepError(actual_pair.Reason.PROBE_PAIR)
+        return {"source": p["source"], "worker": worker, "container_digest": target}
+
+    def running(g, p, worker):
+        trace.append("running")
+        if fault == "not-running":
+            raise RuntimeError("target is configured but not running")
+
+    def upload(path, phase, g):
+        trace.append("upload-W1")
+        assert phase == "W-D"
+        return w1
+
+    pair = SimpleNamespace(
+        PRELAUNCH_INCUMBENT=current, PRELAUNCH_SOURCE=actual_pair.PRELAUNCH_SOURCE,
+        PRELAUNCH_OLD_IMAGE=actual_pair.PRELAUNCH_OLD_IMAGE,
+        PRELAUNCH_PREVIOUS_TICKET_EXPIRY=actual_pair.PRELAUNCH_PREVIOUS_TICKET_EXPIRY,
+        load_gate=lambda: gate, check_position=actual_pair.check_position, need=actual_pair.need,
+        rendered=rendered, activate=active, pair=proof, safe_reason=actual_pair.safe_reason, upload=upload,
+    )
+    env = dict(GITHUB_ACTIONS="true", GITHUB_REF="refs/heads/main",
+               READERPOD_PROTECTED_RELEASE="production-approved",
+               READERPOD_FT_OWNED_RESUME="" if fault == "unapproved" else "explicitly-approved")
+    with TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True):
+        a = Path(tmp)
+        (a / "wrangler.jsonc").write_text(json.dumps({"vars": {"CLERK_ISSUER": "https://example.clerk.accounts.dev"}}))
+        with patch.object(m, "load_pair", return_value=pair), patch.object(m, "require_running", side_effect=running),              patch.object(m, "public_deep", side_effect=lambda _: trace.append("deep") or fault != "not-healthy"),              patch.object(m.time, "time", return_value=actual_pair.PRELAUNCH_PREVIOUS_TICKET_EXPIRY + 1):
+            try:
+                assert m.run_ft_forward(ft_plan, current, a, a)["worker"] == w1
+                assert not fault
+            except RuntimeError:
+                assert fault
+    return trace, state["worker"]
+
+
+ft_trace, ft_worker = ft_trial()
+assert ft_worker == w1
+assert ft_trace == ["owned-get", "owned-get", "deep", "running", "render-W1", "upload-W1",
+                    "running", "owned-get", "owned-get", "activate:" + w1, "signed"]
+for fault in ("unapproved", "wrong-rollout", "wrong-version", "wrong-artifact", "not-healthy", "not-running"):
+    ft_trace, ft_worker = ft_trial(fault)
+    assert not any(t.startswith(("activate:", "upload")) for t in ft_trace)
+    assert ft_worker == actual_pair.PRELAUNCH_INCUMBENT
+assert ft_trial("signed")[1] == actual_pair.PRELAUNCH_INCUMBENT
+assert ft_trial("unrelated")[1] == "unrelated"
+print("FT owned resume: one signed W1, exact running Container and rollout, negative and owned Worker rollback controls")

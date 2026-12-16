@@ -139,14 +139,83 @@ def run(plan, current, w0_infra, w1_infra):
             raise RuntimeError("worker-only resume held; no Django or database mutation was attempted") from None
 
 
+FT_SOURCE = "eab04f4c70e094b358ff047d99da47357fbd566c"
+FT_ARTIFACT = "29f0f4f779d94536da20790a01bf99e09ca54545416dd981cef0b4c5a795bfdd"
+FT_TARGET = "sha256:07b1ccddace5782fba79246e8cf212f9f3abacbb40a6c3c3ae2a8a9c84087e25"
+FT_ROLLOUT = "f7222426-2177-422f-826f-f4e965264499"
+FT_CHANGE = "readerpod-ft-302-20261216"
+
+
+def ft_owned_rollout(gate, plan):
+    application = gate.cf("GET", plan["app_path"])
+    receipt = gate.cf("GET", plan["app_path"] + "/rollouts/" + FT_ROLLOUT)
+    pair_matches = (
+        application.get("version") == receipt.get("target_version") == 137
+        and application.get("active_rollout_id") is None
+        and receipt.get("id") == FT_ROLLOUT and receipt.get("status") == "completed"
+        and receipt.get("description") == "ReaderPod protected django-first " + FT_CHANGE
+        and receipt.get("current_configuration", {}).get("image") == gate.IMAGE_PREFIX + plan["from_digest"]
+        and receipt.get("target_configuration", {}).get("image") == gate.IMAGE_PREFIX + FT_TARGET
+    )
+    if not pair_matches:
+        raise RuntimeError("Exact completed FT Container rollout is not owned")
+
+
+def run_ft_forward(plan, current, w0_infra, w1_infra):
+    pair = load_pair()
+    gate = pair.load_gate()
+    pair.need(
+        os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == "refs/heads/main"
+        and os.environ.get("READERPOD_PROTECTED_RELEASE") == "production-approved"
+        and os.environ.get("READERPOD_FT_OWNED_RESUME") == "explicitly-approved"
+        and current == plan.get("original_worker") == pair.PRELAUNCH_INCUMBENT
+        and time.time() >= pair.PRELAUNCH_PREVIOUS_TICKET_EXPIRY
+        and plan.get("w0_source") == pair.PRELAUNCH_SOURCE and plan.get("from_digest") == pair.PRELAUNCH_OLD_IMAGE
+        and plan.get("source") == FT_SOURCE and plan.get("to_digest") == FT_TARGET
+        and plan.get("artifact_id") == FT_ARTIFACT and plan.get("change_id") == FT_CHANGE,
+        "not the reviewed FT Worker-only recovery",
+    )
+    pair.check_position(gate, plan, current, FT_TARGET)
+    ft_owned_rollout(gate, plan)
+    pair.need(public_deep(gate), "current FT Container deep readiness did not prove ready")
+    require_running(gate, plan, current)
+    base = json.loads((w0_infra / "wrangler.jsonc").read_text())["vars"]
+    pair.need(base["CLERK_ISSUER"].endswith(".clerk.accounts.dev"), "resume must preserve the existing issuer")
+    with ReleaseSigner(gate.OPERATOR_HOST, FT_SOURCE, FT_ARTIFACT, timeout_seconds=1200) as signer:
+        w1 = pair.upload(w1_infra, pair.rendered(w1_infra, base, "W-D", signer, FT_TARGET, gate), gate)
+        require_running(gate, plan, current)
+        ft_owned_rollout(gate, plan)
+        try:
+            pair.activate(w1_infra, w1)
+            pair.check_position(gate, plan, w1, FT_TARGET)
+            return pair.pair(gate, plan, signer, "W-D", w1, direct=True)
+        except Exception as failure:
+            first = pair.safe_reason(failure)
+            restored = "not_owned"
+            try:
+                state = gate.snapshot(gate.cf)
+                if (
+                    state["app_path"] == plan["app_path"] and state["active_rollout_id"] is None
+                    and state["container_image"] == gate.IMAGE_PREFIX + FT_TARGET and state["worker_version"] == w1
+                ):
+                    pair.activate(w0_infra, current)
+                    pair.check_position(gate, plan, current, FT_TARGET)
+                    restored = "exact_prior_worker"
+            except Exception as recovery_error:
+                restored = pair.safe_reason(recovery_error).value
+            raise RuntimeError(f"FT worker-only resume held; reason={first.value}; recovery={restored}") from None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--current-worker", required=True)
     parser.add_argument("--w0-infra", type=Path, required=True)
     parser.add_argument("--w1-infra", type=Path, required=True)
+    parser.add_argument("--ft-owned-forward", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(run(json.loads(args.manifest.read_text()), args.current_worker,
+    resume = run_ft_forward if args.ft_owned_forward else run
+    print(json.dumps(resume(json.loads(args.manifest.read_text()), args.current_worker,
                          args.w0_infra.resolve(), args.w1_infra.resolve())))
 
 
