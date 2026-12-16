@@ -90,6 +90,8 @@ s,c=trial("competing_rollout");assert s["rollout"]==competing and c==["upload-W1
 s,c=trial("other_worker");assert s["worker"]=="unrelated" and c[-1]=="typed-proof"
 assert trial("no_opt_in")[1]==trial("still_live")[1]==[]
 assert trial(override={"w0_source":"0"*40})[1]==trial(override={"from_digest":d1})[1]==[]
+assert trial(override={"original_worker":"bc037095-0b54-4ef3-abe3-183ffde0f0e4"})[1]==[]
+assert trial(override={"from_digest":"sha256:1ed233ac1d4dc79ecbcde1a488ef822c7a13d45158f2c42b65385d835ba44868"})[1]==[]
 trial("rollback_failure")
 
 def pair_trial(failures, competing=False, initial_drift=False):

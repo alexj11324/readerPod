@@ -324,10 +324,12 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
             else:
                 time.sleep(8)
 
-PRELAUNCH_INCUMBENT = "bc037095-0b54-4ef3-abe3-183ffde0f0e4"
-PRELAUNCH_SOURCE = "13712596d91f66f28e3ddab3b3b4bf6d8ee5cb26"
-PRELAUNCH_OLD_IMAGE = "sha256:1ed233ac1d4dc79ecbcde1a488ef822c7a13d45158f2c42b65385d835ba44868"
-PRELAUNCH_PREVIOUS_TICKET_EXPIRY = 1797368210
+PRELAUNCH_INCUMBENT = "bc0016be-1681-40e1-9bbb-8cd5a8085501"
+PRELAUNCH_SOURCE = "ae8a13222a3ce947c68eef79eddf92bff16296ca"
+PRELAUNCH_OLD_IMAGE = "sha256:cb09fd208642b5cd7df2ed8c5d90fc6af17b28281fa773c46ce1bcb983e81459"
+# Conservative bound: successful protected job completion at 00:04:32Z,
+# plus its full 1,200-second signer life and 30 seconds allowance.
+PRELAUNCH_PREVIOUS_TICKET_EXPIRY = 1797380702
 
 
 def wait_container(gate, plan, worker, image, rollout, seconds=210):
