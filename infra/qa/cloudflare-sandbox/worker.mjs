@@ -24,14 +24,15 @@ export class SyntheticLinux extends DurableObject {
       // Reaping alarm is recorded before starting any native process. This DO is
       // one-use; failed/ambiguous execution never authorizes another attempt.
       const deadline = now + lifetimeMs;
-      await this.ctx.storage.put("state", {phase:"claimed", deadline});
+      await this.ctx.storage.put("state", {receiptVersion:1, phase:"claimed", deadline, slot:JOB.slot, claimedAt:now, command:"unknown", cleanup:"not_confirmed"});
       await this.ctx.storage.setAlarm(deadline);
       return deadline;
     });
     if (cutoff === null) return;
-    let good = false;
+    let command = "startup_or_exec_failed";
+    let executionSignal;
     try {
-      if (Date.now() >= cutoff) return;
+      if (Date.now() >= cutoff) { command = "timed_out"; return; }
       container.start({
         image: "cloudflare/debian-trixie", instance: "lite",
         entrypoint: ["/usr/bin/timeout", "--kill-after=5s", "35s", "/usr/bin/sleep", "infinity"],
@@ -39,31 +40,39 @@ export class SyntheticLinux extends DurableObject {
       });
       await container.setInactivityTimeout(idleMs);
       const remaining = cutoff - Date.now();
-      if (remaining <= 0) return;
-      const handle = await container.exec(["/usr/bin/uname", "-s"], {
-        signal: AbortSignal.timeout(Math.min(20_000, remaining)),
-      });
+      if (remaining <= 0) { command = "timed_out"; return; }
+      executionSignal = AbortSignal.timeout(Math.min(20_000, remaining));
+      const handle = await container.exec(["/usr/bin/uname", "-s"], {signal:executionSignal});
       const out = await handle.output();
-      good = out.exitCode === 0 && out.stdout.byteLength <= 16 &&
-        new TextDecoder().decode(out.stdout) === "Linux\n";
+      command = (executionSignal.aborted || Date.now() >= cutoff) ? "timed_out" : out.exitCode === 0 && out.stdout.byteLength <= 16 &&
+        new TextDecoder().decode(out.stdout) === "Linux\n" ? "verified" : "command_failed";
     } catch {
+      if (executionSignal?.aborted || Date.now() >= cutoff) command = "timed_out";
       // Never log argv, output, exception, environment or internal URLs.
     } finally {
-      await this.reap(good);
+      await this.reap(command);
     }
   }
 
-  async reap(good) {
+  async reap(command) {
     return this.ctx.blockConcurrencyWhile(async () => {
       const state = await this.ctx.storage.get("state");
       if (state?.phase !== "claimed") return true;
       const container = this.ctx.container;
+      const observed = state.command && state.command !== "unknown" ? state.command :
+        command ?? (Date.now() >= state.deadline ? "timed_out" : "unknown");
+      const receipt = {...state, command:observed, cleanup:"not_confirmed"};
+      // The alarm retries cleanup only. Preserve the first command witness
+      // before calling provider teardown; never let a retry become an exec.
+      await this.ctx.storage.put("state", receipt);
       try {
         if (!container) throw Error("no_container");
         await container.destroy();
         if (await container.inspect()) throw Error("not_stopped");
-        const verified = good && Date.now() < state.deadline;
-        await this.ctx.storage.put("state", {phase: verified ? "verified" : "stopped"});
+        const closedAt = Date.now();
+        const verified = command === "verified" && observed === "verified" && closedAt < state.deadline;
+        await this.ctx.storage.put("state", {...receipt, phase:verified ? "verified" : "stopped",
+          cleanup:"confirmed", closedAt});
         await this.ctx.storage.deleteAlarm();
         console.log({event:"readerpod_synthetic_linux", outcome:verified ? "linux_smoke_pass" : "stopped_no_pass"});
         return true;
@@ -76,7 +85,7 @@ export class SyntheticLinux extends DurableObject {
     });
   }
   async alarm() {
-    if (!await this.reap(false)) throw Error("synthetic_linux_stop_unconfirmed");
+    if (!await this.reap(undefined)) throw Error("synthetic_linux_stop_unconfirmed");
   }
 }
 
