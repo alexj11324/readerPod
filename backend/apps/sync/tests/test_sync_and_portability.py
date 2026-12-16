@@ -9,13 +9,14 @@ from uuid import uuid4
 import pytest
 from django.utils import timezone
 
-from apps.accounts.erasure_boundary import freeze_admitted_erasure_owner
+from apps.accounts.erasure_boundary import FrozenOwner, freeze_admitted_erasure_owner
 from apps.accounts.models import UserProfile
 from apps.extended.service import document_binary_store
 from apps.extraction.models import TranscriptDocument
 from apps.ingestion.models import FeedSource, FeedSubscription
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import build_r2_content_key, content_store
+from apps.sync import service as sync_service
 from apps.sync.models import (
     EntitlementEvent,
     ErasureAuditReceipt,
@@ -936,6 +937,53 @@ def test_personal_data_export_builds_valid_json_markdown_opml_zip(sync_client, s
         md = zf.read("markdown/designing-data-intensive-apps.md").decode("utf-8")
         assert "> Focused attention" in md
         assert "Key takeaway for distributed sync." in md
+
+
+@pytest.mark.django_db
+def test_export_cannot_publish_or_mint_after_owner_freeze(client, sync_users, settings, monkeypatch):
+    owner, peer = sync_users["alice"], sync_users["bob"]
+    settings.WORKER_SHARED_SECRET = "synthetic-export-fence"
+    path = "/v1/sync/portability/exports"
+
+    def post(user, key):
+        return client.post(
+            path, {"include_markdown": False},
+            content_type="application/json",
+            headers={"X-Worker-Secret": settings.WORKER_SHARED_SECRET,
+                     "X-ReaderPod-Api-User-Id": user.clerk_user_id, "Idempotency-Key": key},
+        )
+
+    previous = post(owner, "synthetic-prior-export")
+    assert previous.status_code == 202
+    original = ExportJob.objects.get(pk=previous.json()["id"])
+    assert original.status == ExportJob.Status.READY
+    job = ErasureRequest.objects.create(user_id=owner.id)
+    build = sync_service.build_opml_xml
+
+    def build_and_freeze(user):
+        if user.id == owner.id:
+            assert freeze_admitted_erasure_owner(
+                job_id=job.id, owner_id=owner.id, verified_subject=owner.clerk_user_id,
+            )
+        return build(user)
+
+    monkeypatch.setattr(sync_service, "build_opml_xml", build_and_freeze)
+    denied = post(owner, "synthetic-inflight-export")
+    assert export_archive_store.list_prefix(f"exports/{owner.id}/") == [original.r2_object_key]
+    assert denied.status_code == 401
+    assert denied["Cache-Control"] == "private, no-store"
+    ongoing = ExportJob.objects.get(user=owner, idempotency_key="synthetic-inflight-export")
+    assert ongoing.status != ExportJob.Status.READY
+    assert not ongoing.r2_object_key
+    with pytest.raises(FrozenOwner):
+        sync_service.serialize_export_job(original)
+
+    normal = post(peer, "synthetic-peer-export")
+    assert normal.status_code == 202
+    assert normal.json()["status"] == "ready"
+    assert normal.json()["download_url"]
+    assert len(export_archive_store.list_prefix(f"exports/{peer.id}/")) == 1
+    assert not ErasureAuditReceipt.objects.exists()
 
 
 @pytest.mark.django_db

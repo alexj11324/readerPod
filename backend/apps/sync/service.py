@@ -17,7 +17,7 @@ from django.db import IntegrityError, connection, transaction
 from django.db.models import Max
 from django.utils import timezone
 
-from apps.accounts.erasure_boundary import lock_active_change_owner
+from apps.accounts.erasure_boundary import lock_active_change_owner, owner_grant
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.ingestion.models import FeedSubscription
@@ -1496,17 +1496,18 @@ def create_and_build_export(
     include_markdown: bool = True,
 ) -> tuple[ExportJob, bool]:
     """Idempotently build an open JSON + Markdown + OPML ZIP archive in R2."""
-    existing = ExportJob.objects.filter(user=user, idempotency_key=idempotency_key).first()
-    if existing is not None:
-        return existing, True
+    with owner_grant(user.clerk_user_id):
+        existing = ExportJob.objects.filter(user=user, idempotency_key=idempotency_key).first()
+        if existing is not None:
+            return existing, True
 
-    job = ExportJob.objects.create(
-        user=user,
-        idempotency_key=idempotency_key,
-        format="zip_json_markdown",
-        include_markdown=include_markdown,
-        status=ExportJob.Status.RUNNING,
-    )
+        job = ExportJob.objects.create(
+            user=user,
+            idempotency_key=idempotency_key,
+            format="zip_json_markdown",
+            include_markdown=include_markdown,
+            status=ExportJob.Status.RUNNING,
+        )
 
     items = list(
         LibraryItem.objects.select_related("article").filter(user=user).order_by("saved_at")
@@ -1599,32 +1600,36 @@ def create_and_build_export(
     zip_bytes = buf.getvalue()
     checksum = hashlib.sha256(zip_bytes).hexdigest()
     r2_key = f"exports/{user.id}/{job.id}.zip"
-    export_archive_store.put_bytes(r2_key, zip_bytes, content_type="application/zip")
+    # ZIP construction may outlive the identity check. Only fence the
+    # publication and READY write, not the preceding read/packaging work.
+    with owner_grant(user.clerk_user_id):
+        export_archive_store.put_bytes(r2_key, zip_bytes, content_type="application/zip")
 
-    now = timezone.now()
-    job.status = ExportJob.Status.READY
-    job.r2_object_key = r2_key
-    job.file_size_bytes = len(zip_bytes)
-    job.sha256_checksum = checksum
-    job.completed_at = now
-    job.expires_at = now + timedelta(hours=EXPORT_TTL_HOURS)
-    job.save(
-        update_fields=[
-            "status",
-            "r2_object_key",
-            "file_size_bytes",
-            "sha256_checksum",
-            "completed_at",
-            "expires_at",
-        ]
-    )
+        now = timezone.now()
+        job.status = ExportJob.Status.READY
+        job.r2_object_key = r2_key
+        job.file_size_bytes = len(zip_bytes)
+        job.sha256_checksum = checksum
+        job.completed_at = now
+        job.expires_at = now + timedelta(hours=EXPORT_TTL_HOURS)
+        job.save(
+            update_fields=[
+                "status",
+                "r2_object_key",
+                "file_size_bytes",
+                "sha256_checksum",
+                "completed_at",
+                "expires_at",
+            ]
+        )
     return job, False
 
 
 def serialize_export_job(job: ExportJob) -> dict[str, Any]:
     download_url: str | None = None
-    if job.status == ExportJob.Status.READY and job.r2_object_key:
-        download_url = export_archive_store.build_signed_download_url(job.r2_object_key)
+    with owner_grant(job.user.clerk_user_id):
+        if job.status == ExportJob.Status.READY and job.r2_object_key:
+            download_url = export_archive_store.build_signed_download_url(job.r2_object_key)
     return {
         "id": job.id,
         "status": job.status,
