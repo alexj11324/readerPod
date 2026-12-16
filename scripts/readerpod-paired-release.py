@@ -158,6 +158,10 @@ def direct_failure(stage, first, latest=None, rollback="not_needed"):
     )
 
 
+class SignedRouteNotFound(ReleaseStepError):
+    """Only the signed GET, never a provider or verification error."""
+
+
 def signed_proof(signer, phase, worker, nonce, gate, *, budget=None):
     url, checked, ticket = signer.next_request(phase, worker, nonce=nonce)
     step_need(checked == nonce, Reason.PROBE_NONCE)
@@ -174,6 +178,8 @@ def signed_proof(signer, phase, worker, nonce, gate, *, budget=None):
             step_need(len(data) <= 4096, Reason.SHAPE)
             return json.loads(data)
     except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise SignedRouteNotFound(Reason.PROBE_404) from None
         raise ReleaseStepError(proof_http(error.code)) from None
 
 def check_position(gate, plan, worker, digest, *, get=None):
@@ -333,15 +339,15 @@ def await_worker_arrival(gate, worker, budget):
     raise ReleaseStepError(Reason.EDGE_ARRIVAL)
 
 
-def pair(gate, plan, signer, phase, worker, *, direct=False):
+def pair(gate, plan, signer, phase, worker, *, direct=False, recheck_owner=None):
     if not direct:
         return _pair(gate, plan, signer, phase, worker, budget=None)
     budget = ProofBudget(DIRECT_PROOF_SECONDS)
     with enforce_proof_deadline(budget):
-        return _pair(gate, plan, signer, phase, worker, budget=budget)
+        return _pair(gate, plan, signer, phase, worker, budget=budget, recheck_owner=recheck_owner)
 
 
-def _pair(gate, plan, signer, phase, worker, *, budget):
+def _pair(gate, plan, signer, phase, worker, *, budget, recheck_owner=None):
     direct = budget is not None
     expected = {**plan, "worker_version": worker, "container_digest": plan["to_digest"]}
     first = None
@@ -359,15 +365,19 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
         check_position(gate, plan, worker, plan["to_digest"], get=scoped_read)
         budget.remaining()
 
+    confirming = False
     for attempt in range(7):
         try:
-            if budget and attempt:
+            if confirming:
+                await_worker_arrival(gate, worker, budget)
+            elif budget and attempt:
                 check_position(gate, plan, worker, plan["to_digest"], get=scoped_read)
             kwargs = {"get": scoped_read} if budget else {}
             def probe(nonce):
-                # Authority reads are part of the same deadline. Do not mint
-                # the initial ticket if those reads consumed its HTTP window.
-                if budget and not attempt and budget.remaining() < DIRECT_ATTEMPT_HTTP_SECONDS:
+                if confirming:
+                    recheck_owner()
+                # Reserve the full HTTP window after the last authority read.
+                if budget and (not attempt or confirming) and budget.remaining() < DIRECT_ATTEMPT_HTTP_SECONDS:
                     raise ReleaseStepError(Reason.DEADLINE)
                 return signed_proof(signer, phase, worker, nonce, gate, budget=budget)
 
@@ -381,8 +391,13 @@ def _pair(gate, plan, signer, phase, worker, *, budget):
             latest = safe_reason(error)
             if first is None:
                 first = latest
-            # A private 503 also represents an explicit build/schema rejection.
-            if attempt == 6 or (direct and latest not in DIRECT_PROOF_TRANSIENT):
+            # Arrival on one request does not bind the next. Never classify
+            # 404 as transient or let a failed confirmation enter normal retries.
+            if confirming or attempt == 6:
+                raise ReleaseStepError(first, latest) from None
+            confirming = (direct and attempt == 0 and recheck_owner is not None
+                          and isinstance(error, SignedRouteNotFound))
+            if direct and not confirming and latest not in DIRECT_PROOF_TRANSIENT:
                 raise ReleaseStepError(first, latest) from None
             if budget:
                 try:
@@ -500,7 +515,11 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                 stage = Stage.ACTIVE
                 check_position(gate,plan,w1,d1)
                 stage = Stage.PAIR
-                result = pair(gate,plan,signer,"W-D",w1,direct=True)
+                def recheck_owner():
+                    custody.require_current_main(reader, plan["source"])
+                    current_rollout(w1)
+
+                result = pair(gate,plan,signer,"W-D",w1,direct=True,recheck_owner=recheck_owner)
                 current_rollout(w1)
                 return result
             except Exception as forward:

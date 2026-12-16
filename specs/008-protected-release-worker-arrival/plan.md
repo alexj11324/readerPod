@@ -12,6 +12,6 @@ Implement the bounded arrival poll and earlier wall alarm in the existing single
 ## Change and verification order
 
 1. Add the Worker marker and narrow negative/positive tests. Do not change Django, database schema, release environment, or production permissions.
-2. Change only the direct controller's pre-proof arrival check. Retain protected producer custody, final nonce verification and existing rollback.
+2. For run 49831556478's arrival race, re-use the direct controller's bounded backoff, arrival check and signed gate once after the first signed GET returns 404. Recheck main and the owned rollout immediately before minting. Keep the original deadline, protected producer custody and rollback.
 3. Run the Worker marker suite, direct release smoke and custody checks, and formal required repository checks. A separately authorized protected owner release uses a fresh exact artifact from the approved canonical source. No rerun of the failed candidate.
 4. Record the signed forward result and independent current runtime readback before clearing the issue. On failed forward proof, use the same protected ownership-gated rollback and verify the restored pair and schema; do not infer success from arrival or build.
