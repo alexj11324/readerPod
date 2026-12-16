@@ -43,3 +43,13 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0050` | `#50` | Accepted | [Mature EPUB/ZIP Extraction, PDFKit + On-Device Vision OCR, and Local HTML Alignment](ADR-0050-mature-epub-zip-and-pdfkit-vision-ocr.md) |
 | `ADR-0051` | `#51` | Accepted | [Core Spotlight Local Article Indexing, Privacy Boundaries & System Dictionary Verification](ADR-0051-core-spotlight-local-indexing-and-privacy.md) |
 | `ADR-0107` | `#107` | Accepted | [Vercel AI SDK Structured Output Through Cloudflare AI Gateway](ADR-0107-vercel-ai-sdk-cloudflare-ai-gateway-migration.md) |
+| `ADR-0291` | `#291` | Accepted | [Durable intake into one unbounded Discover pool](ADR-0291-durable-unbounded-discover-intake.md) |
+| `ADR-0293` | `#293` | Accepted | [On-demand collection is separate from app refresh](ADR-0293-operator-collection-separate-from-refresh.md) |
+| `ADR-0294` | `#294` | Accepted | [One Discover pager and a bounded serving path](ADR-0294-single-discover-pager-and-unread-ranking.md) |
+| `ADR-0296` | `#296` | Accepted | [One scheduled producer per Discover collection cycle](ADR-0296-single-scheduled-discover-trigger.md) |
+| `ADR-0297` | `#297` | Accepted | [Structured reading and transcript-first audio](ADR-0297-reader-structured-content-and-transcript-first.md) |
+| `ADR-0298` | `#298` | Accepted | [Publisher source health and zero-capture review](ADR-0298-publisher-coverage-and-zero-capture-review.md) |
+| `ADR-0299` | `#299` | Accepted | [Hard publisher exposure ceilings after recommendation selection](ADR-0299-publisher-exposure-ceilings.md) |
+| `ADR-0300` | `#300` | Accepted | [Complete prelaunch release and exact independent acceptance](ADR-0300-complete-prelaunch-release-and-review.md) |
+| `ADR-0301` | `#301` | Accepted | [Hot-updatable operating policy and durable action audit](ADR-0301-runtime-policy-and-durable-action-audit.md) |
+| `ADR-0307` | `#307` | Accepted | [ReaderPod product features require sign-in](ADR-0307-signed-in-product-access.md) |
