@@ -147,6 +147,7 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
 - **SC-004 (Entitlement Integrity & Zero Data Loss)**: 100% of Pro-gated backend requests enforce PlanetScale Postgres RevenueCat state (0 client-flag bypasses); 100% of user library items, highlights, notes, tags, history, and export capabilities remain intact across Airplane Mode, expiration, cancellation, and refund transitions.
 - **SC-005 (Complete Open Data Export)**: Exported ZIP archives pass schema and SHA-256 validation, contain 100% of the user's Zone B library items, highlights, notes (`locator_id` preserved), reading/listening progress, and RSS OPML, and expire automatically from R2 within 24 hours.
 - **SC-006 (Verifiable Complete Erasure)**: Post-erasure audit checks confirm 0 remaining PostgreSQL rows across all Zone B/Zone C user tables, 0 remaining R2 objects under `private/<user_id>/` and `exports/<user_id>/`, Clerk user deletion confirmed, Zone A public catalog intact, and local iOS/iPadOS `GRDB.swift` + `CoreSpotlight` wiped clean.
+  - **Release hold (#336)**: A successful application-storage test is not proof that Clerk, Sign in with Apple, or processors erased the account. Until the required end-to-end workflow is verified, the account removal routes require authentication and return a non-cacheable 503 without initiating deletion, local wipe, or historical receipt reissue. The release criterion above remains unmet.
 
 ## Assumptions
 

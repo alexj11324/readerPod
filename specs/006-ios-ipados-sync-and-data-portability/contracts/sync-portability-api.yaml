@@ -309,30 +309,32 @@ paths:
   /account/erasure-requests:
     post:
       operationId: requestPermanentAccountErasure
-      summary: Initiate two-step verified permanent account and Zone B/C PG + R2 erasure
+      summary: Reject deletion safely until the verified account erasure workflow is available
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [confirmation_phrase, recent_auth_token]
+              required: [confirmation_phrase]
               properties:
                 confirmation_phrase:
                   type: string
                   const: DELETE MY ACCOUNT
-                recent_auth_token:
-                  type: string
-                  description: Freshly minted Clerk step-up session token (< 5 minutes old)
       responses:
-        '202':
-          description: Account locked and durable Cloudflare Workflow erasure initiated
+        '400':
+          description: Invalid confirmation phrase
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErasureRequestStatus'
-        '400':
-          description: Invalid confirmation phrase or stale step-up authentication
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: No deletion is performed or confirmed
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
           content:
             application/json:
               schema:
@@ -341,7 +343,7 @@ paths:
   /account/erasure-requests/{job_id}:
     get:
       operationId: getAccountErasureStatus
-      summary: Retrieve erasure progress or final non-PII verifiable ErasureAuditReceipt
+      summary: No historical receipt is accepted as verified completion
       parameters:
         - name: job_id
           in: path
@@ -349,22 +351,14 @@ paths:
           schema:
             type: string
             format: uuid
-        - name: receipt_token
-          in: query
-          required: true
-          schema:
-            type: string
-            description: One-time bearer token returned at erasure initiation (usable after Clerk deletion)
-      security: []
       responses:
-        '200':
-          description: Erasure workflow status and verifiable receipt when completed
-          content:
-            application/json:
+        '503':
+          description: No verified deletion status is available
+          headers:
+            Cache-Control:
               schema:
-                $ref: '#/components/schemas/ErasureRequestStatus'
-        '404':
-          description: Erasure request not found or invalid receipt token
+                type: string
+                const: private, no-store
           content:
             application/json:
               schema:

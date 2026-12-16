@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import xml.etree.ElementTree as ET
@@ -15,6 +16,7 @@ from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import build_r2_content_key, content_store
 from apps.sync.models import (
     EntitlementEvent,
+    ErasureAuditReceipt,
     ErasureRequest,
     ExportJob,
     Highlight,
@@ -24,7 +26,7 @@ from apps.sync.models import (
     SyncChangeLog,
     SyncCursor,
 )
-from apps.sync.service import export_archive_store
+from apps.sync.service import _purge_owner_application_storage, export_archive_store
 
 
 def _auth(token: str, **extra: str) -> dict[str, str]:
@@ -935,9 +937,7 @@ def test_personal_data_export_builds_valid_json_markdown_opml_zip(sync_client, s
 
 
 @pytest.mark.django_db
-def test_verifiable_permanent_account_erasure_purges_zone_bc_and_preserves_zone_a(
-    sync_client, sync_users
-):
+def test_owner_storage_purge_isolated_from_other_account_and_public_content(sync_users):
     alice = sync_users["alice"]
     bob = sync_users["bob"]
 
@@ -976,62 +976,78 @@ def test_verifiable_permanent_account_erasure_purges_zone_bc_and_preserves_zone_
     # Also create an export archive under exports/<alice.id>/
     export_archive_store.put_bytes(f"exports/{alice.id}/old-export.zip", b"PK\x03\x04dummy")
 
-    # Wrong confirmation phrase -> 400
-    bad = sync_client.post(
-        "/account/erasure-requests",
-        json={"confirmation_phrase": "delete", "recent_auth_token": "fresh-step-up-token-123"},
-        headers=_auth("tok-alice"),
+    bob_private, _ = _seed_library_item(
+        bob,
+        url="https://private.example.com/bob-capture",
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
     )
-    assert bad.status_code == 400
-
-    # Valid erasure request -> 202 with receipt & exact deleted R2 prefixes
     alice_id = alice.id
-    resp = sync_client.post(
-        "/account/erasure-requests",
-        json={
-            "confirmation_phrase": "DELETE MY ACCOUNT",
-            "recent_auth_token": "fresh-step-up-token-123",
-        },
-        headers=_auth("tok-alice"),
-    )
-    assert resp.status_code == 202
-    data = resp.json()
-    assert data["status"] == "completed"
-    receipt_token = data["receipt_token"]
-    assert receipt_token
-    receipt = data["receipt"]
-    assert receipt["r2_verified_empty"] is True
-    assert receipt["clerk_deleted"] is True
-    assert receipt["deleted_r2_prefixes"] == [f"private/{alice_id}/", f"exports/{alice_id}/"]
-    assert receipt["r2_objects_deleted"] == 3  # private article json + transcript json + export zip
-
-    # Verify Postgres Zone B & Zone C rows are gone
+    report = _purge_owner_application_storage(user=alice)
+    assert report.r2_verified_empty is True
+    assert report.deleted_r2_prefixes == [f"private/{alice_id}/", f"exports/{alice_id}/"]
+    assert report.r2_objects_deleted == 3
+    assert report.pg_rows_deleted["user_profile"] == 1
     assert not UserProfile.objects.filter(id=alice_id).exists()
     assert not LibraryItem.objects.filter(user_id=alice_id).exists()
     assert not Highlight.objects.filter(user_id=alice_id).exists()
     assert not CanonicalArticle.objects.filter(id=priv_article.id).exists()
     assert not TranscriptDocument.objects.filter(owner_user_id=alice_id).exists()
-
-    # Verify Zone A public article & R2 content and Bob's account are untouched!
     assert CanonicalArticle.objects.filter(id=pub_article.id).exists()
     assert content_store.get_json(pub_article.r2_content_key) is not None
     assert UserProfile.objects.filter(id=bob.id).exists()
+    assert CanonicalArticle.objects.filter(id=bob_private.id, owner_user=bob).exists()
+    assert content_store.get_json(bob_private.r2_content_key) is not None
+    assert not ErasureRequest.objects.exists()
+    assert not ErasureAuditReceipt.objects.exists()
 
-    # Verify post-deletion receipt polling works without Clerk JWT via receipt_token
-    poll = sync_client.get(
-        f"/account/erasure-requests/{data['job_id']}",
-        query_params={"receipt_token": receipt_token},
-    )
-    assert poll.status_code == 200
-    assert poll.json()["receipt"]["receipt_id"] == receipt["receipt_id"]
-    assert ErasureRequest.objects.get(id=data["job_id"]).clerk_user_id == ""
 
-    # Wrong receipt token -> 404
-    bad_poll = sync_client.get(
-        f"/account/erasure-requests/{data['job_id']}",
-        query_params={"receipt_token": "invalid-token"},
+@pytest.mark.django_db
+def test_public_erasure_stays_non_destructive_and_hides_unverified_receipts(sync_client, sync_users):
+    owner = sync_users["alice"]
+    article, item = _seed_library_item(owner, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
+    old = ErasureRequest.objects.create(
+        user_id=owner.id, status=ErasureRequest.Status.COMPLETED,
+        receipt_token_hash=hashlib.sha256(b"fixture-prior-receipt").hexdigest(),
     )
-    assert bad_poll.status_code == 404
+    ErasureAuditReceipt.objects.create(
+        erasure_request_id=old.id, user_id_sha256="0" * 64,
+        r2_verified_empty=True, clerk_deleted=True,
+    )
+    route = "/account/erasure-requests"
+    payload = {"confirmation_phrase": "DELETE MY ACCOUNT"}
+    headers = _auth("tok-alice")
+    assert sync_client.post(route, json=payload).status_code == 401
+    assert sync_client.post(route, json={"confirmation_phrase": "delete"}, headers=headers).status_code == 400
+    blocked = sync_client.post(route, json=payload, headers=headers)
+    for response in (
+        blocked,
+        sync_client.get(f"{route}/{old.id}?receipt_token=fixture-prior-receipt", headers=headers),
+        sync_client.get(f"{route}/{old.id}", headers=_auth("tok-bob")),
+    ):
+        assert response.status_code == 503
+        assert response["Cache-Control"] == "private, no-store"
+        assert response.json()["error_code"] == "account_erasure_unavailable"
+        assert "receipt" not in response.json()
+    assert sync_client.get(f"{route}/{old.id}").status_code == 401
+    assert UserProfile.objects.filter(id=owner.id).exists()
+    assert LibraryItem.objects.filter(id=item.id, user=owner).exists()
+    assert content_store.get_json(article.r2_content_key) is not None
+    assert ErasureRequest.objects.get(id=old.id).status == ErasureRequest.Status.COMPLETED
+    assert ErasureAuditReceipt.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_owner_storage_purge_does_not_claim_success_when_owner_keys_remain(sync_users, monkeypatch):
+    owner = sync_users["alice"]
+    article, item = _seed_library_item(owner, visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE)
+    monkeypatch.setattr(content_store, "delete_prefix", lambda prefix: 0)
+    with pytest.raises(RuntimeError, match="could not be verified empty"):
+        _purge_owner_application_storage(user=owner)
+    # The PG transaction did not commit after negative storage verification.
+    assert UserProfile.objects.filter(id=owner.id).exists()
+    assert LibraryItem.objects.filter(id=item.id, user=owner).exists()
+    assert content_store.get_json(article.r2_content_key) is not None
+    assert not ErasureAuditReceipt.objects.exists()
 
 
 @pytest.mark.django_db

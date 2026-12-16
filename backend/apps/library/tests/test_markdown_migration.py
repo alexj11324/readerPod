@@ -50,7 +50,7 @@ from apps.library.storage import (
     content_store,
 )
 from apps.sync.models import ListeningProgress
-from apps.sync.service import initiate_and_execute_erasure, search_user_library
+from apps.sync.service import _purge_owner_application_storage, search_user_library
 from apps.translation.models import TranslationArtifact, TranslationSegment
 from apps.translation.service import (
     SegmentTranslationResult,
@@ -523,20 +523,63 @@ def test_zone_c_privacy_isolation_and_gdpr_erasure_purges_markdown_in_local_r2_d
         locator_parity_ok=True,
     )
 
-    # GDPR Erasure MUST purge .md, .sidecar.json, .json from LOCAL_R2_DIR AND Zone C ledger rows
+    # Include real PG translation segments and all of their owner-scoped object forms.
+    owned_articles = [priv_article, CanonicalArticle.objects.create(
+        source_type=CanonicalArticle.SourceType.WEB,
+        canonical_url="https://private.example.org/another-owner",
+        url_hash=uuid.uuid4().hex,
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner_user=bob,
+        source_domain="private.example.org",
+        title="Other owner fixture",
+        detected_language="en",
+        access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
+    )]
+    artifacts = []
+    keys_by_owner = []
+    for owner, article in zip((alice, bob), owned_articles, strict=True):
+        raw_key = build_r2_translation_key(
+            article_id=article.id, content_version=1, target_lang="zh-Hans",
+            visibility_zone="private", owner_user_id=owner.id,
+        )
+        artifact = TranslationArtifact.objects.create(
+            article=article, content_version=1, source_lang="en", target_lang="zh-Hans",
+            visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE, owner_user=owner,
+            prompt_version="v1", status=TranslationArtifact.Status.COMPLETED, r2_translation_key=raw_key,
+        )
+        blocks = [{
+            "locator_id": "blk_v1_0000_1111aaaa", "segment_index": 0, "status": "completed",
+            "is_passthrough": False, "translated_text": "各账户独立", "translated_rich_spans": [],
+        }]
+        TranslationSegment.objects.create(
+            artifact=artifact, segment_index=0, locator_ids=["blk_v1_0000_1111aaaa"],
+            translated_blocks=blocks, status=TranslationSegment.Status.COMPLETED,
+        )
+        article_content_repo.write_translation_content(artifact, translated_blocks=blocks, save_artifact=True)
+        keys = [raw_key, artifact.r2_markdown_key, artifact.r2_sidecar_key]
+        assert all(key.startswith(f"private/{owner.id}/") and (tmp_path / key).is_file() for key in keys)
+        artifacts.append(artifact.id)
+        keys_by_owner.append(keys)
+
+    # An unattributable historical shared cache object is not erased or reassigned by a per-owner purge.
+    historical_key = "cache/translations/v2/zh-Hans/fixture-not-owned.json"
+    content_store.put_json(historical_key, {"fixture": True})
     alice_id = alice.id
-    _, receipt, _ = initiate_and_execute_erasure(
-        user=alice,
-        confirmation_phrase="DELETE MY ACCOUNT",
-        recent_auth_token="fresh-step-up-token-2026",
-    )
-    assert receipt.r2_verified_empty is True
-    assert receipt.pg_rows_deleted_json.get("content_migration_ledger") == 1
+    report = _purge_owner_application_storage(user=alice)
+    assert report.r2_verified_empty is True
+    assert report.pg_rows_deleted.get("content_migration_ledger") == 1
     assert ContentMigrationLedger.objects.filter(owner_user_id=alice_id).count() == 0
     assert ContentMigrationLedger.objects.filter(id=pub_ledger.id).exists()
     assert content_store.list_prefix(f"private/{alice_id}/") == []
     assert not (tmp_path / priv_article.r2_markdown_key).exists()
     assert not (tmp_path / priv_article.r2_sidecar_key).exists()
+    assert not TranslationArtifact.objects.filter(id=artifacts[0]).exists()
+    assert not TranslationSegment.objects.filter(artifact_id=artifacts[0]).exists()
+    assert TranslationArtifact.objects.filter(id=artifacts[1], owner_user=bob).exists()
+    assert TranslationSegment.objects.filter(artifact_id=artifacts[1]).exists()
+    assert all(not (tmp_path / key).exists() for key in keys_by_owner[0])
+    assert all((tmp_path / key).is_file() for key in keys_by_owner[1])
+    assert content_store.get_json(historical_key) == {"fixture": True}
     # Public Zone A Markdown & sidecar remain intact!
     assert (tmp_path / pub_article.r2_markdown_key).exists()
     assert (tmp_path / pub_article.r2_sidecar_key).exists()
