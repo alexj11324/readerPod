@@ -16,11 +16,13 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
-from bs4 import BeautifulSoup, Tag
+
+if TYPE_CHECKING:
+    from bs4 import BeautifulSoup, Tag
 
 from apps.core.provider_governance import (
     PaidFallbackNotApprovedError,
@@ -953,6 +955,8 @@ class ParsedDocument:
 
 def clean_wechat_html(raw_html: str) -> str:
     """Strip WeChat Official Account boilerplate/footer noise and normalize data-src images."""
+    from bs4 import BeautifulSoup
+
     soup = BeautifulSoup(raw_html or "", "html.parser")
 
     for selector in WECHAT_BOILERPLATE_SELECTORS:
@@ -1224,6 +1228,8 @@ class SemanticHTMLParser:
         meta = metadata or {}
         if source_type == "wechat" and html:
             html = clean_wechat_html(html)
+
+        from bs4 import BeautifulSoup
 
         soup = BeautifulSoup(html or "", "html.parser")
         jsonld_free, duration_seconds = self._extract_jsonld_info(soup)

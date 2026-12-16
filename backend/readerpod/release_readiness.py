@@ -60,9 +60,15 @@ def private_readiness(request):
         return response
 
     started = time.monotonic_ns()
+    request_id = getattr(request, "request_id", "") or "-"
 
     def observe(stage: str) -> None:
-        logger.warning("readerpod_release_proof stage=%s elapsed_ms=%d", stage, (time.monotonic_ns() - started) // 1_000_000)
+        logger.warning(
+            "readerpod_release_proof request_id=%s stage=%s elapsed_ms=%d",
+            request_id,
+            stage,
+            (time.monotonic_ns() - started) // 1_000_000,
+        )
 
     # This handler is mounted only behind Ninja's Worker service auth.
     observe("django_route_enter")

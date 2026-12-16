@@ -12,10 +12,8 @@ import re
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
-from markdownify import markdownify as html_to_markdown
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 from mdit_py_plugins.footnote import footnote_plugin
 
@@ -906,6 +904,9 @@ def parse_markdown_to_canonical_document(
 
 def html_to_canonical_markdown(cleaned_html: str, base_url: str = "") -> dict[str, Any]:
     """Django resilience fallback: convert HTML -> GFM Markdown (via `markdownify`) -> canonical AST."""
+    from bs4 import BeautifulSoup
+    from markdownify import markdownify as html_to_markdown
+
     soup = BeautifulSoup(cleaned_html or "", "html.parser")
 
     for tag_name in _HTML_REMOVE_TAGS:
