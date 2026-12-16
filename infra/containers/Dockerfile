@@ -13,9 +13,10 @@ ARG READERPOD_UV_VERSION=0.10.9
 RUN if [ -n "$READERPOD_UV_VERSION" ]; then pip install --no-cache-dir "uv==$READERPOD_UV_VERSION"; else pip install --no-cache-dir uv; fi
 
 COPY backend/pyproject.toml backend/uv.lock /app/
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --compile-bytecode --frozen --no-dev --no-install-project
 
 COPY backend/ /app/
+RUN .venv/bin/python -m compileall -q apps readerpod
 # The protected image build supplies this immutable source revision. Default builds
 # still work, but an unbound image can never pass the release probe.
 ARG READERPOD_SOURCE_REVISION=""
