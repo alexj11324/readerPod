@@ -35,7 +35,7 @@ Apply the [FR-014 source policy](spec.md#issue-12-acceptance-for-substack-rss) p
 
 **Target Platform**: Native iOS & iPadOS (single shared Swift project); Cloudflare-first backend (zero AWS).
 
-**Performance Goals**: Measure real baselines (`SC-005`) for `GET /v1/discover/feed` p50/p95 latency (cold-start KV hit vs. personalized bounded SQL query), catalog freshness (median age), domain diversity (<= 25% per carousel), and 60/120fps carousel scrolling on real iPhone & iPad devices before locking hard production SLAs.
+**Performance Goals**: Measure real baselines (`SC-005`) for `GET /v1/discover/feed` p50/p95 latency (cold-start KV hit vs. personalized bounded SQL query), catalog freshness (median age), final recommendation diversity (exact ADR-0299 ceilings), and 60/120fps carousel scrolling on real iPhone & iPad devices before locking hard production SLAs.
 
 **Constraints**: Strict 4-tab IA; zero fabricated ranks/reasons/scores; zero Zone B/C private leakage into Zone A; zero AWS services; no always-on polling daemons; graceful degradation when Jev or external APIs fail.
 
@@ -186,3 +186,7 @@ Use one [reading contract](contracts/reading-lifecycle.md) across qualification,
 ## Daily intake readback (#298)
 
 Use a management command over the existing completed ledger, sharing the authenticated ingest path's canonical final settlement digest. Use existing source review evidence for lifecycle and enrollment and omit URLs from output. Exercise the PostgreSQL-backed catalog sync and source review tests. No scheduler, authorization, or schema change.
+
+## #299: final publisher exposure
+
+Use one reusable integer selector and canonical publisher identity at the current daily recommendation/response boundaries. Embed the slate and same-day already-issued independent keys in the existing CAS-protected authority object, beside rather than in place of its complete eligibility `items`; use the existing closed daily report to retain completed slate history. Gate recommendation membership separately from public body authorization or explicit publisher browsing. Apply the same ceiling after egress filtering and merge, preserve opaque continuation through examined candidate windows, and verify with isolated Linux fixtures. No new service, data store, transport, compute, production record changes, or source permission changes.
