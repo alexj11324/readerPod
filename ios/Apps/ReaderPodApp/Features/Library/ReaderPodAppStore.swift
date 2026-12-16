@@ -563,7 +563,7 @@ public final class ReaderPodAppStore {
             defer {
                 if self.accountSetupOperation == operation { self.accountSetupTask = nil }
             }
-            func isCurrent() -> Bool {
+            @MainActor func isCurrent() -> Bool {
                 !Task.isCancelled && !self.isOfflineMode && self.hasCurrentProductAccount &&
                     self.productAccount == identity && self.accountSetupOperation == operation
             }
