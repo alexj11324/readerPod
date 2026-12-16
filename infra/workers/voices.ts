@@ -420,7 +420,7 @@ function regionLabel(locale: string): string {
     IE: "IE",
     CN: "普通话",
     TW: "台湾",
-    HK: "粤语",
+    HK: "HK",
     FR: "FR",
     DE: "DE",
     JP: "JP",
@@ -439,23 +439,49 @@ function normalizeLangBase(raw: string): string {
   return clean.split(/[-_]/)[0] || clean;
 }
 
+// Microsoft lists these exact primary voices as Cantonese. Locale alone
+// does not justify removing every future Hong Kong record (e.g. en-HK).
+const CANTONESE_EDGE_VOICE_IDS = new Set([
+  "zh-hk-hiumaanneural",
+  "zh-hk-wanlungneural",
+  "zh-hk-hiugaaineural",
+  "zh-hk-hiumaan:dragonhdomniv2neural",
+  "zh-hk-perlacourante:dragonlatestneural",
+  "zh-hk-wanlung:dragonhdomniv2neural",
+]);
+
 export async function handleListDynamicVoices(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const rawLang = (url.searchParams.get("lang") || "").trim();
   const langBase = rawLang ? normalizeLangBase(rawLang) : "";
 
   let edgeVoices: CloudVoiceItem[] = [];
+  let edgeCatalog: "complete" | "unavailable" = "unavailable";
   try {
     const resp = await fetch(EDGE_VOICES_URL, {
       cf: { cacheTtl: 21600, cacheEverything: true },
     });
     if (resp.ok) {
       const rawList = (await resp.json()) as EdgeVoiceRaw[];
+      // An empty or malformed upstream response does not attest any removals.
+      if (!Array.isArray(rawList) || !rawList.every((v) =>
+        typeof v?.Locale === "string" && v.Locale.trim().length > 0
+      ) || !rawList.some((v) => typeof v.ShortName === "string" && v.ShortName.trim().length > 0)) {
+        throw new Error("Edge voice list unavailable");
+      }
       const seenNames = new Set<string>();
+      // A successful parse need not cover a requested locale. Do not
+      // mistake its omission for a positive empty offer. Explicit yue is a
+      // local catalog opt-out, not a negative inference about the provider.
+      let requestedLocaleObserved = !langBase || langBase === "yue";
       for (const v of rawList) {
         const locale = (v.Locale || "").trim();
         const vLangBase = normalizeLangBase(locale);
-        if (langBase && vLangBase !== langBase) continue;
+        if (vLangBase === "yue" || (langBase && vLangBase !== langBase)) continue;
+        const voiceID = v.ShortName.trim().toLowerCase();
+        if (!voiceID) continue;
+        requestedLocaleObserved = true;
+        if (CANTONESE_EDGE_VOICE_IDS.has(voiceID)) continue;
 
         const baseName = extractEdgeShortDisplayName(v.ShortName);
         if (!baseName) continue;
@@ -489,8 +515,11 @@ export async function handleListDynamicVoices(request: Request): Promise<Respons
         });
         if (langBase && edgeVoices.length >= 24) break;
       }
+      if (!requestedLocaleObserved) throw new Error("Edge voice locale not represented");
+      edgeCatalog = "complete";
     }
   } catch {
+    edgeVoices = [];
     // Graceful fallback to partner voices if Edge list fetch is temporarily unreachable
   }
 
@@ -507,13 +536,14 @@ export async function handleListDynamicVoices(request: Request): Promise<Respons
     JSON.stringify({
       language: rawLang || "all",
       total: combined.length,
+      edge_catalog: edgeCatalog,
       voices: combined,
     }),
     {
       status: 200,
       headers: {
         "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": edgeCatalog === "complete" ? "public, max-age=3600" : "no-store",
       },
     }
   );
