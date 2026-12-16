@@ -4077,6 +4077,23 @@ function discoverDirectoryCategory(raw: string | undefined): DiscoverSourceDef["
     : undefined;
 }
 
+type SourcePollingDisposition = "active" | "withdrawn" | "paused" | "unverified" | "policy_hold";
+
+// The owner paywall list affects admission, never durable source lifecycle.
+// "policy_hold" means removing membership alone restores ordinary polling.
+export function sourcePollingDisposition(
+  source: Pick<DiscoverSourceDef, "domain" | "isActive">,
+  lifecycle: { is_active: boolean; is_withdrawn: boolean } | undefined,
+  requiresDirectoryAuthority: boolean,
+  policy?: ReadonlySet<string>,
+): SourcePollingDisposition {
+  if (lifecycle?.is_withdrawn === true) return "withdrawn";
+  if (source.isActive === false || lifecycle?.is_active === false) return "paused";
+  if (requiresDirectoryAuthority && !lifecycle) return "unverified";
+  if (discoverOwnerPaywallHeld(source.domain, policy)) return "policy_hold";
+  return "active";
+}
+
 /**
  * PostgreSQL is the runtime source-directory authority: its rows add/retire operator-controlled
  * sources and carry lifecycle state. The embedded list remains only a cold-start/offline fallback
@@ -4491,13 +4508,15 @@ export async function refreshDiscoverCatalog(
       : sources;
     const activeSources: DiscoverSourceDef[] = [];
     const skippedInactiveSources: string[] = [];
+    const dispositions = new Map<DiscoverSourceDef, SourcePollingDisposition>();
     for (const src of directorySources) {
       if (options?.isolated && options.publisherFeedsOnly && src.validationProvenance !== PUBLISHER_FEED_AUDIT) continue;
       if (options?.isolated && options.indexedOnly && src.validationProvenance !== INDEX_AUDIT) continue;
       if (options?.isolated && options.retrySlugs && !options.retrySlugs.has(src.slug)) continue;
       const lifecycle = lifecycleStates.get(directoryFeedKey(src.feedUrl));
-      const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
-      if (src.isActive !== false && !lifecycleInactive && !discoverOwnerPaywallHeld(src.domain) && (!requiresDirectoryAuthority || !!lifecycle)) {
+      const disposition = sourcePollingDisposition(src, lifecycle, requiresDirectoryAuthority);
+      dispositions.set(src, disposition);
+      if (disposition === "active") {
         activeSources.push(src);
       } else {
         skippedInactiveSources.push(src.slug);
@@ -5173,11 +5192,8 @@ export async function refreshDiscoverCatalog(
         const sourceSettlement = scheduled ? sourceSettlementReceipt(directorySources.map(source => {
           const reference = sourceStateDigest(source);
           const result = settledBySource.get(reference);
-          const lifecycle = lifecycleStates.get(directoryFeedKey(source.feedUrl));
-          const notAttempted = result ? undefined : lifecycle?.is_withdrawn === true ? "withdrawn"
-            : discoverOwnerPaywallHeld(source.domain) ? "policy_hold"
-            : requiresDirectoryAuthority && !lifecycle ? "unverified"
-            : lifecycle?.is_active === false || source.isActive === false ? "paused"
+          const disposition = dispositions.get(source);
+          const notAttempted = result ? undefined : disposition && disposition !== "active" ? disposition
             : sourceBudgetAllocations.get(source.slug) === 0 ? "budget_deferred" : "unknown";
           return {
             source: reference, feedRef: readingDigest(source.feedUrl), publisher: publisherHost(source.domain),

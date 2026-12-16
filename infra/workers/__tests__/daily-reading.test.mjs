@@ -4017,3 +4017,24 @@ test("an ordinary head redirect does not delegate cursor scope to a different or
   assert.equal(state.etag,undefined);
   assert.deepEqual(requests,[source.feedUrl,landing]);
 });
+
+test("approved paywall membership is a reversible read reason, not source lifecycle", async () => {
+  const { sourcePollingDisposition } = await import("../discover.ts");
+  const domain = "journal.example.org";
+  const source = Object.freeze({ domain, isActive: true });
+  const active = Object.freeze({ is_active: true, is_withdrawn: false });
+  const paused = Object.freeze({ is_active: false, is_withdrawn: false });
+  const withdrawn = Object.freeze({ is_active: false, is_withdrawn: true });
+  const held = new Set([domain]), removed = new Set();
+  assert.equal(sourcePollingDisposition(source, active, true, held), "policy_hold");
+  assert.equal(sourcePollingDisposition(source, active, true, removed), "active");
+  assert.equal(sourcePollingDisposition(source, paused, true, held), "paused");
+  assert.equal(sourcePollingDisposition(source, paused, true, removed), "paused");
+  assert.equal(sourcePollingDisposition(source, withdrawn, true, held), "withdrawn");
+  assert.equal(sourcePollingDisposition(source, withdrawn, true, removed), "withdrawn");
+  assert.equal(sourcePollingDisposition(source, undefined, true, held), "unverified");
+  assert.equal(sourcePollingDisposition(source, undefined, true, removed), "unverified");
+  const historical = Object.freeze({ domain, isActive: false });
+  assert.equal(sourcePollingDisposition(historical, undefined, false, removed), "paused");
+  assert.deepEqual(active, { is_active: true, is_withdrawn: false });
+});
