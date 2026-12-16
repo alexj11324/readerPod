@@ -166,6 +166,9 @@ def apply(change,plan,stage,get=cf):
     # may call this; never decide from a public fixture or opt-out shell.
     require(os.environ.get("GITHUB_ACTIONS")=="true" and os.environ.get("READERPOD_PROTECTED_RELEASE")=="production-approved",
        "mutation allowed only in reviewed protected CI job")
+    if "rollback_run_id" in plan:
+        require(plan["rollback_run_id"] is not None and plan["rollback_run_id"] == os.environ.get("GITHUB_RUN_ID"),
+                "reverse rollout run identity does not match the protected caller")
     snap=snapshot(get)
     body=rollout_body(snap,plan,stage,change)
     out=get("POST",snap["app_path"]+"/rollouts",body)
