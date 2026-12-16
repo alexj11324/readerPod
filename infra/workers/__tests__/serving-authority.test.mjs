@@ -45,6 +45,9 @@ function mounted(t, count = 5) {
       const data = key === PUBLISHED_READING_KEY ? snapshot : texts.get(key);
       return data ? { key, uploaded:new Date(now), size:JSON.stringify(data).length, json:async () => structuredClone(data) } : null;
     },
+    async head(key) {
+      return texts.has(key) ? { key, uploaded:new Date(now) } : null;
+    },
     async list({prefix}) {
       return { objects:[...texts.keys()].filter(key => key.startsWith(prefix)).map(key => ({key,uploaded:new Date(now)})),
         truncated:false };
