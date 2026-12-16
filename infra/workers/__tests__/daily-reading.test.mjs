@@ -3053,6 +3053,145 @@ test("an Inbox queue failure remains visible without stopping the scheduled Disc
   ]);
 });
 
+test("completed source receipt separates actual settled fresh, empty, 304, parse failure, transport and not attempted",async t=>{
+  const {sourceStateDigest}=await import("../discover.ts");
+  const f=await setup(t,[]);
+  const tests=["fresh","empty","unchanged","invalid","transport","paused"];
+  const input=tests.map(slug=>({slug,domain:slug+".example.org",feedUrl:"https://"+slug+".example.org/rss",
+    adapter:"rss",name:"Synthetic "+slug,topics:["science"],kind:"publisher",isActive:slug!=="paused",
+    qualityWeight:0.8,dailyCandidateBudget:10}));
+  const stateKey="discover/source-state/v1.json";
+  await f.bucket.put(stateKey,JSON.stringify({unchanged:{
+    sourceDigest:sourceStateDigest(input[2]),platformChecked:true,etag:"old"
+  }}));
+  const capturedUrl="https://fresh.example.org/articles/synthetic-new";
+  const seen=[];
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    const u=new URL(String(value));
+    seen.push(u.host);
+    const rss = entries => new Response('<rss version="2.0"><channel><title>Synthetic Journal</title>'+
+      entries+"</channel></rss>",{headers:{"content-type":"application/rss+xml"}});
+    if(u.host==="fresh.example.org"){
+      const entry="<item><title>Independent Synthetic Astronomy Witness</title><link>"+capturedUrl+"</link>"+
+        "<description>A distinctive article synopsis safely tagged in this fixture.</description><pubDate>"+
+        new Date(now).toUTCString()+"</pubDate></item>";
+      return rss(entry+entry);
+    }
+    if(u.host==="empty.example.org")return rss("");
+    if(u.host==="unchanged.example.org"){
+      assert.equal(new Headers(init.headers).get("If-None-Match"),"old");return new Response(null,{status:304});
+    }
+    if(u.host==="invalid.example.org")return new Response("<rss><channel><malformed>");
+    if(u.host==="transport.example.org")throw new TypeError("synthetic network error");
+    throw new Error("Unexpected network");
+  });
+  const result=await refreshDiscoverCatalog(f.env,undefined,input,{dailyRunDate:day});
+  assert.equal(result.items.length,1);
+  const receipt=await f.read(marker);
+  const condensed=Object.fromEntries(receipt.sourceSettlement.map(row=>[row.publisher,
+    [row.disposition,row.observedDistinct,row.durableCapturedDistinct]]));
+  assert.deepEqual(condensed,{
+    "fresh.example.org":["parsed",1,1],
+    "empty.example.org":["verified_empty_feed",0,0],
+    "unchanged.example.org":["conditional_unchanged",null,0],
+    "invalid.example.org":["invalid_feed",null,0],
+    "transport.example.org":["unavailable",null,0],
+    "paused.example.org":["not_attempted",null,0],
+  });
+  assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="paused.example.org").notAttempted,"paused");
+  assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="empty.example.org").rawEntries,0);
+  assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="fresh.example.org").rawEntries,2);
+  assert.deepEqual(receipt.publisherCapture.find(row=>row.publisher==="fresh.example.org"),{
+    publisher:"fresh.example.org",sources:1,durableCapturedDistinct:1,incompleteSourceObservations:1,
+    status:"captured",dispositions:{parsed:1}
+  });
+  const status=publisher=>receipt.publisherCapture.find(v=>v.publisher===publisher+".example.org").status;
+  assert.equal(status("empty"),"zero_captured");
+  for(const publisher of ["unchanged","invalid","transport","paused"])assert.equal(status(publisher),"observation_incomplete");
+  assert.equal(receipt.run_date,day);
+  assert.equal(receipt.captureIntake.runDate,day);
+  assert.equal(receipt.captureIntake.syncKey,"full:"+day);
+  const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent(receipt.captureIntake.syncKey)+".json");
+  assert.equal(outbox.items_fingerprint,receipt.captureIntake.outboxFingerprint);
+  const before=[...seen];
+  await scheduleDailyReading(f.env,clock("05:15"));
+  assert.deepEqual(seen,before,"the existing day marker prevents another origin poll");
+  assert.deepEqual(await f.read(marker),receipt,"duplicate scheduled delivery does not record another receipt");
+  assert.equal(seen.includes("paused.example.org"),false);
+  assert.equal(JSON.stringify(receipt.sourceSettlement).includes(capturedUrl),false);
+  assert.ok([...f.bucket.store.keys()].some(key=>key.includes("outbox")));
+});
+
+
+test("publisher capture denominators do not double count shared canonical metadata or report an uncommitted outbox",async()=>{
+  const {publisherCaptureReceipt, sourceSettlementReceipt}=await import("../discover-source-settlement.ts");
+  const url="https://same-publisher.example.org/articles/fixture";
+  const common={publisher:"same-publisher.example.org",disposition:"parsed",observed:[url],rawEntries:1};
+  const rows=[{...common,source:"official-rss",feedRef:"exact-rss"},{...common,source:"official-index",feedRef:"exact-index"}];
+  const captured=sourceSettlementReceipt(rows,[{source:"official-index",url},{source:"official-index",url}]);
+  assert.deepEqual(captured.map(row=>row.durableCapturedDistinct),[0,1]);
+  assert.equal(publisherCaptureReceipt(captured)[0].durableCapturedDistinct,1);
+  const absent=publisherCaptureReceipt(sourceSettlementReceipt(rows,null))[0];
+  assert.equal(absent.durableCapturedDistinct,null);
+  assert.equal(absent.status,"intake_unconfirmed");
+});
+
+for(const mode of ["no-matches","mixed","all-failed","match","valid-null-siblings"]){
+  test("bounded index observation stays distinct from both complete zero and fresh transport failure: "+mode,async t=>{
+    const {PUBLICATION_INDEXES}=await import("../publication-index.ts");
+    const f=await setup(t,[]);
+    const index=PUBLICATION_INDEXES[0];
+    const ordinary={slug:"fixture-feed",domain:"fixture-feed.example.org",feedUrl:"https://fixture-feed.example.org/rss",
+      adapter:"rss",name:"Synthetic Source",topics:["science"],kind:"publisher",isActive:true,
+      qualityWeight:0.8,dailyCandidateBudget:10};
+    const calls=[];
+    const rss=(entries="")=>new Response('<rss version="2.0"><channel><title>Synthetic Journal</title>'+entries+"</channel></rss>");
+    t.mock.method(globalThis,"fetch",async value=>{
+      const url=new URL(String(value));
+      calls.push(url.host);
+      if(url.host==="fixture-feed.example.org")return rss(
+        "<item><title>Independent Synthetic Astronomy Witness</title><link>https://fixture-feed.example.org/articles/example</link>"+
+        "<description>Distinctive fictional article synopsis.</description><pubDate>"+new Date(now).toUTCString()+"</pubDate></item>");
+      if(url.host==="public.api.bsky.app"){
+        if(mode==="mixed")return Response.json({feed:[null]});
+        if(mode==="all-failed")return new Response(null,{status:503});
+        const good={post:{author:{handle:index.domain},record:{createdAt:now},
+          embed:{external:{title:"Independent Synthetic Index Witness",uri:"https://"+index.domain+"/world/synthetic-article-example"}}}};
+        return Response.json({feed:mode==="match"?[good]:mode==="valid-null-siblings"?[null,good,{wrong_shape:true}]:[]});
+      }
+      if(url.host==="www.bing.com"){
+        if(mode==="mixed")return new Response(null,{status:503});
+        return mode==="all-failed"?new Response("<html>not a feed</html>"):rss();
+      }
+      if(url.host==="hn.algolia.com"){
+        return mode==="all-failed"?new Response(null,{status:503}):Response.json({hits:[]});
+      }
+      throw new Error("Unexpected network");
+    });
+    await refreshDiscoverCatalog(f.env,undefined,[ordinary,index],{dailyRunDate:day});
+    const receipt=await f.read(marker);
+    const source=receipt.sourceSettlement.find(x=>x.publisher===index.domain);
+    const aggregate=receipt.publisherCapture.find(x=>x.publisher===index.domain);
+    const expected={
+      "no-matches":["sampled",0,{parsed:3,partial:0,malformed:0,unavailable:0}],
+      "mixed":["sampled",0,{parsed:1,partial:0,malformed:1,unavailable:1}],
+      "all-failed":["unavailable",null,{parsed:0,partial:0,malformed:1,unavailable:2}],
+      "match":["sampled",1,{parsed:1,partial:0,malformed:0,unavailable:0}],
+      "valid-null-siblings":["sampled",1,{parsed:0,partial:1,malformed:0,unavailable:0}],
+    }[mode];
+    assert.deepEqual([source.disposition,source.observedDistinct,source.indexEvidence],expected);
+    assert.equal(aggregate.incompleteSourceObservations,1);
+    const matched=mode==="match"||mode==="valid-null-siblings";
+    assert.equal(aggregate.status,matched?"captured":"observation_incomplete");
+    assert.deepEqual(calls.filter(host=>["public.api.bsky.app","www.bing.com","hn.algolia.com"].includes(host)),
+      matched?["public.api.bsky.app"]:["public.api.bsky.app","www.bing.com","hn.algolia.com"]);
+    assert.equal(calls.includes(index.domain),false,"index discovery must not request the publisher");
+    const outbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent(receipt.captureIntake.syncKey)+".json");
+    const contract=outbox.run.source_capture.publishers.find(x=>x.publisher===index.domain).receipts[0];
+    assert.deepEqual(contract.index_evidence,expected[2]);
+    assert.equal(contract.observed_distinct,expected[1]);
+  });
+}
 test("exact still-approved stored body inside 26h lease needs no repeat origin inspection",async t=>{
   const from=await priorPool(t,1);
   const f=await nextPool(t,from,0);
