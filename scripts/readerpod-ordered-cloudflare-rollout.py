@@ -41,6 +41,9 @@ def cf(method,path,body=None,*,timeout=16):
     require(not any(x in path for x in ("..","?","#","\r","\n")),"invalid API path")
     tail=path.split("/")
     require(path in (f"/workers/scripts/{WORKER}/deployments","/containers/applications")
+            or (method=="GET" and path==f"/workers/scripts/{WORKER}/schedules")
+            or (method=="GET" and len(tail)==6 and tail[:5]==["","workers","scripts",WORKER,"versions"]
+                and gate.VERSION.fullmatch(tail[5]))
             or (len(tail) in (4,5) and tail[:3]==["","containers","applications"] and gate.VERSION.fullmatch(tail[3])
                 and (len(tail)==4 or tail[4] in ("rollouts","instances-v2")))
             or (method=="GET" and len(tail)==6 and tail[:3]==["","containers","applications"]
@@ -103,11 +106,17 @@ def authority(get):
 def snapshot(get):
     path,app,w=authority(get)
     return {"account_id":A,"worker":WORKER,"app_path":path,"worker_version":w["versions"][0]["version_id"],
-       "container_image":app["configuration"]["image"],"active_rollout_id":app.get("active_rollout_id")}
+       "container_image":app["configuration"]["image"],"active_rollout_id":app.get("active_rollout_id"),
+       "app_version":app.get("version")}
 
 def rollout_body(before,plan,stage,change):
     require(re.fullmatch(r"[A-Za-z0-9._-]{8,56}",change) and plan.get("change_id")==change,"approved manifest change ID required")
     require(before["active_rollout_id"] is None,"another Container rollout is active")
+    if stage=="rollback-django" or "expected_app_version" in plan:
+        revision=plan.get("expected_app_version")
+        require(type(revision) is int and revision > 0,"owned application revision required")
+        require(type(before.get("app_version")) is int and before["app_version"]==revision,
+                "current application version changed after owned receipt")
     expected=plan["expected_worker_in_phase"]
     require(before["worker_version"]==expected,"unexpected Worker before image mutation")
     source=plan["from_digest"]
@@ -162,7 +171,7 @@ def selftest():
     w0="eeeeeeee-ffff-1111-2222-333333333333"
     old="sha256:"+"3"*64; digest="sha256:"+"d"*64
     path="/containers/applications/"+cid; trace=[]
-    application={"id":cid,"name":APP,"scheduling_policy":"default","configuration":{"image":IMAGE_PREFIX+digest}}
+    application={"id":cid,"name":APP,"scheduling_policy":"default","version":138,"configuration":{"image":IMAGE_PREFIX+digest}}
     deployment={"created_on":"2026-12-14T10:44:22.087491Z","versions":[{"version_id":w0,"percentage":100}]}
     old_deployment={"created_on":"2026-12-13T02:12:47Z","versions":[{"version_id":"1"*32,"percentage":100}]}
     only={**deployment,"id":"f53c3292-cf08-4e41-bd99-8f38a0c8528f"}
@@ -200,6 +209,23 @@ def selftest():
         except Fatal:pass
     try:verify(plan,read,lambda n:{**probe(n),"djangoArtifact":None});assert False
     except ValueError:pass
+    # Exercise apply's own fresh read, not merely the controller's earlier one.
+    # A new completed same-image operation must not reach the POST.
+    from unittest.mock import patch
+    reverse={**plan,"from_digest":digest,"to_digest":old,"expected_app_version":138}
+    assert rollout_body(snapshot(read),reverse,"rollback-django",plan["change_id"])["target_configuration"] == {
+        "image": IMAGE_PREFIX+old,
+    }
+    with patch.dict(os.environ,{"GITHUB_ACTIONS":"true","READERPOD_PROTECTED_RELEASE":"production-approved"}):
+        for revision in (None,True,0):
+            unowned={key:value for key,value in reverse.items() if key!="expected_app_version"}
+            if revision is not None:unowned["expected_app_version"]=revision
+            try:apply(plan["change_id"],unowned,"rollback-django",get=read);assert False
+            except Fatal as error:assert str(error) == "owned application revision required"
+        for version in (139,None,True):
+            application["version"]=version
+            try:apply(plan["change_id"],reverse,"rollback-django",get=read);assert False
+            except Fatal as error:assert str(error) == "current application version changed after owned receipt"
     assert all(p != path+"/rollouts" for p in trace)
     print("D/W protected plan PASS: exact old digest/Worker changed-state refusals, live running-digest + nonce, no API writes in fixture")
 

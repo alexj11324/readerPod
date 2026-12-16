@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
+import readerpod_current_capability as current_capability
 from readerpod_release_signer import ReleaseSigner, OPERATOR_USER_AGENT
 
 def load_gate():
@@ -89,6 +90,8 @@ def network_reason(error):
 
 
 def safe_reason(error):
+    if isinstance(error, current_capability.RolloutOwnershipError):
+        return Reason.COMPETING
     if isinstance(error, ReleaseStepError):
         return error.reason
     if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
@@ -374,37 +377,61 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
              plan["source"] == os.environ.get("GITHUB_SHA") and plan["change_id"] == change,
              "not the reviewed protected prelaunch release")
         old, d0, d1 = plan["original_worker"],plan["from_digest"],plan["to_digest"]
-        need(old == PRELAUNCH_INCUMBENT and plan["w0_source"] == PRELAUNCH_SOURCE and d0 == PRELAUNCH_OLD_IMAGE and
-             d1 != d0 and gate.gate.DIGEST.fullmatch(d1) and time.time() >= PRELAUNCH_PREVIOUS_TICKET_EXPIRY and
-             re.fullmatch(r"sha256:[a-f0-9]{64}",plan["migration_leaf_digest"]),
-             "unverified direct predecessor, artifact, schema or ticket expiry")
-        base = json.loads((incumbent_infra / "wrangler.jsonc").read_text())["vars"]
+        need(old == current_capability.WORKER and plan["w0_source"] == current_capability.WORKER_SOURCE and
+             d0 == current_capability.DJANGO_IMAGE and plan["app_path"] == current_capability.APP_PATH and
+             d1 != d0 and gate.gate.DIGEST.fullmatch(d1) and time.time() >= current_capability.PRIOR_NOT_BEFORE and
+             plan["migration_leaf_digest"] == current_capability.LEAF,
+             "unverified current-capability predecessor, artifact, schema or ticket expiry")
+        base_config = current_capability.unique_json((incumbent_infra / "wrangler.jsonc").read_bytes())
+        cut_config = current_capability.unique_json((w1_infra / "wrangler.jsonc").read_bytes())
+        current_capability.check_config(base_config, cut_config)
+        base = base_config["vars"]
         need(base["CLERK_ISSUER"].endswith(".clerk.accounts.dev"), "release must preserve existing issuer")
         stage = Stage.INCUMBENT
-        check_position(gate,plan,old,d0)
+        current_capability.actual_incumbent(gate)
+        incumbent_bindings = current_capability.binding_inventory(gate, old)
         stage = Stage.SIGNER
         with ReleaseSigner(gate.OPERATOR_HOST,plan["source"],plan["artifact_id"],timeout_seconds=1200) as signer:
             stage = Stage.RENDER
             candidate = rendered(w1_infra,base,"W-D",signer,d1,gate)
+            candidate["triggers"] = cut_config["triggers"]
             stage = Stage.UPLOAD
             w1 = upload(w1_infra,candidate,gate)
             stage = Stage.PRE_CONTAINER
-            check_position(gate,plan,old,d0)
+            incumbent_revision = current_capability.actual_incumbent(gate)
+            need(current_capability.binding_inventory(gate, w1) == incumbent_bindings,
+                 "rendered Worker binding inventory changed")
             known_rollout = None
+            owned_revision = None
+
+            def current_rollout(worker):
+                current_capability.schedules_unchanged(gate)
+                revision, _, _ = current_capability.owned_completed_rollout(
+                    gate, plan["app_path"], known_rollout["rollout_id"], worker, d0, d1, change,
+                    expected_revision=owned_revision,
+                )
+                return revision
+
             try:
                 stage = Stage.APPLY
-                known_rollout = gate.apply(change,{**plan,"expected_worker_in_phase":old},"django-first")
+                known_rollout = gate.apply(
+                    change, {**plan, "expected_worker_in_phase": old, "expected_app_version": incumbent_revision},
+                    "django-first",
+                )
                 step_need(gate.gate.VERSION.fullmatch(known_rollout.get("rollout_id","")), Reason.RECEIPT)
                 stage = Stage.CONVERGE
                 wait_container(gate,plan,old,d1,known_rollout["rollout_id"])
                 stage = Stage.PRE_ACTIVATE
                 check_position(gate,plan,old,d1)
+                owned_revision = current_rollout(old)
                 stage = Stage.ACTIVATE
                 activate(w1_infra,w1)
                 stage = Stage.ACTIVE
                 check_position(gate,plan,w1,d1)
                 stage = Stage.PAIR
-                return pair(gate,plan,signer,"W-D",w1,direct=True)
+                result = pair(gate,plan,signer,"W-D",w1,direct=True)
+                current_rollout(w1)
+                return result
             except Exception as forward:
                 first = safe_reason(forward)
                 latest = forward.latest if isinstance(forward, ReleaseStepError) else None
@@ -412,15 +439,17 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
                 outcome = Reason.UNCHANGED.value
                 try:
                     state=gate.snapshot(gate.cf)
-                    known = isinstance(known_rollout,dict) and gate.gate.VERSION.fullmatch(known_rollout.get("rollout_id",""))
-                    if (known and state["app_path"]==plan["app_path"] and state["active_rollout_id"] is None and
+                    if (owned_revision is not None and state["app_path"]==plan["app_path"] and state["active_rollout_id"] is None and
                             state["container_image"]==gate.IMAGE_PREFIX+d1 and state["worker_version"] in (old,w1)):
                         if state["worker_version"]==w1:
                             rstage = Stage.RESTORE_WORKER
+                            current_rollout(w1)
                             activate(incumbent_infra,old)
                         rstage = Stage.CHECK_WORKER
                         check_position(gate,plan,old,d1)
-                        reverse={**plan,"from_digest":d1,"to_digest":d0,"expected_worker_in_phase":old}
+                        current_rollout(old)
+                        reverse={**plan,"from_digest":d1,"to_digest":d0,
+                                 "expected_worker_in_phase":old,"expected_app_version":owned_revision}
                         rstage = Stage.RESTORE_IMAGE
                         receipt=gate.apply(change,reverse,"rollback-django")
                         step_need(gate.gate.VERSION.fullmatch(receipt.get("rollout_id","")), Reason.RECEIPT)
