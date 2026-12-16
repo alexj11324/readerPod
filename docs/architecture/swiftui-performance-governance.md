@@ -130,6 +130,19 @@ anchor restoration separately (for example, the same section after an Appearance
 relayout). A section match is not evidence of smooth scrolling. Do not use
 someone's normal library or treat a Simulator result as physical performance.
 
+From each finalized result bundle, identify the Reader selector with
+`xcrun xcresulttool get test-results tests --path "$READERPOD_PERF_XCRESULT"`.
+Read raw measurements using that result's exact test identifier:
+
+```bash
+xcrun xcresulttool get test-results metrics --path "$READERPOD_PERF_XCRESULT" \
+  --test-id "$READERPOD_PERF_TEST_IDENTIFIER"
+```
+
+Retain the raw metric names, units and individual measurements with the
+matching result. An XCTest pass without the expected hitch measurements
+does not establish scroll performance.
+
 Covered automated tests in `ios/UITests/ReaderPodPerformanceUITests.swift`:
 1. `testApplicationColdLaunchPerformance` (`XCTApplicationLaunchMetric`)
 2. `testQueueScrollAndDecelerationPerformance` (`XCTOSSignpostMetric.scrollingAndDecelerationMetric`)
