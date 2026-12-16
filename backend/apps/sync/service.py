@@ -2,8 +2,8 @@ import hashlib
 import io
 import json
 import re
-import secrets
 import zipfile
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -17,6 +17,7 @@ from django.db import IntegrityError, connection, transaction
 from django.db.models import Max
 from django.utils import timezone
 
+from apps.accounts.erasure_boundary import lock_active_change_owner, owner_grant
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.ingestion.models import FeedSubscription
@@ -30,8 +31,6 @@ from apps.library.storage import (
 )
 from apps.sync.models import (
     EntitlementEvent,
-    ErasureAuditReceipt,
-    ErasureRequest,
     ExportJob,
     Highlight,
     ListeningProgress,
@@ -44,7 +43,6 @@ from apps.sync.models import (
 
 TOMBSTONE_RETENTION_DAYS = 30
 EXPORT_TTL_HOURS = 24
-REQUIRED_CONFIRMATION_PHRASE = "DELETE MY ACCOUNT"
 
 
 class ExportArchiveStore:
@@ -758,9 +756,7 @@ def _apply_history_event_mutation(
 def lock_change_stream(user: UserProfile) -> None:
     # Sequences are assigned before commit. Serialize writers of the same
     # private stream before any item locks, so cursor N+1 cannot overtake N.
-    if not transaction.get_connection().in_atomic_block:
-        raise RuntimeError("Sync writers require an atomic transaction")
-    UserProfile.objects.select_for_update(no_key=True).only("pk").get(pk=user.pk)
+    lock_active_change_owner(user)
 
 
 def reading_projection(item: LibraryItem) -> dict[str, Any]:
@@ -966,11 +962,13 @@ def pull_sync_deltas(
     page = rows[:limit]
     next_cursor = page[-1].seq if page else cursor
 
-    SyncCursor.objects.update_or_create(
-        user=user,
-        device_id=device_id,
-        defaults={"last_synced_cursor": next_cursor},
-    )
+    with transaction.atomic():
+        lock_change_stream(user)
+        SyncCursor.objects.update_or_create(
+            user=user,
+            device_id=device_id,
+            defaults={"last_synced_cursor": next_cursor},
+        )
 
     changes = [
         {
@@ -1498,17 +1496,18 @@ def create_and_build_export(
     include_markdown: bool = True,
 ) -> tuple[ExportJob, bool]:
     """Idempotently build an open JSON + Markdown + OPML ZIP archive in R2."""
-    existing = ExportJob.objects.filter(user=user, idempotency_key=idempotency_key).first()
-    if existing is not None:
-        return existing, True
+    with owner_grant(user.clerk_user_id):
+        existing = ExportJob.objects.filter(user=user, idempotency_key=idempotency_key).first()
+        if existing is not None:
+            return existing, True
 
-    job = ExportJob.objects.create(
-        user=user,
-        idempotency_key=idempotency_key,
-        format="zip_json_markdown",
-        include_markdown=include_markdown,
-        status=ExportJob.Status.RUNNING,
-    )
+        job = ExportJob.objects.create(
+            user=user,
+            idempotency_key=idempotency_key,
+            format="zip_json_markdown",
+            include_markdown=include_markdown,
+            status=ExportJob.Status.RUNNING,
+        )
 
     items = list(
         LibraryItem.objects.select_related("article").filter(user=user).order_by("saved_at")
@@ -1601,32 +1600,36 @@ def create_and_build_export(
     zip_bytes = buf.getvalue()
     checksum = hashlib.sha256(zip_bytes).hexdigest()
     r2_key = f"exports/{user.id}/{job.id}.zip"
-    export_archive_store.put_bytes(r2_key, zip_bytes, content_type="application/zip")
+    # ZIP construction may outlive the identity check. Only fence the
+    # publication and READY write, not the preceding read/packaging work.
+    with owner_grant(user.clerk_user_id):
+        export_archive_store.put_bytes(r2_key, zip_bytes, content_type="application/zip")
 
-    now = timezone.now()
-    job.status = ExportJob.Status.READY
-    job.r2_object_key = r2_key
-    job.file_size_bytes = len(zip_bytes)
-    job.sha256_checksum = checksum
-    job.completed_at = now
-    job.expires_at = now + timedelta(hours=EXPORT_TTL_HOURS)
-    job.save(
-        update_fields=[
-            "status",
-            "r2_object_key",
-            "file_size_bytes",
-            "sha256_checksum",
-            "completed_at",
-            "expires_at",
-        ]
-    )
+        now = timezone.now()
+        job.status = ExportJob.Status.READY
+        job.r2_object_key = r2_key
+        job.file_size_bytes = len(zip_bytes)
+        job.sha256_checksum = checksum
+        job.completed_at = now
+        job.expires_at = now + timedelta(hours=EXPORT_TTL_HOURS)
+        job.save(
+            update_fields=[
+                "status",
+                "r2_object_key",
+                "file_size_bytes",
+                "sha256_checksum",
+                "completed_at",
+                "expires_at",
+            ]
+        )
     return job, False
 
 
 def serialize_export_job(job: ExportJob) -> dict[str, Any]:
     download_url: str | None = None
-    if job.status == ExportJob.Status.READY and job.r2_object_key:
-        download_url = export_archive_store.build_signed_download_url(job.r2_object_key)
+    with owner_grant(job.user.clerk_user_id):
+        if job.status == ExportJob.Status.READY and job.r2_object_key:
+            download_url = export_archive_store.build_signed_download_url(job.r2_object_key)
     return {
         "id": job.id,
         "status": job.status,
@@ -1641,6 +1644,8 @@ def serialize_export_job(job: ExportJob) -> dict[str, Any]:
 
 
 def _purge_r2_prefixes_for_user(user_id: UUID) -> tuple[list[str], int, bool]:
+    from apps.extended.service import document_binary_store
+
     prefixes = [f"private/{user_id}/", f"exports/{user_id}/"]
     total_deleted = 0
 
@@ -1649,15 +1654,17 @@ def _purge_r2_prefixes_for_user(user_id: UUID) -> tuple[list[str], int, bool]:
         # across live R2, LOCAL_R2_DIR, and in-memory fallback.
         total_deleted += content_store.delete_prefix(prefix)
 
-        # Purge binary export_archive_store.
+        # Purge binary export_archive_store. Real document binaries are in the
+        # same R2 bucket scanned above; only the separate local fallback remains.
         total_deleted += export_archive_store.delete_prefix(prefix)
+        total_deleted += document_binary_store.delete_local_prefix(prefix)
 
     # Verify 0 objects remain under user's Zone C / export prefixes.
     verified_empty = True
     for prefix in prefixes:
         if export_archive_store.list_prefix(prefix):
             verified_empty = False
-        if content_store.list_prefix(prefix):
+        if content_store.list_prefix(prefix) or document_binary_store.list_local_prefix(prefix):
             verified_empty = False
 
     return prefixes, total_deleted, verified_empty
@@ -1696,33 +1703,22 @@ def _purge_extended_app_rows_if_present(user_id: UUID) -> dict[str, int]:
     return deleted
 
 
-def initiate_and_execute_erasure(
-    *,
-    user: UserProfile,
-    confirmation_phrase: str,
-    recent_auth_token: str,
-) -> tuple[ErasureRequest, ErasureAuditReceipt, str]:
-    """Execute verifiable permanent erasure of Zone B rows, Zone C private assets, and R2 prefixes."""
-    if confirmation_phrase != REQUIRED_CONFIRMATION_PHRASE:
-        raise ValueError("Confirmation phrase must match 'DELETE MY ACCOUNT' exactly.")
-    if not recent_auth_token or len(recent_auth_token.strip()) < 8 or "expired" in recent_auth_token.lower():
-        raise ValueError("Recent step-up authentication token is missing or stale.")
+@dataclass(frozen=True)
+class OwnerStoragePurgeResult:
+    pg_rows_deleted: dict[str, int]
+    deleted_r2_prefixes: list[str]
+    r2_objects_deleted: int
+    r2_verified_empty: bool
 
+
+def _purge_owner_application_storage(*, user: UserProfile) -> OwnerStoragePurgeResult:
+    """Delete owner-owned application data; never certify identity or processor erasure.
+
+    The public account API stays disconnected until an authorized workflow can freeze
+    user access and verify every required deletion action.
+    """
     user_id = user.id
-    clerk_user_id = user.clerk_user_id
-    receipt_token = secrets.token_urlsafe(32)
-    receipt_token_hash = hashlib.sha256(receipt_token.encode("utf-8")).hexdigest()
-    user_id_sha256 = hashlib.sha256(f"readerpod-erasure:{user_id}".encode()).hexdigest()
-
     with transaction.atomic():
-        erasure_req = ErasureRequest.objects.create(
-            user_id=user_id,
-            clerk_user_id=clerk_user_id,
-            status=ErasureRequest.Status.PURGING_PG,
-            receipt_token_hash=receipt_token_hash,
-            workflow_instance_id=f"wf-erasure-{uuid4().hex[:12]}",
-        )
-
         pg_deleted: dict[str, int] = {}
         for label, qs in (
             ("notes", Note.objects.filter(user_id=user_id)),
@@ -1765,38 +1761,7 @@ def initiate_and_execute_erasure(
         user_count, _ = UserProfile.objects.filter(id=user_id).delete()
         pg_deleted["user_profile"] = user_count
 
-        erasure_req.status = ErasureRequest.Status.PURGING_R2
-        erasure_req.save(update_fields=["status", "updated_at"])
-
-        deleted_prefixes, r2_deleted_count, r2_verified_empty = _purge_r2_prefixes_for_user(
-            user_id
-        )
-
-        erasure_req.status = ErasureRequest.Status.COMPLETED
-        erasure_req.clerk_user_id = ""  # Strip PII on completion
-        erasure_req.save(update_fields=["status", "clerk_user_id", "updated_at"])
-
-        receipt = ErasureAuditReceipt.objects.create(
-            erasure_request_id=erasure_req.id,
-            user_id_sha256=user_id_sha256,
-            pg_rows_deleted_json=pg_deleted,
-            r2_deleted_prefixes_json=deleted_prefixes,
-            r2_objects_deleted=r2_deleted_count,
-            r2_verified_empty=r2_verified_empty,
-            clerk_deleted=True,
-        )
-
-    return erasure_req, receipt, receipt_token
-
-
-def get_erasure_status_by_token(
-    *, job_id: UUID, receipt_token: str
-) -> tuple[ErasureRequest, ErasureAuditReceipt | None] | None:
-    erasure_req = ErasureRequest.objects.filter(id=job_id).first()
-    if erasure_req is None or not receipt_token:
-        return None
-    token_hash = hashlib.sha256(receipt_token.encode("utf-8")).hexdigest()
-    if not secrets.compare_digest(token_hash, erasure_req.receipt_token_hash):
-        return None
-    receipt = ErasureAuditReceipt.objects.filter(erasure_request_id=erasure_req.id).first()
-    return erasure_req, receipt
+        prefixes, objects_deleted, verified_empty = _purge_r2_prefixes_for_user(user_id)
+        if not verified_empty:
+            raise RuntimeError("Owner storage could not be verified empty.")
+    return OwnerStoragePurgeResult(pg_deleted, prefixes, objects_deleted, verified_empty)

@@ -4,6 +4,43 @@ public protocol AuthTokenProvider: Sendable {
     func bearerToken() async throws -> String?
 }
 
+/// Only attach a session to a first-party HTTPS API request, not a
+/// publisher link, object-storage URL, or marketing route.
+public enum ProductAPIOrigin {
+    public static func contains(_ url: URL?, base: URL) -> Bool {
+        guard let url, base.scheme?.lowercased() == "https", url.scheme?.lowercased() == "https",
+              let host = base.host?.lowercased(), url.host?.lowercased() == host,
+              (base.port ?? 443) == (url.port ?? 443),
+              url.user == nil, url.password == nil, url.fragment == nil,
+              let encodedPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              encodedPath.split(separator: "/").allSatisfy({ piece in
+                  guard let segment = String(piece).removingPercentEncoding else { return false }
+                  return segment != "." && segment != ".." &&
+                      !segment.contains("/") && !segment.contains("\\")
+              }) else { return false }
+        let path = base.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !path.isEmpty else { return false }
+        let prefix = "/" + path
+        return url.path == prefix || url.path.hasPrefix(prefix + "/")
+    }
+
+    /// Mirrors the only two protected content-addressed artwork routes.
+    /// Normal publisher/CDN URLs do not receive the ReaderPod account token.
+    public static func isManagedEditorialArtwork(_ url: URL, base: URL) -> Bool {
+        guard contains(url, base: base),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.query == nil else { return false }
+        let root = "/" + base.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let path = components.percentEncodedPath
+        let prefixes = [root + "/authors/avatar/", root + "/publishers/asset/"]
+        guard let prefix = prefixes.first(where: { path.hasPrefix($0) }) else { return false }
+        let key = path.dropFirst(prefix.count).split(separator: ".", omittingEmptySubsequences: false)
+        return key.count == 2 && key[0].utf8.count == 64 &&
+            key[0].utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } &&
+            ["avif", "gif", "jpg", "png", "svg", "webp"].contains(String(key[1]))
+    }
+}
+
 public struct StaticAuthTokenProvider: AuthTokenProvider {
     private let token: String?
 

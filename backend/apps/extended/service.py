@@ -20,6 +20,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from apps.accounts.erasure_boundary import FrozenOwner, owner_grant
 from apps.accounts.models import UserProfile
 from apps.extended.models import (
     AI_PODCAST_DISCLOSURE_LABEL,
@@ -108,6 +109,15 @@ class DocumentBinaryStore:
             )
         op = "put" if method == "put_object" else "get"
         return f"https://r2.readerpod.example/{quote(key)}?op={op}&expires_in={expires_in}"
+
+    def list_local_prefix(self, prefix: str) -> list[str]:
+        return [key for key in self._memory if key.startswith(prefix)]
+
+    def delete_local_prefix(self, prefix: str) -> int:
+        keys = self.list_local_prefix(prefix)
+        for key in keys:
+            self._memory.pop(key, None)
+        return len(keys)
 
     def clear_memory(self) -> None:
         self._memory.clear()
@@ -382,9 +392,13 @@ def authenticate_browser_extension_token(raw_token: str) -> UserProfile | None:
     )
     if token_obj is None:
         return None
-    token_obj.last_used_at = timezone.now()
-    token_obj.save(update_fields=["last_used_at"])
-    return token_obj.user
+    try:
+        with owner_grant(token_obj.user.clerk_user_id):
+            token_obj.last_used_at = timezone.now()
+            token_obj.save(update_fields=["last_used_at"])
+            return token_obj.user
+    except FrozenOwner:
+        return None
 
 
 def import_from_browser_extension(
@@ -725,37 +739,54 @@ def create_document_upload(
             f"{asset_kind.upper()} exceeds maximum size limit ({max_bytes // (1024 * 1024)} MB)."
         )
 
-    existing = ExtendedDocument.objects.filter(user=user, sha256=sha256.lower()).first()
-    if existing is not None:
+    # Serialize minting (including refresh) against an admitted erasure.
+    with owner_grant(user.clerk_user_id):
+        existing = ExtendedDocument.objects.filter(user=user, sha256=sha256.lower()).first()
+        if existing is not None:
+            return {
+                "document_id": existing.id,
+                "upload_url": document_binary_store.build_signed_url(
+                    existing.r2_binary_key, method="put_object"
+                ),
+                "expires_at": timezone.now() + timedelta(minutes=15),
+            }
+
+        doc_id = uuid4()
+        folder = "pdfs" if asset_kind == "pdf" else "epubs"
+        r2_key = f"private/{user.id}/{folder}/{doc_id}.{asset_kind}"
+        doc = ExtendedDocument.objects.create(
+            id=doc_id,
+            user=user,
+            asset_kind=asset_kind,
+            original_filename=os.path.basename(filename)[:255],
+            r2_binary_key=r2_key,
+            file_size_bytes=file_size_bytes,
+            sha256=sha256.lower(),
+            status=ExtendedDocument.Status.UPLOADING,
+            drm_status=ExtendedDocument.DrmStatus.PENDING,
+            tags=_normalize_tags(tags or []),
+            idempotency_key=idempotency_key,
+        )
         return {
-            "document_id": existing.id,
-            "upload_url": document_binary_store.build_signed_url(
-                existing.r2_binary_key, method="put_object"
-            ),
+            "document_id": doc.id,
+            "upload_url": document_binary_store.build_signed_url(r2_key, method="put_object"),
             "expires_at": timezone.now() + timedelta(minutes=15),
         }
 
-    doc_id = uuid4()
-    folder = "pdfs" if asset_kind == "pdf" else "epubs"
-    r2_key = f"private/{user.id}/{folder}/{doc_id}.{asset_kind}"
-    doc = ExtendedDocument.objects.create(
-        id=doc_id,
-        user=user,
-        asset_kind=asset_kind,
-        original_filename=os.path.basename(filename)[:255],
-        r2_binary_key=r2_key,
-        file_size_bytes=file_size_bytes,
-        sha256=sha256.lower(),
-        status=ExtendedDocument.Status.UPLOADING,
-        drm_status=ExtendedDocument.DrmStatus.PENDING,
-        tags=_normalize_tags(tags or []),
-        idempotency_key=idempotency_key,
-    )
-    return {
-        "document_id": doc.id,
-        "upload_url": document_binary_store.build_signed_url(r2_key, method="put_object"),
-        "expires_at": timezone.now() + timedelta(minutes=15),
-    }
+
+def _fail_document_upload(
+    doc: ExtendedDocument, *, owner_subject: str, code: str, drm_rejected: bool = False,
+) -> ExtendedDocument:
+    with owner_grant(owner_subject):
+        fields = ["status", "error_code", "updated_at"]
+        if drm_rejected:
+            document_binary_store.delete_object(doc.r2_binary_key)
+            doc.drm_status = ExtendedDocument.DrmStatus.DRM_REJECTED
+            fields.append("drm_status")
+        doc.status = ExtendedDocument.Status.FAILED
+        doc.error_code = code
+        doc.save(update_fields=fields)
+    return doc
 
 
 def complete_document_upload(
@@ -767,10 +798,7 @@ def complete_document_upload(
 
     data = raw_bytes if raw_bytes is not None else document_binary_store.get_bytes(doc.r2_binary_key)
     if data is None:
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "binary_not_uploaded"
-        doc.save(update_fields=["status", "error_code", "updated_at"])
-        return doc
+        return _fail_document_upload(doc, owner_subject=user.clerk_user_id, code="binary_not_uploaded")
 
     base_title = os.path.splitext(doc.original_filename)[0] or "Uploaded Document"
     try:
@@ -779,19 +807,15 @@ def complete_document_upload(
         else:
             parsed = _parse_pdf_bytes(data, fallback_title=base_title)
     except DrmRejectedError:
-        document_binary_store.delete_object(doc.r2_binary_key)
-        doc.drm_status = ExtendedDocument.DrmStatus.DRM_REJECTED
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "drm_encrypted_rejected"
-        doc.save(update_fields=["drm_status", "status", "error_code", "updated_at"])
-        return doc
+        return _fail_document_upload(
+            doc, owner_subject=user.clerk_user_id, code="drm_encrypted_rejected", drm_rejected=True,
+        )
     except (ValueError, KeyError, zipfile.BadZipFile, ET.ParseError):
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "document_parse_failed"
-        doc.save(update_fields=["status", "error_code", "updated_at"])
-        return doc
+        return _fail_document_upload(doc, owner_subject=user.clerk_user_id, code="document_parse_failed")
 
-    with transaction.atomic():
+    # Parsing is read-only and may take time. Recheck at the existing atomic
+    # private write boundary so the admitted fence cannot overtake these writes.
+    with owner_grant(user.clerk_user_id):
         article = CanonicalArticle.objects.create(
             source_type=doc.asset_kind,
             canonical_url=f"document://{doc.asset_kind}/{doc.id}",
@@ -869,16 +893,17 @@ def complete_document_upload(
 
 
 def serialize_document_status(doc: ExtendedDocument) -> dict[str, Any]:
-    signed_bin = (
-        document_binary_store.build_signed_url(doc.r2_binary_key, method="get_object")
-        if doc.drm_status == ExtendedDocument.DrmStatus.DRM_FREE
-        else None
-    )
-    signed_loc = (
-        document_binary_store.build_signed_url(doc.r2_locator_map_key, method="get_object")
-        if doc.r2_locator_map_key
-        else None
-    )
+    with owner_grant(doc.user.clerk_user_id):
+        signed_bin = (
+            document_binary_store.build_signed_url(doc.r2_binary_key, method="get_object")
+            if doc.drm_status == ExtendedDocument.DrmStatus.DRM_FREE
+            else None
+        )
+        signed_loc = (
+            document_binary_store.build_signed_url(doc.r2_locator_map_key, method="get_object")
+            if doc.r2_locator_map_key
+            else None
+        )
     return {
         "document_id": doc.id,
         "article_id": doc.article_id,

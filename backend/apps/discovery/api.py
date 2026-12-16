@@ -6,10 +6,9 @@ from uuid import UUID
 from django.http import HttpResponse
 from django.utils.cache import patch_vary_headers
 from ninja import Header, Query, Router, Schema, Status
-from ninja.security.base import AuthBase
 from pydantic import Field
 
-from apps.accounts.auth import ClerkBearerAuth, _get_worker_shared_secret
+from apps.accounts.auth import _get_worker_shared_secret, existing_product_auth
 from apps.accounts.models import UserProfile
 from apps.discovery.service import (
     MIN_VALID_DWELL_SECONDS,
@@ -67,35 +66,6 @@ EngagementEventTypeLiteral = Literal[
     "share",
     "valid_listen",
 ]
-
-
-class _AnonymousSentinel:
-    """Marker returned by OptionalClerkBearerAuth when no Authorization header is sent."""
-
-
-ANONYMOUS = _AnonymousSentinel()
-
-
-class OptionalClerkBearerAuth(AuthBase):
-    """Allows unauthenticated Zone A cold-start requests while still validating Bearer tokens if sent."""
-
-    openapi_type = "http"
-    openapi_scheme = "bearer"
-
-    def __init__(self) -> None:
-        self._bearer = ClerkBearerAuth()
-
-    def __call__(self, request: Any) -> UserProfile | _AnonymousSentinel | None:
-        auth_header = request.headers.get("Authorization") or request.META.get("HTTP_AUTHORIZATION")
-        if not auth_header:
-            return ANONYMOUS
-        parts = auth_header.split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != "bearer":
-            return None
-        return self._bearer.authenticate(request, parts[1].strip())
-
-
-optional_clerk_auth = OptionalClerkBearerAuth()
 
 
 class AuthorSchema(Schema):
@@ -237,11 +207,6 @@ class EngagementEventResponseSchema(Schema):
     accepted: bool
 
 
-def _get_optional_user(request: Any) -> UserProfile | None:
-    auth = getattr(request, "auth", None)
-    return auth if isinstance(auth, UserProfile) else None
-
-
 def _confirm_private_discovery_policy(response: HttpResponse) -> None:
     """Static capability only. No identity, count, token, submission or reading history."""
     response["X-ReaderPod-Discover-Policy"] = "completed-v3"
@@ -279,7 +244,7 @@ def _validate_idempotency_key(key: str | None) -> str | None:
 
 @router.get(
     "/feed",
-    auth=optional_clerk_auth,
+    auth=existing_product_auth,
     response={200: DiscoverFeedResponseSchema},
     operation_id="getDiscoverFeed",
 )
@@ -290,7 +255,7 @@ def get_discover_feed(
     limit_per_section: int = Query(default=10, ge=4, le=20),
     topics: str | None = Query(default=None),
 ):
-    user = _get_optional_user(request)
+    user = _get_required_user(request)
     projected = user is not None and request.headers.get("X-ReaderPod-Discover-Projection") == "personalized"
     if user is not None:
         response["Cache-Control"] = "private, no-store"
@@ -322,7 +287,7 @@ def get_discover_feed(
 
 @router.get(
     "/sections/{section_key}",
-    auth=optional_clerk_auth,
+    auth=existing_product_auth,
     response={
         200: DiscoverSectionPageResponseSchema,
         400: ErrorResponseSchema,
@@ -344,10 +309,10 @@ def get_discover_section_detail(
             404,
             ErrorResponseSchema(code="section_not_found", message=f"Unknown section: {section_key}"),
         )
-    user = _get_optional_user(request)
+    user = _get_required_user(request)
     if section_key == "top_picks" and request.headers.get("X-ReaderPod-Discover-Projection") == "completed":
         # Internal projection only. The public Worker replaces all caller-supplied
-        # projection headers and the same optional Clerk verifier runs first.
+        # projection headers and the same signed owner verifier runs first.
         private = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
         if user is None:
             return HttpResponse(status=401, headers=private)
@@ -469,7 +434,7 @@ class DiscoverRelatedResponseSchema(Schema):
 
 @router.get(
     "/related",
-    auth=optional_clerk_auth,
+    auth=existing_product_auth,
     response={200: DiscoverRelatedResponseSchema},
     operation_id="getDiscoverRelated",
 )
@@ -480,7 +445,7 @@ def get_discover_related(
     url: str | None = Query(default=None),
     limit: int = Query(default=6, ge=1, le=20),
 ):
-    user = _get_optional_user(request)
+    user = _get_required_user(request)
     cards = get_related_catalog_items(
         article_id=article_id,
         anchor_url=url,

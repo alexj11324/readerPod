@@ -1,11 +1,12 @@
 import logging
 from typing import Literal
 
-from django.http import StreamingHttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 from ninja import NinjaAPI, Schema
 from pydantic import Field
 
-from apps.accounts.auth import ClerkBearerAuth
+from apps.accounts.auth import ClerkBearerAuth, existing_product_auth
+from apps.accounts.erasure_boundary import FrozenOwner
 from apps.ai_companion.api import router as ai_companion_router
 from apps.audio.api import router as audio_router
 from apps.discovery.api import router as discovery_router
@@ -28,6 +29,37 @@ api = NinjaAPI(
     version="0.7.0",
     auth=clerk_auth,
 )
+
+@api.exception_handler(FrozenOwner)
+def reject_fenced_owner(_request, _exc):
+    response = api.create_response(
+        _request, {"detail": "Unauthorized"}, status=401,
+    )
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
+    return response
+
+
+def _private_product_session_receipt():
+    return HttpResponse(status=204, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
+
+
+@api.post("/account/bootstrap", auth=ClerkBearerAuth(provision_profile=True), response={204: None}, tags=["account"])
+def bootstrap_account(request):
+    """Idempotently grant a verified active sign-in its application owner."""
+    return _private_product_session_receipt()
+
+
+@api.get(
+    "/internal/accounts/product-session",
+    auth=existing_product_auth,
+    response={204: None},
+    include_in_schema=False,
+)
+def verify_existing_product_account(request):
+    """Read-only companion to the shared owner fence for Edge-only routes."""
+    return _private_product_session_receipt()
+
 
 api.add_router("/library", library_router, tags=["library"])
 api.add_router("/feeds", ingestion_router, tags=["feeds"])
@@ -111,7 +143,7 @@ def deep_health(request):
     return api.create_response(request, payload, status=200 if ready else 503)
 
 
-@api.get("/reader-audio/audio/voices", auth=None, tags=["reader-audio"])
+@api.get("/reader-audio/audio/voices", auth=existing_product_auth, tags=["reader-audio"])
 def list_official_tts_voices(request):
     """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway status."""
     from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
@@ -136,7 +168,7 @@ class SynthesizeSpeechRequest(Schema):
     voice_id: str = "en-US-AriaNeural"
 
 
-@api.post("/reader-audio/audio/synthesize", auth=None, tags=["reader-audio"])
+@api.post("/reader-audio/audio/synthesize", auth=existing_product_auth, tags=["reader-audio"])
 def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
     """Stream synthesized speech chunks via Fish Audio, Xiaomi MiMo (CF AI Gateway), or Edge TTS."""
     from apps.audio.tts_providers import UnifiedTTSService

@@ -103,6 +103,9 @@ As a reader translating a long-form article, I want translation to execute on de
 
 ## Requirements *(mandatory)*
 
+**Private translation boundary ([#336](https://github.com/alexj11324/readerPod/issues/336))**: The direct block endpoints receive caller-provided text with no durable owner linkage. They must not read, create, or delete shared translation-cache entries. Verified, linked article translations continue through the existing owner-scoped path. The full-text requests disable AI Gateway payload logging separately from cache bypass. Neither setting supplies downstream processor retention, historical deletion, or account-erasure evidence.
+
+
 ### Functional Requirements
 
 - **FR-001 (Language-Agnostic Preferences & Auto-Detection)**: System MUST store `preferred_read_lang`, `preferred_audio_lang`, `default_reader_mode` (`original|full_translation|bilingual`), and `translate_discover_cards` using standard BCP-47 tags (`en` -> `zh-Hans` launch pair; no Chinese-only hardcoding) and auto-detect source language per article/transcript.

@@ -417,10 +417,84 @@ async function activeExportDirectory(request: Request, env: Env, verifiedApiUser
   }
 }
 
+// These routes keep their existing service, callback, or health boundary.
+function hasIndependentProductAccessBoundary(method: string, path: string): boolean {
+  if (path.startsWith("/v1/internal/") || path.startsWith("/v1/discover/catalog/")) return true;
+  if (method === "GET" || method === "HEAD") {
+    if (path === "/v1/health" || path === "/v1/health/deep") return true;
+  }
+  if (method === "GET") {
+    return path === "/v1/integrations/gmail/callback" ||
+      path === "/v1/authors/cold-start/catalog-candidates" ||
+      path === "/v1/authors/cold-start/run";
+  }
+  return method === "POST" && (
+    path === "/v1/sync/billing/webhooks/revenuecat" ||
+    path === "/v1/extended/internal/newsletters/inbound" ||
+    path === "/v1/extended/extensions/imports" ||
+    path === "/v1/email/send-template" ||
+    path === "/v1/authors/cold-start/run" ||
+    path === "/v1/authors/upsert" ||
+    path === "/v1/publishers/upsert"
+  );
+}
+
+const OWNER_SESSION_PROBE = "/v1/internal/accounts/product-session";
+const OWNER_BOOTSTRAP = "/v1/account/bootstrap";
+
+function isInternalTokenAdministration(method: string, path: string): boolean {
+  return ((method === "GET" || method === "POST") && path === "/v1/integrations/tokens") ||
+    (method === "DELETE" && /^\/v1\/integrations\/tokens\/[^/]+$/.test(path));
+}
+
+function isSignedProductRoute(method: string, path: string): boolean {
+  return (path === "/v1" || path.startsWith("/v1/")) && !hasIndependentProductAccessBoundary(method, path);
+}
+
+function signedProductCacheHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  // A shared HTTP cache may otherwise replay a positive authenticated response
+  // to a guest. Preserve client caching (including immutable editorial assets)
+  // and stream directives; never make a signed product response shared.
+  const directives = (headers.get("Cache-Control") ?? "").split(",").map(value => value.trim())
+    .filter(value => value && !/^(?:public|private|s-maxage)(?:=|$)/i.test(value));
+  headers.set("Cache-Control", ["private", ...(directives.length ? directives : ["no-store"])].join(", "));
+  const vary = headers.get("Vary");
+  if (!vary?.split(",").some(value => /^(?:authorization|\*)$/i.test(value.trim()))) {
+    headers.set("Vary", vary ? `${vary}, Authorization` : "Authorization");
+  }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+// The same paired Django owner fence that governs provisioning also
+// governs Worker caches and providers. Do not persist a second active-owner list.
+async function checkProductOwner(
+  request: Request, env: Env, verifiedApiUserId: string | undefined,
+): Promise<"active" | "denied" | "unavailable"> {
+  const workerSecret = getConfiguredWorkerSecret(env);
+  if (verifiedApiUserId && !workerSecret) return "unavailable";
+  const url = new URL(OWNER_SESSION_PROBE, request.url);
+  const authorization = request.headers.get("Authorization");
+  const headers = new Headers();
+  if (authorization) headers.set("Authorization", authorization);
+  try {
+    const check = buildContainerForwardRequest(new Request(url, { headers }), {
+      verifiedApiUserId, workerSecret,
+    });
+    const reply = await fetchPairedDiscoverBackend(env, check);
+    if (reply?.status === 401 || reply?.status === 403) return "denied";
+    if (reply?.status === 204 && reply.headers.get("Cache-Control")?.includes("no-store")) return "active";
+  } catch {
+    // No paired owner receipt means no product cache hit or provider dispatch.
+  }
+  return "unavailable";
+}
+
 export async function verifyOptionalEdgeAuth(
   request: Request,
   env: Env,
-  preverifiedApiUserId?: string
+  preverifiedApiUserId?: string,
+  requireSignedIdentity = false
 ): Promise<
   | {
       ok: true;
@@ -434,7 +508,7 @@ export async function verifyOptionalEdgeAuth(
     return { ok: true, trustedWorker: true, authType: "worker_secret" };
   }
 
-  const requireStrictAuth = (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
+  const requireStrictAuth = requireSignedIdentity || (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (authHeader) {
     const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
@@ -548,7 +622,8 @@ export function buildContainerForwardRequest(
   const headers = new Headers(request.headers);
   for (const key of [...headers.keys()]) {
     const normalized = key.replaceAll("_", "-");
-    if (normalized === READING_VERIFY_TRACE || normalized === "x-readerpod-import-replay") {
+    if (normalized === READING_VERIFY_TRACE || normalized === ERASURE_RECEIPT_HEADER ||
+        normalized === "x-readerpod-import-replay") {
       headers.delete(key);
     }
   }
@@ -610,6 +685,68 @@ async function resolveDiscoverSignalUserId(
   if (isPersonalApiTokenValue(token)) return undefined;
   const verified = await verifyClerkJWT(token, env);
   return verified.ok && verified.sub ? verified.sub : undefined;
+}
+
+
+const ERASURE_REQUEST_PATH = "/v1/sync/account/erasure-requests";
+const ERASURE_RECEIPT_HEADER = "x-readerpod-erasure-receipt";
+const ERASURE_JOB = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+async function handleErasureBoundary(request: Request, env: Env, url: URL, path: string): Promise<Response> {
+  const reading = request.method === "GET";
+  const headers = {
+    "Cache-Control": "private, no-store",
+    Vary: reading ? "X-ReaderPod-Erasure-Receipt, Authorization" : "Authorization",
+  };
+  const missing = () => Response.json(
+    { error_code: "not_found", message: "Erasure request not found or invalid receipt." }, { status: 404, headers },
+  );
+  const unavailable = () => Response.json({
+    error_code: "account_erasure_unavailable",
+    message: reading ? "Account deletion status is unavailable." : "Account deletion is unavailable. Your request did not start.",
+  }, { status: 503, headers });
+  if (path !== url.pathname || url.search) return missing();
+
+  if (request.method === "POST" && path === ERASURE_REQUEST_PATH) {
+    // Only an ordinary verified Clerk bearer can get the typed hold. No Django
+    // dispatch, user creation, or request-body logging while erasure is unavailable.
+    if (extractPersonalApiToken(request) || !await resolveDiscoverSignalUserId(request, env)) {
+      return Response.json({ error_code: "sign_in_required", message: "Sign in to continue." },
+        { status: 401, headers: { ...headers, "WWW-Authenticate": "Bearer" } });
+    }
+    return unavailable();
+  }
+
+  const job = path.slice(ERASURE_REQUEST_PATH.length + 1);
+  const token = request.headers.get(ERASURE_RECEIPT_HEADER);
+  if (!reading || !ERASURE_JOB.test(job) || !token || !/^[A-Za-z0-9_-]{43}$/.test(token) ||
+      [...request.headers.keys()].some(key => key !== ERASURE_RECEIPT_HEADER &&
+        key.replaceAll("_", "-") === ERASURE_RECEIPT_HEADER)) return missing();
+
+  const secret = getConfiguredWorkerSecret(env);
+  if (!secret || env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT)) return unavailable();
+  try {
+    // The capability authorizes this one read, not a session or any other route.
+    const forward = new Request(url, { method: "GET", redirect: "manual", headers: {
+      "X-Worker-Secret": secret, "X-ReaderPod-Erasure-Receipt": token, Accept: "application/json",
+    } });
+    const reply = await fetchPairedDiscoverBackend(env, forward);
+    if (!reply || !matchesPairedDjango(env, reply.headers.get("X-ReaderPod-Django-Artifact"))) return unavailable();
+    if (reply.status === 404) return missing();
+    if (reply.status !== 200) return unavailable();
+    const caching = reply.headers.get("Cache-Control")?.toLowerCase().split(",").map(value => value.trim()) || [];
+    if (!caching.includes("private") || !caching.includes("no-store") || caching.includes("public")) return unavailable();
+    const bytes = await readBoundedBytes(reply, 513, 5000);
+    if (bytes.length > 512) return unavailable();
+    const body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (!body || Object.keys(body).length !== 4 || body.policy !== "readerpod-erasure-v1" ||
+        body.job_id !== job || body.status !== "pending" || body.apple_revocation !== "pending") return unavailable();
+    return Response.json({ policy: "readerpod-erasure-v1", job_id: job, status: "pending", apple_revocation: "pending" },
+      { status: 200, headers });
+  } catch {
+    return unavailable();
+  }
 }
 
 
@@ -1021,10 +1158,6 @@ function translationModelId(env: Pick<Env, "AI_GATEWAY_MODEL">): string {
   return normalizeAIGatewayModelId(env.AI_GATEWAY_MODEL);
 }
 
-function canUseLegacyTranslationV1Cache(env: Pick<Env, "AI_GATEWAY_MODEL">): boolean {
-  return translationModelId(env) === normalizeAIGatewayModelId();
-}
-
 export function isTranslationQualityValid(
   sourceText: string,
   translatedText: string,
@@ -1063,39 +1196,6 @@ export function isTranslationQualityValid(
   return true;
 }
 
-export async function computeTranslationCacheKeys(params: {
-  targetLang: string;
-  text: string;
-  contentFormat?: TranslationContentFormat;
-  articleTitle?: string;
-  articleContext?: string;
-  promptVersion?: string;
-  model?: string;
-}): Promise<{ v2Key: string; v1Key: string; contextDigest: string }> {
-  const contentFormat: TranslationContentFormat =
-    params.contentFormat === "markdown_v1" ? "markdown_v1" : "plain";
-  const promptVersion = params.promptVersion || TRANSLATION_PROMPT_VERSION;
-  const model = params.model || normalizeAIGatewayModelId();
-  const normalizedText = normalizeCacheText(params.text);
-  const titleNorm = normalizeCacheText(params.articleTitle || "");
-  const contextNorm = normalizeCacheText((params.articleContext || "").slice(0, 2000));
-  const contextDigest =
-    titleNorm || contextNorm
-      ? (await sha256Hex(`${titleNorm}\n${contextNorm}`)).slice(0, 16)
-      : "none";
-
-  const v2Hash = await sha256Hex(
-    `${contentFormat}|${promptVersion}|${model}|${params.targetLang}|${contextDigest}|${normalizedText}`
-  );
-  const v1Hash = await sha256Hex(`${params.targetLang}\n${normalizedText}`);
-
-  return {
-    v2Key: `cache/translations/v2/${params.targetLang}/${v2Hash}.json`,
-    v1Key: `cache/translations/v1/${params.targetLang}/${v1Hash}.json`,
-    contextDigest,
-  };
-}
-
 function resolveValidatedTranslation(
   sourceText: string,
   rawCandidate: string,
@@ -1124,64 +1224,6 @@ function resolveValidatedTranslation(
   // without false positives on plain prose; in markdown_v1 mode it enforces full link/code/math/emphasis parity.
   void contentFormat;
   return { ok: true, text: effectiveText };
-}
-
-async function lookupTranslationCacheWithFallback(params: {
-  bucket: R2Bucket;
-  ctx?: Pick<ExecutionContext, "waitUntil">;
-  block: { locator_id: string; text: string };
-  targetLang: string;
-  contentFormat: TranslationContentFormat;
-  v2Key: string;
-  v1Key: string;
-  allowV1Fallback: boolean;
-}): Promise<string | null> {
-  const { bucket, ctx, block, targetLang, contentFormat, v2Key, v1Key, allowV1Fallback } = params;
-
-  // 1. Primary v2 key lookup
-  try {
-    const cachedV2 = await bucket.get(v2Key);
-    if (cachedV2) {
-      const parsed = (await cachedV2.json()) as { translated_text?: string };
-      const candidate = (parsed.translated_text || "").trim();
-      const validated = resolveValidatedTranslation(block.text, candidate, targetLang, contentFormat);
-      if (validated.ok) {
-        return validated.text;
-      }
-      // Poisoned v2 cache hit: evict and bypass cleanly
-      await scheduleR2Write(ctx, bucket.delete(v2Key));
-    }
-  } catch {
-    // Fall through cleanly on transient R2 read error
-  }
-
-  // 2. Read-only v1 fallback (only for the legacy Gemini model that historically wrote those entries)
-  if (!allowV1Fallback) return null;
-  try {
-    const cachedV1 = await bucket.get(v1Key);
-    if (cachedV1) {
-      const parsed = (await cachedV1.json()) as { translated_text?: string };
-      const candidate = (parsed.translated_text || "").trim();
-      if (!isTranslationQualityValid(block.text, candidate, targetLang)) {
-        // Poisoned v1 entry: evict and bypass cleanly
-        await scheduleR2Write(ctx, bucket.delete(v1Key));
-        return null;
-      }
-      const markerCheck = verifyMarkdownMarkerIntegrity(block.text, candidate);
-      if (markerCheck.ok) {
-        return candidate;
-      }
-      // Valid plain v1 entry lacking Markdown markers for a markdown_v1 request:
-      // bypass without deleting v1 so legacy plain callers keep hitting v1.
-      if (contentFormat !== "markdown_v1") {
-        await scheduleR2Write(ctx, bucket.delete(v1Key));
-      }
-    }
-  } catch {
-    // Fall through cleanly to live translation
-  }
-
-  return null;
 }
 
 async function translateBlocksOnce(
@@ -1224,8 +1266,7 @@ async function translateBlocksOnce(
 
 export async function handleLiveBlockTranslationStream(
   request: Request,
-  env: Env,
-  ctx?: Pick<ExecutionContext, "waitUntil">
+  env: Env
 ): Promise<Response> {
   let body: {
     target_lang?: string;
@@ -1239,7 +1280,7 @@ export async function handleLiveBlockTranslationStream(
   } catch {
     return Response.json(
       { code: "INVALID_REQUEST", message: "Invalid JSON body" },
-      { status: 400 }
+      { status: 400, headers: {"Cache-Control":"private, no-store"} }
     );
   }
 
@@ -1292,62 +1333,12 @@ export async function handleLiveBlockTranslationStream(
           return;
         }
 
-        const bucket = env.CONTENT_BUCKET;
-        const blockWriteKeys = new Map<string, string>();
+        // These are caller-supplied blocks, not content with verified ownership.
+        // Use the owner-bound article endpoint for persisted translations.
         const verified = new Map<string, string>();
-        const missBlocks: Array<{ locator_id: string; text: string }> = [];
-        let cacheHits = 0;
+        const missBlocks = blocks;
 
-        if (bucket) {
-          const lookups = await Promise.all(
-            blocks.map(async (block) => {
-              const keys = await computeTranslationCacheKeys({
-                targetLang,
-                text: block.text,
-                contentFormat,
-                articleTitle,
-                articleContext,
-                model: translationModelId(env),
-              });
-              blockWriteKeys.set(block.locator_id, keys.v2Key);
-              const cachedText = await lookupTranslationCacheWithFallback({
-                bucket,
-                ctx,
-                block,
-                targetLang,
-                contentFormat,
-                v2Key: keys.v2Key,
-                v1Key: keys.v1Key,
-                allowV1Fallback: canUseLegacyTranslationV1Cache(env),
-              });
-              return { block, cachedText };
-            })
-          );
-
-          for (const entry of lookups) {
-            if (entry.cachedText) {
-              verified.set(entry.block.locator_id, entry.cachedText);
-              cacheHits += 1;
-              safeEnqueue(
-                sseLine({
-                  type: "block",
-                  locator_id: entry.block.locator_id,
-                  translated_text: entry.cachedText,
-                  cached: true,
-                })
-              );
-            } else {
-              missBlocks.push(entry.block);
-            }
-          }
-        } else {
-          missBlocks.push(...blocks);
-        }
-
-        const cacheMisses = missBlocks.length;
-        const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
-
-        if (missBlocks.length > 0 && !closed) {
+        if (!closed) {
           const systemInstruction = buildStreamTranslationSystemInstruction({
             targetLang,
             articleTitle,
@@ -1370,7 +1361,6 @@ export async function handleLiveBlockTranslationStream(
             );
             if (!validated.ok) return;
             verified.set(locatorId, validated.text);
-            newlyVerified.push({ locator_id: locatorId, translated_text: validated.text });
             safeEnqueue(
               sseLine({
                 type: "block",
@@ -1431,7 +1421,6 @@ export async function handleLiveBlockTranslationStream(
                   );
                   if (validated.ok) {
                     verified.set(block.locator_id, validated.text);
-                    newlyVerified.push({ locator_id: block.locator_id, translated_text: validated.text });
                     safeEnqueue(
                       sseLine({
                         type: "block",
@@ -1449,34 +1438,14 @@ export async function handleLiveBlockTranslationStream(
             );
           }
 
-          if (bucket && newlyVerified.length > 0) {
-            const cachedAt = new Date().toISOString();
-            const writes = newlyVerified.map((item) => {
-              const r2Key = blockWriteKeys.get(item.locator_id);
-              if (!r2Key) return Promise.resolve();
-              return bucket.put(
-                r2Key,
-                JSON.stringify({
-                  translated_text: item.translated_text,
-                  target_lang: targetLang,
-                  content_format: contentFormat,
-                  prompt_version: TRANSLATION_PROMPT_VERSION,
-                  provider_model: translationModelId(env),
-                  cached_at: cachedAt,
-                }),
-                { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-              );
-            });
-            await scheduleR2Write(ctx, Promise.all(writes));
-          }
         }
 
         safeEnqueue(
           sseLine({
             type: "done",
             validated_count: verified.size,
-            cache_hits: cacheHits,
-            cache_misses: cacheMisses,
+            cache_hits: 0,
+            cache_misses: blocks.length,
           })
         );
         safeClose();
@@ -1484,7 +1453,7 @@ export async function handleLiveBlockTranslationStream(
         safeEnqueue(
           sseLine({
             type: "error",
-            message: err instanceof Error ? err.message : String(err),
+            message: err instanceof EdgeBudgetAdmissionError ? err.message : "Translation could not complete.",
           })
         );
         safeClose();
@@ -1500,7 +1469,7 @@ export async function handleLiveBlockTranslationStream(
     status: 200,
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
+      "Cache-Control": "private, no-store, no-transform",
       "X-Accel-Buffering": "no",
     },
   });
@@ -1508,8 +1477,7 @@ export async function handleLiveBlockTranslationStream(
 
 export async function handleLiveBlockTranslation(
   request: Request,
-  env: Env,
-  ctx?: Pick<ExecutionContext, "waitUntil">
+  env: Env
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -1534,54 +1502,12 @@ export async function handleLiveBlockTranslation(
         cache_hits: 0,
         cache_misses: 0,
         blocks: [],
-      });
+      }, {headers: {"Cache-Control": "private, no-store"}});
     }
 
-    const bucket = env.CONTENT_BUCKET;
-    const blockWriteKeys = new Map<string, string>();
+    // The block payload has no verified ownership or deletion key.
     const verified = new Map<string, string>();
-    const missBlocks: Array<{ locator_id: string; text: string }> = [];
-    let cacheHits = 0;
-
-    if (bucket) {
-      const lookups = await Promise.all(
-        blocks.map(async (block) => {
-          const keys = await computeTranslationCacheKeys({
-            targetLang,
-            text: block.text,
-            contentFormat,
-            articleTitle,
-            articleContext,
-            model: translationModelId(env),
-          });
-          blockWriteKeys.set(block.locator_id, keys.v2Key);
-          const cachedText = await lookupTranslationCacheWithFallback({
-            bucket,
-            ctx,
-            block,
-            targetLang,
-            contentFormat,
-            v2Key: keys.v2Key,
-            v1Key: keys.v1Key,
-            allowV1Fallback: canUseLegacyTranslationV1Cache(env),
-          });
-          return { block, cachedText };
-        })
-      );
-
-      for (const entry of lookups) {
-        if (entry.cachedText) {
-          verified.set(entry.block.locator_id, entry.cachedText);
-          cacheHits += 1;
-        } else {
-          missBlocks.push(entry.block);
-        }
-      }
-    } else {
-      missBlocks.push(...blocks);
-    }
-
-    const cacheMisses = missBlocks.length;
+    const missBlocks = blocks;
     let retriedCount = 0;
 
     if (missBlocks.length > 0) {
@@ -1601,7 +1527,6 @@ export async function handleLiveBlockTranslation(
         // Structured batch generation can fail as a whole; bounded single-block retries below
         // still give independent paragraphs a chance without caching malformed output.
       }
-      const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
       const failedBlocks: Array<{ locator_id: string; text: string }> = [];
 
       for (const b of missBlocks) {
@@ -1609,7 +1534,6 @@ export async function handleLiveBlockTranslation(
         const validated = resolveValidatedTranslation(b.text, rawCandidate, targetLang, contentFormat);
         if (validated.ok) {
           verified.set(b.locator_id, validated.text);
-          newlyVerified.push({ locator_id: b.locator_id, translated_text: validated.text });
         } else {
           failedBlocks.push(b);
         }
@@ -1651,31 +1575,10 @@ export async function handleLiveBlockTranslation(
         for (const r of retryResults) {
           if (r) {
             verified.set(r.locator_id, r.translated_text);
-            newlyVerified.push(r);
           }
         }
       }
 
-      if (bucket && newlyVerified.length > 0) {
-        const cachedAt = new Date().toISOString();
-        const writes = newlyVerified.map((item) => {
-          const r2Key = blockWriteKeys.get(item.locator_id);
-          if (!r2Key) return Promise.resolve();
-          return bucket.put(
-            r2Key,
-            JSON.stringify({
-              translated_text: item.translated_text,
-              target_lang: targetLang,
-              content_format: contentFormat,
-              prompt_version: TRANSLATION_PROMPT_VERSION,
-              provider_model: translationModelId(env),
-              cached_at: cachedAt,
-            }),
-            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-          );
-        });
-        await scheduleR2Write(ctx, Promise.all(writes));
-      }
     }
 
     const orderedOutput = blocks
@@ -1685,7 +1588,7 @@ export async function handleLiveBlockTranslation(
         translated_text: verified.get(b.locator_id)!,
       }));
 
-    if (orderedOutput.length === 0 && cacheMisses > 0) {
+    if (orderedOutput.length === 0) {
       throw new Error("Translation upstream failed for every requested block");
     }
 
@@ -1695,13 +1598,14 @@ export async function handleLiveBlockTranslation(
         provider_model: translationModelId(env),
         validated_count: orderedOutput.length,
         retried_count: retriedCount,
-        cache_hits: cacheHits,
-        cache_misses: cacheMisses,
+        cache_hits: 0,
+        cache_misses: blocks.length,
         blocks: orderedOutput,
       },
       {
         headers: {
-          "X-ReaderPod-Cache": cacheMisses === 0 && cacheHits > 0 ? "HIT" : cacheHits > 0 ? "PARTIAL" : "MISS",
+          "X-ReaderPod-Cache": "MISS",
+          "Cache-Control": "private, no-store",
         },
       }
     );
@@ -1709,12 +1613,12 @@ export async function handleLiveBlockTranslation(
     if (err instanceof EdgeBudgetAdmissionError) {
       return Response.json(
         { code: err.reason.toUpperCase(), message: err.message, sku_id: err.skuId },
-        { status: err.httpStatus }
+        { status: err.httpStatus, headers: {"Cache-Control": "private, no-store"} }
       );
     }
     return Response.json(
-      { code: "TRANSLATION_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
-      { status: 502 }
+      { code: "TRANSLATION_UPSTREAM_ERROR", message: "Translation could not complete." },
+      { status: 502, headers: {"Cache-Control": "private, no-store"} }
     );
   }
 }
@@ -2881,7 +2785,8 @@ export async function handleCachedTtsSynthesize(
   request: Request,
   env: Env,
   ctx?: Pick<ExecutionContext, "waitUntil">,
-  upstreamFetcher?: (req: Request) => Promise<Response>
+  upstreamFetcher?: (req: Request) => Promise<Response>,
+  verifiedApiUserId?: string
 ): Promise<Response> {
   const rawBody = await request.text();
   interface TtsProxyBody {
@@ -2944,8 +2849,12 @@ export async function handleCachedTtsSynthesize(
     }
   }
 
-  const fetchUpstream = (req: Request): Promise<Response> =>
-    upstreamFetcher ? upstreamFetcher(req) : getContainer(env.DJANGO_BACKEND, "primary").fetch(req);
+  const fetchUpstream = (req: Request): Promise<Response> => upstreamFetcher
+    ? upstreamFetcher(req)
+    : fetchDjangoContainer(env, buildContainerForwardRequest(req, {
+      pathname: "/v1/reader-audio/audio/synthesize",
+      verifiedApiUserId, workerSecret: getConfiguredWorkerSecret(env),
+    }));
 
   const persistBytesAndReturn = async (
     audioBytes: ArrayBuffer,
@@ -3198,7 +3107,15 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const observation = beginFeedObservation(request, review);
     try {
       const requestId = resolveSafeRequestId(request);
-      const response = await this.handleFetch(request, env, ctx, observation);
+      let response = await this.handleFetch(request, env, ctx, observation);
+      // Match the gate's decoded routing spelling. Malformed paths are handled
+      // by handleFetch and never become successful product responses.
+      let productPath: string;
+      try { productPath = decodeURIComponent(new URL(request.url).pathname).replace(/\/+$/, ""); }
+      catch { productPath = ""; }
+      if (!productPath.startsWith("/v1/ops/") && isSignedProductRoute(request.method, productPath)) {
+        response = signedProductCacheHeaders(response);
+      }
       const result = withRequestIdHeader(response, requestId);
       observation?.finish(ctx, result.status);
       return result;
@@ -3224,7 +3141,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     let endpointPath: string;
     try { endpointPath = decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
     catch { return Response.json({code: "invalid_path"}, {status: 400}); }
-    if (endpointPath === "/v1/internal/release-ready") {
+    if (endpointPath === "/v1/internal/release-ready" || endpointPath === OWNER_SESSION_PROBE) {
       return Response.json({ code: "not_found" }, { status: 404, headers: { "Cache-Control": "private, no-store" } });
     }
     if (endpointPath === "/v1/ops/release-ready") {
@@ -3266,6 +3183,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN);
     }
 
+    if (endpointPath === ERASURE_REQUEST_PATH || endpointPath.startsWith(ERASURE_REQUEST_PATH + "/")) {
+      return handleErasureBoundary(request, env, url, endpointPath);
+    }
+
     let verifiedApiUserId: string | undefined;
     if (url.pathname.startsWith("/v1/") && extractPersonalApiToken(request)) {
       const verified = await verifyPersonalApiToken(request, env);
@@ -3284,15 +3205,51 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       verifiedApiUserId = verified.userId;
     }
 
+    // Only in-process Library import can call this authenticated backend read.
+    if (endpointPath === "/v1/library/imports/existing-readable") {
+      return new Response(null, { status: 404 });
+    }
+    // Prove the existing account before product routing, including cache hits
+    // and direct provider handlers. A service credential alone is not a user.
+    let productSubject: string | undefined;
+    const isOperatorService = hasValidWorkerSecret(request, env) && (
+      (request.method === "GET" && url.pathname === "/v1/email/preview") ||
+      isInternalTokenAdministration(request.method, endpointPath)
+    );
+    if (isSignedProductRoute(request.method, endpointPath) && !isOperatorService) {
+      const access = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
+      if (!access.ok) {
+        const headers = new Headers(access.response.headers);
+        headers.set("Cache-Control", "private, no-store");
+        headers.set("Vary", "Authorization");
+        return new Response(access.response.body, { status: access.response.status, headers });
+      }
+      if (!access.userId) {
+        return Response.json({ code: "sign_in_required" }, { status: 401, headers: {
+          "WWW-Authenticate": "Bearer", "Cache-Control": "private, no-store", Vary: "Authorization",
+        } });
+      }
+      productSubject = access.userId;
+      if (request.method !== "POST" || url.pathname !== OWNER_BOOTSTRAP) {
+        const owner = await checkProductOwner(request, env, verifiedApiUserId);
+        if (owner !== "active") {
+          const denied = owner === "denied";
+          return Response.json({ code: denied ? "sign_in_required" : "account_access_unavailable" }, {
+            status: denied ? 401 : 503,
+            headers: {
+              ...(denied ? { "WWW-Authenticate": "Bearer" } : {}),
+              "Cache-Control": "private, no-store", Vary: "Authorization",
+            },
+          });
+        }
+      }
+    }
+
     if (RETIRED_EXPORT.test(endpointPath) ||
         endpointPath === "/v1/integrations/kindle/send" ||
         endpointPath === "/v1/integrations/sync/notion" ||
         endpointPath === "/v1/integrations/sync/notion/import" ||
         endpointPath === EXPORT_DIRECTORY) {
-      const auth = await verifyOptionalEdgeAuth(request,Object.assign(Object.create(env) as Env, {EDGE_REQUIRE_AUTH:"true"}),verifiedApiUserId);
-      if (!auth.ok || !auth.userId) return auth.ok
-        ? Response.json({code:"sign_in_required"},{status:401,headers:{"Cache-Control":"private, no-store"}})
-        : auth.response;
       if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
       return retiredIntegration();
     }
@@ -3367,14 +3324,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslationStream(request, env, ctx);
+      return handleLiveBlockTranslationStream(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslation(request, env, ctx);
+      return handleLiveBlockTranslation(request, env);
     }
     if (
       request.method === "POST" &&
@@ -3400,7 +3357,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
     ) {
-      return handleCachedTtsSynthesize(request, env, ctx);
+      return handleCachedTtsSynthesize(request, env, ctx, undefined, verifiedApiUserId);
     }
     if (
       request.method === "GET" &&
@@ -3557,7 +3514,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           status: 410, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
         });
       }
-      const verifiedDiscoverUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedDiscoverUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, verifiedDiscoverUserId);
       const hasUserCredential = Boolean((request.headers.get("Authorization") || "").trim());
       const sectionSlug = url.pathname.startsWith("/v1/discover/sections/")
@@ -3693,7 +3650,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleReadingEvent(request, env, verifiedApiUserId);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
-      const signalUserId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const signalUserId = productSubject;
       const effectiveRequest = await discoverRequestWithVerifiedUser(request, signalUserId);
       const replicationRequest = effectiveRequest.clone();
       let replicationPayload: Record<string, unknown> | null = null;
@@ -3755,15 +3712,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               })
             ).catch(() => null)
           : null;
-      const verifiedId = await resolveDiscoverSignalUserId(request, env, verifiedApiUserId);
+      const verifiedId = productSubject;
       return handleDiscoverRelated(request, env, ctx, {
         verifiedId, backend: backendPromise ?? undefined,
       });
-    }
-    // Only in-process Library import can call this authenticated backend read.
-    if (url.pathname === "/v1/library/imports/existing-readable" ||
-        url.pathname === "/v1/library/imports/existing-readable/") {
-      return new Response(null, { status: 404 });
     }
     if (
       request.method === "POST" &&

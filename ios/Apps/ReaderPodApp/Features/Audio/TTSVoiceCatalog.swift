@@ -782,7 +782,8 @@ public final class RemoteVoiceCatalog {
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let signed = try await LiveServicesManager.authorizedProductRequest(request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: signed)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 failedLanguages.insert(normalized)
                 return

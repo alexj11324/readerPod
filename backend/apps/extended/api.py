@@ -8,9 +8,11 @@ from django.conf import settings
 from django.http import JsonResponse
 from django.utils import timezone
 from ninja import Header, Router, Schema, Status
+from ninja.errors import HttpError
 from ninja.security import HttpBearer
 from pydantic import Field
 
+from apps.accounts.erasure_boundary import FrozenOwner
 from apps.accounts.models import UserProfile
 from apps.extended.models import (
     AiPodcastEpisode,
@@ -519,6 +521,8 @@ def create_document_upload_endpoint(
             idempotency_key=idempotency_key.strip(),
             tags=payload.tags,
         )
+    except FrozenOwner as exc:
+        raise HttpError(401, "Unauthorized") from exc
     except DocumentSizeLimitError as exc:
         return Status(
             413,

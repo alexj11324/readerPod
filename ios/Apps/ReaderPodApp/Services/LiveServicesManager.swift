@@ -382,6 +382,48 @@ public enum LiveServicesManager {
         track("author_feed_load_failed", properties: properties)
     }
 
+    fileprivate struct ProductRequestSession: Equatable, Sendable {
+        let subject: String
+        let sessionID: String
+    }
+
+    fileprivate static var productRequestSession: ProductRequestSession? {
+        guard let subject = currentUserID, !subject.isEmpty,
+              let session = Clerk.shared.session, session.status == .active,
+              session.expireAt > Date(), session.user?.id == subject, !session.id.isEmpty
+        else { return nil }
+        return .init(subject: subject, sessionID: session.id)
+    }
+
+    fileprivate static func bearerForProductSession(_ session: ProductRequestSession?) async throws -> String? {
+        guard let session, session == productRequestSession else { return nil }
+        try Task.checkCancellation()
+        let bearer = try await Clerk.shared.auth.getToken()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        try Task.checkCancellation()
+        guard productRequestSession == session, let bearer, !bearer.isEmpty else { return nil }
+        return bearer
+    }
+
+    static func productRequestPreparation() -> @MainActor @Sendable (URLRequest) async throws -> URLRequest {
+        let session = productRequestSession
+        let origin = apiBaseURL
+        return { request in
+            guard ProductAPIOrigin.contains(request.url, base: origin) else {
+                throw ReaderPodAPIError.invalidURL("ReaderPod product API origin")
+            }
+            guard let bearer = try await bearerForProductSession(session) else {
+                throw ReaderPodAPIError.missingAuthToken
+            }
+            var signed = request
+            signed.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+            return signed
+        }
+    }
+
+    static func authorizedProductRequest(_ request: URLRequest) async throws -> URLRequest {
+        try await productRequestPreparation()(request)
+    }
+
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.
     public static func syncAuthenticatedIdentity() async {
         if let email = currentUserEmail, !email.isEmpty {
@@ -829,6 +871,7 @@ public struct ClerkAuthTokenProvider: AuthTokenProvider, Sendable {
     public init() {}
 
     public func bearerToken() async throws -> String? {
-        try await Clerk.shared.auth.getToken()
+        let session = await LiveServicesManager.productRequestSession
+        return try await LiveServicesManager.bearerForProductSession(session)
     }
 }

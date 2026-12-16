@@ -5,6 +5,7 @@ from ninja.testing import TestClient
 
 from apps.accounts.auth import ClerkBearerAuth
 from apps.accounts.models import UserProfile
+from apps.extended.service import document_binary_store
 from apps.library.storage import content_store
 from apps.sync.api import router as sync_router
 from apps.sync.models import (
@@ -50,11 +51,11 @@ def _ensure_sync_tables(django_db_setup, django_db_blocker):
 
 @pytest.fixture(autouse=True)
 def _clean_stores():
-    content_store.clear_memory()
-    export_archive_store.clear_memory()
+    for store in (content_store, document_binary_store, export_archive_store):
+        store.clear_memory()
     yield
-    content_store.clear_memory()
-    export_archive_store.clear_memory()
+    for store in (content_store, document_binary_store, export_archive_store):
+        store.clear_memory()
 
 
 @pytest.fixture

@@ -367,6 +367,7 @@ public final class StreamingMP3AudioPlayer {
         request: URLRequest,
         rate: Double,
         httpClient: ResilientHTTPClient = .shared,
+        prepareRequest: (@MainActor @Sendable (URLRequest) async throws -> URLRequest)? = nil,
         onHeaderValidation: (@MainActor (HTTPURLResponse) -> String?)? = nil,
         onFirstAudio: (@MainActor () -> Void)? = nil,
         onComplete: (@MainActor (Data, TimeInterval) -> Void)? = nil,
@@ -382,7 +383,9 @@ public final class StreamingMP3AudioPlayer {
         streamTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let (bytes, response) = try await httpClient.bytes(for: request)
+                let prepared = try await prepareRequest?(request) ?? request
+                guard !Task.isCancelled, self.sessionID == activeSession else { return }
+                let (bytes, response) = try await httpClient.bytes(for: prepared)
                 guard !Task.isCancelled, self.sessionID == activeSession else { return }
                 guard let http = response as? HTTPURLResponse else {
                     throw StreamingMP3Error.invalidHTTPResponse

@@ -7,6 +7,7 @@ import jwt
 from django.conf import settings
 from ninja.security import HttpBearer
 
+from apps.accounts.erasure_boundary import profile_for_verified_subject
 from apps.accounts.models import UserProfile
 
 
@@ -43,14 +44,18 @@ def _extract_header(request: Any, header_name: str, meta_key: str) -> str:
 class ClerkBearerAuth(HttpBearer):
     """Verifies Edge-forwarded API users (X-Worker-Secret) or Clerk RS256 JWTs via JWKS (ADR 0003)."""
 
-    def _resolve_profile(self, clerk_user_id: str, email: str) -> UserProfile | None:
-        user, _ = UserProfile.objects.get_or_create(
-            clerk_user_id=clerk_user_id,
-            defaults={"email": email},
-        )
-        return user
+    def __init__(self, *, provision_profile: bool = False) -> None:
+        super().__init__()
+        self._provision_profile = provision_profile
 
-    def _authenticate_worker_api_user(self, request: Any) -> UserProfile | None:
+    def _resolve_profile(self, subject: str, *, email: str = "") -> UserProfile | None:
+        return profile_for_verified_subject(subject, email=email, provision_profile=self._provision_profile)
+
+    def _verified_worker_subject(self, request: Any) -> str | None:
+        # The explicit initializer requires a Clerk user session; a forwarded
+        # internal owner identity must not be able to create an account.
+        if self._provision_profile:
+            return None
         expected_secret = _get_worker_shared_secret()
         if not expected_secret:
             return None
@@ -65,18 +70,20 @@ class ClerkBearerAuth(HttpBearer):
         if not api_user_id or len(api_user_id) > 128:
             return None
 
-        return self._resolve_profile(api_user_id, "")
+        return api_user_id
 
     def __call__(self, request: Any) -> UserProfile | None:
-        worker_user = self._authenticate_worker_api_user(request)
-        if worker_user is not None:
-            return worker_user
+        worker_subject = self._verified_worker_subject(request)
+        if worker_subject is not None:
+            return self._resolve_profile(worker_subject)
         return super().__call__(request)
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
-        worker_user = self._authenticate_worker_api_user(request)
-        if worker_user is not None:
-            return worker_user
+        worker_subject = self._verified_worker_subject(request)
+        if worker_subject is not None:
+            # A verified but fenced Worker subject must never fall back to
+            # a different bearer credential on the same request.
+            return self._resolve_profile(worker_subject)
 
         jwks_url = settings.CLERK_JWKS_URL
         if not jwks_url:
@@ -96,13 +103,17 @@ class ClerkBearerAuth(HttpBearer):
             if not clerk_user_id:
                 return None
 
-            return self._resolve_profile(clerk_user_id, payload.get("email") or "")
+            email = payload.get("email") or ""
+            return self._resolve_profile(clerk_user_id, email=email)
         except Exception:
             return None
 
 
 class ExistingClerkBearerAuth(ClerkBearerAuth):
-    """Use ordinary bearer verification without provisioning a missing profile."""
+    """Use the same verified owner fence without creating a profile."""
 
-    def _resolve_profile(self, clerk_user_id: str, email: str) -> UserProfile | None:
-        return UserProfile.objects.filter(clerk_user_id=clerk_user_id).first()
+    def __init__(self) -> None:
+        super().__init__(provision_profile=False)
+
+
+existing_product_auth = ExistingClerkBearerAuth()

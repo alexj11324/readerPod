@@ -478,7 +478,8 @@ public enum AuthorDirectory {
             request.httpBody = body
 
             do {
-                let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+                let signed = try await LiveServicesManager.authorizedProductRequest(request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: signed)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     hadNetworkFailure = true
                     continue
@@ -545,7 +546,8 @@ public enum AuthorDirectory {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let signed = try await LiveServicesManager.authorizedProductRequest(request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: signed)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -607,7 +609,8 @@ public enum AuthorDirectory {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let signed = try await LiveServicesManager.authorizedProductRequest(request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: signed)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 logger.warning("Author articles page HTTP \(status) for id=\(trimmedID, privacy: .public)")
@@ -709,7 +712,8 @@ public enum AuthorDirectory {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let signed = try await LiveServicesManager.authorizedProductRequest(request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: signed)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 logger.warning("Remote author resolve returned HTTP \(status) for \(normalized, privacy: .public)")

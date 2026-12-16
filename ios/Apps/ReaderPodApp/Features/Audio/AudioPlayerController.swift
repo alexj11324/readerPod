@@ -699,6 +699,7 @@ public final class AudioPlayerController: NSObject {
             self.previewStreamingPlayer.playStream(
                 request: request,
                 rate: 1.0,
+                prepareRequest: LiveServicesManager.productRequestPreparation(),
                 onHeaderValidation: { http in
                     Self.validateCloudTTSHeaders(http, requestedVoice: voice)
                 },
@@ -1575,6 +1576,7 @@ public final class AudioPlayerController: NSObject {
         streamingPlayer.playStream(
             request: request,
             rate: playbackRate,
+            prepareRequest: LiveServicesManager.productRequestPreparation(),
             onHeaderValidation: { http in
                 Self.validateCloudTTSHeaders(http, requestedVoice: voice)
             },
@@ -1613,7 +1615,7 @@ public final class AudioPlayerController: NSObject {
                 ])
                 // At most 1 bounded same-voice retry on transient failure; NEVER silently degrade
                 // to a different voice or Apple local AVSpeechSynthesizer.
-                if attempt < 2 {
+                if attempt < 2, (error as? ReaderPodAPIError) != .missingAuthToken {
                     self.activeSynthTask?.cancel()
                     self.activeSynthTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(for: .milliseconds(400))
@@ -1683,7 +1685,8 @@ public final class AudioPlayerController: NSObject {
     private func fetchCloudTTSAudio(text: String, voice: TTSVoiceOption, language: String? = nil) async -> Data? {
         let request = buildCloudTTSRequest(text: text, voice: voice, language: language)
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let signed = try await LiveServicesManager.authorizedProductRequest(request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: signed)
             guard let http = response as? HTTPURLResponse else {
                 Self.logger.warning("Cloud TTS invalid HTTP response for voice \(voice.id, privacy: .public)")
                 return nil

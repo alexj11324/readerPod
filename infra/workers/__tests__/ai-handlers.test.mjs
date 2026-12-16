@@ -3,7 +3,6 @@ import { beforeEach, describe, it } from "node:test";
 
 import worker, {
   checkEdgeRateLimit,
-  computeTranslationCacheKeys,
   handleCachedTtsSynthesize,
   handleLiveBlockTranslation,
   handleLiveBlockTranslationStream,
@@ -780,86 +779,59 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
-  it("handleLiveBlockTranslation caches blocks in R2 and serves 2nd call with fetchCalls === 1 and cache_hits === 1", async () => {
+
+  it("keeps caller-provided block translations out of shared R2 and Gateway body logs", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
-    let fetchCalls = 0;
-
-    globalThis.fetch = async () => {
-      fetchCalls += 1;
+    const source = "A synthetic private reading fragment should never be stored under a shared cache key.";
+    const key = "cache/translations/v1/zh-Hans/" + await sha256Hex("zh-Hans\n" + normalizeCacheText(source)) + ".json";
+    const historical = { translated_text: "不应返回的旧内容。", target_lang: "zh-Hans" };
+    await bucket.put(key, JSON.stringify(historical));
+    const calls = [];
+    globalThis.fetch = async (_input, init) => {
+      calls.push(new Headers(init?.headers || {}));
       return makeOpenAICompatibleJsonResponse({
-        elements: [
-          { locator_id: "b1", translated_text: "持久的阅读软件应当保护读者的注意力，而非消耗它。" },
-        ],
+        elements: [{ locator_id: "b1", translated_text: "阅读软件必须保护用户提供的私人文章。" }],
       });
     };
 
     try {
-      const payload = {
-        target_lang: "zh-Hans",
-        article_title: "Calm Software",
-        blocks: [
-          {
-            locator_id: "b1",
-            text: "Durable reading software should protect a reader's attention rather than consume it.",
-          },
-        ],
-      };
-
-      const req1 = new Request("https://api.readerpod.app/v1/translations/blocks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const resp1 = await handleLiveBlockTranslation(req1, {
-        CF_AIG_TOKEN: "test-token",
-        CONTENT_BUCKET: bucket,
-      });
-      assert.equal(resp1.status, 200);
-      assert.equal(resp1.headers.get("X-ReaderPod-Cache"), "MISS");
-      const data1 = await resp1.json();
-      assert.equal(data1.cache_hits, 0);
-      assert.equal(data1.cache_misses, 1);
-      assert.equal(fetchCalls, 1);
-
-      // Second call with identical text (even different whitespace) hits R2 without calling Vertex AI
-      const req2 = new Request("https://api.readerpod.app/v1/translations/blocks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...payload,
-          blocks: [
-            {
-              locator_id: "b1",
-              text: "  Durable reading software should protect a reader's   attention rather than consume it. ",
-            },
-          ],
-        }),
-      });
-      const resp2 = await handleLiveBlockTranslation(req2, {
-        CF_AIG_TOKEN: "test-token",
-        CONTENT_BUCKET: bucket,
-      });
-      assert.equal(resp2.status, 200);
-      assert.equal(resp2.headers.get("X-ReaderPod-Cache"), "HIT");
-      const data2 = await resp2.json();
-      assert.equal(fetchCalls, 1);
-      assert.equal(data2.cache_hits, 1);
-      assert.equal(data2.cache_misses, 0);
-      assert.equal(data2.blocks[0].translated_text, data1.blocks[0].translated_text);
+      for (const owner of ["owner-one-fixture", "owner-two-fixture"]) {
+        const request = new Request("https://api.readerpod.app/v1/translations/blocks", {
+          method: "POST",
+          headers: {"Content-Type": "application/json", Authorization: "Bearer " + owner},
+          body: JSON.stringify({target_lang: "zh-Hans", blocks: [{locator_id: "b1", text: source}]}),
+        });
+        const response = await handleLiveBlockTranslation(request, {
+          CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket,
+        });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+        const body = await response.json();
+        assert.equal(body.cache_hits, 0);
+        assert.equal(body.cache_misses, 1);
+        assert.notEqual(body.blocks[0].translated_text, historical.translated_text);
+      }
+      assert.equal(calls.length, 2);
+      for (const headers of calls) {
+        assert.equal(headers.get("cf-aig-skip-cache"), "true");
+        assert.equal(headers.get("cf-aig-collect-log-payload"), "false");
+      }
+      assert.deepEqual([...bucket.store.keys()], [key]);
+      assert.deepEqual(await (await bucket.get(key)).json(), historical);
     } finally {
       globalThis.fetch = originalFetch;
     }
   });
 
-  it("handleLiveBlockTranslation does not reuse legacy cache entries after the configured model changes", async () => {
+  it("handleLiveBlockTranslation respects the configured provider without touching legacy cache entries", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const targetLang = "zh-Hans";
     const sourceText = "Model-specific translation caches must not leak across provider model upgrades.";
     const configuredModel = "google-vertex-ai/google/gemini-3.9-flash";
     const legacyTranslation = "旧模型生成的缓存译文不应该在新模型下复用。";
-    const newTranslation = "新的模型会生成并缓存属于自己的中文翻译。";
+    const newTranslation = "新的模型会返回属于自己的中文翻译。";
     const v1Hash = await sha256Hex(`${targetLang}
 ${normalizeCacheText(sourceText)}`);
     await bucket.put(
@@ -897,13 +869,8 @@ ${normalizeCacheText(sourceText)}`);
       assert.equal(capturedBody.model, configuredModel);
       assert.equal(data.provider_model, configuredModel);
       assert.equal(data.blocks[0].translated_text, newTranslation);
+      assert.equal(bucket.store.size, 1);
 
-      const { v2Key } = await computeTranslationCacheKeys({
-        targetLang,
-        text: sourceText,
-        model: configuredModel,
-      });
-      assert.ok(await bucket.get(v2Key), "Configured model must write its own v2 cache key");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1457,7 +1424,7 @@ ${normalizeCacheText(sourceText)}`);
     ]);
   });
 
-  it("POST /v1/translations/blocks/stream emits cached block first, consumes AI SDK array elements, persists to R2, and sets SSE headers", async () => {
+  it("POST /v1/translations/blocks/stream streams validated model blocks without reading or writing the shared cache", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const targetLang = "zh-Hans";
@@ -1484,6 +1451,7 @@ ${normalizeCacheText(sourceText)}`);
       capturedBody = JSON.parse(String(init?.body ?? "{}"));
       const payload = JSON.stringify({
         elements: [
+          { locator_id: "b1", translated_text: "经过本次确认的开篇私人译段。" },
           { locator_id: "b2", translated_text: "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。" },
           { locator_id: "b3", translated_text: "结构化数组在不依赖分隔符的情况下保留段落边界。" },
         ],
@@ -1515,7 +1483,7 @@ ${normalizeCacheText(sourceText)}`);
 
       assert.equal(resp.status, 200);
       assert.match(resp.headers.get("Content-Type") || "", /^text\/event-stream\b/);
-      assert.equal(resp.headers.get("Cache-Control"), "no-cache, no-transform");
+      assert.equal(resp.headers.get("Cache-Control"), "private, no-store, no-transform");
       assert.equal(resp.headers.get("X-Accel-Buffering"), "no");
 
       const events = await parseSseEvents(resp);
@@ -1528,92 +1496,27 @@ ${normalizeCacheText(sourceText)}`);
       assert.equal(capturedBody.response_format?.json_schema?.schema?.properties?.elements?.type, "array");
       assert.equal(capturedHeaders.get("cf-aig-max-attempts"), "3");
       assert.equal(capturedHeaders.get("cf-aig-skip-cache"), "true");
+      assert.equal(capturedHeaders.get("cf-aig-collect-log-payload"), "false");
       const metadata = JSON.parse(capturedHeaders.get("cf-aig-metadata") || "{}");
       assert.equal(metadata.action, "translation:blocks_structured_stream");
       assert.equal(metadata.trigger, "user_tap_translate");
       assert.equal(metadata.surface, "edge_worker");
 
       const sentUserPrompt = capturedBody.messages?.find((message) => message.role === "user")?.content || "";
-      assert.equal(sentUserPrompt.includes(cachedSrc), false, "Cached block must not be sent to the model");
+      assert.ok(sentUserPrompt.includes(cachedSrc), "Unowned historical value must not satisfy this request");
       assert.ok(sentUserPrompt.includes(b2Src));
       assert.ok(sentUserPrompt.includes(b3Src));
       assert.equal(sentUserPrompt.includes("<source_paragraphs>"), false);
       assert.equal(sentUserPrompt.includes("%%"), false);
 
       assert.deepEqual(events, [
-        { type: "block", locator_id: "b1", translated_text: cachedTranslation, cached: true },
+        { type: "block", locator_id: "b1", translated_text: "经过本次确认的开篇私人译段。", cached: false },
         { type: "block", locator_id: "b2", translated_text: "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。", cached: false },
         { type: "block", locator_id: "b3", translated_text: "结构化数组在不依赖分隔符的情况下保留段落边界。", cached: false },
-        { type: "done", validated_count: 3, cache_hits: 1, cache_misses: 2 },
+        { type: "done", validated_count: 3, cache_hits: 0, cache_misses: 3 },
       ]);
 
-      for (const [src, expectedText] of [
-        [b2Src, "流式翻译显著降低了读者的感知延迟，让阅读体验更加连贯。"],
-        [b3Src, "结构化数组在不依赖分隔符的情况下保留段落边界。"],
-      ]) {
-        const { v2Key } = await computeTranslationCacheKeys({
-          targetLang,
-          text: src,
-          articleTitle: "Structured Streaming Translation",
-          articleContext: cachedSrc,
-        });
-        const obj = await bucket.get(v2Key);
-        assert.ok(obj, `Expected R2 v2 cache entry (${v2Key}) for ${src}`);
-        const saved = await obj.json();
-        assert.equal(saved.translated_text, expectedText);
-      }
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it("handleLiveBlockTranslationStream skips the model completely when all blocks are cached in R2", async () => {
-    const originalFetch = globalThis.fetch;
-    const bucket = createInMemoryR2Bucket();
-    const targetLang = "zh-Hans";
-    const blocks = [
-      { locator_id: "c1", text: "First cached paragraph about attention-preserving tools." },
-      { locator_id: "c2", text: "Second cached paragraph served instantaneously from R2." },
-    ];
-    const cachedTexts = [
-      "第一段关于保护注意力工具的已缓存段落。",
-      "第二段直接由 R2 即时返回的已缓存段落。",
-    ];
-
-    for (let i = 0; i < blocks.length; i += 1) {
-      const hash = await sha256Hex(`${targetLang}\n${normalizeCacheText(blocks[i].text)}`);
-      await bucket.put(
-        `cache/translations/v1/${targetLang}/${hash}.json`,
-        JSON.stringify({ translated_text: cachedTexts[i], target_lang: targetLang })
-      );
-    }
-
-    let fetchCalls = 0;
-    globalThis.fetch = async () => {
-      fetchCalls += 1;
-      throw new Error("Model fetch must not be invoked when all blocks are cached");
-    };
-
-    try {
-      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target_lang: targetLang, blocks }),
-      });
-
-      const resp = await handleLiveBlockTranslationStream(req, {
-        CF_AIG_TOKEN: "test-token",
-        CONTENT_BUCKET: bucket,
-      });
-
-      assert.equal(resp.status, 200);
-      const events = await parseSseEvents(resp);
-      assert.equal(fetchCalls, 0);
-      assert.deepEqual(events, [
-        { type: "block", locator_id: "c1", translated_text: cachedTexts[0], cached: true },
-        { type: "block", locator_id: "c2", translated_text: cachedTexts[1], cached: true },
-        { type: "done", validated_count: 2, cache_hits: 2, cache_misses: 0 },
-      ]);
+      assert.equal(bucket.store.size, 1, "No shared cache entries were written");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1697,7 +1600,7 @@ ${normalizeCacheText(sourceText)}`);
         cache_hits: 0,
         cache_misses: 3,
       });
-      assert.equal(bucket.store.size, 3);
+      assert.equal(bucket.store.size, 0);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1775,32 +1678,20 @@ ${normalizeCacheText(sourceText)}`);
         });
       };
 
-      const bucket = createInMemoryR2Bucket();
-      const cachedSrc = "Cached paragraph keeps the downstream stream active before cancellation.";
-      const cachedHash = await sha256Hex(`zh-Hans
-${normalizeCacheText(cachedSrc)}`);
-      await bucket.put(
-        `cache/translations/v1/zh-Hans/${cachedHash}.json`,
-        JSON.stringify({ translated_text: "已缓存段落会先返回，然后客户端取消。", target_lang: "zh-Hans" })
-      );
       const cancelReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           target_lang: "zh-Hans",
           blocks: [
-            { locator_id: "c1", text: cachedSrc },
             { locator_id: "p1", text: "Client will disconnect before any translated block completes." },
           ],
         }),
       });
       const cancelResp = await handleLiveBlockTranslationStream(cancelReq, {
         CF_AIG_TOKEN: "test-token",
-        CONTENT_BUCKET: bucket,
       });
       const reader = cancelResp.body.getReader();
-      const firstChunk = await reader.read();
-      assert.equal(firstChunk.done, false);
       await upstreamStarted;
       await reader.cancel();
       await new Promise((r) => setTimeout(r, 30));

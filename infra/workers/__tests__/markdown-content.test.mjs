@@ -22,9 +22,7 @@ import {
 import { formatMarkdownToContentBlocks } from "../apify.ts";
 import worker, {
   buildFolioMarkdownContext,
-  computeTranslationCacheKeys,
   handleLiveBlockTranslation,
-  handleLiveBlockTranslationStream,
   handleLiveCoReaderAsk,
   setContainerFetchForTests,
 } from "../index.ts";
@@ -32,7 +30,7 @@ import {
   buildBlockTranslationSystemInstruction,
   NO_TRANSLATION_NEEDED_SENTINEL,
 } from "../prompts/translation.ts";
-import { normalizeCacheText, sha256Hex } from "../r2-cache.ts";
+import { sha256Hex } from "../r2-cache.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, "fixtures");
@@ -653,27 +651,14 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
     assert.ok(sysPrompt.includes("MARKER_AT_1200"), "Expected 2000-char article_context to retain char 1200");
     assert.ok(sysPrompt.includes("Preserve ALL inline Markdown formatting"));
 
-    // 3. End-to-end cache v2/v1 fallback + poisoned v2 eviction + marker integrity rejection + NO_TRANSLATION_NEEDED
+    // 3. End-to-end marker rejection, one retry, and sentinel passthrough without shared-cache access
     const bucket = createInMemoryR2Bucket();
     const targetLang = "zh-Hans";
-    const plainCachedSrc = "Legacy cached English sentence served from v1 fallback.";
     const mdBlockSrc = "Read **clarity** and [open specs](https://example.org/spec) with `fast AST`.";
     const alreadyZhSrc = "这一段本身就已经是简体中文，无需再次翻译。";
 
-    // Pre-seed v1 cache for plainCachedSrc
-    const plainV1Hash = await sha256Hex(`${targetLang}\n${normalizeCacheText(plainCachedSrc)}`);
-    const plainV1Key = `cache/translations/v1/${targetLang}/${plainV1Hash}.json`;
-    await bucket.put(plainV1Key, JSON.stringify({ translated_text: "来自 v1 缓存的旧英文译文。" }));
-
-    // Pre-seed POISONED v2 cache for mdBlockSrc (missing URL / broken bold)
-    const mdKeys = await computeTranslationCacheKeys({
-      targetLang,
-      text: mdBlockSrc,
-      contentFormat: "markdown_v1",
-      articleTitle: "Markdown Cache Test",
-      articleContext: "Context",
-    });
-    await bucket.put(mdKeys.v2Key, JSON.stringify({ translated_text: "阅读 **破损的粗体 与 丢失的链接" }));
+    const oldKey = "cache/translations/v1/zh-Hans/historical-fixture.json";
+    await bucket.put(oldKey, JSON.stringify({ translated_text: "不要读取历史缓存。" }));
 
     const originalFetch = globalThis.fetch;
     let callNum = 0;
@@ -710,7 +695,6 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
           article_title: "Markdown Cache Test",
           article_context: "Context",
           blocks: [
-            { locator_id: "b_v1", text: plainCachedSrc },
             { locator_id: "b_md", text: mdBlockSrc },
             { locator_id: "b_zh", text: alreadyZhSrc },
           ],
@@ -723,49 +707,16 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       assert.equal(resp.status, 200);
       const data = await resp.json();
 
-      // Poisoned v2 cache entry was evicted!
-      assert.ok(bucket.deletedKeys.includes(mdKeys.v2Key), "Poisoned v2 cache entry must be deleted");
-      assert.equal(data.cache_hits, 1, "Legacy v1 entry must hit without re-translation");
+      assert.equal(data.cache_hits, 0);
       assert.equal(data.cache_misses, 2);
       assert.equal(data.retried_count, 1, "Degraded Markdown output must trigger single-block retry");
       const expectedTranslatedMd = "阅读 **清晰度** 与 [开放规范](https://example.org/spec)，配合 `fast AST`。";
-      assert.equal(data.blocks.length, 3);
-      assert.equal(data.blocks[0].translated_text, "来自 v1 缓存的旧英文译文。");
-      assert.equal(data.blocks[1].translated_text, expectedTranslatedMd);
-      assert.equal(data.blocks[2].translated_text, alreadyZhSrc);
-      assert.notEqual(data.blocks[2].translated_text, NO_TRANSLATION_NEEDED_SENTINEL);
-
-      // Fresh valid translation persisted cleanly to v2
-      const savedMd = await (await bucket.get(mdKeys.v2Key)).json();
-      assert.equal(savedMd.translated_text, expectedTranslatedMd);
-      assert.equal(savedMd.content_format, "markdown_v1");
-
-      // Stream endpoint also honors NO_TRANSLATION_NEEDED without leaking sentinel text
-      const streamReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          target_lang: targetLang,
-          content_format: "markdown_v1",
-          article_title: "Markdown Cache Test",
-          article_context: "Context",
-          blocks: [{ locator_id: "b_md", text: mdBlockSrc }],
-        }),
-      });
-      const streamResp = await handleLiveBlockTranslationStream(streamReq, {
-        CF_AIG_TOKEN: "test-token",
-        CONTENT_BUCKET: bucket,
-      });
-      const streamText = await streamResp.text();
-      const sseEvents = streamText
-        .split(/\r?\n\r?\n/)
-        .map((frame) => frame.trim())
-        .filter((frame) => frame.startsWith("data:"))
-        .map((frame) => JSON.parse(frame.slice(5).trim()));
-      const cachedBlockEvt = sseEvents.find((evt) => evt.type === "block" && evt.locator_id === "b_md");
-      assert.ok(cachedBlockEvt);
-      assert.equal(cachedBlockEvt.cached, true);
-      assert.equal(cachedBlockEvt.translated_text, expectedTranslatedMd);
+      assert.equal(data.blocks.length, 2);
+      assert.equal(data.blocks[0].translated_text, expectedTranslatedMd);
+      assert.equal(data.blocks[1].translated_text, alreadyZhSrc);
+      assert.notEqual(data.blocks[1].translated_text, NO_TRANSLATION_NEEDED_SENTINEL);
+      assert.deepEqual([...bucket.store.keys()], [oldKey]);
+      assert.deepEqual(bucket.deletedKeys, []);
     } finally {
       globalThis.fetch = originalFetch;
     }

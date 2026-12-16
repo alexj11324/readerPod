@@ -1,3 +1,6 @@
+import json
+from types import SimpleNamespace
+
 import pytest
 from ninja import NinjaAPI
 from ninja.testing import TestClient
@@ -15,11 +18,58 @@ from apps.translation.models import TranslationArtifact, TranslationQuotaLedger
 from apps.translation.service import (
     DEFAULT_MONTHLY_TOKEN_QUOTA,
     CardTranslationResult,
+    OpenAIGatewayTranslationClient,
     SegmentTranslationResult,
     TranslationProviderError,
     request_article_translation,
     set_default_translation_client,
 )
+
+
+@pytest.mark.parametrize("transport", ["vertex", "compat"])
+def test_full_text_omits_gateway_payload_without_changing_public_card_policy(monkeypatch, transport):
+    calls = []
+    metadata = SimpleNamespace(model="fixture/mock", prompt_tokens=4, completion_tokens=3)
+
+    class GatewayFixture:
+        def is_vertex_configured(self):
+            return transport == "vertex"
+
+        def is_configured(self):
+            return transport == "compat"
+
+        def vertex_generate_json(self, *, prompt, system_instruction, extra_headers):
+            return self.respond("vertex", prompt, extra_headers)
+
+        def chat_json(self, *, messages, extra_headers):
+            return self.respond("compat", messages[-1]["content"], extra_headers)
+
+        def respond(self, used_transport, prompt, headers):
+            calls.append((used_transport, dict(headers)))
+            if "synthetic passage" in prompt:
+                return {"blocks": [{"locator_id": "p1", "translated_text": "测试"}]}, metadata
+            return {"translated_title": "测试标题", "translated_summary": "测试摘要"}, metadata
+
+    client = OpenAIGatewayTranslationClient(gateway_client=GatewayFixture())
+    monkeypatch.setattr(client, "_can_call_gateway", lambda *args, **kwargs: True)
+    full = client.translate_blocks(
+        blocks=[{"locator_id": "p1", "plain_text": "synthetic passage"}], source_lang="en",
+        target_lang="zh", glossary={}, segment_index=0,
+    )
+    assert full.translations_by_locator == {"p1": "测试"}
+    card = client.translate_card(
+        title="Public fixture", summary="Public description", source_lang="en", target_lang="zh",
+    )
+    assert card.translated_title == "测试标题"
+
+    assert [name for name, _ in calls] == [transport, transport]
+    full_headers, card_headers = [headers for _, headers in calls]
+    assert full_headers["cf-aig-collect-log-payload"] == "false"
+    assert full_headers["cf-aig-skip-cache"] == "true"
+    assert json.loads(full_headers["cf-aig-metadata"])["action"] == "translation:full_text"
+    assert "cf-aig-collect-log-payload" not in card_headers
+    assert "cf-aig-skip-cache" not in card_headers
+    assert json.loads(card_headers["cf-aig-metadata"])["action"] == "translation:card_metadata"
 
 
 class StubTranslationClient:
