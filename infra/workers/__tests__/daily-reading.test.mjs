@@ -3936,15 +3936,17 @@ for(const mode of ["paginated","clipped","index"]){
   });
 }
 
-for(const platform of ["native","configured","previously-learned","new-generator","json-feed","author","podcast","curator"]){
+const nonPublisherFeedKinds=["author","newsletter","podcast","curator"];
+for(const platform of ["native","configured","previously-learned","new-generator","json-feed","publisher-aggregator",...nonPublisherFeedKinds]){
   test("head-only channel never stages or requests an advertised archive page: "+platform,async t=>{
     const f=await setup(t,[]);
     f.env.AI=undefined;
     const domain=platform==="native"?"synthetic-discover-only.substack.com":"synthetic-feed-only.example.org";
     const source={slug:"feed-only-paging",domain,feedUrl:"https://"+domain+"/feed",
       adapter:"rss",name:"Synthetic RSS-only publication",topics:["science"],
-      kind:["author","podcast","curator"].includes(platform)?platform:"publisher",isActive:true,
-      qualityWeight:0.8,dailyCandidateBudget:5,...(platform==="configured"?{sourceCategory:"substack"}:{})};
+      kind:nonPublisherFeedKinds.includes(platform)?platform:"publisher",isActive:true,
+      isLinkAggregator:platform==="publisher-aggregator",qualityWeight:0.8,dailyCandidateBudget:5,
+      ...(platform==="configured"?{sourceCategory:"substack"}:{})};
     if(platform==="previously-learned")await f.bucket.put("discover/rss-only/v1.json",JSON.stringify([domain]));
     const root=source.feedUrl, next=root+"?page=2", calls=[];
     const internalFetch=globalThis.fetch;
