@@ -36,11 +36,17 @@ export function sourceSettlementReceipt(
 // Counts are total captured works per exact configured publisher identity.
 // Per-source observed counts are not summed: adapters can report the same URL.
 export function publisherCaptureReceipt(sources: ReturnType<typeof sourceSettlementReceipt>) {
-  const grouped = new Map<string,{sources: number; durableCapturedDistinct: number | null; incompleteSourceObservations: number}>();
+  const grouped = new Map<string,{
+    sources: number; durableCapturedDistinct: number | null; incompleteSourceObservations: number;
+    dispositions: Partial<Record<SourceSettlement["disposition"], number>>;
+  }>();
   for (const row of sources) {
     if (!row.publisher) continue;
-    const result = grouped.get(row.publisher) ?? {sources:0,durableCapturedDistinct:0,incompleteSourceObservations:0};
+    const result = grouped.get(row.publisher) ?? {
+      sources:0,durableCapturedDistinct:0,incompleteSourceObservations:0,dispositions:{},
+    };
     result.sources++;
+    result.dispositions[row.disposition] = (result.dispositions[row.disposition] ?? 0) + 1;
     result.durableCapturedDistinct = result.durableCapturedDistinct === null || row.durableCapturedDistinct === null
       ? null : result.durableCapturedDistinct + row.durableCapturedDistinct;
     if (row.disposition !== "verified_empty_feed" &&

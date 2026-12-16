@@ -373,6 +373,10 @@ async function writeCatalogSyncOutbox(
     const pointInTimeItems = capturedItems ?? (await captureCatalogItemsForOutbox(env, payload.canonical_urls));
     payload.items_fingerprint = await catalogItemsFingerprint(pointInTimeItems);
     payload.run = withCatalogRunItemIdentityFingerprint(payload.run, await catalogItemIdentityFingerprint(pointInTimeItems)) || undefined;
+    if (payload.run && payload.sync_key === "full:" + payload.run_date && payload.run.source_capture &&
+        typeof payload.run.source_capture === "object") {
+      payload.run.source_capture = { ...payload.run.source_capture, outbox_fingerprint: payload.items_fingerprint };
+    }
     const outboxRecord: DiscoverCatalogSyncOutboxRecord = {
       ...payload,
       captured_items: pointInTimeItems,

@@ -4664,10 +4664,37 @@ export async function refreshDiscoverCatalog(
     if (options?.isolated) return snapshot;
     if (items.length > 0) {
       if (env.CONTENT_BUCKET) {
+        const settledBySource = new Map(settled.map(row => [sourceStateDigest(row.source), row]));
+        const sourceSettlement = scheduled ? sourceSettlementReceipt(directorySources.map(source => {
+          const reference = sourceStateDigest(source);
+          const result = settledBySource.get(reference);
+          const lifecycle = lifecycleStates.get(directoryFeedKey(source.feedUrl));
+          const notAttempted = result ? undefined : lifecycle?.is_withdrawn === true ? "withdrawn"
+            : discoverOwnerPaywallHeld(source.domain) ? "policy_hold"
+            : requiresDirectoryAuthority && !lifecycle ? "unverified"
+            : lifecycle?.is_active === false || source.isActive === false ? "paused"
+            : sourceBudgetAllocations.get(source.slug) === 0 ? "budget_deferred" : "unknown";
+          return {
+            source: reference, publisher: publisherHost(source.domain),
+            disposition: !result ? "not_attempted" : result.notModified ? "conditional_unchanged"
+              : result.settlement ?? (result.ok ? "sampled" : "unavailable"),
+            observed: result?.items.map(item => item.canonical_url) ?? [],
+            rawEntries: result?.rawEntries,
+            notAttempted,
+          };
+        }), isDiscoverCatalogPgSyncConfigured(env) ? items.filter(item => item.daily_feed_key)
+          .map(item => ({source: item.daily_feed_key!, url: item.canonical_url})) : null) : undefined;
+        const publisherCapture = sourceSettlement ? publisherCaptureReceipt(sourceSettlement) : undefined;
         const pgSyncMessage = {
           sync_key: `full:${runDateUtc}`,
           run_date: runDateUtc,
-          run: discoverCatalogRunPayload(snapshot),
+          run: { ...discoverCatalogRunPayload(snapshot), ...(publisherCapture ? {
+            source_capture: { publishers: publisherCapture.map(row => ({
+              publisher: row.publisher, sources: row.sources, status: row.status,
+              durable_captured_distinct: row.durableCapturedDistinct,
+              incomplete_source_observations: row.incompleteSourceObservations, dispositions: row.dispositions,
+            })) },
+          } : {}) },
         };
         // Prepare the durable PostgreSQL outbox before publishing the serving snapshot or daily-run
         // marker. If this write fails, the run must fail visibly instead of silently losing articles
@@ -4693,29 +4720,9 @@ export async function refreshDiscoverCatalog(
           await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
         }
         const { items: _items, ...stats } = snapshot;
-        const settledBySource = new Map(settled.map(row => [sourceStateDigest(row.source), row]));
-        const sourceSettlement = scheduled ? sourceSettlementReceipt(directorySources.map(source => {
-          const reference = sourceStateDigest(source);
-          const result = settledBySource.get(reference);
-          const lifecycle = lifecycleStates.get(directoryFeedKey(source.feedUrl));
-          const notAttempted = result ? undefined : lifecycle?.is_withdrawn === true ? "withdrawn"
-            : discoverOwnerPaywallHeld(source.domain) ? "policy_hold"
-            : requiresDirectoryAuthority && !lifecycle ? "unverified"
-            : lifecycle?.is_active === false || source.isActive === false ? "paused"
-            : sourceBudgetAllocations.get(source.slug) === 0 ? "budget_deferred" : "unknown";
-          return {
-            source: reference, publisher: publisherHost(source.domain),
-            disposition: !result ? "not_attempted" : result.notModified ? "conditional_unchanged"
-              : result.settlement ?? (result.ok ? "sampled" : "unavailable"),
-            observed: result?.items.map(item => item.canonical_url) ?? [],
-            rawEntries: result?.rawEntries,
-            notAttempted,
-          };
-        }), preparedPgSyncPayload ? items.filter(item => item.daily_feed_key)
-          .map(item => ({source: item.daily_feed_key!, url: item.canonical_url})) : null) : undefined;
         await env.CONTENT_BUCKET.put(dailyRunMarkerKey(runDateUtc), JSON.stringify({
           ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at, sourceSettlement,
-          publisherCapture: sourceSettlement ? publisherCaptureReceipt(sourceSettlement) : undefined,
+          publisherCapture,
           captureIntake: sourceSettlement && preparedPgSyncPayload?.items_fingerprint ? {
             runDate: preparedPgSyncPayload.run_date, syncKey: preparedPgSyncPayload.sync_key,
             outboxFingerprint: preparedPgSyncPayload.items_fingerprint,

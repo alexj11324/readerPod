@@ -45,6 +45,7 @@ from apps.discovery.models import (
     ExternalTrendSignal,
 )
 from apps.discovery.registry import normalize_domain
+from apps.discovery.source_capture_review import preserve_source_reviews
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import (
     UnsafeURLError,
@@ -1131,7 +1132,9 @@ def run_daily_discover_pipeline(
     ledger.google_ranking_calls = 0
     ledger.paid_search_calls = 0
     ledger.paid_x_api_calls = 0
-    ledger.per_source_metrics = per_source_metrics
     ledger.completed_at = timezone.now()
-    ledger.save()
+    with transaction.atomic():
+        current = DiscoverDailyRunLedger.objects.select_for_update().get(pk=ledger.pk)
+        ledger.per_source_metrics = preserve_source_reviews(per_source_metrics, current.per_source_metrics or {})
+        ledger.save()
     return ledger

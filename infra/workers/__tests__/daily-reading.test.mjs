@@ -2976,7 +2976,8 @@ test("completed source receipt separates actual settled fresh, empty, 304, parse
   assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="empty.example.org").rawEntries,0);
   assert.equal(receipt.sourceSettlement.find(row=>row.publisher==="fresh.example.org").rawEntries,2);
   assert.deepEqual(receipt.publisherCapture.find(row=>row.publisher==="fresh.example.org"),{
-    publisher:"fresh.example.org",sources:1,durableCapturedDistinct:1,incompleteSourceObservations:1,status:"captured"
+    publisher:"fresh.example.org",sources:1,durableCapturedDistinct:1,incompleteSourceObservations:1,
+    status:"captured",dispositions:{parsed:1}
   });
   const status=publisher=>receipt.publisherCapture.find(v=>v.publisher===publisher+".example.org").status;
   assert.equal(status("empty"),"zero_captured");

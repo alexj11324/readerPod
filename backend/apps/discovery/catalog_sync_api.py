@@ -63,6 +63,7 @@ from apps.discovery.service import (
     normalize_topics,
 )
 from apps.discovery.slugs import author_slug
+from apps.discovery.source_capture_review import SourceCaptureEvidence, preserve_source_reviews
 from apps.discovery.viewport_history_api import router as viewport_history_router
 from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
@@ -157,6 +158,7 @@ class DiscoverCatalogSyncRunSchema(Schema):
     jev_estimated_cost_usd: float = 0.0
     jev_last_error: str | None = None
     zero_background_ai: dict[str, int] = Field(default_factory=dict)
+    source_capture: SourceCaptureEvidence | None = None
 
 
 class DiscoverCatalogSyncBatchSchema(Schema):
@@ -317,6 +319,7 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
             and incoming_generated_at < stored_generated_at
         ):
             return
+        values["per_source_metrics"] = preserve_source_reviews(values["per_source_metrics"], metrics)
         for field, value in values.items():
             setattr(ledger, field, value)
         if ledger.started_at is None or incoming_generated_at < ledger.started_at:
@@ -1333,7 +1336,13 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         refresh_editorial_facets(facet_ids)
 
     if payload.run is not None and not selective_refresh:
-        _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
+        run = payload.run
+        if run.source_capture is not None and (
+            not re.fullmatch(rf"full:{re.escape(payload.run_date)}(?::(?:run|chunk:[0-9]+))?", payload.sync_key)
+            or _aware_datetime(run.generated_at).astimezone(UTC).date().isoformat() != payload.run_date
+        ):
+            run = run.model_copy(update={"source_capture": None})
+        _upsert_edge_daily_run_ledger(payload.run_date, run)
 
     return Status(
         200,
