@@ -13,3 +13,7 @@
 | Production | Exact required canonical checks plus one separately authorized protected run; report exact source, artifact, Worker sole 100%, running Django digest, database/migration result, and signed pair receipt. If forward is held, record verified rollback and keep the issue open. |
 
 Run the synthetic scenarios without production calls, models or user data. A test pass and an observed health marker each stop short of verifying a production deployment.
+
+## Retirement boundary (#409)
+
+These tests document the retained protected paired replacement and its rollback, not ordinary release admission. Normal backend releases still use the protected `main` push in [Backend CI](../../.github/workflows/backend-ci.yml); their deployed versions and business effects are checked afterwards, never by a second observer or preflight gate. The old release-eligibility observer described a proposed manual custody scheduler and is retired. The one-time native R2 and FT Worker resume dispatch used historical pinned versions and manifests; the continued paired rollback reads only the retained incumbent proof helpers. The currently serving native Worker does not automatically have older paired-manifest custody. Do not use a Worker-only restore to imply the Django Container, schema or data was restored.
