@@ -25,6 +25,12 @@ from apps.audio.models import (
     AudioTrack,
     Highlight,
 )
+from apps.audio.tts_providers import (
+    build_voice_preview_url,
+    is_cantonese_voice,
+    is_retired_voice_id,
+    normalize_voice_language,
+)
 from apps.extraction.locators import LOCATOR_ANY_RE as LOCATOR_ID_RE
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle, LibraryItem
@@ -140,6 +146,7 @@ class DeterministicMockTTSProvider:
             language="en",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_en_aria"),
         ),
         TTSVoiceInfo(
             voice_id="voice_en_02",
@@ -147,6 +154,7 @@ class DeterministicMockTTSProvider:
             language="en",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_en_guy"),
         ),
         TTSVoiceInfo(
             voice_id="voice_zh_01",
@@ -154,6 +162,7 @@ class DeterministicMockTTSProvider:
             language="zh-Hans",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_zh_xiaoxiao"),
         ),
         TTSVoiceInfo(
             voice_id="voice_zh_02",
@@ -161,6 +170,7 @@ class DeterministicMockTTSProvider:
             language="zh-Hans",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_zh_yunxi"),
         ),
         TTSVoiceInfo(
             voice_id="voice_ja_01",
@@ -168,14 +178,21 @@ class DeterministicMockTTSProvider:
             language="ja",
             provider_name="deterministic_tts",
             supports_word_timestamps=True,
+            preview_url=build_voice_preview_url("edge_ja_nanami"),
         ),
     )
 
     def list_voices(self, language: str | None = None) -> list[TTSVoiceInfo]:
         if not language:
             return list(self._VOICES)
-        lang_norm = language.strip().lower()
-        return [v for v in self._VOICES if v.language.lower() == lang_norm]
+        lang_base = normalize_voice_language(language)
+        if lang_base == "yue":
+            return []
+        return [
+            v
+            for v in self._VOICES
+            if normalize_voice_language(v.language) == lang_base
+        ]
 
     def synthesize_segment(
         self,
@@ -570,8 +587,24 @@ def chunk_blocks_for_tts(
 
 
 def _resolve_default_voice(provider: TTSProvider, language: str, voice_id: str | None) -> str:
+    if normalize_voice_language(language) == "yue" or is_cantonese_voice(
+        locale=language, voice_id=voice_id
+    ):
+        raise AudioValidationError("Cantonese voices are not supported.")
+
     if voice_id and voice_id.strip():
-        return voice_id.strip()
+        candidate = voice_id.strip()
+        if is_retired_voice_id(candidate):
+            raise AudioValidationError(
+                f"Voice '{candidate}' has been retired. Select an active catalog voice."
+            )
+        all_voices = provider.list_voices()
+        if all_voices and not any(v.voice_id == candidate for v in all_voices):
+            raise AudioValidationError(
+                f"Voice '{candidate}' is not in the active catalog."
+            )
+        return candidate
+
     voices = provider.list_voices(language=language)
     if voices:
         return voices[0].voice_id

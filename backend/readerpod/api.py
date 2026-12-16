@@ -156,13 +156,26 @@ def deep_health(request):
 
 
 @api.get("/reader-audio/audio/voices", auth=None, tags=["reader-audio"])
-def list_official_tts_voices(request):
+def list_official_tts_voices(
+    request,
+    lang: str | None = None,
+    language: str | None = None,
+):
     """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway status."""
-    from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
+    from apps.audio.tts_providers import (
+        FishAudioSTTService,
+        UnifiedTTSService,
+        default_voice_id_for_language,
+    )
 
+    requested_lang = (lang or language or "").strip() or None
     service = UnifiedTTSService()
     stt = FishAudioSTTService()
+    voices = service.list_voices(language=requested_lang)
     return {
+        "language": requested_lang or "all",
+        "total": len(voices),
+        "default_voice_id": default_voice_id_for_language(requested_lang) if voices else None,
         "providers": service.provider_status(),
         "stt": {
             "provider": "vercel_ai_gateway",
@@ -170,29 +183,177 @@ def list_official_tts_voices(request):
             "routed_via": "cloudflare_ai_gateway",
             "configured": stt.is_configured,
         },
-        "voices": service.list_voices(),
+        "voices": voices,
     }
+
+
+@api.get("/reader-audio/audio/voices/{voice_id}/preview", auth=None, tags=["reader-audio"])
+def get_official_voice_preview(
+    request,
+    voice_id: str,
+    lang: str | None = None,
+    language: str | None = None,
+):
+    """Serve static/cached voice preview audio from R2 without repeat TTS charges."""
+    from django.http import HttpResponse
+
+    from apps.audio.service import audio_store
+    from apps.audio.tts_providers import (
+        UnifiedTTSService,
+        VoiceCatalogError,
+        normalize_voice_language,
+        preview_sample_text_for_language,
+        resolve_voice_for_preview,
+    )
+    from apps.core.provider_governance import PaidFallbackNotApprovedError
+
+    requested_lang = (lang or language or "").strip() or None
+    if requested_lang and normalize_voice_language(requested_lang) == "yue":
+        return api.create_response(
+            request,
+            {
+                "code": "VOICE_UNSUPPORTED",
+                "voice_id": voice_id,
+                "message": "Cantonese previews are not supported.",
+            },
+            status=404,
+        )
+
+    try:
+        spec = resolve_voice_for_preview(voice_id)
+    except VoiceCatalogError as exc:
+        resp = api.create_response(
+            request,
+            {
+                "code": exc.code,
+                "voice_id": voice_id,
+                "fallback_voice_id": exc.fallback_voice_id,
+                "message": exc.message,
+            },
+            status=exc.status_code,
+        )
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+    spec_lang = normalize_voice_language(
+        spec.language_codes[0] if spec.language_codes else spec.language_tag
+    )
+    preview_lang = normalize_voice_language(requested_lang) or spec_lang or "en"
+    preview_key = f"public-audio/voice-previews/v1/{spec.provider}/{spec.id}/{preview_lang}.mp3"
+
+    cached_bytes = audio_store.get_bytes(preview_key)
+    if cached_bytes:
+        response = HttpResponse(cached_bytes, content_type="audio/mpeg")
+        response["Cache-Control"] = "public, max-age=86400"
+        response["X-Content-Type-Options"] = "nosniff"
+        response["X-ReaderPod-Cache"] = "HIT"
+        response["X-ReaderPod-Voice-Id"] = spec.id
+        response["X-ReaderPod-TTS-Provider"] = spec.provider
+        return response
+
+    service = UnifiedTTSService()
+    sample_text = preview_sample_text_for_language(preview_lang)
+    try:
+        if spec.provider == "fish_audio":
+            audio_bytes = b"".join(
+                service.stream_fish_audio(
+                    sample_text,
+                    reference_id=spec.provider_voice_id,
+                    language=preview_lang,
+                )
+            )
+        elif spec.provider == "xiaomi_mimo":
+            audio_bytes = b"".join(
+                service.stream_mimo_tts(sample_text, voice_id=spec.provider_voice_id)
+            )
+        else:
+            audio_bytes = b"".join(
+                service.stream_edge_tts(sample_text, voice_id=spec.provider_voice_id)
+            )
+        if not audio_bytes:
+            raise RuntimeError("Upstream TTS returned an empty preview audio stream.")
+    except PaidFallbackNotApprovedError as exc:
+        resp = api.create_response(
+            request,
+            {"code": "TTS_PROVIDER_NOT_APPROVED", "voice_id": spec.id, "message": str(exc)},
+            status=403,
+        )
+        resp["Cache-Control"] = "no-store"
+        return resp
+    except Exception as exc:
+        resp = api.create_response(
+            request,
+            {
+                "code": "TTS_PREVIEW_ERROR",
+                "voice_id": spec.id,
+                "message": f"{spec.provider} preview failed: {exc}",
+            },
+            status=502,
+        )
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+    audio_store.put_bytes(preview_key, audio_bytes, content_type="audio/mpeg")
+    response = HttpResponse(audio_bytes, content_type="audio/mpeg")
+    response["Cache-Control"] = "public, max-age=86400"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["X-ReaderPod-Cache"] = "MISS"
+    response["X-ReaderPod-Voice-Id"] = spec.id
+    response["X-ReaderPod-TTS-Provider"] = spec.provider
+    return response
 
 
 class SynthesizeSpeechRequest(Schema):
     text: str = Field(min_length=1, max_length=4000)
     provider: Literal["fish_audio", "xiaomi_mimo", "edge_tts"] = "edge_tts"
     voice_id: str = "en-US-AriaNeural"
+    language: str | None = None
 
 
 @api.post("/reader-audio/audio/synthesize", auth=None, tags=["reader-audio"])
 def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
     """Stream synthesized speech chunks via Fish Audio, Xiaomi MiMo (CF AI Gateway), or Edge TTS."""
-    from apps.audio.tts_providers import UnifiedTTSService
+    from apps.audio.tts_providers import (
+        UnifiedTTSService,
+        VoiceCatalogError,
+        resolve_voice_for_synthesis,
+    )
+
+    try:
+        _canonical_id, resolved_voice_id, resolved_lang = resolve_voice_for_synthesis(
+            provider=payload.provider,
+            voice_id=payload.voice_id,
+            language=payload.language,
+        )
+    except VoiceCatalogError as exc:
+        resp = api.create_response(
+            request,
+            {
+                "code": exc.code,
+                "provider": payload.provider,
+                "voice_id": payload.voice_id,
+                "fallback_voice_id": exc.fallback_voice_id,
+                "message": exc.message,
+            },
+            status=exc.status_code,
+        )
+        resp["Cache-Control"] = "no-store"
+        return resp
 
     service = UnifiedTTSService()
     try:
         if payload.provider == "fish_audio":
-            chunk_iter = iter(service.stream_fish_audio(payload.text, reference_id=payload.voice_id))
+            chunk_iter = iter(
+                service.stream_fish_audio(
+                    payload.text,
+                    reference_id=resolved_voice_id,
+                    language=payload.language or resolved_lang,
+                )
+            )
         elif payload.provider == "xiaomi_mimo":
-            chunk_iter = iter(service.stream_mimo_tts(payload.text, voice_id=payload.voice_id))
+            chunk_iter = iter(service.stream_mimo_tts(payload.text, voice_id=resolved_voice_id))
         else:
-            chunk_iter = iter(service.stream_edge_tts(payload.text, voice_id=payload.voice_id))
+            chunk_iter = iter(service.stream_edge_tts(payload.text, voice_id=resolved_voice_id))
 
         # Eagerly pull the first audio chunk before committing to HTTP 200 so upstream failures
         # return a clean HTTP 502 JSON error instead of an empty 200 stream.
