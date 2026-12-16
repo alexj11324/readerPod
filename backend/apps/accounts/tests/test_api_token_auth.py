@@ -141,6 +141,7 @@ def test_clerk_bearer_auth_authenticate_method_directly():
     user = auth.authenticate(valid_req, "rp_live_token_abc12345")
     assert user is not None
     assert user.clerk_user_id == "user_direct_1"
+    assert not hasattr(valid_req, "readerpod_verified_session")
 
     bad_req = rf.get(
         "/v1/library/items",
@@ -148,3 +149,37 @@ def test_clerk_bearer_auth_authenticate_method_directly():
         HTTP_X_READERPOD_API_USER_ID="user_direct_1",
     )
     assert auth.authenticate(bad_req, "rp_live_token_abc12345") is None
+
+
+@pytest.mark.django_db
+def test_pinned_synthetic_jwt_resolves_existing_profile_without_issuing_a_product_receipt(
+    settings, monkeypatch, seed_library,
+):
+    from time import time
+    from types import SimpleNamespace
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from apps.accounts import auth as accounts_auth
+
+    issuer = "https://issuer-fixture.example.invalid"
+    audience = "readerpod-fixture-only"
+    settings.CLERK_JWKS_URL = f"{issuer}/.well-known/jwks.json"
+    settings.CLERK_ISSUER = issuer
+    settings.CLERK_AUDIENCE = audience
+    settings.WORKER_SHARED_SECRET = ""
+    signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setattr(accounts_auth, "_get_jwks_client", lambda url: SimpleNamespace(
+        get_signing_key_from_jwt=lambda _: SimpleNamespace(key=signing_key.public_key()),
+    ))
+    now = int(time())
+    claims = {"iss": issuer, "aud": audience, "sub": seed_library["alice"].clerk_user_id,
+              "iat": now, "exp": now + 90}
+    baseline = UserProfile.objects.count()
+    request = RequestFactory().get("/v1/library/items")
+    profile = ClerkBearerAuth().authenticate(request, jwt.encode(claims, signing_key, algorithm="RS256"))
+    assert profile is not None and profile.pk == seed_library["alice"].pk
+    assert UserProfile.objects.count() == baseline
+    # A resolved legacy profile is not the scoped, reviewed #307 owner receipt.
+    assert not hasattr(request, "readerpod_verified_session")
