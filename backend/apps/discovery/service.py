@@ -1635,11 +1635,11 @@ def _assemble_section_candidates(
         return candidates, None
 
     if section_key == "trending":
-        if user is None:
+        # Only the current signed, bounded Worker recommendation cohort
+        # can nominate Trending. Generic Django catalog membership is wider.
+        if user is None or trending_window is None:
             return [], None
-
-        if trending_window is not None:
-            base_qs = base_qs.filter(url_hash__in=trending_window)
+        base_qs = base_qs.filter(url_hash__in=trending_window)
 
         # Count only verified published-body readings, never generic activity,
         # external ranks or freshness. The reader IDs and counts stay in SQL.

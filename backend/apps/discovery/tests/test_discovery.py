@@ -1096,9 +1096,15 @@ def test_d_r01_trending_rechecks_existing_aggregate_without_mutation(discover_cl
     )
 
     def listed():
-        res = discover_client.get("/discover/sections/trending", headers={"Authorization": "Bearer tok-alice"})
+        res = discover_client.get("/discover/feed", headers={
+            "Authorization": "Bearer tok-alice",
+            "X-ReaderPod-Discover-Projection": "personalized",
+            "X-ReaderPod-Discover-Projection-Version": "3",
+            "X-ReaderPod-Discover-Window": item.url_hash,
+        })
         assert res.status_code == 200
-        return {c["catalog_item_id"] for c in res.json()["cards"]}
+        sections = res.json()["sections"]
+        return {c["catalog_item_id"] for sec in sections if sec["section_key"] == "trending" for c in sec["cards"]}
 
     key = str(item.pk)
     states = [key in listed()]
@@ -1169,6 +1175,27 @@ def test_verified_trending_projection_ranks_recent_distinct_readers_only(discove
     assert all(card["reason"]["reason_type"] == "platform_trending" for card in section["cards"])
     assert all("reader_count" not in card and "user_id" not in card for card in section["cards"])
 
+    # More hot generic-catalog rows than the existing ranked preview width
+    # cannot hide a witnessed work in the current recommendation cohort.
+    other = ingest_editorial_seed(high.source, [
+        {
+            "url": f"https://outside-{n}.example.test/editorial",
+            "title": f"Outside formal slate {n}",
+            "authors": ["Test Reader"],
+            "section_key": EditorialPick.SectionKey.TOP_PICKS,
+            "priority": n + 1,
+        }
+        for n in range(41)
+    ])
+    assert len(other) == 41
+    UserSignal.objects.bulk_create([
+        UserSignal(
+            user=reader, catalog_item=pick.catalog_item,
+            event_type=UserSignal.EventType.VALID_READ, published_body_verified=True,
+            dwell_seconds=45, created_at=now - timedelta(seconds=1),
+        )
+        for pick in other for reader in readers
+    ])
     narrow = discover_client.get("/discover/feed", headers={
         **projection, "X-ReaderPod-Discover-Projection-Version": "3",
         "X-ReaderPod-Discover-Window": low.url_hash,
@@ -1178,8 +1205,8 @@ def test_verified_trending_projection_ranks_recent_distinct_readers_only(discove
     assert [card["catalog_item_id"] for card in narrow_cards] == [str(low.pk)]
 
     section = discover_client.get("/discover/sections/trending", headers=headers)
-    assert section.status_code == 200 and section[binding] == "verified-reads-v1"
-    assert [card["catalog_item_id"] for card in section.json()["cards"]] == [str(high.pk), str(low.pk)]
+    assert section.status_code == 503 and binding not in section.headers
+    assert not section.content
 
 
 @pytest.mark.django_db

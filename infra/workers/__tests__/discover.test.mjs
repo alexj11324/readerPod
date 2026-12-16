@@ -3430,7 +3430,7 @@ function privateSelectionFixture(payload) {
 }
 
 describe("#416 • verified Trending source receipt", () => {
-  it("uses one signed paired route, withholds old projections, and retires the old Rising route", async () => {
+  it("serves signed verified Home heat, never an unchecked direct detail or legacy freshness", async () => {
     const snap = buildVariedSnapshot(18);
     const item = snap.items[0];
     const auth = { headers: { Authorization: "Bearer clerk-local-fixture" } };
@@ -3441,15 +3441,19 @@ describe("#416 • verified Trending source receipt", () => {
         ? { ok: true, sub: "user_fixture" } : { ok: false, reason: "invalid" });
       setContainerFetchForTests(async request => {
         pairedReads++;
-        assert.equal(new URL(request.url).pathname, "/v1/discover/sections/trending");
-        const headers = { "X-ReaderPod-Discover-Policy": "completed-v3" };
+        assert.equal(new URL(request.url).pathname, "/v1/discover/feed");
+        const headers = {
+          "X-ReaderPod-Discover-Policy": "completed-v3",
+          "X-ReaderPod-Discover-Completed-V3": "-",
+        };
         if (mode !== "old") headers["X-ReaderPod-Discover-Trending"] = "verified-reads-v1";
         return Response.json({
-          section_key: "trending",
-          next_cursor: null,
-          cards: mode === "sparse" ? [] : [{ ...item, reason: {
-            reason_type: "platform_trending", is_external_signal: false,
-          } }],
+          sections: [{
+            section_key: "trending",
+            cards: mode === "sparse" ? [] : [{ ...item, reason: {
+              reason_type: "platform_trending", is_external_signal: false,
+            } }],
+          }],
         }, { headers });
       });
       const guest = await syntheticFeed(snap, "sections/trending?limit=4");
@@ -3458,20 +3462,30 @@ describe("#416 • verified Trending source receipt", () => {
         headers: { Authorization: "Bearer invalid-fixture" },
       });
       assert.equal(invalid.status, 401);
-      assert.equal(pairedReads, 0, "no paired or content projection for unauthenticated Trending");
-
-      const old = await syntheticFeed(snap, "sections/trending?limit=4", auth);
-      assert.equal(old.status, 503);
+      const detail = await syntheticFeed(snap, "sections/trending?limit=4", auth);
+      assert.equal(detail.status, 503);
+      assert.equal(detail.body.code, "discover_trending_detail_unavailable");
+      assert.ok(!("cards" in detail.body) && !("continuation_state" in detail.body));
       const rising = await syntheticFeed(snap, "sections/rising", auth);
       assert.equal(rising.status, 404);
-      assert.equal(pairedReads, 1, "retired shelf never calls Django");
+      assert.equal(pairedReads, 0, "no retired or unsupported detail reaches Django");
+
+      const old = await syntheticFeed(snap, "feed", auth);
+      assert.equal(old.status, 200);
+      assert.equal(old.body.sections.some(s => s.section_key === "trending"), false);
+      assert.ok(!("trending_policy" in old.body));
+      mode = "verified";
+      const verified = await syntheticFeed(snap, "feed", auth);
+      assert.equal(verified.status, 200);
+      assert.equal(verified.body.trending_policy, "verified-reads-v1");
+      assert.deepEqual(verified.body.sections.find(s => s.section_key === "trending")?.cards
+        .map(card => card.canonical_url), [item.canonical_url]);
       mode = "sparse";
-      const sparse = await syntheticFeed(snap, "sections/trending?limit=4", auth);
+      const sparse = await syntheticFeed(snap, "feed", auth);
       assert.equal(sparse.status, 200);
-      assert.deepEqual(sparse.body.cards, []);
-      assert.equal(sparse.body.next_cursor, null);
-      assert.equal(sparse.body.continuation_state, "end");
-      assert.equal(pairedReads, 2);
+      assert.equal(sparse.body.sections.some(s => s.section_key === "trending"), false);
+      assert.ok(!("trending_policy" in sparse.body));
+      assert.equal(pairedReads, 3);
     } finally {
       setContainerFetchForTests(null);
       setClerkJwtVerifierForTests(null);

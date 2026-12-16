@@ -350,6 +350,13 @@ def get_discover_section_detail(
             ErrorResponseSchema(code="section_not_found", message=f"Unknown section: {section_key}"),
         )
     user = _get_optional_user(request)
+    if section_key == "trending":
+        # There is no user-facing Trending detail yet. Django's wider catalog
+        # cannot prove an exhaustive landing page for the current R2 slate.
+        return HttpResponse(
+            status=401 if user is None else 503,
+            headers={"Cache-Control": "private, no-store", "Vary": "Authorization"},
+        )
     if section_key == "top_picks" and request.headers.get("X-ReaderPod-Discover-Projection") == "completed":
         # Internal projection only. The public Worker replaces all caller-supplied
         # projection headers and the same optional Clerk verifier runs first.
@@ -379,10 +386,6 @@ def get_discover_section_detail(
         return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
     if user is not None:
         _confirm_private_discovery_policy(response)
-    if section_key == "trending" and user is not None:
-        response["Cache-Control"] = "private, no-store"
-        patch_vary_headers(response, ("Authorization",))
-        response["X-ReaderPod-Discover-Trending"] = "verified-reads-v1"
     return Status(200, DiscoverSectionPageResponseSchema(**payload))
 
 

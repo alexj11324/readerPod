@@ -208,5 +208,5 @@ The live cutover follows the production checks in [verification-plan.md](verific
 ## #416 acceptance tasks
 
 - [ ] Verify five distinct, nonanomalous, recent qualified readers and recency/duplicate controls on PostgreSQL.
-- [ ] Verify signed Worker Home and direct section preserve recommendation and read exclusions; omit the rail on insufficient or unverified evidence.
+- [ ] Verify signed Worker Home preserves recommendation and read exclusions; omit the rail on insufficient or unverified evidence. Unsupported direct detail must not query the wider catalog or claim exhaustion.
 - [ ] Verify native titles, fresh Trending, and stale cached Rising behavior; verify the ordinary release and actual online behavior without exposing individual observations.

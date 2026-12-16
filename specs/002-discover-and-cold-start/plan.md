@@ -193,4 +193,4 @@ Use one reusable integer selector and canonical publisher identity at the curren
 
 ## #416 plan
 
-Use existing verified reading evidence and bounded PostgreSQL aggregation, with no new tracking, schema, or publication workflow. The private Worker/Django projection attests verified-reads semantics before showing Trending. Deduplicate against other shelves and keep existing final recommendation checks. Retire the live Rising path, keeping wire identifiers only for compatible clients that cannot display old freshness as Trending.
+Use existing verified reading evidence and bounded PostgreSQL aggregation, with no new tracking, schema, or publication workflow. The private Worker/Django projection attests verified-reads semantics before showing Trending. Rank only within the validated Home recommendation cohort, deduplicate against other shelves, and keep the existing final recommendation checks. Withhold unused direct detail rather than truncating the pool or claiming exhaustion without full membership. Retire the live Rising path, keeping wire identifiers only for compatible clients that cannot display old freshness as Trending.
