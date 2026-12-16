@@ -11,8 +11,8 @@ import UIKit
 struct ReaderPodApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var store: ReaderPodAppStore
-    @AppStorage("readerpod.appearance.appTheme") private var appThemeMode: String = "system"
-    @AppStorage("readerpod.customize.keepScreenAwake") private var keepScreenAwake: Bool = false
+    @AppStorage private var appThemeMode: String
+    @AppStorage private var keepScreenAwake: Bool
     @State private var shouldPresentProPaywallAfterOnboardingDismiss: Bool = false
     @State private var activeSheet: RootSheet? = nil
     @State private var lastPresentedSheet: RootSheet? = nil
@@ -64,9 +64,20 @@ struct ReaderPodApp: App {
 
     init() {
         #if DEBUG
-        if let isolatedStore = ReaderPodIsolatedAcceptance.store {
+        let isolatedStore = ReaderPodIsolatedAcceptance.store
+        let defaults = isolatedStore?.preferenceDefaults ?? .standard
+        #else
+        let defaults = UserDefaults.standard
+        #endif
+        _appThemeMode = AppStorage(wrappedValue: "system", "readerpod.appearance.appTheme", store: defaults)
+        _keepScreenAwake = AppStorage(wrappedValue: false, "readerpod.customize.keepScreenAwake", store: defaults)
+        #if DEBUG
+        if let isolatedStore {
             _store = State(initialValue: isolatedStore)
             return
+        }
+        if ReaderPodIsolatedAcceptance.copyAndScrollRequested {
+            preconditionFailure("Copy/Scroll QA requires the isolated in-memory store and preferences")
         }
         #endif
         LiveServicesManager.configureIfNeeded()
@@ -151,6 +162,7 @@ struct ReaderPodApp: App {
     var body: some Scene {
         WindowGroup {
             rootContent
+                .defaultAppStorage(store.preferenceDefaults)
                 .preferredColorScheme(preferredAppColorScheme)
                 .onAppear {
                     updateIdleTimer()
