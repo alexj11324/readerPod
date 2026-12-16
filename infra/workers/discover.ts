@@ -4495,7 +4495,7 @@ export async function refreshDiscoverCatalog(
       }
     }
     const shouldReadPostgresDirectory = sources === CURATED_DISCOVER_SOURCES;
-    const requiresDirectoryAuthority = (env.DISCOVER_AUTOMATIC_READING === "true" || options?.isolated) && shouldReadPostgresDirectory;
+    const requiresDirectoryAuthority = (env.DISCOVER_AUTOMATIC_READING === "true" || options?.isolated === true) && shouldReadPostgresDirectory;
     const [lifecycleStates, postgresDirectory] = await Promise.all([
       fetchDiscoverCatalogSourceStates(env),
       shouldReadPostgresDirectory ? fetchDiscoverCatalogSourceDirectory(env) : Promise.resolve([]),
