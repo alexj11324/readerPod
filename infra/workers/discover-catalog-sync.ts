@@ -1021,6 +1021,23 @@ export async function handleDiscoverCatalogPgSyncQueue(
               ? body.run
               : undefined,
       };
+      if (effectiveMessage.run?.source_capture &&
+          (body.sync_key !== "full:" + body.run_date || !/^\d{4}-\d{2}-\d{2}$/.test(body.run_date) ||
+           body.canonical_urls?.length || outboxRecord?.canonical_urls?.length)) {
+        throw new Error("catalog_source_capture_scope");
+      }
+      let verifiedCaptureFingerprint: string | undefined;
+      if (effectiveMessage.run?.source_capture && outboxRecord) {
+        const evidence = effectiveMessage.run.source_capture as {outbox_fingerprint?: string};
+        if (!Array.isArray(outboxRecord.captured_items) || outboxRecord.run_date !== body.run_date ||
+            outboxRecord.sync_key !== body.sync_key || evidence.outbox_fingerprint !== outboxRecord.items_fingerprint) {
+          throw new Error("catalog_source_capture_outbox_mismatch");
+        }
+        verifiedCaptureFingerprint = await catalogItemsFingerprint(outboxRecord.captured_items);
+        if (verifiedCaptureFingerprint !== outboxRecord.items_fingerprint) {
+          throw new Error("catalog_source_capture_outbox_mismatch");
+        }
+      }
       if (isCompletedCatalogSyncRedelivery(effectiveMessage, successRecord)) {
         await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
         message.ack();
@@ -1035,13 +1052,17 @@ export async function handleDiscoverCatalogPgSyncQueue(
         continue;
       }
       if (effectiveMessage.run?.source_capture) {
+        const evidence = effectiveMessage.run.source_capture as {outbox_fingerprint?: string};
+        if (!outboxRecord || !verifiedCaptureFingerprint) throw new Error("catalog_source_capture_outbox_mismatch");
+        const settlement = await sha256Hex(JSON.stringify(stableJsonValue([body.run_date, evidence])));
         const markerObject = await env.CONTENT_BUCKET.get(`discover/daily-run/v1/${body.run_date}.json`);
         const marker = await markerObject?.json<{
           run_date?: string; completed_at?: string;
-          captureIntake?: { runDate?: string; syncKey?: string; outboxFingerprint?: string };
+          captureIntake?: { runDate?: string; syncKey?: string; outboxFingerprint?: string; settlementDigest?: string };
         }>();
-        if (!outboxRecord || marker?.run_date !== body.run_date || marker.captureIntake?.runDate !== body.run_date ||
+        if (marker?.run_date !== body.run_date || marker.captureIntake?.runDate !== body.run_date ||
             marker.captureIntake?.syncKey !== body.sync_key || marker.captureIntake?.outboxFingerprint !== outboxRecord.items_fingerprint ||
+            marker.captureIntake?.settlementDigest !== settlement || effectiveMessage.run.source_capture_digest !== settlement ||
             marker.completed_at !== effectiveMessage.run.generated_at) {
           throw new Error("catalog_source_capture_uncommitted");
         }
@@ -1064,7 +1085,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
         ? recoverableItems.filter((item) => wanted.has(item.canonical_url))
         : recoverableItems;
       if (!items.length && !explicitEmpty) throw new Error("catalog_sync_items_unavailable");
-      const itemsFingerprint = await catalogItemsFingerprint(items);
+      const itemsFingerprint = verifiedCaptureFingerprint || await catalogItemsFingerprint(items);
       const snapshotRunDate = (snapshot?.daily_run_date || snapshot?.generated_at || "").slice(0, 10);
       const isFullCatalogSync = !Array.isArray(body.canonical_urls) || body.canonical_urls.length === 0;
       const runFromMessage = effectiveMessage.run && typeof effectiveMessage.run === "object"

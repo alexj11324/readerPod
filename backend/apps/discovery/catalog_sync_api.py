@@ -238,7 +238,7 @@ def _completion_time_source_rank(value: Any) -> int:
     return 1 if value in {"run_completed_at", "daily_run_marker"} else 0
 
 
-def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSchema) -> None:
+def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSchema) -> bool:
     """Replicate the Edge-owned daily collection run into the durable PostgreSQL audit ledger.
 
     Queue delivery is at-least-once and same-day force refreshes are legal. Trusted collection
@@ -300,10 +300,13 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
                 started_at=incoming_generated_at,
                 **values,
             )
-            return
+            return True
 
         metrics = ledger.per_source_metrics or {}
         edge_snapshot = metrics.get("edge_snapshot") or {}
+        exact_replay = edge_snapshot == exact_metrics
+        if exact_replay:
+            return True
         stored_generated_at = _parse_edge_generated_at(edge_snapshot.get("generated_at")) or ledger.completed_at
         incoming_source_rank = _completion_time_source_rank(run.completion_time_source)
         stored_source_rank = _completion_time_source_rank(edge_snapshot.get("completion_time_source"))
@@ -313,19 +316,25 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
             and run.item_identity_fingerprint == edge_snapshot.get("item_identity_fingerprint")
         )
         if same_projection and incoming_source_rank < stored_source_rank:
-            return
+            return False
         if (
             (not same_projection or incoming_source_rank == stored_source_rank)
             and stored_generated_at is not None
             and incoming_generated_at < stored_generated_at
         ):
-            return
+            return False
+        if (
+            run.source_capture is not None and edge_snapshot.get("source_capture") is not None
+            and stored_generated_at == incoming_generated_at and incoming_source_rank <= stored_source_rank
+        ):
+            return False  # Nonidentical source facts tied at the same authoritative cutoff.
         values["per_source_metrics"] = preserve_source_reviews(values["per_source_metrics"], metrics)
         for field, value in values.items():
             setattr(ledger, field, value)
         if ledger.started_at is None or incoming_generated_at < ledger.started_at:
             ledger.started_at = incoming_generated_at
         ledger.save()
+        return True
 
 
 
@@ -962,7 +971,7 @@ def _refresh_existing_topics(
 @router.post(
     "/catalog/upsert-batch",
     auth=worker_secret_auth,
-    response={200: DiscoverCatalogSyncResponseSchema, 400: ErrorResponseSchema},
+    response={200: DiscoverCatalogSyncResponseSchema, 400: ErrorResponseSchema, 409: ErrorResponseSchema},
     operation_id="upsertDiscoverCatalogBatch",
 )
 def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatchSchema, response: HttpResponse):
@@ -1348,8 +1357,12 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         refresh_editorial_facets(facet_ids)
 
     if payload.run is not None and not selective_refresh:
-        _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
+        stored = _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
         if source_capture is not None:
+            if not stored:
+                return Status(409, ErrorResponseSchema(
+                    code="source_capture_superseded", message="Newer authoritative source evidence is already recorded.",
+                ))
             response.headers["X-ReaderPod-Source-Capture-Final"] = source_capture.outbox_fingerprint
             response.headers["Cache-Control"] = "private, no-store"
 

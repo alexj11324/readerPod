@@ -4741,6 +4741,7 @@ export async function refreshDiscoverCatalog(
           captureIntake: sourceSettlement && preparedPgSyncPayload?.items_fingerprint ? {
             runDate: preparedPgSyncPayload.run_date, syncKey: preparedPgSyncPayload.sync_key,
             outboxFingerprint: preparedPgSyncPayload.items_fingerprint,
+            settlementDigest: preparedPgSyncPayload.run?.source_capture_digest,
           } : undefined,
           zero_background_ai: {
             translation_calls: 0, summary_calls: 0, tts_calls: 0, stt_calls: 0,
