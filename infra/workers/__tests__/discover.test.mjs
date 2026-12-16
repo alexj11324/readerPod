@@ -840,8 +840,12 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(merged.ranking_engine, "postgres_bm25_sql_hybrid");
       assert.deepEqual(
         merged.sections.map((section) => section.section_key),
-        ["top_picks", "for_you", "because_you_read", "deep_reads", "five_min_reads", "rising", "topics"]
+        ["top_picks", "for_you", "because_you_read", "deep_reads", "five_min_reads", "topics"]
       );
+      assert.equal(merged.sections.find(section => section.section_key === "top_picks")?.title, "Worth Reading");
+      assert.equal(merged.sections.find(section => section.section_key === "five_min_reads")?.title, "Quick Reads");
+      assert.equal(merged.sections.find(section => section.section_key === "deep_reads")?.title, "Deep Reads");
+      assert.equal(merged.sections.find(section => section.section_key === "topics")?.title, "Topics");
       const forYou = merged.sections.find((section) => section.section_key === "for_you");
       assert.equal(forYou.cards[0].canonical_url, backendCanonical);
       assert.equal(forYou.cards[0].catalog_item_id, backendStableId);
@@ -2980,6 +2984,30 @@ describe("D-S01 • truthful selection and continuation", () => {
     }
   });
 
+  it("keeps verified Trending in the same eligible and unread pool without fake fills", () => {
+    const [verified, external, read, outside, editorial] = buildVariedSnapshot(5).items;
+    const good = { reason_type: "platform_trending", is_external_signal: false };
+    const fake = { reason_type: "external_trending", is_external_signal: true };
+    const wrap = (item, reason) => ({ ...item, reason });
+    const payload = mergeBackendPersonalizedDiscoverFeed(
+      { sections: [{ section_key: "top_picks", cards: [verified, editorial] }] },
+      { sections: [{ section_key: "trending", cards: [
+        wrap(external, fake), wrap(read, good), wrap(outside, good), wrap(verified, good),
+      ] }], dismissed_article_urls: [read.canonical_url] },
+      card => card.canonical_url !== outside.canonical_url,
+    );
+    assert.deepEqual(payload.sections.map(section => [
+      section.section_key, section.cards.map(card => card.canonical_url),
+    ]), [
+      ["top_picks", [editorial.canonical_url]], ["trending", [verified.canonical_url]],
+    ]);
+    const sparse = mergeBackendPersonalizedDiscoverFeed(
+      { sections: [] },
+      { sections: [{ section_key: "trending", cards: [wrap(external, fake)] }] },
+    );
+    assert.deepEqual(sparse.sections, []);
+  });
+
   it("defers publisher overflow instead of dropping it, and rejects stale continuations rather than replaying page one", async () => {
     const snap = buildVariedSnapshot(5);
     snap.items = snap.items.map((a, i) => ({ ...a, source_domain: "single.example.org",
@@ -3401,6 +3429,70 @@ function privateSelectionFixture(payload) {
   return Response.json(payload, {headers: {"X-ReaderPod-Discover-Policy": "completed-v3"}});
 }
 
+describe("#416 • verified Trending source receipt", () => {
+  it("serves signed verified Home heat, never an unchecked direct detail or legacy freshness", async () => {
+    const snap = buildVariedSnapshot(18);
+    const item = snap.items[0];
+    const auth = { headers: { Authorization: "Bearer clerk-local-fixture" } };
+    let mode = "old";
+    let pairedReads = 0;
+    try {
+      setClerkJwtVerifierForTests(async token => token === "clerk-local-fixture"
+        ? { ok: true, sub: "user_fixture" } : { ok: false, reason: "invalid" });
+      setContainerFetchForTests(async request => {
+        pairedReads++;
+        assert.equal(new URL(request.url).pathname, "/v1/discover/feed");
+        const headers = {
+          "X-ReaderPod-Discover-Policy": "completed-v3",
+          "X-ReaderPod-Discover-Completed-V3": "-",
+        };
+        if (mode !== "old") headers["X-ReaderPod-Discover-Trending"] = "verified-reads-v1";
+        return Response.json({
+          sections: [{
+            section_key: "trending",
+            cards: mode === "sparse" ? [] : [{ ...item, reason: {
+              reason_type: "platform_trending", is_external_signal: false,
+            } }],
+          }],
+        }, { headers });
+      });
+      const guest = await syntheticFeed(snap, "sections/trending?limit=4");
+      assert.equal(guest.status, 401);
+      const invalid = await syntheticFeed(snap, "sections/trending?limit=4", {
+        headers: { Authorization: "Bearer invalid-fixture" },
+      });
+      assert.equal(invalid.status, 401);
+      const detail = await syntheticFeed(snap, "sections/trending?limit=4", auth);
+      assert.equal(detail.status, 503);
+      assert.equal(detail.body.code, "discover_trending_detail_unavailable");
+      assert.ok(!("cards" in detail.body) && !("continuation_state" in detail.body));
+      const rising = await syntheticFeed(snap, "sections/rising", auth);
+      assert.equal(rising.status, 404);
+      assert.equal(pairedReads, 0, "no retired or unsupported detail reaches Django");
+
+      const old = await syntheticFeed(snap, "feed", auth);
+      assert.equal(old.status, 200);
+      assert.equal(old.body.sections.some(s => s.section_key === "trending"), false);
+      assert.ok(!("trending_policy" in old.body));
+      mode = "verified";
+      const verified = await syntheticFeed(snap, "feed", auth);
+      assert.equal(verified.status, 200);
+      assert.equal(verified.body.trending_policy, "verified-reads-v1");
+      assert.deepEqual(verified.body.sections.find(s => s.section_key === "trending")?.cards
+        .map(card => card.canonical_url), [item.canonical_url]);
+      mode = "sparse";
+      const sparse = await syntheticFeed(snap, "feed", auth);
+      assert.equal(sparse.status, 200);
+      assert.equal(sparse.body.sections.some(s => s.section_key === "trending"), false);
+      assert.ok(!("trending_policy" in sparse.body));
+      assert.equal(pairedReads, 3);
+    } finally {
+      setContainerFetchForTests(null);
+      setClerkJwtVerifierForTests(null);
+    }
+  });
+});
+
 describe("D-A16 • honest personal pagination", () => {
   it("tracks actual public projection, not upstream count or raw page length", async () => {
     const snap = buildVariedSnapshot(12);
@@ -3449,7 +3541,7 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
   const verify = async token => token === "clerk-local-fixture"
     ? { ok: true, sub: "user_fixture" } : { ok: false, reason: "invalid" };
 
-  for (const slug of ["deep_reads", "five_min_reads", "rising", "topics"]) {
+  for (const slug of ["deep_reads", "five_min_reads", "topics"]) {
     it("checks a private bounded window for " + slug + " and never degrades to unchecked", async () => {
       const snap = buildVariedSnapshot(95);
       const path = "sections/" + slug + "?limit=4";

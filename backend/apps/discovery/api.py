@@ -292,6 +292,7 @@ def get_discover_feed(
 ):
     user = _get_optional_user(request)
     projected = user is not None and request.headers.get("X-ReaderPod-Discover-Projection") == "personalized"
+    verified_trending_window = None
     if user is not None:
         response["Cache-Control"] = "private, no-store"
         patch_vary_headers(response, ("Authorization",))
@@ -303,6 +304,9 @@ def get_discover_feed(
                 positions = completed_window_positions(user, window or "")
                 if positions is not None:
                     response["X-ReaderPod-Discover-Completed-V3"] = positions or "-"
+                    # completed_window_positions has already validated this exact bounded input.
+                    verified_trending_window = tuple((window or "").split(","))
+                    response["X-ReaderPod-Discover-Trending"] = "verified-reads-v1"
             elif version is not None or window is not None:
                 return HttpResponse(status=503, headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})
             # Stock predecessor Worker: authenticated as before, no version or window.
@@ -316,6 +320,7 @@ def get_discover_feed(
         query_topics=[part for part in (topics or "").split(",") if part.strip()],
         # A projection can omit rails, never bypass auth or select another reader.
         personalized_only=projected,
+        verified_trending_window=verified_trending_window,
     )
     return Status(200, DiscoverFeedResponseSchema(**payload))
 
@@ -340,6 +345,13 @@ def get_discover_section_detail(
     topics: str | None = Query(default=None),
 ):
     user = _get_optional_user(request)
+    if section_key == "trending":
+        # There is no user-facing Trending detail yet. Django's wider catalog
+        # cannot prove an exhaustive landing page for the current R2 slate.
+        return HttpResponse(
+            status=401 if user is None else 503,
+            headers={"Cache-Control": "private, no-store", "Vary": "Authorization"},
+        )
     if section_key == "top_picks" and request.headers.get("X-ReaderPod-Discover-Projection") == "completed":
         # Keep the Worker's signed completion contract after retiring Django's
         # historical Top Picks selection. No cards are selected by this request.

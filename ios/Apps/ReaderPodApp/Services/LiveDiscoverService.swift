@@ -9,24 +9,28 @@ public struct LiveDiscoverFeedResponse: Codable, Equatable, Sendable {
     public let rankingEngine: String?
     public let generatedAt: String?
     public let sections: [LiveDiscoverSection]
+    public let trendingPolicy: String?
 
     enum CodingKeys: String, CodingKey {
         case personalizationState = "personalization_state"
         case rankingEngine = "ranking_engine"
         case generatedAt = "generated_at"
         case sections
+        case trendingPolicy = "trending_policy"
     }
 
     public init(
         personalizationState: String? = nil,
         rankingEngine: String? = nil,
         generatedAt: String? = nil,
-        sections: [LiveDiscoverSection]
+        sections: [LiveDiscoverSection],
+        trendingPolicy: String? = nil
     ) {
         self.personalizationState = personalizationState
         self.rankingEngine = rankingEngine
         self.generatedAt = generatedAt
         self.sections = sections
+        self.trendingPolicy = trendingPolicy
     }
 }
 
@@ -113,8 +117,6 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
             return .timelessClassics
         case "five_min_reads":
             return .becauseYouRead
-        case "rising":
-            return .trending
         case "topics":
             return .favoriteAuthors
         default:
@@ -124,11 +126,10 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
 
     public static func defaultTitle(for key: String) -> String {
         switch key {
-        case "top_picks": return "Top Picks"
+        case "top_picks": return "Worth Reading"
         case "for_you": return "For You"
         case "deep_reads": return "Deep Reads"
-        case "five_min_reads": return "5-Min Reads"
-        case "rising": return "Rising"
+        case "five_min_reads": return "Quick Reads"
         case "topics": return "Topics"
         case "because_you_read": return "Because You Read"
         case "trending": return "Trending"
@@ -473,8 +474,6 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             switch sectionKey {
             case "deep_reads", "timeless_classics":
                 return .timelessClassic
-            case "rising", "trending":
-                return .externalTrending
             case "for_you", "topics":
                 return .topicMatch
             case "five_min_reads", "because_you_read":
@@ -775,14 +774,23 @@ public actor LiveDiscoverService {
         var catalogOrder: [DiscoverSectionKey] = []
 
         for (sectionIndex, section) in response.sections.enumerated() {
-            let cards = section.cards.enumerated().map { idx, card in
+            guard section.sectionKey != "rising" else { continue }
+            let sourceCards: [LiveDiscoverCard]
+            if section.sectionKey == "trending" {
+                guard response.trendingPolicy == "verified-reads-v1" else { continue }
+                sourceCards = section.cards.filter { $0.reasonType == "platform_trending" }
+            } else {
+                sourceCards = section.cards
+            }
+            let cards = sourceCards.enumerated().map { idx, card in
                 card.toDiscoverCardItem(index: sectionIndex * 7 + idx, sectionKey: section.sectionKey)
             }
             guard !cards.isEmpty else { continue }
             liveSections.append(
                 LiveDiscoverSectionModel(
                     slug: section.sectionKey,
-                    title: section.title,
+                    title: ["top_picks", "five_min_reads"].contains(section.sectionKey)
+                        ? LiveDiscoverSection.defaultTitle(for: section.sectionKey) : section.title,
                     subtitle: section.subtitle,
                     isPersonalized: section.isPersonalized,
                     items: cards
@@ -827,7 +835,18 @@ public actor LiveDiscoverService {
             }
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(CachedDiscoverFeedEnvelope.self, from: data)
+            let envelope = try decoder.decode(CachedDiscoverFeedEnvelope.self, from: data)
+            // A disk cache cannot attest a current rolling reading window.
+            return CachedDiscoverFeedEnvelope(
+                cachedAt: envelope.cachedAt,
+                topicsKey: envelope.topicsKey,
+                response: LiveDiscoverFeedResponse(
+                    personalizationState: envelope.response.personalizationState,
+                    rankingEngine: envelope.response.rankingEngine,
+                    generatedAt: envelope.response.generatedAt,
+                    sections: envelope.response.sections.filter { !["rising", "trending"].contains($0.sectionKey) }
+                )
+            )
         } catch {
             logger.debug("Ignoring unreadable Discover disk cache: \(error.localizedDescription, privacy: .public)")
             return nil

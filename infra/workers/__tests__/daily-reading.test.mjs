@@ -200,9 +200,7 @@ test("the regular cron performs selection, free verification, paid recovery and 
   const served=await f.read(PUBLISHED_READING_KEY);
   assert.deepEqual(served.items.map(x=>x.canonical_url.split("/").at(-1)).sort(),["free","history","render","render-older","today"]);
   assert.equal(served.items.find(x=>x.id===older.id).published_at,older.published_at);
-  const rising=buildSectionItems("rising",served.items,{nowMs:Date.now(),preferredTopics:new Set(),profile:null});
-  assert.ok(rising.every(x=>x.item.published_at===now));
-  assert.equal(rising.length,3);
+  assert.equal(served.items.filter(item=>item.published_at===now).length,3);
   const before=f.calls.length;
   const valid=await readingFilter(f.env);
   for(const row of [...served.items,...f.items]){
@@ -452,7 +450,7 @@ test("a stale backend continuation for recent arrivals cannot be committed",asyn
   assert.deepEqual((await f.read(progressKey)).cursors,{priority:"",archive:""});
 });
 
-test("Rising needs a recent publication date even for legacy cards, podcasts and rediscoveries",async t=>{
+test("a daily fresh publication and podcasts never create a Trending substitute",async t=>{
   const f=await setup(t,["past","undated","fresh","future"]);
   const dates=[aged(8),null,aged(2),aged(-2)];
   for(const [index,item] of f.items.entries()){
@@ -475,24 +473,14 @@ test("Rising needs a recent publication date even for legacy cards, podcasts and
   const feed=await readFeed();
   assert.equal(feed.item_count,5);
   assert.equal(feed.podcast_item_count,1);
-  // A fresh article used by a previous preview must not be duplicated. Check
-  // the actual dedicated Rising endpoint for temporal membership instead.
+  // Freshness remains ordinary publication metadata, never a trending grant.
   const visible=feed.sections.flatMap(s=>s.cards.map(c=>c.canonical_url));
   assert.equal(visible.filter(url=>url===f.items[2].canonical_url).length,1);
-  const rising=await (await handleDiscoverSectionPage(
+  assert.equal(feed.sections.some(s=>s.section_key==="trending"||s.section_key==="rising"),false);
+  const retired=await handleDiscoverSectionPage(
     new Request("https://api.example/v1/discover/sections/rising"),"rising",f.env,context
-  )).json();
-  assert.deepEqual(rising.cards.map(c=>c.canonical_url),[f.items[2].canonical_url]);
-  const instant=Date.parse(now);
-  const cut=new Date(instant-7*86400_000).toISOString();
-  const entries=buildSectionItems("rising",[
-    article("exact",{published_at:cut}),article("unknown",{published_at:null,acquisition_lane:"daily"}),
-    article("historical",{acquisition_lane:"priority"}),article("current",{acquisition_lane:"recent"}),
-  ].map(item => ({
-    ...item, jev_assessed: true, jev_triage_action: "pass", jev_assessed_at: now,
-    jev_content_format: "standalone_essay_or_report",
-  })),{nowMs:instant,preferredTopics:new Set(),profile:null});
-  assert.deepEqual(entries.map(e=>e.item.acquisition_lane),["recent"]);
+  );
+  assert.equal(retired.status,404);
 });
 
 test("a partial inventory outage preserves its cursor and other lanes continue independently",async t=>{

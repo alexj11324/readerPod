@@ -204,3 +204,9 @@ The live cutover follows the production checks in [verification-plan.md](verific
 
 - [ ] Record failing exact published/response concentration and canonical alias cases, then enforce the shared strict maximum on daily and final Home/section output without truncating eligible history.
 - [ ] Prove positive limits, sparse/empty, cross-day old unread, same-day independent repeat/concurrency, and unchanged authority/catalog/publisher access in isolated tests before protected review.
+
+## #416 acceptance tasks
+
+- [ ] Verify five distinct, nonanomalous, recent qualified readers and recency/duplicate controls on PostgreSQL.
+- [ ] Verify signed Worker Home preserves recommendation and read exclusions; omit the rail on insufficient or unverified evidence. Unsupported direct detail must not query the wider catalog or claim exhaustion.
+- [ ] Verify native titles, fresh Trending, and stale cached Rising behavior; verify the ordinary release and actual online behavior without exposing individual observations.

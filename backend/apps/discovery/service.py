@@ -14,7 +14,7 @@ from uuid import UUID
 
 import httpx
 from django.db import DatabaseError, connection, transaction
-from django.db.models import Count, Exists, OuterRef, Q, QuerySet
+from django.db.models import Count, Exists, Max, OuterRef, Q, QuerySet
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -72,10 +72,6 @@ EVENT_WEIGHTS: dict[str, float] = {
     UserSignal.EventType.COMPLETION: 2.5,
     UserSignal.EventType.FAVORITE: 3.0,
     UserSignal.EventType.SHARE: 3.5,
-}
-
-PROVIDER_DISPLAY_NAMES: dict[str, str] = {
-    "hacker_news": "Hacker News",
 }
 
 SECTION_META: dict[str, tuple[str, str | None, str]] = {
@@ -1544,6 +1540,7 @@ def _assemble_section_candidates(
     jev_client: JevDecisionClient | None = None,
     preferred_topics_override: list[str] | None = None,
     recency_cache: dict[frozenset[UUID], list[CatalogItem]] | None = None,
+    trending_window: tuple[str, ...] | None = None,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
     """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
     # Keep the canonical visibility/access predicates, but do not fetch article
@@ -1570,69 +1567,45 @@ def _assemble_section_candidates(
         return rows
 
     if section_key == "trending":
-        # Stored rollups can predate this evidence policy, outlive a 24-hour
-        # window or lose a reader. SQL verifies distinct readers privately:
-        # never expose their IDs or rewrite a rollup from a GET.
-        since = now - timedelta(hours=24)
-        current_quorum = (
-            _qualified_signals()
-            .filter(catalog_item_id=OuterRef("catalog_item_id"), created_at__gt=since, created_at__lte=now)
-            .values("catalog_item_id")
-            .annotate(reader_count=Count("user_id", distinct=True))
-            .filter(reader_count__gte=MIN_TRENDING_UNIQUE_USERS)
-        )
-        platform_rows = (
-            PlatformEngagementSignal.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
-            .filter(
-                Exists(current_quorum),
-                window_bucket=PlatformEngagementSignal.WindowBucket.HOURS_24,
-                computed_at__gt=since,
-                computed_at__lte=now,
-                meets_min_threshold=True,
-            )
-            .order_by("-decayed_score", "catalog_item_id")[:40]
-        )
-        candidates = []
-        seen = set()
-        for row in platform_rows:
-            if not suppression.is_suppressed(row.catalog_item):
-                seen.add(row.catalog_item.id)
-                candidates.append(
-                    (
-                        row.catalog_item,
-                        {
-                            "reason_type": "platform_trending",
-                            "label": "Trending on ReaderPod",
-                            "is_external_signal": False,
-                            "anchor_article_id": None,
-                        },
-                    )
-                )
+        # Only the current signed, bounded Worker recommendation cohort
+        # can nominate Trending. Generic Django catalog membership is wider.
+        if user is None or trending_window is None:
+            return [], None
+        base_qs = base_qs.filter(url_hash__in=trending_window)
 
-        ext_rows = (
-            ExternalTrendSignal.objects.select_related("catalog_item", "catalog_item__article")
-            .filter(catalog_item_id__in=base_qs.values("id"))
-            .filter(captured_at__gt=since, captured_at__lte=now)
-            .order_by("external_rank", "-external_score", "-captured_at", "catalog_item_id")[:50]
+        # Count only verified published-body readings, never generic activity,
+        # external ranks or freshness. The reader IDs and counts stay in SQL.
+        ranked = list(
+            _qualified_signals()
+            .filter(
+                catalog_item_id__in=base_qs.values("id"),
+                catalog_item__content_kind__in=_WRITTEN_CONTENT,
+                event_type__in=(UserSignal.EventType.VALID_READ, UserSignal.EventType.COMPLETION),
+                published_body_verified=True,
+                dwell_seconds__gte=MIN_VALID_DWELL_SECONDS,
+                created_at__gt=now - timedelta(hours=24),
+                created_at__lte=now,
+            )
+            .values("catalog_item_id")
+            .annotate(reader_count=Count("user_id", distinct=True), last_read=Max("created_at"))
+            .filter(reader_count__gte=MIN_TRENDING_UNIQUE_USERS)
+            .order_by("-reader_count", "-last_read", "catalog_item_id")
+            .values_list("catalog_item_id", flat=True)[:40]
         )
-        for ext in ext_rows:
-            if ext.catalog_item.id not in seen and not suppression.is_suppressed(ext.catalog_item):
-                seen.add(ext.catalog_item.id)
-                provider_label = PROVIDER_DISPLAY_NAMES.get(
-                    ext.provider, ext.provider.replace("_", " ").title()
-                )
-                candidates.append(
-                    (
-                        ext.catalog_item,
-                        {
-                            "reason_type": "external_trending",
-                            "label": f"External Trending · {provider_label}",
-                            "is_external_signal": True,
-                            "anchor_article_id": None,
-                        },
-                    )
-                )
+        items = base_qs.in_bulk(ranked)
+        candidates = [
+            (
+                items[item_id],
+                {
+                    "reason_type": "platform_trending",
+                    "label": "Trending on ReaderPod",
+                    "is_external_signal": False,
+                    "anchor_article_id": None,
+                },
+            )
+            for item_id in ranked
+            if item_id in items and not suppression.is_suppressed(items[item_id])
+        ]
         return candidates, None
 
     # Personalized history sections require an authenticated user, while explicit query topics
@@ -1941,6 +1914,7 @@ def build_discover_feed(
     include_cached_translations: bool = False,
     query_topics: list[str] | None = None,
     personalized_only: bool = False,
+    verified_trending_window: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Assemble the Discover V2 feed using SQL-bounded recall + TypeSafe Jev (ZERO embeddings / Google Ranking / auto-translation)."""
     ts = now or timezone.now()
@@ -1955,7 +1929,12 @@ def build_discover_feed(
     assembled_sections: list[tuple[str, str, str | None, str, bool, list[tuple[CatalogItem, dict[str, Any]]]]] = []
     all_item_ids: list[UUID] = []
 
-    section_keys = ("for_you", "because_you_read") if personalized_only else VALID_SECTION_KEYS
+    if personalized_only:
+        section_keys = ("for_you", "because_you_read", "trending") if verified_trending_window is not None else (
+            "for_you", "because_you_read",
+        )
+    else:
+        section_keys = VALID_SECTION_KEYS
     for section_key in section_keys:
         candidates, subtitle_override = _assemble_section_candidates(
             section_key,
@@ -1967,6 +1946,7 @@ def build_discover_feed(
             jev_client=jev_client,
             preferred_topics_override=query_topics,
             recency_cache=recency_cache,
+            trending_window=verified_trending_window,
         )
         windows = _diversified_windows(candidates, limit_per_section)
         page_items = windows[0] if windows else []
