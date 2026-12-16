@@ -14,6 +14,7 @@ from apps.discovery.catalog_sync_api import (
 from apps.discovery.models import DiscoverDailyRunLedger, DiscoverySource
 from apps.discovery.source_capture_review import (
     REVIEW_METRICS_KEY,
+    capture_settlement_digest,
     current_source_review_evidence,
     record_source_review,
 )
@@ -51,11 +52,12 @@ def _replicate(char="a", minute=0, *, complete=True):
             (FAILED, "observation_incomplete", 1, "unavailable"),
         ]
     ]
+    settlement = {"completion": "items", "outbox_fingerprint": char * 64, "publishers": rows}
     _upsert_edge_daily_run_ledger(DAY, DiscoverCatalogSyncRunSchema(
         generated_at=datetime(2026, 12, 16, 5, minute, tzinfo=UTC),
         completion_time_source="daily_run_marker",
         item_identity_fingerprint=char * 64, item_count=1,
-        source_capture={"completion": "items", "outbox_fingerprint": char * 64, "publishers": rows},
+        source_capture=settlement, source_capture_digest=capture_settlement_digest(DAY, settlement),
     ))
 
 
@@ -312,3 +314,108 @@ def test_confirmed_zero_locks_active_exact_alias_but_not_distinct_path(monkeypat
     reviewed = record_source_review(**_action())
     assert reviewed["observed_status"] == "zero_captured"
     assert reviewed["observed_outbox"] == "a" * 64
+
+
+@pytest.mark.django_db
+def test_read_source_capture_evidence_uses_settled_provenance_without_writing():
+    import json
+    from io import StringIO
+
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+
+    def read(publisher, day=DAY):
+        output = StringIO()
+        call_command("read_source_capture_evidence", day=day, publisher=publisher, stdout=output)
+        return json.loads(output.getvalue())
+
+    assert read(ZERO)["status"] == "completed_partition_missing"
+    _replicate()
+    original = DiscoverDailyRunLedger.objects.get(run_date=DAY)
+    zero = read(ZERO)
+    assert zero == {
+        "day": DAY, "publisher": ZERO, "status": "zero_captured",
+        "durable_captured_distinct": 0, "dispositions": {"verified_empty_feed": 1},
+        "evidence_digest": _evidence()["digest"], "outbox_fingerprint": "a" * 64,
+        "settlement_digest": original.per_source_metrics["edge_snapshot"]["source_capture_digest"],
+        "completed_at": "2026-12-16T05:00:00Z",
+    }
+    for publisher, detail in [(UNCHANGED, "conditional_unchanged"), (FAILED, "unavailable")]:
+        ambiguous = read(publisher)
+        assert ambiguous["status"] == "observation_incomplete"
+        assert ambiguous["durable_captured_distinct"] is None
+        assert ambiguous["dispositions"] == {detail: 1}
+        assert ambiguous["outbox_fingerprint"] == zero["outbox_fingerprint"]
+    assert read(NOT_ENROLLED)["status"] == "no_exact_enrollment"
+    assert read(NOT_ENROLLED)["durable_captured_distinct"] is None
+    assert read(ZERO, "2026-12-15")["durable_captured_distinct"] is None
+    with pytest.raises(CommandError, match="exact ISO UTC day"):
+        read(ZERO.upper())
+    with pytest.raises(CommandError, match="exact ISO UTC day"):
+        read(ZERO, "20261216")
+    assert DiscoverDailyRunLedger.objects.get(run_date=DAY).per_source_metrics == original.per_source_metrics
+    assert DiscoverySource.objects.count() == 3
+    assert "feed_ref" not in zero and "owner" not in zero
+
+    # Only fixture setup mutates the isolated ledger. The operator read must
+    # not turn a legacy/unsealed or malformed payload into confirmed zero.
+    from copy import deepcopy
+
+    for marker, expected in [
+        (None, "settled_intake_evidence_missing"),
+        ("malformed-marker", "settled_intake_evidence_invalid"),
+        ({"malformed": True}, "settled_intake_evidence_invalid"),
+    ]:
+        altered = deepcopy(original.per_source_metrics)
+        altered["edge_snapshot"]["source_capture"] = marker
+        DiscoverDailyRunLedger.objects.filter(pk=original.pk).update(per_source_metrics=altered)
+        result = read(ZERO)
+        assert result["status"] == expected and result["durable_captured_distinct"] is None
+        assert "evidence_digest" not in result and "outbox_fingerprint" not in result
+        assert DiscoverDailyRunLedger.objects.get(pk=original.pk).per_source_metrics == altered
+    for fields in [
+        {"source_capture_digest": None}, {"source_capture_digest": "f" * 64},
+        {"generated_at": "2026-12-16T05:01:00Z"},
+    ]:
+        altered = deepcopy(original.per_source_metrics)
+        altered["edge_snapshot"].update(fields)
+        DiscoverDailyRunLedger.objects.filter(pk=original.pk).update(per_source_metrics=altered)
+        result = read(ZERO)
+        assert result["status"] == "settled_intake_evidence_unbound"
+        assert result["durable_captured_distinct"] is None
+        assert "evidence_digest" not in result and "settlement_digest" not in result
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("disposition", "count", "status"), [
+    ("not_attempted", 0, "observation_incomplete"),
+    ("parsed", 1, "captured"),
+])
+def test_read_source_capture_evidence_distinguishes_nonattempt_and_capture(disposition, count, status):
+    import json
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    _replicate()
+    source = DiscoverDailyRunLedger.objects.get(run_date=DAY).per_source_metrics["edge_snapshot"]
+    settlement = source["source_capture"]
+    settlement["outbox_fingerprint"] = "b" * 64
+    publisher = next(row for row in settlement["publishers"] if row["publisher"] == ZERO)
+    publisher.update(status=status, dispositions={disposition: 1}, durable_captured_distinct=count,
+                     incomplete_source_observations=int(disposition == "not_attempted"))
+    publisher["receipts"][0].update(
+        disposition=disposition, raw_entries=count or None, observed_distinct=count or None,
+        durable_captured_distinct=count,
+    )
+    source.update(generated_at=datetime(2026, 12, 16, 5, 1, tzinfo=UTC), item_identity_fingerprint="b" * 64,
+                  source_capture_digest=capture_settlement_digest(DAY, settlement))
+    assert _upsert_edge_daily_run_ledger(DAY, DiscoverCatalogSyncRunSchema.model_validate(source))
+    output = StringIO()
+    call_command("read_source_capture_evidence", day=DAY, publisher=ZERO, stdout=output)
+    value = json.loads(output.getvalue())
+    assert value["status"] == status and value["dispositions"] == {disposition: 1}
+    assert value["durable_captured_distinct"] == (count or None)
+    assert value["evidence_digest"] == _evidence()["digest"]
+    assert value["outbox_fingerprint"] == "b" * 64
+    assert value["settlement_digest"] == source["source_capture_digest"]

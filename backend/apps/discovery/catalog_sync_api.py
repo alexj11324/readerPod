@@ -67,6 +67,7 @@ from apps.discovery.service import (
 from apps.discovery.slugs import author_slug
 from apps.discovery.source_capture_review import (
     SourceCaptureEvidence,
+    capture_settlement_digest,
     discover_polling_source_rows,
     preserve_source_reviews,
 )
@@ -1020,10 +1021,9 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     source_capture = payload.run.source_capture if payload.run else None
     capture_digest = None
     if source_capture is not None:
-        capture_digest = hashlib.sha256(json.dumps(
-            [payload.run_date, source_capture.model_dump(mode="json", exclude_unset=True)],
-            sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-        ).encode()).hexdigest()
+        capture_digest = capture_settlement_digest(
+            payload.run_date, source_capture.model_dump(mode="json", exclude_unset=True),
+        )
     if source_capture is not None and (
         not payload.run or payload.run.source_capture_digest != capture_digest
         or payload.sync_key != f"full:{payload.run_date}:run" or payload.items or payload.sources

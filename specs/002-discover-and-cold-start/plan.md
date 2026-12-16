@@ -182,3 +182,7 @@ D15. Separate transport from catalog identity. Keep one optional boolean for a f
 ## Joined reading lifecycle
 
 Use one [reading contract](contracts/reading-lifecycle.md) across qualification, presentation, saves, completion and private history. The server verifies origin and current permission; the client measures actual foreground interaction. No foreground refresh initiates paid intake. Do not activate the held inventory reader until durable ownership, freshness, rollback, cost and reader impact are independently proven.
+
+## Daily intake readback (#298)
+
+Use a management command over the existing completed ledger, sharing the authenticated ingest path's canonical final settlement digest. Use existing source review evidence for lifecycle and enrollment and omit URLs from output. Exercise the PostgreSQL-backed catalog sync and source review tests. No scheduler, authorization, or schema change.

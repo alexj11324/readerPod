@@ -2080,6 +2080,22 @@ def test_signed_source_capture_final_only_acknowledges_stored_receipt_and_exact_
     assert stored["outbox_fingerprint"] == "b" * 64
     assert stored["publishers"][0]["receipts"] == row["receipts"]
 
+    import json
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    output = StringIO()
+    call_command("read_source_capture_evidence", day=newest["run_date"], publisher=row["publisher"], stdout=output)
+    provenance = json.loads(output.getvalue())
+    assert provenance["day"] == newest["run_date"]
+    assert provenance["completed_at"] == newest["run"]["generated_at"]
+    assert provenance["outbox_fingerprint"] + ":" + provenance["settlement_digest"] == (
+        "b" * 64 + ":" + newest["run"]["source_capture_digest"]
+    )
+    assert provenance["settlement_digest"] != provenance["evidence_digest"]
+    assert provenance["status"] == "no_exact_enrollment" and provenance["durable_captured_distinct"] is None
+
 
 @pytest.mark.parametrize("ordering", [
     "legacy_first", "edge_first", "edge_during_legacy", "unsealed_edge_first", "unsealed_edge_after",

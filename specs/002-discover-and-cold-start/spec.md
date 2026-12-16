@@ -319,3 +319,7 @@ A signed-in reader can find an authorized article, read it without saving, then 
 Clarification: every new and historical successful intake must eventually reach the same rights, readability, quality and deduplication checks. Every presently qualified unique work belongs to the logical inventory without a cap by date, ranking, source, batch, retention, or issue size. Freshness and diversity order the selection. Inferred interests boost rather than impose an exclusive filter.
 
 Acceptance: older qualifying work remains reachable beyond the daily selection. Test retry, interruption, heavy personal suppression, changing accounts, no permission, withdrawal and genuine empty results independently. The offline review pass is not a public authority.
+
+## Operator readback for exact daily source intake (#298)
+
+Inspect one exact UTC partition and canonical publisher from the existing completed intake ledger. Verify the final source-settlement digest and completion time against that partition. Report distinct captured articles only from valid, bound completed evidence. Missing, malformed, unsealed, incomplete, skipped, unmatched, or 304-only input is not zero. A publisher selector is not a priority designation; a topic such as World is not a publisher. Capture counts are separate from editorial eligibility and publication. No publisher fetch or database write is allowed.
