@@ -3048,3 +3048,77 @@ test("an Inbox queue failure remains visible without stopping the scheduled Disc
     {kind:"discover_cycle",day},
   ]);
 });
+
+for (const count of [51,751]) test(`ordinary complete intake preserves all ${count} distinct articles before accepting next day's validator`,async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const source={slug:"bounded",domain:"bounded.example.org",feedUrl:"https://bounded.example.org/rss",
+    adapter:"rss",name:"Synthetic bounded source",topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:5};
+  const ids=Array.from({length:count},(_,i)=>"https://bounded.example.org/articles/synthetic-"+i);
+  const requestEtags=[];
+  const rss = '<rss version="2.0"><channel><title>Synthetic bounded journal</title>'+
+    ids.map((url,i)=>"<item><title>A distinct fictional research paper chapter "+i+"</title><link>"+
+      url+"</link><description>Fictional research details for local validation.</description><pubDate>"+
+      new Date(now).toUTCString()+"</pubDate></item>").join("")+"</channel></rss>";
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    if(String(value)!==source.feedUrl)return fetch1(value,init);
+    const validator=new Headers(init.headers).get("If-None-Match");
+    requestEtags.push(validator);
+    return new Response(validator?null:rss,{status:validator?304:200,
+      headers:{"content-type":"application/rss+xml",etag:'"synthetic-version"'}});
+  });
+  const first=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:day});
+  const firstOutbox=await f.read("discover/pg_sync_outbox/"+encodeURIComponent("full:"+day)+".json");
+  assert.deepEqual(new Set(first.items.map(i=>i.canonical_url)),new Set(ids));
+  assert.deepEqual(new Set(firstOutbox.captured_items.map(i=>i.canonical_url)),new Set(ids));
+  const nextDay=new Date(Date.parse(day)+86400000).toISOString().slice(0,10);
+  const second=await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:nextDay});
+  assert.deepEqual(requestEtags,[null,'"synthetic-version"']);
+  assert.deepEqual(new Set(second.items.map(i=>i.canonical_url)),new Set(ids));
+  assert.equal(f.posts.length,0);
+});
+
+test("ordinary pagination resumes its durable cursor on the next collection, not page one",async t=>{
+  const f=await setup(t,[]);
+  f.env.AI=undefined;
+  const source={slug:"paged",domain:"paging.example.org",feedUrl:"https://paging.example.org/rss",
+    adapter:"rss",name:"Synthetic paged source",topics:["science"],kind:"publisher",isActive:true,
+    qualityWeight:0.8,dailyCandidateBudget:1};
+  const secondUrl=source.feedUrl+"?page=2";
+  const ids=n=>Array.from({length:2},(_,i)=>"https://paging.example.org/articles/synthetic-"+(n+i));
+  const xml=(items,next)=>'<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>Synthetic paged source</title>'+
+    (next?'<atom:link rel="next" href="'+next+'"/>':"")+items.map((url,i)=>"<item><title>Fictional "+url.split("-").at(-1)+" evidence report "+i+
+      "</title><link>"+url+"</link><description>Fictional research details for local validation.</description><pubDate>"+
+      new Date(now).toUTCString()+"</pubDate></item>").join("")+"</channel></rss>";
+  const requests=[];
+  let interrupted=true;
+  const fetch1=globalThis.fetch;
+  t.mock.method(globalThis,"fetch",async (value,init)=>{
+    const url=String(value);
+    if(url!==source.feedUrl && url!==secondUrl)return fetch1(value,init);
+    const tag=new Headers(init.headers).get("If-None-Match");
+    requests.push([url,tag]);
+    if(url===secondUrl&&interrupted){interrupted=false;return new Response(null,{status:503});}
+    return new Response(tag?null:xml(url===secondUrl?ids(2):ids(0),url===secondUrl?null:secondUrl),{
+      status:tag?304:200,headers:{"content-type":"application/rss+xml",etag:url===secondUrl?'"page-two"':'"head"'},
+    });
+  });
+  const on=offset=>new Date(Date.parse(day)+offset*86400000).toISOString().slice(0,10);
+  const state=()=>f.read("discover/source-state/v1.json").then(x=>x.paged);
+  const urls=result=>new Set(result.items.map(i=>i.canonical_url));
+  assert.deepEqual(urls(await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(0)})),new Set(ids(0)));
+  assert.equal((await state()).continuation.url,secondUrl);
+  assert.deepEqual(urls(await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(1)})),new Set(ids(0)));
+  assert.equal((await state()).continuation.url,secondUrl);
+  const all=new Set([...ids(0),...ids(2)]);
+  assert.deepEqual(urls(await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(2)})),all);
+  assert.equal((await state()).continuation,undefined);
+  assert.equal((await state()).etag,'"head"');
+  const projected=await f.read("discover/pg_sync_outbox/"+encodeURIComponent("full:"+on(2))+".json");
+  assert.deepEqual(new Set(projected.captured_items.map(i=>i.canonical_url)),all);
+  assert.deepEqual(urls(await refreshDiscoverCatalog(f.env,undefined,[source],{dailyRunDate:on(3)})),all);
+  assert.deepEqual(requests,[[source.feedUrl,null],[secondUrl,null],[secondUrl,null],[source.feedUrl,'"head"']]);
+  assert.equal(f.posts.length,0);
+});
