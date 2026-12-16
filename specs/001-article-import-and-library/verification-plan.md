@@ -46,3 +46,9 @@ Run the standard `import-ssot.test.mjs` and `test_library_api.py` suites. An ord
 Test the bounded handoff with a deterministic delayed lookup: after the existing Edge import watchdog forwards the normal Django import, releasing the old internal read must not start an origin fetch. Also exercise the ordinary Clerk bearer without a Worker-generated owner ID; the internal read checks the existing profile and must not create one on a miss.
 
 Isolated exact checkpoint `600ff6a`: Worker typecheck, mounted import SSOT 5/5, and full Django Library API 20/20 on synthetic Linux PostgreSQL 17.12. Hosted checks and deployment are separate acceptance steps.
+
+## Confirm a readable article save (#354)
+
+Run `apps/library/tests/test_library_api.py` and `apps/library/tests/test_import_processing.py` against isolated migrated PostgreSQL. Check metadata-only or unsupported web results, image-only blocks/Markdown, missing or non-readable stored payload, ordinary first save of already captured readable public content, exact same-owner body reopen, and other-owner refusal. The stored-pointer case must not call the publisher. Existing queued/fallback rows are not completed saves; HTTP 201 acknowledges submission only.
+
+The held backend checkpoint `745ff5ed` passed both full modules (30 tests) on isolated PostgreSQL 17.12; the earlier false-ready fixture was four red before correction and six green including controls. This does not verify native interaction or publication. Separately exercise two signed test owners, no body/no new link on denial, actual reopened article bytes, and an authorized offline cache reopen without an extra origin request or Library insert solely from reading.
