@@ -26,6 +26,8 @@ function translationArrayOutput(maxItems: number) {
   });
 }
 
+const TRANSLATION_TIMEOUT_MS = 45_000;
+
 export async function generateBlockTranslationsStructured(params: {
   env: ReaderPodAIEnv;
   instructions: string;
@@ -38,12 +40,13 @@ export async function generateBlockTranslationsStructured(params: {
       action: "translation:blocks_structured",
       trigger: "user_tap_translate",
       preAdmission: params.preAdmission,
+      requestTimeoutMs: TRANSLATION_TIMEOUT_MS,
     }),
     instructions: params.instructions,
     prompt: params.userPrompt,
     temperature: 0.1,
     maxRetries: 0,
-    timeout: 45_000,
+    timeout: TRANSLATION_TIMEOUT_MS,
     providerOptions: TRANSLATION_PROVIDER_OPTIONS,
     output: translationArrayOutput(Math.max(1, params.blockCount)),
   });
@@ -66,13 +69,14 @@ export function streamBlockTranslationsStructured(params: {
       action: "translation:blocks_structured_stream",
       trigger: "user_tap_translate",
       preAdmission: params.preAdmission,
+      requestTimeoutMs: TRANSLATION_TIMEOUT_MS,
     }),
     instructions: params.instructions,
     prompt: params.userPrompt,
     temperature: 0.1,
     maxRetries: 0,
     streamRetries: 0,
-    timeout: 45_000,
+    timeout: TRANSLATION_TIMEOUT_MS,
     providerOptions: TRANSLATION_PROVIDER_OPTIONS,
     abortSignal: params.abortSignal,
     output: translationArrayOutput(Math.max(1, params.blockCount)),

@@ -10,8 +10,10 @@ import worker, {
   handleLiveBlockTranslationStream,
   handleLiveCoReaderAsk,
   isTranslationQualityValid,
+  partitionTranslationChunks,
   resetClerkJwksCacheForTests,
   resetEdgeRateLimitStoreForTests,
+  resetInFlightTranslationsForTests,
   setClerkJwtVerifierForTests,
   verifyOptionalEdgeAuth,
 } from "../index.ts";
@@ -157,6 +159,7 @@ async function parseSseEvents(response) {
 describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", () => {
   beforeEach(() => {
     resetEdgeRateLimitStoreForTests();
+    resetInFlightTranslationsForTests();
     resetClerkJwksCacheForTests();
     setClerkJwtVerifierForTests(null);
   });
@@ -2461,6 +2464,159 @@ ${normalizeCacheText(cachedSrc)}`);
       assert.deepEqual(new Uint8Array(await resp.arrayBuffer()), nativeChunk);
       await Promise.all(bg);
       assert.equal(vercelAborted, true, "Losing in-flight Vercel hedge must be aborted once Fish native stream wins");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveBlockTranslationStream coalesces concurrent duplicate requests (single-flight) and serves repeat with 0 LLM calls", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    let fetchCalls = 0;
+
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      const payload = JSON.stringify({
+        elements: [
+          { locator_id: "sf1", translated_text: "并发重复翻译请求应当合并到同一次模型推理中。" },
+          { locator_id: "sf2", translated_text: "二次打开同一文章时命中缓存，不产生新的模型调用。" },
+        ],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 4));
+    };
+
+    try {
+      const makeReq = () =>
+        new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_lang: "zh-Hans",
+            article_title: "Single Flight Dedup",
+            blocks: [
+              { locator_id: "sf1", text: "Concurrent duplicate translation requests should coalesce into one inference." },
+              { locator_id: "sf2", text: "Opening the same article again hits cache with zero new model calls." },
+            ],
+          }),
+        });
+
+      const [respA, respB] = await Promise.all([
+        handleLiveBlockTranslationStream(makeReq(), { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }),
+        handleLiveBlockTranslationStream(makeReq(), { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }),
+      ]);
+      assert.equal(respA.status, 200);
+      assert.equal(respB.status, 200);
+      const [eventsA, eventsB] = await Promise.all([parseSseEvents(respA), parseSseEvents(respB)]);
+      assert.equal(fetchCalls, 1, "Concurrent duplicate requests must trigger only ONE upstream LLM call");
+      assert.equal(eventsA.filter((e) => e.type === "block").length, 2);
+      assert.equal(eventsB.filter((e) => e.type === "block").length, 2);
+
+      // Third repeat request hits R2 cache with X-ReaderPod-Cache: HIT and 0 new LLM calls
+      const respC = await handleLiveBlockTranslationStream(makeReq(), {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
+      assert.equal(respC.status, 200);
+      assert.equal(respC.headers.get("X-ReaderPod-Cache"), "HIT");
+      assert.match(respC.headers.get("Server-Timing") || "", /cache;dur=/);
+      const eventsC = await parseSseEvents(respC);
+      assert.equal(fetchCalls, 1, "Cache repeat must trigger 0 LLM calls");
+      assert.deepEqual(eventsC[eventsC.length - 1], {
+        type: "done",
+        validated_count: 2,
+        cache_hits: 2,
+        cache_misses: 0,
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveBlockTranslationStream chunks >12 blocks with fast first chunk, bounded concurrency, 45s timeout, and no silent truncation", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const blocks = Array.from({ length: 16 }, (_, idx) => ({
+      locator_id: `lf_${idx + 1}`,
+      text: `Paragraph ${idx + 1}: Long-form essays should stream the opening section fast while translating remaining chunks concurrently.`,
+    }));
+
+    // Verify fast-first-chunk partitioning directly
+    const chunks = partitionTranslationChunks(blocks);
+    assert.ok(chunks.length >= 3, `Expected >=3 chunks for 16 blocks, got ${chunks.length}`);
+    assert.equal(chunks[0].length, 4, "First chunk must stay small (<=4 blocks) for low TTFT");
+
+    let activeFetches = 0;
+    let maxActiveFetches = 0;
+    let totalFetches = 0;
+    const seenRequestTimeouts = [];
+
+    globalThis.fetch = async (_input, init) => {
+      totalFetches += 1;
+      activeFetches += 1;
+      if (activeFetches > maxActiveFetches) maxActiveFetches = activeFetches;
+      const headers = new Headers(init?.headers || {});
+      seenRequestTimeouts.push(headers.get("cf-aig-request-timeout"));
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const userText = body.messages?.find((m) => m.role === "user")?.content || "";
+      const parsedBlocks = JSON.parse(
+        userText.replace(/^<source_blocks>\n/, "").replace(/\n<\/source_blocks>$/, "")
+      );
+      await new Promise((r) => setTimeout(r, 35));
+      activeFetches -= 1;
+      const payload = JSON.stringify({
+        elements: parsedBlocks.map((b) => ({
+          locator_id: b.locator_id,
+          translated_text: `长文段落译文（${b.locator_id}）：开篇快速流式渲染，其余分片并发生成。`,
+        })),
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 3));
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          content_format: "markdown_v1",
+          article_title: "Long-Form Concurrent Translation",
+          blocks,
+        }),
+      });
+      const resp = await handleLiveBlockTranslationStream(req, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-ReaderPod-Cache"), "MISS");
+      assert.match(resp.headers.get("Server-Timing") || "", /cache;dur=/);
+      const events = await parseSseEvents(resp);
+      const blockEvents = events.filter((e) => e.type === "block");
+      assert.equal(blockEvents.length, 16, "All 16 blocks must be translated without silent 12-block truncation");
+      assert.ok(maxActiveFetches >= 2 && maxActiveFetches <= 3, `Expected bounded concurrency 2..3, got ${maxActiveFetches}`);
+      assert.ok(seenRequestTimeouts.every((t) => t === "45000"), `Expected 45000ms timeout, got ${JSON.stringify(seenRequestTimeouts)}`);
+
+      // Repeat request hits R2 cache for all 16 blocks with 0 LLM calls
+      const beforeRepeat = totalFetches;
+      const repeatReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          content_format: "markdown_v1",
+          article_title: "Long-Form Concurrent Translation",
+          blocks,
+        }),
+      });
+      const repeatResp = await handleLiveBlockTranslationStream(repeatReq, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
+      assert.equal(repeatResp.headers.get("X-ReaderPod-Cache"), "HIT");
+      const repeatEvents = await parseSseEvents(repeatResp);
+      assert.equal(totalFetches, beforeRepeat, "Repeat request must trigger 0 LLM calls");
+      assert.equal(repeatEvents.filter((e) => e.type === "block").length, 16);
     } finally {
       globalThis.fetch = originalFetch;
     }

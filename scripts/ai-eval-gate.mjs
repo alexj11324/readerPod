@@ -23,22 +23,58 @@ const EDGE_BASE_URL = (
   process.env.EDGE_BASE_URL || "https://readerpod-edge-gateway.orvilo-preview.workers.dev"
 ).replace(/\/$/, "");
 
+function stripNonProseForQualityCheck(text) {
+  const withoutCode = String(text || "").replace(/`+[^`\n]+`+/g, " ");
+  let unwrapped = "";
+  let i = 0;
+  while (i < withoutCode.length) {
+    if (withoutCode[i] === "]" && withoutCode[i + 1] === "(") {
+      let j = i + 2;
+      let depth = 1;
+      while (j < withoutCode.length && depth > 0 && withoutCode[j] !== "\n") {
+        if (withoutCode[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (withoutCode[j] === "(") depth += 1;
+        else if (withoutCode[j] === ")") depth -= 1;
+        j += 1;
+      }
+      if (depth === 0) {
+        i = j;
+        continue;
+      }
+    }
+    unwrapped += withoutCode[i];
+    i += 1;
+  }
+  return unwrapped
+    .replace(/\[([^\]]+)\]/g, "$1")
+    .replace(/(?:https?:\/\/|mailto:)[^\s)>\]]+/gi, " ")
+    .replace(/^\s*\|[\s:|-]+\|\s*$/gm, " ")
+    .replace(/\|/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function isTranslationQualityValid(sourceText, translatedText, targetLang) {
   const src = String(sourceText || "").trim();
   const dst = String(translatedText || "").trim();
   if (!dst) return false;
-  const latinCount = (src.match(/[A-Za-z]/g) || []).length;
+  const srcProse = stripNonProseForQualityCheck(src);
+  const dstProse = stripNonProseForQualityCheck(dst);
+  const latinCount = (srcProse.match(/[A-Za-z]/g) || []).length;
   if (latinCount >= 12) {
     if (targetLang.startsWith("zh")) {
-      if ((dst.match(/[\u4e00-\u9fff]/g) || []).length < 2) return false;
+      if ((dstProse.match(/[\u4e00-\u9fff]/g) || []).length < 2) return false;
     } else if (targetLang === "ja") {
-      if ((dst.match(/[\u3040-\u30ff\u4e00-\u9fff]/g) || []).length < 2) return false;
+      if ((dstProse.match(/[\u3040-\u30ff\u4e00-\u9fff]/g) || []).length < 2) return false;
     } else if (targetLang === "ko") {
-      if ((dst.match(/[\uac00-\ud7af]/g) || []).length < 2) return false;
+      if ((dstProse.match(/[\uac00-\ud7af]/g) || []).length < 2) return false;
     }
   }
-  if (src.length >= 120) {
-    const ratio = dst.length / src.length;
+  if (srcProse.length >= 120) {
+    const ratio = dstProse.length / srcProse.length;
     if (targetLang.startsWith("zh") || targetLang === "ja" || targetLang === "ko") {
       if (ratio < 0.12 || ratio > 1.4) return false;
     } else if (ratio < 0.25 || ratio > 2.5) {

@@ -2148,9 +2148,83 @@ export function convertLegacyBlocksToMarkdown(
   return parseMarkdownToCanonicalDocument(markdownBody, draftSidecar);
 }
 
+interface ParsedMarkdownIntegritySignals {
+  links: string[];
+  tables: Array<{ headerCols: number; bodyRows: number }>;
+  proseText: string;
+}
+
+function inspectMarkdownIntegrityAst(text: string): ParsedMarkdownIntegritySignals {
+  const tokens = CANONICAL_MD_PARSER.parse(text, {});
+  const links: string[] = [];
+  const tables: Array<{ headerCols: number; bodyRows: number }> = [];
+  const proseParts: string[] = [];
+
+  let inTable = false;
+  let inHead = false;
+  let currentHeaderCols = 0;
+  let currentBodyRows = 0;
+
+  const collectInline = (children: Token[] | null | undefined) => {
+    if (!children) return;
+    for (const child of children) {
+      if (child.type === "link_open") {
+        const href = getTokenAttrString(child, "href");
+        if (href !== null) {
+          links.push(href.trim());
+        }
+      } else if (child.type === "code_inline") {
+        // Inline code spans are validated separately and excluded from prose emphasis/math scans.
+      } else if (child.content) {
+        proseParts.push(child.content);
+      }
+    }
+  };
+
+  for (const tok of tokens) {
+    if (tok.type === "table_open") {
+      inTable = true;
+      inHead = false;
+      currentHeaderCols = 0;
+      currentBodyRows = 0;
+    } else if (tok.type === "table_close") {
+      if (inTable) {
+        tables.push({ headerCols: currentHeaderCols, bodyRows: currentBodyRows });
+      }
+      inTable = false;
+      inHead = false;
+    } else if (inTable && tok.type === "thead_open") {
+      inHead = true;
+    } else if (inTable && tok.type === "thead_close") {
+      inHead = false;
+    } else if (inTable && inHead && tok.type === "th_open") {
+      currentHeaderCols += 1;
+    } else if (inTable && !inHead && tok.type === "tr_open") {
+      currentBodyRows += 1;
+    } else if (tok.type === "inline") {
+      collectInline(tok.children);
+    }
+  }
+
+  return { links, tables, proseText: proseParts.join("\n") };
+}
+
 /**
- * Validates inline Markdown structural integrity on translated text (links, inline code,
- * math delimiters, and emphasis/strikethrough balance) before emitting or writing to R2 cache.
+ * Fast predicate detecting whether a source block contains inline Markdown markers or GFM table
+ * syntax that legacy plain-text `v1` translation cache entries cannot satisfy.
+ */
+export function hasMarkdownTranslationSyntax(text: string): boolean {
+  if (!text) return false;
+  if (text.includes("](") || text.includes("`") || text.includes("**") || text.includes("~~") || text.includes("$$")) {
+    return true;
+  }
+  return /^\s*\|.+\|\s*\n\s*\|[\s:|-]+\|\s*$/m.test(text);
+}
+
+/**
+ * Validates Markdown structural integrity on translated text (links including nested parentheses
+ * and table cell links, GFM tables, inline code, math delimiters, and emphasis/strikethrough
+ * balance) using the canonical `markdown-it` AST before emitting or writing to R2 cache.
  */
 export function verifyMarkdownMarkerIntegrity(
   sourceText: string,
@@ -2179,62 +2253,93 @@ export function verifyMarkdownMarkerIntegrity(
     return { ok: false, reason: "dropped_inline_code" };
   }
 
-  // Strip inline code spans before inspecting links, math, and emphasis markers
+  // Strip inline code spans before inspecting unclosed links, math, and emphasis markers
   const srcNoCode = src.replace(/`+[^`\n]+`+/g, "");
   const dstNoCode = dst.replace(/`+[^`\n]+`+/g, "");
 
-  // 2. Markdown link URL preservation & safety via markdown-it AST (reject broken links or unsafe schemes)
+  // 2. AST-based Markdown link URL & GFM table structural verification (markdown-it)
   if (/\]\([^)\n]*$/.test(dstNoCode)) {
     return { ok: false, reason: "unclosed_markdown_link" };
   }
-  const extractAstLinks = (text: string): string[] => {
-    const urls: string[] = [];
-    const tokens = CANONICAL_MD_PARSER.parse(text, {});
-    for (const tok of tokens) {
-      if (tok.type !== "inline" || !tok.children) continue;
-      for (const child of tok.children) {
-        if (child.type === "link_open") {
-          const rawHref = getTokenAttrString(child, "href")?.trim();
-          if (rawHref) urls.push(rawHref);
-        }
-      }
-    }
-    return urls;
-  };
 
-  const srcLinks = extractAstLinks(src);
-  const dstLinks = extractAstLinks(dst);
-  for (const dstHref of dstLinks) {
+  const srcAst = inspectMarkdownIntegrityAst(src);
+  const dstAst = inspectMarkdownIntegrityAst(dst);
+
+  for (const dstHref of dstAst.links) {
     const lower = dstHref.replace(/\s+/g, "").toLowerCase();
     if (lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("vbscript:")) {
       return { ok: false, reason: "unsafe_link_scheme" };
     }
   }
-  const srcCounts = new Map<string, number>();
-  for (const rawHref of srcLinks) {
-    const normalized = sanitizeLinkHref(rawHref);
-    if (!normalized) continue;
-    srcCounts.set(normalized, (srcCounts.get(normalized) ?? 0) + 1);
-  }
-  if (srcCounts.size > 0) {
-    const dstCounts = new Map<string, number>();
-    for (const rawHref of dstLinks) {
-      const normalized = sanitizeLinkHref(rawHref);
-      if (!normalized) continue;
-      dstCounts.set(normalized, (dstCounts.get(normalized) ?? 0) + 1);
+
+  const safeSrcLinks = srcAst.links
+    .map((raw) => sanitizeLinkHref(raw))
+    .filter((href): href is string => href !== null);
+  if (safeSrcLinks.length > 0) {
+    const dstSafeCounts = new Map<string, number>();
+    for (const rawDst of dstAst.links) {
+      const normalized = sanitizeLinkHref(rawDst);
+      if (normalized !== null) {
+        dstSafeCounts.set(normalized, (dstSafeCounts.get(normalized) ?? 0) + 1);
+      }
     }
-    for (const [reqHref, needed] of srcCounts.entries()) {
-      if ((dstCounts.get(reqHref) ?? 0) < needed) {
+    const srcSafeCounts = new Map<string, number>();
+    for (const reqHref of safeSrcLinks) {
+      srcSafeCounts.set(reqHref, (srcSafeCounts.get(reqHref) ?? 0) + 1);
+    }
+    for (const [reqHref, needed] of srcSafeCounts.entries()) {
+      if ((dstSafeCounts.get(reqHref) ?? 0) < needed) {
         return { ok: false, reason: "missing_or_corrupted_link_url" };
       }
     }
   }
 
-  // Strip link URL destinations before checking emphasis/math markers inside prose
-  const srcProse = srcNoCode.replace(/\]\([^)]*\)/g, "]");
-  const dstProse = dstNoCode.replace(/\]\([^)]*\)/g, "]");
+  // 3. GFM Markdown table preservation (table count, header column count, body row count)
+  if (srcAst.tables.length > 0) {
+    if (dstAst.tables.length !== srcAst.tables.length) {
+      return { ok: false, reason: "broken_markdown_table" };
+    }
+    for (let idx = 0; idx < srcAst.tables.length; idx += 1) {
+      const sTbl = srcAst.tables[idx];
+      const dTbl = dstAst.tables[idx];
+      if (dTbl.headerCols !== sTbl.headerCols || dTbl.bodyRows !== sTbl.bodyRows) {
+        return { ok: false, reason: "broken_markdown_table" };
+      }
+    }
+  }
 
-  // 3. Display & inline math delimiter balance
+  // Strip Markdown link destinations cleanly before checking emphasis/math markers inside prose
+  const stripLinkDestinations = (text: string): string => {
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+      if (text[i] === "]" && text[i + 1] === "(") {
+        let j = i + 2;
+        let depth = 1;
+        while (j < text.length && depth > 0 && text[j] !== "\n") {
+          if (text[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (text[j] === "(") depth += 1;
+          else if (text[j] === ")") depth -= 1;
+          j += 1;
+        }
+        if (depth === 0) {
+          out += "]";
+          i = j;
+          continue;
+        }
+      }
+      out += text[i];
+      i += 1;
+    }
+    return out;
+  };
+  const srcProse = stripLinkDestinations(srcNoCode);
+  const dstProse = stripLinkDestinations(dstNoCode);
+
+  // 4. Display & inline math delimiter balance
   const srcDisplayMath = (srcProse.match(/\$\$/g) || []).length;
   const dstDisplayMath = (dstProse.match(/\$\$/g) || []).length;
   if (srcDisplayMath % 2 === 0 && dstDisplayMath % 2 !== 0) {
@@ -2255,7 +2360,7 @@ export function verifyMarkdownMarkerIntegrity(
     return { ok: false, reason: "dropped_inline_math" };
   }
 
-  // 4. Bold (`**`) and Strikethrough (`~~`) balance & preservation
+  // 5. Bold (`**`) and Strikethrough (`~~`) balance & preservation
   const srcBold = (srcProse.replace(/\\\*/g, "").match(/\*\*/g) || []).length;
   const dstBold = (dstProse.replace(/\\\*/g, "").match(/\*\*/g) || []).length;
   if (srcBold % 2 === 0 && dstBold % 2 !== 0) {
